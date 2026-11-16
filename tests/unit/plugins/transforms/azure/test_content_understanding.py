@@ -438,8 +438,13 @@ def test_malformed_poll_bodies(body: Any, error_type: str) -> None:
     "result_body",
     [
         {"analyzerId": "a"},  # contents is required
+        {"contents": None},
         {"contents": "x"},
         {"contents": ["x"]},
+        pytest.param({"contents": [{k: v for k, v in _DOC.items() if k != "kind"}]}, id="kind-missing"),
+        pytest.param({"contents": [{**_DOC, "kind": None}]}, id="kind-null"),
+        pytest.param({"contents": [{**_DOC, "kind": 42}]}, id="kind-non-str"),
+        pytest.param({"contents": [{**_DOC, "kind": "image"}]}, id="kind-unknown"),
         {"contents": [{"kind": "document", "markdown": 5, "startPageNumber": 1, "endPageNumber": 1}]},
         {"contents": [{"kind": "document", "markdown": "m", "startPageNumber": 3, "endPageNumber": 1}]},
         {"contents": [{"kind": "document", "markdown": "m", "startPageNumber": True, "endPageNumber": 1}]},
@@ -460,8 +465,13 @@ def test_malformed_results_fail_the_row_closed(result_body: dict[str, Any]) -> N
     "result",
     [
         {"analyzerId": "a"},
+        {"contents": None},
         {"contents": "x"},
         {"contents": ["x"]},
+        pytest.param({"contents": [{k: v for k, v in _DOC.items() if k != "kind"}]}, id="kind-missing"),
+        pytest.param({"contents": [{**_DOC, "kind": None}]}, id="kind-null"),
+        pytest.param({"contents": [{**_DOC, "kind": 42}]}, id="kind-non-str"),
+        pytest.param({"contents": [{**_DOC, "kind": "image"}]}, id="kind-unknown"),
         {"contents": [{"kind": "document", "markdown": 5, "startPageNumber": 1, "endPageNumber": 1}]},
         {"contents": [{"kind": "document", "startPageNumber": 2, "endPageNumber": 1}]},
         {"contents": [{"kind": "document", "startPageNumber": 1.0, "endPageNumber": 1}]},
@@ -477,6 +487,15 @@ def test_parse_result_contents_rejects_malformed_results(result: dict[str, Any])
 def test_parse_result_contents_audio_contents_carry_no_pages() -> None:
     parsed = parse_result_contents({"contents": [{"kind": "audioVisual", "markdown": "speech", "startTimeMs": 0, "endTimeMs": 5}]})
     assert (len(parsed), parsed.page_count, parsed.markdown()) == (1, 0, "speech")
+
+
+def test_null_markdown_is_accepted_as_empty() -> None:
+    content = {**_DOC, "markdown": None}
+    parsed = parse_result_contents({"contents": [content]})
+    assert parsed.markdown() == ""
+    result = _run(_transform(), _FakeClient(_post_202(), [_Resp(200, body=_succeeded(content))]))
+    assert result.status == "success"
+    assert result.row["cu_markdown"] == ""
 
 
 def test_malformed_fields_fail_closed_only_when_fields_are_requested() -> None:
