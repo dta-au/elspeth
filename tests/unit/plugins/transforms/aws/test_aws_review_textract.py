@@ -7,8 +7,10 @@ Each section names the review finding it pins
 from __future__ import annotations
 
 import hashlib
+import inspect
 import threading
 import time
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -23,7 +25,9 @@ from tests.unit.engine.orchestrator.test_call_mode_session import _CURRENT_TOKEN
 from tests.unit.engine.orchestrator.test_call_mode_session import _factory as _session_factory
 
 from elspeth.contracts import CallType, RunMode, RunStatus
+from elspeth.contracts.audit import NodeStateCompleted, NodeStateFailed
 from elspeth.contracts.call_mode import ArchivedCallRequestEvidence, CallModeSession
+from elspeth.contracts.enums import NodeStateStatus
 from elspeth.contracts.errors import AuditIntegrityError, PluginRetryableError
 from elspeth.contracts.payload_store import PayloadStore
 from elspeth.contracts.schema_contract import PipelineRow
@@ -119,11 +123,11 @@ class _FakeAsyncClient:
 class _FakeCoordinator:
     def __init__(self, outcome: BucketRegionVerification | Exception | None = None) -> None:
         self.outcome = outcome or BucketRegionVerification(
-            region="ap-southeast-2", source="response_header", http_status=200, cache_status="live"
+            region="ap-southeast-2", source="response_header", http_status=200, cache_status="live", flight_id="state-1"
         )
 
-    def verify(self, bucket: str, live_verify: object) -> BucketRegionVerification:
-        del bucket, live_verify
+    def verify(self, bucket: str, live_verify: object, *, flight_id: str) -> BucketRegionVerification:
+        del bucket, live_verify, flight_id
         if isinstance(self.outcome, Exception):
             raise self.outcome
         return self.outcome
@@ -267,7 +271,7 @@ def test_f1_poll_timeout_is_an_honest_permanent_row_error() -> None:
 
 def test_f1_retryable_unverified_bucket_region_raises_plugin_retryable_error() -> None:
     client = _FakeAsyncClient(pages=[])
-    coordinator = _FakeCoordinator(BucketRegionUnverifiedError(code="transport_error", retryable=True))
+    coordinator = _FakeCoordinator(BucketRegionUnverifiedError(code="transport_error", retryable=True, flight_id="state-1"))
 
     error = _expect_retryable(_run_async(_async_transform(client, coordinator)))
 
@@ -277,11 +281,11 @@ def test_f1_retryable_unverified_bucket_region_raises_plugin_retryable_error() -
 
 def test_f1_non_retryable_unverified_bucket_region_stays_a_row_error() -> None:
     client = _FakeAsyncClient(pages=[])
-    coordinator = _FakeCoordinator(BucketRegionUnverifiedError(code="NoSuchBucket", retryable=False))
+    coordinator = _FakeCoordinator(BucketRegionUnverifiedError(code="NoSuchBucket", retryable=False, flight_id="state-1"))
 
     result = _expect_result(_run_async(_async_transform(client, coordinator)))
 
-    assert result.reason == {"reason": "bucket_region_unverified", "error_type": "NoSuchBucket"}
+    assert result.reason == {"reason": "bucket_region_unverified", "error_type": "NoSuchBucket", "flight_id": "state-1"}
     assert result.retryable is False
 
 
@@ -697,7 +701,9 @@ def _replay_transform(client: _ReplayRowClient) -> AWSTextractDocumentAnalysis:
 
 def _run_replay_verified(transform: AWSTextractDocumentAnalysis) -> object:
     """Drive the post-verification path; the replayed HeadBucket role has its own tests."""
-    verification = BucketRegionVerification(region="ap-southeast-2", source="response_header", http_status=200, cache_status="live")
+    verification = BucketRegionVerification(
+        region="ap-southeast-2", source="response_header", http_status=200, cache_status="live", flight_id="state-1"
+    )
     return _outcome(
         lambda: transform._process_verified_document(
             _row(),
@@ -758,12 +764,18 @@ def test_f3_replay_follower_waits_for_the_source_leader_even_when_it_arrives_fir
     outcomes: list[object] = []
     follower = threading.Thread(
         target=lambda: outcomes.append(
-            _outcome(lambda: coordinator.verify_replay("docs", lambda: _proof(), source_led=False, wait_seconds=10.0))
+            _outcome(
+                lambda: coordinator.verify_replay(
+                    "docs", lambda: _proof(), source_led=False, flight_id="flight-1", current_flight_id="follower-state", wait_seconds=10.0
+                )
+            )
         )
     )
     follower.start()
     time.sleep(0.05)
-    leader = coordinator.verify_replay("docs", lambda: _proof(), source_led=True, wait_seconds=10.0)
+    leader = coordinator.verify_replay(
+        "docs", lambda: _proof(), source_led=True, flight_id="flight-1", current_flight_id="leader-state", wait_seconds=10.0
+    )
     follower.join(timeout=10.0)
 
     assert leader.cache_status == "live"
@@ -771,15 +783,30 @@ def test_f3_replay_follower_waits_for_the_source_leader_even_when_it_arrives_fir
     assert isinstance(follower_outcome, BucketRegionVerification), follower_outcome
     assert follower_outcome.cache_status == "cached"
     assert follower_outcome.region == "ap-southeast-2"
+    assert leader.flight_id == follower_outcome.flight_id == "leader-state"
 
 
 def test_f3_replay_source_leader_always_replays_its_own_head_bucket_call() -> None:
     assert "verify_replay" in vars(BucketRegionCoordinator)
     coordinator = BucketRegionCoordinator()
     calls: list[str] = []
-    coordinator.verify_replay("docs", lambda: calls.append("first") or _proof(), source_led=True, wait_seconds=1.0)
+    coordinator.verify_replay(
+        "docs",
+        lambda: calls.append("first") or _proof(),
+        source_led=True,
+        flight_id="flight-1",
+        current_flight_id="current-1",
+        wait_seconds=1.0,
+    )
 
-    second = coordinator.verify_replay("docs", lambda: calls.append("second") or _proof(), source_led=True, wait_seconds=1.0)
+    second = coordinator.verify_replay(
+        "docs",
+        lambda: calls.append("second") or _proof(),
+        source_led=True,
+        flight_id="flight-2",
+        current_flight_id="current-2",
+        wait_seconds=1.0,
+    )
 
     assert calls == ["first", "second"]
     assert second.cache_status == "live"
@@ -792,22 +819,173 @@ def test_f3_replay_follower_inherits_the_source_leader_failure() -> None:
     def failing() -> BucketRegionProof:
         raise BucketRegionUnverifiedError(code="NoSuchBucket", retryable=False, http_status=404)
 
-    leader = _outcome(lambda: coordinator.verify_replay("docs", failing, source_led=True, wait_seconds=1.0))
-    follower = _outcome(lambda: coordinator.verify_replay("docs", lambda: _proof(), source_led=False, wait_seconds=1.0))
+    leader = _outcome(
+        lambda: coordinator.verify_replay(
+            "docs", failing, source_led=True, flight_id="flight-1", current_flight_id="leader-state", wait_seconds=1.0
+        )
+    )
+    follower = _outcome(
+        lambda: coordinator.verify_replay(
+            "docs", lambda: _proof(), source_led=False, flight_id="flight-1", current_flight_id="follower-state", wait_seconds=1.0
+        )
+    )
 
     assert isinstance(leader, BucketRegionUnverifiedError) and leader.inherited is False
     assert isinstance(follower, BucketRegionUnverifiedError), follower
     assert follower.inherited is True
     assert follower.code == "NoSuchBucket"
+    assert leader.flight_id == follower.flight_id == "leader-state"
 
 
 def test_f3_replay_follower_without_a_source_leader_fails_closed() -> None:
     assert "verify_replay" in vars(BucketRegionCoordinator)
     coordinator = BucketRegionCoordinator()
 
-    outcome = _outcome(lambda: coordinator.verify_replay("docs", lambda: _proof(), source_led=False, wait_seconds=0.05))
+    outcome = _outcome(
+        lambda: coordinator.verify_replay(
+            "docs", lambda: _proof(), source_led=False, flight_id="absent", current_flight_id="follower-state", wait_seconds=0.05
+        )
+    )
 
     assert isinstance(outcome, AuditIntegrityError), outcome
+
+
+def test_f3_replay_second_flight_follower_waits_for_its_leader_after_first_failure() -> None:
+    """A previous failed flight cannot answer a later follower for the same bucket."""
+    coordinator = BucketRegionCoordinator()
+    supports_flight_id = "flight_id" in inspect.signature(coordinator.verify_replay).parameters
+
+    def replay(callback: Any, *, leader: bool, flight_id: str) -> object:
+        options: dict[str, object] = {"source_led": leader, "wait_seconds": 2.0}
+        if supports_flight_id:
+            options["flight_id"] = flight_id
+            options["current_flight_id"] = f"current-{flight_id}"
+        return _outcome(lambda: coordinator.verify_replay("docs", callback, **options))
+
+    def failed() -> BucketRegionProof:
+        raise BucketRegionUnverifiedError(code="NoSuchBucket", retryable=False)
+
+    first = replay(failed, leader=True, flight_id="flight-1")
+    first_follower = replay(_proof, leader=False, flight_id="flight-1")
+    assert isinstance(first, BucketRegionUnverifiedError)
+    assert isinstance(first_follower, BucketRegionUnverifiedError)
+    assert first_follower.inherited
+
+    leader_entered = threading.Event()
+    release_leader = threading.Event()
+    follower_started = threading.Event()
+    follower_done = threading.Event()
+    results: dict[str, object] = {}
+
+    def second_leader() -> BucketRegionProof:
+        leader_entered.set()
+        assert release_leader.wait(timeout=2.0)
+        return _proof()
+
+    def run_leader() -> None:
+        results["leader"] = replay(second_leader, leader=True, flight_id="flight-2")
+
+    def run_follower() -> None:
+        follower_started.set()
+        results["follower"] = replay(_proof, leader=False, flight_id="flight-2")
+        follower_done.set()
+
+    leader_thread = threading.Thread(target=run_leader)
+    follower_thread = threading.Thread(target=run_follower)
+    leader_thread.start()
+    assert leader_entered.wait(timeout=2.0)
+    follower_thread.start()
+    assert follower_started.wait(timeout=2.0)
+    try:
+        assert not follower_done.wait(timeout=0.05), results
+    finally:
+        release_leader.set()
+        leader_thread.join(timeout=2.0)
+        follower_thread.join(timeout=2.0)
+    assert not leader_thread.is_alive() and not follower_thread.is_alive()
+    assert isinstance(results["leader"], BucketRegionVerification)
+    assert isinstance(results["follower"], BucketRegionVerification)
+    assert results["follower"].cache_status == "cached"
+    assert results["follower"].flight_id == "current-flight-2"
+
+
+def test_f3_legacy_source_follower_without_flight_binding_fails_closed() -> None:
+    now = datetime.now(UTC)
+    source_state = NodeStateCompleted(
+        state_id="legacy-follower",
+        token_id="source-token",
+        node_id="textract-node",
+        step_index=1,
+        attempt=0,
+        status=NodeStateStatus.COMPLETED,
+        input_hash="input",
+        started_at=now,
+        output_hash="output",
+        completed_at=now,
+        duration_ms=1.0,
+        success_reason_json='{"action":"enriched","metadata":{"bucket_region_verification":{"cache_status":"cached"}}}',
+    )
+    with pytest.raises(AuditIntegrityError, match="flight binding"):
+        AWSTextractDocumentAnalysis._source_bucket_region_flight_id(source_state)
+
+
+def test_f3_retryable_follower_flight_survives_failed_state_context() -> None:
+    from elspeth.contracts.errors import BucketRegionRetryableError
+
+    coordinator = BucketRegionCoordinator()
+
+    def transient() -> BucketRegionProof:
+        raise BucketRegionUnverifiedError(code="Throttling", retryable=True)
+
+    leader = _outcome(
+        lambda: coordinator.verify_replay(
+            "docs", transient, source_led=True, flight_id="source-leader", current_flight_id="source-leader", wait_seconds=1.0
+        )
+    )
+    follower = _outcome(
+        lambda: coordinator.verify_replay(
+            "docs", _proof, source_led=False, flight_id="source-leader", current_flight_id="source-follower", wait_seconds=1.0
+        )
+    )
+    assert isinstance(leader, BucketRegionUnverifiedError)
+    assert isinstance(follower, BucketRegionUnverifiedError)
+    assert follower.retryable and follower.inherited and follower.flight_id == "source-leader"
+    retry = BucketRegionRetryableError(code=follower.code, flight_id=follower.flight_id, inherited=follower.inherited)
+    assert retry.to_audit_dict() == {"flight_id": "source-leader", "inherited": True}
+
+    now = datetime.now(UTC)
+    failed_state = NodeStateFailed(
+        state_id="source-follower",
+        token_id="source-token",
+        node_id="textract-node",
+        step_index=1,
+        attempt=0,
+        status=NodeStateStatus.FAILED,
+        input_hash="input",
+        started_at=now,
+        completed_at=now,
+        duration_ms=1.0,
+        error_json='{"type":"BucketRegionRetryableError","context":{"flight_id":"source-leader","inherited":true}}',
+    )
+    assert AWSTextractDocumentAnalysis._source_bucket_region_flight_id(failed_state) == "source-leader"
+
+
+def test_f3_verified_bucket_failure_reads_flight_from_error_reason() -> None:
+    now = datetime.now(UTC)
+    failed_state = NodeStateFailed(
+        state_id="source-follower",
+        token_id="source-token",
+        node_id="textract-node",
+        step_index=1,
+        attempt=0,
+        status=NodeStateStatus.FAILED,
+        input_hash="input",
+        started_at=now,
+        completed_at=now,
+        duration_ms=1.0,
+        error_json='{"reason":"submit_failed","bucket_region_verification":{"cache_status":"cached","flight_id":"source-leader"}}',
+    )
+    assert AWSTextractDocumentAnalysis._source_bucket_region_flight_id(failed_state) == "source-leader"
 
 
 def test_f3_head_bucket_client_reads_the_leader_role_from_the_archive() -> None:

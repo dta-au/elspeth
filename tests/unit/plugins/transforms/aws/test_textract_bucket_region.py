@@ -225,14 +225,18 @@ def test_bucket_region_coordinator_single_flight_cache_and_failure_retry() -> No
         return BucketRegionProof(region="ap-southeast-2", source="response_header", http_status=200)
 
     with ThreadPoolExecutor(max_workers=4) as executor:
-        futures = [executor.submit(coordinator.verify, "documents", live) for _ in range(4)]
+        futures = [executor.submit(coordinator.verify, "documents", live, flight_id=f"state-{index}") for index in range(4)]
         assert entered.wait(timeout=5)
         release.set()
         results = [future.result(timeout=5) for future in futures]
 
     assert calls == 1
     assert sorted(result.cache_status for result in results) == ["cached", "cached", "cached", "live"]
-    assert coordinator.verify("documents", live).cache_status == "cached"
+    leader_flight = next(result.flight_id for result in results if result.cache_status == "live")
+    assert {result.flight_id for result in results} == {leader_flight}
+    cached = coordinator.verify("documents", live, flight_id="new-state")
+    assert cached.cache_status == "cached"
+    assert cached.flight_id == leader_flight
     assert calls == 1
 
     failures = 0
@@ -244,7 +248,7 @@ def test_bucket_region_coordinator_single_flight_cache_and_failure_retry() -> No
 
     for _ in range(2):
         with pytest.raises(BucketRegionUnverifiedError):
-            coordinator.verify("other-documents", fail)
+            coordinator.verify("other-documents", fail, flight_id="failure-state")
     assert failures == 2
 
 
@@ -256,6 +260,7 @@ def test_bucket_region_coordinator_caches_per_bucket() -> None:
         result = coordinator.verify(
             bucket,
             lambda bucket=bucket: calls.append(bucket) or BucketRegionProof("ap-southeast-2", "response_field", 200),
+            flight_id=f"state-{bucket}",
         )
         assert result.region == "ap-southeast-2"
 

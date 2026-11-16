@@ -2852,6 +2852,10 @@ class TestTransformExecutorBatchPath:
 
         with pytest.raises(RuntimeError, match="Failed to evict timed-out submission"):
             executor.execute_transform(transform, token, ctx, attempt=0)
+        factory.execution.complete_node_state.assert_called_once()
+        error = factory.execution.complete_node_state.call_args.kwargs["error"]
+        assert error.exception_type == "TimeoutError"
+        assert error.phase is None
 
     def test_non_timeout_exception_does_not_evict(self) -> None:
         """Non-TimeoutError exceptions do NOT trigger eviction."""
