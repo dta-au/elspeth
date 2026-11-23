@@ -73,6 +73,20 @@ def test_replay_consumes_exact_source_call_and_fails_on_missing_occurrence() -> 
     assert lookup["current_call_index"] == 0
 
 
+def test_replay_source_node_state_reads_call_free_follower() -> None:
+    factory, _ = _factory()
+    factory.execution.source_state_id_for_current_state.return_value = "source-follower-state"
+    source_state = SimpleNamespace(state_id="source-follower-state", success_reason_json='{"metadata":{}}')
+    factory.execution.get_node_state.return_value = source_state
+    session = AuditedCallModeSession(
+        factory, current_run_id="current", source_run_id="source", mode=RunMode.REPLAY, coordination_token=_CURRENT_TOKEN
+    )
+    assert session.source_node_state(current_state_id="current-follower-state") is source_state
+    factory.execution.source_state_id_for_current_state.assert_called_once_with(
+        source_run_id="source", current_state_id="current-follower-state"
+    )
+
+
 def test_missing_archived_response_refuses_before_replay() -> None:
     factory, _ = _factory()
     factory.execution.get_call_response_data.return_value = CallDataResult(state=CallDataState.HASH_ONLY, data=None)

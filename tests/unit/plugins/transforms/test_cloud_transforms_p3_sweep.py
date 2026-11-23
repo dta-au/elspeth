@@ -416,7 +416,7 @@ def _f98_concurrent_failure() -> tuple[BaseException, BaseException]:
 
     def run(name: str, live_verify: Any) -> None:
         try:
-            coordinator.verify("docs", live_verify)
+            coordinator.verify("docs", live_verify, flight_id="state-1")
         except BaseException as error:
             outcomes[name] = error
 
@@ -436,13 +436,16 @@ def test_f98_concurrent_follower_failure_is_marked_as_inherited() -> None:
     assert isinstance(leader_error, BucketRegionUnverifiedError)
     assert isinstance(follower_error, BucketRegionUnverifiedError)
     assert follower_error is not leader_error, "the follower re-raised the leader's exception object unmarked"
+    assert leader_error.flight_id == follower_error.flight_id == "state-1"
 
     transform = _f36_document_analysis()
     transform._run_id = "run-1"
     transform._node_id = "node-1"
     reasons = {}
     for name, error in (("leader", leader_error), ("follower", follower_error)):
-        transform._bucket_region_coordinator = SimpleNamespace(verify=lambda bucket, live_verify, error=error: (_ for _ in ()).throw(error))
+        transform._bucket_region_coordinator = SimpleNamespace(
+            verify=lambda bucket, live_verify, *, flight_id, error=error: (_ for _ in ()).throw(error)
+        )
         result = transform._process_single_with_state(
             make_pipeline_row({"document_bucket": "docs", "document_key": "invoice.pdf"}),
             f"state-{name}",
@@ -452,10 +455,11 @@ def test_f98_concurrent_follower_failure_is_marked_as_inherited() -> None:
         assert result.status == "error"
         reasons[name] = result.reason
 
-    assert reasons["leader"] == {"reason": "bucket_region_unverified", "error_type": "AccessDenied"}
+    assert reasons["leader"] == {"reason": "bucket_region_unverified", "error_type": "AccessDenied", "flight_id": "state-1"}
     assert reasons["follower"] == {
         "reason": "bucket_region_unverified",
         "error_type": "AccessDenied",
+        "flight_id": "state-1",
         "cache_status": "shared_failure",
     }
 

@@ -998,7 +998,9 @@ _EXPECTED_CALL_COUNT = 285
 # _EXPECTED_CALL_COUNT.
 # P3 cloud-blob (#19): 9a8cb7c5… -> the value below, the one arrival named at
 # _EXPECTED_CALL_COUNT.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "9b4ad47309d8766f7769c2787f0bae58ca9fdcf35aaeabb2b95820b8f6f59fe9"
+# Textract replay: NodeStateGuard.__exit__ ->
+# NodeStateGuard.complete_failed_exception; 9b4ad473… -> fffe33cd….
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "fffe33cd36c7578dd8cffbfc0246c4534441becf4257bb30262235f6d0c85dfd"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -9860,7 +9862,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/landscape/execution_repository.py",
             "ExecutionRepository",
-            "3f7b7a2963e058d5fa2af9a9b400a180ff21028aab537af5b0e7dbb512d0ed34",
+            "f30606fd9df337d2c4356aa37f704f48532ece6157aa3c0109e4f95b22e96eb8",
         ),
         (
             "src/elspeth/core/landscape/execution/sink_effects.py",
