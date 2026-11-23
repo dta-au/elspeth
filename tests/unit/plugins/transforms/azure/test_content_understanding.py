@@ -444,6 +444,8 @@ def test_malformed_poll_bodies(body: Any, error_type: str) -> None:
         pytest.param({"contents": [{k: v for k, v in _DOC.items() if k != "kind"}]}, id="kind-missing"),
         pytest.param({"contents": [{**_DOC, "kind": None}]}, id="kind-null"),
         pytest.param({"contents": [{**_DOC, "kind": 42}]}, id="kind-non-str"),
+        pytest.param({"contents": [{**_DOC, "kind": []}]}, id="kind-list"),
+        pytest.param({"contents": [{**_DOC, "kind": {}}]}, id="kind-dict"),
         pytest.param({"contents": [{**_DOC, "kind": "image"}]}, id="kind-unknown"),
         {"contents": [{"kind": "document", "markdown": 5, "startPageNumber": 1, "endPageNumber": 1}]},
         {"contents": [{"kind": "document", "markdown": "m", "startPageNumber": 3, "endPageNumber": 1}]},
@@ -471,6 +473,8 @@ def test_malformed_results_fail_the_row_closed(result_body: dict[str, Any]) -> N
         pytest.param({"contents": [{k: v for k, v in _DOC.items() if k != "kind"}]}, id="kind-missing"),
         pytest.param({"contents": [{**_DOC, "kind": None}]}, id="kind-null"),
         pytest.param({"contents": [{**_DOC, "kind": 42}]}, id="kind-non-str"),
+        pytest.param({"contents": [{**_DOC, "kind": []}]}, id="kind-list"),
+        pytest.param({"contents": [{**_DOC, "kind": {}}]}, id="kind-dict"),
         pytest.param({"contents": [{**_DOC, "kind": "image"}]}, id="kind-unknown"),
         {"contents": [{"kind": "document", "markdown": 5, "startPageNumber": 1, "endPageNumber": 1}]},
         {"contents": [{"kind": "document", "startPageNumber": 2, "endPageNumber": 1}]},
@@ -482,6 +486,54 @@ def test_parse_result_contents_rejects_malformed_results(result: dict[str, Any])
     # ``@trust_boundary`` honesty proof for ``parse_result_contents``'s ``result`` parameter.
     with pytest.raises(MalformedResponseError):
         parse_result_contents(result)
+
+
+# A value only the provider could have supplied. The boundary reports a type
+# name or a fixed reason; an echo of the value would put unbounded provider
+# content into the audit error record.
+_PROVIDER_VALUE = "PROVIDERSENTINEL7f3a9c"
+
+
+@pytest.mark.parametrize(
+    ("result_body", "message"),
+    [
+        pytest.param(
+            {"contents": [{**_DOC, "kind": _PROVIDER_VALUE}]},
+            "contents[].kind must be document or audioVisual, got an unknown kind",
+            id="kind-unknown-str",
+        ),
+        pytest.param(
+            {"contents": [{**_DOC, "kind": [_PROVIDER_VALUE]}]},
+            "contents[].kind must be str, got list",
+            id="kind-list",
+        ),
+        pytest.param(
+            {"contents": [{**_DOC, "kind": {_PROVIDER_VALUE: _PROVIDER_VALUE}}]},
+            "contents[].kind must be str, got dict",
+            id="kind-dict",
+        ),
+        pytest.param({"contents": _PROVIDER_VALUE}, "result.contents must be list, got str", id="contents-str"),
+        pytest.param(
+            {"contents": {_PROVIDER_VALUE: _PROVIDER_VALUE}},
+            "result.contents must be list, got dict",
+            id="contents-dict",
+        ),
+    ],
+)
+def test_boundary_errors_never_echo_provider_content(result_body: dict[str, Any], message: str) -> None:
+    with pytest.raises(MalformedResponseError) as raised:
+        parse_result_contents(result_body)
+    assert _PROVIDER_VALUE not in str(raised.value)
+    assert str(raised.value) == message
+
+    result = _run(
+        _transform(page_count_field="p"),
+        _FakeClient(_post_202(), [_Resp(200, body={"id": "op", "status": "Succeeded", "result": result_body})]),
+    )
+    assert result.status == "error"
+    # The reason is what the caller records: the whole of it, not only the message.
+    assert result.reason == {"reason": "malformed_response", "message": message}
+    assert _PROVIDER_VALUE not in json.dumps(result.reason)
 
 
 def test_parse_result_contents_audio_contents_carry_no_pages() -> None:
