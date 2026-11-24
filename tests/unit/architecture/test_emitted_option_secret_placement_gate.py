@@ -208,6 +208,19 @@ def test_positive_controls_the_walk_finds_known_and_nested_declarations() -> Non
     assert nested, "Positive control: no emitted declaration inside a nested config model was found."
 
 
+def test_positive_control_the_walk_includes_discriminated_variant_models() -> None:
+    """Placement looks declarations up on the bare model; the gate must also probe every variant model."""
+    bare_models = {model for kind, name, model in _registered_models() if model is _bare_model(kind, name)}
+    variant_models = {model for _kind, _name, model in _registered_models()} - bare_models
+    assert variant_models, "Positive control: no discriminated variant model was walked, so variant-only declarations go unprobed."
+
+
+def _bare_model(kind: str, name: str) -> object:
+    manager = get_shared_plugin_manager()
+    plugin_classes = {"source": manager.get_sources(), "transform": manager.get_transforms(), "sink": manager.get_sinks()}[kind]
+    return next(plugin_class.get_config_model() for plugin_class in plugin_classes if plugin_class.name == name)
+
+
 @pytest.mark.parametrize(("kind", "plugin", "path", "options"), _NESTED, ids=[f"{k}/{n}:{p}" for k, n, p, _o in _NESTED])
 def test_validation_refuses_a_secret_nested_in_every_emitted_option(kind: str, plugin: str, path: str, options: dict[str, object]) -> None:
     refusals = _validation_refusals(kind, plugin, options)
