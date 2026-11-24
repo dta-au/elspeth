@@ -32,6 +32,17 @@ def test_secret_ref_is_allowed_in_aws_access_key_id() -> None:
     assert collect_disallowed_secret_ref_markers(options, emitted_option_values=()) == []
 
 
+def test_secret_ref_at_emitted_option_with_credential_name_is_refused_once() -> None:
+    marker = {"secret_ref": "AWS_ACCESS_KEY_ID"}
+    violations = collect_disallowed_secret_ref_markers(
+        {"api_key": marker},
+        emitted_option_values=(("api_key", marker, "this value is written to output"),),
+    )
+    assert [(item.field_path, item.secret_name, item.emitted_reason) for item in violations] == [
+        ("api_key", "AWS_ACCESS_KEY_ID", "this value is written to output")
+    ]
+
+
 class FakeResolver:
     def __init__(self, secrets: dict[str, str]):
         self._secrets = secrets

@@ -163,6 +163,8 @@ class TestSecretWiringRuleOnEmittedOption:
             ("source", "csv", "field_mapping", "field_mapping"),
             ("sink", "csv", "headers.api_key", "headers"),
             ("transform", "field_mapper", "mapping.api_key", "mapping"),
+            ("transform", "blob_fetch", "content_type_field", "content_type_field"),
+            ("transform", "blob_fetch", "content_type_field.api_key", "content_type_field"),
         ],
     )
     def test_rule_inside_an_emitted_option_is_refused(self, component_type: str, plugin: str, option_key: str, option_name: str) -> None:
@@ -182,6 +184,7 @@ class TestSecretWiringRuleOnEmittedOption:
             # A key that merely starts with an emitted option's name.
             ("sink", "csv", "headers_token"),
             ("source", "azure_blob", "sas_token"),
+            ("transform", "blob_fetch", "allowed_content_types.api_key"),
         ],
     )
     def test_control_rules_off_emitted_options_still_load(self, component_type: str, plugin: str, option_key: str) -> None:
@@ -229,4 +232,35 @@ class TestSecretWiringRuleOnEmittedOption:
 
         assert [(r.secret, r.component_type, r.plugin, r.option_key) for r in settings.secret_wiring_allowlist] == [
             ("WIRED_KEY", "source", "csv", "api_key")
+        ]
+
+    @pytest.mark.parametrize("option_key", ["content_type_field", "content_type_field.api_key"])
+    def test_output_naming_rule_stops_settings_load(self, monkeypatch: pytest.MonkeyPatch, option_key: str) -> None:
+        from elspeth.web.config import settings_from_env
+
+        for name, value in _REQUIRED_WEB_ENV.items():
+            monkeypatch.setenv(name, value)
+        rule = {"secret": "WIRED_KEY", "component_type": "transform", "plugin": "blob_fetch", "option_key": option_key}
+        monkeypatch.setenv("ELSPETH_WEB__SECRET_WIRING_ALLOWLIST", json.dumps([rule]))
+
+        with pytest.raises(ValidationError) as exc_info:
+            settings_from_env()
+
+        errors = exc_info.value.errors(include_input=False)
+        assert [error["loc"] for error in errors] == [("secret_wiring_allowlist", 0)]
+        assert f"secret 'WIRED_KEY', transform plugin 'blob_fetch', option_key '{option_key}'" in errors[0]["msg"]
+        assert "is inside option 'content_type_field', whose value is written to output" in errors[0]["msg"]
+
+    def test_non_output_option_rule_loads_from_settings(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.web.config import settings_from_env
+
+        for name, value in _REQUIRED_WEB_ENV.items():
+            monkeypatch.setenv(name, value)
+        rule = {"secret": "WIRED_KEY", "component_type": "transform", "plugin": "blob_fetch", "option_key": "url"}
+        monkeypatch.setenv("ELSPETH_WEB__SECRET_WIRING_ALLOWLIST", json.dumps([rule]))
+
+        settings = settings_from_env()
+
+        assert [(r.secret, r.component_type, r.plugin, r.option_key) for r in settings.secret_wiring_allowlist] == [
+            ("WIRED_KEY", "transform", "blob_fetch", "url")
         ]

@@ -1,15 +1,18 @@
-"""Whole-tree gate: no option declared ``EmittedToOutput`` admits a secret reference.
+"""Whole-tree gate: options declared as output-reaching refuse secret references.
 
 Walks every plugin in the live registry, takes every option its config model
 declares ``EmittedToOutput`` (top-level and inside nested config models, on the
 bare model and on every discriminated variant), and plants a secret reference
 under a credential-shaped key inside that option. Both secret-placement callers
 must refuse it: the validation phase, under an exact wiring rule so placement is
-the only control that can refuse, and the composer tools.
+the only control that can refuse, and the composer tools. Every transform option
+named in ``output_naming_config_keys`` gets the same probes, plus a reference
+placed directly at the option.
 
 The declarations are found here by walking the config models' own field
-annotations, independently of the traversal production uses, so an option the
-production traversal cannot reach fails this gate instead of passing silently.
+annotations and reading each transform class's ``output_naming_config_keys``,
+independently of the traversal and helper production uses, so an option
+production cannot reach fails this gate instead of passing silently.
 Nothing here names a plugin or an option except the positive controls.
 """
 
@@ -25,7 +28,7 @@ from pydantic import BaseModel
 from elspeth.contracts.emitted_option import EmittedToOutput
 from elspeth.contracts.secrets import ResolvedSecret, SecretInventoryItem, SecretScope
 from elspeth.core.secrets import collect_secret_ref_marker_sites
-from elspeth.plugins.infrastructure.base import declares_discriminated_config_variants
+from elspeth.plugins.infrastructure.base import BaseTransform, declares_discriminated_config_variants
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tools._common import _secret_ref_placement_error
@@ -131,6 +134,15 @@ def _probes(plant: Callable[[], object]) -> list[tuple[str, str, str, dict[str, 
     return [(kind, name, path, options) for (kind, name, path), options in sorted(probes.items())]
 
 
+def _output_naming_probes(plant: Callable[[], object]) -> list[tuple[str, str, dict[str, object]]]:
+    """Read each transform class declaration directly from the live registry."""
+    probes: list[tuple[str, str, dict[str, object]]] = []
+    for plugin_class in get_shared_plugin_manager().get_transforms():
+        for option_name in sorted(cast(type[BaseTransform], plugin_class).output_naming_config_keys):
+            probes.append((plugin_class.name, option_name, {option_name: plant()}))
+    return probes
+
+
 def _state(kind: str, plugin: str, options: dict[str, object]) -> CompositionState:
     if kind == "source":
         source = SourceSpec(plugin=plugin, on_success="primary", options=options, on_validation_failure="discard")
@@ -197,6 +209,57 @@ def _validation_refusals(kind: str, plugin: str, options: dict[str, object]) -> 
 
 _NESTED = _probes(_nested_marker)
 _DIRECT = _probes(_marker)
+_OUTPUT_NAMING_NESTED = _output_naming_probes(_nested_marker)
+_OUTPUT_NAMING_DIRECT = _output_naming_probes(_marker)
+
+
+def test_positive_control_the_walk_finds_a_known_output_naming_option() -> None:
+    found = {(plugin, option_name) for plugin, option_name, _options in _OUTPUT_NAMING_NESTED}
+    assert ("blob_fetch", "content_type_field") in found
+
+
+@pytest.mark.parametrize(
+    ("plugin", "option_name", "options"), _OUTPUT_NAMING_NESTED, ids=[f"{p}:{n}" for p, n, _o in _OUTPUT_NAMING_NESTED]
+)
+def test_validation_refuses_a_secret_nested_in_every_output_naming_option(
+    plugin: str, option_name: str, options: dict[str, object]
+) -> None:
+    refusals = _validation_refusals("transform", plugin, options)
+    assert any("written to output" in message for message in refusals), (
+        f"transform/{plugin} output-naming option {option_name!r}: nested reference was not refused: {refusals}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("plugin", "option_name", "options"), _OUTPUT_NAMING_NESTED, ids=[f"{p}:{n}" for p, n, _o in _OUTPUT_NAMING_NESTED]
+)
+def test_composer_refuses_a_secret_nested_in_every_output_naming_option(plugin: str, option_name: str, options: dict[str, object]) -> None:
+    error = _secret_ref_placement_error("transform", plugin, options)
+    assert error is not None and "written to output" in error, (
+        f"transform/{plugin} output-naming option {option_name!r}: nested reference was not refused: {error!r}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("plugin", "option_name", "options"), _OUTPUT_NAMING_DIRECT, ids=[f"{p}:{n}" for p, n, _o in _OUTPUT_NAMING_DIRECT]
+)
+def test_validation_refuses_a_secret_directly_at_every_output_naming_option(
+    plugin: str, option_name: str, options: dict[str, object]
+) -> None:
+    assert _validation_refusals("transform", plugin, options), (
+        f"transform/{plugin} output-naming option {option_name!r}: direct reference was not refused"
+    )
+
+
+@pytest.mark.parametrize(
+    ("plugin", "option_name", "options"), _OUTPUT_NAMING_DIRECT, ids=[f"{p}:{n}" for p, n, _o in _OUTPUT_NAMING_DIRECT]
+)
+def test_composer_refuses_a_secret_directly_at_every_output_naming_option(
+    plugin: str, option_name: str, options: dict[str, object]
+) -> None:
+    assert _secret_ref_placement_error("transform", plugin, options) is not None, (
+        f"transform/{plugin} output-naming option {option_name!r}: direct reference was not refused"
+    )
 
 
 def test_positive_controls_the_walk_finds_known_and_nested_declarations() -> None:

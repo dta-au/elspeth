@@ -305,17 +305,17 @@ def collect_disallowed_secret_ref_markers(
     ]
     # Each emitted option's value is walked by the same site walker. A site
     # whose own key is not credential-shaped is already refused above under
-    # the whole-options walk, and a site at the option itself is keyed by the
-    # option's name there, so only the sites the key rule admitted are added.
+    # the whole-options walk. Include a site at the option itself when the key
+    # rule admitted its option name.
     for emitted_path, emitted_value, reason in emitted_option_values:
         violations.extend(
             SecretRefPlacementViolation(
-                field_path=f"{emitted_path}.{site.field_path}",
+                field_path=f"{emitted_path}.{site.field_path}" if site.field_name else emitted_path,
                 secret_name=site.secret_name,
                 emitted_reason=reason,
             )
             for site in collect_secret_ref_marker_sites(emitted_value, env_ref_names)
-            if site.field_name and _field_allows_secret_ref(site.field_name, allowed_exact)
+            if _field_allows_secret_ref(site.field_name or emitted_path.rsplit(".", 1)[-1], allowed_exact)
         )
     return violations
 
