@@ -304,7 +304,7 @@ def test_composer_refuses_a_secret_nested_in_every_emitted_option(kind: str, plu
 
 @pytest.mark.parametrize(("kind", "plugin", "path", "options"), _DIRECT, ids=[f"{k}/{n}:{p}" for k, n, p, _o in _DIRECT])
 def test_a_secret_placed_directly_at_every_emitted_option_is_refused(kind: str, plugin: str, path: str, options: dict[str, object]) -> None:
-    """A marker at the option itself is refused by its key, so no emitted option may have a credential-shaped name."""
+    """A marker at the option itself is refused, by its key or by the option's declaration."""
     assert _validation_refusals(kind, plugin, options), f"{kind}/{plugin} option {path!r}: a secret placed at it passed validation"
     assert _secret_ref_placement_error(cast(Any, kind), plugin, options) is not None, (
         f"{kind}/{plugin} option {path!r}: a secret placed at it passed composer placement"

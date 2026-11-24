@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
-from typing import TYPE_CHECKING, cast
+from collections.abc import Collection
+from typing import TYPE_CHECKING
 
 from pydantic import BaseModel
 
-from elspeth.contracts.emitted_option import emitted_option_fields, emitted_option_values
+from elspeth.contracts.emitted_option import EmittedOptionValue, emitted_option_entries, emitted_option_fields
 from elspeth.core.secrets import SECRET_FIELD_NAMES, SECRET_FIELD_SUFFIXES, STRUCTURAL_FIELD_EXEMPTIONS
 
 if TYPE_CHECKING:
@@ -45,30 +45,26 @@ def emitted_option_values_for_secret_placement(
     component_type: str,
     plugin_name: str,
     options: object,
-) -> tuple[tuple[str, object, str], ...]:
+) -> tuple[EmittedOptionValue, ...]:
     """Return the emitted option values in ``options`` that may not hold a secret reference.
 
     The values come from the plugin config model's ``EmittedToOutput``
-    declarations through :func:`emitted_option_values`, the same authority the
-    settings loader's pre-expansion guard uses. Declarations that guard only
-    against environment expansion are included, because resolving a secret
-    reference writes its value in the same way expansion does.
+    declarations through :func:`emitted_option_entries`, the same authority the
+    settings loader's pre-expansion guard uses, and, for a transform, from its
+    ``output_naming_config_keys``. Declarations that guard only against
+    environment expansion are included, because resolving a secret reference
+    writes its value in the same way expansion does.
 
     An unregistered plugin name yields nothing here; naming a plugin that does
     not exist is reported by plugin validation.
     """
-    from elspeth.plugins.infrastructure.output_naming import output_naming_option_fields
-
-    values = tuple(emitted_option_values(_registered_config_model(component_type, plugin_name), options, for_env_expansion=True))
-    if component_type != "transform" or not isinstance(options, Mapping):
-        return values
-    plugin_class = _registered_transform_class(plugin_name)
-    if plugin_class is None:
-        return values
-    return values + tuple(
-        (option_name, options[option_name], reason)
-        for option_name, reason in output_naming_option_fields(plugin_class).items()
-        if option_name in options
+    return tuple(
+        emitted_option_entries(
+            _registered_config_model(component_type, plugin_name),
+            options,
+            for_env_expansion=True,
+            top_level_declarations=_output_naming_declarations(component_type, plugin_name),
+        )
     )
 
 
@@ -79,25 +75,28 @@ def emitted_option_names_for_secret_placement(component_type: str, plugin_name: 
     :func:`emitted_option_values_for_secret_placement`, for callers that have an
     option path but no option values, such as secret wiring rules in settings.
     """
+    declared = emitted_option_fields(_registered_config_model(component_type, plugin_name), for_env_expansion=True)
+    # An option declared both ways keeps its EmittedToOutput reason.
+    return {**_output_naming_declarations(component_type, plugin_name), **declared}
+
+
+def _output_naming_declarations(component_type: str, plugin_name: str) -> dict[str, str]:
+    """Return ``{option_name: reason}`` for a registered transform's output-naming options."""
+    if component_type != "transform":
+        return {}
+    plugin_class = _registered_transform_class(plugin_name)
+    if plugin_class is None:
+        return {}
     from elspeth.plugins.infrastructure.output_naming import output_naming_option_fields
 
-    declared = emitted_option_fields(_registered_config_model(component_type, plugin_name), for_env_expansion=True)
-    if component_type == "transform":
-        plugin_class = _registered_transform_class(plugin_name)
-        if plugin_class is not None:
-            for option_name, reason in output_naming_option_fields(plugin_class).items():
-                declared.setdefault(option_name, reason)
-    return declared
+    return output_naming_option_fields(plugin_class)
 
 
 def _registered_transform_class(plugin_name: str) -> type[BaseTransform] | None:
     """Return a transform class by name from the live registry, if registered."""
-    from elspeth.plugins.infrastructure.base import BaseTransform
-    from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
+    from elspeth.plugins.infrastructure.manager import registered_transform_classes
 
-    for plugin_class in cast("list[type[object]]", get_shared_plugin_manager().get_transforms()):
-        if not issubclass(plugin_class, BaseTransform):
-            raise TypeError(f"registered transform class {plugin_class.__name__} must inherit BaseTransform")
+    for plugin_class in registered_transform_classes():
         if plugin_class.name == plugin_name:
             return plugin_class
     return None

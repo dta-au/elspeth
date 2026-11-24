@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
-import pytest
+from typing import Annotated
 
+import pytest
+from pydantic import BaseModel, ConfigDict, Field
+
+from elspeth.contracts.emitted_option import EmittedOptionValue, EmittedToOutput, emitted_option_entries
 from elspeth.contracts.secrets import ResolvedSecret, ScopedSecretResolverContract, SecretInventoryItem, SecretScope
 from elspeth.core.secrets import (
     SECRET_REF_VALIDATION_PLACEHOLDER,
@@ -34,13 +38,66 @@ def test_secret_ref_is_allowed_in_aws_access_key_id() -> None:
 
 def test_secret_ref_at_emitted_option_with_credential_name_is_refused_once() -> None:
     marker = {"secret_ref": "AWS_ACCESS_KEY_ID"}
-    violations = collect_disallowed_secret_ref_markers(
-        {"api_key": marker},
-        emitted_option_values=(("api_key", marker, "this value is written to output"),),
-    )
+    entry = EmittedOptionValue(path="api_key", authored_key="api_key", value=marker, reason="this value is written to output")
+    violations = collect_disallowed_secret_ref_markers({"api_key": marker}, emitted_option_values=(entry,))
     assert [(item.field_path, item.secret_name, item.emitted_reason) for item in violations] == [
         ("api_key", "AWS_ACCESS_KEY_ID", "this value is written to output")
     ]
+
+
+_EMITTED_REASON = "this value is written to output"
+
+
+class _AliasedEmitted(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    secret_key: Annotated[str, EmittedToOutput(_EMITTED_REASON)] = Field(alias="label")
+
+
+class _DottedAliasEmitted(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    label: Annotated[str, EmittedToOutput(_EMITTED_REASON)] = Field(alias="out.data_key")
+
+
+class _LabelA(BaseModel):
+    kind: str = "a"
+    label: Annotated[dict[str, object], EmittedToOutput(_EMITTED_REASON)]
+
+
+class _LabelB(BaseModel):
+    kind: str = "b"
+    label: Annotated[dict[str, object], EmittedToOutput(_EMITTED_REASON)]
+
+
+class _UnionEmitted(BaseModel):
+    x: _LabelA | _LabelB
+
+
+def _placement(model: type[BaseModel], options: dict[str, object]) -> list[tuple[str, str, str | None]]:
+    entries = tuple(emitted_option_entries(model, options))
+    violations = collect_disallowed_secret_ref_markers(options, emitted_option_values=entries)
+    return [(item.field_path, item.secret_name, item.emitted_reason) for item in violations]
+
+
+def test_aliased_emitted_option_written_by_its_field_name_is_refused() -> None:
+    options: dict[str, object] = {"secret_key": {"secret_ref": "K"}}
+    assert _placement(_AliasedEmitted, options) == [("label", "K", _EMITTED_REASON)]
+
+
+def test_control_aliased_emitted_option_written_by_its_alias_keeps_the_key_refusal() -> None:
+    options: dict[str, object] = {"label": {"secret_ref": "K"}}
+    assert _placement(_AliasedEmitted, options) == [("label", "K", None)]
+
+
+def test_emitted_option_with_a_dotted_alias_is_refused() -> None:
+    options: dict[str, object] = {"out.data_key": {"secret_ref": "K"}}
+    assert _placement(_DottedAliasEmitted, options) == [("out.data_key", "K", _EMITTED_REASON)]
+
+
+def test_emitted_option_declared_in_two_union_members_is_refused_once() -> None:
+    options: dict[str, object] = {"x": {"label": {"api_key": {"secret_ref": "K"}}}}
+    assert _placement(_UnionEmitted, options) == [("x.label.api_key", "K", _EMITTED_REASON)]
 
 
 class FakeResolver:

@@ -77,7 +77,7 @@ import re
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from types import UnionType
-from typing import Union, get_args, get_origin
+from typing import NamedTuple, Union, get_args, get_origin
 
 from pydantic import BaseModel
 
@@ -148,6 +148,21 @@ def emitted_option_fields(model: type[BaseModel] | None, *, for_env_expansion: b
     return declared
 
 
+class EmittedOptionValue(NamedTuple):
+    """One declared emitted option found in raw or validated config.
+
+    ``path`` is the display path: each segment is the field's alias, or its
+    name when it has none. ``authored_key`` is the key the value was found
+    under in that mapping, which differs from the last path segment when an
+    aliased field is written by its own name.
+    """
+
+    path: str
+    authored_key: str
+    value: object
+    reason: str
+
+
 def emitted_option_values(
     model: type[BaseModel] | None,
     value: object,
@@ -155,6 +170,19 @@ def emitted_option_values(
     nested_only: bool = False,
     for_env_expansion: bool = False,
 ) -> Iterator[tuple[str, object, str]]:
+    """Yield ``(path, value, reason)`` for each entry of :func:`emitted_option_entries`."""
+    for entry in emitted_option_entries(model, value, nested_only=nested_only, for_env_expansion=for_env_expansion):
+        yield entry.path, entry.value, entry.reason
+
+
+def emitted_option_entries(
+    model: type[BaseModel] | None,
+    value: object,
+    *,
+    nested_only: bool = False,
+    for_env_expansion: bool = False,
+    top_level_declarations: Mapping[str, str] | None = None,
+) -> Iterator[EmittedOptionValue]:
     """Yield declared emitted values and their paths in raw or validated config.
 
     Traverse only typed model/list/mapping fields, never arbitrary option data.
@@ -166,14 +194,32 @@ def emitted_option_values(
     traversal does not validate a model or expand any environment references.
     ``for_env_expansion`` includes pre-expansion-only declarations; the default
     yields only fields whose literals are also forbidden during validation.
+
+    ``top_level_declarations`` maps further top-level option names to their
+    reasons, for declarations held outside the config model (a transform's
+    ``output_naming_config_keys``). An option the model already declares keeps
+    the model's reason.
     """
     if model is not None:
-        yield from _model_emitted_values(model, value, "", nested_only=nested_only, for_env_expansion=for_env_expansion)
+        yield from _model_emitted_values(
+            model,
+            value,
+            "",
+            nested_only=nested_only,
+            for_env_expansion=for_env_expansion,
+            top_level_declarations=top_level_declarations,
+        )
 
 
 def _model_emitted_values(
-    model: type[BaseModel], value: object, prefix: str, *, nested_only: bool, for_env_expansion: bool
-) -> Iterator[tuple[str, object, str]]:
+    model: type[BaseModel],
+    value: object,
+    prefix: str,
+    *,
+    nested_only: bool,
+    for_env_expansion: bool,
+    top_level_declarations: Mapping[str, str] | None = None,
+) -> Iterator[EmittedOptionValue]:
     if isinstance(value, BaseModel):
         owned = True
         values = dict(value)
@@ -184,6 +230,10 @@ def _model_emitted_values(
         return
 
     declared = emitted_option_fields(model, for_env_expansion=for_env_expansion)
+    if top_level_declarations is not None and not prefix and not nested_only:
+        for option_name, reason in top_level_declarations.items():
+            if option_name in values and option_name not in declared:
+                yield EmittedOptionValue(path=option_name, authored_key=option_name, value=values[option_name], reason=reason)
     for name, field in model.model_fields.items():
         # Validated models iterate by field name; raw authors may use aliases.
         key = name if owned else field.alias or name
@@ -196,13 +246,11 @@ def _model_emitted_values(
         path = f"{prefix}.{display_name}" if prefix else display_name
         item = values[key]
         if name in declared and (prefix or not nested_only):
-            yield path, item, declared[name]
+            yield EmittedOptionValue(path=path, authored_key=key, value=item, reason=declared[name])
         yield from _annotation_emitted_values(field.annotation, item, path, for_env_expansion=for_env_expansion)
 
 
-def _annotation_emitted_values(
-    annotation: object, value: object, path: str, *, for_env_expansion: bool
-) -> Iterator[tuple[str, object, str]]:
+def _annotation_emitted_values(annotation: object, value: object, path: str, *, for_env_expansion: bool) -> Iterator[EmittedOptionValue]:
     if isinstance(annotation, type) and issubclass(annotation, BaseModel):
         yield from _model_emitted_values(annotation, value, path, nested_only=False, for_env_expansion=for_env_expansion)
         return
