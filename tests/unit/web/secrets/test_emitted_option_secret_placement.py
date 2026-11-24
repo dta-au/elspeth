@@ -217,13 +217,22 @@ def test_marker_directly_at_an_emitted_option_keeps_the_existing_refusal_text() 
     assert "written to output" not in error
 
 
-def test_model_declared_refusals_precede_output_naming_refusals() -> None:
+@pytest.mark.parametrize(
+    ("plugin", "declared_option", "naming_option"),
+    [
+        ("blob_csv_expand", "columns", "row_index_field"),
+        # The naming option sorts first by name, so only the rule puts the declared option first.
+        ("web_scrape", "text_separator", "content_field"),
+    ],
+)
+def test_model_declared_refusals_precede_output_naming_refusals(plugin: str, declared_option: str, naming_option: str) -> None:
     """A transform's config-model declarations are reported before its output-naming options, whatever the authored order."""
-    options = {"row_index_field": {"api_key": _MARKER}, "columns": {"api_key": _MARKER}}
+    options = {naming_option: {"api_key": _MARKER}, declared_option: {"api_key": _MARKER}}
 
-    error = _secret_ref_placement_error("transform", "blob_csv_expand", options)
+    error = _secret_ref_placement_error("transform", plugin, options)
 
     assert error is not None
-    assert "columns.api_key" in error
-    assert "row_index_field.api_key" in error
-    assert error.index("columns.api_key") < error.index("row_index_field.api_key"), error
+    declared_path, naming_path = f"{declared_option}.api_key", f"{naming_option}.api_key"
+    assert declared_path in error
+    assert naming_path in error
+    assert error.index(declared_path) < error.index(naming_path), error

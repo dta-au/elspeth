@@ -114,9 +114,20 @@ def test_emitted_option_declared_in_two_union_members_is_refused_once() -> None:
 _NAMING_REASON = "this option names a field the plugin writes"
 
 
-class _DeclaresOne(BaseModel):
-    declared: Annotated[str, EmittedToOutput(_EMITTED_REASON)]
-    naming: str
+class _NamingFirst(BaseModel):
+    """The naming option precedes the declared one in field order and by name, so only the rule orders them."""
+
+    a_naming: str
+    z_declared: Annotated[str, EmittedToOutput(_EMITTED_REASON)]
+
+
+class _InnerEmitted(BaseModel):
+    label: Annotated[str, EmittedToOutput(_EMITTED_REASON)]
+
+
+class _NamingThenNested(BaseModel):
+    a_naming: str
+    z_inner: _InnerEmitted
 
 
 def _entries(model: type[BaseModel] | None, value: object, declarations: dict[str, str] | None) -> list[tuple[str, str, object, str]]:
@@ -128,11 +139,24 @@ def _entries(model: type[BaseModel] | None, value: object, declarations: dict[st
 
 
 def test_top_level_declarations_follow_the_model_entries() -> None:
-    options: dict[str, object] = {"naming": "n", "declared": "d"}
-    assert _entries(_DeclaresOne, options, {"naming": _NAMING_REASON}) == [
-        ("declared", "declared", "d", _EMITTED_REASON),
-        ("naming", "naming", "n", _NAMING_REASON),
+    options: dict[str, object] = {"a_naming": "n", "z_declared": "d"}
+    assert _entries(_NamingFirst, options, {"a_naming": _NAMING_REASON}) == [
+        ("z_declared", "z_declared", "d", _EMITTED_REASON),
+        ("a_naming", "a_naming", "n", _NAMING_REASON),
     ]
+
+
+def test_top_level_declarations_follow_nested_model_entries() -> None:
+    options: dict[str, object] = {"a_naming": "n", "z_inner": {"label": "l"}}
+    assert _entries(_NamingThenNested, options, {"a_naming": _NAMING_REASON}) == [
+        ("z_inner.label", "label", "l", _EMITTED_REASON),
+        ("a_naming", "a_naming", "n", _NAMING_REASON),
+    ]
+
+
+def test_a_top_level_declaration_the_model_already_declares_keeps_the_model_reason() -> None:
+    options: dict[str, object] = {"z_declared": "d"}
+    assert _entries(_NamingFirst, options, {"z_declared": _NAMING_REASON}) == [("z_declared", "z_declared", "d", _EMITTED_REASON)]
 
 
 def test_top_level_declarations_apply_without_a_config_model() -> None:
