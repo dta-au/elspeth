@@ -188,10 +188,17 @@ class SecretInventoryItem:
 
 @dataclass(frozen=True, slots=True)
 class SecretRefPlacementViolation:
-    """A deferred secret marker appeared outside a credential-bearing field."""
+    """A deferred secret marker appeared outside a credential-bearing field.
+
+    ``emitted_reason`` is set when the marker sits inside a plugin option whose
+    value is written to output (an ``EmittedToOutput`` declaration). It carries
+    that declaration's reason, so the refusal can say why the field is not a
+    credential field even though its own key looks like one.
+    """
 
     field_path: str
     secret_name: str
+    emitted_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -10,12 +10,16 @@ no rule, no wiring, whatever the scope.
 
 from __future__ import annotations
 
+import json
+
 import pytest
+from pydantic import ValidationError
 
 from elspeth.web.secrets.wiring_policy import (
     EMPTY_SECRET_WIRING_POLICY,
     SecretWiringPolicy,
     SecretWiringRule,
+    SecretWiringRuleSettings,
     secret_wiring_authorization_error,
 )
 
@@ -137,3 +141,92 @@ class TestSecretWiringPolicyAuthority:
     def test_rules_are_frozen(self) -> None:
         with pytest.raises((AttributeError, TypeError)):
             _RULE.secret = "OTHER"  # type: ignore[misc]
+
+
+_REQUIRED_WEB_ENV = {
+    "ELSPETH_WEB__COMPOSER_MAX_COMPOSITION_TURNS": "15",
+    "ELSPETH_WEB__COMPOSER_CONTEXT_MAX_PROMPT_TOKENS": "200000",
+    "ELSPETH_WEB__COMPOSER_MAX_DISCOVERY_TURNS": "10",
+    "ELSPETH_WEB__COMPOSER_TIMEOUT_SECONDS": "85.0",
+    "ELSPETH_WEB__COMPOSER_RATE_LIMIT_PER_MINUTE": "10",
+    "ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY": "0" * 64,
+}
+
+
+class TestSecretWiringRuleOnEmittedOption:
+    """Settings load refuses a rule whose destination is inside an option written to output."""
+
+    @pytest.mark.parametrize(
+        ("component_type", "plugin", "option_key", "option_name"),
+        [
+            ("source", "csv", "field_mapping.api_key", "field_mapping"),
+            ("source", "csv", "field_mapping", "field_mapping"),
+            ("sink", "csv", "headers.api_key", "headers"),
+            ("transform", "field_mapper", "mapping.api_key", "mapping"),
+        ],
+    )
+    def test_rule_inside_an_emitted_option_is_refused(self, component_type: str, plugin: str, option_key: str, option_name: str) -> None:
+        with pytest.raises(ValidationError) as exc_info:
+            SecretWiringRuleSettings(secret="WIRED_KEY", component_type=component_type, plugin=plugin, option_key=option_key)
+
+        message = str(exc_info.value)
+        assert f"secret 'WIRED_KEY', {component_type} plugin '{plugin}', option_key '{option_key}'" in message
+        assert f"is inside option '{option_name}', whose value is written to output" in message
+
+    @pytest.mark.parametrize(
+        ("component_type", "plugin", "option_key"),
+        [
+            ("source", "csv", "api_key"),
+            # The same option name on a plugin kind that does not emit it.
+            ("sink", "csv", "field_mapping.api_key"),
+            # A key that merely starts with an emitted option's name.
+            ("sink", "csv", "headers_token"),
+            ("source", "azure_blob", "sas_token"),
+        ],
+    )
+    def test_control_rules_off_emitted_options_still_load(self, component_type: str, plugin: str, option_key: str) -> None:
+        rule = SecretWiringRuleSettings(secret="WIRED_KEY", component_type=component_type, plugin=plugin, option_key=option_key)
+        assert rule.option_key == option_key
+
+    def test_existing_rule_on_an_emitted_option_stops_settings_load_naming_the_rule(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Upgrade behaviour: a deployment already holding such a rule does not load its settings.
+
+        The whole settings load fails, as for any other invalid wiring rule, and
+        the error names the offending rule by position and by its secret,
+        component, plugin and option_key. No rule is silently dropped.
+        """
+        from elspeth.web.config import settings_from_env
+
+        for name, value in _REQUIRED_WEB_ENV.items():
+            monkeypatch.setenv(name, value)
+        rules = [
+            {"secret": "WIRED_KEY", "component_type": "source", "plugin": "csv", "option_key": "api_key"},
+            {"secret": "WIRED_KEY", "component_type": "sink", "plugin": "csv", "option_key": "headers.api_key"},
+        ]
+        monkeypatch.setenv("ELSPETH_WEB__SECRET_WIRING_ALLOWLIST", json.dumps(rules))
+
+        with pytest.raises(ValidationError) as exc_info:
+            settings_from_env()
+
+        errors = exc_info.value.errors(include_input=False)
+        assert [error["loc"] for error in errors] == [("secret_wiring_allowlist", 1)]
+        assert errors[0]["msg"] == (
+            "Value error, secret_wiring_allowlist rule (secret 'WIRED_KEY', sink plugin 'csv', option_key "
+            "'headers.api_key') is inside option 'headers', whose value is written to output (a sink writes "
+            "these names as the artifact's header row, so the value reaches the output bytes). A secret cannot "
+            "be wired there; remove this rule."
+        )
+
+    def test_control_existing_rules_off_emitted_options_load_from_settings(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.web.config import settings_from_env
+
+        for name, value in _REQUIRED_WEB_ENV.items():
+            monkeypatch.setenv(name, value)
+        rules = [{"secret": "WIRED_KEY", "component_type": "source", "plugin": "csv", "option_key": "api_key"}]
+        monkeypatch.setenv("ELSPETH_WEB__SECRET_WIRING_ALLOWLIST", json.dumps(rules))
+
+        settings = settings_from_env()
+
+        assert [(r.secret, r.component_type, r.plugin, r.option_key) for r in settings.secret_wiring_allowlist] == [
+            ("WIRED_KEY", "source", "csv", "api_key")
+        ]

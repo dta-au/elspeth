@@ -29,7 +29,7 @@ def test_literal_aws_access_key_id_is_rejected_as_credential() -> None:
 
 def test_secret_ref_is_allowed_in_aws_access_key_id() -> None:
     options = {"aws_access_key_id": {"secret_ref": "AWS_ACCESS_KEY_ID"}}
-    assert collect_disallowed_secret_ref_markers(options) == []
+    assert collect_disallowed_secret_ref_markers(options, emitted_option_values=()) == []
 
 
 class FakeResolver:
