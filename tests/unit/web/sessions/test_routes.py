@@ -970,6 +970,7 @@ def _make_app(
     empty_secret_service.list_refs.return_value = []
     empty_secret_service.has_ref.return_value = False
     empty_secret_service.resolve.return_value = None
+    empty_secret_service.has_ref_scoped.return_value = False
     empty_secret_service.resolve_scoped.return_value = None
     app.state.scoped_secret_resolver = ScopedSecretResolver(
         empty_secret_service,

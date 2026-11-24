@@ -37,8 +37,13 @@ from elspeth.web.execution._validation_model import (
 from elspeth.web.execution.schemas import SemanticEdgeContractResponse, ValidationError
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, PROMPT_TEMPLATE_PARTS_KEY
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
-from elspeth.web.secrets.service import ScopedSecretResolver
+from elspeth.web.secrets.server_store import ServerSecretStore
+from elspeth.web.secrets.service import ScopedSecretResolver, WebSecretService
+from elspeth.web.secrets.user_store import UserSecretStore
 from elspeth.web.secrets.wiring_policy import SecretWiringComponentType, SecretWiringPolicy, SecretWiringRule
+from elspeth.web.sessions.engine import create_session_engine
+from elspeth.web.sessions.schema import initialize_session_schema
+from tests.fixtures.identities import ensure_test_identity
 
 
 def _authorizing_policy(secret: str, component_type: str, plugin: str, option_key: str) -> SecretWiringPolicy:
@@ -192,6 +197,9 @@ class _OwnedScopedSecretService(ScopedSecretResolver):
     def resolve(self, user_id: str, name: str) -> ResolvedSecret | None:
         return self.resolve_scoped(user_id, name, "server")
 
+    def has_ref_scoped(self, user_id: str, name: str, scope: SecretScope) -> bool:
+        return name in self.available
+
     def resolve_scoped(self, user_id: str, name: str, scope: str) -> ResolvedSecret | None:
         if name not in self.available:
             return None
@@ -201,7 +209,7 @@ class _OwnedScopedSecretService(ScopedSecretResolver):
 def test_scoped_secret_marker_rejects_miswired_owned_resolver_loudly() -> None:
     state = _state(source=_source({"api_key": {"secret_ref": "API_KEY", "secret_scope": "server"}}))
 
-    with pytest.raises(TypeError, match="resolve_scoped"):
+    with pytest.raises(TypeError, match="has_ref_scoped"):
         validate_secret_evidence(
             _policy(state),
             secret_service=_SecretService(frozenset({"API_KEY"})),
@@ -700,6 +708,93 @@ def test_secret_phase_preserves_missing_reference_failure() -> None:
     assert result.failed_check.name == "secret_refs"
     assert result.failed_check.outcome_code == "secret_refs.unresolved"
     assert result.errors[0].error_code == "missing_secret_ref"
+
+
+class _CallRecordingScopedResolver(ScopedSecretResolver):
+    """The production resolver over real stores, recording which methods validation calls."""
+
+    def __init__(self, service: WebSecretService) -> None:
+        super().__init__(service, auth_provider_type="local")
+        self.value_calls: list[tuple[str, str]] = []
+        self.scoped_existence_calls: list[tuple[str, SecretScope]] = []
+
+    def resolve(self, user_id: str, name: str) -> ResolvedSecret | None:
+        self.value_calls.append(("resolve", name))
+        return super().resolve(user_id, name)
+
+    def resolve_scoped(self, user_id: str, name: str, scope: SecretScope) -> ResolvedSecret | None:
+        self.value_calls.append(("resolve_scoped", name))
+        return super().resolve_scoped(user_id, name, scope)
+
+    def has_ref_scoped(self, user_id: str, name: str, scope: SecretScope) -> bool:
+        self.scoped_existence_calls.append((name, scope))
+        return super().has_ref_scoped(user_id, name, scope)
+
+
+@pytest.fixture()
+def recording_scoped_resolver(monkeypatch: pytest.MonkeyPatch) -> _CallRecordingScopedResolver:
+    """``USER_KEY`` is held only in alice's user store, ``SERVER_KEY`` only in the server store."""
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "scoped-existence-fingerprint-key")
+    monkeypatch.setenv("SERVER_KEY", "server-held-value")
+    engine = create_session_engine("sqlite:///:memory:")
+    initialize_session_schema(engine)
+    with engine.begin() as conn:
+        ensure_test_identity(conn, identity_id="alice")
+    user_store = UserSecretStore(engine=engine, master_key="scoped-existence-master-key")
+    user_store.set_secret("USER_KEY", value="user-held-value", user_id="alice", auth_provider_type="local")
+    service = WebSecretService(user_store=user_store, server_store=ServerSecretStore(("SERVER_KEY",)))
+    return _CallRecordingScopedResolver(service)
+
+
+@pytest.mark.parametrize(("name", "scope"), [("USER_KEY", "user"), ("SERVER_KEY", "server")])
+def test_scoped_secret_existence_is_answered_from_store_metadata(
+    recording_scoped_resolver: _CallRecordingScopedResolver, name: str, scope: SecretScope
+) -> None:
+    state = _state(source=_source({"api_key": {"secret_ref": name, "secret_scope": scope}}))
+
+    result = validate_secret_evidence(
+        _policy(state),
+        secret_service=recording_scoped_resolver,
+        user_id="alice",
+        secret_wiring_policy=_authorizing_policy(name, "source", "csv", "api_key"),
+    )
+
+    assert isinstance(result, PhaseReport)
+    assert result.artifact.all_secret_refs == ((name, scope),)
+    assert recording_scoped_resolver.value_calls == []
+    assert recording_scoped_resolver.scoped_existence_calls == [(name, scope)]
+
+
+@pytest.mark.parametrize(
+    ("name", "scope"),
+    [
+        ("ABSENT_KEY", "user"),
+        ("ABSENT_KEY", "server"),
+        # Held only in the other store: a scoped marker never falls back.
+        ("SERVER_KEY", "user"),
+        ("USER_KEY", "server"),
+    ],
+)
+def test_missing_scoped_secret_is_refused_by_name(
+    recording_scoped_resolver: _CallRecordingScopedResolver, name: str, scope: SecretScope
+) -> None:
+    state = _state(source=_source({"api_key": {"secret_ref": name, "secret_scope": scope}}))
+
+    result = validate_secret_evidence(
+        _policy(state),
+        secret_service=recording_scoped_resolver,
+        user_id="alice",
+        secret_wiring_policy=_authorizing_policy(name, "source", "csv", "api_key"),
+    )
+
+    assert isinstance(result, PhaseFailure)
+    assert result.failed_check.name == "secret_refs"
+    assert result.failed_check.outcome_code == "secret_refs.unresolved"
+    assert [(error.error_code, error.message) for error in result.errors] == [
+        ("missing_secret_ref", f"Cannot resolve secret references: {name}")
+    ]
+    assert recording_scoped_resolver.value_calls == []
+    assert recording_scoped_resolver.scoped_existence_calls == [(name, scope)]
 
 
 def test_semantic_phase_returns_serialized_evidence_on_failure() -> None:

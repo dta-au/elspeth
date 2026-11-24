@@ -741,8 +741,8 @@ def _secret_ref_exists(
     # Adjudication candidate: nominal admission of an owned dependency; the
     # runtime-checkable Protocol is intentionally not an authority check.
     if not isinstance(secret_service, ScopedSecretResolver):
-        raise TypeError("Scoped secret validation requires the owned ScopedSecretResolver.resolve_scoped dependency")
-    return secret_service.resolve_scoped(user_id, name, scope) is not None
+        raise TypeError("Scoped secret validation requires the owned ScopedSecretResolver.has_ref_scoped dependency")
+    return secret_service.has_ref_scoped(user_id, name, scope)
 
 
 def validate_secret_evidence(

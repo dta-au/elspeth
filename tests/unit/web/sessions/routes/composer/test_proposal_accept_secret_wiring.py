@@ -58,6 +58,7 @@ def _prepare_accept(
     secrets.list_refs.return_value = inventory
     secrets.has_ref.side_effect = lambda _user_id, name, *, auth_provider_type: name in resolved
     secrets.resolve.side_effect = lambda _user_id, name, *, auth_provider_type: resolved[name]
+    secrets.has_ref_scoped.side_effect = lambda _user_id, name, scope, *, auth_provider_type: name in resolved
     secrets.resolve_scoped.side_effect = lambda _user_id, name, scope, *, auth_provider_type: resolved[name]
     app.state.scoped_secret_resolver = ScopedSecretResolver(secrets, auth_provider_type=app.state.settings.auth_provider)
     client = TestClient(app)
