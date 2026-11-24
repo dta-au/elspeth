@@ -45,7 +45,7 @@ def _grep(root: Path, needle: bytes) -> list[str]:
     return sorted(str(path.relative_to(root)) for path in root.rglob("*") if path.is_file() and needle in path.read_bytes())
 
 
-def _settings(work_dir: Path, *, component_type: str, plugin: str, option_key: str) -> Any:
+def _settings(work_dir: Path, *, component_type: str, plugin: str, option_key: str, plugin_allowlist: tuple[str, ...] = ()) -> Any:
     from elspeth.web.config import WebSettings
     from elspeth.web.secrets.wiring_policy import SecretWiringRuleSettings
 
@@ -66,6 +66,7 @@ def _settings(work_dir: Path, *, component_type: str, plugin: str, option_key: s
         composer_rate_limit_per_minute=10,
         shareable_link_signing_key=b"\x00" * 32,
         server_secret_allowlist=(_SECRET,),
+        plugin_allowlist=plugin_allowlist,
     ).model_copy(update={"secret_wiring_allowlist": (rule,)})
     assert [(r.secret, r.component_type, r.plugin, r.option_key) for r in settings.secret_wiring_allowlist] == [
         (_SECRET, component_type, plugin, option_key)
@@ -73,7 +74,16 @@ def _settings(work_dir: Path, *, component_type: str, plugin: str, option_key: s
     return settings
 
 
-async def _drive(case: str, spec: _Case, work_dir: Path, monkeypatch: pytest.MonkeyPatch, *, validate_first: bool) -> dict[str, Any]:
+async def _drive(
+    case: str,
+    spec: _Case,
+    work_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    validate_first: bool,
+    output: tuple[str, dict[str, Any]] | None = None,
+    plugin_allowlist: tuple[str, ...] = (),
+) -> dict[str, Any]:
     from asgi_lifespan import LifespanManager
 
     from elspeth.web.app import create_app
@@ -86,7 +96,9 @@ async def _drive(case: str, spec: _Case, work_dir: Path, monkeypatch: pytest.Mon
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", f"fp-{pysecrets.token_hex(16)}")
     monkeypatch.setenv(_SECRET, canary)
 
-    app = create_app(settings=_settings(work_dir, component_type=component_type, plugin=plugin, option_key=option_key))
+    app = create_app(
+        settings=_settings(work_dir, component_type=component_type, plugin=plugin, option_key=option_key, plugin_allowlist=plugin_allowlist)
+    )
     app.state.auth_provider.create_user("alice", "alicepass123", display_name="Alice")
     wire_test_pipeline_user_authority(app, identity_id="alice", engine=app.state.session_engine)
     observed: dict[str, Any] = {"canary": canary}
@@ -118,7 +130,14 @@ async def _drive(case: str, spec: _Case, work_dir: Path, monkeypatch: pytest.Mon
             ),
             nodes=(),
             edges=(),
-            outputs=(OutputSpec(name="primary", plugin="csv", options=sink_options, on_write_failure="discard"),),
+            outputs=(
+                OutputSpec(
+                    name="primary",
+                    plugin="csv" if output is None else output[0],
+                    options=sink_options if output is None else output[1],
+                    on_write_failure="discard",
+                ),
+            ),
             metadata=PipelineMetadata(name="emitted option", description="one csv source to one csv sink"),
             version=1,
         ).to_dict()
@@ -190,6 +209,41 @@ async def test_execute_without_validate_refuses_before_any_run(case: str, tmp_pa
     assert "disallowed_secret_ref" in observed["execute_error_codes"], observed
     assert observed["output_files"] == [], observed
     assert observed["canary_files"] == [], observed
+    assert observed["canary_in_response"] is False
+
+
+def _dataverse_output(column: object) -> tuple[str, dict[str, Any]]:
+    """A Dataverse sink whose alternate_key is not among its field_mapping values."""
+    return (
+        "dataverse",
+        {
+            "environment_url": "https://tenant.crm.dynamics.com",
+            "auth": {"method": "managed_identity"},
+            "entity": "accounts",
+            "schema": {"mode": "observed"},
+            "field_mapping": {"name": "name", "api_key": column},
+            "alternate_key": "accountnumber",
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_validate_refuses_secret_in_a_dataverse_column_name_under_exact_rule(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Dataverse sink's field_mapping values are column names in the target table."""
+    spec: _Case = ({}, None, "sink", "dataverse", "field_mapping.api_key")
+    observed = await _drive(
+        "dataverse-field-mapping-marker",
+        spec,
+        tmp_path / "work",
+        monkeypatch,
+        validate_first=True,
+        output=_dataverse_output(_MARKER),
+        plugin_allowlist=("sink:dataverse",),
+    )
+
+    assert observed["validate_is_valid"] is False, observed
+    assert observed["validate_error_codes"] == ["disallowed_secret_ref"], observed
+    assert any("written to output" in message for message in observed["validate_messages"]), observed
     assert observed["canary_in_response"] is False
 
 

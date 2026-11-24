@@ -267,6 +267,7 @@ def test_positive_controls_the_walk_finds_known_and_nested_declarations() -> Non
     assert len(found) > 30, f"Positive control: only {len(found)} emitted declarations found; the registry walk is not seeing plugins."
     assert ("source", "csv", "field_mapping") in found
     assert ("sink", "csv", "headers") in found
+    assert ("sink", "dataverse", "field_mapping") in found
     nested = sorted(path for _kind, _name, path, _options in _NESTED if "." in path)
     assert nested, "Positive control: no emitted declaration inside a nested config model was found."
 
