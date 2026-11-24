@@ -198,21 +198,21 @@ def emitted_option_entries(
     ``top_level_declarations`` maps further top-level option names to their
     reasons, for declarations held outside the config model (a transform's
     ``output_naming_config_keys``). An option the model already declares keeps
-    the model's reason.
+    the model's reason. These entries follow the model's own entries and are
+    yielded whether or not the plugin has a config model.
     """
-    if model is not None:
-        yield from _model_emitted_values(
-            model,
-            value,
-            "",
-            nested_only=nested_only,
-            for_env_expansion=for_env_expansion,
-            top_level_declarations=top_level_declarations,
-        )
+    yield from _model_emitted_values(
+        model,
+        value,
+        "",
+        nested_only=nested_only,
+        for_env_expansion=for_env_expansion,
+        top_level_declarations=top_level_declarations,
+    )
 
 
 def _model_emitted_values(
-    model: type[BaseModel],
+    model: type[BaseModel] | None,
     value: object,
     prefix: str,
     *,
@@ -230,24 +230,25 @@ def _model_emitted_values(
         return
 
     declared = emitted_option_fields(model, for_env_expansion=for_env_expansion)
+    if model is not None:
+        for name, field in model.model_fields.items():
+            # Validated models iterate by field name; raw authors may use aliases.
+            key = name if owned else field.alias or name
+            if key not in values:
+                if not owned and name in values and model.model_config.get("populate_by_name"):
+                    key = name
+                else:
+                    continue
+            display_name = field.alias or key
+            path = f"{prefix}.{display_name}" if prefix else display_name
+            item = values[key]
+            if name in declared and (prefix or not nested_only):
+                yield EmittedOptionValue(path=path, authored_key=key, value=item, reason=declared[name])
+            yield from _annotation_emitted_values(field.annotation, item, path, for_env_expansion=for_env_expansion)
     if top_level_declarations is not None and not prefix and not nested_only:
         for option_name, reason in top_level_declarations.items():
             if option_name in values and option_name not in declared:
                 yield EmittedOptionValue(path=option_name, authored_key=option_name, value=values[option_name], reason=reason)
-    for name, field in model.model_fields.items():
-        # Validated models iterate by field name; raw authors may use aliases.
-        key = name if owned else field.alias or name
-        if key not in values:
-            if not owned and name in values and model.model_config.get("populate_by_name"):
-                key = name
-            else:
-                continue
-        display_name = field.alias or key
-        path = f"{prefix}.{display_name}" if prefix else display_name
-        item = values[key]
-        if name in declared and (prefix or not nested_only):
-            yield EmittedOptionValue(path=path, authored_key=key, value=item, reason=declared[name])
-        yield from _annotation_emitted_values(field.annotation, item, path, for_env_expansion=for_env_expansion)
 
 
 def _annotation_emitted_values(annotation: object, value: object, path: str, *, for_env_expansion: bool) -> Iterator[EmittedOptionValue]:

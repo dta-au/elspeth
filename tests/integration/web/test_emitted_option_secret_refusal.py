@@ -213,7 +213,7 @@ async def test_execute_without_validate_refuses_before_any_run(case: str, tmp_pa
 
 
 def _dataverse_output(column: object) -> tuple[str, dict[str, Any]]:
-    """A Dataverse sink whose alternate_key is not among its field_mapping values."""
+    """A Dataverse sink that maps the ``api_key`` field to the column named by ``column``."""
     return (
         "dataverse",
         {

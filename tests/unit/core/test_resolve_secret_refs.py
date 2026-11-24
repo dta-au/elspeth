@@ -111,6 +111,42 @@ def test_emitted_option_declared_in_two_union_members_is_refused_once() -> None:
     assert _placement(_UnionEmitted, options) == [("x.label.api_key", "K", _EMITTED_REASON)]
 
 
+_NAMING_REASON = "this option names a field the plugin writes"
+
+
+class _DeclaresOne(BaseModel):
+    declared: Annotated[str, EmittedToOutput(_EMITTED_REASON)]
+    naming: str
+
+
+def _entries(model: type[BaseModel] | None, value: object, declarations: dict[str, str] | None) -> list[tuple[str, str, object, str]]:
+    _require_emitted_option_records()
+    return [
+        (entry.path, entry.authored_key, entry.value, entry.reason)
+        for entry in emitted_option_contract.emitted_option_entries(model, value, top_level_declarations=declarations)
+    ]
+
+
+def test_top_level_declarations_follow_the_model_entries() -> None:
+    options: dict[str, object] = {"naming": "n", "declared": "d"}
+    assert _entries(_DeclaresOne, options, {"naming": _NAMING_REASON}) == [
+        ("declared", "declared", "d", _EMITTED_REASON),
+        ("naming", "naming", "n", _NAMING_REASON),
+    ]
+
+
+def test_top_level_declarations_apply_without_a_config_model() -> None:
+    assert _entries(None, {"naming": "n"}, {"naming": _NAMING_REASON}) == [("naming", "naming", "n", _NAMING_REASON)]
+
+
+@pytest.mark.parametrize(
+    ("value", "declarations"),
+    [({"naming": "n"}, None), ("naming", {"naming": _NAMING_REASON}), ({"other": "n"}, {"naming": _NAMING_REASON})],
+)
+def test_control_no_config_model_yields_nothing_without_a_matching_declaration(value: object, declarations: dict[str, str] | None) -> None:
+    assert _entries(None, value, declarations) == []
+
+
 class FakeResolver:
     def __init__(self, secrets: dict[str, str]):
         self._secrets = secrets
