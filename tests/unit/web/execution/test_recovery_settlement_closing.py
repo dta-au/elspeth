@@ -35,7 +35,7 @@ from elspeth.web.execution.service import ExecutionServiceImpl, RunBridgeUnsettl
 from elspeth.web.execution.settlement import BUILD_CHANGED_IMPLEMENTATION, MID_READ, stored_recovery_settlement
 from elspeth.web.execution_lease_cleanup import ExecutionAcquisitionObligation, ExecutionLeaseReleaseRegistry
 from elspeth.web.sessions.engine import create_session_engine
-from elspeth.web.sessions.models import run_events_table, runs_table, sessions_table
+from elspeth.web.sessions.models import run_events_table, runs_table, session_operation_fences_table, sessions_table
 from elspeth.web.sessions.protocol import RunRecord, SessionOperationAuthority
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
@@ -197,6 +197,70 @@ async def test_user_cancel_after_snapshot_wins_over_settlement(world_factory, mo
     world.blobs.finalize_run_output_blobs.assert_not_awaited()
     deferred = [entry for entry in logs if entry["event"] == "run_recovery_settlement_deferred"]
     assert [entry["exc_class"] for entry in deferred] == ["RecoverySettlementSupersededError"]
+
+
+@pytest.mark.asyncio
+async def test_user_cancel_superseding_an_interrupted_settlement_leaves_the_real_lease_clean(
+    world_factory, monkeypatch: pytest.MonkeyPatch, execution_fixture: ExecutionTestCustody
+) -> None:
+    """An interrupted run settles in a lease-owned task; a user cancel that supersedes it fails nothing.
+
+    The registered EXECUTE lease observes every owned task at close and
+    records each failure (which requests a process shutdown), so a superseded
+    settlement must complete that task rather than fail it: no failure is
+    recorded, close raises nothing, and the run stays a candidate for the
+    user-cancel path.
+    """
+    world = await world_factory(status="running", finalize_fails=False)
+    _interrupted_landscape_run(world)
+    run = await world.sessions.get_run(world.run_id)
+    # The seeded owner's EXECUTE fence has expired: recovery acquires its own.
+    with world.engine.begin() as conn:
+        conn.execute(
+            update(session_operation_fences_table)
+            .where(session_operation_fences_table.c.session_id == str(run.session_id))
+            .values(lease_expires_at=datetime.now(UTC) - timedelta(seconds=1))
+        )
+    registry = execution_fixture.registry(asyncio.get_running_loop())
+    lease = await execution_fixture.acquire(
+        registry,
+        world.sessions.session_operation_authority,
+        session_id=run.session_id,
+        owner_instance_id="recovery-settlement-test",
+        lease_seconds=30,
+    )
+    execution_fixture.track_route_lease(lease)
+
+    async def cancel_lands(*_args: object) -> None:
+        world.set_row(cancel_requested_at=datetime.now(UTC), cancellation_source="user", saga_state="cancel_pending")
+
+    monkeypatch.setattr(world.coordinator, "_reconcile_token_usage", cancel_lands)
+
+    try:
+        with structlog.testing.capture_logs() as logs:
+            await world.coordinator._settle_recovery(
+                run, RecoveryObservation(RunStatus.INTERRUPTED, False, _fanout_accounting()), lease, MID_READ
+            )
+    finally:
+        closing = asyncio.ensure_future(lease.close())
+        await asyncio.wait({closing})
+
+    assert registry.observe_ready() == ()
+    assert closing.exception() is None
+    assert lease.closed
+    row = world.row()
+    assert (row.status, row.saga_state, row.cancellation_source, row.error, row.recovery_required_reason) == (
+        "running",
+        "cancel_pending",
+        "user",
+        None,
+        None,
+    )
+    assert world.event_count() == 0
+    world.blobs.finalize_run_output_blobs.assert_not_awaited()
+    deferred = [entry for entry in logs if entry["event"] == "run_recovery_settlement_deferred"]
+    assert [(entry["run_id"], entry["exc_class"]) for entry in deferred] == [(str(world.run_id), "RecoverySettlementSupersededError")]
+    assert world.selected_by_discovery()
 
 
 @pytest.mark.asyncio

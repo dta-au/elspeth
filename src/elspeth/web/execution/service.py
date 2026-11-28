@@ -3317,20 +3317,7 @@ class ExecutionServiceImpl:
         if permit.state is StartPermitState.CANCELLED_BEFORE_PERMIT:
             return False
         if permit.state is StartPermitState.REFUSED or permit.execution_refusal is not None:
-            try:
-                await self._settle_admission_refusal(run.id, session_operation_lease)
-            except NonResumableRunError as exc:
-                # A live competing seat, or a resume that revived the run
-                # before the refusal's takeover: the next pass re-observes it.
-                slog.warning(
-                    "run_recovery_settlement_deferred",
-                    run_id=str(run.id),
-                    settlement="admission_refusal",
-                    exc_class=type(exc).__name__,
-                    refusal_cause=exc.cause.value,
-                    operator_action="none; the next recovery pass re-observes this run",
-                )
-                return False
+            await self._settle_admission_refusal(run.id, session_operation_lease)
             return False
         if session is None:
             session = await self._session_service.get_session(run.session_id)
@@ -3417,13 +3404,18 @@ class ExecutionServiceImpl:
                 lambda transaction: transaction.runs.complete_admission_refusal(run_id=run_id),
             )
 
-        def reconcile_landscape() -> None:
+        def reconcile_landscape() -> ResumeRefusalCause | None:
+            # A refused takeover or reconciliation seat is a race the next
+            # recovery pass re-observes. Its cause is returned, never raised and
+            # never as an exception instance: this runs as a lease-owned task,
+            # and the lease counts a raised or returned exception as a failed
+            # child at close even when the awaiter handles it.
             with open_landscape_db(self._settings) as db:
                 repositories = RecorderFactory(db)
                 existing = repositories.run_lifecycle.get_run(str(run_id))
                 if existing is None:
                     asyncio.run_coroutine_threadsafe(finish_cleanup(), loop).result()
-                    return
+                    return None
                 if existing is not None and existing.status is RunStatus.RUNNING:
                     try:
                         transition_token = repositories.run_coordination.acquire_run_leadership(
@@ -3439,6 +3431,9 @@ class ExecutionServiceImpl:
                             repositories.run_coordination.release_seat(token=transition_token)
                         expected_status = RunStatus.FAILED
                     except NonResumableRunError as exc:
+                        if exc.cause is ResumeRefusalCause.LEADER_LIVE:
+                            # A live leader holds the seat: it owns the run now.
+                            return exc.cause
                         # Only the takeover raises this cause: the run ended on
                         # its own after the read above. It keeps its own
                         # outcome, reconciled exactly as a run read as ended.
@@ -3449,20 +3444,30 @@ class ExecutionServiceImpl:
                             raise AuditIntegrityError("Admission refusal lost its Landscape run record") from exc
                         if ended.status is RunStatus.RUNNING:
                             # A resume or prepared restart revived the run in
-                            # the gap. That is a race, not corruption: the
-                            # caller defers.
-                            raise
+                            # the gap. That is a race, not corruption.
+                            return exc.cause
                         expected_status = ended.status
                 else:
                     expected_status = existing.status
                 if expected_status not in {RunStatus.FAILED, RunStatus.INTERRUPTED}:
                     raise AuditIntegrityError("Admission refusal conflicts with a successful Landscape result")
-                reconciliation_token = repositories.run_coordination.acquire_reconciliation_leadership(
-                    run_id=str(run_id),
-                    worker_id=mint_worker_id(str(run_id)),
-                    window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
-                    expected_status=expected_status,
-                )
+                try:
+                    reconciliation_token = repositories.run_coordination.acquire_reconciliation_leadership(
+                        run_id=str(run_id),
+                        worker_id=mint_worker_id(str(run_id)),
+                        window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+                        expected_status=expected_status,
+                    )
+                except NonResumableRunError as exc:
+                    # The status moved, the run was revived, or a live leader
+                    # holds the seat since the read above.
+                    if exc.cause in {
+                        ResumeRefusalCause.TERMINAL_STATUS_CHANGED,
+                        ResumeRefusalCause.RUN_NOT_FINALIZED,
+                        ResumeRefusalCause.LEADER_LIVE,
+                    }:
+                        return exc.cause
+                    raise
                 try:
                     with fenced_leader_transaction(
                         db.engine,
@@ -3477,11 +3482,23 @@ class ExecutionServiceImpl:
                         asyncio.run_coroutine_threadsafe(finish_cleanup(), loop).result()
                 finally:
                     repositories.run_coordination.release_seat(token=reconciliation_token)
+                return None
 
         # The lock owner must not occupy the shared pool used by the awaited
         # Sessions/blob operations. Keep the task alive until authority releases.
         task = lease.create_task(asyncio.to_thread(reconcile_landscape), name="admission-refusal-reconciliation")
-        await asyncio.shield(task)
+        deferred_cause = await asyncio.shield(task)
+        if deferred_cause is not None:
+            # Nothing was written to either store; the refused run stays a
+            # recovery candidate.
+            slog.warning(
+                "run_recovery_settlement_deferred",
+                run_id=str(run_id),
+                settlement="admission_refusal",
+                exc_class=NonResumableRunError.__name__,
+                refusal_cause=deferred_cause.value,
+                operator_action="none; the next recovery pass re-observes this run",
+            )
 
     async def _materialize_durable_cancellation(
         self, run: RunRecord, lease: SessionOperationLease, *, effects_may_have_begun: bool

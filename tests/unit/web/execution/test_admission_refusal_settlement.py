@@ -189,27 +189,42 @@ def test_refused_start_of_a_run_that_ends_on_its_own_keeps_the_runs_outcome(requ
             assert conn.execute(select(runs_table)).all() == owner_rows[0]
 
 
-def test_refused_start_of_a_run_revived_before_its_reread_defers_without_writing(request, monkeypatch):
+@pytest.mark.asyncio
+async def test_refused_start_of_a_run_revived_before_its_reread_defers_without_writing(request, monkeypatch):
     """A resume that revives the run between the refusal's takeover and its re-read wins: the refusal defers.
 
     The owner ends the run, the refusal's takeover is refused as not running,
     and a real resume takeover revives the run before the re-read. The
-    refusal re-raises (a race, not corruption), writes neither store, and the
-    run stays running for the next recovery pass.
+    refusal defers (a race, not corruption): it writes neither store, the
+    run stays running for the next recovery pass, and the registered EXECUTE
+    lease closes clean with no lifecycle failure recorded, because the
+    refusal never fails the lease-owned task.
     """
+    import asyncio
     from unittest.mock import create_autospec
 
     from sqlalchemy import select
+    from structlog.testing import capture_logs
 
     from elspeth.contracts.checkpoint import ResumeRefusalCause
     from elspeth.contracts.coordination import mint_worker_id
-    from elspeth.core.checkpoint.recovery import NonResumableRunError
     from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
     from elspeth.core.landscape.schema import run_coordination_events_table, runs_table
 
     execution_service = request.getfixturevalue("service")
     sessions = request.getfixturevalue("mock_session_service")
-    loop = request.getfixturevalue("real_loop")
+    custody = request.getfixturevalue("execution_fixture")
+    session_id = uuid4()
+    registry = custody.registry(asyncio.get_running_loop())
+    lease = await custody.acquire(
+        registry,
+        custody.observe_authority(session_id).authority,
+        session_id=session_id,
+        owner_instance_id="admission-refusal-test",
+        lease_seconds=30,
+    )
+    # Fixture close still closes it if the test fails before the close below.
+    custody.track_route_lease(lease)
     with LandscapeDB.in_memory() as db:
         repositories = RecorderFactory(db)
         run = repositories.run_lifecycle.begin_run(
@@ -239,15 +254,20 @@ def test_refused_start_of_a_run_revived_before_its_reread_defers_without_writing
         monkeypatch.setattr(RunCoordinationRepository, "acquire_run_leadership", owner_ends_then_a_resume_revives)
         execution_service._blob_service = create_autospec(BlobServiceImpl, instance=True)
         execution_service._blob_service.finalize_run_output_blobs.return_value = BlobFinalizationResult(finalized=(), errors=())
-        with patch("elspeth.web.execution.service.open_landscape_db", return_value=nullcontext(db)):
-            with pytest.raises(NonResumableRunError) as refused:
-                loop.run_until_complete(execution_service._settle_admission_refusal(UUID(run.run_id), _execute_lease()))
-            # The lease owns its child failure: close surfaces it while still
-            # releasing lifecycle resources.
-            with pytest.raises(NonResumableRunError):
-                loop.run_until_complete(_execute_lease().close())
-            assert _execute_lease().closed
-        assert refused.value.cause is ResumeRefusalCause.RUN_NOT_RUNNING
+        with patch("elspeth.web.execution.service.open_landscape_db", return_value=nullcontext(db)), capture_logs() as logs:
+            assert await execution_service._settle_admission_refusal(UUID(run.run_id), lease) is None
+            # The EXECUTE close observes every owned child and records each
+            # failure in the registry (which requests a process shutdown).
+            closing = asyncio.ensure_future(lease.close())
+            await asyncio.wait({closing})
+        assert registry.observe_ready() == ()
+        assert closing.exception() is None
+        assert lease.closed
+        deferrals = [entry for entry in logs if entry["event"] == "run_recovery_settlement_deferred"]
+        assert [(entry["run_id"], entry["settlement"], entry["refusal_cause"]) for entry in deferrals] == [
+            (run.run_id, "admission_refusal", ResumeRefusalCause.RUN_NOT_RUNNING.value)
+        ]
+        # complete_admission_refusal is the only write that ends candidacy.
         sessions.session_operation_authority.mutate.assert_not_called()
         execution_service._blob_service.finalize_run_output_blobs.assert_not_called()
         assert image, "the revival never ran"

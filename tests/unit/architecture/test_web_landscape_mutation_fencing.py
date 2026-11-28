@@ -5029,8 +5029,10 @@ _ADMISSION_REFUSAL_CALLER = (
 # and reconciliation leaders; cleanup held inside the latter's current fence.
 # Equality includes both finally releases and the durable completion ordering.
 # A running run that ends on its own before the refusal's takeover is
-# reconciled with the status it ended with: 1c89bb09… -> the value below.
-_ADMISSION_REFUSAL_RECIPE_SHA256 = "d1623029806f8be218c28801e48850f0403f31efe39724c6caae249b492e3482"
+# reconciled with the status it ended with: 1c89bb09… -> d1623029…. A refused
+# takeover or reconciliation seat returns its cause from the lease-owned task,
+# never raised, and is logged as a deferral: d1623029… -> the value below.
+_ADMISSION_REFUSAL_RECIPE_SHA256 = "753ee1a1820c7626888813c276d2eb9edcb87c2eedd269a50dace9bc8d8be85c"
 _EXACT_ESTABLISHMENT_CALLERS = {
     "acquire_reconciliation_leadership": frozenset(
         {

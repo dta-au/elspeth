@@ -287,6 +287,18 @@ _CLOSE_ENVIRONMENT_ERRORS = (
 _RESTORE_ENVIRONMENT_ERRORS = (OSError, SQLAlchemyError, RunBridgeUnsettledError)
 
 
+def _log_settlement_superseded(run: RunRecord, settlement: RecoverySettlement) -> None:
+    # The user cancelled after this pass read the run; the settlement
+    # transaction rolled back. The next pass takes the user-cancel path.
+    slog.warning(
+        "run_recovery_settlement_deferred",
+        run_id=str(run.id),
+        settlement=settlement.kind.value,
+        exc_class=RecoverySettlementSupersededError.__name__,
+        operator_action="none; the next recovery pass re-observes this run",
+    )
+
+
 def _settled_by_recovery(run: RunRecord) -> bool:
     """Whether recovery's own settlement wrote this terminal status.
 
@@ -785,7 +797,8 @@ class RunRecoveryCoordinator:
                     ),
                     name="run-recovery-settlement",
                 )
-                await asyncio.shield(task)
+                if await asyncio.shield(task):
+                    _log_settlement_superseded(run, settlement)
             elif observation.status is None:
                 await self._reconcile_terminal(run, observation, lease, settlement)
             else:
@@ -797,16 +810,9 @@ class RunRecoveryCoordinator:
                     operator_action="none; the next recovery pass re-observes this run",
                 )
                 return
-        except RecoverySettlementSupersededError as exc:
-            # The user cancelled after this pass read the run; the settlement
-            # transaction rolled back. The next pass takes the user-cancel path.
-            slog.warning(
-                "run_recovery_settlement_deferred",
-                run_id=str(run.id),
-                settlement=settlement.kind.value,
-                exc_class=type(exc).__name__,
-                operator_action="none; the next recovery pass re-observes this run",
-            )
+        except RecoverySettlementSupersededError:
+            # The direct (not lease-owned) settlement above.
+            _log_settlement_superseded(run, settlement)
 
     def _reconcile_resumable_terminal(
         self,
@@ -816,11 +822,12 @@ class RunRecoveryCoordinator:
         loop: asyncio.AbstractEventLoop,
         settlement: RecoverySettlement | None = None,
         preserve_outputs: bool = False,
-    ) -> None:
+    ) -> bool:
         """Hold Landscape authority across projection and output finalization.
 
         With ``settlement``, the same held seat covers the settled projection,
-        so the session outcome is durable before the seat is released.
+        so the session outcome is durable before the seat is released. Returns
+        True only when a user cancel superseded the settlement.
 
         The worker owns the Landscape transaction; Sessions transactions run
         briefly on the event loop's workers. No Sessions transaction spans a
@@ -841,7 +848,7 @@ class RunRecoveryCoordinator:
                     expected_status=expected_status,
                 )
             except NonResumableRunError:
-                return
+                return False
             try:
                 with fenced_leader_transaction(
                     db.engine,
@@ -863,8 +870,16 @@ class RunRecoveryCoordinator:
                         self._reconcile_terminal(run, observation, lease, settlement, preserve_outputs=preserve_outputs),
                         loop,
                     ).result()
+            except RecoverySettlementSupersededError:
+                # Both transactions rolled back. Reported as a value, never
+                # raised and never as an exception instance: this runs as a
+                # lease-owned task, and the lease counts a raised or returned
+                # exception as a failed child at close even when the awaiter
+                # handles it.
+                return True
             finally:
                 repositories.run_coordination.release_seat(token=token)
+        return False
 
     async def _recover_candidate(self, candidate: RunRecord) -> None:
         registry = self._execution.execution_lease_release_registry
