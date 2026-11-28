@@ -313,7 +313,9 @@ def test_csv_bundle_refuses_a_non_canonical_over_range_integer_frame_as_input_er
     assert frame != canonical_frame
     snapshot, _objects = _forged_snapshot_frame(frame)
 
-    with pytest.raises(bundle_effects.AuditExportBundleInputError, match="exact canonical JSON objects"):
+    # The decoder refuses an over-range integer literal that is not a double's
+    # canonical form, so the frame is refused as invalid JSON.
+    with pytest.raises(bundle_effects.AuditExportBundleInputError, match="verified data chunk contains invalid JSON"):
         _prepare(tmp_path / "audit", snapshot)
 
 
