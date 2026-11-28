@@ -572,7 +572,7 @@ def _write_csv_file_at(
         writer.writeheader()
         spool.stream.seek(0)
         for line in spool.stream:
-            value = json.loads(line)
+            value = canonical_json_loads(line)
             if type(value) is not dict:
                 raise AuditExportBundlePreconditionError("CSV private spool contains a non-object record")
             writer.writerow(value)

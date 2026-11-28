@@ -282,15 +282,18 @@ def test_verification_records_have_a_dedicated_csv_with_exact_difference_evidenc
     assert [row["source_call_id"] for row in rows] == ["source-0", "source-1", ""]
 
 
-def test_csv_bundle_accepts_a_verified_record_carrying_a_double_beyond_2_53(tmp_path: Path) -> None:
+def test_csv_bundle_with_a_double_beyond_2_53_verifies(tmp_path: Path) -> None:
     record = {"record_type": "node", "run_id": "run-1", "node_id": "n", "config": {"value": float(2**60)}}
-    snapshot, _manifest_bytes = _snapshot(records=(record,))
-
+    snapshot, _manifest_bytes = _snapshot(records=(record,), signed=True)
     stage = _stage(_prepare(tmp_path / "audit", snapshot))
+    resolver = MappingAuditExportVerificationKeyResolver({"audit-key-v1": b"audit-test-key"})
+
+    report = verify_audit_export(stage, key_resolver=resolver)
+
+    assert report.authenticated is True
     with (stage / "node.csv").open(newline="", encoding="utf-8") as stream:
         rows = list(csv.DictReader(stream))
-
-    assert rows[0]["config.value"] == "1152921504606847000"
+    assert rows[0]["config.value"] == "1.152921504606847e+18"
 
 
 def test_csv_bundle_refuses_a_non_canonical_over_range_integer_frame_as_input_error(tmp_path: Path) -> None:
@@ -301,7 +304,7 @@ def test_csv_bundle_refuses_a_non_canonical_over_range_integer_frame_as_input_er
     assert frame != canonical_frame
     snapshot, _objects = _forged_snapshot_frame(frame)
 
-    with pytest.raises(bundle_effects.AuditExportBundleInputError):
+    with pytest.raises(bundle_effects.AuditExportBundleInputError, match="exact canonical JSON objects"):
         _prepare(tmp_path / "audit", snapshot)
 
 
