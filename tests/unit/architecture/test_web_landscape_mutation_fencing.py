@@ -992,7 +992,13 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
 # RAGRetrievalTransform._record_readiness_check -> ctx.record_readiness_check#1.
 # Measured by scripts/fencing_inventory.py --baseline against a git archive of
 # f094597ac; the other four inventories and every violation set are unchanged.
-_EXPECTED_CALL_COUNT = 274
+# Collector pre-hold restore: 274 -> 275. Arrived 1, departed 0, moved 0:
+# BarrierRecoveryCoordinator.restore_from_journal ->
+# self._scheduler.reset_adoption_marker_to_pending#3 (the collector arrival adopted
+# before its hold is reset to pending, after the coalesce and row_union resets).
+# Measured by scripts/fencing_inventory.py --baseline against a git archive of
+# 2cef7228d; the other four inventories and every violation set are unchanged.
+_EXPECTED_CALL_COUNT = 275
 # Release integration retains the ACA callers and the Dataverse lifecycle
 # wrapper: six validation writes move from load() to _load_rows().
 # AGG-ERROR-EDGE: 0b7a9382… -> d82c45a5…, the one caller added above.
@@ -1015,9 +1021,11 @@ _EXPECTED_CALL_COUNT = 274
 # _EXPECTED_CALL_COUNT.
 # P3 cloud-blob (#19): 9a8cb7c5… -> 9b4ad473…, the one arrival named at
 # _EXPECTED_CALL_COUNT.
-# 0.8.18 Chroma removal (2026-11-26): 9b4ad473… -> the value below, the eleven
+# 0.8.18 Chroma removal (2026-11-26): 9b4ad473… -> 9e9a57ec…, the eleven
 # departures named at _EXPECTED_CALL_COUNT.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "9e9a57ec82269c713cb647328975caf74db8fee7b709c9b8cca6f3ccc1fe2192"
+# Collector pre-hold restore: 9e9a57ec… -> the value below, the one arrival
+# named at _EXPECTED_CALL_COUNT.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "da17a1b4570b23236781ddd09b28ccbb55823d764217d247834f7bb65f867cb3"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
