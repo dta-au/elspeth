@@ -1611,6 +1611,41 @@ async def test_real_planner_call_builds_manifest_from_exact_audited_inputs(
 
 
 @pytest.mark.asyncio
+async def test_planner_call_snapshot_keeps_a_tool_schema_double_beyond_2_53(
+    tmp_path: Path,
+    tool_context: ToolContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import elspeth.web.composer.pipeline_planner as planner_module
+
+    real_definitions = planner_module.planner_tool_definitions
+
+    def definitions_with_large_bound(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        tools = deepcopy(real_definitions(*args, **kwargs))
+        for tool in tools:
+            if tool["function"]["name"] == "list_models":
+                tool["function"]["parameters"]["properties"]["limit"]["maximum"] = float(2**60)
+        return tools
+
+    monkeypatch.setattr(planner_module, "planner_tool_definitions", definitions_with_large_bound)
+    completion = _ScriptedCompletion(_response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})))
+    recorder = BufferingRecorder()
+
+    await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
+
+    (sent,) = completion.requests
+    (list_models,) = [tool for tool in sent["tools"] if tool["function"]["name"] == "list_models"]
+    bound = list_models["function"]["parameters"]["properties"]["limit"]["maximum"]
+    assert type(bound) is float
+    assert bound == float(2**60)
+    # The provider request carries the double's own JSON form, and the audit
+    # hash is over the same canonical bytes the snapshot was taken from.
+    assert '"maximum": 1.152921504606847e+18' in json.dumps(list_models)
+    assert canonical_json({"maximum": float(2**60)})[1:-1] in canonical_json(list_models)
+    assert recorder.llm_calls[0].tools_spec_hash == stable_hash(sent["tools"])
+
+
+@pytest.mark.asyncio
 async def test_physical_sdk_mutation_cannot_change_planner_owned_inputs(
     tmp_path: Path,
     tool_context: ToolContext,

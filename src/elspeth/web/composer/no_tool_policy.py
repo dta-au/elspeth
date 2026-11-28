@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import sys
 from collections.abc import Mapping
@@ -14,6 +13,7 @@ from opentelemetry import metrics
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.provider_rejection import ReasonDisposition, RequestRejectionReason, SafeRequestRejection
 from elspeth.web.composer.advisor_audit import AdvisorTerminalBlockReason
 from elspeth.web.composer.state import CompositionState
@@ -1332,7 +1332,7 @@ def last_mutation_was_pending_proposal(tool_invocations: tuple[ComposerToolInvoc
             return False
         if invocation.result_canonical is None:
             return False
-        payload = json.loads(invocation.result_canonical)
+        payload = canonical_json_loads(invocation.result_canonical)
         if type(payload) is not dict:
             return False
         data = payload["data"] if "data" in payload else None
@@ -1344,7 +1344,7 @@ def last_mutation_was_pending_proposal(tool_invocations: tuple[ComposerToolInvoc
 
 def _invocation_success_payload(invocation: ComposerToolInvocation) -> object:
     if invocation.status is ComposerToolStatus.SUCCESS and invocation.result_canonical is not None:
-        return json.loads(invocation.result_canonical)
+        return canonical_json_loads(invocation.result_canonical)
     return None
 
 

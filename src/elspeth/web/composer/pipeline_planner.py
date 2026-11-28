@@ -560,12 +560,12 @@ def _model_catalog_information_covered(key: str, supplied: frozenset[str]) -> bo
         return True
     if not key.startswith("model.catalog.list:"):
         return False
-    provider, limit = json.loads(key.removeprefix("model.catalog.list:"))
+    provider, limit = canonical_json_loads(key.removeprefix("model.catalog.list:"))
     if type(provider) is not str or type(limit) is not int:
         return False  # Invalid arguments have not resolved a discovery fact.
     for previous in supplied:
         if previous.startswith("model.catalog.complete:"):
-            complete_provider = json.loads(previous.removeprefix("model.catalog.complete:"))
+            complete_provider = canonical_json_loads(previous.removeprefix("model.catalog.complete:"))
             if provider == complete_provider:
                 return True
             if (
@@ -575,7 +575,7 @@ def _model_catalog_information_covered(key: str, supplied: frozenset[str]) -> bo
             ):
                 return True
         elif previous.startswith("model.catalog.list:"):
-            previous_provider, previous_limit = json.loads(previous.removeprefix("model.catalog.list:"))
+            previous_provider, previous_limit = canonical_json_loads(previous.removeprefix("model.catalog.list:"))
             if previous_provider == provider and previous_limit >= limit:
                 return True
     return False
@@ -4133,7 +4133,7 @@ async def _plan_pipeline_inner(
         guard_evidence = detach_prompt_guard_evidence(cache_marked_messages)
         cache_marked_messages = guard_evidence.messages
         trusted_indexes = guard_evidence.trusted_message_indexes
-        call_input_snapshot = json.loads(
+        call_input_snapshot = canonical_json_loads(
             canonical_json(
                 {
                     "messages": cache_marked_messages,
