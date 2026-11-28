@@ -3412,18 +3412,29 @@ class ExecutionServiceImpl:
                     asyncio.run_coroutine_threadsafe(finish_cleanup(), loop).result()
                     return
                 if existing is not None and existing.status is RunStatus.RUNNING:
-                    transition_token = repositories.run_coordination.acquire_run_leadership(
-                        run_id=str(run_id),
-                        worker_id=mint_worker_id(str(run_id)),
-                        window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
-                        entry_point="web-admission-refusal",
-                    )
                     try:
-                        lease.guard_external_effect()
-                        repositories.run_lifecycle.complete_run(RunStatus.FAILED, coordination_token=transition_token)
-                    finally:
-                        repositories.run_coordination.release_seat(token=transition_token)
-                    expected_status = RunStatus.FAILED
+                        transition_token = repositories.run_coordination.acquire_run_leadership(
+                            run_id=str(run_id),
+                            worker_id=mint_worker_id(str(run_id)),
+                            window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+                            entry_point="web-admission-refusal",
+                        )
+                        try:
+                            lease.guard_external_effect()
+                            repositories.run_lifecycle.complete_run(RunStatus.FAILED, coordination_token=transition_token)
+                        finally:
+                            repositories.run_coordination.release_seat(token=transition_token)
+                        expected_status = RunStatus.FAILED
+                    except NonResumableRunError as exc:
+                        # Only the takeover raises this cause: the run ended on
+                        # its own after the read above. It keeps its own
+                        # outcome, reconciled exactly as a run read as ended.
+                        if exc.cause is not ResumeRefusalCause.RUN_NOT_RUNNING:
+                            raise
+                        ended = repositories.run_lifecycle.get_run(str(run_id))
+                        if ended is None or ended.status is RunStatus.RUNNING:
+                            raise AuditIntegrityError("Admission refusal takeover was refused for a run that has not ended") from exc
+                        expected_status = ended.status
                 else:
                     expected_status = existing.status
                 if expected_status not in {RunStatus.FAILED, RunStatus.INTERRUPTED}:

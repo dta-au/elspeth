@@ -5028,7 +5028,9 @@ _ADMISSION_REFUSAL_CALLER = (
 # Closed recipe: closure-bound UUID; observed terminal status; distinct running
 # and reconciliation leaders; cleanup held inside the latter's current fence.
 # Equality includes both finally releases and the durable completion ordering.
-_ADMISSION_REFUSAL_RECIPE_SHA256 = "1c89bb09fe38a16e5e8427f9198fa9ce82a6f14ad609fc05441516737182c15e"
+# A running run that ends on its own before the refusal's takeover is
+# reconciled with the status it ended with: 1c89bb09… -> the value below.
+_ADMISSION_REFUSAL_RECIPE_SHA256 = "692ce22bc24e58ec99c791dd557290f85f45b8d33fe22c76a73458c06d72a958"
 _EXACT_ESTABLISHMENT_CALLERS = {
     "acquire_reconciliation_leadership": frozenset(
         {
@@ -5174,6 +5176,8 @@ def _admission_refusal_establishment_is_proven(owner: ast.FunctionDef | ast.Asyn
         "mint_worker_id": "elspeth.contracts.coordination.mint_worker_id",
         "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS": "elspeth.contracts.coordination.DEFAULT_RUN_LIVENESS_WINDOW_SECONDS",
         "fenced_leader_transaction": "elspeth.core.landscape.run_coordination_repository.fenced_leader_transaction",
+        "NonResumableRunError": "elspeth.core.checkpoint.recovery.NonResumableRunError",
+        "ResumeRefusalCause": "elspeth.contracts.checkpoint.ResumeRefusalCause",
     }
     return all(
         resolver.qualified_name(ast.Name(id=name, ctx=ast.Load()), use=owner) == qualified for name, qualified in dependencies.items()
@@ -5185,6 +5189,11 @@ def _admission_refusal_establishment_is_proven(owner: ast.FunctionDef | ast.Asyn
     [
         (None, None),
         ('entry_point="web-admission-refusal"', 'entry_point="resume"'),
+        ("expected_status = ended.status", "expected_status = RunStatus.FAILED"),
+        (
+            "from elspeth.core.checkpoint.recovery import NonResumableRunError,",
+            "from builtins import Exception as NonResumableRunError\nfrom elspeth.core.checkpoint.recovery import",
+        ),
         ("expected_status=expected_status", "expected_status=RunStatus.FAILED"),
         ("token=reconciliation_token,", "token=transition_token,"),
         ("release_seat(token=reconciliation_token)", "release_seat(token=transition_token)"),
@@ -17386,7 +17395,7 @@ def register_run_leader_on(self, conn: Connection, *, run_id: str, worker_id: st
     return token
 """,
     ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.acquire_run_leadership"): """
-def acquire_run_leadership(self, *, run_id: str, worker_id: str, window_seconds: float, entry_point: str='resume') -> CoordinationToken:
+def acquire_run_leadership(self, *, run_id: str, worker_id: str, window_seconds: float, entry_point: TakeoverEntryPoint='resume') -> CoordinationToken:
     try:
         with begin_write(self._engine) as conn:
             token = self._acquire_run_leadership_on(conn, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds, entry_point=entry_point)
@@ -17398,7 +17407,9 @@ def acquire_run_leadership(self, *, run_id: str, worker_id: str, window_seconds:
         raise WriteLockHeldError(run_id=run_id, workers=self._read_registered_workers(run_id)) from exc
 """,
     ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository._acquire_run_leadership_on"): """
-def _acquire_run_leadership_on(self, conn: Connection, *, run_id: str, worker_id: str, window_seconds: float, entry_point: str) -> CoordinationToken:
+def _acquire_run_leadership_on(self, conn: Connection, *, run_id: str, worker_id: str, window_seconds: float, entry_point: TakeoverEntryPoint) -> CoordinationToken:
+    if entry_point not in _TAKEOVER_ENTRY_POINTS:
+        raise AuditIntegrityError(f'Unknown run-leadership takeover entry point {entry_point!r}')
     seat = conn.execute(select(run_coordination_table.c.leader_worker_id, run_coordination_table.c.leader_epoch, run_coordination_table.c.leader_heartbeat_expires_at).where(run_coordination_table.c.run_id == run_id).with_for_update()).one_or_none()
     if seat is None:
         raise AuditIntegrityError(f'Run {run_id!r} has no run_coordination seat row; at schema epoch 21 begin_run creates it atomically with the run. The audit DB is corrupt or was written by incompatible code.')
@@ -17406,7 +17417,7 @@ def _acquire_run_leadership_on(self, conn: Connection, *, run_id: str, worker_id
     prior_worker: str | None = seat.leader_worker_id
     expires = database_now + timedelta(seconds=window_seconds)
     run_status = conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == run_id)).scalar_one_or_none()
-    if entry_point in _RUNNING_ONLY_FINALIZE_ENTRY_POINTS and run_status != RunStatus.RUNNING.value:
+    if entry_point not in _REVIVING_ENTRY_POINTS and run_status != RunStatus.RUNNING.value:
         from elspeth.core.checkpoint.recovery import NonResumableRunError
         raise NonResumableRunError(run_id, f'run is no longer running (status {run_status!r})', cause=ResumeRefusalCause.RUN_NOT_RUNNING)
     if run_status in _IMMUTABLE_SUCCESS_RUN_STATUSES:
@@ -17842,7 +17853,16 @@ def materialize_cancelled_permit(self, binding: RunStartPermitBinding, config: M
     if leader is not None and leader.leader_worker_id == worker_id:
         token = CoordinationToken(binding.run_id, worker_id, leader.leader_epoch)
     else:
-        token = self._coordination_repo.acquire_run_leadership(run_id=binding.run_id, worker_id=worker_id, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, entry_point='cancel-prepared')
+        from elspeth.core.checkpoint.recovery import NonResumableRunError
+        try:
+            token = self._coordination_repo.acquire_run_leadership(run_id=binding.run_id, worker_id=worker_id, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, entry_point='cancel-prepared')
+        except NonResumableRunError as exc:
+            if exc.cause is not ResumeRefusalCause.RUN_NOT_RUNNING:
+                raise
+            ended = self.get_run(binding.run_id)
+            if ended is None or ended.status not in _TERMINAL_RUN_STATUSES:
+                raise AuditIntegrityError('Prepared cancellation was refused for a run that has not ended') from exc
+            return ended
     try:
         if pre_effect_guard is not None:
             pre_effect_guard()
@@ -17868,6 +17888,8 @@ _COORDINATION_FINALIZATION_DEPENDENCIES[
     "CoordinationToken": "elspeth.contracts.coordination.CoordinationToken",
     "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS": "elspeth.contracts.coordination.DEFAULT_RUN_LIVENESS_WINDOW_SECONDS",
     "AuditIntegrityError": "elspeth.contracts.errors.AuditIntegrityError",
+    "NonResumableRunError": "elspeth.core.checkpoint.recovery.NonResumableRunError",
+    "ResumeRefusalCause": "elspeth.contracts.checkpoint.ResumeRefusalCause",
     "WebPluginPolicyEvidence": "elspeth.contracts.plugin_policy_audit.WebPluginPolicyEvidence",
     "mint_worker_id": "elspeth.contracts.coordination.mint_worker_id",
     "select": "sqlalchemy.select",

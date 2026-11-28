@@ -62,7 +62,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import Enum
-from typing import Literal, TypeIs
+from typing import Literal, TypeIs, get_args
 
 from sqlalchemy import insert, select, update
 from sqlalchemy.engine import Connection
@@ -178,16 +178,28 @@ _IMMUTABLE_SUCCESS_RUN_STATUSES = (
 # Every terminal status: the only runs whose seat an audit-export re-drive may take (ADR-048 §4).
 _EXPORT_SEAT_RUN_STATUSES = (*_TAKEOVER_FLIPPABLE_RUN_STATUSES, *_IMMUTABLE_SUCCESS_RUN_STATUSES)
 
-# Takeovers that exist only to stamp INTERRUPTED on a run that is still
-# RUNNING: an operator's abandon, and a web cancel of a run whose effects had
-# begun. Their callers' status reads are advisory. A leader whose seat lapsed
-# may record its own outcome (a genuine failure, or a success) and release the
-# seat before the takeover transaction. Flipping that outcome back to RUNNING
-# would let the caller overwrite it. So the takeover refuses any status other
-# than RUNNING with zero mutation, and the caller retries on a later pass.
-# Resume and prepared-restart are not members: they take over an ended run in
-# order to run it again.
-_RUNNING_ONLY_FINALIZE_ENTRY_POINTS = frozenset({"abandon", "web-durable-cancel"})
+# The entry points under which a worker takes a run's seat by takeover. Each is
+# recorded verbatim in the coordination event log, so the set is closed: an
+# unknown label is refused before the takeover transaction reads anything.
+TakeoverEntryPoint = Literal[
+    "resume",
+    "prepared-restart",
+    "abandon",
+    "web-durable-cancel",
+    "cancel-prepared",
+    "orphan-finalize",
+    "web-admission-refusal",
+]
+_TAKEOVER_ENTRY_POINTS: frozenset[str] = frozenset(get_args(TakeoverEntryPoint))
+
+# Only these take over a run that has ended, in order to run it again. Every
+# other takeover exists to finalize a run that is still RUNNING, and its
+# caller's status read is advisory: a leader whose seat lapsed may record its
+# own outcome (a genuine failure, or a success) and release the seat before
+# the takeover transaction. Flipping that outcome back to RUNNING would let the
+# caller overwrite it. So those takeovers refuse any status other than RUNNING
+# with zero mutation, and each caller keeps the run's own outcome.
+_REVIVING_ENTRY_POINTS: frozenset[TakeoverEntryPoint] = frozenset({"resume", "prepared-restart"})
 
 
 def _utc(value: datetime) -> datetime:
@@ -1019,7 +1031,7 @@ class RunCoordinationRepository:
         run_id: str,
         worker_id: str,
         window_seconds: float,
-        entry_point: str = "resume",
+        entry_point: TakeoverEntryPoint = "resume",
     ) -> CoordinationToken:
         """The §B.4 seat-takeover CAS — resume()'s first durable act (TOCTOU closure).
 
@@ -1073,8 +1085,10 @@ class RunCoordinationRepository:
         run_id: str,
         worker_id: str,
         window_seconds: float,
-        entry_point: str,
+        entry_point: TakeoverEntryPoint,
     ) -> CoordinationToken:
+        if entry_point not in _TAKEOVER_ENTRY_POINTS:
+            raise AuditIntegrityError(f"Unknown run-leadership takeover entry point {entry_point!r}")
         # Acquire the seat before sampling its expiry decision. A transaction
         # start timestamp would retain the entire lock wait (ADR-047).
         seat = conn.execute(
@@ -1107,9 +1121,9 @@ class RunCoordinationRepository:
         # the arbiter transaction, with zero mutation — a vacant seat on a
         # terminally-successful run is NOT an admissible takeover target.
         run_status = conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == run_id)).scalar_one_or_none()
-        if entry_point in _RUNNING_ONLY_FINALIZE_ENTRY_POINTS and run_status != RunStatus.RUNNING.value:
+        if entry_point not in _REVIVING_ENTRY_POINTS and run_status != RunStatus.RUNNING.value:
             # Refused here, in the arbiter transaction and under the seat
-            # lock, with zero mutation (see _RUNNING_ONLY_FINALIZE_ENTRY_POINTS).
+            # lock, with zero mutation (see _REVIVING_ENTRY_POINTS).
             from elspeth.core.checkpoint.recovery import NonResumableRunError
 
             raise NonResumableRunError(

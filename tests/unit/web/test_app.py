@@ -3633,6 +3633,88 @@ class TestOrphanLandscapeReconciliation:
         assert run.status == RunStatus.RUNNING
         assert run.completed_at is None
 
+    @pytest.mark.parametrize("owner_status", [status for status in RunStatus if status is not RunStatus.RUNNING])
+    @pytest.mark.parametrize("owner_ends", ["before_the_cleanup", "between_the_read_and_the_takeover"])
+    def test_orphan_that_ends_on_its_own_keeps_its_outcome_and_completes_reconciliation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner_status: RunStatus, owner_ends: str
+    ) -> None:
+        """A run that ends on its own while orphan cleanup is under way keeps its own outcome.
+
+        The control ends it before the cleanup reads the run; the interleave ends
+        it after that read and before the takeover. Both leave the runs row and
+        the coordination events exactly as the owner wrote them, and both report
+        the Sessions run as complete: its later write swaps the pending
+        reconciliation suffix for the complete one and leaves the status alone.
+        """
+        from elspeth.contracts.coordination import CoordinationToken
+        from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
+        from elspeth.core.landscape.schema import run_coordination_events_table, runs_table
+        from tests.fixtures.landscape import leader_token_for
+
+        settings = _settings(tmp_path)
+        settings.data_dir.mkdir(parents=True, exist_ok=True)
+        (settings.data_dir / "runs").mkdir(exist_ok=True)
+        landscape_url = settings.get_landscape_url()
+        landscape_run_id = "lscp-owner-ends"
+        cancelled_run = RunRecord(
+            id=uuid4(),
+            session_id=uuid4(),
+            state_id=uuid4(),
+            status="cancelled",
+            started_at=datetime.now(tz=UTC),
+            finished_at=datetime.now(tz=UTC),
+            rows_processed=0,
+            rows_succeeded=0,
+            rows_failed=0,
+            rows_routed_success=0,
+            rows_routed_failure=0,
+            rows_quarantined=0,
+            error="Orphaned by server restart - no active process",
+            landscape_run_id=landscape_run_id,
+            pipeline_yaml=None,
+        )
+        owner_image: dict[str, object] = {}
+        with LandscapeDB.from_url(landscape_url) as db:
+            repositories = RecorderFactory(db)
+            repositories.run_lifecycle.begin_run(
+                config={},
+                canonical_version="v1",
+                run_id=landscape_run_id,
+                openrouter_catalog_sha256="0" * 64,
+                openrouter_catalog_source="bundled",
+            )
+            owner = leader_token_for(db, landscape_run_id)
+
+            def owner_records_its_outcome() -> None:
+                repositories.run_lifecycle.complete_run(owner_status, coordination_token=owner)
+                repositories.run_coordination.release_seat(token=owner)
+                with db.engine.connect() as conn:
+                    owner_image["runs"] = conn.execute(select(runs_table)).all()
+                    owner_image["events"] = conn.execute(select(run_coordination_events_table)).all()
+
+            if owner_ends == "before_the_cleanup":
+                owner_records_its_outcome()
+            else:
+                real_acquire = RunCoordinationRepository.acquire_run_leadership
+
+                def owner_ends_before_the_takeover(
+                    self: RunCoordinationRepository, *, run_id: str, worker_id: str, window_seconds: float, entry_point="resume"
+                ) -> CoordinationToken:
+                    if not owner_image:
+                        owner_records_its_outcome()
+                    return real_acquire(self, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds, entry_point=entry_point)
+
+                monkeypatch.setattr(RunCoordinationRepository, "acquire_run_leadership", owner_ends_before_the_takeover)
+
+            complete, absent = app_module._finalize_orphaned_landscape_runs(landscape_url, [cancelled_run])
+
+            assert owner_image, "the owner's completion never ran"
+            assert complete == frozenset({cancelled_run.id})
+            assert absent == frozenset()
+            with db.engine.connect() as conn:
+                assert conn.execute(select(runs_table)).all() == owner_image["runs"]
+                assert conn.execute(select(run_coordination_events_table)).all() == owner_image["events"]
+
     def test_missing_landscape_row_returns_absent_outcome_without_identifier_log(self, tmp_path: Path) -> None:
         settings = _settings(tmp_path)
         settings.data_dir.mkdir(parents=True, exist_ok=True)

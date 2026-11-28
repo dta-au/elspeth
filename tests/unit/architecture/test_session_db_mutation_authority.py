@@ -6120,7 +6120,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "0de24f98742971fb",
         1,
         None,
-        line=511,
+        # The refusal-cause import: +1 line above; POSITION only.
+        line=512,
         connection_escape=True,
     ),
     WriterIdentity(
@@ -6131,11 +6132,15 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # 73d844a2c: the cancelled-permit header now keeps the run's prompt
         # evidence (run_prompt_inputs); acquisition, domain and escape unchanged.
         # 9e9509309: its seat read is renamed live_leader -> seat_holder (body
-        # text only); 407d144e… -> the value below, line unchanged.
-        "4ed1cfc16f58ffe9",
+        # text only); 407d144e… -> 4ed1cfc1…, line unchanged.
+        # A run that ends on its own before the cancel's takeover is returned
+        # as it ended (body text only); 4ed1cfc1… -> the value below, and the
+        # refusal-cause import above moves it +1 line. Acquisition, domain and
+        # escape unchanged.
+        "cc91630c36830458",
         1,
         None,
-        line=656,
+        line=657,
         connection_escape=True,
     ),
     # db303fc21: a resume reads the run's stored prompt-input evidence on a
@@ -6150,7 +6155,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "72ff90d555ef50a7",
         1,
         None,
-        line=628,
+        # The refusal-cause import: +1 line above; POSITION only.
+        line=629,
     ),
     # ADR-047 fresh-time amendment: the PRAGMA verifier installs the reviewed
     # commit guard; three advisory lease readers use the fresh clock helper.
@@ -6536,7 +6542,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # helpers added above); POSITION only.
         # The abandon takeover's not-running refusal: +14 lines above; POSITION only.
         # The web-durable-cancel takeover joining the running-only set: +7 lines above; POSITION only.
-        line=1515,
+        # The takeover entry points becoming a closed set: +14 lines above; POSITION only.
+        line=1529,
         connection_escape=True,
     ),
     WriterIdentity(
@@ -6551,7 +6558,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # fix/0818-late-call-record: +273 lines; POSITION only.
         # The abandon takeover's not-running refusal: +14 lines above; POSITION only.
         # The web-durable-cancel takeover joining the running-only set: +7 lines above; POSITION only.
-        line=2014,
+        # The takeover entry points becoming a closed set: +14 lines above; POSITION only.
+        line=2028,
         connection_escape=True,
     ),
     WriterIdentity(
@@ -6566,7 +6574,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # fix/0818-late-call-record: +273 lines; POSITION only.
         # The abandon takeover's not-running refusal: +14 lines above; POSITION only.
         # The web-durable-cancel takeover joining the running-only set: +7 lines above; POSITION only.
-        line=2039,
+        # The takeover entry points becoming a closed set: +14 lines above; POSITION only.
+        line=2053,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/run_lifecycle_repository.py",
@@ -6576,7 +6585,9 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "c585a80de69ed5e2",
         1,
         None,
-        line=908,
+        # The refusal-cause import and the prepared cancel's ended-run arm:
+        # +13 lines above; POSITION only.
+        line=921,
     ),
     # C6 stage 3 (ADR-047): the barrier journal's database-clock read for
     # hold ages; the read connection is handed to read_landscape_transaction_time.

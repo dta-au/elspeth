@@ -41,6 +41,7 @@ from elspeth import __version__
 from elspeth.contracts import RunStatus
 from elspeth.contracts.blobs import BlobRecord
 from elspeth.contracts.chargeable_admission import ChargeableAdmissionPolicy
+from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, mint_worker_id
 from elspeth.contracts.credential_material import scrub_credential_material
 from elspeth.contracts.errors import AuditIntegrityError
@@ -386,14 +387,23 @@ def _finalize_orphaned_landscape_runs(
                 # still live means the run is NOT orphaned and is left alone.
                 try:
                     coordination_token = _acquire_orphaned_run_leadership(repositories, run_id=landscape_run_id)
-                except NonResumableRunError:
-                    structlog.get_logger().warning(
-                        "orphan_landscape_run_leader_live",
+                except NonResumableRunError as exc:
+                    if exc.cause is not ResumeRefusalCause.RUN_NOT_RUNNING:
+                        structlog.get_logger().warning(
+                            "orphan_landscape_run_leader_live",
+                            landscape_run_id=landscape_run_id,
+                            operator_action="run still led by a live worker; reconciliation deferred",
+                        )
+                        continue
+                    # The run ended on its own after the read above. It keeps
+                    # its own outcome, exactly as a run that had ended before
+                    # the read: reconciliation is complete with no write here.
+                    structlog.get_logger().info(
+                        "orphan_landscape_run_ended_before_takeover",
                         landscape_run_id=landscape_run_id,
-                        operator_action="run still led by a live worker; reconciliation deferred",
                     )
-                    continue
-                _finalize_orphan_as_interrupted(repositories, coordination_token=coordination_token)
+                else:
+                    _finalize_orphan_as_interrupted(repositories, coordination_token=coordination_token)
             complete_run_ids.update(session_run_ids)
     if absent_run_ids:
         structlog.get_logger().error(

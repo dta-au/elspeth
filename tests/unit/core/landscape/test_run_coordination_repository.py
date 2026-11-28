@@ -33,7 +33,7 @@ import socket
 from collections.abc import Iterator, MutableMapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import cast
+from typing import cast, get_args
 
 import pytest
 from sqlalchemy import create_engine, delete, event, insert, select, update
@@ -57,6 +57,7 @@ from elspeth.core.landscape.run_coordination_repository import (
     CoordinationEventRow,
     RunCoordinationRepository,
     SeatReleaseOutcome,
+    TakeoverEntryPoint,
     fenced_leader_transaction,
     record_coordination_events,
     verify_and_extend_leader_fence,
@@ -81,6 +82,11 @@ RUN_ID = "run-coord-1"
 # ``run_workers.registered_at``); never a deadline the repository compares.
 NOW = datetime(2026, 6, 12, 12, 0, 0, tzinfo=UTC)
 WINDOW = 80.0
+# The takeover matrix is read from the live entry-point type, so a new entry
+# point lands on the finalizing side unless it is added to _REVIVING here.
+_REVIVING: tuple[TakeoverEntryPoint, ...] = ("resume", "prepared-restart")
+_FINALIZING_ENTRY_POINTS = tuple(entry for entry in get_args(TakeoverEntryPoint) if entry not in _REVIVING)
+_ENDED_STATUSES = tuple(status.value for status in RunStatus if status is not RunStatus.RUNNING)
 
 
 class _PostgresEngineWithoutPragmas:
@@ -450,12 +456,12 @@ class TestAcquireRunLeadershipCAS:
             assert conn.execute(select(run_workers_table.c.worker_id).where(run_workers_table.c.worker_id == loser)).one_or_none() is None
         assert _events(engine) == events_before
 
-    @pytest.mark.parametrize("entry_point", ["abandon", "web-durable-cancel"])
-    @pytest.mark.parametrize("ended_status", ["failed", "interrupted", "completed", "completed_with_failures", "empty"])
+    @pytest.mark.parametrize("entry_point", _FINALIZING_ENTRY_POINTS)
+    @pytest.mark.parametrize("ended_status", _ENDED_STATUSES)
     def test_finalizing_takeover_refuses_a_run_that_is_no_longer_running(
-        self, engine: Tier1Engine, repo: RunCoordinationRepository, entry_point: str, ended_status: str
+        self, engine: Tier1Engine, repo: RunCoordinationRepository, entry_point: TakeoverEntryPoint, ended_status: str
     ) -> None:
-        """An abandon or web cancel finalizes only a running run.
+        """Every takeover that is not a resume or a prepared restart finalizes only a running run.
 
         A vacant seat on an ended run is refused with zero mutation. A
         succeeded run gets the same plain refusal, not the immutable-success
@@ -472,9 +478,9 @@ class TestAcquireRunLeadershipCAS:
         assert exc_info.value.cause is ResumeRefusalCause.RUN_NOT_RUNNING
         assert _coordination_image(engine) == before
 
-    @pytest.mark.parametrize("entry_point", ["abandon", "web-durable-cancel"])
-    def test_finalizing_takeover_of_a_running_run_with_a_lapsed_seat_is_admitted(
-        self, engine: Tier1Engine, repo: RunCoordinationRepository, entry_point: str
+    @pytest.mark.parametrize("entry_point", get_args(TakeoverEntryPoint))
+    def test_every_takeover_of_a_running_run_with_a_lapsed_seat_is_admitted(
+        self, engine: Tier1Engine, repo: RunCoordinationRepository, entry_point: TakeoverEntryPoint
     ) -> None:
         _seed_run(engine, status="running")
         register_run_leader(repo, run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
@@ -486,12 +492,12 @@ class TestAcquireRunLeadershipCAS:
         with engine.connect() as conn:
             assert conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == RUN_ID)).scalar_one() == "running"
 
-    @pytest.mark.parametrize("entry_point", ["resume", "prepared-restart"])
+    @pytest.mark.parametrize("entry_point", _REVIVING)
     @pytest.mark.parametrize("ended_status", ["failed", "interrupted"])
     def test_resuming_takeovers_still_flip_an_ended_run_to_running(
-        self, engine: Tier1Engine, repo: RunCoordinationRepository, entry_point: str, ended_status: str
+        self, engine: Tier1Engine, repo: RunCoordinationRepository, entry_point: TakeoverEntryPoint, ended_status: str
     ) -> None:
-        """Only the finalizing takeovers refuse an ended run; a resume or prepared restart takes it over and flips it to running."""
+        """Only a resume or a prepared restart takes over an ended run, flipping it to running."""
         _seed_run(engine, status=ended_status)
         token_a = register_run_leader(repo, run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
         repo.release_seat(token=token_a)
@@ -501,6 +507,41 @@ class TestAcquireRunLeadershipCAS:
         assert token.leader_epoch == 2
         with engine.connect() as conn:
             assert conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == RUN_ID)).scalar_one() == "running"
+
+    @pytest.mark.parametrize("entry_point", _REVIVING)
+    @pytest.mark.parametrize("terminal_status", ["completed", "completed_with_failures", "empty"])
+    def test_resuming_takeovers_of_a_succeeded_run_hit_the_immutable_success_backstop(
+        self, engine: Tier1Engine, repo: RunCoordinationRepository, entry_point: TakeoverEntryPoint, terminal_status: str
+    ) -> None:
+        _seed_run(engine, status=terminal_status)
+        token_a = register_run_leader(repo, run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
+        repo.release_seat(token=token_a)
+        before = _coordination_image(engine)
+
+        with pytest.raises(AuditIntegrityError, match="Successful terminal runs are immutable"):
+            repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW, entry_point=entry_point)
+
+        assert _coordination_image(engine) == before
+
+    @pytest.mark.parametrize("status", ["running", "failed", "interrupted"])
+    def test_unknown_entry_point_is_refused_before_any_read_or_write(
+        self, engine: Tier1Engine, repo: RunCoordinationRepository, status: str
+    ) -> None:
+        """The entry point is recorded verbatim, so a label outside the closed set never takes a seat."""
+        _seed_run(engine, status=status)
+        register_run_leader(repo, run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
+        _expire_seat(engine)
+        before = _coordination_image(engine)
+
+        with pytest.raises(AuditIntegrityError, match="Unknown run-leadership takeover entry point 'cli-resume-test'"):
+            repo.acquire_run_leadership(
+                run_id=RUN_ID,
+                worker_id=mint_worker_id(RUN_ID),
+                window_seconds=WINDOW,
+                entry_point=cast(TakeoverEntryPoint, "cli-resume-test"),
+            )
+
+        assert _coordination_image(engine) == before
 
 
 class TestAcquireExportLeadership:

@@ -6,6 +6,7 @@ import pytest
 from sqlalchemy import select
 
 from elspeth.contracts import RunStatus
+from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.run_prompt_input import RunPromptInputEvidence
 from elspeth.contracts.run_start import RunStartPermitBinding
@@ -252,3 +253,66 @@ def test_stale_leader_cannot_change_start_admission_or_setup(verb: str) -> None:
         assert len(additions) == 1
         assert additions[0].event_type == "fence_refusal"
         assert json.loads(additions[0].context_json)["verb"] == verb
+
+
+@pytest.mark.parametrize("owner_status", [status for status in RunStatus if status is not RunStatus.RUNNING])
+@pytest.mark.parametrize("owner_ends", ["before_the_cancel", "between_the_read_and_the_takeover"])
+def test_cancel_of_a_prepared_run_that_ends_on_its_own_keeps_the_runs_outcome(
+    monkeypatch: pytest.MonkeyPatch, owner_status: RunStatus, owner_ends: str
+) -> None:
+    """A run that ends on its own while a prepared cancel is under way keeps its own outcome.
+
+    The control ends it before the cancel reads the run; the interleave ends it
+    after that read and before the takeover. Both must leave the runs row and
+    the coordination events exactly as the owner's own completion wrote them.
+    """
+    from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
+
+    with make_landscape_db() as db:
+        factory = make_factory(db)
+        binding = RunStartPermitBinding("owner-ends-run", "owner-ends-permit", 1, "9" * 64)
+        factory.run_lifecycle.begin_run(
+            {},
+            "v1",
+            run_id=binding.run_id,
+            run_start_permit=binding,
+            openrouter_catalog_sha256="a" * 64,
+            openrouter_catalog_source="bundled",
+        )
+        owner = leader_token_for(db, binding.run_id)
+        owner_image: dict[str, object] = {}
+
+        def owner_records_its_outcome() -> None:
+            factory.run_lifecycle.complete_run(owner_status, coordination_token=owner)
+            factory.run_coordination.release_seat(token=owner)
+            with db.engine.connect() as conn:
+                owner_image["runs"] = conn.execute(select(runs_table)).all()
+                owner_image["events"] = conn.execute(select(run_coordination_events_table)).all()
+
+        if owner_ends == "before_the_cancel":
+            owner_records_its_outcome()
+        else:
+            real_acquire = RunCoordinationRepository.acquire_run_leadership
+
+            def owner_ends_before_the_takeover(
+                self: RunCoordinationRepository, *, run_id: str, worker_id: str, window_seconds: float, entry_point="resume"
+            ) -> CoordinationToken:
+                if not owner_image:
+                    owner_records_its_outcome()
+                return real_acquire(self, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds, entry_point=entry_point)
+
+            monkeypatch.setattr(RunCoordinationRepository, "acquire_run_leadership", owner_ends_before_the_takeover)
+
+        run = factory.run_lifecycle.materialize_cancelled_permit(
+            binding,
+            {},
+            "v1",
+            openrouter_catalog_sha256="a" * 64,
+            openrouter_catalog_source="bundled",
+        )
+
+        assert owner_image, "the owner's completion never ran"
+        assert run.status is owner_status
+        with db.engine.connect() as conn:
+            assert conn.execute(select(runs_table)).all() == owner_image["runs"]
+            assert conn.execute(select(run_coordination_events_table)).all() == owner_image["events"]

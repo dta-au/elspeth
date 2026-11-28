@@ -468,7 +468,7 @@ def test_cli_takeover_after_resumable_snapshot_defers_all_web_projection(recover
                 run_id=run_id,
                 worker_id=mint_worker_id(run_id),
                 window_seconds=80,
-                entry_point="cli-resume-test",
+                entry_point="resume",
             )
             with db.engine.connect() as conn:
                 before = tuple(

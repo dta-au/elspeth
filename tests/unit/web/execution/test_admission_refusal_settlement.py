@@ -117,3 +117,73 @@ def test_competing_resume_is_blocked_until_refusal_settlement_finishes(request, 
         )
         assert repositories.run_lifecycle.get_run(run.run_id).status is RunStatus.RUNNING
         repositories.run_coordination.release_seat(token=token)
+
+
+@pytest.mark.parametrize("owner_status", [status for status in RunStatus if status is not RunStatus.RUNNING])
+@pytest.mark.parametrize("owner_ends", ["before_the_refusal", "between_the_read_and_the_takeover"])
+def test_refused_start_of_a_run_that_ends_on_its_own_keeps_the_runs_outcome(request, monkeypatch, owner_status, owner_ends):
+    """A run that ends on its own while its refused start is settled keeps its own outcome.
+
+    The control ends it before the refusal reads the run; the interleave ends it
+    after that read and before the takeover. Both leave the runs row exactly as
+    the owner wrote it. An ended failure settles the Sessions refusal once; an
+    ended success refuses to settle, in both orders, without writing Sessions.
+    """
+    from unittest.mock import create_autospec
+
+    from sqlalchemy import select
+
+    from elspeth.contracts.errors import AuditIntegrityError
+    from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
+    from elspeth.core.landscape.schema import runs_table
+
+    execution_service = request.getfixturevalue("service")
+    sessions = request.getfixturevalue("mock_session_service")
+    loop = request.getfixturevalue("real_loop")
+    with LandscapeDB.in_memory() as db:
+        repositories = RecorderFactory(db)
+        run = repositories.run_lifecycle.begin_run(
+            {},
+            CANONICAL_VERSION,
+            run_id=str(uuid4()),
+            openrouter_catalog_sha256="a" * 64,
+            openrouter_catalog_source="bundled",
+        )
+        owner = leader_token_for(db, run.run_id)
+        owner_rows = []
+
+        def owner_records_its_outcome():
+            repositories.run_lifecycle.complete_run(owner_status, coordination_token=owner)
+            repositories.run_coordination.release_seat(token=owner)
+            with db.engine.connect() as conn:
+                owner_rows.append(conn.execute(select(runs_table)).all())
+
+        if owner_ends == "before_the_refusal":
+            owner_records_its_outcome()
+        else:
+            real_acquire = RunCoordinationRepository.acquire_run_leadership
+
+            def owner_ends_before_the_takeover(self, *, run_id, worker_id, window_seconds, entry_point="resume"):
+                if not owner_rows:
+                    owner_records_its_outcome()
+                return real_acquire(self, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds, entry_point=entry_point)
+
+            monkeypatch.setattr(RunCoordinationRepository, "acquire_run_leadership", owner_ends_before_the_takeover)
+        execution_service._blob_service = create_autospec(BlobServiceImpl, instance=True)
+        execution_service._blob_service.finalize_run_output_blobs.return_value = BlobFinalizationResult(finalized=(), errors=())
+        with patch("elspeth.web.execution.service.open_landscape_db", return_value=nullcontext(db)):
+            if owner_status in {RunStatus.FAILED, RunStatus.INTERRUPTED}:
+                loop.run_until_complete(execution_service._settle_admission_refusal(UUID(run.run_id), _execute_lease()))
+                sessions.session_operation_authority.mutate.assert_called_once()
+            else:
+                with pytest.raises(AuditIntegrityError, match="Admission refusal conflicts with a successful Landscape result"):
+                    loop.run_until_complete(execution_service._settle_admission_refusal(UUID(run.run_id), _execute_lease()))
+                sessions.session_operation_authority.mutate.assert_not_called()
+                # The lease owns its child failure: close surfaces it while
+                # still releasing lifecycle resources.
+                with pytest.raises(AuditIntegrityError, match="Admission refusal conflicts with a successful Landscape result"):
+                    loop.run_until_complete(_execute_lease().close())
+                assert _execute_lease().closed
+        assert len(owner_rows) == 1, "the owner's completion never ran"
+        with db.engine.connect() as conn:
+            assert conn.execute(select(runs_table)).all() == owner_rows[0]
