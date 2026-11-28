@@ -10,7 +10,7 @@ from elspeth.contracts.scheduler import GroupLossSpec
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.core.landscape.database import begin_write
 from elspeth.core.landscape.scheduler_repository import record_group_loss
-from tests.fixtures.landscape import make_recorder_with_run, register_test_node
+from tests.fixtures.landscape import RecorderSetup, make_recorder_with_run, register_test_node
 
 # Minimal contract for tests that only care about token/group lifecycle, not
 # contract content (mirrors test_token_recording.py's _MINIMAL_CONTRACT).
@@ -173,6 +173,7 @@ def test_collector_adoption_history_reads_scoped_state_and_close_evidence() -> N
     history = setup.factory.barrier_restore.get_collector_adoption_history(
         run_id=setup.run_id,
         node_ids=frozenset({collector}),
+        collector_names=frozenset({"stitch"}),
         token_ids=(member.token_id, "never-arrived"),
         group_ids=frozenset({"group-a", "group-failed", "group-open"}),
     )
@@ -181,9 +182,11 @@ def test_collector_adoption_history_reads_scoped_state_and_close_evidence() -> N
     assert history.released_group_ids == frozenset({"group-a"})
     assert history.failed_groups == frozenset({(collector, "group-failed")})
     assert history.terminal_token_ids == frozenset()
+    assert history.adopted_loss_groups == frozenset()
     wrong_node = setup.factory.barrier_restore.get_collector_adoption_history(
         run_id=setup.run_id,
         node_ids=frozenset({other}),
+        collector_names=frozenset({"stitch"}),
         token_ids=(member.token_id,),
         group_ids=frozenset({"group-a", "group-failed"}),
     )
@@ -193,6 +196,7 @@ def test_collector_adoption_history_reads_scoped_state_and_close_evidence() -> N
     both_nodes = setup.factory.barrier_restore.get_collector_adoption_history(
         run_id=setup.run_id,
         node_ids=frozenset({collector, other}),
+        collector_names=frozenset({"stitch"}),
         token_ids=(member.token_id,),
         group_ids=frozenset({"group-a", "group-failed"}),
     )
@@ -261,6 +265,7 @@ def test_collector_adoption_history_keys_nested_completion_by_its_own_collector(
     history = setup.factory.barrier_restore.get_collector_adoption_history(
         run_id=setup.run_id,
         node_ids=frozenset({outer, inner}),
+        collector_names=frozenset({"outer", "inner"}),
         token_ids=(arrival.token_id, finished.token_id),
         group_ids=frozenset({"group-outer"}),
     )
@@ -271,6 +276,140 @@ def test_collector_adoption_history_keys_nested_completion_by_its_own_collector(
     assert history.terminal_token_ids == frozenset({finished.token_id})
     assert history.released_group_ids == frozenset()
     assert history.failed_groups == frozenset()
+    assert history.adopted_loss_groups == frozenset()
+
+
+def _record_member_loss(setup: RecorderSetup, *, closer_name: str, group_id: str, token_id: str, adopt: bool) -> None:
+    """One member loss in the ledger through the production writer; ``adopt`` then marks it with the run's leader epoch."""
+    setup.factory.data_flow.create_token(row_id="row-losses", token_id=token_id, coordination_token=setup.coordination_token)
+    with begin_write(setup.db.engine) as conn:
+        record_group_loss(
+            conn,
+            run_id=setup.run_id,
+            spec=GroupLossSpec(closer_name=closer_name, group_id=group_id, member_key=token_id, token_id=token_id, reason="quarantined"),
+            recorded_by=setup.coordination_token.worker_id,
+            now=datetime(2026, 7, 30, tzinfo=UTC),
+        )
+    if adopt:
+        (loss,) = [loss for loss in setup.factory.scheduler.list_unadopted_group_losses(run_id=setup.run_id) if loss.token_id == token_id]
+        assert setup.factory.scheduler.adopt_group_losses(loss_ids=[loss.loss_id], coordination_token=setup.coordination_token) == 1
+
+
+def test_collector_adoption_history_reads_adopted_losses_per_collector_group() -> None:
+    """Only ADOPTED losses count, keyed by the ledger's collector name and scoped to the names and groups asked for."""
+    setup = make_recorder_with_run(run_id="run-collector-adoption-losses")
+    setup.factory.data_flow.create_row_with_token(
+        setup.source_node_id,
+        0,
+        {"id": 1},
+        row_id="row-losses",
+        source_row_index=0,
+        ingest_sequence=0,
+        coordination_token=setup.coordination_token,
+    )
+    _record_member_loss(setup, closer_name="stitch", group_id="group-a", token_id="lost-adopted", adopt=True)
+    _record_member_loss(setup, closer_name="stitch", group_id="group-b", token_id="lost-unadopted", adopt=False)
+    _record_member_loss(setup, closer_name="other", group_id="group-c", token_id="lost-elsewhere", adopt=True)
+    _record_member_loss(setup, closer_name="stitch", group_id="group-unasked", token_id="lost-unasked", adopt=True)
+    reads = setup.factory.barrier_restore
+    groups = frozenset({"group-a", "group-b", "group-c"})
+
+    def adopted(collector_names: frozenset[str]) -> frozenset[tuple[str, str]]:
+        return reads.get_collector_adoption_history(
+            run_id=setup.run_id, node_ids=frozenset(), collector_names=collector_names, token_ids=(), group_ids=groups
+        ).adopted_loss_groups
+
+    assert adopted(frozenset({"stitch"})) == frozenset({("stitch", "group-a")})
+    assert adopted(frozenset({"stitch", "other"})) == frozenset({("stitch", "group-a"), ("other", "group-c")})
+    assert adopted(frozenset()) == frozenset()
+
+
+def test_collector_adoption_history_ignores_another_runs_rows_for_the_same_groups() -> None:
+    """A second run's settled, failed, release and adopted-loss rows for the same node and group ids do not count.
+
+    The token-keyed facts (state, terminal) need no cross-run row: a token
+    id is the ``tokens`` primary key, so another run cannot hold one.
+    """
+    from sqlalchemy import insert
+
+    from elspeth.core.landscape.scheduler.restore_read_model import CollectorAdoptionHistory
+    from elspeth.core.landscape.schema import collector_group_failures_table, group_records_table
+
+    target = make_recorder_with_run(run_id="run-collector-adoption-target")
+    register_test_node(target.factory.data_flow, target.run_id, "collector", node_type=NodeType.COLLECTOR)
+    _target_row, arrival = target.factory.data_flow.create_row_with_token(
+        target.source_node_id, 0, {"id": 1}, source_row_index=0, ingest_sequence=0, coordination_token=target.coordination_token
+    )
+    other = make_recorder_with_run(run_id="run-collector-adoption-other", db=target.db)
+    collector = register_test_node(other.factory.data_flow, other.run_id, "collector", node_type=NodeType.COLLECTOR)
+    _other_row, opener = other.factory.data_flow.create_row_with_token(
+        other.source_node_id,
+        0,
+        {"id": 1},
+        row_id="row-losses",
+        source_row_index=0,
+        ingest_sequence=0,
+        coordination_token=other.coordination_token,
+    )
+    member = other.factory.data_flow.create_token(
+        row_id="row-losses",
+        token_id="other-member",
+        lineage_path=(LineageFrame(kind=FrameKind.EXPAND, group_id="group-a", member_key="other-member"),),
+        coordination_token=other.coordination_token,
+    )
+    release_opener = other.factory.data_flow.create_token(
+        row_id="row-losses", token_id="other-release-opener", coordination_token=other.coordination_token
+    )
+    now = datetime(2026, 7, 30, tzinfo=UTC)
+    group_row = {"run_id": other.run_id, "kind": "expand", "member_count": 1, "created_at": now}
+    with begin_write(other.db.engine) as conn:
+        conn.execute(
+            insert(group_records_table),
+            [
+                {**group_row, "group_id": "group-a", "opener_token_id": opener.token_id, "closes_group_id": None},
+                {**group_row, "group_id": "release", "opener_token_id": release_opener.token_id, "closes_group_id": "group-a"},
+            ],
+        )
+        conn.execute(
+            insert(collector_group_failures_table).values(
+                run_id=other.run_id,
+                group_id="group-a",
+                collector_node_id=collector,
+                failure_reason="collector_missing_members",
+                recorded_at=now,
+            )
+        )
+    state = other.factory.execution.begin_node_state(
+        member.token_id, collector, 1, {"id": 1}, member_token=other.coordination_token.membership
+    )
+    other.factory.execution.complete_node_state(
+        state.state_id, NodeStateStatus.COMPLETED, output_data={"id": 1}, duration_ms=1.0, member_token=other.coordination_token.membership
+    )
+    _record_member_loss(other, closer_name="stitch", group_id="group-a", token_id="other-lost", adopt=True)
+
+    def history(setup: RecorderSetup, token_id: str) -> CollectorAdoptionHistory:
+        return setup.factory.barrier_restore.get_collector_adoption_history(
+            run_id=setup.run_id,
+            node_ids=frozenset({collector}),
+            collector_names=frozenset({"stitch"}),
+            token_ids=(token_id,),
+            group_ids=frozenset({"group-a"}),
+        )
+
+    # Control: the other run's own read sees every row this test wrote.
+    seen = history(other, member.token_id)
+    assert seen.settled_groups == frozenset({(collector, "group-a")})
+    assert seen.failed_groups == frozenset({(collector, "group-a")})
+    assert seen.released_group_ids == frozenset({"group-a"})
+    assert seen.adopted_loss_groups == frozenset({("stitch", "group-a")})
+    assert history(target, arrival.token_id) == CollectorAdoptionHistory(
+        state_token_ids=frozenset(),
+        settled_groups=frozenset(),
+        released_group_ids=frozenset(),
+        failed_groups=frozenset(),
+        terminal_token_ids=frozenset(),
+        adopted_loss_groups=frozenset(),
+    )
 
 
 def test_barrier_restore_read_model_finds_one_durable_group_loss_by_closer() -> None:

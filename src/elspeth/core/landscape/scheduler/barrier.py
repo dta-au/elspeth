@@ -1102,21 +1102,27 @@ class BarrierJournalRepository:
     ) -> int:
         """Reset ``barrier_adopted_epoch`` to NULL for crash-window BLOCKED rows.
 
-        ADR-030 §E.3/§E.4 crash-window recovery at restore: a BLOCKED coalesce
-        row whose adoption CAS committed but whose accept() never wrote the
-        PENDING hold node_state must be re-classified as intake-pending so the
-        new leader's first journal-first intake adopts it properly and runs the
-        full accept-then-trigger path (including merge, failure and late-arrival
-        handling) — outcomes the post-restore phase cannot safely produce.
+        ADR-030 §E.3/§E.4 crash-window recovery at restore: a BLOCKED coalesce,
+        row_union or collector row whose adoption CAS committed but whose
+        accept() never wrote the hold node_state must be re-classified as
+        intake-pending so the new leader's first journal-first intake adopts it
+        properly and runs the full accept-then-trigger path (including merge,
+        failure, late-arrival and roster-close handling) — outcomes the
+        post-restore phase cannot safely produce.
 
         Resets ONLY BLOCKED rows (completed/terminal rows are left alone).
-        Returns the count of rows actually reset (should equal len(work_item_ids)
-        unless a row transitioned out of BLOCKED between the holdless-detection
-        read and this call — a non-matching count is logged but not fatal because
-        the next intake pass will re-classify the row correctly).
+        Returns the count of rows actually reset, which is below
+        ``len(work_item_ids)`` when a row left BLOCKED between the
+        holdless-detection read and this call. Without ``expected_count`` a
+        short count commits and is the caller's to judge: the coalesce caller
+        logs it and lets the next intake re-classify the row, and the row_union
+        caller raises after the commit. With ``expected_count`` (the collector
+        caller) a mismatch raises inside this verb's fenced transaction and
+        rolls back, so no row is reset (see the last paragraph).
 
         Called from ``BarrierRecoveryCoordinator.restore_from_journal`` for
-        holdless non-completed rows, before any executor state is touched.
+        holdless rows with no accept or closure evidence, before the matching
+        executor's restore touches its memory.
 
         Leader-fenced (ADR-030 §D4, ADR-048). This verb previously ran on a bare
         ``begin_write``, and its docstring argued confidently that it was

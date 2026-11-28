@@ -100,6 +100,10 @@ class CollectorAdoptionHistory:
     outer group settling at the outer collector. ``released_group_ids`` names
     the group the release closed (``group_records.closes_group_id``), which
     only that group's own collector writes, so it needs no node key.
+    ``adopted_loss_groups`` is keyed the way the loss ledger is,
+    ``(collector name, group_id)`` (``group_losses.closer_name`` holds the
+    collector's name, not its node id), and names each group with at least
+    one member loss a leader already adopted (``adopted_epoch`` set).
     """
 
     state_token_ids: frozenset[str]
@@ -107,6 +111,7 @@ class CollectorAdoptionHistory:
     released_group_ids: frozenset[str]
     failed_groups: frozenset[tuple[str, str]]
     terminal_token_ids: frozenset[str]
+    adopted_loss_groups: frozenset[tuple[str, str]]
 
 
 def collector_scoped_completion_conflict(
@@ -331,6 +336,7 @@ class BarrierRestoreReadModel:
         *,
         run_id: str,
         node_ids: frozenset[str],
+        collector_names: frozenset[str],
         token_ids: tuple[str, ...],
         group_ids: frozenset[str],
     ) -> CollectorAdoptionHistory:
@@ -343,15 +349,23 @@ class BarrierRestoreReadModel:
         also use the configured collector node set, and settled and failed
         groups carry the node they were recorded at.
 
+        Adopted member losses are read per ``(collector name, group)`` from the
+        loss ledger, scoped to ``collector_names``. An adopted loss is never
+        listed again by the intake replay, and intake opens a group without
+        reading the ledger, so only the executor's restore of a pending group
+        brings such a loss back into memory. An unadopted loss is not reported:
+        the replay still delivers it, and opens the group to do so.
+
         Every read runs in ONE snapshot: followers keep writing node states,
-        outcomes, lineage frames and group records while the leader restores,
-        so separate reads could each see a different moment.
+        outcomes, lineage frames, group records and losses while the leader
+        restores, so separate reads could each see a different moment.
         """
         states: set[str] = set()
         terminals: set[str] = set()
         settled: set[tuple[str, str]] = set()
         released: set[str] = set()
         failed: set[tuple[str, str]] = set()
+        adopted_losses: set[tuple[str, str]] = set()
         with self._ops.read_snapshot() as snapshot:
             if node_ids:
                 for chunk in bind_budget_chunks(token_ids, binds_per_item=2):
@@ -405,12 +419,23 @@ class BarrierRestoreReadModel:
                     .distinct()
                 )
                 released.update(str(row.closes_group_id) for row in rows)
+                if collector_names:
+                    rows = snapshot.select_all(
+                        select(group_losses_table.c.closer_name, group_losses_table.c.group_id)
+                        .where(group_losses_table.c.run_id == run_id)
+                        .where(group_losses_table.c.closer_name.in_(collector_names))
+                        .where(group_losses_table.c.group_id.in_(chunk))
+                        .where(group_losses_table.c.adopted_epoch.isnot(None))
+                        .distinct()
+                    )
+                    adopted_losses.update((str(row.closer_name), str(row.group_id)) for row in rows)
         return CollectorAdoptionHistory(
             state_token_ids=frozenset(states),
             settled_groups=frozenset(settled),
             released_group_ids=frozenset(released),
             failed_groups=frozenset(failed),
             terminal_token_ids=frozenset(terminals),
+            adopted_loss_groups=frozenset(adopted_losses),
         )
 
     def get_recorded_collector_group_failures(
