@@ -15,6 +15,7 @@ from elspeth.web.required_sql_outcomes import RequiredSQLRaised, RequiredSQLRetu
 from elspeth.web.required_work import SOURCE_MAPPING, RequiredWorkCoordinator, RequiredWorkSource
 from elspeth.web.sessions.models import composition_proposals_table, proposal_events_table
 from elspeth.web.sessions.pipeline_rejection_finish_once import PipelineRejectionRaised, PipelineRejectionReturned
+from tests.fixtures import composer_operation_store
 from tests.unit.web.sessions.test_pipeline_rejection_required import (
     invoke,
     prepared_rejection,
@@ -22,7 +23,7 @@ from tests.unit.web.sessions.test_pipeline_rejection_required import (
     rejection_work,
 )
 
-pytest_plugins = ("tests.unit.web.coordination.test_composer_operation_authority",)
+operation_store = composer_operation_store.operation_store
 
 
 @pytest.mark.asyncio
