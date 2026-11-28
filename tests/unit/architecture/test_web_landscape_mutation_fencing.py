@@ -5030,7 +5030,7 @@ _ADMISSION_REFUSAL_CALLER = (
 # Equality includes both finally releases and the durable completion ordering.
 # A running run that ends on its own before the refusal's takeover is
 # reconciled with the status it ended with: 1c89bb09… -> the value below.
-_ADMISSION_REFUSAL_RECIPE_SHA256 = "692ce22bc24e58ec99c791dd557290f85f45b8d33fe22c76a73458c06d72a958"
+_ADMISSION_REFUSAL_RECIPE_SHA256 = "d1623029806f8be218c28801e48850f0403f31efe39724c6caae249b492e3482"
 _EXACT_ESTABLISHMENT_CALLERS = {
     "acquire_reconciliation_leadership": frozenset(
         {
@@ -17395,7 +17395,9 @@ def register_run_leader_on(self, conn: Connection, *, run_id: str, worker_id: st
     return token
 """,
     ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository.acquire_run_leadership"): """
-def acquire_run_leadership(self, *, run_id: str, worker_id: str, window_seconds: float, entry_point: TakeoverEntryPoint='resume') -> CoordinationToken:
+def acquire_run_leadership(self, *, run_id: str, worker_id: str, window_seconds: float, entry_point: TakeoverEntryPoint) -> CoordinationToken:
+    if entry_point not in _TAKEOVER_ENTRY_POINTS:
+        raise AuditIntegrityError(f'Unknown run-leadership takeover entry point {entry_point!r}')
     try:
         with begin_write(self._engine) as conn:
             token = self._acquire_run_leadership_on(conn, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds, entry_point=entry_point)
@@ -17408,9 +17410,7 @@ def acquire_run_leadership(self, *, run_id: str, worker_id: str, window_seconds:
 """,
     ("src/elspeth/core/landscape/run_coordination_repository.py", "RunCoordinationRepository._acquire_run_leadership_on"): """
 def _acquire_run_leadership_on(self, conn: Connection, *, run_id: str, worker_id: str, window_seconds: float, entry_point: TakeoverEntryPoint) -> CoordinationToken:
-    if entry_point not in _TAKEOVER_ENTRY_POINTS:
-        raise AuditIntegrityError(f'Unknown run-leadership takeover entry point {entry_point!r}')
-    seat = conn.execute(select(run_coordination_table.c.leader_worker_id, run_coordination_table.c.leader_epoch, run_coordination_table.c.leader_heartbeat_expires_at).where(run_coordination_table.c.run_id == run_id).with_for_update()).one_or_none()
+    seat =conn.execute(select(run_coordination_table.c.leader_worker_id, run_coordination_table.c.leader_epoch, run_coordination_table.c.leader_heartbeat_expires_at).where(run_coordination_table.c.run_id == run_id).with_for_update()).one_or_none()
     if seat is None:
         raise AuditIntegrityError(f'Run {run_id!r} has no run_coordination seat row; at schema epoch 21 begin_run creates it atomically with the run. The audit DB is corrupt or was written by incompatible code.')
     database_now = read_landscape_decision_time(conn)
@@ -17860,8 +17860,10 @@ def materialize_cancelled_permit(self, binding: RunStartPermitBinding, config: M
             if exc.cause is not ResumeRefusalCause.RUN_NOT_RUNNING:
                 raise
             ended = self.get_run(binding.run_id)
-            if ended is None or ended.status not in _TERMINAL_RUN_STATUSES:
-                raise AuditIntegrityError('Prepared cancellation was refused for a run that has not ended') from exc
+            if ended is None:
+                raise AuditIntegrityError('Prepared cancellation lost its run record') from exc
+            if ended.status not in _TERMINAL_RUN_STATUSES:
+                raise
             return ended
     try:
         if pre_effect_guard is not None:

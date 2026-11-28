@@ -3698,7 +3698,7 @@ class TestOrphanLandscapeReconciliation:
                 real_acquire = RunCoordinationRepository.acquire_run_leadership
 
                 def owner_ends_before_the_takeover(
-                    self: RunCoordinationRepository, *, run_id: str, worker_id: str, window_seconds: float, entry_point="resume"
+                    self: RunCoordinationRepository, *, run_id: str, worker_id: str, window_seconds: float, entry_point
                 ) -> CoordinationToken:
                     if not owner_image:
                         owner_records_its_outcome()

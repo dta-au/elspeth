@@ -1172,6 +1172,71 @@ async def test_execute_rejects_lease_subclass_before_any_effect(execution_fixtur
     assert executor.submit_calls == []
 
 
+@pytest.mark.asyncio
+async def test_recovery_refused_start_of_a_revived_run_defers(
+    execution_fixture: ExecutionTestCustody,
+) -> None:
+    """A refused start whose run a resume revived first defers to the next pass; the recovery task keeps running."""
+    from structlog.testing import capture_logs
+
+    from elspeth.contracts.checkpoint import ResumeRefusalCause
+    from elspeth.core.checkpoint.recovery import NonResumableRunError
+
+    service, sessions, executor = _execution_service(asyncio.get_running_loop(), execution_fixture)
+    session_id = uuid4()
+    run_id = uuid4()
+    run = RunRecord(
+        id=run_id,
+        session_id=session_id,
+        state_id=uuid4(),
+        status="running",
+        started_at=datetime.now(UTC),
+        finished_at=None,
+        rows_processed=0,
+        rows_succeeded=0,
+        rows_failed=0,
+        rows_routed_success=0,
+        rows_routed_failure=0,
+        rows_quarantined=0,
+        error=None,
+        landscape_run_id=None,
+        pipeline_yaml=None,
+    )
+    sessions.assess_run_start_admission.return_value = RunStartPermitRecord(
+        run_id=str(run_id),
+        state=StartPermitState.REFUSED,
+        permit_id=None,
+        permit_epoch=None,
+        subject_hash=None,
+        issued_at=None,
+        cancelled_at=None,
+    )
+    sessions.get_session.return_value = SimpleNamespace(
+        archived_at=None,
+        user_id=_USER_ID,
+        auth_provider_type="local",
+    )
+    refusal = NonResumableRunError(str(run_id), "run is no longer running", cause=ResumeRefusalCause.RUN_NOT_RUNNING)
+    lease, authority = await _canonical_execute_lease(service, execution_fixture, session_id=session_id)
+    authority.release_allowed.set()
+    try:
+        with (
+            patch.object(service, "_restore_admitted_run", return_value=SimpleNamespace(settings=object())),
+            patch.object(service, "_settle_admission_refusal", side_effect=refusal) as settle,
+            capture_logs() as logs,
+        ):
+            assert await service.recover_run(run, lease, resume_existing=False) is False
+        settle.assert_awaited_once()
+        sessions.session_operation_authority.mutate.assert_not_called()
+        assert executor.submit_calls == []
+        deferrals = [entry for entry in logs if entry["event"] == "run_recovery_settlement_deferred"]
+        assert [(entry["run_id"], entry["settlement"], entry["refusal_cause"]) for entry in deferrals] == [
+            (str(run_id), "admission_refusal", ResumeRefusalCause.RUN_NOT_RUNNING.value)
+        ]
+    finally:
+        await lease.close()
+
+
 def _durable_effect_call_counts(session_service: Any) -> dict[str, int]:
     """Call counts of the four session-service effects a run submission may originate."""
     return {
@@ -3443,7 +3508,9 @@ def _exact_recovery_lease_owner_edges(member: _FunctionNode) -> frozenset[int]:
             node.id = alpha_roles[node.id]
         elif isinstance(node, ast.ExceptHandler) and node.name in alpha_roles:
             node.name = alpha_roles[node.name]
-    reviewed_shape = "dffc172aceff6d46811c7db090e69d4fe70a5428ed8eec521e695a8cd8a8c17c"
+    # The refused start defers a revived run (catch, log, return False); no new
+    # lease consumer: dffc172a… -> the value below, by measurement.
+    reviewed_shape = "f82f714c8d24bd895ea59f15da1e0f8c453a64ccd0bb8942ee5a065e98c96d76"
     if hashlib.sha256(_stable_ast_bytes(canonical)).hexdigest() != reviewed_shape:
         return frozenset()
     return frozenset(

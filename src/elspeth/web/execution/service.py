@@ -3317,7 +3317,20 @@ class ExecutionServiceImpl:
         if permit.state is StartPermitState.CANCELLED_BEFORE_PERMIT:
             return False
         if permit.state is StartPermitState.REFUSED or permit.execution_refusal is not None:
-            await self._settle_admission_refusal(run.id, session_operation_lease)
+            try:
+                await self._settle_admission_refusal(run.id, session_operation_lease)
+            except NonResumableRunError as exc:
+                # A live competing seat, or a resume that revived the run
+                # before the refusal's takeover: the next pass re-observes it.
+                slog.warning(
+                    "run_recovery_settlement_deferred",
+                    run_id=str(run.id),
+                    settlement="admission_refusal",
+                    exc_class=type(exc).__name__,
+                    refusal_cause=exc.cause.value,
+                    operator_action="none; the next recovery pass re-observes this run",
+                )
+                return False
             return False
         if session is None:
             session = await self._session_service.get_session(run.session_id)
@@ -3432,8 +3445,13 @@ class ExecutionServiceImpl:
                         if exc.cause is not ResumeRefusalCause.RUN_NOT_RUNNING:
                             raise
                         ended = repositories.run_lifecycle.get_run(str(run_id))
-                        if ended is None or ended.status is RunStatus.RUNNING:
-                            raise AuditIntegrityError("Admission refusal takeover was refused for a run that has not ended") from exc
+                        if ended is None:
+                            raise AuditIntegrityError("Admission refusal lost its Landscape run record") from exc
+                        if ended.status is RunStatus.RUNNING:
+                            # A resume or prepared restart revived the run in
+                            # the gap. That is a race, not corruption: the
+                            # caller defers.
+                            raise
                         expected_status = ended.status
                 else:
                     expected_status = existing.status
@@ -5147,6 +5165,18 @@ class ExecutionServiceImpl:
             return None
 
         except (NonResumableRunError, _RunRecoveryRequired) as exc:
+            if isinstance(exc, NonResumableRunError) and exc.cause is ResumeRefusalCause.RUN_NOT_RUNNING:
+                # A takeover was refused because another process revived the
+                # run first. That process settles it; recording recovery-required
+                # here would claim a compatibility mismatch that never happened.
+                slog.warning(
+                    "run_worker_takeover_deferred",
+                    run_id=run_id,
+                    exc_class=type(exc).__name__,
+                    refusal_cause=exc.cause.value,
+                    operator_action="none; the reviving process or the next recovery pass settles this run",
+                )
+                return None
             if isinstance(exc, NonResumableRunError) and resume_existing:
                 # The hook runs inside this handler, so the sibling handlers
                 # above do not see what it raises. An envelope refusal from its

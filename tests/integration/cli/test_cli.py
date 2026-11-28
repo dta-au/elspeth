@@ -665,7 +665,10 @@ def _seed_joinable_completed_pipeline_run(tmp_path: Path) -> tuple[Path, str]:
             run_id = conn.execute(select(runs_table.c.run_id)).scalar_one()
             conn.execute(update(runs_table).where(runs_table.c.run_id == run_id).values(status="running", completed_at=None))
         RunCoordinationRepository(db.engine).acquire_run_leadership(
-            run_id=run_id, worker_id=f"worker:{run_id}:leaderabc123", window_seconds=3600
+            run_id=run_id,
+            worker_id=f"worker:{run_id}:leaderabc123",
+            window_seconds=3600,
+            entry_point="resume",
         )
     finally:
         db.close()

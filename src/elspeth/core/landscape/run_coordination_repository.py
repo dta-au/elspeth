@@ -1031,16 +1031,25 @@ class RunCoordinationRepository:
         run_id: str,
         worker_id: str,
         window_seconds: float,
-        entry_point: TakeoverEntryPoint = "resume",
+        entry_point: TakeoverEntryPoint,
     ) -> CoordinationToken:
-        """The §B.4 seat-takeover CAS — resume()'s first durable act (TOCTOU closure).
+        """The §B.4 seat-takeover CAS — the first durable act of every takeover (TOCTOU closure).
+
+        ``entry_point`` is required and must be one of ``TakeoverEntryPoint``;
+        any other label is refused with ``AuditIntegrityError`` before the
+        transaction opens. Only ``resume`` and ``prepared-restart`` revive an
+        ended run; every other takeover finalizes a run that is still RUNNING
+        and is refused on any other status (step 1).
 
         One ``BEGIN IMMEDIATE`` transaction:
 
-        1. read the incumbent seat (``:prior``, may be vacant) and refuse a
-           terminally-successful run with ``AuditIntegrityError`` (the
-           immutable-success durable backstop — formerly update_run_status's
-           conditional UPDATE, subsumed by this verb);
+        1. read the incumbent seat (``:prior``, may be vacant) and the run's
+           status. A non-reviving takeover of a run that is not RUNNING is
+           refused with ``NonResumableRunError(RUN_NOT_RUNNING)`` and zero
+           mutation. A reviving takeover of a terminally-successful run is
+           refused with ``AuditIntegrityError`` (the immutable-success durable
+           backstop — formerly update_run_status's conditional UPDATE,
+           subsumed by this verb);
         2. seat CAS — bump ``leader_epoch``, claim the seat — admissible only
            when the seat is vacant or expired; rowcount 0 ⇒ ROLLBACK with zero
            mutation and ``NonResumableRunError("run leadership is held by
@@ -1062,6 +1071,10 @@ class RunCoordinationRepository:
         forensics (pids read on a plain read connection — WAL readers don't
         block on the writer).
         """
+        # Before BEGIN: under write contention a bad label must still be
+        # reported as itself, not as WriteLockHeldError.
+        if entry_point not in _TAKEOVER_ENTRY_POINTS:
+            raise AuditIntegrityError(f"Unknown run-leadership takeover entry point {entry_point!r}")
         try:
             with begin_write(self._engine) as conn:
                 token = self._acquire_run_leadership_on(
@@ -1087,8 +1100,6 @@ class RunCoordinationRepository:
         window_seconds: float,
         entry_point: TakeoverEntryPoint,
     ) -> CoordinationToken:
-        if entry_point not in _TAKEOVER_ENTRY_POINTS:
-            raise AuditIntegrityError(f"Unknown run-leadership takeover entry point {entry_point!r}")
         # Acquire the seat before sampling its expiry decision. A transaction
         # start timestamp would retain the entire lock wait (ADR-047).
         seat = conn.execute(

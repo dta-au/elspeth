@@ -4284,6 +4284,86 @@ def test_durable_recovery_refusal_defers_only_to_a_live_leader_seat(
     finalize.assert_not_called()
 
 
+@pytest.mark.parametrize("reviver", ["still_running", "already_finished"])
+def test_worker_takeover_refused_for_a_revived_run_writes_nothing(
+    service: ExecutionServiceImpl, mock_session_service: MagicMock, mock_settings: _WebSettingsStub, tmp_path: Path, reviver: str
+) -> None:
+    """A refused takeover of a run another process revived is settled by that process.
+
+    The recovery worker meets NonResumableRunError(RUN_NOT_RUNNING) when a
+    resume revived the run between its read and its takeover. Whether the
+    reviver still holds the seat or has already finished the run, the worker
+    writes no recovery-required label (no compatibility mismatch happened) and
+    leaves the runs row exactly as the reviver left it.
+    """
+    from sqlalchemy import select
+    from structlog.testing import capture_logs
+
+    from elspeth.contracts.checkpoint import ResumeRefusalCause
+    from elspeth.contracts.hashing import CANONICAL_VERSION
+    from elspeth.core.checkpoint.recovery import NonResumableRunError
+    from elspeth.core.landscape.database import LandscapeDB
+    from elspeth.core.landscape.factory import RecorderFactory
+    from elspeth.core.landscape.schema import runs_table
+    from elspeth.web.sessions.protocol import SessionOperationMutationTransaction, SessionOperationRunMutations
+    from tests.fixtures.landscape import leader_token_for
+
+    run_id = uuid4()
+    mock_settings.landscape_url = f"sqlite:///{tmp_path / 'audit.db'}"
+    with LandscapeDB.from_url(mock_settings.landscape_url, create_tables=True) as db:
+        repositories = RecorderFactory(db)
+        repositories.run_lifecycle.begin_run(
+            config={},
+            canonical_version=CANONICAL_VERSION,
+            run_id=str(run_id),
+            openrouter_catalog_sha256="0" * 64,
+            openrouter_catalog_source="bundled",
+        )
+        if reviver == "already_finished":
+            reviver_token = leader_token_for(db, str(run_id))
+            repositories.run_lifecycle.complete_run(RunStatus.FAILED, coordination_token=reviver_token)
+            repositories.run_coordination.release_seat(token=reviver_token)
+        with db.engine.connect() as conn:
+            runs_before = conn.execute(select(runs_table)).all()
+    transaction = MagicMock(spec=SessionOperationMutationTransaction)
+    transaction.runs = MagicMock(spec=SessionOperationRunMutations)
+    mock_session_service.session_operation_authority.mutate.side_effect = lambda _context, action: action(transaction)
+    mock_session_service.assess_run_start_admission.return_value = SimpleNamespace(state=StartPermitState.PENDING, execution_refusal=None)
+    mock_session_service.issue_run_start_permit.return_value = SimpleNamespace(
+        state=StartPermitState.START_PERMITTED,
+        execution_refusal=None,
+        admission_decision=None,
+        permit_id=uuid4(),
+        permit_epoch=1,
+        subject_hash="a" * 64,
+    )
+    refusal = NonResumableRunError(str(run_id), "run is no longer running", cause=ResumeRefusalCause.RUN_NOT_RUNNING)
+    with (
+        patch("elspeth.core.landscape.run_start_admission.RunStartAdmissionRepository.observe", side_effect=refusal) as observe,
+        patch.object(service, "_finalize_output_blobs") as finalize,
+        capture_logs() as logs,
+    ):
+        service._run_pipeline(
+            str(run_id),
+            _TEST_PIPELINE_YAML,
+            threading.Event(),
+            session_operation_lease=_execute_lease(),
+            durable_admission=True,
+            resume_existing=True,
+            restored_envelope=cast(Any, SimpleNamespace(settings=None)),
+        )
+    observe.assert_called_once()
+    transaction.runs.mark_recovery_required.assert_not_called()
+    mock_session_service.update_run_status.assert_not_called()
+    finalize.assert_not_called()
+    deferrals = [entry for entry in logs if entry["event"] == "run_worker_takeover_deferred"]
+    assert [(entry["run_id"], entry["refusal_cause"], entry["log_level"]) for entry in deferrals] == [
+        (str(run_id), ResumeRefusalCause.RUN_NOT_RUNNING.value, "warning")
+    ]
+    with LandscapeDB.from_url(mock_settings.landscape_url, create_tables=False) as db, db.engine.connect() as conn:
+        assert conn.execute(select(runs_table)).all() == runs_before
+
+
 class TestP2aCleanupCatchNarrowing:
     """Preserve redaction and programmer-error visibility before transfer.
 

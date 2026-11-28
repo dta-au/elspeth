@@ -19,7 +19,7 @@ from elspeth.contracts.errors import AbandonRefusedError, AuditIntegrityError, W
 from elspeth.core.checkpoint.recovery import NonResumableRunError, check_source_lifecycle_resumable
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
+from elspeth.core.landscape.run_coordination_repository import _REVIVING_ENTRY_POINTS, fenced_leader_transaction
 from elspeth.core.landscape.schema import run_coordination_events_table, run_start_admissions_table
 from elspeth.engine.orchestrator.abandon import abandon_leaderless_run
 from elspeth.plugins.sinks._local_file_effects import LocalFilePreconditionError
@@ -85,8 +85,10 @@ _STATUS_PRESERVING_ENTRY_POINTS = frozenset({"export", "reconciliation"})
 
 # The leaderships under which a run's owner executes it. A run interrupted while
 # the newest of them was its latest status change was interrupted by that owner
-# (a drain, or the loss of its session operation), not by an abandon.
-_OWNER_ENTRY_POINTS = frozenset({"run", "resume", "prepared-restart"})
+# (a drain, or the loss of its session operation), not by an abandon. "run" is
+# the first leader's registration, not a takeover; the rest are exactly the
+# takeovers that revive a run, read from the coordination repository's own set.
+_OWNER_ENTRY_POINTS: frozenset[str] = frozenset({"run"}) | _REVIVING_ENTRY_POINTS
 
 # How many of a run's newest leaderships are read to learn who interrupted it.
 # That leadership is normally at or near the top: a draining owner interrupts

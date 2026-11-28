@@ -346,7 +346,7 @@ class TestAcquireRunLeadershipCAS:
             conn.execute(update(runs_table).where(runs_table.c.run_id == RUN_ID).values(reproducibility_grade="full_reproducible"))
         _expire_seat(engine)
 
-        repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
+        repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW, entry_point="resume")
 
         with engine.connect() as conn:
             run = conn.execute(select(runs_table.c.status, runs_table.c.reproducibility_grade).where(runs_table.c.run_id == RUN_ID)).one()
@@ -361,7 +361,7 @@ class TestAcquireRunLeadershipCAS:
 
         leader_b = mint_worker_id(RUN_ID)
         before = landscape_database_now(engine)
-        token = repo.acquire_run_leadership(run_id=RUN_ID, worker_id=leader_b, window_seconds=WINDOW)
+        token = repo.acquire_run_leadership(run_id=RUN_ID, worker_id=leader_b, window_seconds=WINDOW, entry_point="resume")
         after = landscape_database_now(engine)
 
         assert token == CoordinationToken(run_id=RUN_ID, worker_id=leader_b, leader_epoch=2)
@@ -384,7 +384,7 @@ class TestAcquireRunLeadershipCAS:
         register_run_leader(repo, run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
         _expire_seat(engine)
 
-        token = repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
+        token = repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW, entry_point="resume")
         assert token.leader_epoch == 2
         with engine.connect() as conn:
             assert conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == RUN_ID)).scalar_one() == "running"
@@ -395,12 +395,12 @@ class TestAcquireRunLeadershipCAS:
         register_run_leader(repo, run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
         _expire_seat(engine)
         leader_b = mint_worker_id(RUN_ID)
-        repo.acquire_run_leadership(run_id=RUN_ID, worker_id=leader_b, window_seconds=WINDOW)
+        repo.acquire_run_leadership(run_id=RUN_ID, worker_id=leader_b, window_seconds=WINDOW, entry_point="resume")
         events_before = _events(engine)
 
         loser_c = mint_worker_id(RUN_ID)
         with pytest.raises(NonResumableRunError) as excinfo:
-            repo.acquire_run_leadership(run_id=RUN_ID, worker_id=loser_c, window_seconds=WINDOW)
+            repo.acquire_run_leadership(run_id=RUN_ID, worker_id=loser_c, window_seconds=WINDOW, entry_point="resume")
 
         assert "run leadership is held by" in str(excinfo.value)
         assert leader_b in str(excinfo.value)
@@ -418,7 +418,7 @@ class TestAcquireRunLeadershipCAS:
         """Epoch-21 invariant: begin_run mints the seat; a missing row is Tier-1."""
         _seed_run(engine, status="failed")
         with pytest.raises(AuditIntegrityError, match="no run_coordination seat row"):
-            repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
+            repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW, entry_point="resume")
 
     @pytest.mark.parametrize("terminal_status", ["completed", "completed_with_failures", "empty"])
     def test_immutable_success_backstop_refuses_takeover_with_zero_mutation(
@@ -444,7 +444,7 @@ class TestAcquireRunLeadershipCAS:
 
         loser = mint_worker_id(RUN_ID)
         with pytest.raises(AuditIntegrityError, match=r"from COMPLETED .*immutable|Successful terminal runs are immutable"):
-            repo.acquire_run_leadership(run_id=RUN_ID, worker_id=loser, window_seconds=WINDOW)
+            repo.acquire_run_leadership(run_id=RUN_ID, worker_id=loser, window_seconds=WINDOW, entry_point="resume")
 
         # Zero mutation: seat still vacant at epoch 1, run status untouched,
         # no loser registry row, no new ledger rows.
@@ -677,7 +677,7 @@ class TestIdentityEviction:
 
         leader_b = mint_worker_id(RUN_ID)
         before = landscape_database_now(engine)
-        repo.acquire_run_leadership(run_id=RUN_ID, worker_id=leader_b, window_seconds=WINDOW)
+        repo.acquire_run_leadership(run_id=RUN_ID, worker_id=leader_b, window_seconds=WINDOW, entry_point="resume")
         after = landscape_database_now(engine)
 
         deposed = _worker_row(engine, leader_a)
@@ -696,7 +696,7 @@ class TestIdentityEviction:
         stale_follower = mint_worker_id(RUN_ID)
         _seed_follower(engine, stale_follower, heartbeat_expires_at=landscape_database_now(engine) - timedelta(seconds=3600))  # long dead
 
-        repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
+        repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW, entry_point="resume")
 
         follower = _worker_row(engine, stale_follower)
         assert follower["status"] == "active"  # housekeeping eviction is slice 4, under the full §C.2 predicate
@@ -880,7 +880,7 @@ class TestWriteLockHeld:
             # A live-or-frozen peer holds the WAL write lock (BEGIN IMMEDIATE
             # taken at BEGIN by the slice-1 write-intent discipline).
             with begin_write(holder_engine), pytest.raises(WriteLockHeldError) as excinfo:
-                repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
+                repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW, entry_point="resume")
         finally:
             event.remove(engine, "connect", _shrink_busy_timeout)
 
@@ -1039,7 +1039,9 @@ class TestReleaseSeatAndSeatHolder:
         token = register_run_leader(repo, run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
         repo.release_seat(token=token)
 
-        new_token = repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
+        new_token = repo.acquire_run_leadership(
+            run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW, entry_point="resume"
+        )
         assert new_token.leader_epoch == 2
         # No incumbent to evict on the vacant-seat arm.
         assert [e for e in _events(engine) if e["event_type"] == "worker_evict"] == []
@@ -1127,7 +1129,7 @@ class TestRegistryVerbs:
         deposed = register_run_leader(repo, run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
         _expire_seat(engine)
         usurper = mint_worker_id(RUN_ID)
-        repo.acquire_run_leadership(run_id=RUN_ID, worker_id=usurper, window_seconds=WINDOW)
+        repo.acquire_run_leadership(run_id=RUN_ID, worker_id=usurper, window_seconds=WINDOW, entry_point="resume")
 
         events_before = _events(engine)
         snapshot = repo.worker_heartbeat(member_token=deposed.membership, window_seconds=WINDOW)
@@ -1259,7 +1261,7 @@ class TestRunCoordinationTruthTables:
         before = _coordination_image(engine)
         monkeypatch.setattr(coordination_module, "read_landscape_decision_time", lambda _conn: database_now)
         with pytest.raises(NonResumableRunError, match="run leadership is held by"):
-            repo.acquire_run_leadership(run_id=RUN_ID, worker_id="leader-b", window_seconds=WINDOW)
+            repo.acquire_run_leadership(run_id=RUN_ID, worker_id="leader-b", window_seconds=WINDOW, entry_point="resume")
         assert incumbent.leader_epoch == 1
         assert _coordination_image(engine) == before
 
@@ -1277,6 +1279,7 @@ class TestRunCoordinationTruthTables:
             run_id=RUN_ID,
             worker_id="leader-b",
             window_seconds=WINDOW,
+            entry_point="resume",
         )
         after = landscape_database_now(engine)
 
@@ -1524,7 +1527,7 @@ class TestEventLedgerDiscipline:
         before = [e["event_id"] for e in _events(engine)]
 
         with pytest.raises(NonResumableRunError):
-            repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
+            repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW, entry_point="resume")
 
         assert [e["event_id"] for e in _events(engine)] == before
 

@@ -258,6 +258,7 @@ def test_postgresql_takeover_excludes_exact_expiry_then_admits_after_boundary(po
             run_id=run_id,
             worker_id=equality_contender,
             window_seconds=30,
+            entry_point="resume",
         )
     assert len(decision_stamps) == 1
     assert capture_state_engine_image(db, run_id=run_id) == before_equality
@@ -271,6 +272,7 @@ def test_postgresql_takeover_excludes_exact_expiry_then_admits_after_boundary(po
             run_id=run_id,
             worker_id=successor_id,
             window_seconds=30,
+            entry_point="resume",
         )
     try:
         assert len(decision_stamps) == 1
@@ -321,12 +323,14 @@ def test_postgresql_concurrent_takeover_conditional_update_has_one_winner(postgr
                 run_id=run_id,
                 worker_id=first_id,
                 window_seconds=30,
+                entry_point="resume",
             ),
             second_db,
             lambda: RunCoordinationRepository(second_db.engine).acquire_run_leadership(
                 run_id=run_id,
                 worker_id=second_id,
                 window_seconds=30,
+                entry_point="resume",
             ),
         )
         winners = [outcome for outcome in outcomes if isinstance(outcome, CoordinationToken)]
@@ -396,6 +400,7 @@ def test_postgresql_active_leader_heartbeat_extends_both_rows_without_event(post
                 run_id=run_id,
                 worker_id=mint_worker_id(run_id),
                 window_seconds=30,
+                entry_point="resume",
             )
         assert _coordination_events(db, run_id=run_id) == events_before
     finally:
@@ -544,6 +549,7 @@ def test_release_and_takeover_share_seat_then_membership_lock_order(postgres_url
                 run_id=RUN_ID,
                 worker_id=successor_id,
                 window_seconds=30,
+                entry_point="resume",
             )
         except BaseException as exc:  # pragma: no cover - asserted below
             outcomes["acquire"] = exc

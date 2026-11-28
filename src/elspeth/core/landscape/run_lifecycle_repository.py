@@ -715,8 +715,12 @@ class RunLifecycleRepository:
                 # The run ended on its own after the advisory read above. It
                 # keeps its own outcome; the cancellation has nothing to write.
                 ended = self.get_run(binding.run_id)
-                if ended is None or ended.status not in _TERMINAL_RUN_STATUSES:
-                    raise AuditIntegrityError("Prepared cancellation was refused for a run that has not ended") from exc
+                if ended is None:
+                    raise AuditIntegrityError("Prepared cancellation lost its run record") from exc
+                if ended.status not in _TERMINAL_RUN_STATUSES:
+                    # A resume or prepared restart revived the run in the gap.
+                    # That is a race, not corruption: the caller defers.
+                    raise
                 return ended
         try:
             if pre_effect_guard is not None:

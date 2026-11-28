@@ -388,11 +388,19 @@ def _finalize_orphaned_landscape_runs(
                 try:
                     coordination_token = _acquire_orphaned_run_leadership(repositories, run_id=landscape_run_id)
                 except NonResumableRunError as exc:
-                    if exc.cause is not ResumeRefusalCause.RUN_NOT_RUNNING:
+                    if exc.cause is ResumeRefusalCause.LEADER_LIVE:
                         structlog.get_logger().warning(
                             "orphan_landscape_run_leader_live",
                             landscape_run_id=landscape_run_id,
                             operator_action="run still led by a live worker; reconciliation deferred",
+                        )
+                        continue
+                    if exc.cause is not ResumeRefusalCause.RUN_NOT_RUNNING:
+                        structlog.get_logger().warning(
+                            "orphan_landscape_run_takeover_refused",
+                            landscape_run_id=landscape_run_id,
+                            refusal_cause=exc.cause.value,
+                            operator_action="takeover refused; reconciliation deferred",
                         )
                         continue
                     # The run ended on its own after the read above. It keeps

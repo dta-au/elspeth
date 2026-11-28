@@ -295,7 +295,7 @@ def test_cancel_of_a_prepared_run_that_ends_on_its_own_keeps_the_runs_outcome(
             real_acquire = RunCoordinationRepository.acquire_run_leadership
 
             def owner_ends_before_the_takeover(
-                self: RunCoordinationRepository, *, run_id: str, worker_id: str, window_seconds: float, entry_point="resume"
+                self: RunCoordinationRepository, *, run_id: str, worker_id: str, window_seconds: float, entry_point
             ) -> CoordinationToken:
                 if not owner_image:
                     owner_records_its_outcome()
@@ -316,3 +316,65 @@ def test_cancel_of_a_prepared_run_that_ends_on_its_own_keeps_the_runs_outcome(
         with db.engine.connect() as conn:
             assert conn.execute(select(runs_table)).all() == owner_image["runs"]
             assert conn.execute(select(run_coordination_events_table)).all() == owner_image["events"]
+
+
+def test_cancel_of_a_prepared_run_revived_before_its_reread_defers_without_writing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A resume that revives the run between the cancel's refusal and its re-read wins: the cancel defers.
+
+    The owner ends the run, the cancel's takeover is refused as not running,
+    and a real resume takeover revives the run before the cancel re-reads it.
+    The cancel re-raises its refusal (a race, not corruption), writes nothing,
+    and the run stays running for the next recovery pass.
+    """
+    from elspeth.contracts.checkpoint import ResumeRefusalCause
+    from elspeth.contracts.coordination import mint_worker_id
+    from elspeth.core.checkpoint.recovery import NonResumableRunError
+    from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
+
+    with make_landscape_db() as db:
+        factory = make_factory(db)
+        binding = RunStartPermitBinding("revived-run", "revived-permit", 1, "8" * 64)
+        factory.run_lifecycle.begin_run(
+            {},
+            "v1",
+            run_id=binding.run_id,
+            run_start_permit=binding,
+            openrouter_catalog_sha256="a" * 64,
+            openrouter_catalog_source="bundled",
+        )
+        owner = leader_token_for(db, binding.run_id)
+        image: dict[str, object] = {}
+        real_acquire = RunCoordinationRepository.acquire_run_leadership
+
+        def owner_ends_then_a_resume_revives(
+            self: RunCoordinationRepository, *, run_id: str, worker_id: str, window_seconds: float, entry_point
+        ) -> CoordinationToken:
+            if entry_point != "cancel-prepared":
+                return real_acquire(self, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds, entry_point=entry_point)
+            factory.run_lifecycle.complete_run(RunStatus.FAILED, coordination_token=owner)
+            factory.run_coordination.release_seat(token=owner)
+            try:
+                return real_acquire(self, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds, entry_point=entry_point)
+            finally:
+                real_acquire(self, run_id=run_id, worker_id=mint_worker_id(run_id), window_seconds=window_seconds, entry_point="resume")
+                with db.engine.connect() as conn:
+                    image["runs"] = conn.execute(select(runs_table)).all()
+                    image["events"] = conn.execute(select(run_coordination_events_table)).all()
+
+        monkeypatch.setattr(RunCoordinationRepository, "acquire_run_leadership", owner_ends_then_a_resume_revives)
+
+        with pytest.raises(NonResumableRunError) as refused:
+            factory.run_lifecycle.materialize_cancelled_permit(
+                binding,
+                {},
+                "v1",
+                openrouter_catalog_sha256="a" * 64,
+                openrouter_catalog_source="bundled",
+            )
+
+        assert refused.value.cause is ResumeRefusalCause.RUN_NOT_RUNNING
+        assert image, "the revival never ran"
+        with db.engine.connect() as conn:
+            assert conn.execute(select(runs_table)).all() == image["runs"]
+            assert conn.execute(select(run_coordination_events_table)).all() == image["events"]
+            assert conn.execute(select(runs_table.c.status)).scalar_one() == RunStatus.RUNNING.value

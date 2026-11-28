@@ -864,7 +864,9 @@ def test_expired_pending_sink_lease_recovers_in_place_preserving_attempt_and_wor
         conn.execute(
             update(run_coordination_table).where(run_coordination_table.c.run_id == RUN_ID).values(leader_heartbeat_expires_at=expired_seat)
         )
-    authority = RunCoordinationRepository(engine).acquire_run_leadership(run_id=RUN_ID, worker_id="replacement-leader", window_seconds=3600)
+    authority = RunCoordinationRepository(engine).acquire_run_leadership(
+        run_id=RUN_ID, worker_id="replacement-leader", window_seconds=3600, entry_point="resume"
+    )
     assert repo.recover_expired_leases(coordination_token=authority) == 1
 
     with engine.connect() as conn:

@@ -6137,7 +6137,10 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # as it ended (body text only); 4ed1cfc1… -> the value below, and the
         # refusal-cause import above moves it +1 line. Acquisition, domain and
         # escape unchanged.
-        "cc91630c36830458",
+        # A run revived before the cancel's re-read re-raises the refusal (a
+        # missing run alone fails closed); body text only, cc91630c… -> the
+        # value below, line unchanged.
+        "cffd9c4cde587511",
         1,
         None,
         line=657,
@@ -6543,7 +6546,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # The abandon takeover's not-running refusal: +14 lines above; POSITION only.
         # The web-durable-cancel takeover joining the running-only set: +7 lines above; POSITION only.
         # The takeover entry points becoming a closed set: +14 lines above; POSITION only.
-        line=1529,
+        # The takeover entry point becoming required, checked before BEGIN: +11 lines above; POSITION only.
+        line=1540,
         connection_escape=True,
     ),
     WriterIdentity(
@@ -6559,7 +6563,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # The abandon takeover's not-running refusal: +14 lines above; POSITION only.
         # The web-durable-cancel takeover joining the running-only set: +7 lines above; POSITION only.
         # The takeover entry points becoming a closed set: +14 lines above; POSITION only.
-        line=2028,
+        # The takeover entry point becoming required, checked before BEGIN: +11 lines above; POSITION only.
+        line=2039,
         connection_escape=True,
     ),
     WriterIdentity(
@@ -6575,7 +6580,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # The abandon takeover's not-running refusal: +14 lines above; POSITION only.
         # The web-durable-cancel takeover joining the running-only set: +7 lines above; POSITION only.
         # The takeover entry points becoming a closed set: +14 lines above; POSITION only.
-        line=2053,
+        # The takeover entry point becoming required, checked before BEGIN: +11 lines above; POSITION only.
+        line=2064,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/run_lifecycle_repository.py",
@@ -6587,7 +6593,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         None,
         # The refusal-cause import and the prepared cancel's ended-run arm:
         # +13 lines above; POSITION only.
-        line=921,
+        # The prepared cancel deferring a revived run: +4 lines above; POSITION only.
+        line=925,
     ),
     # C6 stage 3 (ADR-047): the barrier journal's database-clock read for
     # hold ages; the read connection is handed to read_landscape_transaction_time.

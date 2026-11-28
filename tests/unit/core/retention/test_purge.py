@@ -1711,7 +1711,10 @@ def test_purge_reports_concurrent_resume_without_misclassifying_corruption(db: L
     def resume_after_snapshot(refs: list[str]) -> set[str]:
         affected = find_affected(refs)
         RunCoordinationRepository(db.engine).acquire_run_leadership(
-            run_id="resuming", worker_id="successor", window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
+            run_id="resuming",
+            worker_id="successor",
+            window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+            entry_point="resume",
         )
         return affected
 

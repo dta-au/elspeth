@@ -613,6 +613,7 @@ def test_postgresql_heartbeat_cas_loss_after_strict_recovery_records_only_lease_
             run_id=run_id,
             worker_id="leader-heartbeat-loss-successor",
             window_seconds=WINDOW,
+            entry_point="resume",
         )
         expire_lease(db.engine, claimed.work_item_id)
         assert repo.recover_expired_leases(coordination_token=successor, grace_seconds=0) == 1
@@ -690,6 +691,7 @@ def test_postgresql_transform_recovery_excludes_expiry_equality_then_rotates_onc
         run_id=run_id,
         worker_id="leader-transform-successor",
         window_seconds=WINDOW,
+        entry_point="resume",
     )
     try:
         before_equality = capture_state_engine_image(db, run_id=run_id)
@@ -823,6 +825,7 @@ def test_postgresql_sink_redrive_recovery_excludes_expiry_equality_and_preserves
         run_id=run_id,
         worker_id="leader-sink-successor",
         window_seconds=WINDOW,
+        entry_point="resume",
     )
     try:
         before_equality = capture_state_engine_image(db, run_id=run_id)
