@@ -85,7 +85,7 @@ _STATUS_PRESERVING_ENTRY_POINTS = frozenset({"export", "reconciliation"})
 
 # The leaderships under which a run's owner executes it. A run interrupted while
 # the newest of them was its latest status change was interrupted by that owner
-# (a drain), not by an abandon.
+# (a drain, or the loss of its session operation), not by an abandon.
 _OWNER_ENTRY_POINTS = frozenset({"run", "resume", "prepared-restart"})
 
 # How many of a run's newest leaderships are read to learn who interrupted it.
@@ -777,8 +777,8 @@ class RunRecoveryCoordinator:
                         asyncio.get_running_loop(),
                         settlement,
                         # Only this call's own abandon keeps the outputs. A run
-                        # found already interrupted (only its owner's drain
-                        # reaches here) finalizes them as base does.
+                        # found already interrupted (only its owner's own
+                        # interruption reaches here) finalizes them as base does.
                         abandoned_here,
                     ),
                     name="run-recovery-settlement",
@@ -983,7 +983,8 @@ class RunRecoveryCoordinator:
                 return
             if should_settle_mid_read(observation) and (
                 # An interrupted run settles here only when Landscape shows its
-                # owner interrupted it (a drain). An abandon, or an
+                # owner interrupted it (a drain, or the loss of its session
+                # operation). An abandon, or an
                 # interruption not found, takes base's route below.
                 observation.status == RunStatus.RUNNING
                 or await run_sync_in_worker(
