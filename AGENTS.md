@@ -357,8 +357,9 @@ holds:
   upgrade needs, plainly in the upgrade notes;
 - keep the current preserve/refuse contracts: a store or record the release
   cannot read is refused, never silently reinterpreted;
-- corrupt stored data fails closed; a shape an older writer legitimately
-  produced in a store the release still opens must still read;
+- corrupt or unrecognised stored data fails closed: a reader accepts only the
+  shapes the current code writes. A store from an older release is either
+  refused or migrated by hand, and the break is stated in the upgrade notes;
 - this policy grants no authority to run migrations, reset, wipe or downgrade
   any store. Those need the maintainer.
 
