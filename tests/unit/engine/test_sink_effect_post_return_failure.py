@@ -207,8 +207,8 @@ def test_the_recorded_refusal_names_are_exactly_the_named_refusal_types() -> Non
     """The executor's named types and the lifecycle's closed names are one set, each a caught refusal type."""
     named = sink_effects_module._NAMED_RESULT_REFUSALS
     assert {refusal.__name__ for refusal in named} == RESULT_REFUSAL_TYPE_NAMES
-    assert all(issubclass(refusal, sink_effects_module._RETURNED_RESULT_REFUSALS) for refusal in named)
-    # The isinstance fallback is order-free only while the two refusal bases are disjoint.
+    assert all(issubclass(refusal, (ValueError, LandscapeRecordError)) for refusal in named)
+    # The two refusal except clauses are order-free only while their bases are disjoint.
     assert not issubclass(LandscapeRecordError, ValueError)
     assert not issubclass(ValueError, LandscapeRecordError)
 

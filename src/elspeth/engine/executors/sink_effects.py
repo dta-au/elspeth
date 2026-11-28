@@ -93,28 +93,28 @@ _LANDSCAPE_CLOCK_RESOLUTION_SECONDS = 1.0
 # it is raised for values the executor itself supplies, and the encoder's one
 # TypeError means a sink plugin returned an object outside the closed result
 # union. Both are ELSPETH bugs in our own code (the executor or the plugin),
-# not refusals of data, so like any exception outside this tuple they keep
+# not refusals of data, so like any exception other than these two they keep
 # the unrecorded classification, which asserts nothing, and re-raise.
-_RETURNED_RESULT_REFUSALS = (ValueError, LandscapeRecordError)
+# ``_build_returned_record`` catches the two bases in their own except
+# clauses, so each knows the base it caught.
+#
 # The exact refusal types whose own name is recorded. Any other subclass
-# (one a plugin could define and name) records the refusal base it was caught
-# as, so the recorded name stays in the lifecycle's closed set.
+# records the refusal base it was caught as, so the recorded name stays in
+# the lifecycle's closed set.
 _NAMED_RESULT_REFUSALS: Final[frozenset[type[Exception]]] = frozenset(
     {ValueError, LandscapeRecordError, rfc8785.CanonicalizationError, rfc8785.IntegerDomainError, rfc8785.FloatDomainError}
 )
 
 
-def _refusal_type_name(exc: ValueError | LandscapeRecordError) -> str:
-    """The closed name a refused result records for the exception that refused it."""
-    # Chosen by type, never by name: an exact named type keeps its name, and
-    # any other subclass falls back by isinstance to the refusal base it was
-    # caught as. The two bases are disjoint (neither subclasses the other; a
-    # test pins it), so the order of the fallback checks cannot misname one.
+def _refusal_type_name(exc: Exception, caught_as: type[Exception]) -> str:
+    """The closed name a refused result records for the exception that refused it.
+
+    Chosen by type identity, never by name: an exact named type keeps its
+    name, and any other subclass records the base its except clause caught.
+    """
     if type(exc) in _NAMED_RESULT_REFUSALS:
         return type(exc).__name__
-    if isinstance(exc, LandscapeRecordError):
-        return LandscapeRecordError.__name__
-    return ValueError.__name__
+    return caught_as.__name__
 
 
 class SinkEffectExecutionSeam(StrEnum):
@@ -1801,26 +1801,34 @@ class SinkEffectCoordinator:
         Runs only after the call returned (and, at the sites that have them,
         its fault seam and the lease heartbeat; the inspect site has neither),
         so the provider's answer is held here. A refusal of that answer's
-        content, the external system's Tier 3 data (one of
-        ``_RETURNED_RESULT_REFUSALS``), is recorded as RESULT_REFUSED with its
-        closed type name from ``_refusal_type_name``. Anything else (an
+        content, the external system's Tier 3 data (a ValueError or a
+        LandscapeRecordError), is recorded as RESULT_REFUSED with its closed
+        type name from ``_refusal_type_name``. The two bases are disjoint
+        (neither subclasses the other; a test pins it), so the order of their
+        except clauses cannot misname one. Anything else (an
         ELSPETH bug, including a plugin contract break, which is a bug in our
         plugin's code, or an interrupt) keeps the plain unrecorded
         classification, which asserts nothing, and re-raises.
         """
         try:
             return build()
-        except _RETURNED_RESULT_REFUSALS as exc:
-            self._effects.mark_response_lost(
-                attempt_id,
-                coordination_token=coordination_token,
-                cause=SinkEffectResponseLostCause.RESULT_REFUSED,
-                refusal_type=_refusal_type_name(exc),
-            )
+        except LandscapeRecordError as exc:
+            self._record_result_refused(attempt_id, _refusal_type_name(exc, LandscapeRecordError), coordination_token=coordination_token)
+            raise
+        except ValueError as exc:
+            self._record_result_refused(attempt_id, _refusal_type_name(exc, ValueError), coordination_token=coordination_token)
             raise
         except BaseException:
             self._effects.mark_response_lost(attempt_id, coordination_token=coordination_token)
             raise
+
+    def _record_result_refused(self, attempt_id: str, refusal_type: str, *, coordination_token: CoordinationToken) -> None:
+        self._effects.mark_response_lost(
+            attempt_id,
+            coordination_token=coordination_token,
+            cause=SinkEffectResponseLostCause.RESULT_REFUSED,
+            refusal_type=refusal_type,
+        )
 
     # The decoder validates the durable envelope against the action it was
     # asked for — an INSPECT row whose evidence_json carries a commit envelope

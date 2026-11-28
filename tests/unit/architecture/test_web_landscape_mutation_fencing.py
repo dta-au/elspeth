@@ -1003,6 +1003,10 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
 # (a refused returned result) and #2 (any other post-return error, unrecorded).
 # Measured by scripts/fencing_inventory.py --baseline against a git archive of
 # 0a8d82cfe; the other four inventories and every violation set are unchanged.
+# Refusal clauses split: 277 unchanged. Arrived 1, departed 1: the refused
+# mark now sits in SinkEffectCoordinator._record_result_refused#1, so
+# _build_returned_record keeps only the unrecorded mark (as #1). Measured the
+# same way against a git archive of 3eccd59dc.
 _EXPECTED_CALL_COUNT = 277
 # Release integration retains the ACA callers and the Dataverse lifecycle
 # wrapper: six validation writes move from load() to _load_rows().
@@ -1030,9 +1034,11 @@ _EXPECTED_CALL_COUNT = 277
 # departures named at _EXPECTED_CALL_COUNT.
 # Collector pre-hold restore: 9e9a57ec… -> da17a1b4…, the one arrival
 # named at _EXPECTED_CALL_COUNT.
-# Response-lost cause: da17a1b4… -> the value below, the two arrivals named at
+# Response-lost cause: da17a1b4… -> a63b9285…, the two arrivals named at
 # _EXPECTED_CALL_COUNT.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "a63b92858f219f8b0dd31a80d32c705dcd31d9342255845d65192d6d497feaca"
+# Refusal clauses split: a63b9285… -> the value below, the arrival and
+# departure named at _EXPECTED_CALL_COUNT.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "b7256fe4af895408f407bf4d9328fb5602d1ed168dc17a3ec994a625cadf8bd7"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -9930,7 +9936,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/engine/executors/sink_effects.py",
             "SinkEffectCoordinator",
-            "8910a60ef6dda679e0368980029b59bc88fb85cbb7765657245900c6db6a0f05",
+            "5ae38329b912d68ab56ed0f9a2cada1b1eb31262943555fbd8fda5d4551165d8",
         ),
     )
     indexed = {unit.path: unit for unit in units}
