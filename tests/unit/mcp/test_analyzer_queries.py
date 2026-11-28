@@ -2349,6 +2349,63 @@ class TestListCollisions:
         assert field["winner_value_fingerprint"] == expected
         assert field["competing_value_fingerprints"][0] == ("branch1", expected)
 
+    def test_legacy_collision_container_holding_a_double_beyond_2_53_gets_the_canonical_hash(self) -> None:
+        """A raw legacy container holding a canonical double is fingerprinted with the canonical hash of that container."""
+        from sqlalchemy import text
+
+        from elspeth.mcp.analyzers.queries import list_collisions
+
+        setup = make_recorder_with_run(run_id="nested-double")
+        db = setup.db
+        factory = setup.factory
+        register_test_node(factory.data_flow, "nested-double", "coalesce-node", node_type=NodeType.COALESCE, plugin_name="coalesce:merge")
+        _row, token = factory.data_flow.create_row_with_token(
+            setup.source_node_id,
+            row_index=0,
+            data={"x": 1},
+            source_row_index=0,
+            ingest_sequence=0,
+            coordination_token=leader_coordination_token(factory, "nested-double"),
+        )
+        ns = factory.execution.begin_node_state(
+            token.token_id,
+            "coalesce-node",
+            step_index=1,
+            input_data={"x": 1},
+            member_token=leader_coordination_token(factory, "nested-double").membership,
+        )
+        nested = {"amount": float(2**60)}
+        context_after = canonical_json(
+            {
+                "union_field_collision_values": {"detail": [["branch1", nested], ["branch2", "small"]]},
+                "union_field_origins": {"detail": "branch1"},
+            }
+        )
+        with db.write_connection() as conn:
+            conn.execute(
+                text(
+                    """
+                    UPDATE node_states
+                    SET status = 'COALESCED',
+                        completed_at = datetime('now'),
+                        context_after_json = :context_after
+                    WHERE state_id = :state_id
+                    """
+                ),
+                {"state_id": ns.state_id, "context_after": context_after},
+            )
+
+        results = list_collisions(db, factory, "nested-double")
+
+        assert len(results) == 1
+        (field,) = results[0]["collision_fields"]
+        assert field["winner_branch"] == "branch1"
+        winner = field["winner_value_fingerprint"]
+        assert winner is not None
+        assert winner["value_type"] == "dict"
+        assert winner["value_hash"] == stable_hash({"amount": float(2**60)})
+        assert field["competing_value_fingerprints"][0] == ("branch1", winner)
+
     def test_filters_out_overlap_only_fields(self) -> None:
         """list_collisions filters fields where all branches have identical values.
 

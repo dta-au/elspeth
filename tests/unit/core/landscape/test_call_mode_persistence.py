@@ -286,7 +286,8 @@ def test_verification_read_refuses_a_stored_duplicate_difference_key(read_many: 
 
 
 @pytest.mark.parametrize("read_many", [False, True], ids=["single", "run"])
-def test_verification_read_keeps_a_stored_canonical_double_beyond_2_53(read_many: bool) -> None:
+def test_verification_read_preserves_stored_text_that_still_decodes_to_a_double_beyond_2_53(read_many: bool) -> None:
+    """Preservation pin, not a regression test for the loader's decoder: the read returns the stored text unchanged."""
     factory, source_operation, current_operation = _two_runs()
     current_call, _decision = _mismatch_decision(factory, source_operation, current_operation, '{"status": {"actual": 200}}')
     stored = canonical_json({"value": {"expected": float(2**60)}})
