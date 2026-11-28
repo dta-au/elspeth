@@ -38,7 +38,7 @@ from elspeth.contracts.audit_export import (
     audit_export_directory_bundle_manifest,
 )
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.hashing import canonical_json, stable_hash
+from elspeth.contracts.hashing import canonical_json, canonical_json_loads, stable_hash
 from elspeth.contracts.results import ArtifactDescriptor
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
@@ -439,7 +439,7 @@ def _parse_verified_records(
                 if not frame:
                     raise AuditExportBundleInputError("verified data chunk contains an empty record frame")
                 try:
-                    value = json.loads(frame)
+                    value = canonical_json_loads(frame)
                 except (UnicodeDecodeError, json.JSONDecodeError) as exc:
                     raise AuditExportBundleInputError("verified data chunk contains invalid JSON") from exc
                 if type(value) is not dict or canonical_json(value).encode("utf-8") != frame:
@@ -471,7 +471,7 @@ def _parse_verified_records(
         if manifest_bytes.endswith(b"\n"):
             raise AuditExportBundleInputError("final audit manifest must not carry a trailing newline")
         try:
-            manifest = json.loads(manifest_bytes)
+            manifest = canonical_json_loads(manifest_bytes)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise AuditExportBundleInputError("final audit manifest is not valid JSON") from exc
         if (

@@ -140,7 +140,11 @@ def _snapshot(
 
 
 def _forged_snapshot(record: dict[str, object]) -> tuple[SinkEffectAuditExportSnapshotInput, dict[str, bytes]]:
-    chunk_bytes = canonical_json(record).encode("utf-8") + b"\n"
+    return _forged_snapshot_frame(canonical_json(record).encode("utf-8"))
+
+
+def _forged_snapshot_frame(frame: bytes) -> tuple[SinkEffectAuditExportSnapshotInput, dict[str, bytes]]:
+    chunk_bytes = frame + b"\n"
     chunk_hash = hashlib.sha256(chunk_bytes).hexdigest()
     chunk = AuditExportSnapshotChunkInput(0, f"sha256:{chunk_hash}", chunk_hash, len(chunk_bytes), 1)
     manifest_object = {
@@ -276,6 +280,40 @@ def test_verification_records_have_a_dedicated_csv_with_exact_difference_evidenc
     assert [row["differences_json"] for row in rows] == [record["differences_json"] for record in records]
     assert [row["is_match"] for row in rows] == ["True", "False", ""]
     assert [row["source_call_id"] for row in rows] == ["source-0", "source-1", ""]
+
+
+def test_csv_bundle_accepts_a_verified_record_carrying_a_double_beyond_2_53(tmp_path: Path) -> None:
+    record = {"record_type": "node", "run_id": "run-1", "node_id": "n", "config": {"value": float(2**60)}}
+    snapshot, _manifest_bytes = _snapshot(records=(record,))
+
+    stage = _stage(_prepare(tmp_path / "audit", snapshot))
+    with (stage / "node.csv").open(newline="", encoding="utf-8") as stream:
+        rows = list(csv.DictReader(stream))
+
+    assert rows[0]["config.value"] == "1152921504606847000"
+
+
+def test_csv_bundle_refuses_a_non_canonical_over_range_integer_frame_as_input_error(tmp_path: Path) -> None:
+    canonical_frame = canonical_json({"record_type": "node", "run_id": "run-1", "node_id": "n", "config": {"value": float(2**60)}}).encode(
+        "utf-8"
+    )
+    frame = canonical_frame.replace(b"1152921504606847000", b"1152921504606846977")
+    assert frame != canonical_frame
+    snapshot, _objects = _forged_snapshot_frame(frame)
+
+    with pytest.raises(bundle_effects.AuditExportBundleInputError):
+        _prepare(tmp_path / "audit", snapshot)
+
+
+def test_csv_bundle_keeps_a_safe_integer_as_an_integer(tmp_path: Path) -> None:
+    record = {"record_type": "node", "run_id": "run-1", "node_id": "n", "config": {"value": 2**53 - 1}}
+    snapshot, _manifest_bytes = _snapshot(records=(record,))
+
+    stage = _stage(_prepare(tmp_path / "audit", snapshot))
+    with (stage / "node.csv").open(newline="", encoding="utf-8") as stream:
+        rows = list(csv.DictReader(stream))
+
+    assert rows[0]["config.value"] == "9007199254740991"
 
 
 @pytest.mark.parametrize("signed", [False, True])
