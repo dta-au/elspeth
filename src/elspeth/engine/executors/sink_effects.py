@@ -81,6 +81,16 @@ logger = logging.getLogger(__name__)
 # remaining validity of N seconds means the lease lapses inside [N, N + 1).
 _LANDSCAPE_CLOCK_RESOLUTION_SECONDS = 1.0
 
+# The exception types the validation of a returned provider result raises,
+# and only those: the evidence bound, credential scan, ordinal partition and
+# field checks in contracts/sink_effects.py raise ValueError and TypeError
+# (canonical JSON's own refusals are ValueError subclasses), the encoder
+# raises TypeError for a result outside the closed union, and the
+# precomputed-reconcile check raises LandscapeRecordError. Any other
+# exception there is an ELSPETH defect, not a refusal of the answer, so it
+# keeps the unrecorded classification.
+_RETURNED_RESULT_REFUSALS = (ValueError, TypeError, LandscapeRecordError)
+
 
 class SinkEffectExecutionSeam(StrEnum):
     """Deterministic crash seams at durable coordinator boundaries."""
@@ -1765,13 +1775,14 @@ class SinkEffectCoordinator:
 
         Runs only after the call, its fault seam and the lease heartbeat
         succeeded, so the provider's answer is held here: a refusal of that
-        answer is recorded as RESULT_REFUSED with the refusing exception's
-        type name. An interrupt (a non-Exception BaseException) refuses
-        nothing, so it keeps the plain unrecorded classification.
+        answer (one of ``_RETURNED_RESULT_REFUSALS``) is recorded as
+        RESULT_REFUSED with the refusing exception's type name. Anything else
+        (an ELSPETH defect, an interrupt) refuses nothing, so it keeps the
+        plain unrecorded classification.
         """
         try:
             return build()
-        except Exception as exc:
+        except _RETURNED_RESULT_REFUSALS as exc:
             self._effects.mark_response_lost(
                 attempt_id,
                 coordination_token=coordination_token,

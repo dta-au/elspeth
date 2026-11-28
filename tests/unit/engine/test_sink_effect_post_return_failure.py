@@ -213,22 +213,25 @@ def test_response_lost_evidence_refuses_an_inconsistent_cause(cause: Any, refusa
         response_lost_evidence(cause, refusal_type)
 
 
+# The calls raise ValueError, a type the post-return validation also raises
+# (as a sink's own result constructor does inside its call): only where the
+# raise happens may decide the cause, never its type.
 class _RaisingCommitSink(_CumulativeObservableSink):
     def commit_effect(self, plan: SinkEffectPlan, ctx: RestrictedSinkEffectContext) -> SinkEffectCommitResult:
         self.commit_calls += 1
-        raise RuntimeError("injected provider failure")
+        raise ValueError("injected provider failure")
 
 
 class _RaisingInspectSink(_CumulativeObservableSink):
     def inspect_effect(self, request: SinkEffectInspectionRequest, ctx: RestrictedSinkEffectContext) -> SinkEffectInspection:
         self.inspect_calls += 1
-        raise RuntimeError("injected provider failure")
+        raise ValueError("injected provider failure")
 
 
 class _RaisingReconcileSink(_ResultDerivedReconciledSink):
     def reconcile_effect(self, plan: SinkEffectPlan, ctx: RestrictedSinkEffectContext) -> SinkEffectReconcileResult:
         self.reconcile_calls += 1
-        raise RuntimeError("injected provider failure")
+        raise ValueError("injected provider failure")
 
 
 @pytest.mark.parametrize(
@@ -245,7 +248,7 @@ def test_a_raising_provider_call_stays_unrecorded(action: str, sink_type: type[_
     try:
         factory = make_factory(db)
         run_id, sink_id, members = _pipeline_members(factory, 1)
-        with pytest.raises(RuntimeError, match="injected provider failure"):
+        with pytest.raises(ValueError, match="injected provider failure"):
             SinkEffectCoordinator(factory=factory, worker_id="worker-a", coordination_token=leader_token_for(db, run_id)).execute(
                 _execution_request(run_id, sink_id, members), sink_type(_CumulativeTarget())
             )
@@ -253,6 +256,47 @@ def test_a_raising_provider_call_stays_unrecorded(action: str, sink_type: type[_
         assert attempt.state.value == "response_lost"
         assert attempt.evidence_json == UNRECORDED_BYTES
         assert UNRECORDED_BYTES in _error_call_payloads(db)
+    finally:
+        db.close()
+
+
+class _ArmsHeartbeatFailureOnCommit(_CumulativeObservableSink):
+    """Publishes, then arms one heartbeat failure for the check that follows its call."""
+
+    def __init__(self, target: _CumulativeTarget) -> None:
+        super().__init__(target)
+        self.armed = False
+
+    def commit_effect(self, plan: SinkEffectPlan, ctx: RestrictedSinkEffectContext) -> SinkEffectCommitResult:
+        result = super().commit_effect(plan, ctx)
+        self.armed = True
+        return result
+
+
+def test_a_failed_heartbeat_after_the_call_stays_unrecorded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The heartbeat raises LandscapeRecordError, a refusal type: its place before the post-return handler keeps it unrecorded."""
+    sink = _ArmsHeartbeatFailureOnCommit(_CumulativeTarget())
+    real_refresh = sink_effects_module._SinkEffectLeaseHeartbeat.refresh_and_check
+
+    def refresh_and_check(self: Any, *, coordination_token: Any) -> None:
+        if sink.armed:
+            sink.armed = False
+            raise LandscapeRecordError("injected heartbeat failure")
+        real_refresh(self, coordination_token=coordination_token)
+
+    db = make_landscape_db()
+    try:
+        factory = make_factory(db)
+        run_id, sink_id, members = _pipeline_members(factory, 1)
+        monkeypatch.setattr(sink_effects_module._SinkEffectLeaseHeartbeat, "refresh_and_check", refresh_and_check, raising=True)
+        with pytest.raises(LandscapeRecordError, match="injected heartbeat failure"):
+            SinkEffectCoordinator(factory=factory, worker_id="worker-a", coordination_token=leader_token_for(db, run_id)).execute(
+                _execution_request(run_id, sink_id, members), sink
+            )
+        assert sink.commit_calls == 1
+        (attempt,) = _attempts(db, run_id, "commit")
+        assert attempt.state.value == "response_lost"
+        assert attempt.evidence_json == UNRECORDED_BYTES
     finally:
         db.close()
 
@@ -291,6 +335,50 @@ def test_a_refused_returned_result_records_its_cause(
         payloads = _error_call_payloads(db)
         assert refused_bytes("TypeError") in payloads
         assert not any("quoted-plugin-key" in payload for payload in payloads)
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize(
+    ("action", "result_type", "sink_type", "member_ordinal"),
+    [
+        pytest.param("commit", SinkEffectCommitResult, _CumulativeObservableSink, None, id="commit"),
+        pytest.param("inspect", SinkEffectInspection, _CumulativeObservableSink, None, id="inspect"),
+        pytest.param("reconcile", SinkEffectReconcileResult, _ResultDerivedReconciledSink, None, id="reconcile"),
+        pytest.param("commit", SinkEffectCommitResult, _OversizedMemberSink, 0, id="member-commit"),
+    ],
+)
+def test_a_defect_after_the_return_is_not_recorded_as_a_refused_result(
+    monkeypatch: pytest.MonkeyPatch,
+    action: str,
+    result_type: type[SinkEffectReturnedResult],
+    sink_type: type[_CumulativeObservableSink],
+    member_ordinal: int | None,
+) -> None:
+    """Only the validation's own refusal types name a cause; any other error keeps the unrecorded classification."""
+    encode_returned_result = sink_effects_module.encode_sink_effect_returned_result
+
+    def fail(result: SinkEffectReturnedResult) -> Mapping[str, object]:
+        if type(result) is result_type:
+            raise RuntimeError("injected defect after the provider returned")
+        return encode_returned_result(result)
+
+    db = make_landscape_db()
+    try:
+        factory = make_factory(db, payload_store=MockPayloadStore())
+        run_id, sink_id, members = _pipeline_members(factory, 1)
+        sink = _OversizedMemberSink() if sink_type is _OversizedMemberSink else sink_type(_CumulativeTarget())
+        monkeypatch.setattr(sink_effects_module, "encode_sink_effect_returned_result", fail, raising=True)
+        with pytest.raises(RuntimeError, match="injected defect after the provider returned"):
+            SinkEffectCoordinator(factory=factory, worker_id="worker-a", coordination_token=leader_token_for(db, run_id)).execute(
+                _execution_request(run_id, sink_id, members), sink
+            )
+        lost = [
+            attempt.evidence_json
+            for attempt in _attempts(db, run_id, action, member_ordinal=member_ordinal)
+            if attempt.state.value == "response_lost"
+        ]
+        assert lost == [UNRECORDED_BYTES]
     finally:
         db.close()
 

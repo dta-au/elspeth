@@ -998,7 +998,12 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
 # before its hold is reset to pending, after the coalesce and row_union resets).
 # Measured by scripts/fencing_inventory.py --baseline against a git archive of
 # 2cef7228d; the other four inventories and every violation set are unchanged.
-_EXPECTED_CALL_COUNT = 275
+# Response-lost cause: 275 -> 277. Arrived 2, departed 0, moved 0:
+# SinkEffectCoordinator._build_returned_record -> self._effects.mark_response_lost#1
+# (a refused returned result) and #2 (any other post-return error, unrecorded).
+# Measured by scripts/fencing_inventory.py --baseline against a git archive of
+# 0a8d82cfe; the other four inventories and every violation set are unchanged.
+_EXPECTED_CALL_COUNT = 277
 # Release integration retains the ACA callers and the Dataverse lifecycle
 # wrapper: six validation writes move from load() to _load_rows().
 # AGG-ERROR-EDGE: 0b7a9382… -> d82c45a5…, the one caller added above.
@@ -1023,9 +1028,11 @@ _EXPECTED_CALL_COUNT = 275
 # _EXPECTED_CALL_COUNT.
 # 0.8.18 Chroma removal (2026-11-26): 9b4ad473… -> 9e9a57ec…, the eleven
 # departures named at _EXPECTED_CALL_COUNT.
-# Collector pre-hold restore: 9e9a57ec… -> the value below, the one arrival
+# Collector pre-hold restore: 9e9a57ec… -> da17a1b4…, the one arrival
 # named at _EXPECTED_CALL_COUNT.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "da17a1b4570b23236781ddd09b28ccbb55823d764217d247834f7bb65f867cb3"
+# Response-lost cause: da17a1b4… -> the value below, the two arrivals named at
+# _EXPECTED_CALL_COUNT.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "a63b92858f219f8b0dd31a80d32c705dcd31d9342255845d65192d6d497feaca"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -9923,7 +9930,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/engine/executors/sink_effects.py",
             "SinkEffectCoordinator",
-            "83f60b68de851ab69ba40fb19cd8ee3e3a23977c12a6abcf33892c4d4564e259",
+            "377eb41f77e137285e9f96f5917654b27216339e65016c1511b9ec4933f89ef5",
         ),
     )
     indexed = {unit.path: unit for unit in units}
