@@ -57,6 +57,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectReconcileKind,
     SinkEffectReconcileResult,
     SinkEffectReservationRequest,
+    SinkEffectResponseLostCause,
     SinkEffectRole,
     SinkEffectRoutingContext,
     SinkEffectState,
@@ -1008,18 +1009,23 @@ class SinkEffectCoordinator:
             attempt_ctx, revoke = self._member_attempt_context(ctx, heartbeat, coordination_token=coordination_token)
             result = sink.reconcile_member_effect(plan, member, effect_input, attempt_ctx)
             heartbeat.refresh_and_check(coordination_token=coordination_token)
-            attempt_result = SinkEffectAttemptResult(
-                attempt_id=attempt.attempt_id,
-                evidence=encode_sink_effect_returned_result(result),
-                latency_ms=(time.monotonic() - started) * 1_000,
-                member_scoped=True,
-            )
         except BaseException:
             self._effects.mark_response_lost(attempt.attempt_id, coordination_token=coordination_token)
             raise
         finally:
             if revoke is not None:
                 revoke()
+        latency_ms = (time.monotonic() - started) * 1_000
+        attempt_result = self._build_returned_record(
+            attempt.attempt_id,
+            lambda: SinkEffectAttemptResult(
+                attempt_id=attempt.attempt_id,
+                evidence=encode_sink_effect_returned_result(result),
+                latency_ms=latency_ms,
+                member_scoped=True,
+            ),
+            coordination_token=coordination_token,
+        )
         self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
         return result, self._attempt_by_id(plan.effect_id, attempt.attempt_id)
 
@@ -1056,18 +1062,23 @@ class SinkEffectCoordinator:
             result = sink.commit_member_effect(plan, member, effect_input, attempt_ctx)
             self._fault(SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN)
             heartbeat.refresh_and_check(coordination_token=coordination_token)
-            attempt_result = SinkEffectAttemptResult(
-                attempt_id=attempt.attempt_id,
-                evidence=encode_sink_effect_returned_result(result),
-                latency_ms=(time.monotonic() - started) * 1_000,
-                member_scoped=True,
-            )
         except BaseException:
             self._effects.mark_response_lost(attempt.attempt_id, coordination_token=coordination_token)
             raise
         finally:
             if revoke is not None:
                 revoke()
+        latency_ms = (time.monotonic() - started) * 1_000
+        attempt_result = self._build_returned_record(
+            attempt.attempt_id,
+            lambda: SinkEffectAttemptResult(
+                attempt_id=attempt.attempt_id,
+                evidence=encode_sink_effect_returned_result(result),
+                latency_ms=latency_ms,
+                member_scoped=True,
+            ),
+            coordination_token=coordination_token,
+        )
         self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
         return result, self._attempt_by_id(plan.effect_id, attempt.attempt_id)
 
@@ -1487,15 +1498,20 @@ class SinkEffectCoordinator:
                 started = time.monotonic()
                 try:
                     inspection = sink.inspect_effect(inspection_request, ctx)
-                    attempt_result = SinkEffectAttemptResult(
-                        attempt_id=inspection_attempt.attempt_id,
-                        evidence=encode_sink_effect_returned_result(inspection),
-                        latency_ms=(time.monotonic() - started) * 1_000,
-                        member_scoped=False,
-                    )
                 except BaseException:
                     self._effects.mark_response_lost(inspection_attempt.attempt_id, coordination_token=coordination_token)
                     raise
+                latency_ms = (time.monotonic() - started) * 1_000
+                attempt_result = self._build_returned_record(
+                    inspection_attempt.attempt_id,
+                    lambda: SinkEffectAttemptResult(
+                        attempt_id=inspection_attempt.attempt_id,
+                        evidence=encode_sink_effect_returned_result(inspection),
+                        latency_ms=latency_ms,
+                        member_scoped=False,
+                    ),
+                    coordination_token=coordination_token,
+                )
                 self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
             self._fault(SinkEffectExecutionSeam.AFTER_INSPECTION)
             heartbeat.refresh_and_check(coordination_token=coordination_token)
@@ -1649,18 +1665,23 @@ class SinkEffectCoordinator:
         try:
             result = sink.reconcile_effect(plan, ctx)
             heartbeat.refresh_and_check(coordination_token=coordination_token)
-            if plan.descriptor_mode is not SinkEffectDescriptorMode.RESULT_DERIVED and result.accepted_ordinals is not None:
-                raise LandscapeRecordError("precomputed reconciliation must not carry result-derived ordinals")
-            attempt_result = SinkEffectAttemptResult(
-                attempt_id=attempt.attempt_id,
-                evidence=encode_sink_effect_returned_result(result),
-                latency_ms=(time.monotonic() - started) * 1_000,
-                member_scoped=False,
-                effect_member_ordinals=member_ordinals,
-            )
         except BaseException:
             self._effects.mark_response_lost(attempt.attempt_id, coordination_token=coordination_token)
             raise
+        latency_ms = (time.monotonic() - started) * 1_000
+
+        def build() -> SinkEffectAttemptResult:
+            if plan.descriptor_mode is not SinkEffectDescriptorMode.RESULT_DERIVED and result.accepted_ordinals is not None:
+                raise LandscapeRecordError("precomputed reconciliation must not carry result-derived ordinals")
+            return SinkEffectAttemptResult(
+                attempt_id=attempt.attempt_id,
+                evidence=encode_sink_effect_returned_result(result),
+                latency_ms=latency_ms,
+                member_scoped=False,
+                effect_member_ordinals=member_ordinals,
+            )
+
+        attempt_result = self._build_returned_record(attempt.attempt_id, build, coordination_token=coordination_token)
         self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
         return result, attempt.attempt_id
 
@@ -1695,16 +1716,21 @@ class SinkEffectCoordinator:
             result = sink.commit_effect(plan, ctx)
             self._fault(SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN)
             heartbeat.refresh_and_check(coordination_token=coordination_token)
-            attempt_result = SinkEffectAttemptResult(
-                attempt_id=attempt.attempt_id,
-                evidence=encode_sink_effect_returned_result(result),
-                latency_ms=(time.monotonic() - started) * 1_000,
-                member_scoped=False,
-                effect_member_ordinals=member_ordinals,
-            )
         except BaseException:
             self._effects.mark_response_lost(attempt.attempt_id, coordination_token=coordination_token)
             raise
+        latency_ms = (time.monotonic() - started) * 1_000
+        attempt_result = self._build_returned_record(
+            attempt.attempt_id,
+            lambda: SinkEffectAttemptResult(
+                attempt_id=attempt.attempt_id,
+                evidence=encode_sink_effect_returned_result(result),
+                latency_ms=latency_ms,
+                member_scoped=False,
+                effect_member_ordinals=member_ordinals,
+            ),
+            coordination_token=coordination_token,
+        )
         self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
         return result, attempt.attempt_id
 
@@ -1727,6 +1753,35 @@ class SinkEffectCoordinator:
         for attempt in self._effects.get_attempts(effect_id):
             if attempt.action in actions and attempt.state is SinkEffectAttemptState.INTENT:
                 self._effects.mark_response_lost(attempt.attempt_id, recovery_lease=recovery_lease, coordination_token=coordination_token)
+
+    def _build_returned_record(
+        self,
+        attempt_id: str,
+        build: Callable[[], SinkEffectAttemptResult],
+        *,
+        coordination_token: CoordinationToken,
+    ) -> SinkEffectAttemptResult:
+        """Validate a returned provider result into its attempt record.
+
+        Runs only after the call, its fault seam and the lease heartbeat
+        succeeded, so the provider's answer is held here: a refusal of that
+        answer is recorded as RESULT_REFUSED with the refusing exception's
+        type name. An interrupt (a non-Exception BaseException) refuses
+        nothing, so it keeps the plain unrecorded classification.
+        """
+        try:
+            return build()
+        except Exception as exc:
+            self._effects.mark_response_lost(
+                attempt_id,
+                coordination_token=coordination_token,
+                cause=SinkEffectResponseLostCause.RESULT_REFUSED,
+                refusal_type=type(exc).__name__,
+            )
+            raise
+        except BaseException:
+            self._effects.mark_response_lost(attempt_id, coordination_token=coordination_token)
+            raise
 
     # The decoder validates the durable envelope against the action it was
     # asked for — an INSPECT row whose evidence_json carries a commit envelope

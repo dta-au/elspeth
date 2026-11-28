@@ -28,6 +28,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectPlan,
     SinkEffectReconcileKind,
     SinkEffectReconcileResult,
+    SinkEffectResponseLostCause,
     SinkEffectState,
 )
 from elspeth.core.landscape._helpers import now
@@ -139,6 +140,25 @@ def _attempt_id(request: SinkEffectAttemptRequest, *, ordinal: int) -> str:
             "schema": "sink-effect-attempt-v1",
         }
     )
+
+
+def response_lost_evidence(cause: SinkEffectResponseLostCause, refusal_type: str | None) -> dict[str, str]:
+    """The evidence a ``response_lost`` attempt records, for its row and its call.
+
+    UNRECORDED is exactly the payload every earlier release wrote, so existing
+    rows and their hashes keep their meaning. RESULT_REFUSED names only the
+    refusing exception's type: its message can quote plugin-supplied keys,
+    and the refused result itself is not recorded.
+    """
+    if type(cause) is not SinkEffectResponseLostCause:
+        raise TypeError("cause must be SinkEffectResponseLostCause")
+    if cause is SinkEffectResponseLostCause.UNRECORDED:
+        if refusal_type is not None:
+            raise ValueError("an unrecorded response-lost attempt has no refusal type")
+        return {"classification": "response_lost"}
+    if type(refusal_type) is not str or not refusal_type.isidentifier():
+        raise ValueError("a refused result requires the refusing exception's type name")
+    return {"cause": cause.value, "classification": "response_lost", "refusal_type": refusal_type}
 
 
 class SinkEffectLifecycle:
@@ -909,11 +929,13 @@ class SinkEffectLifecycle:
         *,
         recovery_lease: SinkEffectLease | None = None,
         coordination_token: CoordinationToken,
+        cause: SinkEffectResponseLostCause = SinkEffectResponseLostCause.UNRECORDED,
+        refusal_type: str | None = None,
     ) -> SinkEffectAttempt:
         _require_hash(attempt_id, "attempt_id")
         if recovery_lease is not None and type(recovery_lease) is not SinkEffectLease:
             raise TypeError("recovery_lease must be exact SinkEffectLease or None")
-        evidence = {"classification": "response_lost"}
+        evidence = response_lost_evidence(cause, refusal_type)
         evidence_json = canonical_json(evidence)
         evidence_hash = sha256(evidence_json.encode("utf-8")).hexdigest()
         with fenced_leader_transaction(
@@ -1114,4 +1136,5 @@ __all__ = [
     "SinkEffectAttemptResult",
     "SinkEffectLease",
     "SinkEffectLifecycle",
+    "response_lost_evidence",
 ]

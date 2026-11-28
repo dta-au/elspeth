@@ -391,7 +391,7 @@ def test_a_refused_member_attempt_record_marks_the_attempt_response_lost(monkeyp
 
         refused = [attempt for attempt in recorder.execution.sink_effects.get_attempts_for_run(run_id) if attempt.action.value == action]
         assert [(attempt.member_ordinal, attempt.state.value) for attempt in refused] == [(0, "response_lost")]
-        assert refused[0].evidence_json == '{"classification":"response_lost"}'
+        assert refused[0].evidence_json == '{"cause":"result_refused","classification":"response_lost","refusal_type":"ValueError"}'
         assert http_factory.posts[-1].sends == 1
     finally:
         db.close()

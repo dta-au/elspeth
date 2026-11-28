@@ -400,8 +400,11 @@ def test_effect_level_partition_beyond_the_effect_members_ends_response_lost(
         refused_attempts = [attempt for attempt in attempts if attempt.action.value == action]
         assert len(refused_attempts) == 1
         assert refused_attempts[0].state.value == "response_lost"
-        # Only the response-loss classification is stored, never the claim.
-        assert refused_attempts[0].evidence_json == '{"classification":"response_lost"}'
+        # The provider answered and the executor refused the answer: the record
+        # names that cause and the refusing type, never the claim itself.
+        assert refused_attempts[0].evidence_json == (
+            '{"cause":"result_refused","classification":"response_lost","refusal_type":"' + type(refused.value).__name__ + '"}'
+        )
         assert all(len(attempt.evidence_json.encode("utf-8")) <= 65_536 for attempt in attempts if attempt.evidence_json is not None)
         assert effect.state.value != "finalized"
         assert sink.commit_calls == commits

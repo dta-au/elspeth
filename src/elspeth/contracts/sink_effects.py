@@ -181,6 +181,20 @@ class SinkEffectAttemptState(StrEnum):
     ERROR = "error"
 
 
+class SinkEffectResponseLostCause(StrEnum):
+    """Why an attempt was classified ``response_lost``.
+
+    Either way the outcome is unrecorded and must be reconciled; the cause
+    only says whether the provider's answer ever reached the executor.
+    UNRECORDED: the call, a fault seam or the lease heartbeat raised, so no
+    answer was held. RESULT_REFUSED: the call returned, and the executor
+    refused the returned result before recording it.
+    """
+
+    UNRECORDED = "unrecorded"
+    RESULT_REFUSED = "result_refused"
+
+
 def _require_exact_enum[EnumT: StrEnum](value: object, enum_type: type[EnumT], field_name: str) -> None:
     if not isinstance(value, enum_type):
         raise TypeError(f"{field_name} must be {enum_type.__name__}, got {type(value).__name__}")
@@ -1814,6 +1828,7 @@ __all__ = [
     "SinkEffectReconcileKind",
     "SinkEffectReconcileResult",
     "SinkEffectReservationRequest",
+    "SinkEffectResponseLostCause",
     "SinkEffectRole",
     "SinkEffectRuntimeBinding",
     "SinkEffectState",
