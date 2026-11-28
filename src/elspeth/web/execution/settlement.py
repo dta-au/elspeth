@@ -14,6 +14,8 @@ from elspeth.web.execution.envelope import EnvelopeRecoveryReason
 class RecoverySettlementKind(StrEnum):
     INTERRUPTED_MID_READ = "interrupted_mid_read"
     BUILD_CHANGED = "build_changed"
+    RUNTIME_CHANGED = "runtime_changed"
+    ENGINE_CANNOT_CONTINUE = "engine_cannot_continue"
 
 
 @dataclass(frozen=True)
@@ -48,7 +50,7 @@ BUILD_CHANGED_GENERATION = RecoverySettlement(
 # which need not be an ELSPETH upgrade: cause-neutral text, and the stored
 # reason base already wrote for this refusal.
 RUNTIME_CHANGED = RecoverySettlement(
-    kind=RecoverySettlementKind.BUILD_CHANGED,
+    kind=RecoverySettlementKind.RUNTIME_CHANGED,
     reason=RecoveryRequiredReason.COMPATIBILITY_MISMATCH,
     message="The runtime environment changed while this run was in progress, and the run cannot continue; run it again.",
     abandon_running=True,
@@ -59,7 +61,7 @@ RUNTIME_CHANGED = RecoverySettlement(
 # matches). That need not be an ELSPETH update, so the text names only what is
 # known, with the stored reason base already wrote for this refusal.
 ENGINE_CANNOT_CONTINUE = RecoverySettlement(
-    kind=RecoverySettlementKind.BUILD_CHANGED,
+    kind=RecoverySettlementKind.ENGINE_CANNOT_CONTINUE,
     reason=RecoveryRequiredReason.COMPATIBILITY_MISMATCH,
     message=(
         "This run cannot continue from where it stopped, because its saved progress no longer matches the pipeline as it "

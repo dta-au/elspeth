@@ -18,26 +18,42 @@ from elspeth.web.execution.settlement import (
 
 
 @pytest.mark.parametrize(
-    ("cause", "reason"),
+    ("cause", "reason", "kind"),
     [
-        (EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED, RecoveryRequiredReason.IMPLEMENTATION_DRIFT),
-        (EnvelopeRecoveryReason.RUNTIME_CHANGED, RecoveryRequiredReason.COMPATIBILITY_MISMATCH),
-        (ResumeRefusalCause.PLUGIN_IMPLEMENTATION_CHANGED, RecoveryRequiredReason.COMPATIBILITY_MISMATCH),
-        (ResumeRefusalCause.CANONICAL_VERSION_CHANGED, RecoveryRequiredReason.COMPATIBILITY_MISMATCH),
-        (ResumeRefusalCause.CHECKPOINT_FORMAT_INCOMPATIBLE, RecoveryRequiredReason.COMPATIBILITY_MISMATCH),
-        (ResumeRefusalCause.CHECKPOINT_TOPOLOGY_CHANGED, RecoveryRequiredReason.COMPATIBILITY_MISMATCH),
-        (EnvelopeRecoveryReason.DEPLOYMENT_CHANGED, RecoveryRequiredReason.GENERATION_DRIFT),
-        (EnvelopeRecoveryReason.SCHEMA_INCOMPATIBLE, RecoveryRequiredReason.GENERATION_DRIFT),
-        (EnvelopeRecoveryReason.PROTOCOL_INCOMPATIBLE, RecoveryRequiredReason.GENERATION_DRIFT),
+        (EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED, RecoveryRequiredReason.IMPLEMENTATION_DRIFT, RecoverySettlementKind.BUILD_CHANGED),
+        (EnvelopeRecoveryReason.RUNTIME_CHANGED, RecoveryRequiredReason.COMPATIBILITY_MISMATCH, RecoverySettlementKind.RUNTIME_CHANGED),
+        (
+            ResumeRefusalCause.PLUGIN_IMPLEMENTATION_CHANGED,
+            RecoveryRequiredReason.COMPATIBILITY_MISMATCH,
+            RecoverySettlementKind.ENGINE_CANNOT_CONTINUE,
+        ),
+        (
+            ResumeRefusalCause.CANONICAL_VERSION_CHANGED,
+            RecoveryRequiredReason.COMPATIBILITY_MISMATCH,
+            RecoverySettlementKind.ENGINE_CANNOT_CONTINUE,
+        ),
+        (
+            ResumeRefusalCause.CHECKPOINT_FORMAT_INCOMPATIBLE,
+            RecoveryRequiredReason.COMPATIBILITY_MISMATCH,
+            RecoverySettlementKind.ENGINE_CANNOT_CONTINUE,
+        ),
+        (
+            ResumeRefusalCause.CHECKPOINT_TOPOLOGY_CHANGED,
+            RecoveryRequiredReason.COMPATIBILITY_MISMATCH,
+            RecoverySettlementKind.ENGINE_CANNOT_CONTINUE,
+        ),
+        (EnvelopeRecoveryReason.DEPLOYMENT_CHANGED, RecoveryRequiredReason.GENERATION_DRIFT, RecoverySettlementKind.BUILD_CHANGED),
+        (EnvelopeRecoveryReason.SCHEMA_INCOMPATIBLE, RecoveryRequiredReason.GENERATION_DRIFT, RecoverySettlementKind.BUILD_CHANGED),
+        (EnvelopeRecoveryReason.PROTOCOL_INCOMPATIBLE, RecoveryRequiredReason.GENERATION_DRIFT, RecoverySettlementKind.BUILD_CHANGED),
     ],
 )
 def test_each_drift_cause_keeps_its_stored_reason(
-    cause: EnvelopeRecoveryReason | ResumeRefusalCause, reason: RecoveryRequiredReason
+    cause: EnvelopeRecoveryReason | ResumeRefusalCause, reason: RecoveryRequiredReason, kind: RecoverySettlementKind
 ) -> None:
     complete = select_recovery_settlement(sources_complete=True, cause=cause, user_intent=False)
     queued = select_recovery_settlement(sources_complete=None, cause=cause, user_intent=False)
     mid_read = select_recovery_settlement(sources_complete=False, cause=cause, user_intent=False)
-    assert complete is not None and complete.kind is RecoverySettlementKind.BUILD_CHANGED
+    assert complete is not None and complete.kind is kind
     assert complete.reason is reason and complete.abandon_running
     assert queued is complete
     assert mid_read is MID_READ

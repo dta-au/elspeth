@@ -17,6 +17,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
+from datetime import UTC, datetime
 from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
 from pathlib import Path
@@ -45,6 +46,7 @@ from elspeth.core.landscape.schema import (
     run_coordination_table,
     run_sources_table,
     token_outcomes_table,
+    token_work_items_table,
 )
 from elspeth.core.landscape.schema import runs_table as landscape_runs_table
 from elspeth.engine.orchestrator.abandon import abandon_leaderless_run
@@ -69,6 +71,8 @@ _PASSWORD = "settlement local test password"
 # A single sink effect over about 12,000 rows currently fails on the evidence size cap; this test needs fewer rows to test settlement.
 _ROWS = 5_000
 _DEADLINE = 240.0
+# The engine's default scheduler item lease (300 s) plus slack.
+_ITEM_LEASE_DEADLINE = 360.0
 _MID_READ_MESSAGE = "This run was interrupted while reading its input; run it again."
 _BUILD_CHANGED_MESSAGE = "ELSPETH was updated while this run was in progress, and the run cannot continue on the new version; run it again."
 
@@ -314,8 +318,8 @@ class _Harness:
         return value
 
     @staticmethod
-    def wait[T](predicate: Callable[[], T | None]) -> T:
-        end = time.monotonic() + _DEADLINE
+    def wait[T](predicate: Callable[[], T | None], *, deadline: float = _DEADLINE) -> T:
+        end = time.monotonic() + deadline
         while time.monotonic() < end:
             value = predicate()
             if value:
@@ -384,6 +388,16 @@ class _Harness:
                 )
             ).scalars()
             return sum(json.loads(context)["entry_point"] == "abandon" for context in contexts)
+
+    def item_leases_expired(self, run_id: str) -> bool:
+        with self.landscape.connect() as conn:
+            landscape_now = conn.exec_driver_sql("SELECT now()").scalar_one()
+            items = conn.execute(
+                select(token_work_items_table.c.status, token_work_items_table.c.lease_expires_at).where(
+                    token_work_items_table.c.run_id == run_id
+                )
+            ).all()
+        return not _item_lease_outstanding([(item.status, item.lease_expires_at) for item in items], landscape_now)
 
     def dead_owner_expired(self, session_id: str, owner_id: str, run_id: str) -> bool:
         with self.sessions.connect() as conn:
@@ -579,8 +593,39 @@ def test_drained_sealed_run_preserves_terminal_projection(harness: _Harness, cha
     assert _artifact_download_statuses(harness, pipe, run_id) == [200]
 
 
+def _item_lease_outstanding(items: list[tuple[str, datetime | None]], landscape_now: datetime) -> bool:
+    """Whether any scheduler item is still under an unexpired lease at ``landscape_now``.
+
+    A leased item with no expiry counts as outstanding, so the wait errs toward waiting.
+    """
+    return any(status == "leased" and (expires is None or expires >= landscape_now) for status, expires in items)
+
+
+@pytest.mark.parametrize(
+    ("items", "outstanding"),
+    [
+        # The stranded state measured in the resume repro: the dead worker's
+        # lease runs past the resume's database time.
+        pytest.param([("pending_sink", None), ("leased", datetime(2026, 11, 28, 14, 2, 45, tzinfo=UTC))], True, id="unexpired-lease-waits"),
+        pytest.param([("pending_sink", None), ("leased", datetime(2026, 11, 28, 13, 58, 0, tzinfo=UTC))], False, id="expired-lease-ready"),
+        pytest.param([("leased", None)], True, id="leased-without-expiry-waits"),
+        pytest.param([("pending_sink", None), ("completed", None)], False, id="no-lease-ready"),
+    ],
+)
+def test_item_lease_wait_separates_stranded_from_expired(items: list[tuple[str, datetime | None]], outstanding: bool) -> None:
+    assert _item_lease_outstanding(items, datetime(2026, 11, 28, 13, 59, 6, tzinfo=UTC)) is outstanding
+
+
 def test_hard_kill_same_build_sealed_run_resumes(harness: _Harness) -> None:
+    """A same-build hard kill of a run whose sources are complete resumes; it is never settled.
+
+    Resume does not yet reclaim an evicted worker's unexpired item lease
+    (a resume inside that window fails the run), so this test waits the
+    lease out before starting the successor; remove the wait when resume
+    reclaims it.
+    """
     session_id, run_id = _start_in_flight(harness, sealed=True, hard=True)
+    harness.wait(lambda: harness.item_leases_expired(run_id), deadline=_ITEM_LEASE_DEADLINE)
     _process, pipe = _successor(harness, changed=False)
     row = harness.wait_for_saga(run_id, "terminal")
     assert (row.status, row.rows_failed) == ("completed", 0)

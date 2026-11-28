@@ -1367,8 +1367,9 @@ async def test_engine_refusal_cancel_arm_finalizes_only_a_running_run(
 
     sessions = Mock(spec=SessionServiceImpl)
     sessions.get_run = world.sessions.get_run
-    sessions.get_run_execution_input = AsyncMock(return_value=Mock(spec=RunExecutionInput))
+    sessions.get_run_execution_input = AsyncMock(spec=SessionServiceImpl.get_run_execution_input, return_value=Mock(spec=RunExecutionInput))
     sessions.observe_run_start_permit_for_cleanup = AsyncMock(
+        spec=SessionServiceImpl.observe_run_start_permit_for_cleanup,
         return_value=RunStartPermitRecord(
             run_id=run_id,
             state=StartPermitState.START_PERMITTED,
@@ -1377,10 +1378,10 @@ async def test_engine_refusal_cancel_arm_finalizes_only_a_running_run(
             subject_hash=binding.subject_hash,
             issued_at=datetime.now(UTC),
             cancelled_at=None,
-        )
+        ),
     )
     # Only the PREPARED arm reads the cancelled envelope; the EXECUTING arm under test does not.
-    monkeypatch.setattr(service_module, "read_cancelled_execution_envelope", Mock())
+    monkeypatch.setattr(service_module, "read_cancelled_execution_envelope", Mock(spec=service_module.read_cancelled_execution_envelope))
     monkeypatch.setattr(
         service_module, "open_landscape_db", lambda _settings: LandscapeDB.from_url(world.landscape_url, create_tables=False)
     )
@@ -1412,9 +1413,10 @@ async def test_pre_start_cancel_fails_closed_on_an_executing_admission(
     """The pipeline worker's pre-start cancels never take the ``web-durable-cancel`` seat.
 
     Those callers run before this process starts the pipeline, so an EXECUTING
-    admission there is an impossible state. It raises before any takeover and
-    leaves Landscape exactly as found, instead of a refused takeover reaching a
-    caller that has no handler for it.
+    admission there contradicts the cancel's own record. It raises before any
+    takeover and leaves Landscape exactly as found, instead of a refused
+    takeover being recorded as a compatibility refusal of a run the user
+    cancelled.
     """
     from elspeth.contracts.run_start import RunStartPermitBinding
     from elspeth.core.landscape.database import LandscapeDB
@@ -1442,8 +1444,9 @@ async def test_pre_start_cancel_fails_closed_on_an_executing_admission(
             seat_before = conn.execute(select(run_coordination_table).where(run_coordination_table.c.run_id == run_id)).one()
 
     sessions = Mock(spec=SessionServiceImpl)
-    sessions.get_run_execution_input = AsyncMock(return_value=Mock(spec=RunExecutionInput))
+    sessions.get_run_execution_input = AsyncMock(spec=SessionServiceImpl.get_run_execution_input, return_value=Mock(spec=RunExecutionInput))
     sessions.observe_run_start_permit_for_cleanup = AsyncMock(
+        spec=SessionServiceImpl.observe_run_start_permit_for_cleanup,
         return_value=RunStartPermitRecord(
             run_id=run_id,
             state=StartPermitState.START_PERMITTED,
@@ -1452,9 +1455,9 @@ async def test_pre_start_cancel_fails_closed_on_an_executing_admission(
             subject_hash=binding.subject_hash,
             issued_at=datetime.now(UTC),
             cancelled_at=None,
-        )
+        ),
     )
-    monkeypatch.setattr(service_module, "read_cancelled_execution_envelope", Mock())
+    monkeypatch.setattr(service_module, "read_cancelled_execution_envelope", Mock(spec=service_module.read_cancelled_execution_envelope))
     monkeypatch.setattr(
         service_module, "open_landscape_db", lambda _settings: LandscapeDB.from_url(world.landscape_url, create_tables=False)
     )
@@ -1471,3 +1474,44 @@ async def test_pre_start_cancel_fails_closed_on_an_executing_admission(
     assert landscape.status == (RunStatus.RUNNING if owner_outcome is None else owner_outcome)
     with LandscapeDB.from_url(world.landscape_url, create_tables=False) as db, db.engine.connect() as conn:
         assert conn.execute(select(run_coordination_table).where(run_coordination_table.c.run_id == run_id)).one() == seat_before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sources_complete", "admission_prepared", "settles"),
+    [
+        # Admitted but never started: its effects never began, so base
+        # restarts it on the current build. Drift is not consulted.
+        pytest.param(False, True, False, id="prepared-restarts"),
+        # Every source finished reading, and the build can no longer resume it.
+        pytest.param(True, False, True, id="sources-complete-settles"),
+    ],
+)
+async def test_drift_settles_a_running_run_only_once_its_sources_are_complete(
+    world_factory, monkeypatch: pytest.MonkeyPatch, sources_complete: bool, admission_prepared: bool, settles: bool
+) -> None:
+    """A running run that is not settled mid-read reaches the drift verdict only with complete sources."""
+    world = await world_factory(status="running", finalize_fails=False)
+    _admitted_input(world, monkeypatch)
+    world.execution.recovery_envelope_refusal = AsyncMock(
+        spec=ExecutionServiceImpl.recovery_envelope_refusal, return_value=EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED
+    )
+    settle = AsyncMock(spec=world.coordinator._settle_recovery)
+    monkeypatch.setattr(world.coordinator, "_settle_recovery", settle)
+    transfer = AsyncMock(spec=world.coordinator._reconcile_or_transfer, return_value=False)
+    monkeypatch.setattr(world.coordinator, "_reconcile_or_transfer", transfer)
+
+    await _recover_once(
+        world,
+        monkeypatch,
+        RecoveryObservation(RunStatus.RUNNING, False, None, sources_complete=sources_complete, admission_prepared=admission_prepared),
+    )
+
+    if settles:
+        settle.assert_awaited_once()
+        assert settle.await_args.args[3] is BUILD_CHANGED_IMPLEMENTATION
+        transfer.assert_not_awaited()
+    else:
+        settle.assert_not_awaited()
+        world.execution.recovery_envelope_refusal.assert_not_awaited()
+        transfer.assert_awaited_once()

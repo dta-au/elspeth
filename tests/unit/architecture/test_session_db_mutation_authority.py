@@ -6535,7 +6535,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # fix/0818-late-call-record: +273 lines (refused-call record and its
         # helpers added above); POSITION only.
         # The abandon takeover's not-running refusal: +14 lines above; POSITION only.
-        line=1508,
+        # The web-durable-cancel takeover joining the running-only set: +7 lines above; POSITION only.
+        line=1515,
         connection_escape=True,
     ),
     WriterIdentity(
@@ -6549,7 +6550,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # 039c88bd0: +18 lines (live_leader added above); POSITION only.
         # fix/0818-late-call-record: +273 lines; POSITION only.
         # The abandon takeover's not-running refusal: +14 lines above; POSITION only.
-        line=2007,
+        # The web-durable-cancel takeover joining the running-only set: +7 lines above; POSITION only.
+        line=2014,
         connection_escape=True,
     ),
     WriterIdentity(
@@ -6563,7 +6565,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # 039c88bd0: +18 lines (live_leader added above); POSITION only.
         # fix/0818-late-call-record: +273 lines; POSITION only.
         # The abandon takeover's not-running refusal: +14 lines above; POSITION only.
-        line=2032,
+        # The web-durable-cancel takeover joining the running-only set: +7 lines above; POSITION only.
+        line=2039,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/run_lifecycle_repository.py",

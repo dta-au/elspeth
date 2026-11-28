@@ -4179,6 +4179,48 @@ def test_durable_recovery_refusal_preserves_reason_without_terminalizing(
     finalize.assert_not_called()
 
 
+def test_engine_refusal_hook_envelope_refusal_is_recorded(service: ExecutionServiceImpl) -> None:
+    """An envelope refusal raised by the engine-refusal hook is recorded like the worker's own envelope refusals.
+
+    The hook runs inside the worker's refusal handler, where the sibling
+    ``ExecutionEnvelopeRefused`` handler does not apply.
+    """
+    from elspeth.contracts.checkpoint import ResumeRefusalCause
+    from elspeth.core.checkpoint.recovery import NonResumableRunError
+    from elspeth.web.execution.envelope import EnvelopeRecoveryReason, ExecutionEnvelopeRefused
+
+    run_id = uuid4()
+    refused = ExecutionEnvelopeRefused(EnvelopeRecoveryReason.INVALID_ENVELOPE)
+    record = AsyncMock(spec=service._record_recovery_refusal)
+    with (
+        patch.object(
+            service,
+            "_restore_admitted_run",
+            new=AsyncMock(
+                spec=service._restore_admitted_run,
+                side_effect=NonResumableRunError(str(run_id), "topology changed", cause=ResumeRefusalCause.CHECKPOINT_TOPOLOGY_CHANGED),
+            ),
+        ),
+        patch.object(
+            service,
+            "_settle_engine_recovery_refusal",
+            new=AsyncMock(spec=service._settle_engine_recovery_refusal, side_effect=refused),
+        ) as hook,
+        patch.object(service, "_record_recovery_refusal", new=record),
+    ):
+        service._run_pipeline(
+            str(run_id),
+            _TEST_PIPELINE_YAML,
+            threading.Event(),
+            session_operation_lease=_execute_lease(),
+            durable_admission=True,
+            resume_existing=True,
+        )
+    hook.assert_awaited_once()
+    record.assert_awaited_once()
+    assert record.await_args.args[0] == run_id and record.await_args.args[2] is refused
+
+
 @pytest.mark.parametrize(("seat", "marked"), [("lapsed", True), ("live", False)])
 def test_durable_recovery_refusal_defers_only_to_a_live_leader_seat(
     service: ExecutionServiceImpl, mock_session_service: MagicMock, mock_settings: _WebSettingsStub, tmp_path: Path, seat: str, marked: bool

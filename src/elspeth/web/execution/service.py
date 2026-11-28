@@ -3194,8 +3194,17 @@ class ExecutionServiceImpl:
         if run.cancel_requested_at is not None:
             try:
                 await self._materialize_durable_cancellation(run, lease, effects_may_have_begun=True)
-            except NonResumableRunError:
-                # A competing Landscape seat is retried on the next pass.
+            except NonResumableRunError as exc:
+                # A live competing seat, or a run that ended first: the next
+                # pass re-observes it. Same trace as the coordinator's deferral.
+                slog.warning(
+                    "run_recovery_settlement_deferred",
+                    run_id=str(run_id),
+                    settlement="user_cancel",
+                    exc_class=type(exc).__name__,
+                    refusal_cause=exc.cause.value,
+                    operator_action="none; the next recovery pass re-observes this run",
+                )
                 return True
             return True
         observation = await run_sync_in_worker(
@@ -3450,10 +3459,11 @@ class ExecutionServiceImpl:
     ) -> None:
         """Record a durable user cancel in Landscape.
 
-        ``effects_may_have_begun`` is False for the callers that cancel before
-        this process starts the pipeline. There an EXECUTING admission is an
-        impossible state, so it fails closed before any takeover. Only a
-        caller that may meet a run whose effects began (recovery) takes the
+        ``effects_may_have_begun`` is False for the pipeline worker's callers
+        that cancel before this process starts the pipeline (a fresh start, or
+        ``resume_existing`` False). There an EXECUTING admission contradicts
+        the cancel's own record, so it fails closed before any takeover. Only
+        a caller that may meet a run whose effects began (recovery) takes the
         ``web-durable-cancel`` seat, whose takeover refuses a run that is no
         longer running; that caller retries on its next pass.
         """
@@ -5126,12 +5136,17 @@ class ExecutionServiceImpl:
             return None
 
         except (NonResumableRunError, _RunRecoveryRequired) as exc:
-            if (
-                isinstance(exc, NonResumableRunError)
-                and resume_existing
-                and self._call_async(self._settle_engine_recovery_refusal(run_uuid, session_operation_lease, exc.cause))
-            ):
-                return None
+            if isinstance(exc, NonResumableRunError) and resume_existing:
+                # The hook runs inside this handler, so the sibling handlers
+                # above do not see what it raises. An envelope refusal from its
+                # cancel arm is recorded exactly as the handler above does.
+                try:
+                    settled = self._call_async(self._settle_engine_recovery_refusal(run_uuid, session_operation_lease, exc.cause))
+                except ExecutionEnvelopeRefused as refused:
+                    self._call_async(self._record_recovery_refusal(run_uuid, session_operation_lease, refused))
+                    return None
+                if settled:
+                    return None
             refusal_reason = exc.reason if isinstance(exc, _RunRecoveryRequired) else RecoveryRequiredReason.COMPATIBILITY_MISMATCH
             if landscape_db is not None:
                 repositories = RecorderFactory(landscape_db)
