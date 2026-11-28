@@ -64,12 +64,13 @@ from elspeth.web.sessions.protocol import (
     TrustModeAutoCommitRevokedError,
 )
 from elspeth.web.sessions.routes._helpers import _persist_tool_invocations
+from tests.fixtures import composer_operation_store
 from tests.fixtures.identities import grant_test_pipeline_user
 from tests.unit.web.coordination.test_composer_operation_authority import failed, start
 from tests.unit.web.sessions.test_interpretation_events_service import _llm_node
 from tests.unit.web.sessions.test_token_usage_adapters import _call
 
-pytest_plugins = ("tests.unit.web.coordination.test_composer_operation_authority",)
+operation_store = composer_operation_store.operation_store
 
 
 @pytest.mark.asyncio

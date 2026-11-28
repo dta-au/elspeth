@@ -38,9 +38,10 @@ from elspeth.web.sessions.models import chat_messages_table, composition_states_
 from elspeth.web.sessions.protocol import CompositionStateData
 from elspeth.web.sessions.routes._helpers import _composer_conversation_tool_or_llm_audit_messages
 from elspeth.web.sessions.schemas import SendMessageRequest
+from tests.fixtures import composer_operation_store
 from tests.unit.web.coordination.test_composer_operation_authority import response, start
 
-pytest_plugins = ("tests.unit.web.coordination.test_composer_operation_authority",)
+operation_store = composer_operation_store.operation_store
 
 
 @pytest.fixture(autouse=True)

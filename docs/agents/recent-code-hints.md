@@ -8,6 +8,18 @@ instantiates. It exists because scoped-green commits kept breaking whole-tree ga
 elspeth-62a5aa4da8). When you land a new gate or convention, add the rule to CONTRIBUTING.md and the dated item here in
 the same commit; the rules live there, the history lives here.
 
+- **2026-11-28 — no test module may be loaded as a pytest plugin; borrowed fixtures moved to `tests/fixtures/`**
+  Eighteen test modules took fixtures (`operation_store`, `invocation`, `provider_custody`, `service`) from four other
+  test modules through `pytest_plugins`. It worked only because sorted collection put each consumer before its
+  provider. With a provider collected first, the package consumers errored with `fixture '...' not found`. The
+  `coordination/` provider sits outside a package, so it was imported under two module names; with an `__init__.py`
+  added there, the 15 `operation_store` consumers errored. The fixtures and their helpers now live in
+  `tests/fixtures/` modules, and each user binds the fixture by assignment. `test_pytest_plugin_targets.py` pins the
+  rule. It reads the AST, splits a scalar string on commas as pytest does, and fails closed on every spelling of the
+  name that could bind it other than a module-level plain assignment of a literal, so `+=` and `.append` cannot
+  rebuild a test-module name from fragments.
+  See [CONTRIBUTING: Gate: no test module loaded as a pytest plugin](../../CONTRIBUTING.md#gate-no-test-module-loaded-as-a-pytest-plugin).
+
 - **2026-09-28 — `field_mapper`'s `strict` option is retired and refused; older items that name it are history**
   (elspeth-5887fb7928 B1, lane fix/5887-rebased, 286be0b92)
   Real `elspeth run --execute` runs measured `strict: true` and `strict: false` identical on 42 case pairs (plain,

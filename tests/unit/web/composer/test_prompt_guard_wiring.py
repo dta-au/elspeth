@@ -6,7 +6,7 @@ import asyncio
 import json
 from hashlib import sha256
 from unittest.mock import MagicMock
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import litellm
 import pytest
@@ -21,22 +21,14 @@ from elspeth.contracts.prompt_guard import (
     PromptGuardRequest,
     PromptGuardTrust,
 )
-from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer import provider_gateway
 from elspeth.web.composer import service as service_module
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.graph_recovery import GraphRecoveryContext
 from elspeth.web.composer.prompt_guard import PromptGuardMount, PromptGuardRefused, enforce_prompt_guard, prompt_guard_user_scope
-from elspeth.web.composer.provider_quota import ProviderInvocationFamily, ProviderInvocationOwner
+from elspeth.web.composer.provider_quota import ProviderInvocationFamily
 from elspeth.web.composer.service import ComposerServiceImpl
-from elspeth.web.required_work import (
-    RequiredAuthorityKind,
-    RequiredWorkAuthority,
-    RequiredWorkBinding,
-    RequiredWorkCoordinator,
-    RequiredWorkRole,
-)
 from elspeth.web.sessions import _auto_title
 from elspeth.web.sessions.models import (
     chat_messages_table,
@@ -47,9 +39,11 @@ from elspeth.web.sessions.models import (
 )
 from elspeth.web.sessions.protocol import CompositionStateData
 from elspeth.web.sessions.routes._helpers import _persist_turn_audit_cohort, _state_from_record
+from tests.fixtures import prompt_guard_invocation
 from tests.helpers.prompt_guard_clients import SingleCallPromptGuardClient, request_from_call
 from tests.unit.web.composer._helpers import _empty_state, _make_settings, _mock_catalog
-from tests.unit.web.sessions.test_token_usage_adapters import _quota_service
+
+invocation = prompt_guard_invocation.invocation
 
 
 class _Client(SingleCallPromptGuardClient):
@@ -87,24 +81,6 @@ def _check_requests(requests: list[PromptGuardRequest]) -> list[list[PromptGuard
 
 def _inspected_documents(requests: list[PromptGuardRequest]) -> str:
     return "\n".join(document for request in requests for document in request.documents)
-
-
-@pytest.fixture
-def invocation(tmp_path):
-    engine, authority, service = _quota_service(tmp_path)
-    session = authority.create_session_with_initial_fence(
-        user_id="alice", title="Wiring", auth_provider_type="local", owner_instance_id="owner", lease_seconds=60
-    )
-    context = authority.acquire(
-        session_id=session.id, operation_kind=SessionOperationKind.COMPOSE, owner_instance_id="owner", lease_seconds=60
-    )
-    coordinator = RequiredWorkCoordinator(
-        RequiredWorkAuthority(RequiredAuthorityKind.SYNCHRONOUS_COMPOSE, context, invocation_id=str(uuid4()))
-    )
-    owner = ProviderInvocationOwner(service=service, required_work=RequiredWorkBinding(coordinator, 0, 0, RequiredWorkRole.TURN))
-    yield engine, service, owner, coordinator
-    authority.release(context)
-    engine.dispose()
 
 
 @pytest.mark.asyncio

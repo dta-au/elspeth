@@ -6,9 +6,10 @@ import pytest
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.sessions.routes.composer.pipeline_settlement import _validate_pipeline_publication_result
+from tests.fixtures import composer_operation_store
 from tests.unit.web.sessions.test_atomic_pipeline_review_evidence import _prepared_pipeline
 
-pytest_plugins = ("tests.unit.web.coordination.test_composer_operation_authority",)
+operation_store = composer_operation_store.operation_store
 
 
 @pytest.mark.asyncio
