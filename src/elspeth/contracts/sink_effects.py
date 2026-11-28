@@ -184,11 +184,12 @@ class SinkEffectAttemptState(StrEnum):
 class SinkEffectResponseLostCause(StrEnum):
     """Why an attempt was classified ``response_lost``.
 
-    Either way the outcome is unrecorded and must be reconciled; the cause
-    only says whether the provider's answer ever reached the executor.
-    UNRECORDED: the call, a fault seam or the lease heartbeat raised, so no
-    answer was held. RESULT_REFUSED: the call returned, and the executor
-    refused the returned result before recording it.
+    Either way the outcome is unrecorded and must be reconciled. Only
+    RESULT_REFUSED asserts something: the call returned, and the executor
+    refused the returned result before recording it. UNRECORDED asserts
+    nothing: no answer was recorded, but one may have arrived. A refusal
+    while recording the result, a result outside the closed union, and every
+    attempt written before this cause existed all carry UNRECORDED.
     """
 
     UNRECORDED = "unrecorded"

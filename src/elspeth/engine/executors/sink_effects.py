@@ -17,7 +17,9 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import ClassVar, Literal, Protocol, cast, overload
+from typing import ClassVar, Final, Literal, Protocol, cast, overload
+
+import rfc8785
 
 from elspeth.contracts.audit import SinkEffect, SinkEffectAttempt, SinkEffectMemberRecord, TokenOutcome
 from elspeth.contracts.coordination import CoordinationToken
@@ -86,11 +88,31 @@ _LANDSCAPE_CLOCK_RESOLUTION_SECONDS = 1.0
 # contracts/sink_effects.py raise ValueError (canonical JSON's own refusals
 # are ValueError subclasses), and the precomputed-reconcile check below
 # raises LandscapeRecordError. TypeError is deliberately absent: on this path
-# it is raised for values the executor itself supplies, and the encoder's one
-# TypeError means a sink plugin returned an object outside the closed result
-# union. Both are ELSPETH defects, not refusals of an answer, so like any
-# exception outside this tuple they keep the unrecorded classification.
+# it is raised for values the executor itself supplies (an ELSPETH defect),
+# and the encoder's one TypeError means a sink plugin, third-party code,
+# returned an object outside the closed result union: a broken plugin
+# contract, not a refusal of an answer's content. Like any exception outside
+# this tuple, both keep the unrecorded classification, which asserts nothing.
 _RETURNED_RESULT_REFUSALS = (ValueError, LandscapeRecordError)
+# The exact refusal types whose own name is recorded. Any other subclass
+# (one a plugin could define and name) records the refusal base it was caught
+# as, so the recorded name stays in the lifecycle's closed set.
+_NAMED_RESULT_REFUSALS: Final[frozenset[type[Exception]]] = frozenset(
+    {ValueError, LandscapeRecordError, rfc8785.CanonicalizationError, rfc8785.IntegerDomainError, rfc8785.FloatDomainError}
+)
+
+
+def _refusal_type_name(exc: ValueError | LandscapeRecordError) -> str:
+    """The closed name a refused result records for the exception that refused it."""
+    # Chosen by type, never by name: an exact named type keeps its name, and
+    # any other subclass falls back by isinstance to the refusal base it was
+    # caught as. The two bases are disjoint (neither subclasses the other; a
+    # test pins it), so the order of the fallback checks cannot misname one.
+    if type(exc) in _NAMED_RESULT_REFUSALS:
+        return type(exc).__name__
+    if isinstance(exc, LandscapeRecordError):
+        return LandscapeRecordError.__name__
+    return ValueError.__name__
 
 
 class SinkEffectExecutionSeam(StrEnum):
@@ -1774,12 +1796,13 @@ class SinkEffectCoordinator:
     ) -> SinkEffectAttemptResult:
         """Validate a returned provider result into its attempt record.
 
-        Runs only after the call, its fault seam and the lease heartbeat
-        succeeded, so the provider's answer is held here: a refusal of that
-        answer (one of ``_RETURNED_RESULT_REFUSALS``) is recorded as
-        RESULT_REFUSED with the refusing exception's type name. Anything else
-        (an ELSPETH defect, an interrupt) refuses nothing, so it keeps the
-        plain unrecorded classification.
+        Runs only after the call returned (and, at the sites that have them,
+        its fault seam and the lease heartbeat; the inspect site has neither),
+        so the provider's answer is held here: a refusal of that answer (one
+        of ``_RETURNED_RESULT_REFUSALS``) is recorded as RESULT_REFUSED with
+        its closed type name from ``_refusal_type_name``. Anything else (an
+        ELSPETH defect, a broken plugin contract, an interrupt) keeps the
+        plain unrecorded classification, which asserts nothing.
         """
         try:
             return build()
@@ -1788,7 +1811,7 @@ class SinkEffectCoordinator:
                 attempt_id,
                 coordination_token=coordination_token,
                 cause=SinkEffectResponseLostCause.RESULT_REFUSED,
-                refusal_type=type(exc).__name__,
+                refusal_type=_refusal_type_name(exc),
             )
             raise
         except BaseException:

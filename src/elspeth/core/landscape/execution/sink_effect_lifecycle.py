@@ -142,13 +142,23 @@ def _attempt_id(request: SinkEffectAttemptRequest, *, ordinal: int) -> str:
     )
 
 
+# The exact refusal type names a RESULT_REFUSED attempt may record: the two
+# refusal types the executor catches and canonical JSON's own ValueError
+# subclasses (rfc8785). A closed set, never free text, because unlike the
+# evidence this field is not credential-scanned.
+RESULT_REFUSAL_TYPE_NAMES: Final[frozenset[str]] = frozenset(
+    {"ValueError", "LandscapeRecordError", "CanonicalizationError", "IntegerDomainError", "FloatDomainError"}
+)
+
+
 def response_lost_evidence(cause: SinkEffectResponseLostCause, refusal_type: str | None) -> dict[str, str]:
     """The evidence a ``response_lost`` attempt records, for its row and its call.
 
     UNRECORDED is exactly the payload every earlier release wrote, so existing
     rows and their hashes keep their meaning. RESULT_REFUSED names only the
-    refusing exception's type: its message can quote plugin-supplied keys,
-    and the refused result itself is not recorded.
+    refusing exception's type, from ``RESULT_REFUSAL_TYPE_NAMES``: its
+    message can quote plugin-supplied keys, and the refused result itself is
+    not recorded.
     """
     if type(cause) is not SinkEffectResponseLostCause:
         raise TypeError("cause must be SinkEffectResponseLostCause")
@@ -156,8 +166,8 @@ def response_lost_evidence(cause: SinkEffectResponseLostCause, refusal_type: str
         if refusal_type is not None:
             raise ValueError("an unrecorded response-lost attempt has no refusal type")
         return {"classification": "response_lost"}
-    if type(refusal_type) is not str or not refusal_type.isidentifier():
-        raise ValueError("a refused result requires the refusing exception's type name")
+    if type(refusal_type) is not str or refusal_type not in RESULT_REFUSAL_TYPE_NAMES:
+        raise ValueError("a refused result requires one of the closed refusal type names")
     return {"cause": cause.value, "classification": "response_lost", "refusal_type": refusal_type}
 
 
@@ -1132,6 +1142,7 @@ class SinkEffectLifecycle:
 
 
 __all__ = [
+    "RESULT_REFUSAL_TYPE_NAMES",
     "SinkEffectAttemptRequest",
     "SinkEffectAttemptResult",
     "SinkEffectLease",

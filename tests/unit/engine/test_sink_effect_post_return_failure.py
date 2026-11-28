@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from typing import Any
 
 import pytest
+import rfc8785
 from sqlalchemy import select
 
 from elspeth.contracts.hashing import canonical_json
@@ -24,13 +25,15 @@ from elspeth.contracts.sink_effects import (
     SinkEffectCommitResult,
     SinkEffectInspection,
     SinkEffectInspectionRequest,
+    SinkEffectMember,
+    SinkEffectPipelineMembersInput,
     SinkEffectPlan,
     SinkEffectReconcileResult,
     SinkEffectResponseLostCause,
 )
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution.sink_effect_attempt_results import SinkEffectReturnedResult
-from elspeth.core.landscape.execution.sink_effect_lifecycle import response_lost_evidence
+from elspeth.core.landscape.execution.sink_effect_lifecycle import RESULT_REFUSAL_TYPE_NAMES, response_lost_evidence
 from elspeth.core.landscape.schema import calls_table
 from elspeth.engine.executors import sink_effects as sink_effects_module
 from elspeth.engine.executors.sink_effects import SinkEffectCoordinator, SinkEffectExecutionSeam, SinkEffectInjectedFault
@@ -194,9 +197,20 @@ def test_the_unrecorded_payload_is_byte_identical_to_earlier_releases() -> None:
     )
 
 
-def test_the_refused_payload_names_only_the_exception_type() -> None:
-    evidence = response_lost_evidence(SinkEffectResponseLostCause.RESULT_REFUSED, "ValueError")
-    assert canonical_json(evidence) == refused_bytes("ValueError")
+@pytest.mark.parametrize("name", sorted(RESULT_REFUSAL_TYPE_NAMES))
+def test_the_refused_payload_names_only_the_exception_type(name: str) -> None:
+    evidence = response_lost_evidence(SinkEffectResponseLostCause.RESULT_REFUSED, name)
+    assert canonical_json(evidence) == refused_bytes(name)
+
+
+def test_the_recorded_refusal_names_are_exactly_the_named_refusal_types() -> None:
+    """The executor's named types and the lifecycle's closed names are one set, each a caught refusal type."""
+    named = sink_effects_module._NAMED_RESULT_REFUSALS
+    assert {refusal.__name__ for refusal in named} == RESULT_REFUSAL_TYPE_NAMES
+    assert all(issubclass(refusal, sink_effects_module._RETURNED_RESULT_REFUSALS) for refusal in named)
+    # The isinstance fallback is order-free only while the two refusal bases are disjoint.
+    assert not issubclass(LandscapeRecordError, ValueError)
+    assert not issubclass(ValueError, LandscapeRecordError)
 
 
 @pytest.mark.parametrize(
@@ -205,6 +219,7 @@ def test_the_refused_payload_names_only_the_exception_type() -> None:
         pytest.param(SinkEffectResponseLostCause.UNRECORDED, "ValueError", ValueError, id="unrecorded-with-type"),
         pytest.param(SinkEffectResponseLostCause.RESULT_REFUSED, None, ValueError, id="refused-without-type"),
         pytest.param(SinkEffectResponseLostCause.RESULT_REFUSED, "evidence exceeds 64 KiB", ValueError, id="refused-with-message"),
+        pytest.param(SinkEffectResponseLostCause.RESULT_REFUSED, "PluginNamedRefusal", ValueError, id="refused-with-open-name"),
         pytest.param("result_refused", "ValueError", TypeError, id="cause-not-enum"),
     ],
 )
@@ -301,6 +316,14 @@ def test_a_failed_heartbeat_after_the_call_stays_unrecorded(monkeypatch: pytest.
         db.close()
 
 
+class _PluginNamedRefusal(ValueError):
+    """A ValueError subclass with a name ELSPETH does not own."""
+
+
+class _PluginNamedRecordRefusal(LandscapeRecordError):
+    """A LandscapeRecordError subclass with a name outside the closed set."""
+
+
 @pytest.mark.parametrize(
     ("action", "result_type", "sink_type"),
     [
@@ -309,15 +332,29 @@ def test_a_failed_heartbeat_after_the_call_stays_unrecorded(monkeypatch: pytest.
         pytest.param("reconcile", SinkEffectReconcileResult, _ResultDerivedReconciledSink, id="reconcile"),
     ],
 )
+@pytest.mark.parametrize(
+    ("refusal", "recorded"),
+    [
+        pytest.param(ValueError, "ValueError", id="value-error"),
+        pytest.param(rfc8785.IntegerDomainError, "IntegerDomainError", id="rfc8785-named"),
+        pytest.param(_PluginNamedRefusal, "ValueError", id="open-value-error-subclass"),
+        pytest.param(_PluginNamedRecordRefusal, "LandscapeRecordError", id="open-record-error-subclass"),
+    ],
+)
 def test_a_refused_returned_result_records_its_cause(
-    monkeypatch: pytest.MonkeyPatch, action: str, result_type: type[SinkEffectReturnedResult], sink_type: type[_CumulativeObservableSink]
+    monkeypatch: pytest.MonkeyPatch,
+    refusal: type[Exception],
+    recorded: str,
+    action: str,
+    result_type: type[SinkEffectReturnedResult],
+    sink_type: type[_CumulativeObservableSink],
 ) -> None:
-    """The call returned and its result was refused: the row and its call say so, naming the type only."""
+    """The call returned and its result was refused: the row and its call say so, naming only a closed type name."""
     encode_returned_result = sink_effects_module.encode_sink_effect_returned_result
 
     def refuse(result: SinkEffectReturnedResult) -> Mapping[str, object]:
         if type(result) is result_type:
-            raise ValueError("injected refusal carrying 'quoted-plugin-key' text")
+            raise refusal("injected refusal carrying 'quoted-plugin-key' text")
         return encode_returned_result(result)
 
     db = make_landscape_db()
@@ -325,15 +362,15 @@ def test_a_refused_returned_result_records_its_cause(
         factory = make_factory(db)
         run_id, sink_id, members = _pipeline_members(factory, 1)
         monkeypatch.setattr(sink_effects_module, "encode_sink_effect_returned_result", refuse, raising=True)
-        with pytest.raises(ValueError, match="injected refusal"):
+        with pytest.raises(refusal, match="injected refusal"):
             SinkEffectCoordinator(factory=factory, worker_id="worker-a", coordination_token=leader_token_for(db, run_id)).execute(
                 _execution_request(run_id, sink_id, members), sink_type(_CumulativeTarget())
             )
         (attempt,) = _attempts(db, run_id, action)
         assert attempt.state.value == "response_lost"
-        assert attempt.evidence_json == refused_bytes("ValueError")
+        assert attempt.evidence_json == refused_bytes(recorded)
         payloads = _error_call_payloads(db)
-        assert refused_bytes("ValueError") in payloads
+        assert refused_bytes(recorded) in payloads
         assert not any("quoted-plugin-key" in payload for payload in payloads)
     finally:
         db.close()
@@ -482,5 +519,117 @@ def test_a_refused_member_commit_result_records_its_cause(monkeypatch: pytest.Mo
         (member_commit,) = _attempts(db, run_id, "commit", member_ordinal=0)
         assert member_commit.state.value == "response_lost"
         assert member_commit.evidence_json == refused_bytes("ValueError")
+    finally:
+        db.close()
+
+
+class _RaisingMemberCommitSink(_OversizedMemberSink):
+    def commit_member_effect(
+        self,
+        plan: SinkEffectPlan,
+        member: SinkEffectMember,
+        effect_input: SinkEffectPipelineMembersInput,
+        ctx: RestrictedSinkEffectContext,
+    ) -> SinkEffectCommitResult:
+        del plan, member, effect_input, ctx
+        self.external_calls += 1
+        raise ValueError("injected provider failure")
+
+
+class _RaisingMemberReconcileSink(_OversizedMemberSink):
+    def reconcile_member_effect(
+        self,
+        plan: SinkEffectPlan,
+        member: SinkEffectMember,
+        effect_input: SinkEffectPipelineMembersInput,
+        ctx: RestrictedSinkEffectContext,
+    ) -> SinkEffectReconcileResult:
+        del plan, member, effect_input, ctx
+        raise ValueError("injected provider failure")
+
+
+def test_a_raising_member_commit_call_stays_unrecorded() -> None:
+    """A refusal-typed raise from the member CALL holds no answer, so its attempt stays unrecorded."""
+    db = make_landscape_db()
+    try:
+        factory = make_factory(db, payload_store=MockPayloadStore())
+        run_id, sink_id, members = _pipeline_members(factory, 2)
+        sink = _RaisingMemberCommitSink()
+        with pytest.raises(ValueError, match="injected provider failure"):
+            SinkEffectCoordinator(factory=factory, worker_id="worker-a", coordination_token=leader_token_for(db, run_id)).execute(
+                _execution_request(run_id, sink_id, members), sink
+            )
+        assert sink.external_calls == 1
+        (member_commit,) = _attempts(db, run_id, "commit", member_ordinal=0)
+        assert member_commit.state.value == "response_lost"
+        assert member_commit.evidence_json == UNRECORDED_BYTES
+        assert UNRECORDED_BYTES in _error_call_payloads(db)
+    finally:
+        db.close()
+
+
+def test_a_raising_member_reconcile_call_stays_unrecorded() -> None:
+    """After a lost member commit, a refusal-typed raise from the member reconcile CALL stays unrecorded too."""
+    db = make_landscape_db()
+    try:
+        factory = make_factory(db, payload_store=MockPayloadStore())
+        run_id, sink_id, members = _pipeline_members(factory, 2)
+        request = _execution_request(run_id, sink_id, members)
+        with pytest.raises(SinkEffectInjectedFault):
+            SinkEffectCoordinator(
+                factory=factory, worker_id="worker-a", fault_hook=_lose_commit_response, coordination_token=leader_token_for(db, run_id)
+            ).execute(request, _OversizedMemberSink())
+        with pytest.raises(ValueError, match="injected provider failure"):
+            SinkEffectCoordinator(factory=factory, worker_id="worker-a", coordination_token=leader_token_for(db, run_id)).execute(
+                request, _RaisingMemberReconcileSink()
+            )
+        lost = [
+            attempt.evidence_json
+            for attempt in _attempts(db, run_id, "reconcile", member_ordinal=0)
+            if attempt.state.value == "response_lost"
+        ]
+        assert lost == [UNRECORDED_BYTES]
+    finally:
+        db.close()
+
+
+def test_a_refused_reconcile_is_read_back_by_the_next_reconcile_to_finalization(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A RESULT_REFUSED row is read back, not only recorded: the next pass reconciles past it and finalizes once."""
+    encode_returned_result = sink_effects_module.encode_sink_effect_returned_result
+
+    def refuse(result: SinkEffectReturnedResult) -> Mapping[str, object]:
+        if type(result) is SinkEffectReconcileResult:
+            raise ValueError("injected reconcile refusal")
+        return encode_returned_result(result)
+
+    db = make_landscape_db()
+    try:
+        factory = make_factory(db)
+        run_id, sink_id, members = _pipeline_members(factory, 1)
+        target = _CumulativeTarget()
+        request = _execution_request(run_id, sink_id, members)
+        with pytest.raises(SinkEffectInjectedFault):
+            SinkEffectCoordinator(
+                factory=factory, worker_id="worker-a", fault_hook=_lose_commit_response, coordination_token=leader_token_for(db, run_id)
+            ).execute(request, _CumulativeObservableSink(target))
+        with monkeypatch.context() as patch:
+            patch.setattr(sink_effects_module, "encode_sink_effect_returned_result", refuse, raising=True)
+            with pytest.raises(ValueError, match="injected reconcile refusal"):
+                SinkEffectCoordinator(factory=factory, worker_id="worker-a", coordination_token=leader_token_for(db, run_id)).execute(
+                    request, _CumulativeObservableSink(target)
+                )
+        refused = [attempt for attempt in _attempts(db, run_id, "reconcile") if attempt.state.value == "response_lost"]
+        assert [attempt.evidence_json for attempt in refused] == [refused_bytes("ValueError")]
+
+        final_sink = _CumulativeObservableSink(target)
+        result = SinkEffectCoordinator(factory=factory, worker_id="worker-a", coordination_token=leader_token_for(db, run_id)).execute(
+            request, final_sink
+        )
+        assert result.effect.state.value == "finalized"
+        assert final_sink.commit_calls == 0
+        assert target.published_rows == [[{"ordinal": 0}]]
+        states = [attempt.state.value for attempt in _attempts(db, run_id, "reconcile")]
+        assert states.count("response_lost") == 1
+        assert states.count("returned") >= 1
     finally:
         db.close()
