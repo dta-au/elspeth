@@ -5,7 +5,7 @@ an effect-level commit or reconcile, that partition grows with the rows in the
 effect and is checked by finalization against the request partition, so it is
 not a reason to refuse the record. These tests run the database sink, whose
 returned record carries the partition at the top level and again inside its
-own evidence, at sizes where the two copies together pass 64 KiB.
+own evidence, at sizes where the full envelope exceeds 64 KiB.
 
 The second test is the unit form of resuming a stuck run: the write landed,
 its response was lost, and the next attempt reconciles from the ledger marker.
@@ -18,13 +18,28 @@ from pathlib import Path
 import pytest
 from sqlalchemy import Column, Integer, MetaData, Table, create_engine, func, select
 
+from elspeth.contracts.sink_effects import (
+    MemberSinkEffectCapability,
+    RestrictedSinkEffectContext,
+    SinkEffectCommitResult,
+    SinkEffectMember,
+    SinkEffectPipelineMembersInput,
+    SinkEffectPlan,
+    SinkEffectReconcileResult,
+)
+from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.engine.executors.sink_effects import SinkEffectCoordinator, SinkEffectExecutionSeam, SinkEffectInjectedFault
 from elspeth.plugins.sinks.database_sink import DatabaseSink, database_effect_ledger_table
 from tests.fixtures.base_classes import inject_write_failure
 from tests.fixtures.landscape import leader_token_for, make_factory, make_landscape_db
 from tests.fixtures.stores import MockPayloadStore
 from tests.unit.core.landscape.test_sink_effect_reservation import _pipeline_members
-from tests.unit.engine.test_sink_effect_executor import _execution_request
+from tests.unit.engine.test_sink_effect_executor import (
+    _CumulativeObservableSink,
+    _CumulativeTarget,
+    _execution_request,
+    _ResultDerivedReconciledSink,
+)
 
 LEDGER_TABLE = "_elspeth_sink_effects"
 
@@ -118,5 +133,196 @@ def test_lost_database_commit_over_many_rows_reconciles_without_republishing(tmp
 
         assert result.effect.state.value == "finalized"
         assert database_counts(url) == (rows, rows, 1)
+    finally:
+        db.close()
+
+
+def test_database_effect_attempt_storage_grows_linearly(tmp_path: Path) -> None:
+    totals: list[int] = []
+    for rows in (2_000, 8_000):
+        url = f"sqlite:///{tmp_path / f'target-{rows}.db'}"
+        provision_database(url)
+        db = make_landscape_db()
+        try:
+            factory = make_factory(db, payload_store=MockPayloadStore())
+            run_id, sink_id, members = _pipeline_members(factory, rows)
+            result = SinkEffectCoordinator(factory=factory, worker_id="worker-a", coordination_token=leader_token_for(db, run_id)).execute(
+                _execution_request(run_id, sink_id, members), database_sink(url)
+            )
+            assert result.effect.state.value == "finalized"
+            total = sum(
+                len(attempt.evidence_json.encode("utf-8"))
+                for attempt in factory.execution.sink_effects.get_attempts(result.effect.effect_id)
+                if attempt.evidence_json is not None
+            )
+            print(f"stored attempt evidence bytes for {rows} rows: {total}")
+            totals.append(total)
+        finally:
+            db.close()
+    assert totals[1] / totals[0] <= 4.5
+
+
+class _OversizedMemberSink(_CumulativeObservableSink, MemberSinkEffectCapability):
+    def __init__(self) -> None:
+        super().__init__(_CumulativeTarget())
+        self.external_calls = 0
+
+    def reconcile_member_effect(
+        self,
+        plan: SinkEffectPlan,
+        member: SinkEffectMember,
+        effect_input: SinkEffectPipelineMembersInput,
+        ctx: RestrictedSinkEffectContext,
+    ) -> SinkEffectReconcileResult:
+        del plan, member, effect_input, ctx
+        return SinkEffectReconcileResult.not_applied(evidence={"status": "not_applied"})
+
+    def commit_member_effect(
+        self,
+        plan: SinkEffectPlan,
+        member: SinkEffectMember,
+        effect_input: SinkEffectPipelineMembersInput,
+        ctx: RestrictedSinkEffectContext,
+    ) -> SinkEffectCommitResult:
+        del member, ctx
+        self.external_calls += 1
+        assert plan.expected_descriptor is not None
+        return SinkEffectCommitResult(
+            descriptor=plan.expected_descriptor,
+            evidence={},
+            accepted_ordinals=tuple(item.ordinal for item in effect_input.members),
+            diverted_ordinals=(),
+        )
+
+
+def test_oversized_member_record_ends_response_lost() -> None:
+    db = make_landscape_db()
+    try:
+        factory = make_factory(db, payload_store=MockPayloadStore())
+        run_id, sink_id, members = _pipeline_members(factory, 13_000)
+        sink = _OversizedMemberSink()
+        with pytest.raises(ValueError, match="member-scoped evidence canonical JSON exceeds the 64 KiB limit"):
+            SinkEffectCoordinator(factory=factory, worker_id="worker-a", coordination_token=leader_token_for(db, run_id)).execute(
+                _execution_request(run_id, sink_id, members), sink
+            )
+        (effect,) = factory.execution.sink_effects.get_effects_for_run(run_id)
+        attempts = factory.execution.sink_effects.get_attempts(effect.effect_id)
+        member_commits = [attempt for attempt in attempts if attempt.member_ordinal == 0 and attempt.action.value == "commit"]
+        assert len(member_commits) == 1
+        assert member_commits[0].state.value == "response_lost"
+        assert effect.state.value != "finalized"
+        assert sink.external_calls == 1
+        assert all(
+            len(attempt.evidence_json.encode("utf-8")) <= 65_536
+            for attempt in attempts
+            if attempt.member_ordinal is not None and attempt.evidence_json is not None
+        )
+    finally:
+        db.close()
+
+
+# An effect-level partition is exempt from the 64 KiB bound only because it
+# must name distinct members of the effect. A provider claiming ordinals beyond
+# them is refused before anything is stored, inside the attempt's response-loss
+# handler, so the attempt ends response_lost and the effect is not finalized.
+_OVERCLAIM = tuple(range(20_000))
+
+
+class _ClaimingCommitSink(_CumulativeObservableSink):
+    def __init__(self, claimed: tuple[int, ...]) -> None:
+        super().__init__(_CumulativeTarget())
+        self._claimed = claimed
+
+    def commit_effect(self, plan: SinkEffectPlan, ctx: RestrictedSinkEffectContext) -> SinkEffectCommitResult:
+        published = super().commit_effect(plan, ctx)
+        return SinkEffectCommitResult(descriptor=published.descriptor, evidence={}, accepted_ordinals=self._claimed, diverted_ordinals=())
+
+
+class _ClaimingPrecomputedReconcileSink(_CumulativeObservableSink):
+    def __init__(self, claimed: tuple[int, ...]) -> None:
+        super().__init__(_CumulativeTarget())
+        self._claimed = claimed
+
+    def reconcile_effect(self, plan: SinkEffectPlan, ctx: RestrictedSinkEffectContext) -> SinkEffectReconcileResult:
+        del ctx
+        self.reconcile_calls += 1
+        assert plan.expected_descriptor is not None
+        return SinkEffectReconcileResult.applied(
+            plan.expected_descriptor, evidence={}, accepted_ordinals=self._claimed, diverted_ordinals=()
+        )
+
+
+class _ClaimingResultDerivedReconcileSink(_ResultDerivedReconciledSink):
+    def __init__(self, claimed: tuple[int, ...]) -> None:
+        super().__init__(_CumulativeTarget())
+        self._claimed = claimed
+
+    def reconcile_effect(self, plan: SinkEffectPlan, ctx: RestrictedSinkEffectContext) -> SinkEffectReconcileResult:
+        del plan, ctx
+        self.reconcile_calls += 1
+        assert self._target.descriptor is not None
+        return SinkEffectReconcileResult.applied(
+            self._target.descriptor, evidence={}, accepted_ordinals=self._claimed, diverted_ordinals=()
+        )
+
+
+@pytest.mark.parametrize(
+    ("sink_type", "claimed", "action", "commits", "message"),
+    [
+        pytest.param(_ClaimingCommitSink, _OVERCLAIM, "commit", 1, "outside the effect's members", id="commit-20000"),
+        pytest.param(
+            _ClaimingPrecomputedReconcileSink,
+            _OVERCLAIM,
+            "reconcile",
+            0,
+            "precomputed reconciliation must not carry result-derived ordinals",
+            id="precomputed-reconcile-20000",
+        ),
+        pytest.param(
+            _ClaimingPrecomputedReconcileSink,
+            (0,),
+            "reconcile",
+            0,
+            "precomputed reconciliation must not carry result-derived ordinals",
+            id="precomputed-reconcile-member-ordinal",
+        ),
+        pytest.param(
+            _ClaimingResultDerivedReconcileSink,
+            _OVERCLAIM,
+            "reconcile",
+            0,
+            "outside the effect's members",
+            id="result-derived-reconcile-20000",
+        ),
+        pytest.param(_ClaimingCommitSink, (2**53,), "commit", 1, "outside the effect's members", id="commit-unsafe-integer"),
+    ],
+)
+def test_effect_level_partition_beyond_the_effect_members_ends_response_lost(
+    sink_type: type[_ClaimingCommitSink | _ClaimingPrecomputedReconcileSink | _ClaimingResultDerivedReconcileSink],
+    claimed: tuple[int, ...],
+    action: str,
+    commits: int,
+    message: str,
+) -> None:
+    db = make_landscape_db()
+    try:
+        factory = make_factory(db, payload_store=MockPayloadStore())
+        run_id, sink_id, members = _pipeline_members(factory, 1)
+        sink = sink_type(claimed)
+        with pytest.raises((ValueError, LandscapeRecordError)) as refused:
+            SinkEffectCoordinator(factory=factory, worker_id="worker-a", coordination_token=leader_token_for(db, run_id)).execute(
+                _execution_request(run_id, sink_id, members), sink
+            )
+        (effect,) = factory.execution.sink_effects.get_effects_for_run(run_id)
+        attempts = factory.execution.sink_effects.get_attempts(effect.effect_id)
+        refused_attempts = [attempt for attempt in attempts if attempt.action.value == action]
+        assert len(refused_attempts) == 1
+        assert refused_attempts[0].state.value == "response_lost"
+        # Only the response-loss classification is stored, never the claim.
+        assert refused_attempts[0].evidence_json == '{"classification":"response_lost"}'
+        assert all(len(attempt.evidence_json.encode("utf-8")) <= 65_536 for attempt in attempts if attempt.evidence_json is not None)
+        assert effect.state.value != "finalized"
+        assert sink.commit_calls == commits
+        assert message in str(refused.value)
     finally:
         db.close()

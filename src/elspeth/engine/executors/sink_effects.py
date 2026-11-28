@@ -748,7 +748,10 @@ class SinkEffectCoordinator:
             )
             self._fault(SinkEffectExecutionSeam.AFTER_FINALIZE_BEFORE_RESPONSE)
             return result
-        reconciliation, reconcile_attempt_id = self._reconcile(plan, sink, ctx, lease, heartbeat, coordination_token=coordination_token)
+        member_ordinals = frozenset(member.ordinal for member in request.finalization_members)
+        reconciliation, reconcile_attempt_id = self._reconcile(
+            plan, sink, ctx, lease, heartbeat, member_ordinals=member_ordinals, coordination_token=coordination_token
+        )
         if reconciliation.kind is SinkEffectReconcileKind.UNKNOWN:
             raise SinkEffectUnknownError(effect.effect_id)
         if reconciliation.kind is SinkEffectReconcileKind.APPLIED_WITH_EXACT_DESCRIPTOR:
@@ -798,7 +801,9 @@ class SinkEffectCoordinator:
                 ctx,
             )
             heartbeat.refresh_and_check(coordination_token=coordination_token)
-        commit, commit_attempt_id = self._commit(plan, sink, ctx, lease, heartbeat, coordination_token=coordination_token)
+        commit, commit_attempt_id = self._commit(
+            plan, sink, ctx, lease, heartbeat, member_ordinals=member_ordinals, coordination_token=coordination_token
+        )
         self._fault(SinkEffectExecutionSeam.AFTER_RETURN_BEFORE_FINALIZE)
         heartbeat.refresh_and_check(coordination_token=coordination_token)
         result = self._finalize(
@@ -1007,6 +1012,7 @@ class SinkEffectCoordinator:
                 attempt_id=attempt.attempt_id,
                 evidence=encode_sink_effect_returned_result(result),
                 latency_ms=(time.monotonic() - started) * 1_000,
+                member_scoped=True,
             )
         except BaseException:
             self._effects.mark_response_lost(attempt.attempt_id, coordination_token=coordination_token)
@@ -1054,6 +1060,7 @@ class SinkEffectCoordinator:
                 attempt_id=attempt.attempt_id,
                 evidence=encode_sink_effect_returned_result(result),
                 latency_ms=(time.monotonic() - started) * 1_000,
+                member_scoped=True,
             )
         except BaseException:
             self._effects.mark_response_lost(attempt.attempt_id, coordination_token=coordination_token)
@@ -1484,6 +1491,7 @@ class SinkEffectCoordinator:
                         attempt_id=inspection_attempt.attempt_id,
                         evidence=encode_sink_effect_returned_result(inspection),
                         latency_ms=(time.monotonic() - started) * 1_000,
+                        member_scoped=False,
                     )
                 except BaseException:
                     self._effects.mark_response_lost(inspection_attempt.attempt_id, coordination_token=coordination_token)
@@ -1606,6 +1614,7 @@ class SinkEffectCoordinator:
         lease: SinkEffectLease,
         heartbeat: _SinkEffectLeaseHeartbeat,
         *,
+        member_ordinals: frozenset[int],
         coordination_token: CoordinationToken,
     ) -> tuple[SinkEffectReconcileResult, str]:
         request_hash = self._reconcile_request_hash(plan)
@@ -1640,10 +1649,14 @@ class SinkEffectCoordinator:
         try:
             result = sink.reconcile_effect(plan, ctx)
             heartbeat.refresh_and_check(coordination_token=coordination_token)
+            if plan.descriptor_mode is not SinkEffectDescriptorMode.RESULT_DERIVED and result.accepted_ordinals is not None:
+                raise LandscapeRecordError("precomputed reconciliation must not carry result-derived ordinals")
             attempt_result = SinkEffectAttemptResult(
                 attempt_id=attempt.attempt_id,
                 evidence=encode_sink_effect_returned_result(result),
                 latency_ms=(time.monotonic() - started) * 1_000,
+                member_scoped=False,
+                effect_member_ordinals=member_ordinals,
             )
         except BaseException:
             self._effects.mark_response_lost(attempt.attempt_id, coordination_token=coordination_token)
@@ -1659,6 +1672,7 @@ class SinkEffectCoordinator:
         lease: SinkEffectLease,
         heartbeat: _SinkEffectLeaseHeartbeat,
         *,
+        member_ordinals: frozenset[int],
         coordination_token: CoordinationToken,
     ) -> tuple[SinkEffectCommitResult, str]:
         request_hash = self._commit_request_hash(plan)
@@ -1685,6 +1699,8 @@ class SinkEffectCoordinator:
                 attempt_id=attempt.attempt_id,
                 evidence=encode_sink_effect_returned_result(result),
                 latency_ms=(time.monotonic() - started) * 1_000,
+                member_scoped=False,
+                effect_member_ordinals=member_ordinals,
             )
         except BaseException:
             self._effects.mark_response_lost(attempt.attempt_id, coordination_token=coordination_token)

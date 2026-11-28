@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from types import MappingProxyType
+
 import pytest
 
 from elspeth.contracts.results import ArtifactDescriptor
@@ -24,7 +26,7 @@ _DESCRIPTOR = ArtifactDescriptor(
     path_or_uri="database-result:sha256:" + "a" * 64,
     content_hash="b" * 64,
     size_bytes=2,
-    metadata={"table": "output", "row_count": 0},
+    metadata=MappingProxyType({"table": "output", "row_count": 0}),
 )
 
 _INSPECTION = SinkEffectInspection(
@@ -118,3 +120,83 @@ def test_matching_action_envelope_round_trips(
     encoded = canonical_json(encode_sink_effect_returned_result(stored))
 
     assert decode_sink_effect_returned_result(action, encoded) == stored
+
+
+# canonical_json writes an integral double in [2**53, 1e21) in integer notation
+# (float(2**60) as 1152921504606847000). That literal is the double's shortest
+# form, not its exact value: a plain json.loads reads back the int
+# 1152921504606847000, which is a different number than 2**60 and an int the
+# encoder itself refuses.
+_BEYOND_SAFE_INTEGER = float(2**60)
+_BEYOND_SAFE_INTEGER_LITERAL = "1152921504606847000"
+
+
+@pytest.mark.parametrize(
+    ("action", "stored"),
+    [
+        (
+            SinkEffectAttemptAction.INSPECT,
+            SinkEffectInspection(
+                mode=SinkEffectInspectionMode.INSPECTED,
+                reference="output.csv",
+                evidence={"mean": _BEYOND_SAFE_INTEGER},
+            ),
+        ),
+        (
+            SinkEffectAttemptAction.COMMIT,
+            SinkEffectCommitResult(
+                descriptor=_DESCRIPTOR,
+                evidence={"mean": _BEYOND_SAFE_INTEGER},
+                accepted_ordinals=(0,),
+                diverted_ordinals=(),
+            ),
+        ),
+        (
+            SinkEffectAttemptAction.COMMIT,
+            SinkEffectCommitResult(
+                descriptor=ArtifactDescriptor(
+                    artifact_type="database",
+                    path_or_uri="database-result:sha256:" + "a" * 64,
+                    content_hash="b" * 64,
+                    size_bytes=2,
+                    metadata=MappingProxyType({"table": "output", "row_count": 0, "mean": _BEYOND_SAFE_INTEGER}),
+                ),
+                evidence={"marker": "commit"},
+                accepted_ordinals=(0,),
+                diverted_ordinals=(),
+            ),
+        ),
+        (
+            SinkEffectAttemptAction.RECONCILE,
+            SinkEffectReconcileResult.applied(
+                _DESCRIPTOR,
+                evidence={"mean": -_BEYOND_SAFE_INTEGER},
+                accepted_ordinals=(0,),
+                diverted_ordinals=(),
+            ),
+        ),
+    ],
+    ids=["inspect-evidence", "commit-evidence", "commit-descriptor-metadata", "reconcile-evidence-negative"],
+)
+def test_a_double_beyond_the_safe_integer_range_round_trips_exactly(
+    action: SinkEffectAttemptAction,
+    stored: SinkEffectInspection | SinkEffectCommitResult | SinkEffectReconcileResult,
+) -> None:
+    encoded = canonical_json(encode_sink_effect_returned_result(stored))
+    assert _BEYOND_SAFE_INTEGER_LITERAL in encoded
+
+    assert decode_sink_effect_returned_result(action, encoded) == stored
+
+
+def test_a_safe_integer_still_decodes_as_an_int() -> None:
+    stored = SinkEffectCommitResult(
+        descriptor=_DESCRIPTOR,
+        evidence={"count": 2**53 - 1},
+        accepted_ordinals=(0,),
+        diverted_ordinals=(),
+    )
+
+    decoded = decode_sink_effect_returned_result(SinkEffectAttemptAction.COMMIT, canonical_json(encode_sink_effect_returned_result(stored)))
+
+    assert decoded == stored
+    assert type(decoded.evidence["count"]) is int

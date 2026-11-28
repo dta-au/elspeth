@@ -688,6 +688,8 @@ class SinkEffectLifecycle:
             effect = self._lock_effect(conn, optimistic.effect_id, include_stream=True, coordination_token=coordination_token)
             operation = self._lock_operation(conn, optimistic.effect_id)
             attempt = self._lock_attempt(conn, result.attempt_id)
+            if result.member_scoped != (attempt.member_ordinal is not None):
+                raise LandscapeRecordError("attempt result scope disagrees with locked attempt")
             if attempt.state == SinkEffectAttemptState.RETURNED.value:
                 if (
                     attempt.evidence_json == evidence_json
@@ -700,7 +702,9 @@ class SinkEffectLifecycle:
                 raise LandscapeRecordError(f"attempt cannot return from state {attempt.state!r}")
             if effect.generation != attempt.generation:
                 raise LandscapeRecordError("attempt result has stale generation")
-            decode_sink_effect_returned_result(SinkEffectAttemptAction(attempt.action), evidence_json)
+            returned = decode_sink_effect_returned_result(SinkEffectAttemptAction(attempt.action), evidence_json)
+            if attempt.member_ordinal is None and (type(returned) is SinkEffectCommitResult or type(returned) is SinkEffectReconcileResult):
+                self._require_partition_within_members(conn, optimistic.effect_id, returned)
             timestamp = now()
             conn.execute(
                 sink_effect_attempts_table.update()
@@ -730,6 +734,26 @@ class SinkEffectLifecycle:
                 select(sink_effect_attempts_table).where(sink_effect_attempts_table.c.attempt_id == result.attempt_id)
             ).one()
             return self._attempt_loader.load(winner)
+
+    @staticmethod
+    def _require_partition_within_members(
+        conn: Connection,
+        effect_id: str,
+        returned: SinkEffectCommitResult | SinkEffectReconcileResult,
+    ) -> None:
+        """Refuse an effect-level partition naming anything but distinct durable members.
+
+        The attempt constructor already refused it against the coordinator's
+        members; reaching here means the coordinator stated the wrong members.
+        """
+        if returned.accepted_ordinals is None or returned.diverted_ordinals is None:
+            return
+        claimed = (*returned.accepted_ordinals, *returned.diverted_ordinals)
+        durable = set(
+            conn.execute(select(sink_effect_members_table.c.ordinal).where(sink_effect_members_table.c.effect_id == effect_id)).scalars()
+        )
+        if len(set(claimed)) != len(claimed) or not durable.issuperset(claimed):
+            raise LandscapeRecordError("effect-level attempt result partition names ordinals outside the effect's durable members")
 
     def complete_member_result(
         self,

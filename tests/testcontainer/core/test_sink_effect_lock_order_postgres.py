@@ -309,6 +309,8 @@ def test_finalization_vs_outcome_mutation_uses_distinct_backends_and_token_first
                 )
             ),
             latency_ms=1.0,
+            member_scoped=False,
+            effect_member_ordinals=frozenset({0}),
         ),
         coordination_token=leader_coordination_token(finalizer_factory, effect.run_id),
     )
@@ -774,6 +776,8 @@ def _build_in_flight_effect(factory: RecorderFactory, *, name_prefix: str, owner
                 )
             ),
             latency_ms=1.0,
+            member_scoped=False,
+            effect_member_ordinals=frozenset({0}),
         ),
         coordination_token=leader_coordination_token(factory, effect.run_id),
     )

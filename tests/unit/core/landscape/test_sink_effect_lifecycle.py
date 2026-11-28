@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from elspeth.contracts import CallType
@@ -450,7 +450,9 @@ def test_attempt_return_records_one_success_call_and_is_idempotent(db_factory: t
     envelope = encode_sink_effect_returned_result(
         SinkEffectCommitResult(descriptor=_descriptor(), evidence={"result": "exact"}, accepted_ordinals=(0,), diverted_ordinals=())
     )
-    result = SinkEffectAttemptResult(attempt_id=attempt.attempt_id, evidence=envelope, latency_ms=2.5)
+    result = SinkEffectAttemptResult(
+        attempt_id=attempt.attempt_id, evidence=envelope, latency_ms=2.5, member_scoped=False, effect_member_ordinals=frozenset({0})
+    )
 
     first = repo.record_attempt_result(result, coordination_token=leader_coordination_token(factory, effect.run_id))
     second = repo.record_attempt_result(result, coordination_token=leader_coordination_token(factory, effect.run_id))
@@ -501,7 +503,13 @@ def test_attempt_calls_record_adapter_declared_transport(db_factory: tuple[Lands
         SinkEffectCommitResult(descriptor=_descriptor(), evidence={"result": "exact"}, accepted_ordinals=(0,), diverted_ordinals=())
     )
     repo.record_attempt_result(
-        SinkEffectAttemptResult(attempt_id=commit.attempt_id, evidence=commit_envelope, latency_ms=1.0),
+        SinkEffectAttemptResult(
+            attempt_id=commit.attempt_id,
+            evidence=commit_envelope,
+            latency_ms=1.0,
+            member_scoped=False,
+            effect_member_ordinals=frozenset({0}),
+        ),
         coordination_token=leader_coordination_token(factory, effect.run_id),
     )
 
@@ -542,12 +550,96 @@ def test_attempt_result_refuses_non_envelope_evidence(db_factory: tuple[Landscap
 
     with pytest.raises(LandscapeRecordError, match="exact evidence"):
         repo.record_attempt_result(
-            SinkEffectAttemptResult(attempt_id=attempt.attempt_id, evidence={"result": "raw"}, latency_ms=1.0),
+            SinkEffectAttemptResult(attempt_id=attempt.attempt_id, evidence={"result": "raw"}, latency_ms=1.0, member_scoped=False),
             coordination_token=leader_coordination_token(factory, effect.run_id),
         )
 
     reloaded = next(item for item in repo.get_attempts(effect.effect_id) if item.attempt_id == attempt.attempt_id)
     assert reloaded.state is SinkEffectAttemptState.INTENT
+
+
+@pytest.mark.parametrize("member_scoped", [False, True])
+def test_attempt_result_refuses_scope_mismatch_without_row_change(
+    db_factory: tuple[LandscapeDB, RecorderFactory], member_scoped: bool
+) -> None:
+    _db, factory = db_factory
+    effect, _members, lease = _prepared(factory, count=1)
+    repo = factory.execution.sink_effects
+    token = leader_coordination_token(factory, effect.run_id)
+    attempt = repo.begin_attempt(
+        SinkEffectAttemptRequest(
+            effect_id=effect.effect_id,
+            member_ordinal=None if member_scoped else 0,
+            generation=lease.generation,
+            action=SinkEffectAttemptAction.COMMIT,
+            call_kind=CallType.FILESYSTEM,
+            request_hash="f" * 64,
+        ),
+        coordination_token=token,
+    )
+    before = repo.get_attempts(effect.effect_id)
+    envelope = encode_sink_effect_returned_result(
+        SinkEffectCommitResult(descriptor=_descriptor(), evidence={}, accepted_ordinals=(0,), diverted_ordinals=())
+    )
+    with pytest.raises(LandscapeRecordError, match="scope disagrees"):
+        repo.record_attempt_result(
+            SinkEffectAttemptResult(
+                attempt_id=attempt.attempt_id,
+                evidence=envelope,
+                latency_ms=1.0,
+                member_scoped=member_scoped,
+                effect_member_ordinals=None if member_scoped else frozenset({0}),
+            ),
+            coordination_token=token,
+        )
+    assert repo.get_attempts(effect.effect_id) == before
+
+
+@pytest.mark.parametrize(
+    ("accepted", "diverted"),
+    [pytest.param(tuple(range(20_000)), (), id="beyond-members"), pytest.param((), (1,), id="non-member-diverted")],
+)
+def test_attempt_result_refuses_partition_outside_durable_members_without_row_change(
+    db_factory: tuple[LandscapeDB, RecorderFactory], accepted: tuple[int, ...], diverted: tuple[int, ...]
+) -> None:
+    # The constructor checks the members the coordinator states; the durable
+    # check refuses a coordinator that stated the wrong ones.
+    db, factory = db_factory
+    effect, _members, lease = _prepared(factory, count=1)
+    repo = factory.execution.sink_effects
+    token = leader_coordination_token(factory, effect.run_id)
+    attempt = repo.begin_attempt(
+        SinkEffectAttemptRequest(
+            effect_id=effect.effect_id,
+            member_ordinal=None,
+            generation=lease.generation,
+            action=SinkEffectAttemptAction.COMMIT,
+            call_kind=CallType.FILESYSTEM,
+            request_hash="f" * 64,
+        ),
+        coordination_token=token,
+    )
+    before = repo.get_attempts(effect.effect_id)
+    with db.read_only_connection() as conn:
+        calls_before = conn.scalar(select(func.count()).select_from(calls_table))
+    envelope = encode_sink_effect_returned_result(
+        SinkEffectCommitResult(descriptor=_descriptor(), evidence={}, accepted_ordinals=accepted, diverted_ordinals=diverted)
+    )
+    misstated_members = frozenset((*accepted, *diverted))
+    with pytest.raises(LandscapeRecordError, match="outside the effect's durable members"):
+        repo.record_attempt_result(
+            SinkEffectAttemptResult(
+                attempt_id=attempt.attempt_id,
+                evidence=envelope,
+                latency_ms=1.0,
+                member_scoped=False,
+                effect_member_ordinals=misstated_members,
+            ),
+            coordination_token=token,
+        )
+    assert repo.get_attempts(effect.effect_id) == before
+    with db.read_only_connection() as conn:
+        assert conn.scalar(select(func.count()).select_from(calls_table)) == calls_before
 
 
 def _returned_member_attempt(
@@ -576,6 +668,7 @@ def _returned_member_attempt(
             attempt_id=attempt.attempt_id,
             evidence=encode_sink_effect_returned_result(result),
             latency_ms=1.0,
+            member_scoped=True,
         ),
         coordination_token=leader_coordination_token(factory, effect.run_id),
     )
