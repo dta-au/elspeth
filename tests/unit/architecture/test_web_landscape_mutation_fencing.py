@@ -9913,7 +9913,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/landscape/execution/sink_effects.py",
             "SinkEffectRepository",
-            "2dbee65c625f419adeed6a9535796503bdcf749049c22ebbe94efa46d3e05137",
+            "c0b060dc2c45c7c704a23be4db1a0addd2f9ce09490252a8b89104ca9c291943",
         ),
         (
             "src/elspeth/core/landscape/execution/sink_effect_reservation.py",
@@ -9923,7 +9923,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/engine/executors/sink_effects.py",
             "SinkEffectCoordinator",
-            "00e3b831f875f13a15bb18c7bd9d35fe607d1e39b4d0010fd07178ce464c57eb",
+            "83f60b68de851ab69ba40fb19cd8ee3e3a23977c12a6abcf33892c4d4564e259",
         ),
     )
     indexed = {unit.path: unit for unit in units}
