@@ -28,7 +28,7 @@ import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import pytest
 from sqlalchemy import insert, select
@@ -548,8 +548,10 @@ _FORK_BINDING = GroupBinding(
 )
 
 
-def _collector_registry(*, nested: bool = False) -> GroupBindingRegistry:
-    return GroupBindingRegistry(bindings=(_EXPAND_BINDING, _FORK_BINDING) if nested else (_EXPAND_BINDING,))
+def _collector_registry(*, nested: bool = False, policy: Literal["require_all", "best_effort"] = "require_all") -> GroupBindingRegistry:
+    """The production build sets the EXPAND binding's policy from its scope, so it takes the scope's ``policy``."""
+    expand = replace(_EXPAND_BINDING, policy=policy)
+    return GroupBindingRegistry(bindings=(expand, _FORK_BINDING) if nested else (expand,))
 
 
 def _binding_view(registry: GroupBindingRegistry) -> GroupBindingView:
@@ -575,7 +577,9 @@ def _assert_satisfiable(db: LandscapeDB, *, nested: bool) -> None:
     assert gate.unsatisfiable_members == ()
 
 
-def _real_collector_executor(factory: RecorderFactory, clock: MockClock) -> CollectorExecutor:
+def _real_collector_executor(
+    factory: RecorderFactory, clock: MockClock, *, policy: Literal["require_all", "best_effort"] = "require_all"
+) -> CollectorExecutor:
     executor = CollectorExecutor(
         execution=factory.execution,
         span_factory=SpanFactory(),
@@ -588,7 +592,7 @@ def _real_collector_executor(factory: RecorderFactory, clock: MockClock) -> Coll
     )
     executor.register_collector(
         CollectorSettings(name=str(_COLLECTOR), plugin="sum_batch", input="pages", on_success="out"),
-        ScopeSettings(name="document_pages", opener="explode", closer=str(_COLLECTOR), policy="require_all"),
+        ScopeSettings(name="document_pages", opener="explode", closer=str(_COLLECTOR), policy=policy),
         _COLLECTOR_NODE,
         _RecordingSumBatch(),
     )
@@ -644,6 +648,7 @@ def _collector_processor(
     barrier_restore: BarrierJournalRestoreContext | None = None,
     mode: ProcessorMode = ProcessorMode.LEADER,
     scheduler_lease_owner: str | None = None,
+    policy: Literal["require_all", "best_effort"] = "require_all",
 ) -> RowProcessor:
     """opener -> err_page (a row transform the members pass through) -> collector -> sink."""
     return _make_processor(
@@ -655,7 +660,7 @@ def _collector_processor(
         node_to_next={_OPENER_NODE: _ERR_NODE, _ERR_NODE: _COLLECTOR_NODE, _COLLECTOR_NODE: None},
         node_to_plugin={_ERR_NODE: page_transform} if page_transform is not None else {},
         structural_node_ids=frozenset({NodeID("source-0"), _OPENER_NODE}),
-        group_bindings=_collector_registry(),
+        group_bindings=_collector_registry(policy=policy),
         sink_names=frozenset({"out"}),
         clock=clock,
         barrier_restore=barrier_restore,
@@ -951,6 +956,54 @@ def _run_collector_to_arrival_seam(db: LandscapeDB, pause: Callable[[], None], p
     _arrive_collector(factory, processor, children[1], ingest_sequence=2)
 
 
+def _run_collector_to_adoption_seam(
+    db: LandscapeDB,
+    pause: Callable[[], None],
+    payload_path: str,
+    ordinal: int,
+    lose_member_1: bool = False,
+    replay_the_loss: bool = True,
+) -> None:
+    """Pause after the chosen arrival's adoption commit and before accept opens its hold.
+
+    ``lose_member_1`` (with ordinal 0) first loses member 1 at err_page on
+    this leader's real drain and runs one intake, whose replay adopts that
+    loss; member 0's arrival then pauses with no hold anywhere in the group.
+    Without ``replay_the_loss`` that intake is skipped: the loss stays staged,
+    and member 0's own intake adopts the arrival before it would replay
+    losses, so the pause leaves the loss unadopted.
+    """
+    from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
+
+    factory = _new_barrier_factory(db, payload_path)
+    clock = MockClock(start=_T0)
+    executor = _real_collector_executor(factory, clock)
+    page_transform = _page_transform(factory, fails=True) if lose_member_1 else None
+    processor = _collector_processor(factory, executor, clock, page_transform=page_transform)
+    children, _group_id = _mint_expand_group(factory, processor)
+    if ordinal == 1:
+        assert _arrive_collector(factory, processor, children[0], ingest_sequence=1) == []
+    if lose_member_1:
+        assert ordinal == 0, "member 1 is the lost member; member 0 is the pre-hold arrival"
+        _drive_member_through_page(factory, processor, children[1])
+        if replay_the_loss:
+            processor.run_barrier_intake(
+                make_context(landscape=factory.plugin_audit_writer(), coordination_token=leader_token_for(factory._db, RUN_ID))
+            )
+
+    original = TokenSchedulerRepository.adopt_blocked_barrier_item
+
+    def pause_after_adoption(self: TokenSchedulerRepository, **kwargs: Any) -> Any:
+        adoption = original(self, **kwargs)
+        if kwargs["token_id"] == children[ordinal].token_id:
+            assert adoption.adopted
+            pause()
+        return adoption
+
+    pytest.MonkeyPatch().setattr(TokenSchedulerRepository, "adopt_blocked_barrier_item", pause_after_adoption)
+    _arrive_collector(factory, processor, children[ordinal], ingest_sequence=ordinal + 1)
+
+
 def _run_collector_to_flush_seam(db: LandscapeDB, pause: Callable[[], None], payload_path: str) -> None:
     """Adopt both members; the closing arrival's flush pauses BEFORE any flush effect."""
     factory = _new_barrier_factory(db, payload_path)
@@ -1090,18 +1143,24 @@ def _run_nested_to_mid_unwrap_seam(db: LandscapeDB, pause: Callable[[], None], p
 
 
 def _takeover_collector_processor(
-    db: LandscapeDB, payload_path: str, *, page_fails: bool | None, checkpoint_id: str
+    db: LandscapeDB,
+    payload_path: str,
+    *,
+    page_fails: bool | None,
+    checkpoint_id: str,
+    policy: Literal["require_all", "best_effort"] = "require_all",
 ) -> tuple[RecorderFactory, RowProcessor, CollectorExecutor]:
     factory = RecorderFactory(db, payload_store=FilesystemPayloadStore(Path(payload_path)))
     clock = MockClock(start=_T0 + 10)
     _usurp_seat(db)
-    executor = _real_collector_executor(factory, clock)
+    executor = _real_collector_executor(factory, clock, policy=policy)
     processor = _collector_processor(
         factory,
         executor,
         clock,
         page_transform=None if page_fails is None else _page_transform(factory, fails=page_fails),
         barrier_restore=BarrierJournalRestoreContext(resume_checkpoint_id=checkpoint_id, barrier_scalars=None, batch_id_remap={}),
+        policy=policy,
     )
     return factory, processor, executor
 
@@ -1135,6 +1194,151 @@ def _resume_collector_complete_roster(db: LandscapeDB, payload_path: str) -> Non
     assert _collector_plugin(executor).batch_calls == 0
     _arrive_collector(factory, processor, _rebuild_member(factory, db, 1), ingest_sequence=2)
     _assert_group_released_in_ordinal_order(db, executor)
+
+
+def _write_pending_collector_output(factory: RecorderFactory) -> list[dict[str, Any]]:
+    """Claim the one PENDING_SINK row a collector release left, write it to sink ``out``, terminalize it; return the sink's rows."""
+    from elspeth.contracts.engine import PendingOutcome
+    from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
+    from elspeth.engine.executors.sink import SinkExecutor
+
+    leader = leader_token_for(factory._db, RUN_ID)
+    pending = factory.scheduler.claim_pending_sink(coordination_token=leader, lease_owner=leader.worker_id, lease_seconds=60)
+    assert pending is not None
+    assert pending.pending_sink_name == "out"
+    assert pending.pending_outcome is not None and pending.pending_path is not None
+    output = TokenSchedulerRepository.deserialize_row_payload(pending.row_payload_json)
+    sink_node = NodeID("sink::out")
+    factory.data_flow.register_node(
+        plugin_name="collect",
+        node_type=NodeType.SINK,
+        plugin_version="1.0",
+        config={},
+        node_id=str(sink_node),
+        schema_config=_SCHEMA_CONFIG,
+        coordination_token=leader,
+    )
+    sink = CollectSink("out", node_id=str(sink_node))
+    sink_token = TokenInfo(
+        row_id=pending.row_id,
+        token_id=pending.token_id,
+        row_data=output,
+        lineage_path=pending.lineage_path,
+    )
+    artifact, diversions = SinkExecutor(
+        factory.execution,
+        factory.data_flow,
+        SpanFactory(),
+        RUN_ID,
+        factory=factory,
+        worker_id=leader.worker_id,
+        coordination_token=leader,
+    ).write(
+        sink,
+        [sink_token],
+        make_context(landscape=factory.plugin_audit_writer(), coordination_token=leader),
+        4,
+        sink_name="out",
+        pending_outcome=PendingOutcome(
+            outcome=TerminalOutcome(pending.pending_outcome),
+            path=TerminalPath(pending.pending_path),
+            join_group_id=pending.join_group_id,
+        ),
+        effect_mode="write",
+        join_group_id_by_token={sink_token.token_id: pending.join_group_id},
+    )
+    assert artifact is not None and diversions.total == 0
+    assert (
+        factory.scheduler.mark_pending_sink_terminal(
+            token_id=sink_token.token_id,
+            expected_lease_owner=leader.worker_id,
+            coordination_token=leader,
+        )
+        == 1
+    )
+    return list(sink.results)
+
+
+def _resume_collector_pre_hold(db: LandscapeDB, payload_path: str, ordinal: int) -> None:
+    from elspeth.engine.orchestrator.run_status import derive_terminal_status_from_audit
+
+    factory, processor, executor = _takeover_collector_processor(
+        db, payload_path, page_fails=None, checkpoint_id="process-death-collector-pre-hold"
+    )
+    assert _collector_plugin(executor).batch_calls == 0
+    processor.run_barrier_intake(
+        make_context(landscape=factory.plugin_audit_writer(), coordination_token=leader_token_for(factory._db, RUN_ID))
+    )
+    if ordinal == 0:
+        assert _collector_plugin(executor).batch_calls == 0
+        _arrive_collector(factory, processor, _rebuild_member(factory, db, 1), ingest_sequence=2)
+    _assert_group_released_in_ordinal_order(db, executor)
+    assert processor.has_blocked_barrier_work() is False
+    with db.connection() as conn:
+        member_ids = {token_id for token_id, _ in _members_by_ordinal(db)}
+        holds = (
+            conn.execute(
+                select(node_states_table.c.token_id).where(
+                    node_states_table.c.run_id == RUN_ID,
+                    node_states_table.c.node_id == str(_COLLECTOR_NODE),
+                    node_states_table.c.token_id.in_(member_ids),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert sorted(holds) == sorted(member_ids)
+        assert TokenWorkStatus.BLOCKED.value not in [row.status for row in conn.execute(select(token_work_items_table.c.status)).all()]
+    results = _write_pending_collector_output(factory)
+    assert results == [{"value": 30, "count": 2}]
+    leader = leader_token_for(factory._db, RUN_ID)
+    status, counters = derive_terminal_status_from_audit(factory, RUN_ID)
+    assert status is RunStatus.COMPLETED
+    assert counters.rows_processed == 1
+    assert counters.rows_succeeded == len(results)
+    assert counters.rows_failed == 0
+    assert factory.run_lifecycle.finalize_run(status, coordination_token=leader).status is RunStatus.COMPLETED
+
+
+def _resume_collector_adopted_loss_pre_hold_refused(db: LandscapeDB, payload_path: str) -> None:
+    """Fresh process: the takeover REFUSES at restore, on the strict path, before any intake.
+
+    The pre-hold arrival's group has an adopted loss and no hold, so the row
+    is not reset to intake-pending (a reset would reopen the group without
+    that loss, and the run would end in the end-of-input non-convergence
+    error instead). The refusal is raised while the processor is built, so
+    no intake, flush, sink write or end-of-input loop runs after it.
+    """
+    import re
+
+    from elspeth.contracts.errors import AuditIntegrityError
+
+    pre_hold_token = _member_token_id(db, 0)
+    with pytest.raises(AuditIntegrityError, match=re.escape(f"No entry in state_ids for journal token {pre_hold_token!r}")):
+        _takeover_collector_processor(db, payload_path, page_fails=None, checkpoint_id="process-death-collector-adopted-loss")
+
+
+def _resume_collector_unadopted_loss_pre_hold(db: LandscapeDB, payload_path: str) -> None:
+    """Fresh process: the pre-hold row is reset; one intake re-adopts it, then replays and adopts the staged loss.
+
+    The group sees both members, so require_all fails it without calling the
+    plugin, and no barrier work is left for the end-of-input loop.
+    """
+    factory, processor, executor = _takeover_collector_processor(
+        db, payload_path, page_fails=None, checkpoint_id="process-death-collector-unadopted-loss"
+    )
+    with db.connection() as conn:
+        assert _work_rows(conn)[_member_token_id(db, 0)][2] is None  # reset to intake-pending
+    processor.run_barrier_intake(
+        make_context(landscape=factory.plugin_audit_writer(), coordination_token=leader_token_for(factory._db, RUN_ID))
+    )
+    assert _collector_plugin(executor).batch_calls == 0
+    _assert_flat_group_failed_by_lost_member_1(db, adopted_epoch=2)  # the takeover epoch adopted the staged loss
+    with db.connection() as conn:
+        work = _work_rows(conn)
+        assert TokenWorkStatus.BLOCKED.value not in {status for status, _key, _epoch in work.values()}
+        assert TokenWorkStatus.PENDING_SINK.value not in {status for status, _key, _epoch in work.values()}
+    assert processor.has_blocked_barrier_work() is False
 
 
 def _resume_collector_sweep(db: LandscapeDB, payload_path: str) -> None:
@@ -1367,6 +1571,66 @@ def _exercise_collector_arrival_death(tmp_path: Path) -> LandscapeDB:
     return LandscapeDB.from_url(database_url, create_tables=False)
 
 
+def _exercise_collector_pre_hold_death(tmp_path: Path, ordinal: int) -> LandscapeDB:
+    database_url, payload_path = _fresh_database(tmp_path, f"collector-pre-hold-{ordinal}.db")
+    _kill_at_seam(database_url, _run_collector_to_adoption_seam, (payload_path, ordinal))
+    with LandscapeDB.from_url(database_url, create_tables=False) as killed_db, killed_db.connection() as conn:
+        member_id = _member_token_id(killed_db, ordinal)
+        work = _work_rows(conn)
+        assert work[member_id] == (TokenWorkStatus.BLOCKED.value, _collector_key(killed_db), 1)
+        holds = _node_state_rows(conn, _COLLECTOR_NODE)
+        assert member_id not in holds
+        assert holds == ({} if ordinal == 0 else {_member_token_id(killed_db, 0): ("open", False)})
+        assert _group_rows(conn) == [("expand", 2, None)]
+    _run_fresh_recovery(database_url, _resume_collector_pre_hold, (payload_path, ordinal))
+    return LandscapeDB.from_url(database_url, create_tables=False)
+
+
+def _assert_adopted_loss_pre_hold_image(database_url: str, *, loss_epoch: int | None = 1) -> None:
+    """Member 1's loss at ``loss_epoch`` (None: staged, not adopted); member 0 adopted at epoch 1 with no hold; no flush, release or sink work."""
+    with LandscapeDB.from_url(database_url, create_tables=False) as db, db.connection() as conn:
+        member_0, member_1 = _member_token_id(db, 0), _member_token_id(db, 1)
+        assert _loss_rows(conn) == [(str(_COLLECTOR), _expand_group_id(db), member_1, member_1, "quarantined", loss_epoch)]
+        work = _work_rows(conn)
+        assert work[member_0] == (TokenWorkStatus.BLOCKED.value, _collector_key(db), 1)
+        assert [token_id for token_id, (status, _key, _epoch) in work.items() if status == TokenWorkStatus.BLOCKED.value] == [member_0]
+        assert TokenWorkStatus.PENDING_SINK.value not in {status for status, _key, _epoch in work.values()}
+        assert _outcome_rows(conn) == {
+            _OPENER_TOKEN: (TerminalOutcome.TRANSIENT.value, TerminalPath.EXPAND_PARENT.value),
+            member_1: (TerminalOutcome.FAILURE.value, TerminalPath.QUARANTINED_AT_SOURCE.value),
+        }
+        assert _node_state_rows(conn, _COLLECTOR_NODE) == {}
+        assert _node_state_rows(conn, _ERR_NODE) == {member_1: ("failed", True)}
+        assert _group_rows(conn) == [("expand", 2, None)]
+
+
+def _exercise_collector_adopted_loss_pre_hold_death(tmp_path: Path) -> LandscapeDB:
+    """The leader adopts member 1's loss, then dies after member 0's adoption and before its hold.
+
+    The resume refuses at restore, as it does without the pre-hold reset, and
+    the refused resume leaves the killed image exactly as it was.
+    """
+    database_url, payload_path = _fresh_database(tmp_path, "collector-adopted-loss-pre-hold.db")
+    _kill_at_seam(database_url, _run_collector_to_adoption_seam, (payload_path, 0, True))
+    _assert_adopted_loss_pre_hold_image(database_url)
+    _run_fresh_recovery(database_url, _resume_collector_adopted_loss_pre_hold_refused, (payload_path,))
+    _assert_adopted_loss_pre_hold_image(database_url)
+    return LandscapeDB.from_url(database_url, create_tables=False)
+
+
+def _exercise_collector_unadopted_loss_pre_hold_death(tmp_path: Path) -> LandscapeDB:
+    """Member 1's loss is staged, not adopted, when the leader dies after member 0's adoption and before its hold.
+
+    No adopted loss keeps the row off the reset, so the resume re-adopts the
+    arrival, adopts and replays the loss, and the roster settles.
+    """
+    database_url, payload_path = _fresh_database(tmp_path, "collector-unadopted-loss-pre-hold.db")
+    _kill_at_seam(database_url, _run_collector_to_adoption_seam, (payload_path, 0, True, False))
+    _assert_adopted_loss_pre_hold_image(database_url, loss_epoch=None)
+    _run_fresh_recovery(database_url, _resume_collector_unadopted_loss_pre_hold, (payload_path,))
+    return LandscapeDB.from_url(database_url, create_tables=False)
+
+
 def _exercise_collector_flush_death(tmp_path: Path) -> LandscapeDB:
     database_url, payload_path = _fresh_database(tmp_path, "collector-flush.db")
     _kill_at_seam(database_url, _run_collector_to_flush_seam, (payload_path,))
@@ -1459,6 +1723,10 @@ def _observe_single_process(db: LandscapeDB, request: pytest.FixtureRequest) -> 
         "coalesce",
         "row_union",
         "collector_arrival_death",
+        "collector_pre_hold_first_death",
+        "collector_pre_hold_closing_death",
+        "collector_adopted_loss_pre_hold_death",
+        "collector_unadopted_loss_pre_hold_death",
         "collector_flush_death",
         "collector_non_opener_worker_loss",
         "collector_follower_loss",
@@ -1478,6 +1746,10 @@ def test_single_process_leader_barrier_process_death_matrix(
         "coalesce": _exercise_coalesce,
         "row_union": _exercise_row_union,
         "collector_arrival_death": _exercise_collector_arrival_death,
+        "collector_pre_hold_first_death": lambda path: _exercise_collector_pre_hold_death(path, 0),
+        "collector_pre_hold_closing_death": lambda path: _exercise_collector_pre_hold_death(path, 1),
+        "collector_adopted_loss_pre_hold_death": _exercise_collector_adopted_loss_pre_hold_death,
+        "collector_unadopted_loss_pre_hold_death": _exercise_collector_unadopted_loss_pre_hold_death,
         "collector_flush_death": _exercise_collector_flush_death,
         "collector_non_opener_worker_loss": _exercise_collector_non_opener_worker_loss,
         "collector_follower_loss": _exercise_collector_follower_loss,

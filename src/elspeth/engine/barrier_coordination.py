@@ -1700,10 +1700,16 @@ class BarrierRecoveryCoordinator:
         the underivable scalars (``restore.barrier_scalars``).
 
         Discipline: ALL derivations complete (and raise, if they must) before
-        any executor restore call mutates state. The coalesce restore is a
-        single all-or-nothing call (its contract — a second call would discard
-        the first); aggregation restores run per node afterwards, each
-        internally validate-before-mutate.
+        any executor restore call mutates executor memory. The coalesce restore
+        is a single all-or-nothing call (its contract — a second call would
+        discard the first); aggregation restores run per node afterwards, each
+        internally validate-before-mutate. That covers memory, not the journal:
+        the coalesce, row_union and collector pre-hold resets are durable,
+        leader-fenced, idempotent journal writes, each committed before its
+        executor's strict restore. If that restore, or a later one, then
+        refuses, the resume fails with those rows already back at
+        intake-pending; the next resume reads them as intake-pending and the
+        journal-first intake adopts them again.
 
         BLOCKED rows manufactured by the pre-epoch-20 blob-materialization
         restore path lacked ``barrier_blocked_at``; that writer is deleted and
@@ -1759,6 +1765,11 @@ class BarrierRecoveryCoordinator:
             )
 
         collector_names: set[str] = {str(name) for name in self._collector_node_ids}
+        collector_node_by_name: dict[str, str] = {str(name): str(node_id) for name, node_id in self._collector_node_ids.items()}
+        # Each collector row's (own collector node, own group id), derived ONCE
+        # here by the same frame the barrier_key check below accepts, so the
+        # pre-hold partition can never key a row differently from this check.
+        collector_scope_by_work_item: dict[str, tuple[str, str]] = {}
         agg_items_by_node: dict[NodeID, list[TokenWorkItem]] = {}
         coalesce_items: list[TokenWorkItem] = []
         row_union_items: list[TokenWorkItem] = []
@@ -1782,12 +1793,15 @@ class BarrierRecoveryCoordinator:
                     if frame is not None and frame.kind is FrameKind.EXPAND
                     else None
                 )
-                if item.barrier_key != expected_key:
+                # A missing frame derives no key, so it fails the comparison
+                # too; naming it first only narrows ``frame`` for the record.
+                if frame is None or item.barrier_key != expected_key:
                     raise AuditIntegrityError(
                         f"BLOCKED collector journal row for token {item.token_id!r} (run {self._run_id!r}) carries "
                         f"barrier_key {item.barrier_key!r} but its cursor {item.collector_name!r} and lineage "
                         f"{item.lineage_path!r} derive {expected_key!r}; journal corruption — refusing to resume."
                     )
+                collector_scope_by_work_item[item.work_item_id] = (collector_node_by_name[str(item.collector_name)], frame.group_id)
             elif (
                 item.barrier_key not in coalesce_keys
                 and item.barrier_key not in row_union_keys
@@ -2603,9 +2617,11 @@ class BarrierRecoveryCoordinator:
                 self._commit_restored_row_union_outcome(outcome)
 
         if collector_items and self._collector_executor is not None:
-            # Collector holds: every arrival journals an OPEN node_state at
-            # the collector node (canon item 11); a token with none is a
-            # post-closure residual the executor's restorer drops itself.
+            # Adoption and accept are separate commits. A row without any
+            # collector accept or closure evidence can be re-adopted by the
+            # next journal-first intake; a holdless row with history, or in a
+            # group with an adopted loss and no OPEN hold, remains on the
+            # executor's strict restore path.
             # The executor rebuilds each group's losses from the FULL ledger
             # itself (WS4 fix-round #2) and parks any roster that is already
             # complete; BarrierIntakeCoordinator._flush_restored_collector_groups
@@ -2618,6 +2634,50 @@ class BarrierRecoveryCoordinator:
                 node_ids=[str(node_id) for node_id in self._collector_node_ids.values()],
                 token_ids=[item.token_id for item in collector_items],
             )
+            history = self._barrier_restore_reads.get_collector_adoption_history(
+                run_id=self._run_id,
+                node_ids=frozenset(collector_node_by_name.values()),
+                collector_names=frozenset(collector_node_by_name),
+                token_ids=tuple(item.token_id for item in collector_items),
+                group_ids=frozenset(collector_scope_by_work_item[item.work_item_id][1] for item in collector_items),
+            )
+            # The groups the executor restores below: those with an OPEN hold
+            # in this restore's input. Only their losses are rebuilt from the
+            # full ledger; intake opens any other group without reading it.
+            open_hold_scopes = {
+                collector_scope_by_work_item[item.work_item_id] for item in collector_items if item.token_id in collector_state_ids
+            }
+            pre_hold_items: list[TokenWorkItem] = []
+            for item in collector_items:
+                # Group evidence counts only at the row's OWN collector node:
+                # an enclosing group's frame rides on every nested member, so
+                # an inner collector's completion is not this group settling.
+                scope = collector_scope_by_work_item[item.work_item_id]
+                # A loss a leader already adopted is never replayed again, so
+                # a group with one and no OPEN hold would be reopened at intake
+                # without it and could never settle: such a row stays on the
+                # strict restore path, which refuses it.
+                adopted_loss_scope = (str(item.collector_name), scope[1])
+                if (
+                    item.token_id not in collector_state_ids
+                    and item.token_id not in history.state_token_ids
+                    and item.token_id not in history.terminal_token_ids
+                    and scope not in history.settled_groups
+                    and scope[1] not in history.released_group_ids
+                    and scope not in history.failed_groups
+                    and (scope in open_hold_scopes or adopted_loss_scope not in history.adopted_loss_groups)
+                ):
+                    pre_hold_items.append(item)
+            if pre_hold_items:
+                # The exact count is checked inside the reset's own fenced
+                # transaction, so a mismatch rolls back and resets nothing.
+                self._scheduler.reset_adoption_marker_to_pending(
+                    work_item_ids=[item.work_item_id for item in pre_hold_items],
+                    coordination_token=self._require_coordination_token(),
+                    expected_count=len(pre_hold_items),
+                )
+                pre_hold_ids = {item.work_item_id for item in pre_hold_items}
+                collector_items = [item for item in collector_items if item.work_item_id not in pre_hold_ids]
             self._collector_executor.restore_from_journal(
                 items=collector_items,
                 state_ids=collector_state_ids,
