@@ -317,7 +317,7 @@ def test_a_refused_returned_result_records_its_cause(
 
     def refuse(result: SinkEffectReturnedResult) -> Mapping[str, object]:
         if type(result) is result_type:
-            raise TypeError("injected refusal carrying 'quoted-plugin-key' text")
+            raise ValueError("injected refusal carrying 'quoted-plugin-key' text")
         return encode_returned_result(result)
 
     db = make_landscape_db()
@@ -325,15 +325,15 @@ def test_a_refused_returned_result_records_its_cause(
         factory = make_factory(db)
         run_id, sink_id, members = _pipeline_members(factory, 1)
         monkeypatch.setattr(sink_effects_module, "encode_sink_effect_returned_result", refuse, raising=True)
-        with pytest.raises(TypeError, match="injected refusal"):
+        with pytest.raises(ValueError, match="injected refusal"):
             SinkEffectCoordinator(factory=factory, worker_id="worker-a", coordination_token=leader_token_for(db, run_id)).execute(
                 _execution_request(run_id, sink_id, members), sink_type(_CumulativeTarget())
             )
         (attempt,) = _attempts(db, run_id, action)
         assert attempt.state.value == "response_lost"
-        assert attempt.evidence_json == refused_bytes("TypeError")
+        assert attempt.evidence_json == refused_bytes("ValueError")
         payloads = _error_call_payloads(db)
-        assert refused_bytes("TypeError") in payloads
+        assert refused_bytes("ValueError") in payloads
         assert not any("quoted-plugin-key" in payload for payload in payloads)
     finally:
         db.close()
@@ -348,19 +348,21 @@ def test_a_refused_returned_result_records_its_cause(
         pytest.param("commit", SinkEffectCommitResult, _OversizedMemberSink, 0, id="member-commit"),
     ],
 )
+@pytest.mark.parametrize("defect", [RuntimeError, TypeError], ids=["runtime-error", "type-error"])
 def test_a_defect_after_the_return_is_not_recorded_as_a_refused_result(
     monkeypatch: pytest.MonkeyPatch,
+    defect: type[Exception],
     action: str,
     result_type: type[SinkEffectReturnedResult],
     sink_type: type[_CumulativeObservableSink],
     member_ordinal: int | None,
 ) -> None:
-    """Only the validation's own refusal types name a cause; any other error keeps the unrecorded classification."""
+    """Only the validation's own refusal types name a cause; any other error, TypeError included, stays unrecorded."""
     encode_returned_result = sink_effects_module.encode_sink_effect_returned_result
 
     def fail(result: SinkEffectReturnedResult) -> Mapping[str, object]:
         if type(result) is result_type:
-            raise RuntimeError("injected defect after the provider returned")
+            raise defect("injected defect after the provider returned")
         return encode_returned_result(result)
 
     db = make_landscape_db()
@@ -369,7 +371,7 @@ def test_a_defect_after_the_return_is_not_recorded_as_a_refused_result(
         run_id, sink_id, members = _pipeline_members(factory, 1)
         sink = _OversizedMemberSink() if sink_type is _OversizedMemberSink else sink_type(_CumulativeTarget())
         monkeypatch.setattr(sink_effects_module, "encode_sink_effect_returned_result", fail, raising=True)
-        with pytest.raises(RuntimeError, match="injected defect after the provider returned"):
+        with pytest.raises(defect, match="injected defect after the provider returned"):
             SinkEffectCoordinator(factory=factory, worker_id="worker-a", coordination_token=leader_token_for(db, run_id)).execute(
                 _execution_request(run_id, sink_id, members), sink
             )

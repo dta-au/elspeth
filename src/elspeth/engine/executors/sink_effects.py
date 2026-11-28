@@ -81,15 +81,16 @@ logger = logging.getLogger(__name__)
 # remaining validity of N seconds means the lease lapses inside [N, N + 1).
 _LANDSCAPE_CLOCK_RESOLUTION_SECONDS = 1.0
 
-# The exception types the validation of a returned provider result raises,
-# and only those: the evidence bound, credential scan, ordinal partition and
-# field checks in contracts/sink_effects.py raise ValueError and TypeError
-# (canonical JSON's own refusals are ValueError subclasses), the encoder
-# raises TypeError for a result outside the closed union, and the
-# precomputed-reconcile check raises LandscapeRecordError. Any other
-# exception there is an ELSPETH defect, not a refusal of the answer, so it
-# keeps the unrecorded classification.
-_RETURNED_RESULT_REFUSALS = (ValueError, TypeError, LandscapeRecordError)
+# The exception types that refuse a returned provider result's content, and
+# only those: the evidence bound, credential scan and ordinal partition in
+# contracts/sink_effects.py raise ValueError (canonical JSON's own refusals
+# are ValueError subclasses), and the precomputed-reconcile check below
+# raises LandscapeRecordError. TypeError is deliberately absent: on this path
+# it is raised for values the executor itself supplies, and the encoder's one
+# TypeError means a sink plugin returned an object outside the closed result
+# union. Both are ELSPETH defects, not refusals of an answer, so like any
+# exception outside this tuple they keep the unrecorded classification.
+_RETURNED_RESULT_REFUSALS = (ValueError, LandscapeRecordError)
 
 
 class SinkEffectExecutionSeam(StrEnum):
