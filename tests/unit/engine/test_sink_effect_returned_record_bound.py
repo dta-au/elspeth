@@ -13,19 +13,26 @@ its response was lost, and the next attempt reconciles from the ledger marker.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
+from types import MappingProxyType
+from typing import Any
 
 import pytest
 from sqlalchemy import Column, Integer, MetaData, Table, create_engine, func, select
 
+from elspeth.contracts.results import ArtifactDescriptor
 from elspeth.contracts.sink_effects import (
     MemberSinkEffectCapability,
     RestrictedSinkEffectContext,
+    SinkEffectAttemptAction,
+    SinkEffectAttemptState,
     SinkEffectCommitResult,
     SinkEffectMember,
     SinkEffectPipelineMembersInput,
     SinkEffectPlan,
     SinkEffectReconcileResult,
+    SinkEffectState,
 )
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.engine.executors.sink_effects import SinkEffectCoordinator, SinkEffectExecutionSeam, SinkEffectInjectedFault
@@ -133,6 +140,75 @@ def test_lost_database_commit_over_many_rows_reconciles_without_republishing(tmp
 
         assert result.effect.state.value == "finalized"
         assert database_counts(url) == (rows, rows, 1)
+    finally:
+        db.close()
+
+
+def _nested(depth: int) -> dict[str, object]:
+    """``depth`` nested mappings."""
+    value: object = 1
+    for _ in range(depth):
+        value = {"k": value}
+    assert type(value) is dict
+    return value
+
+
+@pytest.mark.parametrize(
+    ("extra_metadata", "message"),
+    [
+        # The database sink copies its descriptor into its own evidence, so a
+        # credential-shaped descriptor is refused there, by the evidence check.
+        pytest.param({"note": "sk-" + "a" * 24}, "evidence must be credential-free", id="credential-shaped-descriptor"),
+        # The record holds that evidence one level deeper than the evidence
+        # check sees it, so only the record check refuses this one.
+        pytest.param({"deep": _nested(29)}, "commit result record must be credential-free", id="record-deeper-than-evidence"),
+    ],
+)
+def test_a_commit_result_refused_at_construction_leaves_nothing_written(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_metadata: dict[str, object], message: str
+) -> None:
+    """The database sink builds its result inside its write transaction, after its inserts.
+
+    A descriptor that fails the attempt record's evidence check is refused by
+    the result constructor, so the transaction rolls back the rows and the
+    ledger marker. Were it refused only when the engine records the attempt,
+    the rows and marker would already be committed.
+    """
+    url = f"sqlite:///{tmp_path / 'target.db'}"
+    provision_database(url)
+    real_for_database = ArtifactDescriptor.for_database
+    built: list[ArtifactDescriptor] = []
+
+    def extended_for_database(**kwargs: Any) -> ArtifactDescriptor:
+        descriptor = real_for_database(**kwargs)
+        assert descriptor.metadata is not None
+        extended = replace(descriptor, metadata=MappingProxyType({**descriptor.metadata, **extra_metadata}))
+        built.append(extended)
+        return extended
+
+    monkeypatch.setattr(ArtifactDescriptor, "for_database", staticmethod(extended_for_database))
+    db = make_landscape_db()
+    try:
+        factory = make_factory(db, payload_store=MockPayloadStore())
+        run_id, sink_id, members = _pipeline_members(factory, 3)
+
+        with pytest.raises(ValueError, match=message):
+            SinkEffectCoordinator(factory=factory, worker_id="worker-a", coordination_token=leader_token_for(db, run_id)).execute(
+                _execution_request(run_id, sink_id, members), database_sink(url)
+            )
+
+        # Only the sink's commit built a descriptor, and its inserts rolled back.
+        assert len(built) == 1
+        assert database_counts(url) == (0, 0, 0)
+        (effect,) = factory.execution.sink_effects.get_effects_for_run(run_id)
+        assert effect.state is SinkEffectState.IN_FLIGHT
+        attempts = factory.execution.sink_effects.get_attempts(effect.effect_id)
+        commits = [attempt for attempt in attempts if attempt.action is SinkEffectAttemptAction.COMMIT]
+        assert len(commits) == 1
+        # The engine cannot tell a raising commit from a lost response, so it
+        # records the classification only; no returned result is stored.
+        assert commits[0].state is SinkEffectAttemptState.RESPONSE_LOST
+        assert commits[0].evidence_json == '{"classification":"response_lost"}'
     finally:
         db.close()
 

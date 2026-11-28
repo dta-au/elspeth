@@ -320,10 +320,11 @@ def sink_effect_returned_result_body(
     The single source of that shape, built from the result's descriptor and
     evidence. ``encode_sink_effect_returned_result`` builds the record from it
     and adds only the two ordinal lists, which an effect-level attempt record
-    exempts from its byte bound and validates as effect members. The result
-    constructors bound this same body before the sink's effect is durable, so
-    an effect-level result that constructs can always be recorded after the
-    commit. ``kind`` is the reconcile kind the record names, if any.
+    exempts from its evidence check and validates as effect members. The
+    result constructors run that same evidence check over this same body
+    before the sink's effect is durable, so the effect-level attempt record of
+    a result that constructs passes that check after the commit. ``kind`` is
+    the reconcile kind the record names, if any.
     """
     return {
         "descriptor": sink_effect_descriptor_payload(result.descriptor),
@@ -341,8 +342,9 @@ def _require_returned_result_record_within_bound(
     field_name: str,
 ) -> None:
     body = sink_effect_returned_result_body(result, schema=schema, kind=kind)
-    if len(canonical_json(body).encode("utf-8")) > _SINK_EFFECT_EVIDENCE_MAX_BYTES:
-        raise ValueError(f"{field_name} canonical JSON exceeds the 64 KiB limit")
+    # The same check, over the same body, that the effect-level attempt record
+    # runs: the 64 KiB bound, credential material, and the scan's limits.
+    _freeze_bounded_evidence(body, field_name)
 
 
 @trust_boundary(
@@ -1606,12 +1608,15 @@ class SinkEffectCommitResult:
             raise TypeError("descriptor must be ArtifactDescriptor")
         frozen_evidence = _freeze_bounded_evidence(self.evidence, "evidence")
         object.__setattr__(self, "evidence", deep_freeze(frozen_evidence))
-        # Bound every record this result can be written as, here, while a sink
-        # that builds its result inside its transaction can still roll back:
-        # its own commit record, and the applied reconcile record a resume
-        # writes from the same descriptor and evidence (a longer schema plus
-        # ``kind``). A bound applied only after the commit would turn an
-        # oversized result into rows written and a run that cannot finish.
+        # Every effect-level record this result can be written as (its commit
+        # record, and both applied reconcile records a resume writes from the
+        # same descriptor and evidence) passes, here, the same evidence check
+        # the effect-level attempt record runs: the 64 KiB bound, credential
+        # material, and the scan's limits. A result that would fail it is
+        # refused before the commit, while a sink that builds its result
+        # inside its transaction can still roll back, not after it.
+        # A member-scoped attempt record also carries the ordinal lists; it is
+        # bounded when it is written, not here.
         for schema, kind in (
             (SINK_EFFECT_COMMIT_RESULT_SCHEMA, None),
             (SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V1, SinkEffectReconcileKind.APPLIED_WITH_EXACT_DESCRIPTOR),

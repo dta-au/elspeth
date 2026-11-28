@@ -13,6 +13,9 @@ never through the shared record body helper.
 
 from __future__ import annotations
 
+from dataclasses import replace
+from types import MappingProxyType
+
 import pytest
 
 from elspeth.contracts.hashing import canonical_json
@@ -143,3 +146,59 @@ def test_every_commit_result_that_constructs_is_recordable_after_the_commit_and_
     assert constructed and refused
     assert max(constructed) < min(refused)
     assert _bounded_bytes(_applied_reconcile(_commit(max(constructed)))) == _LIMIT
+
+
+# The bound is the attempt record's whole evidence check, not only its size:
+# the credential scan over the descriptor and evidence, and its depth limit.
+# A known secret form, built here so the literal is never a real credential.
+_SECRET_SHAPED = "sk-" + "a" * 24
+
+
+def _descriptor_with_metadata(metadata: dict[str, object]) -> ArtifactDescriptor:
+    return replace(_descriptor(), metadata=MappingProxyType(metadata))
+
+
+def _nested(depth: int) -> dict[str, object]:
+    """Evidence holding ``depth`` nested mappings."""
+    value: object = 1
+    for _ in range(depth):
+        value = {"k": value}
+    assert type(value) is dict
+    return value
+
+
+def _commit_with(descriptor: ArtifactDescriptor, evidence: dict[str, object]) -> SinkEffectCommitResult:
+    return SinkEffectCommitResult(descriptor=descriptor, evidence=evidence, accepted_ordinals=_ACCEPTED, diverted_ordinals=_DIVERTED)
+
+
+def test_a_commit_result_with_a_credential_shaped_descriptor_fails_at_construction() -> None:
+    descriptor = _descriptor_with_metadata({"table": "high_value_deals", "row_count": 40, "note": _SECRET_SHAPED})
+    with pytest.raises(ValueError, match="commit result record must be credential-free"):
+        _commit_with(descriptor, {})
+
+
+def test_a_reconcile_result_with_a_credential_shaped_descriptor_fails_at_construction() -> None:
+    descriptor = _descriptor_with_metadata({"table": "high_value_deals", "row_count": 40, "note": _SECRET_SHAPED})
+    with pytest.raises(ValueError, match="reconcile result record must be credential-free"):
+        SinkEffectReconcileResult.applied(descriptor, evidence={}, accepted_ordinals=_ACCEPTED, diverted_ordinals=_DIVERTED)
+
+
+def test_evidence_nested_32_deep_fails_at_construction() -> None:
+    # The evidence alone passes its own check; inside the record it is one level deeper.
+    with pytest.raises(ValueError, match="commit result record must be credential-free"):
+        _commit_with(_descriptor(), _nested(32))
+
+
+@pytest.mark.parametrize(
+    ("descriptor", "evidence"),
+    [
+        pytest.param(_descriptor(), _nested(31), id="evidence-nested-31"),
+        pytest.param(_descriptor_with_metadata({"table": "t", "row_count": 3}), {}, id="clean-descriptor"),
+    ],
+)
+def test_a_commit_result_that_constructs_has_recordable_attempt_records(
+    descriptor: ArtifactDescriptor, evidence: dict[str, object]
+) -> None:
+    result = _commit_with(descriptor, evidence)
+    _record(result)
+    _record(_applied_reconcile(result))
