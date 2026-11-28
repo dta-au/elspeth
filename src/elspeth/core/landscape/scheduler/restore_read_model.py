@@ -90,6 +90,25 @@ class GroupRecordRow:
     closes_group_id: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class CollectorAdoptionHistory:
+    """Collector-scoped facts that prevent a holdless arrival from replaying as new.
+
+    Group facts that a nested collector can also produce for an enclosing
+    group are keyed ``(collector node_id, group_id)``: an inner collector's
+    members carry the outer group's frame, so a completion there is not the
+    outer group settling at the outer collector. ``released_group_ids`` names
+    the group the release closed (``group_records.closes_group_id``), which
+    only that group's own collector writes, so it needs no node key.
+    """
+
+    state_token_ids: frozenset[str]
+    settled_groups: frozenset[tuple[str, str]]
+    released_group_ids: frozenset[str]
+    failed_groups: frozenset[tuple[str, str]]
+    terminal_token_ids: frozenset[str]
+
+
 def collector_scoped_completion_conflict(
     *,
     durable_node_ids: frozenset[str],
@@ -306,6 +325,93 @@ class BarrierRestoreReadModel:
             for row in self._ops.execute_fetchall(query):
                 result[row.token_id] = row.state_id
         return result
+
+    def get_collector_adoption_history(
+        self,
+        *,
+        run_id: str,
+        node_ids: frozenset[str],
+        token_ids: tuple[str, ...],
+        group_ids: frozenset[str],
+    ) -> CollectorAdoptionHistory:
+        """Read the accept and closure evidence for adopted collector journal rows.
+
+        Any collector state for the same token proves this is not the pristine
+        adopt-before-accept window. A settled collector group, release group,
+        failure verdict, or terminal outcome likewise prevents re-adoption of
+        a holdless residual. All reads are run-scoped; state and verdict reads
+        also use the configured collector node set, and settled and failed
+        groups carry the node they were recorded at.
+
+        Every read runs in ONE snapshot: followers keep writing node states,
+        outcomes, lineage frames and group records while the leader restores,
+        so separate reads could each see a different moment.
+        """
+        states: set[str] = set()
+        terminals: set[str] = set()
+        settled: set[tuple[str, str]] = set()
+        released: set[str] = set()
+        failed: set[tuple[str, str]] = set()
+        with self._ops.read_snapshot() as snapshot:
+            if node_ids:
+                for chunk in bind_budget_chunks(token_ids, binds_per_item=2):
+                    rows = snapshot.select_all(
+                        select(node_states_table.c.token_id)
+                        .where(node_states_table.c.run_id == run_id)
+                        .where(node_states_table.c.node_id.in_(node_ids))
+                        .where(node_states_table.c.token_id.in_(chunk))
+                        .distinct()
+                    )
+                    states.update(str(row.token_id) for row in rows)
+            for chunk in bind_budget_chunks(token_ids, binds_per_item=2):
+                rows = snapshot.select_all(
+                    select(token_outcomes_table.c.token_id)
+                    .where(token_outcomes_table.c.run_id == run_id)
+                    .where(token_outcomes_table.c.token_id.in_(chunk))
+                    .where(token_outcomes_table.c.completed == 1)
+                    .distinct()
+                )
+                terminals.update(str(row.token_id) for row in rows)
+            for chunk in bind_budget_chunks(tuple(group_ids), binds_per_item=2):
+                if node_ids:
+                    rows = snapshot.select_all(
+                        select(node_states_table.c.node_id, token_lineage_frames_table.c.group_id)
+                        .select_from(
+                            node_states_table.join(
+                                token_lineage_frames_table,
+                                (node_states_table.c.run_id == token_lineage_frames_table.c.run_id)
+                                & (node_states_table.c.token_id == token_lineage_frames_table.c.token_id),
+                            )
+                        )
+                        .where(node_states_table.c.run_id == run_id)
+                        .where(node_states_table.c.node_id.in_(node_ids))
+                        .where(node_states_table.c.completed_at.isnot(None))
+                        .where(token_lineage_frames_table.c.group_id.in_(chunk))
+                        .distinct()
+                    )
+                    settled.update((str(row.node_id), str(row.group_id)) for row in rows)
+                    rows = snapshot.select_all(
+                        select(collector_group_failures_table.c.collector_node_id, collector_group_failures_table.c.group_id)
+                        .where(collector_group_failures_table.c.run_id == run_id)
+                        .where(collector_group_failures_table.c.collector_node_id.in_(node_ids))
+                        .where(collector_group_failures_table.c.group_id.in_(chunk))
+                        .distinct()
+                    )
+                    failed.update((str(row.collector_node_id), str(row.group_id)) for row in rows)
+                rows = snapshot.select_all(
+                    select(group_records_table.c.closes_group_id)
+                    .where(group_records_table.c.run_id == run_id)
+                    .where(group_records_table.c.closes_group_id.in_(chunk))
+                    .distinct()
+                )
+                released.update(str(row.closes_group_id) for row in rows)
+        return CollectorAdoptionHistory(
+            state_token_ids=frozenset(states),
+            settled_groups=frozenset(settled),
+            released_group_ids=frozenset(released),
+            failed_groups=frozenset(failed),
+            terminal_token_ids=frozenset(terminals),
+        )
 
     def get_recorded_collector_group_failures(
         self,

@@ -951,6 +951,31 @@ def _run_collector_to_arrival_seam(db: LandscapeDB, pause: Callable[[], None], p
     _arrive_collector(factory, processor, children[1], ingest_sequence=2)
 
 
+def _run_collector_to_adoption_seam(db: LandscapeDB, pause: Callable[[], None], payload_path: str, ordinal: int) -> None:
+    """Pause after the chosen arrival's adoption commit and before accept opens its hold."""
+    from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
+
+    factory = _new_barrier_factory(db, payload_path)
+    clock = MockClock(start=_T0)
+    executor = _real_collector_executor(factory, clock)
+    processor = _collector_processor(factory, executor, clock)
+    children, _group_id = _mint_expand_group(factory, processor)
+    if ordinal == 1:
+        assert _arrive_collector(factory, processor, children[0], ingest_sequence=1) == []
+
+    original = TokenSchedulerRepository.adopt_blocked_barrier_item
+
+    def pause_after_adoption(self: TokenSchedulerRepository, **kwargs: Any) -> Any:
+        adoption = original(self, **kwargs)
+        if kwargs["token_id"] == children[ordinal].token_id:
+            assert adoption.adopted
+            pause()
+        return adoption
+
+    pytest.MonkeyPatch().setattr(TokenSchedulerRepository, "adopt_blocked_barrier_item", pause_after_adoption)
+    _arrive_collector(factory, processor, children[ordinal], ingest_sequence=ordinal + 1)
+
+
 def _run_collector_to_flush_seam(db: LandscapeDB, pause: Callable[[], None], payload_path: str) -> None:
     """Adopt both members; the closing arrival's flush pauses BEFORE any flush effect."""
     factory = _new_barrier_factory(db, payload_path)
@@ -1135,6 +1160,103 @@ def _resume_collector_complete_roster(db: LandscapeDB, payload_path: str) -> Non
     assert _collector_plugin(executor).batch_calls == 0
     _arrive_collector(factory, processor, _rebuild_member(factory, db, 1), ingest_sequence=2)
     _assert_group_released_in_ordinal_order(db, executor)
+
+
+def _resume_collector_pre_hold(db: LandscapeDB, payload_path: str, ordinal: int) -> None:
+    from elspeth.contracts.engine import PendingOutcome
+    from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
+    from elspeth.engine.executors.sink import SinkExecutor
+    from elspeth.engine.orchestrator.run_status import derive_terminal_status_from_audit
+
+    factory, processor, executor = _takeover_collector_processor(
+        db, payload_path, page_fails=None, checkpoint_id="process-death-collector-pre-hold"
+    )
+    assert _collector_plugin(executor).batch_calls == 0
+    processor.run_barrier_intake(
+        make_context(landscape=factory.plugin_audit_writer(), coordination_token=leader_token_for(factory._db, RUN_ID))
+    )
+    if ordinal == 0:
+        assert _collector_plugin(executor).batch_calls == 0
+        _arrive_collector(factory, processor, _rebuild_member(factory, db, 1), ingest_sequence=2)
+    _assert_group_released_in_ordinal_order(db, executor)
+    assert processor.has_blocked_barrier_work() is False
+    with db.connection() as conn:
+        member_ids = {token_id for token_id, _ in _members_by_ordinal(db)}
+        holds = (
+            conn.execute(
+                select(node_states_table.c.token_id).where(
+                    node_states_table.c.run_id == RUN_ID,
+                    node_states_table.c.node_id == str(_COLLECTOR_NODE),
+                    node_states_table.c.token_id.in_(member_ids),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert sorted(holds) == sorted(member_ids)
+        assert TokenWorkStatus.BLOCKED.value not in [row.status for row in conn.execute(select(token_work_items_table.c.status)).all()]
+    leader = leader_token_for(factory._db, RUN_ID)
+    pending = factory.scheduler.claim_pending_sink(coordination_token=leader, lease_owner=leader.worker_id, lease_seconds=60)
+    assert pending is not None
+    assert pending.pending_sink_name == "out"
+    assert pending.pending_outcome is not None and pending.pending_path is not None
+    output = TokenSchedulerRepository.deserialize_row_payload(pending.row_payload_json)
+    assert output.to_dict() == {"value": 30, "count": 2}
+    sink_node = NodeID("sink::out")
+    factory.data_flow.register_node(
+        plugin_name="collect",
+        node_type=NodeType.SINK,
+        plugin_version="1.0",
+        config={},
+        node_id=str(sink_node),
+        schema_config=_SCHEMA_CONFIG,
+        coordination_token=leader,
+    )
+    sink = CollectSink("out", node_id=str(sink_node))
+    sink_token = TokenInfo(
+        row_id=pending.row_id,
+        token_id=pending.token_id,
+        row_data=output,
+        lineage_path=pending.lineage_path,
+    )
+    artifact, diversions = SinkExecutor(
+        factory.execution,
+        factory.data_flow,
+        SpanFactory(),
+        RUN_ID,
+        factory=factory,
+        worker_id=leader.worker_id,
+        coordination_token=leader,
+    ).write(
+        sink,
+        [sink_token],
+        make_context(landscape=factory.plugin_audit_writer(), coordination_token=leader),
+        4,
+        sink_name="out",
+        pending_outcome=PendingOutcome(
+            outcome=TerminalOutcome(pending.pending_outcome),
+            path=TerminalPath(pending.pending_path),
+            join_group_id=pending.join_group_id,
+        ),
+        effect_mode="write",
+        join_group_id_by_token={sink_token.token_id: pending.join_group_id},
+    )
+    assert artifact is not None and diversions.total == 0
+    assert sink.results == [{"value": 30, "count": 2}]
+    assert (
+        factory.scheduler.mark_pending_sink_terminal(
+            token_id=sink_token.token_id,
+            expected_lease_owner=leader.worker_id,
+            coordination_token=leader,
+        )
+        == 1
+    )
+    status, counters = derive_terminal_status_from_audit(factory, RUN_ID)
+    assert status is RunStatus.COMPLETED
+    assert counters.rows_processed == 1
+    assert counters.rows_succeeded == len(sink.results)
+    assert counters.rows_failed == 0
+    assert factory.run_lifecycle.finalize_run(status, coordination_token=leader).status is RunStatus.COMPLETED
 
 
 def _resume_collector_sweep(db: LandscapeDB, payload_path: str) -> None:
@@ -1367,6 +1489,21 @@ def _exercise_collector_arrival_death(tmp_path: Path) -> LandscapeDB:
     return LandscapeDB.from_url(database_url, create_tables=False)
 
 
+def _exercise_collector_pre_hold_death(tmp_path: Path, ordinal: int) -> LandscapeDB:
+    database_url, payload_path = _fresh_database(tmp_path, f"collector-pre-hold-{ordinal}.db")
+    _kill_at_seam(database_url, _run_collector_to_adoption_seam, (payload_path, ordinal))
+    with LandscapeDB.from_url(database_url, create_tables=False) as killed_db, killed_db.connection() as conn:
+        member_id = _member_token_id(killed_db, ordinal)
+        work = _work_rows(conn)
+        assert work[member_id] == (TokenWorkStatus.BLOCKED.value, _collector_key(killed_db), 1)
+        holds = _node_state_rows(conn, _COLLECTOR_NODE)
+        assert member_id not in holds
+        assert holds == ({} if ordinal == 0 else {_member_token_id(killed_db, 0): ("open", False)})
+        assert _group_rows(conn) == [("expand", 2, None)]
+    _run_fresh_recovery(database_url, _resume_collector_pre_hold, (payload_path, ordinal))
+    return LandscapeDB.from_url(database_url, create_tables=False)
+
+
 def _exercise_collector_flush_death(tmp_path: Path) -> LandscapeDB:
     database_url, payload_path = _fresh_database(tmp_path, "collector-flush.db")
     _kill_at_seam(database_url, _run_collector_to_flush_seam, (payload_path,))
@@ -1459,6 +1596,8 @@ def _observe_single_process(db: LandscapeDB, request: pytest.FixtureRequest) -> 
         "coalesce",
         "row_union",
         "collector_arrival_death",
+        "collector_pre_hold_first_death",
+        "collector_pre_hold_closing_death",
         "collector_flush_death",
         "collector_non_opener_worker_loss",
         "collector_follower_loss",
@@ -1478,6 +1617,8 @@ def test_single_process_leader_barrier_process_death_matrix(
         "coalesce": _exercise_coalesce,
         "row_union": _exercise_row_union,
         "collector_arrival_death": _exercise_collector_arrival_death,
+        "collector_pre_hold_first_death": lambda path: _exercise_collector_pre_hold_death(path, 0),
+        "collector_pre_hold_closing_death": lambda path: _exercise_collector_pre_hold_death(path, 1),
         "collector_flush_death": _exercise_collector_flush_death,
         "collector_non_opener_worker_loss": _exercise_collector_non_opener_worker_loss,
         "collector_follower_loss": _exercise_collector_follower_loss,

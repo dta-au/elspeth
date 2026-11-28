@@ -98,6 +98,181 @@ def test_barrier_restore_read_model_reports_open_coalesce_hold_state_ids() -> No
     ) == {token.token_id: "state-high"}
 
 
+def test_collector_adoption_history_reads_scoped_state_and_close_evidence() -> None:
+    from sqlalchemy import insert
+
+    from elspeth.core.landscape.schema import collector_group_failures_table, group_records_table
+
+    setup = make_recorder_with_run(run_id="run-collector-adoption-history")
+    collector = register_test_node(setup.factory.data_flow, setup.run_id, "collector", node_type=NodeType.COLLECTOR)
+    other = register_test_node(setup.factory.data_flow, setup.run_id, "other-collector", node_type=NodeType.COLLECTOR)
+    row, opener = setup.factory.data_flow.create_row_with_token(
+        setup.source_node_id, 0, {"id": 1}, source_row_index=0, ingest_sequence=0, coordination_token=setup.coordination_token
+    )
+    member = setup.factory.data_flow.create_token(
+        row_id=row.row_id,
+        token_id="member",
+        lineage_path=(LineageFrame(kind=FrameKind.EXPAND, group_id="group-a", member_key="member"),),
+        coordination_token=setup.coordination_token,
+    )
+    release_opener = setup.factory.data_flow.create_token(
+        row_id=row.row_id, token_id="release-opener", coordination_token=setup.coordination_token
+    )
+    failed_opener = setup.factory.data_flow.create_token(
+        row_id=row.row_id, token_id="failed-opener", coordination_token=setup.coordination_token
+    )
+    now = datetime(2026, 7, 30, tzinfo=UTC)
+    with begin_write(setup.db.engine) as conn:
+        conn.execute(
+            insert(group_records_table),
+            [
+                {
+                    "run_id": setup.run_id,
+                    "group_id": "group-a",
+                    "kind": "expand",
+                    "opener_token_id": opener.token_id,
+                    "member_count": 1,
+                    "created_at": now,
+                    "closes_group_id": None,
+                },
+                {
+                    "run_id": setup.run_id,
+                    "group_id": "release",
+                    "kind": "expand",
+                    "opener_token_id": release_opener.token_id,
+                    "member_count": 1,
+                    "created_at": now,
+                    "closes_group_id": "group-a",
+                },
+                {
+                    "run_id": setup.run_id,
+                    "group_id": "group-failed",
+                    "kind": "expand",
+                    "opener_token_id": failed_opener.token_id,
+                    "member_count": 1,
+                    "created_at": now,
+                    "closes_group_id": None,
+                },
+            ],
+        )
+        conn.execute(
+            insert(collector_group_failures_table).values(
+                run_id=setup.run_id,
+                group_id="group-failed",
+                collector_node_id=collector,
+                failure_reason="collector_missing_members",
+                recorded_at=now,
+            )
+        )
+    state = setup.factory.execution.begin_node_state(
+        member.token_id, collector, 1, {"id": 1}, member_token=setup.coordination_token.membership
+    )
+    setup.factory.execution.complete_node_state(
+        state.state_id, NodeStateStatus.COMPLETED, output_data={"id": 1}, duration_ms=1.0, member_token=setup.coordination_token.membership
+    )
+    history = setup.factory.barrier_restore.get_collector_adoption_history(
+        run_id=setup.run_id,
+        node_ids=frozenset({collector}),
+        token_ids=(member.token_id, "never-arrived"),
+        group_ids=frozenset({"group-a", "group-failed", "group-open"}),
+    )
+    assert history.state_token_ids == frozenset({member.token_id})
+    assert history.settled_groups == frozenset({(collector, "group-a")})
+    assert history.released_group_ids == frozenset({"group-a"})
+    assert history.failed_groups == frozenset({(collector, "group-failed")})
+    assert history.terminal_token_ids == frozenset()
+    wrong_node = setup.factory.barrier_restore.get_collector_adoption_history(
+        run_id=setup.run_id,
+        node_ids=frozenset({other}),
+        token_ids=(member.token_id,),
+        group_ids=frozenset({"group-a", "group-failed"}),
+    )
+    assert wrong_node.state_token_ids == frozenset()
+    assert wrong_node.settled_groups == frozenset()
+    assert wrong_node.failed_groups == frozenset()
+    both_nodes = setup.factory.barrier_restore.get_collector_adoption_history(
+        run_id=setup.run_id,
+        node_ids=frozenset({collector, other}),
+        token_ids=(member.token_id,),
+        group_ids=frozenset({"group-a", "group-failed"}),
+    )
+    # Reading over every configured collector still reports each fact at the node it was recorded at.
+    assert both_nodes.settled_groups == frozenset({(collector, "group-a")})
+    assert both_nodes.failed_groups == frozenset({(collector, "group-failed")})
+
+
+def test_collector_adoption_history_keys_nested_completion_by_its_own_collector() -> None:
+    """An inner collector's completion carries the outer group's frame but settles it only at the inner node.
+
+    Persisted nested rows: the inner members' lineage is outer group G then
+    inner group g, and their holds complete at the inner collector. The outer
+    collector has recorded nothing for G, so G must not read as settled there.
+    A terminal outcome for an arrival token is also reported.
+    """
+    from elspeth.contracts.enums import TerminalOutcome
+
+    setup = make_recorder_with_run(run_id="run-collector-adoption-nested")
+    outer = register_test_node(setup.factory.data_flow, setup.run_id, "outer-collector", node_type=NodeType.COLLECTOR)
+    inner = register_test_node(setup.factory.data_flow, setup.run_id, "inner-collector", node_type=NodeType.COLLECTOR)
+    row, _opener = setup.factory.data_flow.create_row_with_token(
+        setup.source_node_id, 0, {"id": 1}, source_row_index=0, ingest_sequence=0, coordination_token=setup.coordination_token
+    )
+    outer_frame = LineageFrame(kind=FrameKind.EXPAND, group_id="group-outer", member_key="0")
+    inner_members = [
+        setup.factory.data_flow.create_token(
+            row_id=row.row_id,
+            token_id=f"inner-member-{index}",
+            lineage_path=(outer_frame, LineageFrame(kind=FrameKind.EXPAND, group_id="group-inner", member_key=str(index))),
+            coordination_token=setup.coordination_token,
+        )
+        for index in range(2)
+    ]
+    for member in inner_members:
+        state = setup.factory.execution.begin_node_state(
+            member.token_id, inner, 1, {"id": 1}, member_token=setup.coordination_token.membership
+        )
+        setup.factory.execution.complete_node_state(
+            state.state_id,
+            NodeStateStatus.COMPLETED,
+            output_data={"id": 1},
+            duration_ms=1.0,
+            member_token=setup.coordination_token.membership,
+        )
+    arrival = setup.factory.data_flow.create_token(
+        row_id=row.row_id,
+        token_id="outer-arrival",
+        lineage_path=(outer_frame,),
+        coordination_token=setup.coordination_token,
+    )
+    finished = setup.factory.data_flow.create_token(
+        row_id=row.row_id,
+        token_id="outer-finished",
+        lineage_path=(outer_frame,),
+        coordination_token=setup.coordination_token,
+    )
+    setup.factory.data_flow.record_token_outcome_leader(
+        coordination_token=setup.coordination_token,
+        ref=TokenRef(token_id=finished.token_id, run_id=setup.run_id),
+        outcome=TerminalOutcome.FAILURE,
+        path=TerminalPath.QUARANTINED_AT_SOURCE,
+        error_hash="0" * 16,
+    )
+
+    history = setup.factory.barrier_restore.get_collector_adoption_history(
+        run_id=setup.run_id,
+        node_ids=frozenset({outer, inner}),
+        token_ids=(arrival.token_id, finished.token_id),
+        group_ids=frozenset({"group-outer"}),
+    )
+
+    assert history.settled_groups == frozenset({(inner, "group-outer")})
+    assert (outer, "group-outer") not in history.settled_groups
+    assert history.state_token_ids == frozenset()
+    assert history.terminal_token_ids == frozenset({finished.token_id})
+    assert history.released_group_ids == frozenset()
+    assert history.failed_groups == frozenset()
+
+
 def test_barrier_restore_read_model_finds_one_durable_group_loss_by_closer() -> None:
     setup = make_recorder_with_run(run_id="run-restore-branch-loss")
     row, _initial_token = setup.factory.data_flow.create_row_with_token(

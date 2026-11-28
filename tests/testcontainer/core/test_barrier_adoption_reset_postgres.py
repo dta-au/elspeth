@@ -198,3 +198,135 @@ def test_stale_restore_reset_preserves_successor_adoption(postgres_db: Landscape
     assert refusals[0].worker_id == former.worker_id
     assert refusals[0].leader_epoch == former.leader_epoch
     assert json.loads(refusals[0].context_json)["verb"] == "reset_adoption_marker_to_pending"
+
+
+def test_collector_pre_hold_reset_is_fenced_and_readopts_once(postgres_db: LandscapeDB) -> None:
+    """Verb-level fence check for a collector-keyed row: the repository verbs only, no recovery coordinator.
+
+    A stale leader's reset is refused, the successor's reset clears the
+    marker once, and re-adoption happens exactly once. The coordinator's
+    pre-hold partition and its history read on PostgreSQL are covered by
+    ``test_collector_pre_hold_restore_postgres.py``.
+    """
+    from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
+
+    db = postgres_db
+    factory = make_factory(db)
+    run = factory.run_lifecycle.begin_run(config={"case": "collector-pre-hold"}, canonical_version="v1")
+    former = leader_coordination_token(factory, run.run_id)
+    source = register_test_node(factory.data_flow, run.run_id, "source", node_type=NodeType.SOURCE)
+    collector = register_test_node(factory.data_flow, run.run_id, "collector", node_type=NodeType.COLLECTOR)
+    _row, token = factory.data_flow.create_row_with_token(
+        source, 0, {"id": 1}, source_row_index=0, ingest_sequence=0, coordination_token=former
+    )
+    item = claim_test_work_item(factory, member_token=former.membership, token_id=token.token_id, node_id=collector)
+    barrier_key = collector_barrier_key("collector", "group-1")
+    factory.scheduler.mark_blocked(
+        member_token=former.membership,
+        work_item_id=item.work_item_id,
+        row_payload_json=item.row_payload_json,
+        queue_key=None,
+        barrier_key=barrier_key,
+        expected_lease_owner=former.worker_id,
+    )
+    first = factory.scheduler.adopt_blocked_barrier_item(
+        work_item_id=item.work_item_id,
+        token_id=token.token_id,
+        barrier_key=barrier_key,
+        membership=None,
+        buffered_outcome=None,
+        coordination_token=former,
+    )
+    assert first.adopted and first.barrier_adopted_epoch == former.leader_epoch
+    with db.engine.begin() as conn:
+        conn.execute(
+            update(run_coordination_table)
+            .where(run_coordination_table.c.run_id == run.run_id)
+            .values(leader_heartbeat_expires_at=func.current_timestamp() - timedelta(seconds=1))
+        )
+    successor = factory.run_coordination.acquire_run_leadership(run_id=run.run_id, worker_id=f"successor-{run.run_id}", window_seconds=80)
+    with pytest.raises(RunLeadershipLostError):
+        factory.scheduler.reset_adoption_marker_to_pending(work_item_ids=[item.work_item_id], coordination_token=former)
+    assert factory.scheduler.reset_adoption_marker_to_pending(work_item_ids=[item.work_item_id], coordination_token=successor) == 1
+    second = factory.scheduler.adopt_blocked_barrier_item(
+        work_item_id=item.work_item_id,
+        token_id=token.token_id,
+        barrier_key=barrier_key,
+        membership=None,
+        buffered_outcome=None,
+        coordination_token=successor,
+    )
+    duplicate = factory.scheduler.adopt_blocked_barrier_item(
+        work_item_id=item.work_item_id,
+        token_id=token.token_id,
+        barrier_key=barrier_key,
+        membership=None,
+        buffered_outcome=None,
+        coordination_token=successor,
+    )
+    assert second.adopted and second.barrier_adopted_epoch == successor.leader_epoch
+    assert not duplicate.adopted
+    with db.read_only_connection() as conn:
+        row = conn.execute(select(token_work_items_table).where(token_work_items_table.c.work_item_id == item.work_item_id)).one()
+        assert row.barrier_adopted_epoch == successor.leader_epoch
+        assert row.status == "blocked"
+
+
+def test_exact_count_reset_mismatch_rolls_back_every_row(postgres_db: LandscapeDB) -> None:
+    """Verb-level: an ``expected_count`` mismatch raises inside the fenced transaction and resets no row.
+
+    Two adopted BLOCKED rows go through one executemany; a third id names no
+    row. Expecting three, the verb refuses and both rows keep their marker;
+    expecting two, the summed rowcount matches and both reset.
+    """
+    from elspeth.contracts.errors import AuditIntegrityError
+
+    db = postgres_db
+    factory = make_factory(db)
+    run = factory.run_lifecycle.begin_run(config={"case": "exact-count-reset"}, canonical_version="v1")
+    leader = leader_coordination_token(factory, run.run_id)
+    source = register_test_node(factory.data_flow, run.run_id, "source", node_type=NodeType.SOURCE)
+    barrier = register_test_node(factory.data_flow, run.run_id, "coalesce", node_type=NodeType.COALESCE)
+    work_item_ids: list[str] = []
+    for index in range(2):
+        _row, token = factory.data_flow.create_row_with_token(
+            source, index, {"id": index}, source_row_index=index, ingest_sequence=index, coordination_token=leader
+        )
+        item = claim_test_work_item(factory, member_token=leader.membership, token_id=token.token_id, node_id=barrier)
+        factory.scheduler.mark_blocked(
+            member_token=leader.membership,
+            work_item_id=item.work_item_id,
+            row_payload_json=item.row_payload_json,
+            queue_key=None,
+            barrier_key=barrier,
+            expected_lease_owner=leader.worker_id,
+        )
+        adopted = factory.scheduler.adopt_blocked_barrier_item(
+            work_item_id=item.work_item_id,
+            token_id=token.token_id,
+            barrier_key=barrier,
+            membership=None,
+            buffered_outcome=None,
+            coordination_token=leader,
+        )
+        assert adopted.adopted
+        work_item_ids.append(item.work_item_id)
+
+    def markers() -> list[int | None]:
+        with db.read_only_connection() as conn:
+            rows = conn.execute(
+                select(token_work_items_table.c.work_item_id, token_work_items_table.c.barrier_adopted_epoch).where(
+                    token_work_items_table.c.work_item_id.in_(work_item_ids)
+                )
+            ).all()
+        by_id = {row.work_item_id: row.barrier_adopted_epoch for row in rows}
+        return [by_id[work_item_id] for work_item_id in work_item_ids]
+
+    with pytest.raises(AuditIntegrityError, match=r"reset 2 BLOCKED rows .* expected exactly 3"):
+        factory.scheduler.reset_adoption_marker_to_pending(
+            work_item_ids=[*work_item_ids, "no-such-work-item"], coordination_token=leader, expected_count=3
+        )
+    assert markers() == [leader.leader_epoch, leader.leader_epoch]
+
+    assert factory.scheduler.reset_adoption_marker_to_pending(work_item_ids=work_item_ids, coordination_token=leader, expected_count=2) == 2
+    assert markers() == [None, None]

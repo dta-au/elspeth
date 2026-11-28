@@ -1098,6 +1098,7 @@ class BarrierJournalRepository:
         *,
         work_item_ids: Sequence[str],
         coordination_token: CoordinationToken,
+        expected_count: int | None = None,
     ) -> int:
         """Reset ``barrier_adopted_epoch`` to NULL for crash-window BLOCKED rows.
 
@@ -1148,6 +1149,12 @@ class BarrierJournalRepository:
         An empty ``work_item_ids`` returns before the fence: there is no
         database effect to fence, so a caller with nothing to reset opens no
         transaction, is not charged a seat verification, and is not refused.
+
+        ``expected_count`` makes the count exact and atomic: when given, a
+        reset count that differs raises ``AuditIntegrityError`` INSIDE the
+        fenced transaction, which rolls back, so a refused reset leaves every
+        row still adopted. Omitted, the count is only returned (the coalesce
+        and row_union callers' existing contract).
         """
         if not work_item_ids:
             return 0
@@ -1168,4 +1175,9 @@ class BarrierJournalRepository:
                 .values(barrier_adopted_epoch=None),
                 [{"b_work_item_id": work_item_id} for work_item_id in dict.fromkeys(work_item_ids)],
             )
+            if expected_count is not None and result.rowcount != expected_count:
+                raise AuditIntegrityError(
+                    f"reset_adoption_marker_to_pending reset {result.rowcount} BLOCKED rows for run "
+                    f"{coordination_token.run_id!r}; expected exactly {expected_count}. Rolled back: no row was reset."
+                )
         return result.rowcount
