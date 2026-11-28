@@ -1845,6 +1845,7 @@ def test_retry_consumes_returned_reconcile_before_commit(takeover: bool) -> None
                 attempt_id=attempt.attempt_id,
                 evidence=encode_sink_effect_returned_result(reconciliation),
                 latency_ms=0.0,
+                member_scoped=False,
             ),
             coordination_token=leader_coordination_token(factory, run_id),
         )

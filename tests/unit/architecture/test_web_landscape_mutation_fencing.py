@@ -992,7 +992,22 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
 # RAGRetrievalTransform._record_readiness_check -> ctx.record_readiness_check#1.
 # Measured by scripts/fencing_inventory.py --baseline against a git archive of
 # f094597ac; the other four inventories and every violation set are unchanged.
-_EXPECTED_CALL_COUNT = 274
+# Collector pre-hold restore: 274 -> 275. Arrived 1, departed 0, moved 0:
+# BarrierRecoveryCoordinator.restore_from_journal ->
+# self._scheduler.reset_adoption_marker_to_pending#3 (the collector arrival adopted
+# before its hold is reset to pending, after the coalesce and row_union resets).
+# Measured by scripts/fencing_inventory.py --baseline against a git archive of
+# 2cef7228d; the other four inventories and every violation set are unchanged.
+# Response-lost cause: 275 -> 277. Arrived 2, departed 0, moved 0:
+# SinkEffectCoordinator._build_returned_record -> self._effects.mark_response_lost#1
+# (a refused returned result) and #2 (any other post-return error, unrecorded).
+# Measured by scripts/fencing_inventory.py --baseline against a git archive of
+# 0a8d82cfe; the other four inventories and every violation set are unchanged.
+# Refusal clauses split: 277 unchanged. Arrived 1, departed 1: the refused
+# mark now sits in SinkEffectCoordinator._record_result_refused#1, so
+# _build_returned_record keeps only the unrecorded mark (as #1). Measured the
+# same way against a git archive of 3eccd59dc.
+_EXPECTED_CALL_COUNT = 277
 # Release integration retains the ACA callers and the Dataverse lifecycle
 # wrapper: six validation writes move from load() to _load_rows().
 # AGG-ERROR-EDGE: 0b7a9382… -> d82c45a5…, the one caller added above.
@@ -1015,9 +1030,15 @@ _EXPECTED_CALL_COUNT = 274
 # _EXPECTED_CALL_COUNT.
 # P3 cloud-blob (#19): 9a8cb7c5… -> 9b4ad473…, the one arrival named at
 # _EXPECTED_CALL_COUNT.
-# 0.8.18 Chroma removal (2026-11-26): 9b4ad473… -> the value below, the eleven
+# 0.8.18 Chroma removal (2026-11-26): 9b4ad473… -> 9e9a57ec…, the eleven
 # departures named at _EXPECTED_CALL_COUNT.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "9e9a57ec82269c713cb647328975caf74db8fee7b709c9b8cca6f3ccc1fe2192"
+# Collector pre-hold restore: 9e9a57ec… -> da17a1b4…, the one arrival
+# named at _EXPECTED_CALL_COUNT.
+# Response-lost cause: da17a1b4… -> a63b9285…, the two arrivals named at
+# _EXPECTED_CALL_COUNT.
+# Refusal clauses split: a63b9285… -> the value below, the arrival and
+# departure named at _EXPECTED_CALL_COUNT.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "b7256fe4af895408f407bf4d9328fb5602d1ed168dc17a3ec994a625cadf8bd7"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -1080,7 +1101,13 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 154
 # record_operation_call's f52090af30050563 -> 9a5bac204144c859. Measured by the
 # gate's scanner against git archives of 9ef3350d9 and the change: two moved,
 # no arrivals/departures.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "f804c04dbc2ba798bf2d0439d9b8a5c83b78e5f1fbe9d55f05eccff0634d6400"
+# Collector flush metadata: complete_node_state -> complete_node_state_on now
+# passes serialized_metadata (b16d7b09f86c99fd -> 6c6e07a58eca3e68) and
+# complete_collector_failure -> complete_node_states_failed_many passes
+# metadata_by_state (9e5ea854d66cd366 -> 1ba889449a0b3026). 154 edges remain.
+# Measured by scripts/fencing_inventory.py --baseline against a git archive of
+# 47ce88025: two moved, no arrivals/departures.
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "014d2579afb509b993713522977c473c3ee66599de8772371f57279e7f77556c"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -5890,7 +5917,7 @@ _reserve_CANCEL_ROUTE_SHA256 = "084791796bc88481d879d0a09b7ab43e8f483c378d56cff6
 _reserve_CANCEL_CONSUMERS = {
     "src/elspeth/web/composer_watch_reads.py": "099b7e92f3617d5d9f39b479c1f21f229375e24e20208d294c822d7099cf6e3f",
     "src/elspeth/web/sessions/composer_turn.py": "b0a326ae16a369285d785d58bc57f6f5f1fba5b5c88f1d6201e3eefcc223ae5e",
-    "src/elspeth/web/sessions/composer_async_worker.py": "deec2efff0f64ac5a4d1e23d32ff217925cedad7e8f4d334b5a48cbc773b92f2",
+    "src/elspeth/web/sessions/composer_async_worker.py": "d936862f3a5300f6dd0295ddb7c49b37aab8646dc7751d56f37a11d821de7c0a",
 }
 
 
@@ -9894,12 +9921,12 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/landscape/execution_repository.py",
             "ExecutionRepository",
-            "3f7b7a2963e058d5fa2af9a9b400a180ff21028aab537af5b0e7dbb512d0ed34",
+            "80eae07fc9156300619ddec2e0fd9301cccb58ffd37283e374ba5b2d41ab8986",
         ),
         (
             "src/elspeth/core/landscape/execution/sink_effects.py",
             "SinkEffectRepository",
-            "2dbee65c625f419adeed6a9535796503bdcf749049c22ebbe94efa46d3e05137",
+            "c0b060dc2c45c7c704a23be4db1a0addd2f9ce09490252a8b89104ca9c291943",
         ),
         (
             "src/elspeth/core/landscape/execution/sink_effect_reservation.py",
@@ -9909,7 +9936,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/engine/executors/sink_effects.py",
             "SinkEffectCoordinator",
-            "e52c26d3d24ea19cd357e3f24e10493187b99fdcf501d2d7d5037052c78f0a3a",
+            "5ae38329b912d68ab56ed0f9a2cada1b1eb31262943555fbd8fda5d4551165d8",
         ),
     )
     indexed = {unit.path: unit for unit in units}

@@ -4,6 +4,8 @@ import json
 from datetime import UTC, datetime
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from elspeth.contracts import hashing as contracts_hashing
 from elspeth.contracts.hashing import CANONICAL_VERSION, canonical_json, canonical_json_loads, repr_hash, stable_hash
@@ -420,6 +422,64 @@ class TestCanonicalJsonLoadsIsTheEncodersInverse:
 
     def test_large_finite_exponent_still_decodes(self) -> None:
         assert canonical_json_loads('{"x": 1e308}') == {"x": 1e308}
+
+    @pytest.mark.parametrize("value", [float(2**60), float(2**53), -float(2**60)])
+    def test_a_literal_beyond_the_safe_range_in_a_doubles_canonical_form_is_accepted(self, value: float) -> None:
+        literal = canonical_json(value)
+        restored = canonical_json_loads('{"x": ' + literal + "}")
+        assert restored == {"x": value}
+        assert type(restored["x"]) is float
+
+    def test_the_canonical_literals_accepted_are_the_expected_digits(self) -> None:
+        # Pins the encoder output the acceptance case above derives its literals from.
+        assert canonical_json(float(2**60)) == "1152921504606847000"
+        assert canonical_json(float(2**53)) == "9007199254740992"
+        assert canonical_json(-float(2**60)) == "-1152921504606847000"
+
+    @pytest.mark.parametrize(
+        "literal",
+        [
+            "9007199254740993",  # rounds to 2**53, whose canonical form is 9007199254740992
+            "1152921504606846976",  # 2**60's exact integer digits; its canonical form is 1152921504606847000
+            "-9007199254740993",
+            "1000000000000000000000",  # 1e21 and above are written in exponent form
+        ],
+    )
+    def test_a_literal_beyond_the_safe_range_that_is_not_a_doubles_canonical_form_is_refused(self, literal: str) -> None:
+        with pytest.raises(json.JSONDecodeError, match="not the canonical form of a double"):
+            canonical_json_loads('{"x": ' + literal + "}")
+
+    @given(
+        value=st.one_of(
+            st.floats(allow_nan=False, allow_infinity=False),
+            # The band RFC 8785 writes in integer notation beyond the safe range,
+            # drawn directly so every run exercises it, not only the rare draws above.
+            st.floats(min_value=float(2**53), max_value=1e21),
+            st.floats(min_value=-1e21, max_value=-float(2**53)),
+        )
+    )
+    def test_the_canonical_encoding_of_every_finite_double_reads_back_exactly(self, value: float) -> None:
+        top_text = canonical_json(value)
+        nested_text = canonical_json({"x": value})
+        top = canonical_json_loads(top_text)
+        nested = canonical_json_loads(nested_text)
+        # A safe-range integral double reads back as an equal int (pinned above).
+        assert top == value
+        assert nested["x"] == value
+        if abs(value) >= 2**53:
+            assert type(top) is float
+            assert type(nested["x"]) is float
+        assert canonical_json(top) == top_text
+        assert canonical_json(nested) == nested_text
+
+    @given(value=st.integers(min_value=-(2**53 - 1), max_value=2**53 - 1))
+    def test_the_canonical_encoding_of_every_safe_integer_reads_back_as_the_same_int(self, value: int) -> None:
+        top = canonical_json_loads(canonical_json(value))
+        nested = canonical_json_loads(canonical_json({"x": value}))
+        assert top == value
+        assert type(top) is int
+        assert nested == {"x": value}
+        assert type(nested["x"]) is int
 
     def test_an_object_pairs_hook_can_refuse_a_duplicate_key(self) -> None:
         def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:

@@ -9,7 +9,7 @@ import math
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Coroutine, Iterator, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -56,7 +56,7 @@ _USER_PROMPT: ContextVar[str | None] = ContextVar("composer_prompt_guard_user", 
 
 
 class _GuardAuditCheck(TypedDict):
-    schema_version: Literal[2]
+    schema_version: Literal[3]
     audit_id: str
     operation_id: str
     operation_epoch: int
@@ -71,6 +71,12 @@ class _GuardAuditCheck(TypedDict):
     duration_ms: int
     units_scanned: int
     units_reused: int
+    calls_planned: int
+    calls_sent: int
+    calls_reused: int
+    calls_retried: int
+    window_units: int
+    window_characters: int
 
 
 class _GuardAuditEnvelope(TypedDict):
@@ -179,14 +185,14 @@ class PromptGuardRefused(Exception):
         }
 
 
-# (session_id, policy_fingerprint, mode, role, slot, sha256 of the inspected text)
-type _AllowedUnitKey = tuple[str, str, PromptGuardMode, PromptGuardRole, Literal["user_prompt", "document"], bytes]
+# Version, scope, kind and digests of the inspected payload.
+type _AllowedUnitKey = tuple[int, str, str, PromptGuardMode, PromptGuardRole, Literal["prompt", "document", "window"], tuple[bytes, ...]]
 
-# Measured: a 50-turn edit session left 2,149 distinct keys on the busier
-# mount (advisor) and 753 on the other; an entry holds about 270-350 bytes.
-# 20,000 keys per mount keep about nine such sessions in a few megabytes.
-# Eviction only causes a rescan.
+# 20,000 keys per mount bound the process-local cache; each key holds digests
+# only. Eviction only causes a rescan.
 PROMPT_GUARD_REUSE_CAPACITY = 20_000
+PROMPT_GUARD_WINDOW_CHARACTERS = 10_000
+PROMPT_GUARD_REUSE_MAX_AGE_SECONDS = 86_400
 
 
 class _AllowedUnitCache:
@@ -198,12 +204,13 @@ class _AllowedUnitCache:
     scanned again.
     """
 
-    def __init__(self, capacity: int) -> None:
+    def __init__(self, capacity: int, *, clock: Callable[[], float] = time.monotonic) -> None:
         if type(capacity) is not int or capacity < 0:
             raise AuditIntegrityError("Prompt guard reuse capacity must be a non-negative exact integer")
         self._capacity = capacity
-        self._entries: OrderedDict[_AllowedUnitKey, None] = OrderedDict()
+        self._entries: OrderedDict[_AllowedUnitKey, float] = OrderedDict()
         self._lock = threading.Lock()
+        self._clock = clock
 
     def __len__(self) -> int:
         with self._lock:
@@ -213,13 +220,16 @@ class _AllowedUnitCache:
         with self._lock:
             if key not in self._entries:
                 return False
+            if self._clock() - self._entries[key] >= PROMPT_GUARD_REUSE_MAX_AGE_SECONDS:
+                del self._entries[key]
+                return False
             self._entries.move_to_end(key)
             return True
 
     def admit(self, keys: Sequence[_AllowedUnitKey]) -> None:
         with self._lock:
             for key in keys:
-                self._entries[key] = None
+                self._entries[key] = self._clock()
                 self._entries.move_to_end(key)
             while len(self._entries) > self._capacity:
                 self._entries.popitem(last=False)
@@ -228,7 +238,13 @@ class _AllowedUnitCache:
 class PromptGuardMount:
     """One independently configured dedicated-service mount."""
 
-    def __init__(self, client: PromptGuardClient, *, reuse_capacity: int = PROMPT_GUARD_REUSE_CAPACITY) -> None:
+    def __init__(
+        self,
+        client: PromptGuardClient,
+        *,
+        reuse_capacity: int = PROMPT_GUARD_REUSE_CAPACITY,
+        reuse_clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         if not isinstance(client, PromptGuardClient):
             raise TypeError("Prompt guard requires a nominal dedicated-service client")
         if not is_lower_sha256_hex(client.policy_fingerprint):
@@ -236,7 +252,9 @@ class PromptGuardMount:
         if type(client.timeout_seconds) not in (int, float) or not math.isfinite(client.timeout_seconds) or client.timeout_seconds <= 0:
             raise AuditIntegrityError("Prompt guard requires a finite positive invocation timeout")
         self.client = client
-        self._allowed_units = _AllowedUnitCache(reuse_capacity)
+        if type(client.pack_characters) is not int or client.pack_characters <= 0:
+            raise AuditIntegrityError("Prompt guard document pack size must be a positive integer")
+        self._allowed_units = _AllowedUnitCache(reuse_capacity, clock=reuse_clock)
 
     @property
     def reused_unit_count(self) -> int:
@@ -265,6 +283,7 @@ def _request(
     tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
     thinking_parts: tuple[PromptGuardThinkingParts | None, ...] | None = None,
     enforce_azure_character_limits: bool = True,
+    pack_characters: int = PROMPT_GUARD_MAX_TEXT_CHARACTERS,
     units_out: list[tuple[str, str]] | None = None,
 ) -> tuple[PromptGuardRequest, bool]:
     """Bind exact supported wire input and preserve user/document provenance.
@@ -399,7 +418,7 @@ def _request(
                         supported = False
     if units_out is not None:
         units_out.extend(zip(documents, inspected, strict=True))
-    packed = _pack_documents(documents)
+    packed = _pack_documents(documents, limit=pack_characters)
     try:
         user.encode("utf-8")
         for document in packed:
@@ -420,14 +439,14 @@ def _request(
     return PromptGuardRequest(role, user, packed, request_hash), supported
 
 
-def _pack_documents(units: Sequence[str]) -> tuple[str, ...]:
+def _pack_documents(units: Sequence[str], *, limit: int = PROMPT_GUARD_MAX_TEXT_CHARACTERS) -> tuple[str, ...]:
     """Coalesce complete units in order; an oversized unit is never sliced."""
     packed: list[str] = []
     current: str | None = None
     for unit in units:
         if current is None:
             current = unit
-        elif len(current) + 1 + len(unit) <= PROMPT_GUARD_MAX_TEXT_CHARACTERS:
+        elif len(current) + 1 + len(unit) <= limit:
             current += "\n" + unit
         else:
             packed.append(current)
@@ -439,56 +458,128 @@ def _pack_documents(units: Sequence[str]) -> tuple[str, ...]:
 
 @dataclass(frozen=True, slots=True)
 class _InspectionPlan:
-    """The part of one logical check not already allowed in this session."""
+    """Physical calls selected for one check and their admission keys."""
 
-    user_prompt: str | None
-    documents: tuple[str, ...]
-    new_keys: tuple[_AllowedUnitKey, ...]
+    calls: tuple[_PlannedCall, ...]
     reused: int
+    unsupported: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _PlannedCall:
+    call: PromptGuardCall
+    keys: tuple[_AllowedUnitKey, ...]
+    new_units: int
+    window_units: int
+    window_characters: int = 0
+    reused: bool = False
+
+
+def _pack_keyed_units(units: Sequence[tuple[str, _AllowedUnitKey]], *, limit: int) -> tuple[tuple[str, tuple[_AllowedUnitKey, ...]], ...]:
+    groups: list[tuple[str, tuple[_AllowedUnitKey, ...]]] = []
+    for sent, key in units:
+        if groups and len(groups[-1][0]) + 1 + len(sent) <= limit:
+            text, keys = groups[-1]
+            groups[-1] = (text + "\n" + sent, (*keys, key))
+        else:
+            groups.append((sent, (key,)))
+    return tuple(groups)
+
+
+def _covering_calls(client: PromptGuardClient, request: PromptGuardRequest) -> tuple[PromptGuardCall, ...] | None:
+    """The adapter's calls for a request, or ``None`` unless they cover it.
+
+    A plan covers a request when its calls carry every document exactly once
+    and, when the request has a prompt, every call carries that prompt. A
+    request without documents is covered only by calls with no document
+    indexes.
+    """
+    call_plan = client.plan_calls(request)
+    if type(call_plan) is not PromptGuardCallPlan:
+        raise AuditIntegrityError("Prompt guard adapter returned a foreign call plan")
+    calls = call_plan.calls
+    if type(calls) is PromptGuardUnsupportedInput:
+        return None
+    if type(calls) is not tuple:
+        raise AuditIntegrityError("Prompt guard adapter returned foreign physical calls")
+    if sorted(index for call in calls for index in call.document_indexes) != list(range(len(request.documents))):
+        return None
+    if request.user_prompt and not all(call.carries_user_prompt for call in calls):
+        return None
+    return calls
 
 
 def _inspection_plan(
     *,
+    client: PromptGuardClient,
     cache: _AllowedUnitCache,
     session_id: str,
     policy_fingerprint: str,
     mode: PromptGuardMode,
     role: PromptGuardRole,
     user_prompt: str,
+    request_hash: str,
     units: Sequence[tuple[str, str]],
 ) -> _InspectionPlan:
-    """Select new units; identical units within one check are inspected once."""
+    """Select new units and the bounded recent window from this request."""
     seen: set[_AllowedUnitKey] = set()
-    new_keys: list[_AllowedUnitKey] = []
-    new_units: list[str] = []
+    new_units: list[tuple[str, _AllowedUnitKey]] = []
+    old_units: list[tuple[str, _AllowedUnitKey]] = []
     reused = 0
-    send_user: str | None = None
-    if user_prompt:
-        key: _AllowedUnitKey = (
-            session_id,
-            policy_fingerprint,
-            mode,
-            role,
-            "user_prompt",
-            hashlib.sha256(user_prompt.encode("utf-8")).digest(),
-        )
-        seen.add(key)
-        if cache.allowed(key):
-            reused += 1
-        else:
-            new_keys.append(key)
-            send_user = user_prompt
+    prefix = (3, session_id, policy_fingerprint, mode, role)
+    prompt_digest = hashlib.sha256(user_prompt.encode("utf-8")).digest()
+    prompt_key: _AllowedUnitKey = (*prefix, "prompt", (prompt_digest,))
     for sent, inspected in units:
-        key = (session_id, policy_fingerprint, mode, role, "document", hashlib.sha256(inspected.encode("utf-8")).digest())
+        key: _AllowedUnitKey = (*prefix, "document", (hashlib.sha256(inspected.encode("utf-8")).digest(),))
         if key in seen:
             continue
         seen.add(key)
         if cache.allowed(key):
             reused += 1
+            old_units.append((sent, key))
         else:
-            new_keys.append(key)
-            new_units.append(sent)
-    return _InspectionPlan(send_user, _pack_documents(new_units), tuple(new_keys), reused)
+            new_units.append((sent, key))
+    window: list[tuple[str, _AllowedUnitKey]] = []
+    window_characters = 0
+    for sent, key in reversed(old_units):
+        extra = len(sent) + bool(window)
+        if window_characters + extra > PROMPT_GUARD_WINDOW_CHARACTERS:
+            break
+        window.append((sent, key))
+        window_characters += extra
+    window.reverse()
+    calls: list[_PlannedCall] = []
+    for group, is_window in ((new_units, False), (window, True)):
+        if not group:
+            continue
+        packed = _pack_keyed_units(group, limit=client.pack_characters)
+        physical_calls = _covering_calls(client, PromptGuardRequest(role, user_prompt, tuple(text for text, _ in packed), request_hash))
+        if physical_calls is None:
+            return _InspectionPlan((), reused, True)
+        for call in physical_calls:
+            batch_keys = tuple(key for index in call.document_indexes for key in packed[index][1])
+            if is_window:
+                payload_key: _AllowedUnitKey = (*prefix, "window", (prompt_digest, *(key[-1][0] for key in batch_keys)))
+                calls.append(
+                    _PlannedCall(
+                        call,
+                        (payload_key, prompt_key),
+                        0,
+                        len(batch_keys),
+                        sum(len(packed[index][0]) for index in call.document_indexes),
+                        cache.allowed(payload_key),
+                    )
+                )
+            else:
+                calls.append(_PlannedCall(call, (*batch_keys, prompt_key), len(batch_keys), 0))
+    if not calls:
+        if not user_prompt:
+            return _InspectionPlan((), reused)
+        physical_calls = _covering_calls(client, PromptGuardRequest(role, user_prompt, (), request_hash))
+        if physical_calls is None:
+            return _InspectionPlan((), reused, True)
+        calls.extend(_PlannedCall(call, (prompt_key,), 0, 0, 0, cache.allowed(prompt_key)) for call in physical_calls)
+    return _InspectionPlan(tuple(calls), reused)
 
 
 async def _inspect_prompt_guard_calls(
@@ -510,18 +601,24 @@ async def _inspect_prompt_guard_calls(
     return PromptGuardDecision("allow", "clean"), None
 
 
+def _completed_call_precedence(ending: PromptGuardDecision, completed: PromptGuardDecision | None) -> PromptGuardDecision:
+    """The decision a check records when its request ends after a completed call decision.
+
+    Precedence, highest first: an integrity error (always raised, never
+    recorded), the decision of the completed call that ended the check
+    (any non-allow decision, including a blocked or invalid response), the
+    request's own ending (a failing close, the check deadline or a
+    cancellation), then allow.
+    """
+    if completed is not None and completed.disposition != "allow":
+        return completed
+    return ending
+
+
 async def inspect_prompt_guard_request(client: PromptGuardClient, request: PromptGuardRequest) -> PromptGuardDecision:
     """Send one planned request only when its calls cover every input."""
-    call_plan = client.plan_calls(request)
-    if type(call_plan) is not PromptGuardCallPlan:
-        raise AuditIntegrityError("Prompt guard adapter returned a foreign call plan")
-    calls = call_plan.calls
-    if type(calls) is PromptGuardUnsupportedInput:
-        return PromptGuardDecision("unavailable", "unsupported_input")
-    if type(calls) is not tuple:
-        raise AuditIntegrityError("Prompt guard adapter returned foreign physical calls")
-    covered = {index for call in calls for index in call.document_indexes}
-    if covered != set(range(len(request.documents))) or (bool(request.user_prompt) and not any(call.carries_user_prompt for call in calls)):
+    calls = _covering_calls(client, request)
+    if calls is None:
         return PromptGuardDecision("unavailable", "unsupported_input")
     # An integrity error is held while the request context closes with no exception in flight, then raised whatever
     # the close outcome; it never travels with a decision.
@@ -533,7 +630,7 @@ async def inspect_prompt_guard_request(client: PromptGuardClient, request: Promp
     except PromptGuardRequestUnavailable as failure:
         if integrity_error is not None:
             raise integrity_error from failure
-        return failure.decision
+        return _completed_call_precedence(failure.decision, decision)
     except Exception as failure:
         if integrity_error is not None:
             raise integrity_error from failure
@@ -546,35 +643,100 @@ async def inspect_prompt_guard_request(client: PromptGuardClient, request: Promp
     return decision
 
 
-async def _inspect_plan(
-    client: PromptGuardClient, request: PromptGuardRequest, plan: _InspectionPlan, submitted: list[int]
-) -> PromptGuardDecision:
-    """Inspect the user prompt and the documents in separate calls.
+_PARTIAL_ADMISSION_REASONS = ("timeout", "service_error", "cancelled")
 
-    Documents are always judged without a user prompt, so a document's allow
-    never depended on whichever prompt accompanied it and can be reused. The
-    documents are submitted even when the prompt is refused; the first
-    non-allow decision, in that order, is returned. ``submitted`` receives
-    each call's unit count as the call starts, so a timeout or cancellation
-    during the first call does not count the documents.
+
+@dataclass(slots=True)
+class _InspectionProgress:
+    """What the check's calls did, kept apart from how its request ended.
+
+    ``stopped_by`` is the decision of the completed call that ended the
+    check, recorded before the request context closes. A failing close, the
+    check deadline or a cancellation during that close never hides it from
+    admission, and it stays the recorded decision.
     """
-    decisions: list[PromptGuardDecision] = []
-    prompt_units = 0
-    if plan.user_prompt is not None:
-        prompt_units = 1
-        submitted.append(prompt_units)
-        decisions.append(
-            await inspect_prompt_guard_request(client, PromptGuardRequest(request.role, plan.user_prompt, (), request.request_hash))
-        )
-    if plan.documents:
-        submitted.append(len(plan.new_keys) - prompt_units)
-        decisions.append(
-            await inspect_prompt_guard_request(client, PromptGuardRequest(request.role, "", plan.documents, request.request_hash))
-        )
-    for decision in decisions:
-        if type(decision) is not PromptGuardDecision or decision.disposition != "allow":
-            return decision
+
+    allowed: list[_AllowedUnitKey]
+    stopped_by: PromptGuardDecision | None = None
+    units_scanned: int = 0
+    calls_sent: int = 0
+    calls_reused: int = 0
+    calls_retried: int = 0
+    window_units: int = 0
+    window_characters: int = 0
+
+
+async def _inspect_plan(client: PromptGuardClient, plan: _InspectionPlan, progress: _InspectionProgress) -> PromptGuardDecision:
+    """Send planned calls and record only completed allows for audited admission."""
+    if plan.unsupported:
+        return PromptGuardDecision("unavailable", "unsupported_input")
+    if all(item.reused for item in plan.calls):
+        progress.calls_reused = len(plan.calls)
+        return PromptGuardDecision("allow", "clean")
+    integrity_error: AuditIntegrityError | None = None
+    decision: PromptGuardDecision | None = None
+    completed_calls = 0
+    try:
+        async with client.request_context():
+            try:
+                for item in plan.calls:
+                    if item.reused:
+                        progress.calls_reused += 1
+                        continue
+                    progress.units_scanned += item.new_units
+                    progress.window_units += item.window_units
+                    progress.window_characters += item.window_characters
+                    for attempt in range(2):
+                        if attempt:
+                            progress.calls_retried += 1
+                        else:
+                            progress.calls_sent += 1
+                        result = await client.inspect_call(item.call)
+                        if type(result) is not PromptGuardCallResult:
+                            raise AuditIntegrityError("Prompt guard adapter returned a foreign call result")
+                        decision = result.decision
+                        if result.retryable and attempt == 0:
+                            continue
+                        break
+                    if decision is None:
+                        return PromptGuardDecision("unavailable", "service_error")
+                    if decision.disposition != "allow":
+                        progress.stopped_by = decision
+                        return decision
+                    progress.allowed.extend(item.keys)
+                    completed_calls += 1
+            except AuditIntegrityError as failure:
+                integrity_error = failure
+                raise
+    except PromptGuardRequestUnavailable as failure:
+        if integrity_error is not None:
+            raise integrity_error from failure
+        return _completed_call_precedence(failure.decision, progress.stopped_by)
+    except AuditIntegrityError as failure:
+        if integrity_error is not None and failure is not integrity_error:
+            raise integrity_error from failure
+        raise
+    except Exception as failure:
+        if integrity_error is not None:
+            raise integrity_error from failure
+        raise
+    if integrity_error is not None:
+        raise integrity_error
+    if decision is None or completed_calls != sum(not item.reused for item in plan.calls):
+        return PromptGuardDecision("unavailable", "service_error")
     return PromptGuardDecision("allow", "clean")
+
+
+def _admits_completed_allows(decision: PromptGuardDecision, progress: _InspectionProgress) -> bool:
+    """Whether the completed allows of a check may be admitted.
+
+    They may when every outcome the check produced, its final decision and
+    the decision of any call that ended it, is an allow, a timeout, a service
+    error or a cancellation. A blocked call or an invalid response anywhere
+    in the check admits nothing.
+    """
+    outcomes = (decision,) if progress.stopped_by is None else (decision, progress.stopped_by)
+    return all(outcome.disposition == "allow" or outcome.reason in _PARTIAL_ADMISSION_REASONS for outcome in outcomes)
 
 
 def _audit_check(
@@ -591,19 +753,17 @@ def _audit_check(
     started_ns: int,
     units_scanned: int,
     units_reused: int,
+    calls_planned: int,
+    calls_sent: int,
+    calls_reused: int,
+    calls_retried: int,
+    window_units: int,
+    window_characters: int,
 ) -> _GuardAuditCheck:
-    """Build the one sanitized check record; reuse counts state what was sent.
-
-    ``units_scanned`` counts distinct units in the service calls this check
-    started (a refusal or timeout may end the client's own batching of the
-    documents early);
-    ``units_reused`` counts distinct units admitted because the same service
-    policy allowed the exact same inspected text earlier in this session. A
-    check with zero units scanned made no service call.
-    """
+    """Build sanitized counts of calls, inspected units and bounded window text."""
     fence = custody.context.fence
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "audit_id": audit_id,
         "operation_id": fence.operation_id,
         "operation_epoch": fence.operation_epoch,
@@ -618,6 +778,12 @@ def _audit_check(
         "duration_ms": max(0, (time.monotonic_ns() - started_ns) // 1_000_000),
         "units_scanned": units_scanned,
         "units_reused": units_reused,
+        "calls_planned": calls_planned,
+        "calls_sent": calls_sent,
+        "calls_reused": calls_reused,
+        "calls_retried": calls_retried,
+        "window_units": window_units,
+        "window_characters": window_characters,
     }
 
 
@@ -736,37 +902,41 @@ async def enforce_prompt_guard(
         tool_argument_parts=tool_argument_parts,
         thinking_parts=thinking_parts,
         enforce_azure_character_limits=enforce_azure_character_limits,
+        pack_characters=mount.client.pack_characters if mount is not None else PROMPT_GUARD_MAX_TEXT_CHARACTERS,
         units_out=units,
     )
     original_cancellation: asyncio.CancelledError | None = None
     plan: _InspectionPlan | None = None
-    submitted: list[int] = []
+    progress = _InspectionProgress([])
     if not supported:
         decision = PromptGuardDecision("unavailable", "unsupported_input")
     elif mount is None:
         decision = PromptGuardDecision("debug_bypass" if mode == "debug-when-unconfigured" else "unavailable", "guard_not_configured")
     else:
-        # Only text not already allowed under this exact session, policy,
-        # mode, role and slot is sent; every local check above ran in full.
+        # New units and a bounded window of allowed units in this request are
+        # planned under the exact session, policy, mode and role scope.
         plan = _inspection_plan(
+            client=mount.client,
             cache=mount._allowed_units,
             session_id=provider_custody.context.fence.session_id,
             policy_fingerprint=policy_fingerprint,
             mode=mode,
             role=role,
             user_prompt=request.user_prompt,
+            request_hash=request.request_hash,
             units=units,
         )
         try:
-            # One deadline covers the whole check: the prompt call and the
-            # documents call together, not each call separately.
+            # One deadline covers the complete check and its one retry.
             async with asyncio.timeout(mount.client.timeout_seconds):
-                decision = await _inspect_plan(mount.client, request, plan, submitted)
+                decision = await _inspect_plan(mount.client, plan, progress)
+        # The deadline and a cancellation reach the check here, not inside the planned calls; the completed call that
+        # ended the check decides the recorded decision, and a cancellation is raised after the audit.
         except TimeoutError:
-            decision = PromptGuardDecision("unavailable", "timeout")
+            decision = _completed_call_precedence(PromptGuardDecision("unavailable", "timeout"), progress.stopped_by)
         except asyncio.CancelledError as cancellation:
             original_cancellation = cancellation
-            decision = PromptGuardDecision("cancelled", "cancelled")
+            decision = _completed_call_precedence(PromptGuardDecision("cancelled", "cancelled"), progress.stopped_by)
         if type(decision) is not PromptGuardDecision:
             raise AuditIntegrityError("Dedicated prompt guard returned a foreign decision")
         if original_cancellation is None and (
@@ -786,8 +956,14 @@ async def enforce_prompt_guard(
             decision=decision,
             started=started,
             started_ns=started_ns,
-            units_scanned=sum(submitted),
+            units_scanned=progress.units_scanned,
             units_reused=plan.reused if plan is not None else 0,
+            calls_planned=len(plan.calls) if plan is not None else 0,
+            calls_sent=progress.calls_sent,
+            calls_reused=progress.calls_reused,
+            calls_retried=progress.calls_retried,
+            window_units=progress.window_units,
+            window_characters=progress.window_characters,
         ),
     }
     try:
@@ -796,12 +972,11 @@ async def enforce_prompt_guard(
         if original_cancellation is not None and failure is not original_cancellation:
             raise BaseExceptionGroup("Prompt guard cancellation and required audit outcomes", [original_cancellation, failure]) from None
         raise
+    if mount is not None and plan is not None and _admits_completed_allows(decision, progress):
+        mount._allowed_units.admit(progress.allowed)
     if original_cancellation is not None:
         raise original_cancellation
     if decision.disposition == "allow" and mount is not None and plan is not None:
-        # Only a complete service allow whose audit record has settled may
-        # be reused; refusals, unavailability and partial batches never are.
-        mount._allowed_units.admit(plan.new_keys)
         return
     if decision.disposition == "debug_bypass" and mount is None and mode == "debug-when-unconfigured":
         return

@@ -108,14 +108,12 @@ async def test_allow_commits_sanitized_check_under_exact_family_before_return(au
     assert len(checks) == 1
     assert checks[0]["disposition"] == "allow"
     assert checks[0]["operation_id"] == custody.context.fence.operation_id
-    prompt_request, document_request = client.requests
-    assert checks[0]["request_hash"] == prompt_request.request_hash == document_request.request_hash
-    assert (checks[0]["units_scanned"], checks[0]["units_reused"]) == (2, 0)
+    (document_request,) = client.requests
+    assert checks[0]["request_hash"] == document_request.request_hash
+    assert (checks[0]["units_scanned"], checks[0]["units_reused"]) == (1, 0)
     serialized = json.dumps(checks)
     assert "TOOL-EVIDENCE-CANARY" not in serialized and "TRUSTED-RUBRIC-CANARY" not in serialized
-    # The user prompt and the documents are inspected in separate calls.
-    assert (prompt_request.user_prompt, prompt_request.documents) == (messages[-1]["content"], ())
-    assert document_request.user_prompt == ""
+    assert document_request.user_prompt == messages[-1]["content"]
     assert "TOOL-EVIDENCE-CANARY" in document_request.documents[0]
     assert "TRUSTED-RUBRIC-CANARY" not in json.dumps(document_request.documents)
     with engine.connect() as connection:

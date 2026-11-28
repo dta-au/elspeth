@@ -22,7 +22,7 @@ import structlog
 from sqlalchemy import insert, select, update
 from sqlalchemy.engine import Engine
 
-from elspeth.contracts.chargeable_admission import AdmissionRefusalReason, ChargeableAdmissionPolicy, ChargeableOperation
+from elspeth.contracts.chargeable_admission import AdmissionRefusalReason, ChargeableOperation
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationFence, SessionOperationKind
@@ -32,11 +32,8 @@ from elspeth.web.coordination import chargeable_admission_authority
 from elspeth.web.coordination import run_diagnostics_authority as diagnostics_module
 from elspeth.web.coordination.contracts import StartPermitState
 from elspeth.web.coordination.quota_authority import QuotaExceeded, TokenUsageEntry, TokenUsageSource
-from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
-from elspeth.web.secrets.wiring_policy import EMPTY_SECRET_WIRING_POLICY
 from elspeth.web.sessions import service as service_module
 from elspeth.web.sessions._persist_payload import AuditMessageDraft
-from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
     chat_messages_table,
     quota_policies_table,
@@ -45,18 +42,16 @@ from elspeth.web.sessions.models import (
     token_usage_ledger_table,
 )
 from elspeth.web.sessions.protocol import CompositionStateData, RunDiagnosticsAuditAuthority, RunDiagnosticsAuditDraft
-from elspeth.web.sessions.schema import initialize_session_schema
-from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
+from tests.fixtures.quota_service import _quota_service
 from tests.helpers.auto_title import RecordingTitleService, call_auto_title
-from tests.helpers.fenced_session import CONTAINER_TOKENS_PER_DAY, IDENTITY_TOKENS_PER_DAY, seed_token_policies
+from tests.helpers.fenced_session import CONTAINER_TOKENS_PER_DAY, IDENTITY_TOKENS_PER_DAY
 from tests.unit.web.conftest import _make_session as _make_session_row
 from tests.unit.web.coordination.test_durable_run_admission import _admission
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 DAY = datetime(2026, 9, 13, tzinfo=UTC)
-_REQUIRED = ChargeableAdmissionPolicy(identity_token_quota_configured=True, secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash)
 
 
 def _call(
@@ -457,25 +452,6 @@ async def test_record_token_usage_refuses_run_spend_under_compose_authority(harn
 
 
 # ── R14's audit seam ──────────────────────────────────────────────────────
-
-
-def _quota_service(tmp_path: Path, **recorder: Any) -> tuple[Engine, SQLiteLocalSessionOperationAuthority, SessionServiceImpl]:
-    engine = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
-    initialize_session_schema(engine)
-    with engine.begin() as conn:
-        ensure_test_identity(conn, identity_id="alice")
-        grant_test_pipeline_user(conn, identity_id="alice")
-        seed_token_policies(conn, identity_id="alice")
-    authority = SQLiteLocalSessionOperationAuthority(engine)
-    service = SessionServiceImpl(
-        engine,
-        telemetry=build_sessions_telemetry(),
-        log=structlog.get_logger("test"),
-        session_operation_authority=authority,
-        chargeable_admission_policy=_REQUIRED,
-        **recorder,
-    )
-    return engine, authority, service
 
 
 def _spend(engine: Engine, *, session_id: str, tokens: int) -> None:

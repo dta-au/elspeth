@@ -28,6 +28,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectPlan,
     SinkEffectReconcileKind,
     SinkEffectReconcileResult,
+    SinkEffectResponseLostCause,
     SinkEffectState,
 )
 from elspeth.core.landscape._helpers import now
@@ -139,6 +140,35 @@ def _attempt_id(request: SinkEffectAttemptRequest, *, ordinal: int) -> str:
             "schema": "sink-effect-attempt-v1",
         }
     )
+
+
+# The exact refusal type names a RESULT_REFUSED attempt may record: the two
+# refusal types the executor catches and canonical JSON's own ValueError
+# subclasses (rfc8785). A closed set, never free text, because unlike the
+# evidence this field is not credential-scanned.
+RESULT_REFUSAL_TYPE_NAMES: Final[frozenset[str]] = frozenset(
+    {"ValueError", "LandscapeRecordError", "CanonicalizationError", "IntegerDomainError", "FloatDomainError"}
+)
+
+
+def response_lost_evidence(cause: SinkEffectResponseLostCause, refusal_type: str | None) -> dict[str, str]:
+    """The evidence a ``response_lost`` attempt records, for its row and its call.
+
+    UNRECORDED is exactly the payload every earlier release wrote, so existing
+    rows and their hashes keep their meaning. RESULT_REFUSED names only the
+    refusing exception's type, from ``RESULT_REFUSAL_TYPE_NAMES``: its
+    message can quote plugin-supplied keys, and the refused result itself is
+    not recorded.
+    """
+    if type(cause) is not SinkEffectResponseLostCause:
+        raise TypeError("cause must be SinkEffectResponseLostCause")
+    if cause is SinkEffectResponseLostCause.UNRECORDED:
+        if refusal_type is not None:
+            raise ValueError("an unrecorded response-lost attempt has no refusal type")
+        return {"classification": "response_lost"}
+    if type(refusal_type) is not str or refusal_type not in RESULT_REFUSAL_TYPE_NAMES:
+        raise ValueError("a refused result requires one of the closed refusal type names")
+    return {"cause": cause.value, "classification": "response_lost", "refusal_type": refusal_type}
 
 
 class SinkEffectLifecycle:
@@ -688,6 +718,8 @@ class SinkEffectLifecycle:
             effect = self._lock_effect(conn, optimistic.effect_id, include_stream=True, coordination_token=coordination_token)
             operation = self._lock_operation(conn, optimistic.effect_id)
             attempt = self._lock_attempt(conn, result.attempt_id)
+            if result.member_scoped != (attempt.member_ordinal is not None):
+                raise LandscapeRecordError("attempt result scope disagrees with locked attempt")
             if attempt.state == SinkEffectAttemptState.RETURNED.value:
                 if (
                     attempt.evidence_json == evidence_json
@@ -700,7 +732,9 @@ class SinkEffectLifecycle:
                 raise LandscapeRecordError(f"attempt cannot return from state {attempt.state!r}")
             if effect.generation != attempt.generation:
                 raise LandscapeRecordError("attempt result has stale generation")
-            decode_sink_effect_returned_result(SinkEffectAttemptAction(attempt.action), evidence_json)
+            returned = decode_sink_effect_returned_result(SinkEffectAttemptAction(attempt.action), evidence_json)
+            if attempt.member_ordinal is None and (type(returned) is SinkEffectCommitResult or type(returned) is SinkEffectReconcileResult):
+                self._require_partition_within_members(conn, optimistic.effect_id, returned)
             timestamp = now()
             conn.execute(
                 sink_effect_attempts_table.update()
@@ -730,6 +764,26 @@ class SinkEffectLifecycle:
                 select(sink_effect_attempts_table).where(sink_effect_attempts_table.c.attempt_id == result.attempt_id)
             ).one()
             return self._attempt_loader.load(winner)
+
+    @staticmethod
+    def _require_partition_within_members(
+        conn: Connection,
+        effect_id: str,
+        returned: SinkEffectCommitResult | SinkEffectReconcileResult,
+    ) -> None:
+        """Refuse an effect-level partition naming anything but distinct durable members.
+
+        The attempt constructor already refused it against the coordinator's
+        members; reaching here means the coordinator stated the wrong members.
+        """
+        if returned.accepted_ordinals is None or returned.diverted_ordinals is None:
+            return
+        claimed = (*returned.accepted_ordinals, *returned.diverted_ordinals)
+        durable = set(
+            conn.execute(select(sink_effect_members_table.c.ordinal).where(sink_effect_members_table.c.effect_id == effect_id)).scalars()
+        )
+        if len(set(claimed)) != len(claimed) or not durable.issuperset(claimed):
+            raise LandscapeRecordError("effect-level attempt result partition names ordinals outside the effect's durable members")
 
     def complete_member_result(
         self,
@@ -885,11 +939,13 @@ class SinkEffectLifecycle:
         *,
         recovery_lease: SinkEffectLease | None = None,
         coordination_token: CoordinationToken,
+        cause: SinkEffectResponseLostCause = SinkEffectResponseLostCause.UNRECORDED,
+        refusal_type: str | None = None,
     ) -> SinkEffectAttempt:
         _require_hash(attempt_id, "attempt_id")
         if recovery_lease is not None and type(recovery_lease) is not SinkEffectLease:
             raise TypeError("recovery_lease must be exact SinkEffectLease or None")
-        evidence = {"classification": "response_lost"}
+        evidence = response_lost_evidence(cause, refusal_type)
         evidence_json = canonical_json(evidence)
         evidence_hash = sha256(evidence_json.encode("utf-8")).hexdigest()
         with fenced_leader_transaction(
@@ -1086,8 +1142,10 @@ class SinkEffectLifecycle:
 
 
 __all__ = [
+    "RESULT_REFUSAL_TYPE_NAMES",
     "SinkEffectAttemptRequest",
     "SinkEffectAttemptResult",
     "SinkEffectLease",
     "SinkEffectLifecycle",
+    "response_lost_evidence",
 ]

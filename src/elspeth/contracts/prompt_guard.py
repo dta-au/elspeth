@@ -309,10 +309,13 @@ class PromptGuardCallResult:
     """The admitted decision from one physical request."""
 
     decision: PromptGuardDecision
+    retryable: bool = False
 
     def __post_init__(self) -> None:
-        if type(self.decision) is not PromptGuardDecision:
+        if type(self.decision) is not PromptGuardDecision or type(self.retryable) is not bool:
             raise AuditIntegrityError("Prompt guard call result requires an owned decision")
+        if self.retryable and (self.decision.disposition != "unavailable" or self.decision.reason not in ("service_error", "timeout")):
+            raise AuditIntegrityError("Only a transport or service failure permits retry")
 
 
 class PromptGuardRequestUnavailable(Exception):
@@ -342,6 +345,11 @@ class PromptGuardClient(ABC):
     @abstractmethod
     def timeout_seconds(self) -> float:
         """Bound for a complete invocation, not each individual segment."""
+
+    @property
+    def pack_characters(self) -> int:
+        """Maximum characters in one packed document."""
+        return PROMPT_GUARD_MAX_TEXT_CHARACTERS
 
     @abstractmethod
     def plan_calls(self, request: PromptGuardRequest) -> PromptGuardCallPlan:

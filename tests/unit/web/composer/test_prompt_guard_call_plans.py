@@ -385,6 +385,10 @@ class _ClosingClient(_CountingClient):
             raise AuditIntegrityError("Physical call integrity")
         if self.result == "cancelled":
             raise asyncio.CancelledError()
+        if self.result == "blocked":
+            return PromptGuardCallResult(PromptGuardDecision("blocked", "policy_blocked"))
+        if self.result == "invalid_response":
+            return PromptGuardCallResult(PromptGuardDecision("unavailable", "invalid_response"))
         return PromptGuardCallResult(PromptGuardDecision("allow", "clean"))
 
 
@@ -423,6 +427,21 @@ async def test_unavailable_close_returns_its_decision_after_clean_calls() -> Non
     client = _ClosingClient(result="allow", close_failure=failure)
     decision = await inspect_prompt_guard_request(client, _request("Prompt", ("Document",)))
     assert decision == failure.decision
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        ("blocked", PromptGuardDecision("blocked", "policy_blocked")),
+        ("invalid_response", PromptGuardDecision("unavailable", "invalid_response")),
+    ],
+)
+async def test_completed_blocked_or_invalid_decision_outranks_an_unavailable_close(result: str, expected: PromptGuardDecision) -> None:
+    client = _ClosingClient(result=result, close_failure=PromptGuardRequestUnavailable(PromptGuardDecision("unavailable", "service_error")))
+    decision = await inspect_prompt_guard_request(client, _request("Prompt", ("Document",)))
+    assert decision == expected
+    assert client.calls == 1
 
 
 @pytest.mark.asyncio

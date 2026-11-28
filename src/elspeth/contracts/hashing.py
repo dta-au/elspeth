@@ -105,11 +105,15 @@ def _parse_canonical_integer_literal(literal: str) -> int | float:
     # Beyond the safe range only a double can have produced this literal:
     # RFC 8785 writes an integral double below 1e21 in integer notation
     # (1e17 -> 100000000000000000), and the encoder refuses such ints.
-    # The literal is that double's shortest round-trip form, so float() of
-    # it is exactly the value that was encoded.
+    # The literal must be exactly that double's canonical form; this is
+    # checked, so float() of an accepted literal is exactly the value that
+    # was encoded, and a literal that is not a double's canonical form is
+    # refused rather than rounded.
     double = float(literal)
     if not math.isfinite(double):
         raise json.JSONDecodeError("non-finite JSON number", literal, 0)
+    if canonical_json(double) != literal:
+        raise json.JSONDecodeError("JSON integer literal is not the canonical form of a double", literal, 0)
     return double
 
 
