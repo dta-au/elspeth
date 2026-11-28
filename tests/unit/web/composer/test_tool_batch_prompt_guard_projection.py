@@ -266,9 +266,8 @@ async def _produce_feedback(
     assert [check["disposition"] for check in checks] == (["allow"] * (len(checks) - 1) + ["blocked"])
     for request in current.azure_requests:
         assert_prompt_guard_wire_payload(request, user_prompt=_USER)
-    # The user prompt is inspected once per guard role in the session, then reused.
-    prompt_calls = [request for request in current.azure_requests if request["userPrompt"]]
-    assert prompt_calls == [{"userPrompt": _USER, "documents": []}] * len({check["role"] for check in checks})
+    # The prompt travels with the documents, so no call carries the prompt alone.
+    assert current.azure_requests and all(request["documents"] for request in current.azure_requests)
     documents = "\n".join(document for request in current.azure_requests for document in request["documents"])
     assert needle in documents
     assert len(current.histories) == len(current.dispatches) == 1

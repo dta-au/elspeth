@@ -450,14 +450,12 @@ def _assert_guard_row(harness: _Harness, row: Any) -> None:
     assert check["operation_epoch"] == harness.compose_context.fence.operation_epoch
     assert (check["role"], check["adapter"], check["mode"]) == ("advisor", "azure_prompt_shields", "required")
     assert (check["disposition"], check["reason"]) == ("allow", "clean")
-    # First check in the session: the user prompt and the documents are
-    # inspected in separate calls, so no document verdict depends on a prompt.
-    assert len(harness.guard_requests) == 2
-    prompt_request, document_request = harness.guard_requests
-    assert prompt_request.role == "advisor" and prompt_request.user_prompt == _CURRENT_REQUEST and prompt_request.documents == ()
-    assert document_request.role == "advisor" and document_request.user_prompt == "" and document_request.documents
+    # The check sends document units with the current request prompt.
+    assert len(harness.guard_requests) == 1
+    (document_request,) = harness.guard_requests
+    assert document_request.role == "advisor" and document_request.user_prompt == _CURRENT_REQUEST and document_request.documents
     assert check["policy_fingerprint"] == harness.guard_policy_fingerprint
-    assert check["request_hash"] == prompt_request.request_hash == document_request.request_hash
+    assert check["request_hash"] == document_request.request_hash
     assert check["units_reused"] == 0 and check["units_scanned"] > 1
     assert harness.guard_http_requests
     for payload in harness.guard_http_requests:

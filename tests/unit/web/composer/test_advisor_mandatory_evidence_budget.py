@@ -366,11 +366,14 @@ async def test_sql_quota_refusal_keeps_retry_reservation_without_second_sdk_call
     state = _empty_state()
     shield_bodies = []
     sdk_calls = []
+    # The number of model calls made before each guard call tells the two checks apart.
+    sdk_calls_before_shield = []
 
     def inspect(sent: httpx.Request) -> httpx.Response:
         body = json.loads(sent.content)
         assert_prompt_guard_wire_payload(body, user_prompt=request)
         shield_bodies.append(body)
+        sdk_calls_before_shield.append(len(sdk_calls))
         return httpx.Response(
             200,
             json={
@@ -467,10 +470,13 @@ async def test_sql_quota_refusal_keeps_retry_reservation_without_second_sdk_call
             )
         assert caught.value.decision.refusal_reason is AdmissionRefusalReason.QUOTA_EXCEEDED
         assert budget.reserved_calls == 2 and budget.validated_cost == Decimal("0.01") and budget.cost_known
-        # First check: prompt call and document call; the retry's check sends
-        # only its new documents because the prompt was allowed in this session.
+        # The first check sends its new text in one call. The retry's check
+        # sends its new feedback, then a window call with earlier allowed text.
+        # Every call carries the user prompt with documents.
         assert len(sdk_calls) == len(recorder.llm_calls) == 1 and len(shield_bodies) == 3
-        assert [body["userPrompt"] for body in shield_bodies] == [request, "", ""]
+        assert sdk_calls_before_shield == [0, 1, 1]
+        assert [body["userPrompt"] for body in shield_bodies] == [request] * 3
+        assert all(len(body["documents"]) == 1 for body in shield_bodies)
         assert recorder.llm_calls[0].provider_cost == 0.01
         assert len(refusals) == 1 and refusals[0].usage == 40 and refusals[0].cap == 1
         with engine.connect() as connection:
