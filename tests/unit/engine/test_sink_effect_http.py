@@ -43,6 +43,7 @@ from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import sink_effects_table
 from elspeth.core.security.web import SSRFSafeRequest
+from elspeth.engine.executors import sink_effects as sink_effects_module
 from elspeth.engine.executors.sink_effects import SinkEffectCoordinator
 from elspeth.engine.orchestrator.preflight import (
     SinkEffectCapabilityError,
@@ -317,6 +318,43 @@ def test_callback_failure_revokes_capability_and_marks_durable_attempt_response_
         with pytest.raises(FrameworkBugError, match="authority was revoked"):
             post.post_json(SinkEffectHTTPPostRequest({"retained": True}))
         assert post.sends == 1
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize(("action", "result_type"), [("reconcile", SinkEffectReconcileResult), ("commit", SinkEffectCommitResult)])
+def test_member_result_construction_failure_marks_attempt_response_lost(monkeypatch: pytest.MonkeyPatch, action, result_type):
+    encode_returned_result = sink_effects_module.encode_sink_effect_returned_result
+
+    def fail_after_return(result):
+        if type(result) is result_type:
+            raise RuntimeError("injected member result construction failure")
+        return encode_returned_result(result)
+
+    db = make_landscape_db()
+    try:
+        recorder = make_factory(db)
+        run_id, sink_id, members = _pipeline_members(recorder, 1)
+        http_factory = _AttemptFactory(recorder)
+        monkeypatch.setattr(sink_effects_module, "encode_sink_effect_returned_result", fail_after_return, raising=True)
+
+        with pytest.raises(RuntimeError, match="injected member result construction failure"):
+            SinkEffectCoordinator(
+                factory=recorder,
+                worker_id="worker-a",
+                coordination_token=leader_token_for(db, run_id),
+                http_post_factory=http_factory,
+                http_environment=SinkEffectHTTPEnvironment(lambda event: None),
+            ).execute(_execution_request(run_id, sink_id, members), _HTTPMemberSink())
+
+        matching = [
+            attempt.state.value
+            for attempt in recorder.execution.sink_effects.get_attempts_for_run(run_id)
+            if attempt.action.value == action
+        ]
+        assert matching == ["response_lost"]
+        assert len(http_factory.posts) == (1 if action == "reconcile" else 2)
+        assert http_factory.posts[-1].sends == 1
     finally:
         db.close()
 

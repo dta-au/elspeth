@@ -1003,20 +1003,18 @@ class SinkEffectCoordinator:
             attempt_ctx, revoke = self._member_attempt_context(ctx, heartbeat, coordination_token=coordination_token)
             result = sink.reconcile_member_effect(plan, member, effect_input, attempt_ctx)
             heartbeat.refresh_and_check(coordination_token=coordination_token)
+            attempt_result = SinkEffectAttemptResult(
+                attempt_id=attempt.attempt_id,
+                evidence=encode_sink_effect_returned_result(result),
+                latency_ms=(time.monotonic() - started) * 1_000,
+            )
         except BaseException:
             self._effects.mark_response_lost(attempt.attempt_id, coordination_token=coordination_token)
             raise
         finally:
             if revoke is not None:
                 revoke()
-        self._effects.record_attempt_result(
-            SinkEffectAttemptResult(
-                attempt_id=attempt.attempt_id,
-                evidence=encode_sink_effect_returned_result(result),
-                latency_ms=(time.monotonic() - started) * 1_000,
-            ),
-            coordination_token=coordination_token,
-        )
+        self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
         return result, self._attempt_by_id(plan.effect_id, attempt.attempt_id)
 
     def _commit_member(
@@ -1052,20 +1050,18 @@ class SinkEffectCoordinator:
             result = sink.commit_member_effect(plan, member, effect_input, attempt_ctx)
             self._fault(SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN)
             heartbeat.refresh_and_check(coordination_token=coordination_token)
+            attempt_result = SinkEffectAttemptResult(
+                attempt_id=attempt.attempt_id,
+                evidence=encode_sink_effect_returned_result(result),
+                latency_ms=(time.monotonic() - started) * 1_000,
+            )
         except BaseException:
             self._effects.mark_response_lost(attempt.attempt_id, coordination_token=coordination_token)
             raise
         finally:
             if revoke is not None:
                 revoke()
-        self._effects.record_attempt_result(
-            SinkEffectAttemptResult(
-                attempt_id=attempt.attempt_id,
-                evidence=encode_sink_effect_returned_result(result),
-                latency_ms=(time.monotonic() - started) * 1_000,
-            ),
-            coordination_token=coordination_token,
-        )
+        self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
         return result, self._attempt_by_id(plan.effect_id, attempt.attempt_id)
 
     def _attempt_by_id(self, effect_id: str, attempt_id: str) -> SinkEffectAttempt:
@@ -1484,17 +1480,15 @@ class SinkEffectCoordinator:
                 started = time.monotonic()
                 try:
                     inspection = sink.inspect_effect(inspection_request, ctx)
-                except BaseException:
-                    self._effects.mark_response_lost(inspection_attempt.attempt_id, coordination_token=coordination_token)
-                    raise
-                self._effects.record_attempt_result(
-                    SinkEffectAttemptResult(
+                    attempt_result = SinkEffectAttemptResult(
                         attempt_id=inspection_attempt.attempt_id,
                         evidence=encode_sink_effect_returned_result(inspection),
                         latency_ms=(time.monotonic() - started) * 1_000,
-                    ),
-                    coordination_token=coordination_token,
-                )
+                    )
+                except BaseException:
+                    self._effects.mark_response_lost(inspection_attempt.attempt_id, coordination_token=coordination_token)
+                    raise
+                self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
             self._fault(SinkEffectExecutionSeam.AFTER_INSPECTION)
             heartbeat.refresh_and_check(coordination_token=coordination_token)
             prepare_request = SinkEffectPrepareRequest(
@@ -1646,17 +1640,15 @@ class SinkEffectCoordinator:
         try:
             result = sink.reconcile_effect(plan, ctx)
             heartbeat.refresh_and_check(coordination_token=coordination_token)
-        except BaseException:
-            self._effects.mark_response_lost(attempt.attempt_id, coordination_token=coordination_token)
-            raise
-        self._effects.record_attempt_result(
-            SinkEffectAttemptResult(
+            attempt_result = SinkEffectAttemptResult(
                 attempt_id=attempt.attempt_id,
                 evidence=encode_sink_effect_returned_result(result),
                 latency_ms=(time.monotonic() - started) * 1_000,
-            ),
-            coordination_token=coordination_token,
-        )
+            )
+        except BaseException:
+            self._effects.mark_response_lost(attempt.attempt_id, coordination_token=coordination_token)
+            raise
+        self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
         return result, attempt.attempt_id
 
     def _commit(
@@ -1689,17 +1681,15 @@ class SinkEffectCoordinator:
             result = sink.commit_effect(plan, ctx)
             self._fault(SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN)
             heartbeat.refresh_and_check(coordination_token=coordination_token)
-        except BaseException:
-            self._effects.mark_response_lost(attempt.attempt_id, coordination_token=coordination_token)
-            raise
-        self._effects.record_attempt_result(
-            SinkEffectAttemptResult(
+            attempt_result = SinkEffectAttemptResult(
                 attempt_id=attempt.attempt_id,
                 evidence=encode_sink_effect_returned_result(result),
                 latency_ms=(time.monotonic() - started) * 1_000,
-            ),
-            coordination_token=coordination_token,
-        )
+            )
+        except BaseException:
+            self._effects.mark_response_lost(attempt.attempt_id, coordination_token=coordination_token)
+            raise
+        self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
         return result, attempt.attempt_id
 
     @staticmethod
