@@ -84,16 +84,17 @@ logger = logging.getLogger(__name__)
 _LANDSCAPE_CLOCK_RESOLUTION_SECONDS = 1.0
 
 # The exception types that refuse a returned provider result's content, and
-# only those: the evidence bound, credential scan and ordinal partition in
-# contracts/sink_effects.py raise ValueError (canonical JSON's own refusals
-# are ValueError subclasses), and the precomputed-reconcile check below
-# raises LandscapeRecordError. TypeError is deliberately absent: on this path
+# only those. That content carries the external system's answer to the
+# sink's call, so it is Tier 3 data: the evidence bound, credential scan and
+# ordinal partition in contracts/sink_effects.py refuse it with ValueError
+# (canonical JSON's own refusals are ValueError subclasses), and the
+# precomputed-reconcile check below with LandscapeRecordError. A refusal of
+# that data is RESULT_REFUSED. TypeError is deliberately absent: on this path
 # it is raised for values the executor itself supplies, and the encoder's one
 # TypeError means a sink plugin returned an object outside the closed result
-# union. Both are ELSPETH defects (a bug in the executor or in our plugin),
-# not refusals of an answer's content, so like any exception outside this
-# tuple they keep the unrecorded classification, which asserts nothing, and
-# re-raise.
+# union. Both are ELSPETH bugs in our own code (the executor or the plugin),
+# not refusals of data, so like any exception outside this tuple they keep
+# the unrecorded classification, which asserts nothing, and re-raise.
 _RETURNED_RESULT_REFUSALS = (ValueError, LandscapeRecordError)
 # The exact refusal types whose own name is recorded. Any other subclass
 # (one a plugin could define and name) records the refusal base it was caught
@@ -1799,11 +1800,12 @@ class SinkEffectCoordinator:
 
         Runs only after the call returned (and, at the sites that have them,
         its fault seam and the lease heartbeat; the inspect site has neither),
-        so the provider's answer is held here: a refusal of that answer (one
-        of ``_RETURNED_RESULT_REFUSALS``) is recorded as RESULT_REFUSED with
-        its closed type name from ``_refusal_type_name``. Anything else (an
-        ELSPETH defect, including a plugin contract break, which is a bug in
-        our plugin, or an interrupt) keeps the plain unrecorded
+        so the provider's answer is held here. A refusal of that answer's
+        content, the external system's Tier 3 data (one of
+        ``_RETURNED_RESULT_REFUSALS``), is recorded as RESULT_REFUSED with its
+        closed type name from ``_refusal_type_name``. Anything else (an
+        ELSPETH bug, including a plugin contract break, which is a bug in our
+        plugin's code, or an interrupt) keeps the plain unrecorded
         classification, which asserts nothing, and re-raises.
         """
         try:
