@@ -120,9 +120,9 @@ def _documents(bodies: list[dict[str, Any]]) -> list[str]:
 
 
 def _assert_calls(bodies: list[dict[str, Any]], prompt: str, units: tuple[str, ...]) -> None:
-    """Calls keep the limits, send the prompt once in the first call, and carry each unit whole in one document, in order."""
+    """Calls keep the limits, carry the check prompt, and preserve whole units in order."""
     assert bodies
-    assert [body["userPrompt"] for body in bodies] == ([prompt] if prompt else []) + [""] * (len(bodies) - bool(prompt))
+    assert all(body["userPrompt"] == prompt for body in bodies)
     for body in bodies:
         assert len(body["documents"]) <= 5
         assert sum(len(document) for document in body["documents"]) <= 10_000
@@ -168,8 +168,10 @@ def test_core_calls_cover_whole_units_with_limits_and_reuse(
         new_text = _unit(len(texts), 64, "ß", line_width)
         allowed = await _send(mount, owner, (*parts, PromptGuardContentPart(new_text)), prompt)
         second = [json.loads(body) for body in recorded]
-        # Units allowed by the first check are not sent again: one call carries exactly the new unit.
-        assert [(body["userPrompt"], body["documents"]) for body in second] == [("", [_labelled((*texts, new_text))[-1]])]
+        assert len(second) == 2
+        assert second[0] == {"userPrompt": prompt, "documents": [_labelled((*texts, new_text))[-1]]}
+        assert all(body["userPrompt"] == prompt for body in second)
+        assert sum(len(document) for document in second[1]["documents"]) <= 10_000
         assert allowed
 
     with guard_sessions() as owner:

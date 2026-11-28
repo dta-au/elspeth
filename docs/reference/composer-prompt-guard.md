@@ -25,7 +25,7 @@ Each guard object has exactly these fields:
 | `adapter` | `azure_prompt_shields`; may be omitted because it is the only 0.8.9 adapter |
 | `endpoint` | HTTPS resource origin, such as `https://example-resource.cognitiveservices.azure.com`; no path, userinfo, query or fragment |
 | `subscription_key` | Required subscription credential, injected from the deployment's secret store |
-| `timeout_seconds` | Positive number, at most 60 seconds; defaults to 10 seconds. One deadline covers the whole check: the user prompt call and the documents call together, with every Azure batch inside them |
+| `timeout_seconds` | Positive number, at most 60 seconds; defaults to 10 seconds. One deadline covers every Azure batch and any eligible retry in the check |
 
 For example, the object shape is:
 
@@ -76,53 +76,67 @@ invalid Unicode is refused, including in debug mode. These are explicit coverage
 limits, not clean verdicts. See
 [Azure input limits](https://learn.microsoft.com/en-us/azure/ai-services/content-safety/region-availability).
 
-The user prompt is inspected in its own call with no documents, and documents
-are inspected in calls with an empty user prompt, so a document's verdict never
-depends on the prompt sent beside it. Larger inputs require more sequential
-Azure batches. One deadline covers the whole check, not each call: the user
-prompt call and the documents call run one after the other inside the configured
-timeout, which defaults to 10 seconds and permits at most 60 seconds. The
-documents are still sent when the prompt is refused. Request preparation and
-required audit settlement are outside that inspection interval. All batches must
-pass within it; a large supported input can still time out and refuse dispatch.
+Each call carrying new document units or the selected recent window also carries
+the check prompt. A prompt-only call is sent when the request has no new units
+and no window, and its exact prompt has not been allowed. A check is sent only when its
+planned calls carry every document exactly once and every call carries the
+check prompt; any other plan is refused as unsupported input and admits
+nothing. Larger inputs require more sequential Azure batches. One deadline
+covers every batch and eligible retry;
+it defaults to 10 seconds and permits at most 60 seconds. A blocked call stops
+later batches. Request preparation and required audit settlement are outside
+that interval. All batches must pass within it; a large supported input can
+time out and refuse dispatch.
 Inspection can incur Azure work even if later model admission refuses. Both
 configured and unconfigured policy fingerprints bind the numerical input limits.
 Historical audits retain their original policy and request hashes.
 
 ### Reuse of earlier allows within a session
 
-Within one session, a unit of text that the same configured service already
-allowed is not sent again. A unit is the user prompt or one document unit before
-packing (a message's remaining evidence, one content part, one tool-argument part
-or one provider-thinking part). Reuse is keyed on the session, the mount's policy
-fingerprint, the guard mode, the guard role (composer or advisor), the slot
-(user prompt or document) and the SHA-256 of the exact text the detector reads.
-The positional label (`Message N, content part M:`) is sent but is not part of
-the key, so a unit that only moved position is not re-sent. Any changed byte,
-another session, a policy change, another mode, role or slot is inspected again.
-Identical units within one check are sent once.
+Each new document unit is sent with the prompt of the check in which it enters.
+A unit is a message's remaining evidence, a content part, a tool argument part
+or a provider thinking part. Already allowed units in the current request form a
+window of up to 10,000 characters, selected from the end as whole units and sent
+in request order with the current prompt. A window call is reused only when its
+prompt and inspected text digests match an allowed call. A check with no new
+units and no window sends the prompt alone unless that exact prompt is allowed.
 
-Only a complete allow is reused, and only after its audit record has been
-written. A block, any unavailable result, a timeout, a cancellation, a partial
-set of batches or a failed audit write leaves nothing reusable. Every local
-check (credential screening, size and Unicode support, the request hash) still
-covers the complete request. The record of allowed units holds digests only,
-lives in the web process that made the check, is bounded (least recently used
-units are dropped first) and is lost on restart; a dropped unit is simply
-inspected again. A check with nothing new makes no Azure call.
+Reuse is scoped to session, policy fingerprint, mode and role. Entries contain
+digests only, expire 24 hours after admission and can leave the bounded process
+cache sooner. A completed allow is admitted after its audit settles. Completed
+allows from a check ending in timeout, service error or cancellation can also be
+admitted after audit. A call that is blocked or returns an invalid response
+decides the check: its audit records that decision and the check admits nothing,
+even when closing the request then fails or the check deadline passes. The
+stored record names the call result that ended the check, even if closing the
+connection then failed. A cancellation that arrives while the request closes
+cancels the caller, and the audit records the completed decision. A failed
+audit write admits nothing. The complete request passes local validation.
 
-Each check's audit (`schema_version` 2) states `units_scanned`, the distinct
-units in the Azure calls the check started (a timeout during the user prompt
-call counts only the prompt; a refusal or timeout can end the client's batching
-of the documents before every batch is sent), and `units_reused`, the distinct units
-admitted from an earlier allow in the same session under the same policy. A
-check with `units_scanned: 0` made no service call. Version 1 records, written
-before reuse existed, have neither field and always inspected the whole request.
+Version 2 audit records contain `units_scanned` and `units_reused`. Version 3
+records keep those fields and add `calls_planned`, `calls_sent`, `calls_reused`,
+`calls_retried`, `window_units` and `window_characters`. ELSPETH does not
+rewrite stored audit records, and nothing in ELSPETH interprets their version.
+A version 2 record has `units_scanned` and `units_reused` and none of the call
+or window counts. In version 3, `units_scanned` counts the new document units in
+the calls the check started; `units_reused` counts the request's document units
+already allowed for this session, policy, mode and role, including those sent
+again in the window; the user prompt is not counted as a unit. `window_units`
+and `window_characters` count the window text the check sent, and are zero when
+the window call was reused. `calls_planned` counts the calls the check planned,
+`calls_sent` the planned calls it started, `calls_reused` the planned calls
+skipped because the prompt, and for a window call the same inspected text in
+the same order, were already allowed, and `calls_retried` the retries of
+started calls. `calls_sent + calls_reused` is at most `calls_planned`, and
+equal to it when every planned call ran or was reused. A call that stops the
+check, or a transport that fails to open, leaves the remaining planned calls
+unsent. No audit field contains inspected text.
 
 A detected attack blocks the protected model request. A missing/malformed
 verdict, document-analysis count mismatch, HTTP/network error, timeout or
 response exceeding 65,536 bytes makes the guard unavailable and also refuses
-dispatch. The client does not follow redirects, retry, rewrite content or fall
+dispatch. A transport error, HTTP 429 or HTTP 5xx permits one retry inside the
+check deadline. The client does not follow redirects, rewrite content or fall
 back to a local detector. A separate authoring audit records the decision;
 raw input, provider error bodies and credentials are excluded from that audit.
 

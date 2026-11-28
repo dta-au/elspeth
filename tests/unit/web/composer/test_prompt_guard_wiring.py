@@ -353,8 +353,8 @@ async def test_real_advisor_format_retry_gets_its_own_guard_and_preserves_prior_
     assert len(checks) == 2 and len(sdk_calls) == 1
     assert {request.role for request in client.requests} == {"advisor"}
     assert checks[0][0].request_hash != checks[1][0].request_hash
-    # The retry's user prompt was allowed by the first check: only new documents go.
-    assert [request.user_prompt for request in checks[1]] == [""]
+    # The retry's check sends its documents with the user prompt.
+    assert [request.user_prompt for request in checks[1]] == ["Compare columns."]
     assert len(caught.value.llm_calls) == len(recorder.llm_calls) == 1
     with engine.connect() as connection:
         assert len(connection.execute(select(quota_provider_attempts_table)).all()) == 1
@@ -554,8 +554,8 @@ async def test_guard_refusal_has_no_model_audit_or_provider_retry(invocation, mo
 
 
 @pytest.mark.asyncio
-async def test_adapter_timeout_ends_the_whole_check_before_the_documents_request(invocation):
-    # An adapter's own TimeoutError ends the whole check as a timeout: the documents request is never sent.
+async def test_adapter_timeout_ends_the_whole_check_without_another_request(invocation):
+    # A TimeoutError raised by the adapter itself ends the whole check as a timeout; a timeout result marked retryable is retried once.
     engine, _service, owner, coordinator = invocation
 
     class TimingOutClient(_Client):
@@ -574,7 +574,10 @@ async def test_adapter_timeout_ends_the_whole_check_before_the_documents_request
             user_prompt="Compare columns.",
             trusted_message_indexes=frozenset(),
         )
-    assert [request.documents for request in client.requests] == [()]
+    # One call carries the prompt with the document; the raised error ends the check with no retry.
+    assert [(request.user_prompt, request.documents) for request in client.requests] == [
+        ("Compare columns.", ('{"content":"Graph evidence","role":"tool"}',))
+    ]
     with engine.connect() as connection:
         rows = connection.execute(select(chat_messages_table)).all()
     check = rows[0].tool_calls[0]["check"]

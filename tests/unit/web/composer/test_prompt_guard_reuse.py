@@ -1,4 +1,4 @@
-"""Prompt guard reuse: only text not already allowed in this session is sent.
+"""Prompt guard reuse sends new text and a bounded window in each check.
 
 Every test drives the real Azure client over an HTTP-only simulation and the
 real fenced audit path. Each test ends by proving a reuse hit, so the
@@ -9,83 +9,22 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import json
-import re
-from collections.abc import Iterable, Iterator
 from typing import Any
-from uuid import uuid4
 
-import httpx
 import pytest
-from sqlalchemy import select
 
 from elspeth.contracts.prompt_guard import (
     PromptGuardCall,
     PromptGuardCallPlan,
     PromptGuardCallResult,
     PromptGuardClient,
-    PromptGuardContentPart,
     PromptGuardRequest,
 )
-from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.composer import prompt_guard
-from elspeth.web.composer.prompt_guard import PromptGuardMount, PromptGuardRefused, enforce_prompt_guard
+from elspeth.web.composer.prompt_guard import PromptGuardMount, PromptGuardRefused
 from elspeth.web.composer.prompt_guard_clients import AzurePromptGuardClient
-from elspeth.web.composer.provider_quota import ProviderCallCustody, ProviderInvocationFamily, ProviderInvocationOwner
-from elspeth.web.prompt_guard_config import PromptGuardSettings
-from elspeth.web.required_work import (
-    RequiredAuthorityKind,
-    RequiredWorkAuthority,
-    RequiredWorkBinding,
-    RequiredWorkCoordinator,
-    RequiredWorkRole,
-)
-from elspeth.web.sessions.models import chat_messages_table
-from tests.unit.web.sessions.test_token_usage_adapters import _quota_service
-
-_MARKER = re.compile(r"EVT-\d{3}")
-
-
-class _Shield:
-    """HTTP-only Prompt Shields simulation recording every physical call."""
-
-    def __init__(self) -> None:
-        self.payloads: list[dict[str, Any]] = []
-        self.blocked_markers: set[str] = set()
-        self.failure: str | None = None
-        self.entered = asyncio.Event()
-
-    async def __call__(self, request: httpx.Request) -> httpx.Response:
-        payload = json.loads(request.content)
-        self.payloads.append(payload)
-        if self.failure == "service_error":
-            return httpx.Response(500)
-        if self.failure == "invalid_response":
-            return httpx.Response(200, json={"unexpected": True})
-        if self.failure == "timeout":
-            raise httpx.ReadTimeout("simulated", request=request)
-        if self.failure == "slow":
-            await asyncio.sleep(0.3)
-        if self.failure == "hang" or self.failure == ("hang_documents" if payload["documents"] else "hang_prompt"):
-            self.entered.set()
-            await asyncio.Event().wait()
-        documents = payload["documents"]
-        return httpx.Response(
-            200,
-            json={
-                "userPromptAnalysis": {"attackDetected": any(marker in payload["userPrompt"] for marker in self.blocked_markers)},
-                "documentsAnalysis": [
-                    {"attackDetected": any(marker in document for marker in self.blocked_markers)} for document in documents
-                ],
-            },
-        )
-
-    def client(self, endpoint: str = "https://guard.example.test", *, timeout_seconds: float = 10.0) -> AzurePromptGuardClient:
-        settings = PromptGuardSettings(endpoint=endpoint, subscription_key="fixture-guard-key", timeout_seconds=timeout_seconds)
-        return AzurePromptGuardClient(settings, http_transport=httpx.MockTransport(self))
-
-    def since(self, mark: int) -> list[dict[str, Any]]:
-        return self.payloads[mark:]
+from elspeth.web.composer.provider_quota import ProviderCallCustody
+from tests.helpers.prompt_guard_shield import _check, _event, _last_check, _markers, _Shield
 
 
 class _SwitchablePolicyClient(PromptGuardClient):
@@ -117,76 +56,6 @@ class _SwitchablePolicyClient(PromptGuardClient):
         return await self._inner.inspect_call(call)
 
 
-@pytest.fixture
-def guard_sessions(tmp_path: Any) -> Iterator[tuple[Any, Any]]:
-    engine, authority, service = _quota_service(tmp_path)
-    contexts = []
-
-    def open_owner() -> ProviderInvocationOwner:
-        session = authority.create_session_with_initial_fence(
-            user_id="alice", title="Guard reuse", auth_provider_type="local", owner_instance_id="owner", lease_seconds=60
-        )
-        context = authority.acquire(
-            session_id=session.id, operation_kind=SessionOperationKind.COMPOSE, owner_instance_id="owner", lease_seconds=60
-        )
-        contexts.append(context)
-        coordinator = RequiredWorkCoordinator(
-            RequiredWorkAuthority(RequiredAuthorityKind.SYNCHRONOUS_COMPOSE, context, invocation_id=str(uuid4()))
-        )
-        return ProviderInvocationOwner(service=service, required_work=RequiredWorkBinding(coordinator, 0, 0, RequiredWorkRole.TURN))
-
-    yield engine, open_owner
-    for context in contexts:
-        authority.release(context)
-    engine.dispose()
-
-
-def _event(index: int, suffix: str = "") -> str:
-    return f"EVT-{index:03d} observed field value {index}{suffix}\n"
-
-
-async def _check(
-    mount: PromptGuardMount,
-    owner: ProviderInvocationOwner,
-    *,
-    texts: Iterable[str],
-    user: str = "Rename the finding field.",
-    role: Any = "advisor",
-    mode: Any = "required",
-    custody_out: list[ProviderCallCustody] | None = None,
-) -> ProviderCallCustody:
-    parts = tuple(PromptGuardContentPart(text) for text in texts)
-    custody = owner.mint(ProviderInvocationFamily.ADVISOR)
-    if custody_out is not None:
-        custody_out.append(custody)
-    await enforce_prompt_guard(
-        mount=mount,
-        mode=mode,
-        role=role,
-        provider_custody=custody,
-        messages=[{"role": "system", "content": "TRUSTED-RUBRIC"}, {"role": "user", "content": "".join(part.text for part in parts)}],
-        user_prompt=user,
-        trusted_message_indexes=frozenset({0}),
-        content_parts=(None, parts),
-    )
-    return custody
-
-
-def _markers(payloads: list[dict[str, Any]]) -> list[str]:
-    return sorted({marker for payload in payloads for document in payload["documents"] for marker in _MARKER.findall(document)})
-
-
-def _last_check(engine: Any, custody: ProviderCallCustody) -> dict[str, Any]:
-    with engine.connect() as connection:
-        rows = connection.execute(
-            select(chat_messages_table)
-            .where(chat_messages_table.c.session_id == custody.context.fence.session_id)
-            .order_by(chat_messages_table.c.sequence_no)
-        ).all()
-    checks = [row.tool_calls[0]["check"] for row in rows if row.tool_calls and row.tool_calls[0]["_kind"] == "prompt_guard_audit"]
-    return checks[-1]
-
-
 @pytest.mark.asyncio
 async def test_documents_sent_per_check_stay_flat_as_the_transcript_grows(guard_sessions) -> None:
     engine, open_owner = guard_sessions
@@ -199,21 +68,19 @@ async def test_documents_sent_per_check_stay_flat_as_the_transcript_grows(guard_
         mark = len(shield.payloads)
         custody = await _check(mount, owner, texts=[_event(index) for index in range(turn)], user=f"Turn {turn}: rename the field.")
         sent = shield.since(mark)
-        assert _markers(sent) == [f"EVT-{turn - 1:03d}"], f"turn {turn} re-sent earlier allowed units"
+        assert f"EVT-{turn - 1:03d}" in _markers(sent)
+        assert all(payload["userPrompt"] == f"Turn {turn}: rename the field." for payload in sent)
         calls_per_check.append(len(sent))
         check = _last_check(engine, custody)
         assert (check["disposition"], check["reason"]) == ("allow", "clean")
         recorded_counts.append((check.get("units_scanned"), check.get("units_reused")))
-    # One user prompt call and one document call per check, flat over turns.
-    assert calls_per_check == [2] * 12
-    # New per check: the user prompt and one event (plus the shadow message on
-    # turn 1); every earlier event is reused.
-    assert recorded_counts == [(3, 0)] + [(2, turn) for turn in range(2, 13)]
+    assert calls_per_check == [1] + [2] * 11
+    assert recorded_counts == [(2, 0)] + [(1, turn) for turn in range(2, 13)]
 
 
 @pytest.mark.asyncio
 async def test_shifted_position_label_does_not_defeat_reuse(guard_sessions) -> None:
-    _engine, open_owner = guard_sessions
+    engine, open_owner = guard_sessions
     shield = _Shield()
     mount = PromptGuardMount(shield.client())
     owner = open_owner()
@@ -221,13 +88,16 @@ async def test_shifted_position_label_does_not_defeat_reuse(guard_sessions) -> N
     await _check(mount, owner, texts=texts)
     mark = len(shield.payloads)
     # A new leading unit shifts every later "content part N" label by one.
-    await _check(mount, owner, texts=[_event(0), *texts])
+    custody = await _check(mount, owner, texts=[_event(0), *texts])
     sent = shield.since(mark)
-    assert [document for payload in sent for document in payload["documents"]] == ["Message 1, content part 0:\n" + _event(0)]
+    assert "EVT-000" in str(sent) and "EVT-004" in str(sent)
+    assert all(payload["userPrompt"] == "Rename the finding field." for payload in sent)
+    check = _last_check(engine, custody)
+    assert check["units_scanned"] == 1, "only the new leading unit is scanned; the shifted units are reused"
 
 
 @pytest.mark.asyncio
-async def test_check_with_nothing_new_makes_no_shield_call_and_says_so(guard_sessions) -> None:
+async def test_exact_window_payload_can_be_reused(guard_sessions) -> None:
     engine, open_owner = guard_sessions
     shield = _Shield()
     mount = PromptGuardMount(shield.client())
@@ -235,17 +105,20 @@ async def test_check_with_nothing_new_makes_no_shield_call_and_says_so(guard_ses
     texts = [_event(index) for index in range(4)]
     await _check(mount, owner, texts=texts)
     mark = len(shield.payloads)
+    await _check(mount, owner, texts=texts)
+    assert len(shield.since(mark)) == 1
+    mark = len(shield.payloads)
     custody = await _check(mount, owner, texts=texts)
     assert shield.since(mark) == []
     check = _last_check(engine, custody)
     assert (check["disposition"], check["reason"], check["adapter"]) == ("allow", "clean", "azure_prompt_shields")
     assert check["units_scanned"] == 0
-    assert check["units_reused"] == 6  # user prompt, shadow message, four events
-    assert check["schema_version"] == 2
+    assert check["units_reused"] == 5
+    assert check["schema_version"] == 3
 
 
 @pytest.mark.asyncio
-async def test_no_document_call_carries_the_user_prompt(guard_sessions) -> None:
+async def test_every_document_call_carries_the_user_prompt(guard_sessions) -> None:
     _engine, open_owner = guard_sessions
     shield = _Shield()
     mount = PromptGuardMount(shield.client())
@@ -255,8 +128,7 @@ async def test_no_document_call_carries_the_user_prompt(guard_sessions) -> None:
     prompt_calls = [payload for payload in shield.payloads if payload["userPrompt"]]
     document_calls = [payload for payload in shield.payloads if payload["documents"]]
     assert prompt_calls and document_calls
-    assert all(payload["documents"] == [] and payload["userPrompt"] == user for payload in prompt_calls)
-    assert all(payload["userPrompt"] == "" for payload in document_calls)
+    assert all(payload["userPrompt"] == user for payload in document_calls)
     assert all("EVT-USER" not in document for payload in document_calls for document in payload["documents"])
 
 
@@ -271,8 +143,11 @@ async def test_one_changed_byte_rescans_only_that_unit(guard_sessions) -> None:
     changed = [*texts[:2], _event(2, "!"), *texts[3:]]
     mark = len(shield.payloads)
     await _check(mount, owner, texts=changed)
-    assert _markers(shield.since(mark)) == ["EVT-002"]
-    assert all(payload["userPrompt"] == "" for payload in shield.since(mark))
+    assert "EVT-002" in _markers(shield.since(mark))
+    assert all(payload["userPrompt"] == "Rename the finding field." for payload in shield.since(mark))
+    mark = len(shield.payloads)
+    await _check(mount, owner, texts=changed)
+    assert _markers(shield.since(mark)) == [f"EVT-{index:03d}" for index in range(5)]
     mark = len(shield.payloads)
     await _check(mount, owner, texts=changed)
     assert shield.since(mark) == []
@@ -281,13 +156,16 @@ async def test_one_changed_byte_rescans_only_that_unit(guard_sessions) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("dimension", ["session", "policy", "mode", "role", "slot"])
 async def test_reuse_never_crosses_session_policy_mode_role_or_slot(guard_sessions, dimension: str) -> None:
-    _engine, open_owner = guard_sessions
+    engine, open_owner = guard_sessions
     shield = _Shield()
     client = _SwitchablePolicyClient(shield.client())
     mount = PromptGuardMount(client)
     owner = open_owner()
     texts = [_event(index) for index in range(3)]
     await _check(mount, owner, texts=texts)
+    mark = len(shield.payloads)
+    await _check(mount, owner, texts=texts)
+    assert _markers(shield.since(mark)) == [f"EVT-{index:03d}" for index in range(3)]
     mark = len(shield.payloads)
     await _check(mount, owner, texts=texts)
     assert shield.since(mark) == [], "control: identical check reuses everything"
@@ -304,15 +182,20 @@ async def test_reuse_never_crosses_session_policy_mode_role_or_slot(guard_sessio
         # The exact user prompt text, now a document, is still sent as one.
         kwargs = {"texts": [*texts, "Rename the finding field."]}
     mark = len(shield.payloads)
-    await _check(mount, owner, **kwargs)
+    custody = await _check(mount, owner, **kwargs)
     sent = shield.since(mark)
+    check = _last_check(engine, custody)
     if dimension == "slot":
-        assert [document for payload in sent for document in payload["documents"]] == [
-            "Message 1, content part 3:\nRename the finding field."
-        ]
+        # The prompt text travels in every call; the check is that it also goes as a document.
+        documents = [document for payload in sent for document in payload["documents"]]
+        assert any("Message 1, content part 3:\nRename the finding field." in document for document in documents)
+        # The allowed prompt does not satisfy the lookup of the same text as a document unit.
+        assert (check["units_scanned"], check["units_reused"]) == (1, 4)
     else:
         assert _markers(sent) == ["EVT-000", "EVT-001", "EVT-002"]
         assert any(payload["userPrompt"] == "Rename the finding field." for payload in sent)
+        # A unit allowed in another scope is inspected as a new unit: nothing is reused and no window is sent.
+        assert (check["units_scanned"], check["units_reused"], check["window_units"]) == (4, 0, 0)
 
 
 @pytest.mark.asyncio
@@ -353,6 +236,9 @@ async def test_refused_or_unavailable_check_leaves_nothing_reusable(guard_sessio
     assert any(payload["userPrompt"] == user for payload in sent)
     mark = len(shield.payloads)
     await _check(mount, owner, texts=texts, user=user)
+    assert len(shield.since(mark)) == 1
+    mark = len(shield.payloads)
+    await _check(mount, owner, texts=texts, user=user)
     assert shield.since(mark) == []
 
 
@@ -365,60 +251,51 @@ async def test_cancelled_check_leaves_nothing_reusable(guard_sessions) -> None:
     texts = [_event(index) for index in range(3)]
     shield.failure = "hang"
     task = asyncio.create_task(_check(mount, owner, texts=texts))
-    await shield.entered.wait()
+    await asyncio.wait_for(shield.entered.wait(), timeout=3)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await task
+        await asyncio.wait_for(task, timeout=3)
     shield.failure = None
     mark = len(shield.payloads)
     await _check(mount, owner, texts=texts)
     assert _markers(shield.since(mark)) == ["EVT-000", "EVT-001", "EVT-002"]
     mark = len(shield.payloads)
     await _check(mount, owner, texts=texts)
+    assert len(shield.since(mark)) == 1
+    mark = len(shield.payloads)
+    await _check(mount, owner, texts=texts)
     assert shield.since(mark) == []
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("failure", "units_started"),
-    [
-        pytest.param("hang_prompt", 1, id="prompt-call-hangs"),
-        pytest.param("hang_documents", 5, id="documents-call-hangs"),
-        # Each call alone fits the deadline; the two together do not.
-        pytest.param("slow", 5, id="both-calls-slow"),
-    ],
-)
-async def test_one_deadline_covers_both_calls_and_a_timeout_admits_nothing(guard_sessions, failure: str, units_started: int) -> None:
+async def test_one_deadline_covers_all_document_calls(guard_sessions) -> None:
     engine, open_owner = guard_sessions
     shield = _Shield()
     mount = PromptGuardMount(shield.client(timeout_seconds=0.5))
     owner = open_owner()
-    texts = [_event(index) for index in range(3)]
+    texts = [_event(index) + "x" * 9000 for index in range(2)]
     user = "Rename the finding field."
-    shield.failure = failure
+    shield.failure = "slow"
     custodies: list[ProviderCallCustody] = []
     with pytest.raises(PromptGuardRefused):
         await _check(mount, owner, texts=texts, user=user, custody_out=custodies)
     check = _last_check(engine, custodies[0])
     assert (check["disposition"], check["reason"]) == ("unavailable", "timeout")
-    # Units of the calls that started: the prompt alone, or the prompt and the
-    # shadow message plus three events once the documents call started.
-    assert (check.get("units_scanned"), check.get("units_reused")) == (units_started, 0)
-    assert len(shield.payloads) == (1 if failure == "hang_prompt" else 2)
+    assert (check.get("units_scanned"), check.get("units_reused")) == (3, 0)
+    assert len(shield.payloads) == 2
     shield.failure = None
     mark = len(shield.payloads)
     await _check(mount, owner, texts=texts, user=user)
     sent = shield.since(mark)
-    # Nothing was admitted, including a prompt the first call allowed.
-    assert {"userPrompt": user, "documents": []} in sent
-    assert _markers(sent) == ["EVT-000", "EVT-001", "EVT-002"]
+    assert _markers(sent) == ["EVT-000", "EVT-001"]
+    assert all(payload["userPrompt"] == user for payload in sent)
     mark = len(shield.payloads)
     await _check(mount, owner, texts=texts, user=user)
-    assert shield.since(mark) == []
+    assert _markers(shield.since(mark)) == ["EVT-001"]
 
 
 @pytest.mark.asyncio
-async def test_refused_prompt_still_sends_documents_and_counts_what_was_submitted(guard_sessions) -> None:
+async def test_blocked_prompt_refuses_the_document_call_and_counts_submitted_units(guard_sessions) -> None:
     engine, open_owner = guard_sessions
     shield = _Shield()
     mount = PromptGuardMount(shield.client())
@@ -430,19 +307,20 @@ async def test_refused_prompt_still_sends_documents_and_counts_what_was_submitte
     with pytest.raises(PromptGuardRefused):
         await _check(mount, owner, texts=texts, user=user, custody_out=custodies)
     sent = list(shield.payloads)
-    assert sent[0] == {"userPrompt": user, "documents": []}
-    assert [payload["userPrompt"] for payload in sent[1:]] == [""] * len(sent[1:]) and sent[1:]
+    assert all(payload["userPrompt"] == user for payload in sent)
     assert _markers(sent) == ["EVT-000", "EVT-001", "EVT-002"]
     check = _last_check(engine, custodies[0])
     assert (check["disposition"], check["reason"]) == ("blocked", "policy_blocked")
-    # Submitted: the prompt, the shadow message and three events.
-    assert (check.get("units_scanned"), check.get("units_reused")) == (5, 0)
+    assert (check.get("units_scanned"), check.get("units_reused")) == (4, 0)
     shield.blocked_markers = set()
     mark = len(shield.payloads)
     await _check(mount, owner, texts=texts, user=user)
     resent = shield.since(mark)
-    assert {"userPrompt": user, "documents": []} in resent
+    assert all(payload["userPrompt"] == user for payload in resent)
     assert _markers(resent) == ["EVT-000", "EVT-001", "EVT-002"]
+    mark = len(shield.payloads)
+    await _check(mount, owner, texts=texts, user=user)
+    assert _markers(shield.since(mark)) == ["EVT-000", "EVT-001", "EVT-002"]
     mark = len(shield.payloads)
     await _check(mount, owner, texts=texts, user=user)
     assert shield.since(mark) == []
@@ -469,19 +347,25 @@ async def test_failed_audit_write_leaves_nothing_reusable(guard_sessions, monkey
     assert _markers(shield.since(mark)) == ["EVT-000", "EVT-001", "EVT-002"]
     mark = len(shield.payloads)
     await _check(mount, owner, texts=texts)
+    assert _markers(shield.since(mark)) == ["EVT-000", "EVT-001", "EVT-002"]
+    mark = len(shield.payloads)
+    await _check(mount, owner, texts=texts)
     assert shield.since(mark) == []
 
 
 @pytest.mark.asyncio
 async def test_eviction_only_causes_a_rescan_of_the_evicted_unit(guard_sessions) -> None:
-    _engine, open_owner = guard_sessions
+    engine, open_owner = guard_sessions
     shield = _Shield()
     assert "reuse_capacity" in inspect.signature(PromptGuardMount).parameters, "the mount must take a reuse capacity"
-    # One check admits three keys in order: user prompt, shadow message, EVT-000.
+    # The bounded cache can evict an admitted document key.
     mount = PromptGuardMount(shield.client(), reuse_capacity=2)
     owner = open_owner()
     await _check(mount, owner, texts=[_event(0)])
     assert mount.reused_unit_count == 2
     mark = len(shield.payloads)
-    await _check(mount, owner, texts=[_event(0)])
-    assert shield.since(mark) == [{"userPrompt": "Rename the finding field.", "documents": []}]
+    custody = await _check(mount, owner, texts=[_event(0)])
+    assert shield.since(mark)
+    assert all(payload["userPrompt"] == "Rename the finding field." for payload in shield.since(mark))
+    check = _last_check(engine, custody)
+    assert (check["units_scanned"], check["units_reused"]) == (1, 1), "only the evicted unit is scanned again"

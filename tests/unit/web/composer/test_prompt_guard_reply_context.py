@@ -152,7 +152,8 @@ async def test_reply_quotes_exact_wire_and_preserves_guard_coverage(authority, m
     assert "REGISTERED_ASSISTANT_REFERENCE" not in documents
     for request in inspected:
         assert_prompt_guard_wire_payload(request, user_prompt=_USER)
-    assert [request for request in inspected if request["userPrompt"]] == [{"userPrompt": _USER, "documents": []}]
+    # The prompt travels with the documents, so no call carries the prompt alone.
+    assert inspected and all(request["userPrompt"] == _USER and request["documents"] for request in inspected)
     assert [check["disposition"] for check in _checks(engine)] == ["allow"]
     coordinator.assert_completed()
 
@@ -304,7 +305,8 @@ async def test_actual_planner_quote_dense_intent_reaches_azure_decoded(tmp_path,
     assert len(completion.requests) == 1
     for request in inspected:
         assert_prompt_guard_wire_payload(request, user_prompt=intent)
-    assert [request for request in inspected if request["userPrompt"]] == [{"userPrompt": intent, "documents": []}]
+    # The prompt travels with the documents, so no call carries the prompt alone.
+    assert inspected and all(request["userPrompt"] == intent and request["documents"] for request in inspected)
     assert intent in "\n".join(document for request in inspected for document in request["documents"])
 
 
