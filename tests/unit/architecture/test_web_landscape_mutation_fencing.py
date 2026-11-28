@@ -17398,6 +17398,9 @@ def _acquire_run_leadership_on(self, conn: Connection, *, run_id: str, worker_id
     prior_worker: str | None = seat.leader_worker_id
     expires = database_now + timedelta(seconds=window_seconds)
     run_status = conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == run_id)).scalar_one_or_none()
+    if entry_point == 'abandon' and run_status != RunStatus.RUNNING.value:
+        from elspeth.core.checkpoint.recovery import NonResumableRunError
+        raise NonResumableRunError(run_id, f'run is no longer running (status {run_status!r})', cause=ResumeRefusalCause.RUN_NOT_RUNNING)
     if run_status in _IMMUTABLE_SUCCESS_RUN_STATUSES:
         status_enum = RunStatus(run_status)
         raise AuditIntegrityError(f"Cannot acquire run leadership: cannot transition run {run_id} from {status_enum.name} ({status_enum.value!r}) to 'running'. Successful terminal runs are immutable. FAILED/INTERRUPTED runs can be resumed via seat takeover.")
