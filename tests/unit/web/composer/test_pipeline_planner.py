@@ -1646,6 +1646,78 @@ async def test_planner_call_snapshot_keeps_a_tool_schema_double_beyond_2_53(
 
 
 @pytest.mark.asyncio
+async def test_planner_http_request_body_sends_a_tool_schema_double_beyond_2_53_as_a_double(
+    tmp_path: Path,
+    tool_context: ToolContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The request body LiteLLM writes to the HTTP transport carries the bound in double notation."""
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.main import acompletion as sdk_acompletion  # LiteLLM's own function, not the patched package attribute
+
+    import elspeth.web.composer.pipeline_planner as planner_module
+
+    real_definitions = planner_module.planner_tool_definitions
+
+    def definitions_with_large_bound(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        tools = deepcopy(real_definitions(*args, **kwargs))
+        for tool in tools:
+            if tool["function"]["name"] == "list_models":
+                tool["function"]["parameters"]["properties"]["limit"]["maximum"] = float(2**60)
+        return tools
+
+    monkeypatch.setattr(planner_module, "planner_tool_definitions", definitions_with_large_bound)
+    bodies: list[bytes] = []
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        bodies.append(request.content)
+        return httpx.Response(
+            200,
+            json={
+                "id": "msg-wire",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-20250514",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1},
+            },
+        )
+
+    scripted = _ScriptedCompletion(_response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})))
+    async with httpx.AsyncClient(transport=httpx.MockTransport(serve)) as http_client:
+        handler = AsyncHTTPHandler()
+        handler.client = http_client
+
+        class _WireCompletion(_ScriptedCompletion):
+            # The planner's kwargs go through LiteLLM's real request build to the
+            # mock transport; the planner then receives the scripted reply.
+            async def __call__(self, **kwargs: Any) -> _Response | ModelResponse:
+                await sdk_acompletion(**kwargs, client=handler)
+                return await scripted(**kwargs)
+
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=_WireCompletion(),
+            model_overrides={
+                "model_identifier": "anthropic/claude-sonnet-4-20250514",
+                "seed": None,
+                "api_base": "http://provider.mock.invalid",
+                "api_key": "placeholder",
+            },
+        )
+
+    (body,) = bodies
+    double_on_wire = b'"maximum":' + json.dumps(float(2**60)).encode()
+    integer_on_wire = b'"maximum":' + canonical_json(float(2**60)).encode()
+    assert body.count(double_on_wire) == 1
+    assert integer_on_wire not in body
+    (list_models,) = [tool for tool in json.loads(body)["tools"] if tool["name"] == "list_models"]
+    assert double_on_wire in json.dumps(list_models, separators=(",", ":")).encode()
+
+
+@pytest.mark.asyncio
 async def test_physical_sdk_mutation_cannot_change_planner_owned_inputs(
     tmp_path: Path,
     tool_context: ToolContext,

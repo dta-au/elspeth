@@ -73,8 +73,11 @@ def test_dispatch_binding_rehashes_large_canonical_double() -> None:
     bound = _bind_executor_content_hash(invocation, executor_content_hash="f" * 64)
 
     assert bound.result_canonical is not None
-    assert canonical_json_loads(bound.result_canonical)["threshold"] == value
+    decoded = canonical_json_loads(bound.result_canonical)
+    assert decoded["threshold"] == value
     assert hashlib.sha256(bound.result_canonical.encode()).hexdigest() == bound.result_hash
+    assert decoded["pipeline_content_hash"] == "f" * 64
+    assert decoded["pipeline_content_hash_schema"] == "composer.pipeline-dispatch-result.v1"
 
 
 def _make_planner_attempt(ordinal: int, planner_call_ordinal: int) -> ComposerPlannerAttempt:
