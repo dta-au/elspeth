@@ -252,7 +252,7 @@ def _stale_attempt_request() -> SinkEffectAttemptRequest:
 
 
 def _stale_attempt_result() -> SinkEffectAttemptResult:
-    return SinkEffectAttemptResult(attempt_id=_STALE_ATTEMPT_ID, evidence={}, latency_ms=1.0)
+    return SinkEffectAttemptResult(attempt_id=_STALE_ATTEMPT_ID, evidence={}, latency_ms=1.0, member_scoped=False)
 
 
 def _stale_commit_result() -> SinkEffectCommitResult:

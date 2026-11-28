@@ -130,7 +130,17 @@ def _attempt(factory, effect, lease, *, action=SinkEffectAttemptAction.COMMIT, m
 
 def _return(factory, effect, attempt, result, *, latency=1.0):
     return factory.execution.sink_effects.record_attempt_result(
-        SinkEffectAttemptResult(attempt_id=attempt.attempt_id, evidence=encode_sink_effect_returned_result(result), latency_ms=latency),
+        SinkEffectAttemptResult(
+            attempt_id=attempt.attempt_id,
+            evidence=encode_sink_effect_returned_result(result),
+            latency_ms=latency,
+            member_scoped=attempt.member_ordinal is not None,
+            effect_member_ordinals=(
+                None
+                if attempt.member_ordinal is not None
+                else frozenset(member.ordinal for member in factory.execution.sink_effects.get_members(effect.effect_id))
+            ),
+        ),
         coordination_token=leader_coordination_token(factory, effect.run_id),
     )
 
@@ -169,7 +179,9 @@ def test_absent_attempt_refuses_without_mutation(db_factory, method):
     before = _durable_state(db)
     with pytest.raises(LandscapeRecordError, match="does not exist"):
         if method == "record":
-            repo.record_attempt_result(SinkEffectAttemptResult(attempt_id="e" * 64, evidence={}, latency_ms=1.0), coordination_token=token)
+            repo.record_attempt_result(
+                SinkEffectAttemptResult(attempt_id="e" * 64, evidence={}, latency_ms=1.0, member_scoped=False), coordination_token=token
+            )
         elif method == "complete":
             repo.complete_member_result("e" * 64, _commit_result(), lease=lease, coordination_token=token)
         else:
