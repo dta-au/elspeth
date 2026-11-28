@@ -317,7 +317,7 @@ def test_a_failed_heartbeat_after_the_call_stays_unrecorded(monkeypatch: pytest.
 
 
 class _PluginNamedRefusal(ValueError):
-    """A ValueError subclass with a name ELSPETH does not own."""
+    """A ValueError subclass whose name is outside the closed set."""
 
 
 class _PluginNamedRecordRefusal(LandscapeRecordError):
