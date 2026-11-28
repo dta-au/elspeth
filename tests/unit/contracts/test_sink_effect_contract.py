@@ -724,7 +724,36 @@ def _unsigned_manifest_binding_and_descriptor() -> tuple[_AuditExportReaderBindi
 
 def test_verify_signed_manifest_bytes_rejects_non_dict_json() -> None:
     """Direct trust-boundary characterization for ``_verify_signed_manifest_bytes``."""
-    binding, descriptor = _unsigned_manifest_binding_and_descriptor()
+    binding = _AuditExportReaderBinding(
+        snapshot_id="1" * 64,
+        source_run_id="source-run-1",
+        registry_key_hash="2" * 64,
+        manifest_hash="3" * 64,
+        snapshot_hash="4" * 64,
+        export_format=AuditExportFormat.JSON,
+        signing_mode=AuditExportSigningMode.UNSIGNED,
+        signer_key_id="UNSIGNED",
+        record_count=1,
+        total_bytes=10,
+        serialization_version="audit-export-v3",
+        exported_at="2026-07-16T01:02:03.456789Z",
+        source_completed_at="2026-07-16T01:02:03.456789Z",
+        source_status="completed",
+        last_chunk_seal_hash="7" * 64,
+        snapshot_seal_hash="8" * 64,
+    )
+    descriptor = AuditExportSignedManifestInput(
+        content_ref=f"sha256:{'9' * 64}",
+        content_hash="9" * 64,
+        size_bytes=2,
+        manifest_schema="elspeth.audit-export-manifest.v2",
+        derivation_version="audit-export-derivation-v1",
+        signature_algorithm=AuditExportSigningMode.UNSIGNED,
+        signature_key_id="UNSIGNED",
+        record_chain_algorithm="sha256_concat_record_sha256_v1",
+        final_hash="6" * 64,
+        signature=None,
+    )
 
     with pytest.raises(ValueError, match="exact canonical JSON bytes"):
         _verify_signed_manifest_bytes(b"[]", binding, descriptor, 1)

@@ -188,6 +188,15 @@ def test_a_double_beyond_the_safe_integer_range_round_trips_exactly(
     assert decode_sink_effect_returned_result(action, encoded) == stored
 
 
+def test_an_integer_literal_that_is_not_a_doubles_canonical_form_is_refused() -> None:
+    # 9007199254740993 rounds to 2**53, whose canonical form is 9007199254740992,
+    # so canonical_json never wrote this literal and it must not be read as a double.
+    text = '{"evidence":{"n":9007199254740993},"mode":"inspected","reference":"output.csv","schema":"sink-effect-inspection-result-v1"}'
+
+    with pytest.raises(LandscapeRecordError, match="invalid result JSON"):
+        decode_sink_effect_returned_result(SinkEffectAttemptAction.INSPECT, text)
+
+
 def test_a_safe_integer_still_decodes_as_an_int() -> None:
     stored = SinkEffectCommitResult(
         descriptor=_DESCRIPTOR,
