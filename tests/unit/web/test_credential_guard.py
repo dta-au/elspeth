@@ -3,15 +3,11 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
-from contextlib import contextmanager
-from typing import Any, cast
-from uuid import UUID, uuid4
+from typing import Any
 
 import pytest
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
-from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web import credential_scan
 from elspeth.web.composer import advisor_context, provider_gateway
 from elspeth.web.composer.audit import BufferingRecorder
@@ -28,55 +24,14 @@ from elspeth.web.credential_guard import (
     require_no_credential_material_in_state,
     require_no_credential_material_in_tool_wire,
 )
-from elspeth.web.required_work import (
-    RequiredAuthorityKind,
-    RequiredWorkAuthority,
-    RequiredWorkBinding,
-    RequiredWorkCoordinator,
-    RequiredWorkRole,
-)
 from elspeth.web.sessions.routes.workflow.approvals import ApprovalDecisionBody, ApprovalRequestBody
 from elspeth.web.sessions.routes.workflow.library import CurateLibraryEntryRequest, PublishLibraryEntryRequest
 from elspeth.web.sessions.routes.workflow.reviews import AttestBody, RequestReviewBody
-from elspeth.web.sessions.service import SessionServiceImpl
-from tests.helpers.session_fences import ensure_session_fence
-from tests.unit.web.composer._helpers import _composer_service_with_session, _make_llm_response, _make_settings, _mock_catalog
+from tests.fixtures import provider_custody as provider_custody_fixtures
+from tests.unit.web.composer._helpers import _make_llm_response, _make_settings
 
-
-@contextmanager
-def _fenced_provider_owner() -> Iterator[tuple[ComposerServiceImpl, ProviderInvocationOwner, RequiredWorkCoordinator]]:
-    """A composer and a provider owner on its own fenced session, with real required-work accounting."""
-    composer, session_id = _composer_service_with_session(catalog=_mock_catalog(), settings=_make_settings())
-    assert composer._sessions_service is not None
-    sessions = cast(SessionServiceImpl, composer._sessions_service)
-    assert ensure_session_fence(sessions._engine, session_id, owner_instance_id="credential-guard-test")
-    authority = sessions.session_operation_authority
-    context = authority.acquire(
-        session_id=UUID(session_id),
-        operation_kind=SessionOperationKind.COMPOSE,
-        owner_instance_id="credential-guard-test",
-        lease_seconds=60,
-    )
-    coordinator = RequiredWorkCoordinator(
-        RequiredWorkAuthority(RequiredAuthorityKind.SYNCHRONOUS_COMPOSE, context, invocation_id=str(uuid4()))
-    )
-    binding = RequiredWorkBinding(coordinator, 0, 0, RequiredWorkRole.TURN)
-    try:
-        yield composer, ProviderInvocationOwner(service=sessions, required_work=binding), coordinator
-        coordinator.assert_completed()
-    finally:
-        authority.release(context)
-        sessions._engine.dispose()
-
-
-@pytest.fixture
-def provider_custody() -> Iterator[ProviderCallCustody]:
-    """Reach credential admission with real fenced custody and no SDK dispatch."""
-    with _fenced_provider_owner() as (_composer, owner, _coordinator):
-        custody = owner.mint(ProviderInvocationFamily.PRIMARY)
-        yield custody
-        assert custody.attempt is None
-        assert custody.call is None
+provider_custody = provider_custody_fixtures.provider_custody
+_fenced_provider_owner = provider_custody_fixtures._fenced_provider_owner
 
 
 def _field_mapper_node(mapping: dict[str, str]) -> dict[str, Any]:
