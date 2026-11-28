@@ -661,6 +661,16 @@ def test_member_scoped_attempt_refuses_effect_member_ordinals() -> None:
         )
 
 
+def test_member_scoped_attempt_bounds_its_ordinal_lists() -> None:
+    # Only an effect-level record exempts its top-level ordinals from the bound.
+    envelope = {"accepted_ordinals": list(range(13_000)), "diverted_ordinals": [], "evidence": {}}
+    without_ordinals = {key: value for key, value in envelope.items() if key not in {"accepted_ordinals", "diverted_ordinals"}}
+    assert len(canonical_json(without_ordinals).encode("utf-8")) < 64 * 1024 < len(canonical_json(envelope).encode("utf-8"))
+
+    with pytest.raises(ValueError, match="member-scoped evidence canonical JSON exceeds"):
+        SinkEffectAttemptResult(attempt_id="a" * 64, evidence=envelope, latency_ms=1.0, member_scoped=True)
+
+
 def test_effect_level_attempt_encodes_the_full_envelope_at_construction() -> None:
     # The stated members admit 2**53, so only the full-envelope canonical
     # encoding can refuse it; the filtered byte bound never sees the ordinals.
@@ -724,36 +734,7 @@ def _unsigned_manifest_binding_and_descriptor() -> tuple[_AuditExportReaderBindi
 
 def test_verify_signed_manifest_bytes_rejects_non_dict_json() -> None:
     """Direct trust-boundary characterization for ``_verify_signed_manifest_bytes``."""
-    binding = _AuditExportReaderBinding(
-        snapshot_id="1" * 64,
-        source_run_id="source-run-1",
-        registry_key_hash="2" * 64,
-        manifest_hash="3" * 64,
-        snapshot_hash="4" * 64,
-        export_format=AuditExportFormat.JSON,
-        signing_mode=AuditExportSigningMode.UNSIGNED,
-        signer_key_id="UNSIGNED",
-        record_count=1,
-        total_bytes=10,
-        serialization_version="audit-export-v3",
-        exported_at="2026-07-16T01:02:03.456789Z",
-        source_completed_at="2026-07-16T01:02:03.456789Z",
-        source_status="completed",
-        last_chunk_seal_hash="7" * 64,
-        snapshot_seal_hash="8" * 64,
-    )
-    descriptor = AuditExportSignedManifestInput(
-        content_ref=f"sha256:{'9' * 64}",
-        content_hash="9" * 64,
-        size_bytes=2,
-        manifest_schema="elspeth.audit-export-manifest.v2",
-        derivation_version="audit-export-derivation-v1",
-        signature_algorithm=AuditExportSigningMode.UNSIGNED,
-        signature_key_id="UNSIGNED",
-        record_chain_algorithm="sha256_concat_record_sha256_v1",
-        final_hash="6" * 64,
-        signature=None,
-    )
+    binding, descriptor = _unsigned_manifest_binding_and_descriptor()
 
     with pytest.raises(ValueError, match="exact canonical JSON bytes"):
         _verify_signed_manifest_bytes(b"[]", binding, descriptor, 1)
@@ -771,13 +752,13 @@ def test_verify_signed_manifest_bytes_refuses_a_count_written_from_a_double_beyo
         _verify_signed_manifest_bytes(content, binding, descriptor, 1)
 
 
-def test_member_lineage_holding_a_double_beyond_the_safe_integer_range_is_exact_canonical_json() -> None:
+def test_a_member_whose_lineage_holds_a_double_beyond_the_safe_integer_range_constructs() -> None:
+    # The member reads its lineage back and requires it to re-encode to the
+    # same text; constructing without raising is the check.
     lineage_json = canonical_json([{"weight": float(2**60)}])
     assert "1152921504606847000" in lineage_json
 
-    member = replace(_member(), lineage_json=lineage_json, lineage_hash=sha256(lineage_json.encode("utf-8")).hexdigest())
-
-    assert member.lineage_json == lineage_json
+    replace(_member(), lineage_json=lineage_json, lineage_hash=sha256(lineage_json.encode("utf-8")).hexdigest())
 
 
 def test_all_evidence_fields_enforce_the_64_kib_canonical_json_bound() -> None:

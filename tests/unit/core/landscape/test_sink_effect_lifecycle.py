@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from datetime import timedelta
 
@@ -13,7 +13,9 @@ from sqlalchemy.exc import IntegrityError
 from elspeth.contracts import CallType
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.sink_effects import (
+    SINK_EFFECT_COMMIT_RESULT_SCHEMA,
     SINK_EFFECT_PROTOCOL_VERSION,
+    SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V2,
     SinkEffectAttemptAction,
     SinkEffectAttemptState,
     SinkEffectCommitResult,
@@ -595,12 +597,35 @@ def test_attempt_result_refuses_scope_mismatch_without_row_change(
     assert repo.get_attempts(effect.effect_id) == before
 
 
+def _commit_result(accepted: tuple[int, ...], diverted: tuple[int, ...]) -> SinkEffectCommitResult:
+    return SinkEffectCommitResult(descriptor=_descriptor(), evidence={}, accepted_ordinals=accepted, diverted_ordinals=diverted)
+
+
+def _applied_reconcile_result(accepted: tuple[int, ...], diverted: tuple[int, ...]) -> SinkEffectReconcileResult:
+    # Carries the partition, so it is written as a v2 applied-reconcile envelope.
+    return SinkEffectReconcileResult.applied(_descriptor(), evidence={}, accepted_ordinals=accepted, diverted_ordinals=diverted)
+
+
+@pytest.mark.parametrize(
+    ("action", "build_result", "schema"),
+    [
+        pytest.param(SinkEffectAttemptAction.COMMIT, _commit_result, SINK_EFFECT_COMMIT_RESULT_SCHEMA, id="commit"),
+        pytest.param(
+            SinkEffectAttemptAction.RECONCILE, _applied_reconcile_result, SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V2, id="reconcile-v2"
+        ),
+    ],
+)
 @pytest.mark.parametrize(
     ("accepted", "diverted"),
     [pytest.param(tuple(range(20_000)), (), id="beyond-members"), pytest.param((), (1,), id="non-member-diverted")],
 )
 def test_attempt_result_refuses_partition_outside_durable_members_without_row_change(
-    db_factory: tuple[LandscapeDB, RecorderFactory], accepted: tuple[int, ...], diverted: tuple[int, ...]
+    db_factory: tuple[LandscapeDB, RecorderFactory],
+    accepted: tuple[int, ...],
+    diverted: tuple[int, ...],
+    action: SinkEffectAttemptAction,
+    build_result: Callable[[tuple[int, ...], tuple[int, ...]], SinkEffectCommitResult | SinkEffectReconcileResult],
+    schema: str,
 ) -> None:
     # The constructor checks the members the coordinator states; the durable
     # check refuses a coordinator that stated the wrong ones.
@@ -613,7 +638,7 @@ def test_attempt_result_refuses_partition_outside_durable_members_without_row_ch
             effect_id=effect.effect_id,
             member_ordinal=None,
             generation=lease.generation,
-            action=SinkEffectAttemptAction.COMMIT,
+            action=action,
             call_kind=CallType.FILESYSTEM,
             request_hash="f" * 64,
         ),
@@ -622,9 +647,8 @@ def test_attempt_result_refuses_partition_outside_durable_members_without_row_ch
     before = repo.get_attempts(effect.effect_id)
     with db.read_only_connection() as conn:
         calls_before = conn.scalar(select(func.count()).select_from(calls_table))
-    envelope = encode_sink_effect_returned_result(
-        SinkEffectCommitResult(descriptor=_descriptor(), evidence={}, accepted_ordinals=accepted, diverted_ordinals=diverted)
-    )
+    envelope = encode_sink_effect_returned_result(build_result(accepted, diverted))
+    assert envelope["schema"] == schema
     misstated_members = frozenset((*accepted, *diverted))
     with pytest.raises(LandscapeRecordError, match="outside the effect's durable members"):
         repo.record_attempt_result(

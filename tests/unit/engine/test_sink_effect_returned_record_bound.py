@@ -50,9 +50,9 @@ from tests.unit.engine.test_sink_effect_executor import (
 
 LEDGER_TABLE = "_elspeth_sink_effects"
 
-# 1,000 is below every limit. Before the change, 7,000 and 10,000 fail on the
-# returned record (about 6,700 rows); 13,000 still fails on the commit result's
-# own evidence, which this change does not touch.
+# 1,000 rows is below every limit. At 7,000 and 10,000 rows the returned
+# envelope exceeds 64 KiB only with its top-level ordinal lists included; the
+# effect-level record exempts those lists, so these effects finalize.
 _SIZES = [1_000, 7_000, 10_000]
 
 
@@ -156,9 +156,15 @@ def _nested(depth: int) -> dict[str, object]:
 @pytest.mark.parametrize(
     ("extra_metadata", "message"),
     [
-        # The database sink copies its descriptor into its own evidence, so a
-        # credential-shaped descriptor is refused there, by the evidence check.
-        pytest.param({"note": "sk-" + "a" * 24}, "evidence must be credential-free", id="credential-shaped-descriptor"),
+        # Control: the database sink copies its descriptor into its own
+        # evidence, so the evidence check refuses a credential-shaped
+        # descriptor, and did so before the record check existed. It shows the
+        # rollback, not the record check.
+        pytest.param(
+            {"note": "sk-" + "a" * 24},
+            "evidence must be credential-free",
+            id="control-evidence-check-predates-record-check",
+        ),
         # The record holds that evidence one level deeper than the evidence
         # check sees it, so only the record check refuses this one.
         pytest.param({"deep": _nested(29)}, "commit result record must be credential-free", id="record-deeper-than-evidence"),

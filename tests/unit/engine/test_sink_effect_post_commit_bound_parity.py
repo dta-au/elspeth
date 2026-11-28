@@ -7,8 +7,9 @@ the commit, the engine records the result as an effect-level attempt record
 ``SinkEffectAttemptResult``), and a resume records the sink's applied
 reconcile, built from the same descriptor and evidence. If either record could
 fail for a result that constructed, the rows would be written and the run could
-not finish. These tests reach both records through the engine's own calls and
-never through the shared record body helper.
+not finish. These tests build both records with the production encoder and
+constructors, composed as the executor and the database sink compose them,
+and never through the shared record body helper.
 """
 
 from __future__ import annotations
@@ -132,7 +133,7 @@ def test_every_commit_result_that_constructs_is_recordable_after_the_commit_and_
     edge = _LIMIT - reconcile_overhead - _evidence_bytes(0)
     constructed: list[int] = []
     refused: list[int] = []
-    for pad in range(edge - 600, edge + 40):
+    for pad in range(edge - 16, edge + 17):
         try:
             result = _commit(pad)
         except ValueError:

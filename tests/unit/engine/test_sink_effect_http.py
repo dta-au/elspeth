@@ -26,6 +26,8 @@ from elspeth.contracts.sink_effect_http import (
     SinkEffectHTTPPostResponse,
 )
 from elspeth.contracts.sink_effects import (
+    SINK_EFFECT_COMMIT_RESULT_SCHEMA,
+    SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V1,
     MemberSinkEffectCapability,
     ResolvedSinkEffectMode,
     RestrictedSinkEffectContext,
@@ -54,6 +56,7 @@ from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
 from tests.fixtures.landscape import leader_token_for, make_factory, make_landscape_db
 from tests.unit.core.landscape.test_sink_effect_reservation import _pipeline_members
 from tests.unit.engine.test_sink_effect_executor import _CumulativeObservableSink, _CumulativeTarget, _execution_request
+from tests.unit.engine.test_sink_effect_post_return_failure import refusing_attempt_record
 from tests.unit.engine.test_sink_effect_preflight import EffectCapableSink
 
 
@@ -354,6 +357,41 @@ def test_member_result_construction_failure_marks_attempt_response_lost(monkeypa
         ]
         assert matching == ["response_lost"]
         assert len(http_factory.posts) == (1 if action == "reconcile" else 2)
+        assert http_factory.posts[-1].sends == 1
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize(
+    ("action", "schema"),
+    [
+        pytest.param("reconcile", SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V1, id="member-reconcile"),
+        pytest.param("commit", SINK_EFFECT_COMMIT_RESULT_SCHEMA, id="member-commit"),
+    ],
+)
+def test_a_refused_member_attempt_record_marks_the_attempt_response_lost(monkeypatch: pytest.MonkeyPatch, action, schema):
+    """The member attempt record's own construction refuses, after the provider returned."""
+    db = make_landscape_db()
+    try:
+        recorder = make_factory(db)
+        run_id, sink_id, members = _pipeline_members(recorder, 1)
+        http_factory = _AttemptFactory(recorder)
+        monkeypatch.setattr(
+            sink_effects_module, "SinkEffectAttemptResult", refusing_attempt_record(member_scoped=True, schema=schema), raising=True
+        )
+
+        with pytest.raises(ValueError, match="injected attempt record refusal"):
+            SinkEffectCoordinator(
+                factory=recorder,
+                worker_id="worker-a",
+                coordination_token=leader_token_for(db, run_id),
+                http_post_factory=http_factory,
+                http_environment=SinkEffectHTTPEnvironment(lambda event: None),
+            ).execute(_execution_request(run_id, sink_id, members), _HTTPMemberSink())
+
+        refused = [attempt for attempt in recorder.execution.sink_effects.get_attempts_for_run(run_id) if attempt.action.value == action]
+        assert [(attempt.member_ordinal, attempt.state.value) for attempt in refused] == [(0, "response_lost")]
+        assert refused[0].evidence_json == '{"classification":"response_lost"}'
         assert http_factory.posts[-1].sends == 1
     finally:
         db.close()

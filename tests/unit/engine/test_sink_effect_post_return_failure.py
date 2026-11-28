@@ -9,10 +9,17 @@ anything fails before its result is durably recorded, the attempt must read
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import Any
 
 import pytest
 
-from elspeth.contracts.sink_effects import SinkEffectCommitResult, SinkEffectInspection, SinkEffectReconcileResult
+from elspeth.contracts.sink_effects import (
+    SINK_EFFECT_COMMIT_RESULT_SCHEMA,
+    SinkEffectAttemptResult,
+    SinkEffectCommitResult,
+    SinkEffectInspection,
+    SinkEffectReconcileResult,
+)
 from elspeth.core.landscape.execution.sink_effect_attempt_results import SinkEffectReturnedResult
 from elspeth.engine.executors import sink_effects as sink_effects_module
 from elspeth.engine.executors.sink_effects import SinkEffectCoordinator
@@ -39,7 +46,7 @@ def test_failure_after_the_provider_returned_records_the_commit_as_response_lost
         factory = make_factory(db)
         run_id, sink_id, members = _pipeline_members(factory, 1)
         target = _CumulativeTarget()
-        # raising=True: if the fix renames this step, the test fails loudly instead of passing vacuously.
+        # raising=True: the patch fails unless the executor module exposes this name, so the failure is always injected.
         monkeypatch.setattr(sink_effects_module, "encode_sink_effect_returned_result", fail_after_commit_returned, raising=True)
 
         with pytest.raises(RuntimeError, match="injected failure after the provider returned"):
@@ -97,5 +104,48 @@ def test_result_construction_failure_marks_attempt_response_lost(
             assert sink.inspect_calls == 1
         else:
             assert sink.reconcile_calls == 1
+    finally:
+        db.close()
+
+
+def refusing_attempt_record(*, member_scoped: bool, schema: str) -> Any:
+    """``SinkEffectAttemptResult``, refusing to construct the one record named by scope and envelope schema."""
+    real_attempt_result = SinkEffectAttemptResult
+
+    def construct(**kwargs: Any) -> SinkEffectAttemptResult:
+        if kwargs["member_scoped"] is member_scoped and kwargs["evidence"]["schema"] == schema:
+            raise ValueError("injected attempt record refusal")
+        return real_attempt_result(**kwargs)
+
+    return construct
+
+
+@pytest.mark.parametrize(
+    ("action", "schema"),
+    [
+        pytest.param("inspect", "sink-effect-inspection-result-v1", id="inspect"),
+        pytest.param("commit", SINK_EFFECT_COMMIT_RESULT_SCHEMA, id="commit"),
+    ],
+)
+def test_a_refused_attempt_record_marks_the_attempt_response_lost(monkeypatch: pytest.MonkeyPatch, action: str, schema: str) -> None:
+    """The attempt record's own construction refuses, after the provider returned."""
+    db = make_landscape_db()
+    try:
+        factory = make_factory(db)
+        run_id, sink_id, members = _pipeline_members(factory, 1)
+        monkeypatch.setattr(
+            sink_effects_module, "SinkEffectAttemptResult", refusing_attempt_record(member_scoped=False, schema=schema), raising=True
+        )
+
+        with pytest.raises(ValueError, match="injected attempt record refusal"):
+            SinkEffectCoordinator(factory=factory, worker_id="worker-a", coordination_token=leader_token_for(db, run_id)).execute(
+                _execution_request(run_id, sink_id, members), _CumulativeObservableSink(_CumulativeTarget())
+            )
+
+        refused = [
+            attempt for attempt in make_factory(db).execution.sink_effects.get_attempts_for_run(run_id) if attempt.action.value == action
+        ]
+        assert [attempt.state.value for attempt in refused] == ["response_lost"]
+        assert refused[0].evidence_json == '{"classification":"response_lost"}'
     finally:
         db.close()
