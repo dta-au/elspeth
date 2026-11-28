@@ -14,7 +14,8 @@ from elspeth.contracts import CallStatus, CallType, NodeType
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError
-from elspeth.core.canonical import stable_hash
+from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.row_data import CallDataState
 from elspeth.core.landscape.schema import call_verifications_table, calls_table, runs_table
@@ -218,6 +219,102 @@ def test_verification_read_preserves_each_valid_verdict(is_match: bool | None) -
     assert actual.is_match is is_match
     assert actual.source_call_id == source_call_id
     assert factory.execution.get_verification_decisions_for_run("current") == [actual]
+
+
+def _mismatch_decision(factory: RecorderFactory, source_operation: str, current_operation: str, differences_json: str):
+    source_call = _record(factory, "source", source_operation)
+    current_call = _record(factory, "current", current_operation)
+    decision = factory.execution.record_verification_decision(
+        current_run_id="current",
+        current_call_id=current_call.call_id,
+        source_run_id="source",
+        source_call_id=source_call.call_id,
+        is_match=False,
+        differences_json=differences_json,
+        coordination_token=leader_coordination_token(factory, "current"),
+    )
+    return current_call, decision
+
+
+def test_verification_decision_records_a_canonical_double_beyond_2_53() -> None:
+    factory, source_operation, current_operation = _two_runs()
+    differences_json = canonical_json({"value": {"expected": float(2**60), "actual": 1.5}})
+
+    current_call, decision = _mismatch_decision(factory, source_operation, current_operation, differences_json)
+
+    assert decision.differences_json == differences_json
+    persisted = factory.execution.get_verification_decision(current_call.call_id)
+    assert persisted is not None
+    assert persisted.differences_json == differences_json
+    restored = canonical_json_loads(persisted.differences_json)
+    assert restored == {"value": {"expected": float(2**60), "actual": 1.5}}
+    assert type(restored["value"]["expected"]) is float
+    assert factory.execution.get_verification_decisions_for_run("current") == [persisted]
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_verification_decision_refuses_a_non_finite_constant_with_the_same_error(constant: str) -> None:
+    factory, source_operation, current_operation = _two_runs()
+    with pytest.raises(ValueError) as refused:
+        _mismatch_decision(factory, source_operation, current_operation, '{"value": ' + constant + "}")
+    assert type(refused.value) is ValueError
+    assert str(refused.value) == "differences_json must be valid finite JSON"
+    assert isinstance(refused.value.__cause__, ValueError)
+    with factory._db.engine.connect() as conn:
+        assert conn.execute(select(call_verifications_table)).all() == []
+
+
+def _overwrite_differences(factory: RecorderFactory, differences_json: str) -> None:
+    # Model persisted Tier-1 data changed behind the write-time checks.
+    with factory._db.engine.begin() as conn:
+        conn.execute(call_verifications_table.update().values(differences_json=differences_json))
+
+
+@pytest.mark.parametrize("read_many", [False, True], ids=["single", "run"])
+def test_verification_read_refuses_a_stored_duplicate_difference_key(read_many: bool) -> None:
+    factory, source_operation, current_operation = _two_runs()
+    current_call, _decision = _mismatch_decision(factory, source_operation, current_operation, '{"status": {"actual": 200}}')
+    _overwrite_differences(factory, '{"status": 1, "status": 2}')
+
+    with pytest.raises(AuditIntegrityError, match="not valid finite JSON") as refused:
+        if read_many:
+            factory.execution.get_verification_decisions_for_run("current")
+        else:
+            factory.execution.get_verification_decision(current_call.call_id)
+    assert isinstance(refused.value.__cause__, ValueError)
+    assert "duplicate verification difference key 'status'" in str(refused.value.__cause__)
+
+
+@pytest.mark.parametrize("read_many", [False, True], ids=["single", "run"])
+def test_verification_read_keeps_a_stored_canonical_double_beyond_2_53(read_many: bool) -> None:
+    factory, source_operation, current_operation = _two_runs()
+    current_call, _decision = _mismatch_decision(factory, source_operation, current_operation, '{"status": {"actual": 200}}')
+    stored = canonical_json({"value": {"expected": float(2**60)}})
+    _overwrite_differences(factory, stored)
+
+    if read_many:
+        (actual,) = factory.execution.get_verification_decisions_for_run("current")
+    else:
+        actual = factory.execution.get_verification_decision(current_call.call_id)
+    assert actual is not None
+    assert actual.differences_json == stored
+    restored = canonical_json_loads(actual.differences_json)
+    assert type(restored["value"]["expected"]) is float
+    assert restored["value"]["expected"] == float(2**60)
+
+
+@pytest.mark.parametrize("read_many", [False, True], ids=["single", "run"])
+def test_verification_read_refuses_a_stored_integer_that_overflows_a_double(read_many: bool) -> None:
+    factory, source_operation, current_operation = _two_runs()
+    current_call, _decision = _mismatch_decision(factory, source_operation, current_operation, '{"status": {"actual": 200}}')
+    # Deliberately non-canonical text: no canonical writer can produce it.
+    _overwrite_differences(factory, '{"value": 1' + "0" * 400 + "}")
+
+    with pytest.raises(AuditIntegrityError, match="not valid finite JSON"):
+        if read_many:
+            factory.execution.get_verification_decisions_for_run("current")
+        else:
+            factory.execution.get_verification_decision(current_call.call_id)
 
 
 @pytest.mark.parametrize("count", [1, 10])
