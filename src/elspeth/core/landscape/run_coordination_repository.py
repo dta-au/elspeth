@@ -178,6 +178,17 @@ _IMMUTABLE_SUCCESS_RUN_STATUSES = (
 # Every terminal status: the only runs whose seat an audit-export re-drive may take (ADR-048 §4).
 _EXPORT_SEAT_RUN_STATUSES = (*_TAKEOVER_FLIPPABLE_RUN_STATUSES, *_IMMUTABLE_SUCCESS_RUN_STATUSES)
 
+# Takeovers that exist only to stamp INTERRUPTED on a run that is still
+# RUNNING: an operator's abandon, and a web cancel of a run whose effects had
+# begun. Their callers' status reads are advisory. A leader whose seat lapsed
+# may record its own outcome (a genuine failure, or a success) and release the
+# seat before the takeover transaction. Flipping that outcome back to RUNNING
+# would let the caller overwrite it. So the takeover refuses any status other
+# than RUNNING with zero mutation, and the caller retries on a later pass.
+# Resume and prepared-restart are not members: they take over an ended run in
+# order to run it again.
+_RUNNING_ONLY_FINALIZE_ENTRY_POINTS = frozenset({"abandon", "web-durable-cancel"})
+
 
 def _utc(value: datetime) -> datetime:
     """Attach UTC to a naive datetime read back from SQLite (storage is UTC)."""
@@ -1096,13 +1107,9 @@ class RunCoordinationRepository:
         # the arbiter transaction, with zero mutation — a vacant seat on a
         # terminally-successful run is NOT an admissible takeover target.
         run_status = conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == run_id)).scalar_one_or_none()
-        if entry_point == "abandon" and run_status != RunStatus.RUNNING.value:
-            # Abandon finalizes only a run still running. Its preflight read
-            # is advisory: a leader whose seat lapsed may write its own
-            # outcome (a genuine failure, or a success) and release the seat
-            # before this transaction. Flipping that outcome back to running
-            # would let abandon stamp it INTERRUPTED. Refused here, in the
-            # arbiter transaction, with zero mutation.
+        if entry_point in _RUNNING_ONLY_FINALIZE_ENTRY_POINTS and run_status != RunStatus.RUNNING.value:
+            # Refused here, in the arbiter transaction and under the seat
+            # lock, with zero mutation (see _RUNNING_ONLY_FINALIZE_ENTRY_POINTS).
             from elspeth.core.checkpoint.recovery import NonResumableRunError
 
             raise NonResumableRunError(

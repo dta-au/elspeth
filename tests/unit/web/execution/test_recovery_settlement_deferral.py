@@ -17,7 +17,7 @@ from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.execution import recovery as recovery_module
 from elspeth.web.execution.recovery import RecoveryObservation, RunRecoveryCoordinator
 from elspeth.web.execution.service import ExecutionServiceImpl
-from elspeth.web.execution.settlement import BUILD_CHANGED_IMPLEMENTATION, MID_READ, RecoverySettlement
+from elspeth.web.execution.settlement import BUILD_CHANGED_IMPLEMENTATION, ENGINE_CANNOT_CONTINUE, MID_READ, RecoverySettlement
 from elspeth.web.sessions.protocol import RunRecord, SessionOperationAuthority
 from elspeth.web.sessions.service import SessionServiceImpl
 
@@ -217,7 +217,7 @@ async def test_refused_rebind_writes_nothing_to_landscape(
 
 @pytest.mark.asyncio
 async def test_engine_drift_refusal_settles_an_active_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A drift refusal raised by the engine after submission settles the run as build_changed."""
+    """A drift refusal raised by the engine after submission settles the run without claiming an update."""
     from elspeth.web.config import WebSettings
 
     run = Mock(spec=RunRecord)
@@ -244,7 +244,7 @@ async def test_engine_drift_refusal_settles_an_active_run(monkeypatch: pytest.Mo
 
     assert settled is True
     settle.assert_awaited_once()
-    assert settle.await_args.args == (run, observation, lease, BUILD_CHANGED_IMPLEMENTATION)
+    assert settle.await_args.args == (run, observation, lease, ENGINE_CANNOT_CONTINUE)
 
 
 @pytest.mark.asyncio

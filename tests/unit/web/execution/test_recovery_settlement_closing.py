@@ -1326,3 +1326,148 @@ async def test_owner_failure_inside_the_abandon_window_stays_failed(
         await _recover_once(world, monkeypatch, landscape)
         row = world.row()
         assert (row.status, row.cancellation_source, row.recovery_required_reason) == ("failed", None, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "owner_outcome", [None, RunStatus.FAILED, RunStatus.COMPLETED], ids=["still-running", "owner-failed", "owner-completed"]
+)
+async def test_engine_refusal_cancel_arm_finalizes_only_a_running_run(
+    world_factory, monkeypatch: pytest.MonkeyPatch, owner_outcome: RunStatus | None
+) -> None:
+    """A user cancel pending at an engine refusal is materialized only on a run still running.
+
+    The run's effects had begun (EXECUTING admission) and its seat is vacant. If
+    the owner recorded its own outcome first, the cancel's takeover is refused:
+    a FAILED run stays FAILED, a COMPLETED one raises nothing, and the hook still
+    returns True and writes nothing, so the next pass reconciles by observation.
+    """
+    from elspeth.contracts.checkpoint import ResumeRefusalCause
+    from elspeth.contracts.run_start import RunStartPermitBinding
+    from elspeth.core.landscape.database import LandscapeDB
+    from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository
+    from elspeth.web.config import WebSettings
+    from elspeth.web.coordination.contracts import StartPermitState
+    from elspeth.web.execution import service as service_module
+    from elspeth.web.sessions.protocol import RunStartPermitRecord
+    from tests.fixtures.landscape import leader_token_for, make_factory
+
+    world = await world_factory(status="running", finalize_fails=False)
+    world.set_row(cancel_requested_at=datetime.now(UTC), cancellation_source="user", saga_state="cancel_pending")
+    run_id = str(world.run_id)
+    binding = RunStartPermitBinding(run_id, "permit-1", 1, "e" * 64)
+    with LandscapeDB.from_url(world.landscape_url, create_tables=True) as db:
+        factory = make_factory(db)
+        factory.run_lifecycle.begin_run({}, "v1", run_id=run_id, run_start_permit=binding)
+        owner = leader_token_for(db, run_id)
+        RunStartAdmissionRepository(db).mark_executing(binding, coordination_token=owner)
+        if owner_outcome is not None:
+            factory.run_lifecycle.complete_run(owner_outcome, coordination_token=owner)
+        factory.run_coordination.release_seat(token=owner)
+
+    sessions = Mock(spec=SessionServiceImpl)
+    sessions.get_run = world.sessions.get_run
+    sessions.get_run_execution_input = AsyncMock(return_value=Mock(spec=RunExecutionInput))
+    sessions.observe_run_start_permit_for_cleanup = AsyncMock(
+        return_value=RunStartPermitRecord(
+            run_id=run_id,
+            state=StartPermitState.START_PERMITTED,
+            permit_id=binding.permit_id,
+            permit_epoch=binding.permit_epoch,
+            subject_hash=binding.subject_hash,
+            issued_at=datetime.now(UTC),
+            cancelled_at=None,
+        )
+    )
+    # Only the PREPARED arm reads the cancelled envelope; the EXECUTING arm under test does not.
+    monkeypatch.setattr(service_module, "read_cancelled_execution_envelope", Mock())
+    monkeypatch.setattr(
+        service_module, "open_landscape_db", lambda _settings: LandscapeDB.from_url(world.landscape_url, create_tables=False)
+    )
+    execution = Mock(spec=ExecutionServiceImpl)
+    execution._session_service = sessions
+    execution._settings = Mock(spec=WebSettings)
+
+    async def materialize(run: RunRecord, lease: SessionOperationLease, *, effects_may_have_begun: bool) -> None:
+        await ExecutionServiceImpl._materialize_durable_cancellation(execution, run, lease, effects_may_have_begun=effects_may_have_begun)
+
+    execution._materialize_durable_cancellation = materialize
+
+    settled = await ExecutionServiceImpl._settle_engine_recovery_refusal(
+        execution, world.run_id, world.lease, ResumeRefusalCause.PLUGIN_IMPLEMENTATION_CHANGED
+    )
+
+    assert settled is True
+    landscape = recovery_module.observe_run(world.landscape_url, run_id, create_tables=False)
+    assert landscape.status == (RunStatus.INTERRUPTED if owner_outcome is None else owner_outcome)
+    row = world.row()
+    assert (row.status, row.saga_state, row.recovery_required_reason) == ("running", "cancel_pending", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_outcome", [None, RunStatus.FAILED], ids=["still-running", "owner-failed"])
+async def test_pre_start_cancel_fails_closed_on_an_executing_admission(
+    world_factory, monkeypatch: pytest.MonkeyPatch, owner_outcome: RunStatus | None
+) -> None:
+    """The pipeline worker's pre-start cancels never take the ``web-durable-cancel`` seat.
+
+    Those callers run before this process starts the pipeline, so an EXECUTING
+    admission there is an impossible state. It raises before any takeover and
+    leaves Landscape exactly as found, instead of a refused takeover reaching a
+    caller that has no handler for it.
+    """
+    from elspeth.contracts.run_start import RunStartPermitBinding
+    from elspeth.core.landscape.database import LandscapeDB
+    from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository
+    from elspeth.core.landscape.schema import run_coordination_table
+    from elspeth.web.config import WebSettings
+    from elspeth.web.coordination.contracts import StartPermitState
+    from elspeth.web.execution import service as service_module
+    from elspeth.web.sessions.protocol import RunStartPermitRecord
+    from tests.fixtures.landscape import leader_token_for, make_factory
+
+    world = await world_factory(status="running", finalize_fails=False)
+    world.set_row(cancel_requested_at=datetime.now(UTC), cancellation_source="user", saga_state="cancel_pending")
+    run_id = str(world.run_id)
+    binding = RunStartPermitBinding(run_id, "permit-1", 1, "f" * 64)
+    with LandscapeDB.from_url(world.landscape_url, create_tables=True) as db:
+        factory = make_factory(db)
+        factory.run_lifecycle.begin_run({}, "v1", run_id=run_id, run_start_permit=binding)
+        owner = leader_token_for(db, run_id)
+        RunStartAdmissionRepository(db).mark_executing(binding, coordination_token=owner)
+        if owner_outcome is not None:
+            factory.run_lifecycle.complete_run(owner_outcome, coordination_token=owner)
+        factory.run_coordination.release_seat(token=owner)
+        with db.engine.connect() as conn:
+            seat_before = conn.execute(select(run_coordination_table).where(run_coordination_table.c.run_id == run_id)).one()
+
+    sessions = Mock(spec=SessionServiceImpl)
+    sessions.get_run_execution_input = AsyncMock(return_value=Mock(spec=RunExecutionInput))
+    sessions.observe_run_start_permit_for_cleanup = AsyncMock(
+        return_value=RunStartPermitRecord(
+            run_id=run_id,
+            state=StartPermitState.START_PERMITTED,
+            permit_id=binding.permit_id,
+            permit_epoch=binding.permit_epoch,
+            subject_hash=binding.subject_hash,
+            issued_at=datetime.now(UTC),
+            cancelled_at=None,
+        )
+    )
+    monkeypatch.setattr(service_module, "read_cancelled_execution_envelope", Mock())
+    monkeypatch.setattr(
+        service_module, "open_landscape_db", lambda _settings: LandscapeDB.from_url(world.landscape_url, create_tables=False)
+    )
+    execution = Mock(spec=ExecutionServiceImpl)
+    execution._session_service = sessions
+    execution._settings = Mock(spec=WebSettings)
+
+    with pytest.raises(AuditIntegrityError, match="effects already began"):
+        await ExecutionServiceImpl._materialize_durable_cancellation(
+            execution, await world.sessions.get_run(world.run_id), world.lease, effects_may_have_begun=False
+        )
+
+    landscape = recovery_module.observe_run(world.landscape_url, run_id, create_tables=False)
+    assert landscape.status == (RunStatus.RUNNING if owner_outcome is None else owner_outcome)
+    with LandscapeDB.from_url(world.landscape_url, create_tables=False) as db, db.engine.connect() as conn:
+        assert conn.execute(select(run_coordination_table).where(run_coordination_table.c.run_id == run_id)).one() == seat_before

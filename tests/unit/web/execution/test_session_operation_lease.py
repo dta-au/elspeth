@@ -3443,7 +3443,7 @@ def _exact_recovery_lease_owner_edges(member: _FunctionNode) -> frozenset[int]:
             node.id = alpha_roles[node.id]
         elif isinstance(node, ast.ExceptHandler) and node.name in alpha_roles:
             node.name = alpha_roles[node.name]
-    reviewed_shape = "62ef866a864fe68cb8158187e2902f2b39c2b995d5c1e65fe60cbfe819a7d067"
+    reviewed_shape = "dffc172aceff6d46811c7db090e69d4fe70a5428ed8eec521e695a8cd8a8c17c"
     if hashlib.sha256(_stable_ast_bytes(canonical)).hexdigest() != reviewed_shape:
         return frozenset()
     return frozenset(
@@ -3466,6 +3466,7 @@ def _caller_lease_escapes(member: _FunctionNode) -> bool:
         "self._signal_shutdown_on_operation_loss": 0,
         "self._settle_admission_refusal": 1,
         "self._materialize_durable_cancellation": 1,
+        "self._settle_engine_recovery_refusal": 1,
         "self._record_recovery_refusal": 1,
         "self._record_run_token_usage": 1,
         "self._admit_run_llm_call": 1,
@@ -3743,6 +3744,158 @@ def test_provider_quota_callback_edges_require_exact_governance_and_transferred_
         assert "_admit_run_llm_call" in findings.escaped_class_helpers
 
 
+def _settlement_coordinator_execution_uses(roots: frozenset[str]) -> tuple[str, ...]:
+    """Every way the recovery coordinator, entered at ``roots``, can reach the execution service.
+
+    The closure is computed transitively over the coordinator's own methods,
+    so a new helper is covered as soon as a reachable method refers to it.
+    ``__init__`` is always a root, since constructing the coordinator runs it.
+    A use is any ``self._execution`` access (outside ``__init__``'s one
+    store), any ``self`` that is not an attribute receiver (passed onward,
+    aliased, or handed to ``getattr``/``type``), any dunder attribute of
+    ``self``, and any use of ``__init__``'s execution parameter besides that store.
+    """
+    from elspeth.web.execution.recovery import RunRecoveryCoordinator
+
+    coordinator = _class_node(RunRecoveryCoordinator)
+    methods = {member.name: member for member in coordinator.body if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    reached: set[str] = set()
+    pending = [name for name in sorted(roots | {"__init__"}) if name in methods]
+    missing = sorted(roots - methods.keys())
+    while pending:
+        name = pending.pop()
+        if name in reached:
+            continue
+        reached.add(name)
+        for node in ast.walk(methods[name]):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "self"
+                and node.attr in methods
+                and node.attr not in reached
+            ):
+                pending.append(node.attr)
+    uses = [f"{name}: not a coordinator method" for name in missing]
+    init = methods["__init__"]
+    init_parameters = [parameter.arg for parameter in init.args.args]
+    execution_parameter = init_parameters[2] if len(init_parameters) > 2 else None
+    for name in sorted(reached):
+        method = methods[name]
+        parents = {child: node for node in ast.walk(method) for child in ast.iter_child_nodes(node)}
+        for node in ast.walk(method):
+            if not isinstance(node, ast.Name):
+                continue
+            parent = parents.get(node)
+            if node.id == "self":
+                if not (isinstance(parent, ast.Attribute) and parent.value is node):
+                    uses.append(f"{name}:{node.lineno}: bare self {ast.unparse(parent) if parent is not None else 'self'}")
+                    continue
+                assert isinstance(parent, ast.Attribute)
+                if parent.attr.startswith("__"):
+                    uses.append(f"{name}:{node.lineno}: {ast.unparse(parent)}")
+                elif parent.attr == "_execution":
+                    statement = parents.get(parent)
+                    is_init_store = (
+                        name == "__init__"
+                        and isinstance(parent.ctx, ast.Store)
+                        and isinstance(statement, ast.Assign)
+                        and statement.targets == [parent]
+                        and isinstance(statement.value, ast.Name)
+                        and statement.value.id == execution_parameter
+                    )
+                    if not is_init_store:
+                        uses.append(f"{name}:{node.lineno}: {ast.unparse(parents.get(parent, parent))}")
+            elif name == "__init__" and node.id == execution_parameter and isinstance(node.ctx, ast.Load):
+                statement = parent
+                if not (
+                    isinstance(statement, ast.Assign)
+                    and statement.value is node
+                    and len(statement.targets) == 1
+                    and ast.unparse(statement.targets[0]) == "self._execution"
+                ):
+                    uses.append(f"__init__:{node.lineno}: execution parameter {ast.unparse(statement) if statement else node.id}")
+    return tuple(uses)
+
+
+def _proven_settlement_coordinator_self_edges(owner: ast.ClassDef) -> frozenset[int]:
+    """The one reviewed bare ``self``: the engine-refusal hook's recovery coordinator.
+
+    ``_settle_engine_recovery_refusal`` constructs ``RunRecoveryCoordinator``
+    with the execution service and calls only its settlement methods. That
+    single constructor argument is admitted while the coordinator code those
+    calls reach provably never touches the execution service; any other bare
+    ``self`` stays a finding.
+    """
+    hooks = [
+        member for member in owner.body if isinstance(member, ast.AsyncFunctionDef) and member.name == "_settle_engine_recovery_refusal"
+    ]
+    if len(hooks) != 1:
+        return frozenset()
+    hook = hooks[0]
+    imported = [
+        alias
+        for node in ast.walk(hook)
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+        if (alias.asname or alias.name) == "RunRecoveryCoordinator"
+    ]
+    importers = [node for node in ast.walk(hook) if isinstance(node, ast.ImportFrom) and imported and imported[0] in node.names]
+    if not (
+        len(imported) == 1
+        and imported[0].name == "RunRecoveryCoordinator"
+        and imported[0].asname is None
+        and len(importers) == 1
+        and importers[0].module == "elspeth.web.execution.recovery"
+        and importers[0].level == 0
+    ):
+        return frozenset()
+    constructors = [
+        node
+        for node in ast.walk(hook)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "RunRecoveryCoordinator"
+    ]
+    if len(constructors) != 1:
+        return frozenset()
+    constructor = constructors[0]
+    if not (len(constructor.args) == 3 and isinstance(constructor.args[1], ast.Name) and constructor.args[1].id == "self"):
+        return frozenset()
+    parents = {child: node for node in ast.walk(hook) for child in ast.iter_child_nodes(node)}
+    assignment = parents.get(constructor)
+    if not (isinstance(assignment, ast.Assign) and len(assignment.targets) == 1 and isinstance(assignment.targets[0], ast.Name)):
+        return frozenset()
+    name = assignment.targets[0].id
+    if [node for node in ast.walk(hook) if isinstance(node, ast.Name) and node.id == name and not isinstance(node.ctx, ast.Load)] != [
+        assignment.targets[0]
+    ]:
+        return frozenset()
+    roots: set[str] = set()
+    for node in ast.walk(hook):
+        if not (isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Load)):
+            continue
+        attribute = parents.get(node)
+        call = parents.get(attribute) if attribute is not None else None
+        if not (isinstance(attribute, ast.Attribute) and attribute.value is node and isinstance(call, ast.Call) and call.func is attribute):
+            return frozenset()
+        roots.add(attribute.attr)
+    if not roots or _settlement_coordinator_execution_uses(frozenset(roots)):
+        return frozenset()
+    return frozenset({id(constructor.args[1])})
+
+
+def test_engine_refusal_settlement_coordinator_never_reaches_execution() -> None:
+    """The proof behind the one admitted bare ``self`` in the execution service.
+
+    Controls: the coordinator's own recovery entry points do read the
+    execution service, and the instrument must report them.
+    """
+    owner = _class_node(ExecutionServiceImpl)
+    assert _settlement_coordinator_execution_uses(frozenset({"_settle_recovery"})) == ()
+    assert len(_proven_settlement_coordinator_self_edges(owner)) == 1
+    for control in ("recover", "_drift_cause"):
+        assert any("self._execution" in use for use in _settlement_coordinator_execution_uses(frozenset({control}))), control
+
+
 def test_every_worker_run_blob_progress_output_and_terminal_effect_uses_same_context() -> None:
     """No helper may mint a context or silently fall back to legacy writers."""
     owner = _class_node(ExecutionServiceImpl)
@@ -3836,6 +3989,8 @@ def test_every_worker_run_blob_progress_output_and_terminal_effect_uses_same_con
             and not (isinstance(node.value, ast.Name) and node.value.id == "self")
         )
     ]
+    settlement_coordinator_edges = _proven_settlement_coordinator_self_edges(owner)
+    dynamic_self_access = [node for node in dynamic_self_access if id(node) not in settlement_coordinator_edges]
     assert dynamic_self_access == [], "execution helpers must not escape static authority analysis through dynamic self access"
 
     unsafe_effect_lambdas = [

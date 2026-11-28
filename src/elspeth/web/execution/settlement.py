@@ -54,15 +54,29 @@ RUNTIME_CHANGED = RecoverySettlement(
     abandon_running=True,
 )
 
+# The engine refused to resume although the envelope's build check had just
+# passed (its checkpoint, topology, canonical version or a plugin no longer
+# matches). That need not be an ELSPETH update, so the text names only what is
+# known, with the stored reason base already wrote for this refusal.
+ENGINE_CANNOT_CONTINUE = RecoverySettlement(
+    kind=RecoverySettlementKind.BUILD_CHANGED,
+    reason=RecoveryRequiredReason.COMPATIBILITY_MISMATCH,
+    message=(
+        "This run cannot continue from where it stopped, because its saved progress no longer matches the pipeline as it "
+        "would now run; run it again."
+    ),
+    abandon_running=True,
+)
+
 DriftCause = EnvelopeRecoveryReason | ResumeRefusalCause
 
 _DRIFT_SETTLEMENTS: dict[DriftCause, RecoverySettlement] = {
     EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED: BUILD_CHANGED_IMPLEMENTATION,
     EnvelopeRecoveryReason.RUNTIME_CHANGED: RUNTIME_CHANGED,
-    ResumeRefusalCause.PLUGIN_IMPLEMENTATION_CHANGED: BUILD_CHANGED_IMPLEMENTATION,
-    ResumeRefusalCause.CANONICAL_VERSION_CHANGED: BUILD_CHANGED_IMPLEMENTATION,
-    ResumeRefusalCause.CHECKPOINT_FORMAT_INCOMPATIBLE: BUILD_CHANGED_IMPLEMENTATION,
-    ResumeRefusalCause.CHECKPOINT_TOPOLOGY_CHANGED: BUILD_CHANGED_IMPLEMENTATION,
+    ResumeRefusalCause.PLUGIN_IMPLEMENTATION_CHANGED: ENGINE_CANNOT_CONTINUE,
+    ResumeRefusalCause.CANONICAL_VERSION_CHANGED: ENGINE_CANNOT_CONTINUE,
+    ResumeRefusalCause.CHECKPOINT_FORMAT_INCOMPATIBLE: ENGINE_CANNOT_CONTINUE,
+    ResumeRefusalCause.CHECKPOINT_TOPOLOGY_CHANGED: ENGINE_CANNOT_CONTINUE,
     EnvelopeRecoveryReason.DEPLOYMENT_CHANGED: BUILD_CHANGED_GENERATION,
     EnvelopeRecoveryReason.SCHEMA_INCOMPATIBLE: BUILD_CHANGED_GENERATION,
     EnvelopeRecoveryReason.PROTOCOL_INCOMPATIBLE: BUILD_CHANGED_GENERATION,

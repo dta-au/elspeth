@@ -8,6 +8,7 @@ from elspeth.web.coordination.contracts import RecoveryRequiredReason
 from elspeth.web.execution.envelope import EnvelopeRecoveryReason
 from elspeth.web.execution.recovery import RecoveryObservation, should_settle_mid_read
 from elspeth.web.execution.settlement import (
+    ENGINE_CANNOT_CONTINUE,
     MID_READ,
     RUNTIME_CHANGED,
     RecoverySettlementKind,
@@ -21,10 +22,10 @@ from elspeth.web.execution.settlement import (
     [
         (EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED, RecoveryRequiredReason.IMPLEMENTATION_DRIFT),
         (EnvelopeRecoveryReason.RUNTIME_CHANGED, RecoveryRequiredReason.COMPATIBILITY_MISMATCH),
-        (ResumeRefusalCause.PLUGIN_IMPLEMENTATION_CHANGED, RecoveryRequiredReason.IMPLEMENTATION_DRIFT),
-        (ResumeRefusalCause.CANONICAL_VERSION_CHANGED, RecoveryRequiredReason.IMPLEMENTATION_DRIFT),
-        (ResumeRefusalCause.CHECKPOINT_FORMAT_INCOMPATIBLE, RecoveryRequiredReason.IMPLEMENTATION_DRIFT),
-        (ResumeRefusalCause.CHECKPOINT_TOPOLOGY_CHANGED, RecoveryRequiredReason.IMPLEMENTATION_DRIFT),
+        (ResumeRefusalCause.PLUGIN_IMPLEMENTATION_CHANGED, RecoveryRequiredReason.COMPATIBILITY_MISMATCH),
+        (ResumeRefusalCause.CANONICAL_VERSION_CHANGED, RecoveryRequiredReason.COMPATIBILITY_MISMATCH),
+        (ResumeRefusalCause.CHECKPOINT_FORMAT_INCOMPATIBLE, RecoveryRequiredReason.COMPATIBILITY_MISMATCH),
+        (ResumeRefusalCause.CHECKPOINT_TOPOLOGY_CHANGED, RecoveryRequiredReason.COMPATIBILITY_MISMATCH),
         (EnvelopeRecoveryReason.DEPLOYMENT_CHANGED, RecoveryRequiredReason.GENERATION_DRIFT),
         (EnvelopeRecoveryReason.SCHEMA_INCOMPATIBLE, RecoveryRequiredReason.GENERATION_DRIFT),
         (EnvelopeRecoveryReason.PROTOCOL_INCOMPATIBLE, RecoveryRequiredReason.GENERATION_DRIFT),
@@ -89,7 +90,6 @@ def test_runtime_change_has_cause_neutral_message() -> None:
     "cause",
     [
         EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED,
-        ResumeRefusalCause.PLUGIN_IMPLEMENTATION_CHANGED,
         EnvelopeRecoveryReason.DEPLOYMENT_CHANGED,
         EnvelopeRecoveryReason.SCHEMA_INCOMPATIBLE,
         EnvelopeRecoveryReason.PROTOCOL_INCOMPATIBLE,
@@ -99,3 +99,23 @@ def test_upgrade_causes_keep_the_build_changed_message(cause: EnvelopeRecoveryRe
     """Implementation and generation drift are reached only through an ELSPETH upgrade."""
     selected = select_recovery_settlement(sources_complete=True, cause=cause, user_intent=False)
     assert selected is not None and selected.message == _BUILD_CHANGED_MESSAGE
+
+
+@pytest.mark.parametrize(
+    "cause",
+    [
+        ResumeRefusalCause.PLUGIN_IMPLEMENTATION_CHANGED,
+        ResumeRefusalCause.CANONICAL_VERSION_CHANGED,
+        ResumeRefusalCause.CHECKPOINT_FORMAT_INCOMPATIBLE,
+        ResumeRefusalCause.CHECKPOINT_TOPOLOGY_CHANGED,
+    ],
+)
+def test_engine_refusal_causes_do_not_claim_an_update(cause: ResumeRefusalCause) -> None:
+    """The engine refuses after the envelope's build check passed, so the text never says ELSPETH was updated."""
+    selected = select_recovery_settlement(sources_complete=True, cause=cause, user_intent=False)
+    assert selected is ENGINE_CANNOT_CONTINUE
+    assert selected.message == (
+        "This run cannot continue from where it stopped, because its saved progress no longer matches the pipeline as it "
+        "would now run; run it again."
+    )
+    assert selected.reason is RecoveryRequiredReason.COMPATIBILITY_MISMATCH

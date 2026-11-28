@@ -17406,7 +17406,7 @@ def _acquire_run_leadership_on(self, conn: Connection, *, run_id: str, worker_id
     prior_worker: str | None = seat.leader_worker_id
     expires = database_now + timedelta(seconds=window_seconds)
     run_status = conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == run_id)).scalar_one_or_none()
-    if entry_point == 'abandon' and run_status != RunStatus.RUNNING.value:
+    if entry_point in _RUNNING_ONLY_FINALIZE_ENTRY_POINTS and run_status != RunStatus.RUNNING.value:
         from elspeth.core.checkpoint.recovery import NonResumableRunError
         raise NonResumableRunError(run_id, f'run is no longer running (status {run_status!r})', cause=ResumeRefusalCause.RUN_NOT_RUNNING)
     if run_status in _IMMUTABLE_SUCCESS_RUN_STATUSES:
@@ -17875,7 +17875,7 @@ _COORDINATION_FINALIZATION_DEPENDENCIES[
     "stable_hash": "elspeth.core.canonical.stable_hash",
 }
 _CANCELLED_PERMIT_CALLER_RECIPE = """
-async def _materialize_durable_cancellation(self, run: RunRecord, lease: SessionOperationLease) -> None:
+async def _materialize_durable_cancellation(self, run: RunRecord, lease: SessionOperationLease, *, effects_may_have_begun: bool) -> None:
     from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
     from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository, RunStartAdmissionState
     from elspeth.web.coordination.contracts import StartPermitState
@@ -17895,6 +17895,8 @@ async def _materialize_durable_cancellation(self, run: RunRecord, lease: Session
             repositories = RecorderFactory(db)
             admission = RunStartAdmissionRepository(db).observe(binding)
             if admission is not None and admission.state is RunStartAdmissionState.EXECUTING:
+                if not effects_may_have_begun:
+                    raise AuditIntegrityError(f'Run {run.id} was cancelled before this process started its pipeline, but its admission records that its effects already began')
                 token = repositories.run_coordination.acquire_run_leadership(run_id=str(run.id), worker_id=mint_worker_id(str(run.id)), window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, entry_point='web-durable-cancel')
                 try:
                     lease.guard_external_effect()

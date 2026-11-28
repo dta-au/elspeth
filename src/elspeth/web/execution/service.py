@@ -3193,7 +3193,7 @@ class ExecutionServiceImpl:
             return False
         if run.cancel_requested_at is not None:
             try:
-                await self._materialize_durable_cancellation(run, lease)
+                await self._materialize_durable_cancellation(run, lease, effects_may_have_begun=True)
             except NonResumableRunError:
                 # A competing Landscape seat is retried on the next pass.
                 return True
@@ -3259,7 +3259,7 @@ class ExecutionServiceImpl:
             raise AuditIntegrityError("Recovered execution lease belongs to another session")
         if run.cancel_requested_at is not None:
             try:
-                await self._materialize_durable_cancellation(run, session_operation_lease)
+                await self._materialize_durable_cancellation(run, session_operation_lease, effects_may_have_begun=True)
             except NonResumableRunError:
                 # A still-live Landscape seat is retryable; do not project it.
                 return False
@@ -3445,7 +3445,18 @@ class ExecutionServiceImpl:
         task = lease.create_task(asyncio.to_thread(reconcile_landscape), name="admission-refusal-reconciliation")
         await asyncio.shield(task)
 
-    async def _materialize_durable_cancellation(self, run: RunRecord, lease: SessionOperationLease) -> None:
+    async def _materialize_durable_cancellation(
+        self, run: RunRecord, lease: SessionOperationLease, *, effects_may_have_begun: bool
+    ) -> None:
+        """Record a durable user cancel in Landscape.
+
+        ``effects_may_have_begun`` is False for the callers that cancel before
+        this process starts the pipeline. There an EXECUTING admission is an
+        impossible state, so it fails closed before any takeover. Only a
+        caller that may meet a run whose effects began (recovery) takes the
+        ``web-durable-cancel`` seat, whose takeover refuses a run that is no
+        longer running; that caller retries on its next pass.
+        """
         from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
         from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository, RunStartAdmissionState
         from elspeth.web.coordination.contracts import StartPermitState
@@ -3466,6 +3477,11 @@ class ExecutionServiceImpl:
                 repositories = RecorderFactory(db)
                 admission = RunStartAdmissionRepository(db).observe(binding)
                 if admission is not None and admission.state is RunStartAdmissionState.EXECUTING:
+                    if not effects_may_have_begun:
+                        raise AuditIntegrityError(
+                            f"Run {run.id} was cancelled before this process started its pipeline, but its admission "
+                            "records that its effects already began"
+                        )
                     token = repositories.run_coordination.acquire_run_leadership(
                         run_id=str(run.id),
                         worker_id=mint_worker_id(str(run.id)),
@@ -3971,7 +3987,9 @@ class ExecutionServiceImpl:
             if durable_admission and restored_envelope is None:
                 admitted_run = self._call_async(self._session_service.get_run(run_uuid))
                 if admitted_run.cancel_requested_at is not None:
-                    self._call_async(self._materialize_durable_cancellation(admitted_run, session_operation_lease))
+                    self._call_async(
+                        self._materialize_durable_cancellation(admitted_run, session_operation_lease, effects_may_have_begun=False)
+                    )
                     return None
             if durable_admission:
                 from elspeth.web.coordination.contracts import StartPermitState
@@ -4036,7 +4054,9 @@ class ExecutionServiceImpl:
                 if latest_run.cancel_requested_at is not None:
                     shutdown_event.set()
                 if shutdown_event.is_set() and not resume_existing:
-                    self._call_async(self._materialize_durable_cancellation(latest_run, session_operation_lease))
+                    self._call_async(
+                        self._materialize_durable_cancellation(latest_run, session_operation_lease, effects_may_have_begun=False)
+                    )
                     return None
             if not durable_admission:
                 admission_decision = self._call_async(
