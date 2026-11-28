@@ -29,6 +29,7 @@ from tests.fixtures.base_classes import _TestSchema, as_sink, as_source, as_tran
 from tests.fixtures.exception_coalesce_consumer import make_diagnostic_recorder
 from tests.fixtures.pipeline import build_linear_pipeline
 from tests.fixtures.stores import MockPayloadStore
+from tests.helpers.tree_gate import iter_gate_sources
 
 
 class RecordingEvents:
@@ -410,10 +411,9 @@ def test_only_the_failed_summary_relaxes_the_finalization_abandonment_belt() -> 
     derive_names = {"derive_terminal_status_from_audit", "derive_resume_terminal_status_from_audit"}
     callers: list[tuple[str, str, object]] = []
     unpacked: list[tuple[str, str]] = []
-    for path in sorted(src_root.rglob("*.py")):
-        tree = ast.parse(path.read_text(), filename=str(path))
-        relative = str(path.relative_to(repo_root))
-        for node in ast.walk(tree):
+    for parsed in iter_gate_sources(src_root):
+        relative = str(parsed.path.relative_to(repo_root))
+        for node in ast.walk(parsed.tree):
             if not isinstance(node, ast.Call):
                 continue
             func_name = node.func.id if isinstance(node.func, ast.Name) else ast.unparse(node.func)
@@ -438,10 +438,9 @@ def test_only_the_ceremony_reads_the_relaxed_failed_summary_derive() -> None:
     src_root = repo_root / "src/elspeth"
     wrapper = "_failed_result_from_audit"
     references: list[tuple[str, str]] = []
-    for path in sorted(src_root.rglob("*.py")):
-        tree = ast.parse(path.read_text(), filename=str(path))
-        relative = str(path.relative_to(repo_root))
-        for node in ast.walk(tree):
+    for parsed in iter_gate_sources(src_root):
+        relative = str(parsed.path.relative_to(repo_root))
+        for node in ast.walk(parsed.tree):
             if isinstance(node, ast.FunctionDef) and node.name == wrapper:
                 references.append((relative, "def"))
             elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == wrapper:

@@ -692,9 +692,16 @@ class TokenSchedulerRepository:
         *,
         work_item_ids: Sequence[str],
         coordination_token: CoordinationToken,
+        expected_count: int | None = None,
     ) -> int:
-        """Reset ``barrier_adopted_epoch`` to NULL for crash-window BLOCKED rows (leader-fenced)."""
-        return self.barriers.reset_adoption_marker_to_pending(work_item_ids=work_item_ids, coordination_token=coordination_token)
+        """Reset ``barrier_adopted_epoch`` to NULL for crash-window BLOCKED rows (leader-fenced).
+
+        ``expected_count``, when given, is checked inside the reset's transaction
+        and a mismatch rolls it back (see the repository verb).
+        """
+        return self.barriers.reset_adoption_marker_to_pending(
+            work_item_ids=work_item_ids, coordination_token=coordination_token, expected_count=expected_count
+        )
 
     # ------------------------------------------------------------------
     # Group-loss ledger (GroupLossRepository)
