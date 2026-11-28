@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import func, select, text, update
+from tests.fixtures import composer_operation_store
 from tests.fixtures.resource_identity import PARK_UUID_SPELLINGS, case_bearing_uuid, park_uuid_spelling
 from tests.unit.web.coordination.test_composer_operation_authority import response, start
 
@@ -17,7 +18,7 @@ from elspeth.web.sessions.models import chat_messages_table, composition_graph_p
 from elspeth.web.sessions.protocol import StaleComposeStateError
 from elspeth.web.sessions.schemas import SendMessageRequest
 
-pytest_plugins = ["tests.unit.web.coordination.test_composer_operation_authority"]
+operation_store = composer_operation_store.operation_store
 
 
 async def begin(store, state_id=None):

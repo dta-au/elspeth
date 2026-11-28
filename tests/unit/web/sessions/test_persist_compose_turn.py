@@ -7,29 +7,30 @@ Uses the shared ``engine`` fixture and ``_make_session`` helper from
 from __future__ import annotations
 
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from uuid import UUID, uuid5
 
 import pytest
 import structlog
-from sqlalchemy import insert, text
+from sqlalchemy import text
 
 from elspeth.contracts.advisory_locks import ELSPETH_BLOB_CUSTODY_LOCK_CLASSID, ELSPETH_SESSIONS_LOCK_CLASSID
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationFence, SessionOperationKind
+from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.composer.audit import llm_call_audit_envelope
 from elspeth.web.composer.llm_response_parsing import build_llm_call_record
 from elspeth.web.sessions._persist_payload import StatePayload
-from elspeth.web.sessions.models import session_operation_fences_table
 from elspeth.web.sessions.proposal_authority import _valid_compartment_ingress_metadata
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
-from tests.fixtures.identities import ensure_test_identity
-from tests.unit.web.conftest import _make_session as _make_session_row
+from tests.fixtures import persist_compose_service
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
-_TEST_FENCE_NAMESPACE = UUID("6794cf0c-4b9d-40b9-ad19-d6f9afff30dd")
+_TEST_FENCE_NAMESPACE = persist_compose_service._TEST_FENCE_NAMESPACE
+_test_compose_context = persist_compose_service._test_compose_context
+_make_session = persist_compose_service._make_session
+service = persist_compose_service.service
 
 
 def test_compartment_ingress_requires_exact_digest_and_sorted_markings() -> None:
@@ -40,37 +41,6 @@ def test_compartment_ingress_requires_exact_digest_and_sorted_markings() -> None
     assert not _valid_compartment_ingress_metadata({**valid, "foreign_compartment_ids": ["foreign-a", "foreign-a"]})
     assert not _valid_compartment_ingress_metadata({**valid, "foreign_compartment_ids": ["foreign_a"]})
     assert not _valid_compartment_ingress_metadata({**valid, "pasted_text": "sensitive"})
-
-
-def _test_compose_context(session_id: str) -> SessionOperationContext:
-    operation_id = str(uuid5(_TEST_FENCE_NAMESPACE, session_id))
-    return SessionOperationContext(
-        fence=SessionOperationFence(
-            session_id=session_id,
-            operation_id=operation_id,
-            lease_token=f"test-compose-token-{operation_id}",
-            operation_epoch=1,
-        ),
-        operation_kind=SessionOperationKind.COMPOSE,
-    )
-
-
-def _make_session(conn, *, session_id: str) -> None:
-    """Create the legacy fixture row plus one live exact COMPOSE fence."""
-    _make_session_row(conn, session_id=session_id)
-    context = _test_compose_context(session_id)
-    conn.execute(
-        insert(session_operation_fences_table).values(
-            session_id=session_id,
-            operation_id=context.fence.operation_id,
-            lease_token=context.fence.lease_token,
-            operation_kind=context.operation_kind.value,
-            owner_instance_id="persist-compose-turn-test-owner",
-            operation_epoch=context.fence.operation_epoch,
-            lease_expires_at=datetime.now(UTC) + timedelta(hours=1),
-            released_at=None,
-        )
-    )
 
 
 def _llm_call_envelope() -> dict[str, object]:
@@ -87,36 +57,6 @@ def _llm_call_envelope() -> dict[str, object]:
             seed=None,
         )
     )
-
-
-@pytest.fixture
-def service(engine, tmp_path) -> SessionServiceImpl:
-    """Use the shared in-memory SQLite ``engine`` fixture from
-    ``tests/unit/web/conftest.py`` (which already wires
-    ``create_session_engine`` + ``StaticPool`` + schema bootstrap).
-
-    The explicit return annotation lets mypy propagate
-    ``SessionServiceImpl`` through every test that consumes this
-    fixture — without it, the fixture's untyped parameters poison the
-    return type to ``Any`` and helper-method calls return ``Any``.
-    """
-    with engine.begin() as conn:
-        ensure_test_identity(conn, identity_id="alice")
-    instance = FencedSessionServiceHarness(
-        engine,
-        data_dir=tmp_path,
-        telemetry=build_sessions_telemetry(),
-        log=structlog.get_logger("test"),
-    )
-    persist = instance.persist_compose_turn
-
-    def _persist_with_test_authority(**kwargs):
-        if "session_operation_context" not in kwargs:
-            kwargs["session_operation_context"] = _test_compose_context(kwargs["session_id"])
-        return persist(**kwargs)
-
-    instance.persist_compose_turn = _persist_with_test_authority  # type: ignore[method-assign]
-    return instance
 
 
 def test_advisory_lock_sqlite_is_noop(service):

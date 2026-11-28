@@ -31,10 +31,11 @@ from elspeth.web.sessions.pipeline_rejection_custody import (
     reject_pipeline_with_required_custody,
 )
 from elspeth.web.sessions.pipeline_rejection_finish_once import PipelineRejectionRaised
+from tests.fixtures import composer_operation_store
 from tests.unit.web.sessions.test_pipeline_rejection_required import invoke, prepared_rejection, rejection_work
 from tests.unit.web.test_required_executor_custody import QueueThenRaiseExecutor
 
-pytest_plugins = ("tests.unit.web.coordination.test_composer_operation_authority",)
+operation_store = composer_operation_store.operation_store
 
 
 @pytest.mark.asyncio
