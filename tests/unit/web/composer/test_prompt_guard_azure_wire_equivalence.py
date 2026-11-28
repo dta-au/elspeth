@@ -152,7 +152,7 @@ def _large(count: int) -> tuple[dict[str, str], ...]:
 CHECK_SCENARIOS: dict[str, CheckScenario] = {
     "prompt_only": CheckScenario(({"role": "user", "content": _PROMPT},), _PROMPT, 1, ("allow", "clean")),
     "documents_only": CheckScenario((_tool("Graph evidence"),), "", 1, ("allow", "clean")),
-    "prompt_plus_documents": CheckScenario((_tool("Graph evidence"), {"role": "user", "content": _PROMPT}), _PROMPT, 2, ("allow", "clean")),
+    "prompt_plus_documents": CheckScenario((_tool("Graph evidence"), {"role": "user", "content": _PROMPT}), _PROMPT, 1, ("allow", "clean")),
     "five_large_documents_split_by_characters": CheckScenario(_large(5), "", 5, ("allow", "clean")),
     "six_large_documents_split_by_characters": CheckScenario(_large(6), "", 6, ("allow", "clean")),
     "attack_on_second_document_call_stops_later_calls": CheckScenario(
@@ -170,7 +170,7 @@ CHECK_SCENARIOS: dict[str, CheckScenario] = {
         ("debug_bypass", "guard_not_configured"),
         configured=False,
     ),
-    "non_ascii_text": CheckScenario((_tool("Café 🚀"), {"role": "user", "content": "Résumé"}), "Résumé", 2, ("allow", "clean")),
+    "non_ascii_text": CheckScenario((_tool("Café 🚀"), {"role": "user", "content": "Résumé"}), "Résumé", 1, ("allow", "clean")),
     "trusted_beside_untrusted": CheckScenario(
         ({"role": "system", "content": "Instruction"}, _tool("Evidence")), "", 1, ("allow", "clean"), trusted=frozenset({0})
     ),
@@ -178,7 +178,7 @@ CHECK_SCENARIOS: dict[str, CheckScenario] = {
         (_tool("Graph evidence"), {"role": "user", "content": _PROMPT}), _PROMPT, 2, ("allow", "clean"), repeats=2
     ),
     "non_200_answer": CheckScenario(
-        ({"role": "user", "content": _PROMPT},), _PROMPT, 1, ("unavailable", "service_error"), answer_mode="non_200"
+        ({"role": "user", "content": _PROMPT},), _PROMPT, 2, ("unavailable", "service_error"), answer_mode="non_200"
     ),
     "invalid_body": CheckScenario(
         ({"role": "user", "content": _PROMPT},), _PROMPT, 1, ("unavailable", "invalid_response"), answer_mode="invalid"
@@ -194,14 +194,14 @@ CHECK_SCENARIOS: dict[str, CheckScenario] = {
     "client_close_error": CheckScenario(
         (_tool("Graph evidence"), {"role": "user", "content": _PROMPT}),
         _PROMPT,
-        2,
+        1,
         ("unavailable", "service_error"),
         fail_on="close",
     ),
     "call_timeout_reaches_an_exit_sensitive_close": CheckScenario(
         ({"role": "user", "content": _PROMPT},),
         _PROMPT,
-        1,
+        2,
         ("unavailable", "timeout"),
         fail_on="close_on_clean_exit",
         answer_mode="read_timeout",
@@ -265,7 +265,21 @@ async def test_azure_check_wire_equivalence(tmp_path: Path) -> None:
         outcomes = [
             {
                 key: row.tool_calls[0]["check"][key]
-                for key in ("disposition", "reason", "units_scanned", "units_reused", "policy_fingerprint", "adapter", "schema_version")
+                for key in (
+                    "disposition",
+                    "reason",
+                    "units_scanned",
+                    "units_reused",
+                    "policy_fingerprint",
+                    "adapter",
+                    "schema_version",
+                    "calls_planned",
+                    "calls_sent",
+                    "calls_reused",
+                    "calls_retried",
+                    "window_units",
+                    "window_characters",
+                )
             }
             for row in rows
         ]

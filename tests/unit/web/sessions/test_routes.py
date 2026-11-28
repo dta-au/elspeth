@@ -825,11 +825,8 @@ def _install_required_route_prompt_shields(app: FastAPI, monkeypatch: pytest.Mon
         assert type(payload) is dict and set(payload) == {"userPrompt", "documents"}
         assert type(payload["userPrompt"]) is str
         assert type(payload["documents"]) is list and all(type(item) is str for item in payload["documents"])
-        # The user prompt and the documents are inspected in separate calls.
-        if payload["userPrompt"]:
-            assert payload["documents"] == []
-        else:
-            assert payload["documents"]
+        # Every call carries the check prompt, with or without documents.
+        assert payload["userPrompt"]
         requests.append(payload)
         return httpx.Response(
             200,
