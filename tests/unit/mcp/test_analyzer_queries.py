@@ -40,8 +40,10 @@ from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.enums import CollectorGroupFailureReason, FrameKind
 from elspeth.contracts.errors import AuditIntegrityError, ExecutionError, TransformErrorReason
+from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.sink_effects import SinkEffectAttemptAction, SinkEffectAttemptRequest
+from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.collector_group_failure_holds import collector_group_failure_hold_error
 from elspeth.core.landscape.lineage import explain
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
@@ -2101,6 +2103,30 @@ class TestGetNodeStatesIncludeContext:
             assert "success_reason" in r
 
 
+class TestGetErrorsCanonicalDoubles:
+    """get_errors reads stored error rows back with the canonical decoder."""
+
+    def test_validation_row_double_beyond_2_53_reads_back_as_the_double(self) -> None:
+        from elspeth.mcp.analyzers.queries import get_errors
+
+        setup = make_recorder_with_run(run_id="err-double", source_node_id="src")
+        db, factory = setup.db, setup.factory
+        factory.data_flow.record_validation_error(
+            "src",
+            {"amount": float(2**60)},
+            "amount out of range",
+            "observed",
+            "quarantine",
+            coordination_token=leader_coordination_token(factory, "err-double"),
+        )
+
+        result = get_errors(db, factory, "err-double", error_type="validation")
+
+        (error,) = result["validation_errors"]
+        assert error["row_data"] == {"amount": float(2**60)}
+        assert type(error["row_data"]["amount"]) is float
+
+
 # ===========================================================================
 # list_collisions tests
 # ===========================================================================
@@ -2268,6 +2294,60 @@ class TestListCollisions:
         result_json = json.dumps(results, sort_keys=True)
         assert "active" not in result_json
         assert "inactive" not in result_json
+
+    def test_legacy_collision_double_beyond_2_53_is_fingerprinted_as_the_double(self) -> None:
+        """A raw legacy value stored as a canonical double is fingerprinted as that float, not as an int."""
+        from sqlalchemy import text
+
+        from elspeth.mcp.analyzers.queries import list_collisions
+
+        setup = make_recorder_with_run(run_id="large-double")
+        db = setup.db
+        factory = setup.factory
+        register_test_node(factory.data_flow, "large-double", "coalesce-node", node_type=NodeType.COALESCE, plugin_name="coalesce:merge")
+        _row, token = factory.data_flow.create_row_with_token(
+            setup.source_node_id,
+            row_index=0,
+            data={"x": 1},
+            source_row_index=0,
+            ingest_sequence=0,
+            coordination_token=leader_coordination_token(factory, "large-double"),
+        )
+        ns = factory.execution.begin_node_state(
+            token.token_id,
+            "coalesce-node",
+            step_index=1,
+            input_data={"x": 1},
+            member_token=leader_coordination_token(factory, "large-double").membership,
+        )
+        context_after = canonical_json(
+            {
+                "union_field_collision_values": {"amount": [["branch1", float(2**60)], ["branch2", "small"]]},
+                "union_field_origins": {"amount": "branch1"},
+            }
+        )
+        with db.write_connection() as conn:
+            conn.execute(
+                text(
+                    """
+                    UPDATE node_states
+                    SET status = 'COALESCED',
+                        completed_at = datetime('now'),
+                        context_after_json = :context_after
+                    WHERE state_id = :state_id
+                    """
+                ),
+                {"state_id": ns.state_id, "context_after": context_after},
+            )
+
+        results = list_collisions(db, factory, "large-double")
+
+        assert len(results) == 1
+        (field,) = results[0]["collision_fields"]
+        expected = {"value_hash": stable_hash(float(2**60)), "value_type": "float"}
+        assert field["winner_branch"] == "branch1"
+        assert field["winner_value_fingerprint"] == expected
+        assert field["competing_value_fingerprints"][0] == ("branch1", expected)
 
     def test_filters_out_overlap_only_fields(self) -> None:
         """list_collisions filters fields where all branches have identical values.

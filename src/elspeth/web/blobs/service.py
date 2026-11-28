@@ -28,7 +28,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from elspeth.contracts.blobs import BlobAtomicDeletionObligation, BlobCreationObligation, BlobDeletionPlan, blob_record_snapshot_hash
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.hashing import canonical_json
+from elspeth.contracts.hashing import canonical_json, canonical_json_loads
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.blobs.protocol import (
@@ -580,7 +580,7 @@ def _require_fork_cleanup_authorization(
         # envelope, so undecodable content is a corrupt audit trail, not a
         # foreign row: refuse cleanup rather than count past it.
         try:
-            content = json.loads(row.content)
+            content = canonical_json_loads(row.content)
         except (TypeError, json.JSONDecodeError) as exc:
             raise AuditIntegrityError("Fork blob cleanup found an undecodable session_fork audit row") from exc
         if (

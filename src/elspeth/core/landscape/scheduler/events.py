@@ -29,6 +29,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkStatus
 from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.errors import LandscapeRecordError
@@ -223,7 +224,7 @@ class SchedulerEventStore:
         )
         for event in recovery_events:
             try:
-                context = json.loads(event["context_json"])
+                context = canonical_json_loads(event["context_json"])
             except json.JSONDecodeError as exc:
                 raise AuditIntegrityError(
                     f"Corrupt scheduler recovery event context_json for event_id={event['event_id']!r}: {exc}"

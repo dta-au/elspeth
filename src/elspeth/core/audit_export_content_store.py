@@ -24,7 +24,7 @@ from elspeth.contracts.audit_export import (
     validate_content_namespace,
     validate_credential_free_identifier,
 )
-from elspeth.contracts.hashing import canonical_json
+from elspeth.contracts.hashing import canonical_json, canonical_json_loads
 from elspeth.core.config import AuditExportContentStoreSettings, LandscapeExportSettings
 
 _DIRECTORY_FLAGS: Final = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -365,7 +365,7 @@ class FilesystemAuditExportContentStore:
                     except OSError as marker_exc:
                         raise OSError("existing audit-export orphan marker is divergent") from marker_exc
                     try:
-                        existing = json.loads(existing_bytes)
+                        existing = canonical_json_loads(existing_bytes)
                         expected_keys = {"candidate_id", "content_refs", "marked_at", "schema"}
                         if (
                             set(existing) != expected_keys

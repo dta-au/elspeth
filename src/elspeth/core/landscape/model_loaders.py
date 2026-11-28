@@ -60,6 +60,7 @@ from elspeth.contracts.enums import (
     TriggerType,
 )
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.scheduler import SchedulerEvent, SchedulerEventType, TokenWorkStatus
 from elspeth.contracts.sink_effects import (
@@ -151,12 +152,11 @@ class NodeLoader:
         Converts node_type and determinism strings to enums.
         Parses schema_fields_json back to list.
         """
-        import json
 
         # Parse schema_fields_json back to list[dict[str, object]]
         schema_fields: list[dict[str, object]] | None = None
         if row.schema_fields_json is not None:
-            parsed_fields = json.loads(row.schema_fields_json)
+            parsed_fields = canonical_json_loads(row.schema_fields_json)
             if type(parsed_fields) is not list:
                 raise AuditIntegrityError(f"schema_fields_json must decode to list[dict], got {type(parsed_fields).__name__}")
             for idx, item in enumerate(parsed_fields):
