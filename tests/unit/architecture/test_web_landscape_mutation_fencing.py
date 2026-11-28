@@ -992,7 +992,7 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
 # RAGRetrievalTransform._record_readiness_check -> ctx.record_readiness_check#1.
 # Measured by scripts/fencing_inventory.py --baseline against a git archive of
 # f094597ac; the other four inventories and every violation set are unchanged.
-# Collector pre-hold restore (S13): 274 -> 275. Arrived 1, departed 0, moved 0:
+# Collector pre-hold restore: 274 -> 275. Arrived 1, departed 0, moved 0:
 # BarrierRecoveryCoordinator.restore_from_journal ->
 # self._scheduler.reset_adoption_marker_to_pending#3 (the collector arrival adopted
 # before its hold is reset to pending, after the coalesce and row_union resets).
@@ -1023,7 +1023,7 @@ _EXPECTED_CALL_COUNT = 275
 # _EXPECTED_CALL_COUNT.
 # 0.8.18 Chroma removal (2026-11-26): 9b4ad473… -> 9e9a57ec…, the eleven
 # departures named at _EXPECTED_CALL_COUNT.
-# Collector pre-hold restore (S13): 9e9a57ec… -> the value below, the one arrival
+# Collector pre-hold restore: 9e9a57ec… -> the value below, the one arrival
 # named at _EXPECTED_CALL_COUNT.
 _EXPECTED_PRODUCTION_CALLER_SHA256 = "da17a1b4570b23236781ddd09b28ccbb55823d764217d247834f7bb65f867cb3"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
