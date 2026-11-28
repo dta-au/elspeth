@@ -683,6 +683,28 @@ describe("detail level (elspeth-34e810312c)", () => {
 
   beforeEach(() => resetStore(usePreferencesStore));
 
+  it("shows only typed settlement messages in the normal run list", async () => {
+    const message = "This run was interrupted while reading its input; run it again.";
+    usePreferencesStore.setState({ showAdvanced: true });
+    render(
+      <RunsHistoryDrawer
+        onClose={vi.fn()}
+        runsOverride={[
+          uuidRun("cancelled", { settlement: "stopped_by_system", error: message }),
+          { id: "user-cancel", status: "cancelled", settlement: null, error: "run it again", started_at: "2026-08-29T09:00:00Z" } as never,
+        ]}
+      />,
+    );
+    expect(screen.getByText(message)).toBeInTheDocument();
+    expect(screen.queryByText("run it again")).not.toBeInTheDocument();
+    // Runs are numbered oldest first: the 09:00 user-cancelled run is Run 1,
+    // the 10:00 settled run is Run 2.
+    await userEvent.click(screen.getByRole("button", { name: /^Show detail for Run 2 · /i }));
+    expect(screen.queryByTestId("run-stored-failure-detail")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: /^Show detail for Run 1 · /i }));
+    expect(screen.getByTestId("run-stored-failure-detail")).toHaveTextContent("run it again");
+  });
+
   it("keeps the UUID out of visible text and aria-labels with the flag off, but in the label title", () => {
     const { container } = render(
       <RunsHistoryDrawer onClose={vi.fn()} runsOverride={[uuidRun("running")]} />,

@@ -1,0 +1,101 @@
+"""Recovery settlement decisions use typed refusal causes, not stored reason guesses."""
+
+import pytest
+
+from elspeth.contracts.checkpoint import ResumeRefusalCause
+from elspeth.contracts.enums import RunStatus
+from elspeth.web.coordination.contracts import RecoveryRequiredReason
+from elspeth.web.execution.envelope import EnvelopeRecoveryReason
+from elspeth.web.execution.recovery import RecoveryObservation, should_settle_mid_read
+from elspeth.web.execution.settlement import (
+    MID_READ,
+    RUNTIME_CHANGED,
+    RecoverySettlementKind,
+    select_recovery_settlement,
+    stored_recovery_settlement,
+)
+
+
+@pytest.mark.parametrize(
+    ("cause", "reason"),
+    [
+        (EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED, RecoveryRequiredReason.IMPLEMENTATION_DRIFT),
+        (EnvelopeRecoveryReason.RUNTIME_CHANGED, RecoveryRequiredReason.COMPATIBILITY_MISMATCH),
+        (ResumeRefusalCause.PLUGIN_IMPLEMENTATION_CHANGED, RecoveryRequiredReason.IMPLEMENTATION_DRIFT),
+        (ResumeRefusalCause.CANONICAL_VERSION_CHANGED, RecoveryRequiredReason.IMPLEMENTATION_DRIFT),
+        (ResumeRefusalCause.CHECKPOINT_FORMAT_INCOMPATIBLE, RecoveryRequiredReason.IMPLEMENTATION_DRIFT),
+        (ResumeRefusalCause.CHECKPOINT_TOPOLOGY_CHANGED, RecoveryRequiredReason.IMPLEMENTATION_DRIFT),
+        (EnvelopeRecoveryReason.DEPLOYMENT_CHANGED, RecoveryRequiredReason.GENERATION_DRIFT),
+        (EnvelopeRecoveryReason.SCHEMA_INCOMPATIBLE, RecoveryRequiredReason.GENERATION_DRIFT),
+        (EnvelopeRecoveryReason.PROTOCOL_INCOMPATIBLE, RecoveryRequiredReason.GENERATION_DRIFT),
+    ],
+)
+def test_each_drift_cause_keeps_its_stored_reason(
+    cause: EnvelopeRecoveryReason | ResumeRefusalCause, reason: RecoveryRequiredReason
+) -> None:
+    complete = select_recovery_settlement(sources_complete=True, cause=cause, user_intent=False)
+    queued = select_recovery_settlement(sources_complete=None, cause=cause, user_intent=False)
+    mid_read = select_recovery_settlement(sources_complete=False, cause=cause, user_intent=False)
+    assert complete is not None and complete.kind is RecoverySettlementKind.BUILD_CHANGED
+    assert complete.reason is reason and complete.abandon_running
+    assert queued is complete
+    assert mid_read is MID_READ
+    assert mid_read.kind is RecoverySettlementKind.INTERRUPTED_MID_READ
+    assert mid_read.reason is RecoveryRequiredReason.INCOMPLETE_SOURCE
+
+
+def test_non_drift_and_user_intent_keep_mid_read_precedence() -> None:
+    assert select_recovery_settlement(sources_complete=True, cause=ResumeRefusalCause.CHECKPOINT_MISSING, user_intent=False) is None
+    assert select_recovery_settlement(sources_complete=False, cause=EnvelopeRecoveryReason.POLICY_CHANGED, user_intent=False) is MID_READ
+    assert select_recovery_settlement(sources_complete=False, cause=EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED, user_intent=True) is None
+    assert MID_READ.abandon_running
+    assert select_recovery_settlement(sources_complete=False, cause=None, user_intent=False) is MID_READ
+
+
+@pytest.mark.parametrize(
+    ("status", "source", "expected"),
+    [
+        ("cancelled", "reconciler", "stopped_by_system"),
+        ("cancelled", "user", None),
+        ("cancelled", "operator", None),
+        ("cancelled", "shutdown", None),
+        ("cancelled", None, None),
+        ("running", "reconciler", None),
+        ("failed", "reconciler", None),
+    ],
+)
+def test_response_settlement_is_one_gate_for_reconciler_cancellation(status: str, source: str | None, expected: str | None) -> None:
+    assert stored_recovery_settlement(status=status, cancellation_source=source) == expected
+
+
+def test_prepared_admission_restarts_but_executing_mid_read_settles() -> None:
+    prepared = RecoveryObservation(RunStatus.RUNNING, False, None, sources_complete=False, admission_prepared=True)
+    reading = RecoveryObservation(RunStatus.RUNNING, False, None, sources_complete=False, admission_prepared=False)
+    assert not should_settle_mid_read(prepared)
+    assert should_settle_mid_read(reading)
+
+
+_BUILD_CHANGED_MESSAGE = "ELSPETH was updated while this run was in progress, and the run cannot continue on the new version; run it again."
+
+
+def test_runtime_change_has_cause_neutral_message() -> None:
+    selected = select_recovery_settlement(sources_complete=True, cause=EnvelopeRecoveryReason.RUNTIME_CHANGED, user_intent=False)
+    assert selected is RUNTIME_CHANGED
+    assert selected.reason is RecoveryRequiredReason.COMPATIBILITY_MISMATCH
+    assert selected.message == "The runtime environment changed while this run was in progress, and the run cannot continue; run it again."
+
+
+@pytest.mark.parametrize(
+    "cause",
+    [
+        EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED,
+        ResumeRefusalCause.PLUGIN_IMPLEMENTATION_CHANGED,
+        EnvelopeRecoveryReason.DEPLOYMENT_CHANGED,
+        EnvelopeRecoveryReason.SCHEMA_INCOMPATIBLE,
+        EnvelopeRecoveryReason.PROTOCOL_INCOMPATIBLE,
+    ],
+)
+def test_upgrade_causes_keep_the_build_changed_message(cause: EnvelopeRecoveryReason | ResumeRefusalCause) -> None:
+    """Implementation and generation drift are reached only through an ELSPETH upgrade."""
+    selected = select_recovery_settlement(sources_complete=True, cause=cause, user_intent=False)
+    assert selected is not None and selected.message == _BUILD_CHANGED_MESSAGE

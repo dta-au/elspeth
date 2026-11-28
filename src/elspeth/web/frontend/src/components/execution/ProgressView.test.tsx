@@ -333,6 +333,17 @@ describe("ProgressView", () => {
     expect(screen.getAllByText("Pipeline execution was cancelled.")).toHaveLength(2);
   });
 
+  it("uses a typed settlement for the visible and spoken terminal message", () => {
+    const message = "This run was interrupted while reading its input; run it again.";
+    (useWebSocket as ReturnType<typeof vi.fn>).mockReturnValue({
+      activeRunId: "run-1", wsDisconnected: false, progress: progressFixture({ status: "cancelled" }),
+    });
+    useExecutionStore.setState({ runs: [{ id: "run-1", status: "cancelled", settlement: "stopped_by_system", error: message } as never] });
+    render(<ProgressView />);
+    expect(screen.getByRole("status")).toHaveTextContent(message);
+    expect(screen.getAllByText(message)).toHaveLength(2);
+  });
+
   // R2-F5 (elspeth-139a345050): the striped bar carried role="progressbar"
   // with a hardcoded "in progress" label in EVERY state, including terminal
   // ones — so a finished run still visually and semantically claimed to be

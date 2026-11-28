@@ -1,0 +1,98 @@
+"""Typed decisions for recovery refusals that have a final user outcome."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Literal
+
+from elspeth.contracts.checkpoint import ResumeRefusalCause
+from elspeth.web.coordination.contracts import RecoveryRequiredReason
+from elspeth.web.execution.envelope import EnvelopeRecoveryReason
+
+
+class RecoverySettlementKind(StrEnum):
+    INTERRUPTED_MID_READ = "interrupted_mid_read"
+    BUILD_CHANGED = "build_changed"
+
+
+@dataclass(frozen=True)
+class RecoverySettlement:
+    kind: RecoverySettlementKind
+    reason: RecoveryRequiredReason
+    message: str
+    abandon_running: bool
+
+
+MID_READ = RecoverySettlement(
+    kind=RecoverySettlementKind.INTERRUPTED_MID_READ,
+    reason=RecoveryRequiredReason.INCOMPLETE_SOURCE,
+    message="This run was interrupted while reading its input; run it again.",
+    abandon_running=True,
+)
+BUILD_CHANGED_IMPLEMENTATION = RecoverySettlement(
+    kind=RecoverySettlementKind.BUILD_CHANGED,
+    reason=RecoveryRequiredReason.IMPLEMENTATION_DRIFT,
+    message="ELSPETH was updated while this run was in progress, and the run cannot continue on the new version; run it again.",
+    abandon_running=True,
+)
+# Schema, protocol and deployment generations change only with an ELSPETH
+# upgrade, so they say "ELSPETH was updated" like an implementation change.
+BUILD_CHANGED_GENERATION = RecoverySettlement(
+    kind=RecoverySettlementKind.BUILD_CHANGED,
+    reason=RecoveryRequiredReason.GENERATION_DRIFT,
+    message=BUILD_CHANGED_IMPLEMENTATION.message,
+    abandon_running=True,
+)
+# The interpreter or host platform changed (``current_runtime_fingerprint``),
+# which need not be an ELSPETH upgrade: cause-neutral text, and the stored
+# reason base already wrote for this refusal.
+RUNTIME_CHANGED = RecoverySettlement(
+    kind=RecoverySettlementKind.BUILD_CHANGED,
+    reason=RecoveryRequiredReason.COMPATIBILITY_MISMATCH,
+    message="The runtime environment changed while this run was in progress, and the run cannot continue; run it again.",
+    abandon_running=True,
+)
+
+DriftCause = EnvelopeRecoveryReason | ResumeRefusalCause
+
+_DRIFT_SETTLEMENTS: dict[DriftCause, RecoverySettlement] = {
+    EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED: BUILD_CHANGED_IMPLEMENTATION,
+    EnvelopeRecoveryReason.RUNTIME_CHANGED: RUNTIME_CHANGED,
+    ResumeRefusalCause.PLUGIN_IMPLEMENTATION_CHANGED: BUILD_CHANGED_IMPLEMENTATION,
+    ResumeRefusalCause.CANONICAL_VERSION_CHANGED: BUILD_CHANGED_IMPLEMENTATION,
+    ResumeRefusalCause.CHECKPOINT_FORMAT_INCOMPATIBLE: BUILD_CHANGED_IMPLEMENTATION,
+    ResumeRefusalCause.CHECKPOINT_TOPOLOGY_CHANGED: BUILD_CHANGED_IMPLEMENTATION,
+    EnvelopeRecoveryReason.DEPLOYMENT_CHANGED: BUILD_CHANGED_GENERATION,
+    EnvelopeRecoveryReason.SCHEMA_INCOMPATIBLE: BUILD_CHANGED_GENERATION,
+    EnvelopeRecoveryReason.PROTOCOL_INCOMPATIBLE: BUILD_CHANGED_GENERATION,
+}
+
+
+def select_recovery_settlement(*, sources_complete: bool | None, cause: DriftCause | None, user_intent: bool) -> RecoverySettlement | None:
+    """Apply mid-read precedence; an unknown cause never means build drift."""
+    if user_intent:
+        return None
+    if sources_complete is False:
+        return MID_READ
+    if cause is None:
+        return None
+    return _DRIFT_SETTLEMENTS.get(cause)
+
+
+SettlementGate = Literal["stopped_by_system"]
+STOPPED_BY_SYSTEM: SettlementGate = "stopped_by_system"
+
+
+def stored_recovery_settlement(*, status: str, cancellation_source: str | None) -> SettlementGate | None:
+    """Whether recovery settled this run; its stored ``error`` says why.
+
+    One gate value, not a per-reason type: ``recovery_required_reason`` cannot
+    tell a mid-read interruption from an unavailable retained input (both store
+    ``incomplete_source``), so a typed value derived from it could contradict
+    the message. Typed per-reason values need their own column (deferred).
+    Only the settlement writer stores ``cancellation_source='reconciler'``.
+    """
+    if status == "cancelled" and cancellation_source == "reconciler":
+        return STOPPED_BY_SYSTEM
+    return None

@@ -3,20 +3,30 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal, cast
+
+import structlog
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
 from elspeth.contracts.enums import RunStatus
-from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.core.checkpoint.recovery import NonResumableRunError
+from elspeth.contracts.errors import AbandonRefusedError, AuditIntegrityError, WriteLockHeldError
+from elspeth.core.checkpoint.recovery import NonResumableRunError, check_source_lifecycle_resumable
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
+from elspeth.core.landscape.schema import run_coordination_events_table, run_start_admissions_table
+from elspeth.engine.orchestrator.abandon import abandon_leaderless_run
+from elspeth.plugins.sinks._local_file_effects import LocalFilePreconditionError
 from elspeth.web.async_workers import run_sync_in_worker
+from elspeth.web.blobs.protocol import BlobNotFoundError, BlobQuotaExceededError, BlobStateError
 from elspeth.web.coordination.contracts import (
+    CancellationSource,
     FenceLossReason,
     RecoveryRequiredReason,
     RunSagaState,
@@ -27,10 +37,13 @@ from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.quota_authority import TokenUsageEntry
 from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.execution.accounting import load_run_accounting_from_db
+from elspeth.web.execution.envelope import EnvelopeRecoveryReason
 from elspeth.web.execution.schemas import CancelledData, CompletedData, FailedData, RunAccounting
-from elspeth.web.execution.service import _run_token_usage_entries, close_execute_lease_before_transfer
+from elspeth.web.execution.service import RunBridgeUnsettledError, _run_token_usage_entries, close_execute_lease_before_transfer
+from elspeth.web.execution.settlement import RecoverySettlement, select_recovery_settlement
 from elspeth.web.sessions.protocol import (
     SESSION_TERMINAL_RUN_STATUS_VALUES,
+    RecoverySettlementSupersededError,
     RunRecord,
     SessionOperationMutationTransaction,
     SessionRunStatus,
@@ -41,6 +54,8 @@ if TYPE_CHECKING:
     from elspeth.web.execution.service import ExecutionServiceImpl
     from elspeth.web.sessions.service import SessionServiceImpl
 
+slog = structlog.get_logger()
+
 
 @dataclass(frozen=True)
 class RecoveryObservation:
@@ -50,6 +65,83 @@ class RecoveryObservation:
     live_leader: bool
     accounting: RunAccounting | None
     token_usage_entries: tuple[TokenUsageEntry, ...] = ()
+    sources_complete: bool | None = None
+    admission_prepared: bool = False
+
+
+def should_settle_mid_read(observation: RecoveryObservation) -> bool:
+    """A prepared admission can restart even though its sources are all ready."""
+    return (
+        observation.status in {RunStatus.RUNNING, RunStatus.INTERRUPTED}
+        and observation.sources_complete is False
+        and not observation.admission_prepared
+    )
+
+
+# Terminal-status leaderships (``acquire_export_leadership`` /
+# ``acquire_reconciliation_leadership``) observe a terminal run without changing
+# its status, so they never explain how the run reached that status.
+_STATUS_PRESERVING_ENTRY_POINTS = frozenset({"export", "reconciliation"})
+
+# The leaderships under which a run's owner executes it. A run interrupted while
+# the newest of them was its latest status change was interrupted by that owner
+# (a drain), not by an abandon.
+_OWNER_ENTRY_POINTS = frozenset({"run", "resume", "prepared-restart"})
+
+# How many of a run's newest leaderships are read to learn who interrupted it.
+# That leadership is normally at or near the top: a draining owner interrupts
+# under its own leadership, and recovery settles a run it takes over in the same
+# pass, under one reconciliation leadership, so its abandon sits second from the
+# top. The margin covers a few exports or recovery attempts in between. A run
+# whose interruption is not among them takes base's path, and the read never
+# grows with how many passes a run has been stuck.
+_INTERRUPTION_LOOKUP_LEADERSHIPS = 8
+
+
+def _interruption_entry_point(db: LandscapeDB, run_id: str) -> str | None:
+    """The entry point of the leadership behind the run's latest status change, or None if not found.
+
+    Only the most recent status-changing leadership counts: an older abandon
+    followed by a resume (or any later leader) belongs to an earlier
+    interruption. Only the newest ``_INTERRUPTION_LOOKUP_LEADERSHIPS`` are read; a
+    leadership older than that is not found. Leadership event contexts are our
+    own audit data, so a malformed one is an integrity failure, not a default.
+    """
+    with db.engine.connect() as conn:
+        rows = conn.execute(
+            select(run_coordination_events_table.c.context_json)
+            .where(
+                run_coordination_events_table.c.run_id == run_id,
+                run_coordination_events_table.c.event_type == "leader_acquire",
+            )
+            .order_by(run_coordination_events_table.c.seq.desc())
+            .limit(_INTERRUPTION_LOOKUP_LEADERSHIPS)
+        ).scalars()
+        for context_json in rows:
+            try:
+                context = json.loads(context_json)
+            except json.JSONDecodeError as exc:
+                raise AuditIntegrityError("Invalid Landscape leadership event context") from exc
+            if type(context) is not dict or "entry_point" not in context:
+                raise AuditIntegrityError("Invalid Landscape leadership event context")
+            entry_point = context["entry_point"]
+            if type(entry_point) is not str:
+                raise AuditIntegrityError("Invalid Landscape leadership event entry point")
+            if entry_point in _STATUS_PRESERVING_ENTRY_POINTS:
+                continue
+            return entry_point
+    return None
+
+
+def interruption_entry_point(landscape_url: str, run_id: str, *, create_tables: bool, passphrase: str | None = None) -> str | None:
+    """``_interruption_entry_point`` on its own Landscape connection."""
+    with LandscapeDB.from_url(landscape_url, create_tables=create_tables, passphrase=passphrase) as db:
+        return _interruption_entry_point(db, run_id)
+
+
+def interrupted_by_its_owner(landscape_url: str, run_id: str, *, create_tables: bool, passphrase: str | None = None) -> bool:
+    """Whether Landscape positively shows the run's owner interrupted it; not found is False."""
+    return interruption_entry_point(landscape_url, run_id, create_tables=create_tables, passphrase=passphrase) in _OWNER_ENTRY_POINTS
 
 
 def observe_run(landscape_url: str, run_id: str, *, create_tables: bool, passphrase: str | None = None) -> RecoveryObservation:
@@ -59,27 +151,63 @@ def observe_run(landscape_url: str, run_id: str, *, create_tables: bool, passphr
         if run is None:
             return RecoveryObservation(None, False, None)
         entries = _run_token_usage_entries(db, landscape_run_id=run_id)
+        sources_complete = check_source_lifecycle_resumable(db, run_id).check.can_resume
+        with db.engine.connect() as conn:
+            admission_state = conn.execute(
+                select(run_start_admissions_table.c.state).where(run_start_admissions_table.c.run_id == run_id)
+            ).scalar_one_or_none()
+        admission_prepared = admission_state == "prepared"
         if run.status == RunStatus.RUNNING:
-            return RecoveryObservation(run.status, repositories.run_coordination.live_leader(run_id=run_id) is not None, None, entries)
+            return RecoveryObservation(
+                run.status,
+                repositories.run_coordination.live_leader(run_id=run_id) is not None,
+                None,
+                entries,
+                sources_complete,
+                admission_prepared=admission_prepared,
+            )
         if run.status in {RunStatus.FAILED, RunStatus.INTERRUPTED}:
             return RecoveryObservation(
                 run.status,
                 repositories.run_coordination.live_leader(run_id=run_id) is not None,
                 load_run_accounting_from_db(db, landscape_run_id=run_id),
                 entries,
+                sources_complete,
+                admission_prepared=admission_prepared,
             )
-        return RecoveryObservation(run.status, False, load_run_accounting_from_db(db, landscape_run_id=run_id), entries)
+        return RecoveryObservation(
+            run.status,
+            False,
+            load_run_accounting_from_db(db, landscape_run_id=run_id),
+            entries,
+            sources_complete,
+            admission_prepared=admission_prepared,
+        )
 
 
-def project_terminal(transaction: SessionOperationMutationTransaction, *, run: RunRecord, observation: RecoveryObservation) -> None:
-    """Commit status, audited counters and one terminal event together."""
+def project_terminal(
+    transaction: SessionOperationMutationTransaction,
+    *,
+    run: RunRecord,
+    observation: RecoveryObservation,
+    stored_failure_detail: bool = False,
+) -> None:
+    """Commit status, audited counters and one terminal event together.
+
+    ``stored_failure_detail`` is for the closing repair of recovery's own
+    populations only: a Sessions-failed run's repaired event carries its
+    stored ``error``. Base's route keeps base's event detail.
+    """
     accounting = observation.accounting
     assert accounting is not None
     assert observation.status is not None and observation.status != RunStatus.RUNNING
     status = cast(SessionRunStatus, "cancelled" if observation.status == RunStatus.INTERRUPTED else observation.status.value)
     if run.status in SESSION_TERMINAL_RUN_STATUS_VALUES and run.status != status:
         raise AuditIntegrityError("Recovered Sessions terminal status contradicts Landscape")
-    error = "Recovered authoritative failed Landscape run" if status == "failed" else None
+    if stored_failure_detail and run.status == "failed":
+        error = run.error
+    else:
+        error = "Recovered authoritative failed Landscape run" if status == "failed" else None
     counters = {
         "rows_processed": accounting.source.rows_processed,
         "rows_succeeded": accounting.tokens.succeeded,
@@ -132,6 +260,149 @@ def project_terminal(transaction: SessionOperationMutationTransaction, *, run: R
     )
 
 
+# How long a terminal run may keep failing its closing steps before recovery
+# gives up. Measured from ``runs.finished_at`` (database time, written with the
+# terminal status), so the bound survives restarts and crash loops with no new
+# state. 15 min is three passes at the 300 s default interval: enough for a
+# transient disk or database fault to clear, while a fault that outlives it is
+# persistent and retrying it every pass forever is the unbounded-growth defect.
+_CLOSE_RETRY_WINDOW = timedelta(minutes=15)
+_CLOSE_FAILURE_MESSAGE = "Some output files of this run could not be finalized; the problem has been logged for an operator."
+_CLOSE_ENVIRONMENT_ERRORS = (
+    OSError,
+    SQLAlchemyError,
+    BlobNotFoundError,
+    BlobQuotaExceededError,
+    BlobStateError,
+    LocalFilePreconditionError,
+)
+# What an envelope restore raises when its environment is unavailable, from its
+# raise sites: the Sessions, identity, user-secret and blob databases
+# (SQLAlchemyError); the package, dependency-metadata and retained-input file
+# reads (OSError, which includes TimeoutError); and the loop bridge of the blob
+# check, which gives up on a call that hangs (RunBridgeUnsettledError). A drift
+# or other verdict is ``ExecutionEnvelopeRefused``; anything else propagates.
+_RESTORE_ENVIRONMENT_ERRORS = (OSError, SQLAlchemyError, RunBridgeUnsettledError)
+
+
+def _settled_by_recovery(run: RunRecord) -> bool:
+    """Whether recovery's own settlement wrote this terminal status.
+
+    Only the settlement writer stores ``cancellation_source='reconciler'``.
+    """
+    return run.status == "cancelled" and run.cancellation_source is CancellationSource.RECONCILER
+
+
+def repair_terminal_event(transaction: SessionOperationMutationTransaction, *, run: RunRecord, observation: RecoveryObservation) -> bool:
+    """Ensure a run whose terminal status is durable has its one terminal event.
+
+    Idempotent (``append_terminal_run_event_once``). Returns False when no
+    honest payload can be built, which the caller counts as a failed attempt.
+    """
+    if run.status not in SESSION_TERMINAL_RUN_STATUS_VALUES:
+        raise AuditIntegrityError("Terminal event repair requires a terminal session run")
+    if observation.status is not None and observation.status != RunStatus.RUNNING and observation.accounting is not None:
+        observed = "cancelled" if observation.status == RunStatus.INTERRUPTED else observation.status.value
+        if observed == run.status:
+            project_terminal(transaction, run=run, observation=observation, stored_failure_detail=True)
+            return True
+    if run.status == "cancelled":
+        # No agreeing Landscape accounting (for example a run cancelled before
+        # it started): the run's own stored counters are the record.
+        transaction.runs.append_terminal_run_event_once(
+            run_id=run.id,
+            timestamp=datetime.now(UTC),
+            event_type="cancelled",
+            data=CancelledData(
+                source_rows_processed=run.rows_processed,
+                tokens_succeeded=run.rows_succeeded,
+                tokens_failed=run.rows_failed,
+                tokens_quarantined=run.rows_quarantined,
+                tokens_routed_success=run.rows_routed_success,
+                tokens_routed_failure=run.rows_routed_failure,
+            ).model_dump(mode="json"),
+        )
+        return True
+    if run.status == "failed":
+        if run.error is None:
+            # RunRecord enforces an error on every failed run: this is damage, not a retryable attempt.
+            raise AuditIntegrityError("Failed session run has no error")
+        transaction.runs.append_terminal_run_event_once(
+            run_id=run.id,
+            timestamp=datetime.now(UTC),
+            event_type="failed",
+            data=FailedData(detail=run.error, node_id=None).model_dump(mode="json"),
+        )
+        return True
+    # A completed outcome's event carries Landscape accounting; without an
+    # agreeing observation there is nothing honest to write.
+    return False
+
+
+def project_settlement(
+    transaction: SessionOperationMutationTransaction,
+    *,
+    run: RunRecord,
+    observation: RecoveryObservation,
+    settlement: RecoverySettlement,
+) -> None:
+    """Write the final user outcome and its typed audit reason atomically."""
+    if run.cancel_requested_at is not None:
+        raise AuditIntegrityError("User cancellation cannot be replaced by recovery settlement")
+    # ``run`` is a snapshot from before this transaction; a user cancel may
+    # have landed since. Checked first, before any status transition.
+    transaction.runs.require_recovery_settlement_open(run_id=run.id)
+    if run.status in SESSION_TERMINAL_RUN_STATUS_VALUES and run.status != "cancelled":
+        raise AuditIntegrityError("Recovery settlement contradicts a terminal session run")
+    accounting = observation.accounting
+    counters = {
+        "rows_processed": accounting.source.rows_processed if accounting is not None else run.rows_processed,
+        "rows_succeeded": accounting.tokens.succeeded if accounting is not None else run.rows_succeeded,
+        "rows_failed": accounting.tokens.failed if accounting is not None else run.rows_failed,
+        "rows_routed_success": accounting.routing.routed_success if accounting is not None else run.rows_routed_success,
+        "rows_routed_failure": accounting.routing.routed_failure if accounting is not None else run.rows_routed_failure,
+        "rows_quarantined": accounting.routing.quarantined if accounting is not None else run.rows_quarantined,
+    }
+    if run.status == "pending":
+        transaction.runs.transition_run_status(
+            run_id=run.id,
+            status="running",
+            error=None,
+            landscape_run_id=str(run.id) if observation.status is not None and run.landscape_run_id is None else None,
+            **counters,
+        )
+    if run.status not in SESSION_TERMINAL_RUN_STATUS_VALUES:
+        transaction.runs.transition_run_status(
+            run_id=run.id,
+            status="cancelled",
+            error=settlement.message,
+            landscape_run_id=str(run.id)
+            if observation.status is not None and run.status != "pending" and run.landscape_run_id is None
+            else None,
+            **counters,
+        )
+    if run.status == "cancelled" and run.cancellation_source is not None and run.cancellation_source.value == "reconciler":
+        # The first pass already committed its cause. A later upgrade may
+        # select a different entry; never relabel the durable user outcome.
+        if run.error is None or run.recovery_required_reason is None:
+            raise AuditIntegrityError("Recovered settlement has no stored cause or message")
+    else:
+        transaction.runs.mark_recovery_settlement(run_id=run.id, reason=settlement.reason, message=settlement.message)
+    transaction.runs.append_terminal_run_event_once(
+        run_id=run.id,
+        timestamp=datetime.now(UTC),
+        event_type="cancelled",
+        data=CancelledData(
+            source_rows_processed=counters["rows_processed"],
+            tokens_succeeded=counters["rows_succeeded"],
+            tokens_failed=counters["rows_failed"],
+            tokens_quarantined=counters["rows_quarantined"],
+            tokens_routed_success=counters["rows_routed_success"],
+            tokens_routed_failure=counters["rows_routed_failure"],
+        ).model_dump(mode="json"),
+    )
+
+
 class RunRecoveryCoordinator:
     """Claim expired web ownership, then reconcile or transfer to an executor."""
 
@@ -151,8 +422,13 @@ class RunRecoveryCoordinator:
         self._landscape_url = landscape_url
         self._create_tables = create_tables
         self._landscape_passphrase = landscape_passphrase
+        # Set for the rest of a pass once a drift check's loop bridge gives up,
+        # so the drift check adds at most one give-up per pass (startup runs a
+        # pass before readiness).
+        self._drift_check_gave_up = False
 
     async def recover(self) -> None:
+        self._drift_check_gave_up = False
         candidates = await self._sessions.list_recoverable_run_records()
         for candidate in candidates:
             if str(candidate.id) in self._execution.get_live_run_ids():
@@ -170,26 +446,196 @@ class RunRecoveryCoordinator:
             return False
         return True
 
-    async def _reconcile_terminal(self, run: RunRecord, observation: RecoveryObservation, lease: SessionOperationLease) -> None:
+    async def _reconcile_terminal(
+        self,
+        run: RunRecord,
+        observation: RecoveryObservation,
+        lease: SessionOperationLease,
+        settlement: RecoverySettlement | None = None,
+        *,
+        preserve_outputs: bool = False,
+    ) -> None:
+        """Project the terminal outcome, then finish the run's outputs.
+
+        ``preserve_outputs`` is for a settlement of a run THIS recovery took
+        over from a dead leader. Its partial artefacts may still be served by
+        the run-outputs route today (it verifies bytes against the audit
+        hash, not run status), so recovery leaves the files and blob rows
+        exactly as found and only closes its own output step.
+        """
+        if preserve_outputs and settlement is None:
+            raise AuditIntegrityError("Only a recovery settlement may preserve run outputs")
         if not await self._rebind(run, lease):
             return
         await self._reconcile_token_usage(run, observation, lease)
         await run_sync_in_worker(
             self._sessions.session_operation_authority.mutate,
             lease.context,
-            lambda tx: project_terminal(tx, run=run, observation=observation),
+            lambda tx: (
+                project_settlement(tx, run=run, observation=observation, settlement=settlement)
+                if settlement is not None
+                else project_terminal(tx, run=run, observation=observation)
+            ),
         )
-        result = await self._blobs.finalize_run_output_blobs(
-            run.id,
-            success=observation.status not in {RunStatus.FAILED, RunStatus.INTERRUPTED},
-            session_operation_context=lease.context,
-        )
+        if preserve_outputs:
+            await run_sync_in_worker(
+                self._sessions.session_operation_authority.mutate,
+                lease.context,
+                lambda tx: tx.runs.mark_recovery_outputs_finalized(run_id=run.id, finalize_failure=None),
+            )
+            return
+        try:
+            result = await self._blobs.finalize_run_output_blobs(
+                run.id,
+                success=settlement is None and observation.status not in {RunStatus.FAILED, RunStatus.INTERRUPTED},
+                session_operation_context=lease.context,
+            )
+        except _CLOSE_ENVIRONMENT_ERRORS as exc:
+            if settlement is None:
+                raise
+            await self._close_failed_attempt(
+                await self._sessions.get_run(run.id), lease, cause="output_finalization_failed", blob_errors=[type(exc).__name__]
+            )
+            return
         if not result.errors:
             await run_sync_in_worker(
                 self._sessions.session_operation_authority.mutate,
                 lease.context,
-                lambda tx: tx.runs.mark_recovery_outputs_finalized(run_id=run.id),
+                lambda tx: tx.runs.mark_recovery_outputs_finalized(run_id=run.id, finalize_failure=None),
             )
+        elif settlement is not None:
+            # The settled status landed in the transaction above; the snapshot
+            # predates it, so re-read for finished_at. Bounded like any other
+            # failed closing step: a settlement is never retried forever.
+            await self._close_failed_attempt(
+                await self._sessions.get_run(run.id),
+                lease,
+                cause="output_finalization_failed",
+                blob_errors=[error.exc_type for error in result.errors],
+            )
+
+    async def _close_projected_run(self, run: RunRecord, observation: RecoveryObservation, lease: SessionOperationLease) -> None:
+        """Finish the closing steps of a run whose terminal status is already durable.
+
+        Only for the two terminal populations base never had: a user-cancelled
+        run (saga ``cancel_pending``) and recovery's own settlement
+        (``_settled_by_recovery``) whose closing steps did not finish. Every
+        other terminal row keeps base's route.
+
+        Repairs a missing terminal event, retries output finalization, and
+        marks the saga terminal only when both succeeded (the owner's order).
+        Retries are bounded by age, not count: once the run has been terminal
+        longer than ``_CLOSE_RETRY_WINDOW`` (from ``runs.finished_at``), a
+        failed attempt closes the saga with the failure recorded and an
+        operator error logged, so the run fails closed and visibly. A refused
+        rebind is not an attempt: a live owner may still be closing.
+        """
+        if not await self._rebind(run, lease):
+            return
+        event_written = await run_sync_in_worker(
+            self._sessions.session_operation_authority.mutate,
+            lease.context,
+            lambda tx: repair_terminal_event(tx, run=run, observation=observation),
+        )
+        if (
+            _settled_by_recovery(run)
+            and observation.status == RunStatus.INTERRUPTED
+            and await run_sync_in_worker(self._interrupter_of, run) == "abandon"
+        ):
+            # The settlement preserved the outputs of a run recovery took over
+            # (``preserve_outputs``); its re-entry after a crash does the same
+            # and only closes the output step. A cancelled run's event is
+            # always repairable from its stored counters.
+            await run_sync_in_worker(
+                self._sessions.session_operation_authority.mutate,
+                lease.context,
+                lambda tx: tx.runs.mark_recovery_outputs_finalized(run_id=run.id, finalize_failure=None),
+            )
+            return
+        try:
+            result = await self._blobs.finalize_run_output_blobs(
+                run.id,
+                success=run.status not in {"failed", "cancelled"},
+                session_operation_context=lease.context,
+            )
+        except _CLOSE_ENVIRONMENT_ERRORS as exc:
+            await self._close_failed_attempt(
+                run,
+                lease,
+                cause="terminal_event_unrepairable" if not event_written else "output_finalization_failed",
+                blob_errors=[type(exc).__name__],
+            )
+            return
+        if event_written and not result.errors:
+            await run_sync_in_worker(
+                self._sessions.session_operation_authority.mutate,
+                lease.context,
+                lambda tx: tx.runs.mark_recovery_outputs_finalized(run_id=run.id, finalize_failure=None),
+            )
+            return
+        await self._close_failed_attempt(
+            run,
+            lease,
+            cause="terminal_event_unrepairable" if not event_written else "output_finalization_failed",
+            blob_errors=[error.exc_type for error in result.errors],
+        )
+
+    def _interrupter_of(self, run: RunRecord) -> str | None:
+        """Who interrupted this run (read only for interrupted runs recovery settled)."""
+        return interruption_entry_point(
+            self._landscape_url,
+            str(run.id),
+            create_tables=self._create_tables,
+            passphrase=self._landscape_passphrase,
+        )
+
+    async def _close_failed_attempt(self, run: RunRecord, lease: SessionOperationLease, *, cause: str, blob_errors: list[str]) -> None:
+        """Retry a failed closing step on later passes, until the run is too old to keep retrying.
+
+        ``run`` must be read after its terminal status landed. Past the
+        window an operator error is logged and the run leaves discovery:
+        an output failure closes the saga with the failure shown to the
+        user; an unrepairable event (only ever a successful run's, whose
+        Sessions outcome disagrees with Landscape) is own-data corruption,
+        so the run fails closed as ``recovery_required`` with its outcome
+        text untouched.
+        """
+        finished_at = run.finished_at
+        if finished_at is None:
+            raise AuditIntegrityError("Terminal session run has no finished_at")
+        # Application clock against database-written finished_at: skew is
+        # seconds against a 15 min window.
+        terminal_for = datetime.now(UTC) - finished_at
+        if terminal_for < _CLOSE_RETRY_WINDOW:
+            slog.warning(
+                "run_recovery_close_retry",
+                run_id=str(run.id),
+                cause=cause,
+                blob_errors=blob_errors,
+                terminal_for_seconds=int(terminal_for.total_seconds()),
+                retry_window_seconds=int(_CLOSE_RETRY_WINDOW.total_seconds()),
+            )
+            return
+        if cause == "output_finalization_failed":
+            await run_sync_in_worker(
+                self._sessions.session_operation_authority.mutate,
+                lease.context,
+                lambda tx: tx.runs.mark_recovery_outputs_finalized(run_id=run.id, finalize_failure=_CLOSE_FAILURE_MESSAGE),
+            )
+        else:
+            await run_sync_in_worker(
+                self._sessions.session_operation_authority.mutate,
+                lease.context,
+                lambda tx: tx.runs.mark_unclosable_success_recovery_required(run_id=run.id),
+            )
+        slog.error(
+            "run_recovery_close_abandoned",
+            run_id=str(run.id),
+            cause=cause,
+            blob_errors=blob_errors,
+            terminal_for_seconds=int(terminal_for.total_seconds()),
+            operator_action="inspect this run's output blobs and storage; recovery no longer retries it",
+        )
 
     async def _reconcile_token_usage(self, run: RunRecord, observation: RecoveryObservation, lease: SessionOperationLease) -> None:
         """Replay exact durable call identities before releasing recovery custody.
@@ -207,14 +653,172 @@ class RunRecoveryCoordinator:
                 entries=observation.token_usage_entries,
             )
 
+    async def _drift_cause(self, run: RunRecord, lease: SessionOperationLease) -> EnvelopeRecoveryReason | None:
+        """The envelope's refusal cause, or None when the restore environment is unavailable.
+
+        Unavailable means no drift verdict: the run then takes base's route
+        (the plain terminal reconcile, or ``recover_run``), which base took
+        without this restore. After a loop-bridge give-up, later candidates in
+        the same pass skip the check and take base's route without waiting.
+        """
+        if self._drift_check_gave_up:
+            slog.warning(
+                "run_recovery_drift_check_unavailable",
+                run_id=str(run.id),
+                exc_class=RunBridgeUnsettledError.__name__,
+                operator_action="none; the run takes the ordinary recovery path",
+            )
+            return None
+        try:
+            return await self._execution.recovery_envelope_refusal(run, lease)
+        except _RESTORE_ENVIRONMENT_ERRORS as exc:
+            if isinstance(exc, RunBridgeUnsettledError):
+                self._drift_check_gave_up = True
+            slog.warning(
+                "run_recovery_drift_check_unavailable",
+                run_id=str(run.id),
+                exc_class=type(exc).__name__,
+                operator_action="none; the run takes the ordinary recovery path",
+            )
+            return None
+
+    async def _reconcile_or_transfer(self, run: RunRecord, observation: RecoveryObservation, lease: SessionOperationLease) -> bool:
+        """Base's route: reconcile a terminal Landscape run, else hand the run to ``recover_run``.
+
+        Returns whether the lease was transferred to an executor.
+        """
+        if observation.status is not None and observation.status != RunStatus.RUNNING:
+            if observation.status in {RunStatus.FAILED, RunStatus.INTERRUPTED}:
+                # Separate from the bounded shared worker pool: the lock
+                # owner waits for async Sessions/blob work on that pool.
+                task = lease.create_task(
+                    asyncio.to_thread(
+                        self._reconcile_resumable_terminal,
+                        run,
+                        observation.status,
+                        lease,
+                        asyncio.get_running_loop(),
+                    ),
+                    name="run-terminal-reconciliation",
+                )
+                await asyncio.shield(task)
+            else:
+                await self._reconcile_terminal(run, observation, lease)
+            return False
+        if not await self._rebind(run, lease):
+            return False
+        await self._reconcile_token_usage(run, observation, lease)
+        if observation.status is None and await self._sessions.get_run_execution_input(run.id) is None:
+            await run_sync_in_worker(
+                self._sessions.session_operation_authority.mutate,
+                lease.context,
+                lambda tx: tx.runs.mark_recovery_required(run_id=run.id, reason=RecoveryRequiredReason.MISSING_BASELINE),
+            )
+            return False
+        return await self._execution.recover_run(run, lease, resume_existing=observation.status is not None)
+
+    async def _settle_recovery(
+        self,
+        run: RunRecord,
+        observation: RecoveryObservation,
+        lease: SessionOperationLease,
+        settlement: RecoverySettlement,
+    ) -> None:
+        abandoned_here = False
+        if observation.status == RunStatus.RUNNING and settlement.abandon_running:
+
+            def abandon() -> None:
+                with LandscapeDB.from_url(
+                    self._landscape_url,
+                    create_tables=self._create_tables,
+                    passphrase=self._landscape_passphrase,
+                ) as db:
+                    abandon_leaderless_run(db, str(run.id))
+
+            # Base rebinds before its first write for a RUNNING row and writes
+            # nothing when the rebind is refused; the takeover is such a write.
+            if not await self._rebind(run, lease):
+                return
+            await run_sync_in_worker(lease.guard_external_effect)
+            try:
+                await run_sync_in_worker(abandon)
+            except (AbandonRefusedError, NonResumableRunError, WriteLockHeldError) as exc:
+                # A competing leader (e.g. a CLI resume) took the seat, or the
+                # run became terminal, after observation. That is a normal
+                # outcome, not a recovery failure: write nothing and let the
+                # next pass observe the new state.
+                slog.warning(
+                    "run_recovery_settlement_deferred",
+                    run_id=str(run.id),
+                    settlement=settlement.kind.value,
+                    exc_class=type(exc).__name__,
+                    operator_action="none; the next recovery pass re-observes this run",
+                )
+                return
+            abandoned_here = True
+            observation = await run_sync_in_worker(
+                observe_run,
+                self._landscape_url,
+                str(run.id),
+                create_tables=self._create_tables,
+                passphrase=self._landscape_passphrase,
+            )
+        try:
+            # A FAILED run is never settled here: its own failure stands. It
+            # takes the deferral below, and the next pass reconciles it to
+            # ``failed`` as base does.
+            if observation.status == RunStatus.INTERRUPTED:
+                task = lease.create_task(
+                    asyncio.to_thread(
+                        self._reconcile_resumable_terminal,
+                        run,
+                        observation.status,
+                        lease,
+                        asyncio.get_running_loop(),
+                        settlement,
+                        # Only this call's own abandon keeps the outputs. A run
+                        # found already interrupted (only its owner's drain
+                        # reaches here) finalizes them as base does.
+                        abandoned_here,
+                    ),
+                    name="run-recovery-settlement",
+                )
+                await asyncio.shield(task)
+            elif observation.status is None:
+                await self._reconcile_terminal(run, observation, lease, settlement)
+            else:
+                slog.warning(
+                    "run_recovery_settlement_deferred",
+                    run_id=str(run.id),
+                    settlement=settlement.kind.value,
+                    landscape_status=observation.status.value,
+                    operator_action="none; the next recovery pass re-observes this run",
+                )
+                return
+        except RecoverySettlementSupersededError as exc:
+            # The user cancelled after this pass read the run; the settlement
+            # transaction rolled back. The next pass takes the user-cancel path.
+            slog.warning(
+                "run_recovery_settlement_deferred",
+                run_id=str(run.id),
+                settlement=settlement.kind.value,
+                exc_class=type(exc).__name__,
+                operator_action="none; the next recovery pass re-observes this run",
+            )
+
     def _reconcile_resumable_terminal(
         self,
         run: RunRecord,
         expected_status: RunStatus,
         lease: SessionOperationLease,
         loop: asyncio.AbstractEventLoop,
+        settlement: RecoverySettlement | None = None,
+        preserve_outputs: bool = False,
     ) -> None:
         """Hold Landscape authority across projection and output finalization.
+
+        With ``settlement``, the same held seat covers the settled projection,
+        so the session outcome is durable before the seat is released.
 
         The worker owns the Landscape transaction; Sessions transactions run
         briefly on the event loop's workers. No Sessions transaction spans a
@@ -253,7 +857,10 @@ class RunRecoveryCoordinator:
                         _run_token_usage_entries(db, landscape_run_id=str(run.id)),
                     )
                     lease.guard_external_effect()
-                    asyncio.run_coroutine_threadsafe(self._reconcile_terminal(run, observation, lease), loop).result()
+                    asyncio.run_coroutine_threadsafe(
+                        self._reconcile_terminal(run, observation, lease, settlement, preserve_outputs=preserve_outputs),
+                        loop,
+                    ).result()
             finally:
                 repositories.run_coordination.release_seat(token=token)
 
@@ -297,15 +904,46 @@ class RunRecoveryCoordinator:
             if observation.live_leader:
                 return
             if run.saga_state is RunSagaState.ADMISSION_REFUSAL_PENDING:
+                # Base's branch. Its only writer also writes status ``failed``,
+                # so it precedes the Sessions-terminal routing below.
                 if not await self._rebind(run, lease):
                     return
                 await self._reconcile_token_usage(run, observation, lease)
                 transferred = await self._execution.recover_run(run, lease, resume_existing=observation.status is not None)
                 return
-            if observation.status is not None and observation.status != RunStatus.RUNNING:
-                if observation.status in {RunStatus.FAILED, RunStatus.INTERRUPTED}:
-                    # Separate from the bounded shared worker pool: the lock
-                    # owner waits for async Sessions/blob work on that pool.
+            if run.status in SESSION_TERMINAL_RUN_STATUS_VALUES:
+                # Sessions has already committed the outcome: recovery never
+                # abandons or settles it. The two populations base never had
+                # take the bounded close; every other terminal row takes base's
+                # route, with no mid-read or drift step.
+                if run.saga_state is RunSagaState.CANCEL_PENDING or _settled_by_recovery(run):
+                    await self._close_projected_run(run, observation, lease)
+                    return
+                transferred = await self._reconcile_or_transfer(run, observation, lease)
+                return
+            if observation.status is None and await self._sessions.get_run_execution_input(run.id) is None:
+                # Durable admission writes the run and its execution input in one
+                # transaction, so this is damage. Checked before every branch that
+                # would restore an envelope (user cancel, build drift), which
+                # would otherwise raise out of the recovery pass.
+                if not await self._rebind(run, lease):
+                    return
+                await self._reconcile_token_usage(run, observation, lease)
+                await run_sync_in_worker(
+                    self._sessions.session_operation_authority.mutate,
+                    lease.context,
+                    lambda tx: tx.runs.mark_recovery_required(run_id=run.id, reason=RecoveryRequiredReason.MISSING_BASELINE),
+                )
+                return
+            if run.cancel_requested_at is not None and observation.status in {
+                None,
+                RunStatus.RUNNING,
+                RunStatus.INTERRUPTED,
+                RunStatus.FAILED,
+            }:
+                # A successful engine result is immutable and wins over a late
+                # cancel: those observations take the terminal reconcile below.
+                if observation.status in {RunStatus.INTERRUPTED, RunStatus.FAILED}:
                     task = lease.create_task(
                         asyncio.to_thread(
                             self._reconcile_resumable_terminal,
@@ -314,23 +952,65 @@ class RunRecoveryCoordinator:
                             lease,
                             asyncio.get_running_loop(),
                         ),
-                        name="run-terminal-reconciliation",
+                        name="run-user-cancel-reconciliation",
                     )
                     await asyncio.shield(task)
                 else:
-                    await self._reconcile_terminal(run, observation, lease)
+                    if not await self._rebind(run, lease):
+                        return
+                    await self._reconcile_token_usage(run, observation, lease)
+                    transferred = await self._execution.recover_run(run, lease, resume_existing=observation.status is not None)
+                    if not transferred:
+                        cancelled_observation = await run_sync_in_worker(
+                            observe_run,
+                            self._landscape_url,
+                            str(run.id),
+                            create_tables=self._create_tables,
+                            passphrase=self._landscape_passphrase,
+                        )
+                        if cancelled_observation.status in {RunStatus.INTERRUPTED, RunStatus.FAILED}:
+                            task = lease.create_task(
+                                asyncio.to_thread(
+                                    self._reconcile_resumable_terminal,
+                                    run,
+                                    cancelled_observation.status,
+                                    lease,
+                                    asyncio.get_running_loop(),
+                                ),
+                                name="run-user-cancel-reconciliation",
+                            )
+                            await asyncio.shield(task)
                 return
-            if not await self._rebind(run, lease):
-                return
-            await self._reconcile_token_usage(run, observation, lease)
-            if observation.status is None and await self._sessions.get_run_execution_input(run.id) is None:
-                await run_sync_in_worker(
-                    self._sessions.session_operation_authority.mutate,
-                    lease.context,
-                    lambda tx: tx.runs.mark_recovery_required(run_id=run.id, reason=RecoveryRequiredReason.MISSING_BASELINE),
+            if should_settle_mid_read(observation) and (
+                # An interrupted run settles here only when Landscape shows its
+                # owner interrupted it (a drain). An abandon, or an
+                # interruption not found, takes base's route below.
+                observation.status == RunStatus.RUNNING
+                or await run_sync_in_worker(
+                    interrupted_by_its_owner,
+                    self._landscape_url,
+                    str(run.id),
+                    create_tables=self._create_tables,
+                    passphrase=self._landscape_passphrase,
                 )
+            ):
+                settlement = select_recovery_settlement(sources_complete=False, cause=None, user_intent=False)
+                if settlement is None:
+                    raise AuditIntegrityError("An interrupted read must select a recovery settlement")
+                await self._settle_recovery(run, observation, lease, settlement)
                 return
-            transferred = await self._execution.recover_run(run, lease, resume_existing=observation.status is not None)
+            if observation.status is None or (observation.status == RunStatus.RUNNING and observation.sources_complete is True):
+                # An unavailable restore environment skips the drift verdict:
+                # ``recover_run`` below, exactly as base.
+                settlement = select_recovery_settlement(
+                    sources_complete=observation.sources_complete,
+                    cause=await self._drift_cause(run, lease),
+                    user_intent=False,
+                )
+                if settlement is not None:
+                    await self._settle_recovery(run, observation, lease, settlement)
+                    return
+            transferred = await self._reconcile_or_transfer(run, observation, lease)
         finally:
             if not transferred and not obligation.completion_required:
                 await close_execute_lease_before_transfer(lease, primary=sys.exception())

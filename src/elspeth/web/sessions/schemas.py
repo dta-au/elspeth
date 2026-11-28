@@ -493,6 +493,8 @@ class RunResponse(_StrictResponse):
     # visible — and visibly corrupt — while healthy runs keep theirs.
     accounting_corruption: RunAccountingCorruption | None = None
     error: str | None = None
+    # One gate value: recovery settled the run and ``error`` says why.
+    settlement: Literal["stopped_by_system"] | None = None
     started_at: datetime
     finished_at: datetime | None = None
     composition_version: int

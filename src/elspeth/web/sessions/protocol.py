@@ -1762,6 +1762,19 @@ class IllegalRunTransitionError(ValueError):
         super().__init__(f"Illegal run transition: {current_status!r} → {target_status!r}. Allowed: {sorted(allowed)}")
 
 
+class RecoverySettlementSupersededError(Exception):
+    """The user's cancellation became durable before recovery could settle the run.
+
+    Raised inside the settlement transaction, under the session lock that
+    cancel requests also take, so it is never a stale read. User intent wins:
+    recovery writes nothing and the next pass takes the user-cancel path.
+    """
+
+    def __init__(self, run_id: UUID) -> None:
+        self.run_id = run_id
+        super().__init__(f"User cancellation superseded the recovery settlement of run {run_id}")
+
+
 class RunAlreadyActiveError(Exception):
     """Raised when attempting to create a run while one is already active.
 
@@ -2137,9 +2150,15 @@ class SessionOperationRunMutations(Protocol):
 
     def rebind_run_ownership(self, *, run_id: UUID) -> RunSagaState: ...
 
-    def mark_recovery_outputs_finalized(self, *, run_id: UUID) -> None: ...
+    def mark_recovery_outputs_finalized(self, *, run_id: UUID, finalize_failure: str | None) -> None: ...
 
     def mark_recovery_required(self, *, run_id: UUID, reason: RecoveryRequiredReason) -> None: ...
+
+    def mark_recovery_settlement(self, *, run_id: UUID, reason: RecoveryRequiredReason, message: str) -> None: ...
+
+    def require_recovery_settlement_open(self, *, run_id: UUID) -> None: ...
+
+    def mark_unclosable_success_recovery_required(self, *, run_id: UUID) -> None: ...
 
     def append_terminal_run_event_once(
         self,

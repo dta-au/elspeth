@@ -1096,6 +1096,20 @@ class RunCoordinationRepository:
         # the arbiter transaction, with zero mutation — a vacant seat on a
         # terminally-successful run is NOT an admissible takeover target.
         run_status = conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == run_id)).scalar_one_or_none()
+        if entry_point == "abandon" and run_status != RunStatus.RUNNING.value:
+            # Abandon finalizes only a run still running. Its preflight read
+            # is advisory: a leader whose seat lapsed may write its own
+            # outcome (a genuine failure, or a success) and release the seat
+            # before this transaction. Flipping that outcome back to running
+            # would let abandon stamp it INTERRUPTED. Refused here, in the
+            # arbiter transaction, with zero mutation.
+            from elspeth.core.checkpoint.recovery import NonResumableRunError
+
+            raise NonResumableRunError(
+                run_id,
+                f"run is no longer running (status {run_status!r})",
+                cause=ResumeRefusalCause.RUN_NOT_RUNNING,
+            )
         if run_status in _IMMUTABLE_SUCCESS_RUN_STATUSES:
             status_enum = RunStatus(run_status)
             raise AuditIntegrityError(

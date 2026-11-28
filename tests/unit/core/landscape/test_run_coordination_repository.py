@@ -450,6 +450,51 @@ class TestAcquireRunLeadershipCAS:
             assert conn.execute(select(run_workers_table.c.worker_id).where(run_workers_table.c.worker_id == loser)).one_or_none() is None
         assert _events(engine) == events_before
 
+    @pytest.mark.parametrize("ended_status", ["failed", "interrupted", "completed", "completed_with_failures", "empty"])
+    def test_abandon_takeover_refuses_a_run_that_is_no_longer_running(
+        self, engine: Tier1Engine, repo: RunCoordinationRepository, ended_status: str
+    ) -> None:
+        """An abandon finalizes only a running run; a vacant seat on an ended run is refused with zero mutation."""
+        _seed_run(engine, status=ended_status)
+        token_a = register_run_leader(repo, run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
+        repo.release_seat(token=token_a)
+        before = _coordination_image(engine)
+
+        with pytest.raises(NonResumableRunError) as exc_info:
+            repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW, entry_point="abandon")
+
+        assert exc_info.value.cause is ResumeRefusalCause.RUN_NOT_RUNNING
+        assert _coordination_image(engine) == before
+
+    def test_abandon_takeover_of_a_running_run_with_a_lapsed_seat_is_admitted(
+        self, engine: Tier1Engine, repo: RunCoordinationRepository
+    ) -> None:
+        _seed_run(engine, status="running")
+        register_run_leader(repo, run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
+        _expire_seat(engine)
+
+        token = repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW, entry_point="abandon")
+
+        assert token.leader_epoch == 2
+        with engine.connect() as conn:
+            assert conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == RUN_ID)).scalar_one() == "running"
+
+    @pytest.mark.parametrize("entry_point", ["resume", "prepared-restart"])
+    @pytest.mark.parametrize("ended_status", ["failed", "interrupted"])
+    def test_resuming_takeovers_still_flip_an_ended_run_to_running(
+        self, engine: Tier1Engine, repo: RunCoordinationRepository, entry_point: str, ended_status: str
+    ) -> None:
+        """Only abandon refuses an ended run; a resume or prepared restart takes it over and flips it to running."""
+        _seed_run(engine, status=ended_status)
+        token_a = register_run_leader(repo, run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
+        repo.release_seat(token=token_a)
+
+        token = repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW, entry_point=entry_point)
+
+        assert token.leader_epoch == 2
+        with engine.connect() as conn:
+            assert conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == RUN_ID)).scalar_one() == "running"
+
 
 class TestAcquireExportLeadership:
     """ADR-048 §4: re-driving a finalized run's audit export takes the seat first — a separate arm from the resume takeover."""

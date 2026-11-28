@@ -193,6 +193,7 @@ def _run_record_stub(**overrides: Any) -> SimpleNamespace:
         "landscape_run_id": None,
         "pipeline_yaml": None,
         "cancel_requested_at": None,
+        "cancellation_source": None,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -1108,7 +1109,7 @@ def test_worker_settles_terminal_saga_only_after_output_finalization(
     if finalization in {"failure", "partial", "stale_owner", "settlement_error"} or post_status_error is not None:
         transaction.runs.mark_recovery_outputs_finalized.assert_not_called()
     else:
-        transaction.runs.mark_recovery_outputs_finalized.assert_called_once_with(run_id=UUID(run_id))
+        transaction.runs.mark_recovery_outputs_finalized.assert_called_once_with(run_id=UUID(run_id), finalize_failure=None)
 
 
 @pytest.mark.parametrize("finalization_succeeds", [True, False])
@@ -1132,7 +1133,7 @@ def test_cancelled_worker_settles_saga_after_terminal_status(
     service._run_pipeline(run_id, "source:\n  plugin: csv", shutdown, session_operation_lease=_execute_lease())
     assert mock_session_service.update_run_status.call_args.kwargs["status"] == "cancelled"
     if finalization_succeeds:
-        transaction.runs.mark_recovery_outputs_finalized.assert_called_once_with(run_id=UUID(run_id))
+        transaction.runs.mark_recovery_outputs_finalized.assert_called_once_with(run_id=UUID(run_id), finalize_failure=None)
     else:
         transaction.runs.mark_recovery_outputs_finalized.assert_not_called()
 

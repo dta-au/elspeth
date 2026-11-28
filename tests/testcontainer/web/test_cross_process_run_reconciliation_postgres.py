@@ -140,7 +140,21 @@ def _die_after_engine_result(session_url, landscape_url, data_dir, terminal, con
                 repositories.run_lifecycle.complete_run(RunStatus.COMPLETED, coordination_token=leader)
             elif terminal:
                 leader = leader_coordination_token(repositories, str(run.id))
-                repositories.run_lifecycle.complete_run(RunStatus(terminal), coordination_token=leader)
+                if terminal == "interrupted_mid_read":
+                    source_id = register_test_node(repositories.data_flow, str(run.id), "source", node_type=NodeType.SOURCE)
+                    repositories.run_lifecycle.record_run_source(
+                        source_node_id=source_id,
+                        source_name="source",
+                        plugin_name="test_source",
+                        config_hash="0" * 64,
+                        # Still reading: ``loaded``/``exhausted`` are complete lifecycle states.
+                        lifecycle_state="loading",
+                        coordination_token=leader,
+                    )
+                    result_status = RunStatus.INTERRUPTED
+                else:
+                    result_status = RunStatus(terminal)
+                repositories.run_lifecycle.complete_run(result_status, coordination_token=leader)
                 repositories.run_coordination.release_seat(token=leader)
         connection.send((str(run.id), str(session.id), owner, str(blob.id), blob.storage_path))
         # No lease release, service shutdown or destructor can run at this seam.
@@ -496,11 +510,21 @@ def test_cli_takeover_after_resumable_snapshot_defers_all_web_projection(recover
 
 
 @pytest.mark.parametrize(
-    "terminal_status,web_status,blob_status",
-    [("failed", "failed", "error"), ("interrupted", "cancelled", "error")],
+    "terminal_status,web_status,blob_status,expected_error",
+    [
+        pytest.param("failed", "failed", "error", "Recovered authoritative failed Landscape run", id="failed-failed-error"),
+        pytest.param("interrupted", "cancelled", "error", None, id="interrupted-cancelled-error"),
+        pytest.param(
+            "interrupted_mid_read",
+            "cancelled",
+            "error",
+            "This run was interrupted while reading its input; run it again.",
+            id="interrupted-mid-read-cancelled-error",
+        ),
+    ],
 )
 def test_resumable_terminal_projection_preserves_original_landscape_result(
-    recovery_databases, tmp_path, terminal_status, web_status, blob_status
+    recovery_databases, tmp_path, terminal_status, web_status, blob_status, expected_error
 ):
     session_url, landscape_url = recovery_databases
     run_id, session_id, owner, blob_id, storage_path = _process(
@@ -518,6 +542,7 @@ def test_resumable_terminal_projection_preserves_original_landscape_result(
     _process(_run_reconciler, session_url, landscape_url, str(tmp_path), False, expected_exit=0)
     run, blob, events = _web_snapshot(session_url, run_id, blob_id)
     assert (run.status, run.saga_state, blob.status, len(events)) == (web_status, "terminal", blob_status, 1)
+    assert run.error == expected_error
     assert events[0].event_type == web_status
     assert blob.content_hash is None
     assert blob.size_bytes == 0
