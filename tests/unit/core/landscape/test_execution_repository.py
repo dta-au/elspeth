@@ -2938,6 +2938,12 @@ class TestDelegationSignatureAlignment:
         ),
         pytest.param("get_node_state", lambda execution: execution.get_node_state, ExecutionRepository.get_node_state, id="get_node_state"),
         pytest.param(
+            "source_state_id_for_current_state",
+            lambda execution: execution.source_state_id_for_current_state,
+            ExecutionRepository.source_state_id_for_current_state,
+            id="source_state_id_for_current_state",
+        ),
+        pytest.param(
             "record_routing_event",
             lambda execution: execution.record_routing_event,
             ExecutionRepository.record_routing_event,

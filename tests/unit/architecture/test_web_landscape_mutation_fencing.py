@@ -1030,6 +1030,8 @@ _EXPECTED_CALL_COUNT = 277
 # _EXPECTED_CALL_COUNT.
 # P3 cloud-blob (#19): 9a8cb7c5… -> 9b4ad473…, the one arrival named at
 # _EXPECTED_CALL_COUNT.
+# Textract replay (on its own branch): NodeStateGuard.__exit__ ->
+# NodeStateGuard.complete_failed_exception; 9b4ad473… -> fffe33cd….
 # 0.8.18 Chroma removal (2026-11-26): 9b4ad473… -> 9e9a57ec…, the eleven
 # departures named at _EXPECTED_CALL_COUNT.
 # Collector pre-hold restore: 9e9a57ec… -> da17a1b4…, the one arrival

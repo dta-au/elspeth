@@ -11,7 +11,6 @@ from pydantic import ValidationError
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts import (
     BatchTransformRuntime,
-    ExecutionError,
     TokenInfo,
     TransformProtocol,
     TransformResult,
@@ -957,18 +956,12 @@ class TransformExecutor:
                     self._verify_ownership_before_terminal_audit(guard)
                     raise  # Tier 1 errors must crash — never record as row FAILED
                 except Exception as e:
-                    duration_ms = (time.perf_counter() - start) * 1000
                     self._verify_ownership_before_terminal_audit(guard)
-                    # Record failure
-                    error = ExecutionError(
-                        exception=str(e),
-                        exception_type=type(e).__name__,
-                    )
-                    guard.complete(
-                        NodeStateStatus.FAILED,
-                        duration_ms=duration_ms,
-                        error=error,
-                    )
+                    # Record the original failure before timeout eviction can
+                    # itself fail. The guard extracts nominal audit evidence;
+                    # this invocation path historically omitted the phase.
+                    duration_ms = (time.perf_counter() - start) * 1000
+                    guard.complete_failed_exception(e, duration_ms=duration_ms, phase=None)
 
                     # For TimeoutError on batch transforms, evict the buffer entry
                     # to prevent FIFO blocking on retry attempts.

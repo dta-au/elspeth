@@ -464,6 +464,7 @@ class BucketRegionVerificationEvidence(TypedDict):
     proof_source: Literal["response_field", "response_header", "error_header"]
     http_status: int
     cache_status: Literal["live", "cached"]
+    flight_id: str
     provider_code: NotRequired[str]
 
 
@@ -758,6 +759,7 @@ class TransformErrorReason(TypedDict):
     configured_region: NotRequired[str]
     observed_region: NotRequired[str]
     bucket_region_verification: NotRequired[BucketRegionVerificationEvidence]
+    flight_id: NotRequired[str]
     # A bucket_region_unverified outcome inherited from a concurrent row's
     # single-flight HeadBucket call: this row made no call of its own.
     cache_status: NotRequired[Literal["shared_failure"]]
@@ -1809,6 +1811,31 @@ class PluginRetryableError(Exception):
         super().__init__(message)
         self.retryable = retryable
         self.status_code = status_code
+
+
+# TIER-2: Transient S3 proof failure stays row-retryable while carrying its audited flight identity.
+class BucketRegionRetryableError(PluginRetryableError, AuditEvidenceBase):
+    """HeadBucket retry signal with a durable source-flight binding."""
+
+    def __init__(self, *, code: str, flight_id: str, inherited: bool) -> None:
+        super().__init__(f"Amazon S3 HeadBucket could not verify the bucket region (transient): {code}", retryable=True)
+        self.flight_id = flight_id
+        self.inherited = inherited
+
+    def to_audit_dict(self) -> Mapping[str, str | bool]:
+        return {"flight_id": self.flight_id, "inherited": self.inherited}
+
+
+# TIER-2: A verified S3 flight remains attributable when later Textract work needs a row retry.
+class VerifiedDocumentRetryableError(PluginRetryableError, AuditEvidenceBase):
+    """Preserve the producing HeadBucket flight across a Textract retry."""
+
+    def __init__(self, message: str, *, flight_id: str, status_code: int | None = None) -> None:
+        super().__init__(message, retryable=True, status_code=status_code)
+        self.flight_id = flight_id
+
+    def to_audit_dict(self) -> Mapping[str, str]:
+        return {"flight_id": self.flight_id}
 
 
 # TIER-2: Runtime provider readiness failed before row processing; the failure is auditable plugin/runtime evidence, not Tier-1 framework corruption.

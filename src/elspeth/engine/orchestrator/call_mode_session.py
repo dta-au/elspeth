@@ -28,7 +28,7 @@ from elspeth.engine.orchestrator.source_read_verification import canonical_sourc
 
 if TYPE_CHECKING:
     from elspeth.contracts import SourceProtocol
-    from elspeth.contracts.audit import Call
+    from elspeth.contracts.audit import Call, NodeState
     from elspeth.contracts.coordination import CoordinationToken
     from elspeth.core.landscape.factory import RecorderFactory
 
@@ -443,6 +443,18 @@ class AuditedCallModeSession:
             source_operation_id=source_operation_id,
             source_token_id=None,
         )
+
+    def source_node_state(self, *, current_state_id: str) -> NodeState:
+        """Read a replay row's source state without consulting its calls."""
+        if self._mode is not RunMode.REPLAY:
+            raise AuditIntegrityError("Source row state lookup requires replay mode")
+        source_state_id = self._factory.execution.source_state_id_for_current_state(
+            source_run_id=self._source_run_id, current_state_id=current_state_id
+        )
+        state = self._factory.execution.get_node_state(source_state_id)
+        if state is None:
+            raise AuditIntegrityError("Matched source row state disappeared")
+        return state
 
     def archived_call_request(
         self,
