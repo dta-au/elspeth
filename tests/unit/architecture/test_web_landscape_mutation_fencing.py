@@ -1038,9 +1038,11 @@ _EXPECTED_CALL_COUNT = 277
 # named at _EXPECTED_CALL_COUNT.
 # Response-lost cause: da17a1b4… -> a63b9285…, the two arrivals named at
 # _EXPECTED_CALL_COUNT.
-# Refusal clauses split: a63b9285… -> the value below, the arrival and
+# Refusal clauses split: a63b9285… -> b7256fe4…, the arrival and
 # departure named at _EXPECTED_CALL_COUNT.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "b7256fe4af895408f407bf4d9328fb5602d1ed168dc17a3ec994a625cadf8bd7"
+# Textract replay merged onto the release tip: b7256fe4… -> the value below,
+# the same NodeStateGuard.__exit__ -> complete_failed_exception move.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "9673635155f4a212a5bd98befae88ba3c7765e5b519c496ae7976c0182b71d70"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -9923,7 +9925,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/landscape/execution_repository.py",
             "ExecutionRepository",
-            "80eae07fc9156300619ddec2e0fd9301cccb58ffd37283e374ba5b2d41ab8986",
+            "dd57521a339b9ac1047dfa0abe02da62e42e9c098d81195f4555f946d2e61993",
         ),
         (
             "src/elspeth/core/landscape/execution/sink_effects.py",
