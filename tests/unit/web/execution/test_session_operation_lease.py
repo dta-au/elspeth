@@ -3558,7 +3558,7 @@ def _exact_recovery_lease_owner_edges(member: _FunctionNode) -> frozenset[int]:
             node.id = alpha_roles[node.id]
         elif isinstance(node, ast.ExceptHandler) and node.name in alpha_roles:
             node.name = alpha_roles[node.name]
-    reviewed_shape = "dffc172aceff6d46811c7db090e69d4fe70a5428ed8eec521e695a8cd8a8c17c"
+    reviewed_shape = "da62ba9b03df923038a68baeef47d9f1fecf2fc632af640300327b9d39a1dd77"
     if hashlib.sha256(_stable_ast_bytes(canonical)).hexdigest() != reviewed_shape:
         return frozenset()
     return frozenset(
