@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import threading
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -17,7 +16,7 @@ from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts import PipelineRow
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.enums import FrameKind, NodeStateStatus, RunStatus, TerminalOutcome
-from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError, OrchestrationInvariantError
+from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import TokenWorkStatus
@@ -159,6 +158,10 @@ sinks:
 _DOCUMENTS = [{"id": 1, "items": [3, 1, 2]}, {"id": 2, "items": [5, 7]}]
 
 
+class _InjectedCrash(RuntimeError):
+    """Stops the run right after one durable write, leaving the rest of the work for resume."""
+
+
 def _build_pipeline(tmp_path: Path, *, settings: ElspethSettings | None = None, db: LandscapeDB | None = None) -> dict[str, Any]:
     tmp_path.mkdir(parents=True, exist_ok=True)
     output_path = tmp_path / "output.jsonl"
@@ -221,7 +224,7 @@ def _build_pipeline(tmp_path: Path, *, settings: ElspethSettings | None = None, 
     }
 
 
-def _run(env: dict[str, Any], *, shutdown_event: threading.Event | None = None) -> Any:
+def _run(env: dict[str, Any]) -> Any:
     catalog_hash, catalog_source = read_openrouter_catalog_snapshot_id()
     return env["orchestrator"].run(
         env["config"],
@@ -230,7 +233,6 @@ def _run(env: dict[str, Any], *, shutdown_event: threading.Event | None = None) 
         payload_store=env["payload_store"],
         openrouter_catalog_sha256=catalog_hash,
         openrouter_catalog_source=catalog_source,
-        shutdown_event=shutdown_event,
     )
 
 
@@ -316,7 +318,6 @@ def test_cold_public_resume_preserves_nearest_cursor_before_any_collector_call(t
 
     def execute(root: Path, cancel: bool) -> dict[str, Any]:
         env = _build_pipeline(root)
-        event = threading.Event()
         interrupted = False
         phase = "run"
         calls: list[tuple[str, str, int, int | None]] = []
@@ -328,8 +329,10 @@ def test_cold_public_resume_preserves_nearest_cursor_before_any_collector_call(t
             nonlocal interrupted
             result = real_complete(self, **kwargs)
             if cancel and not interrupted and kwargs["barrier_key"] == "inner_merge" and kwargs["emitted_ready"]:
+                # The merge and its continuation are committed; stop before any
+                # later work so resume has to finish the scope.
                 interrupted = True
-                event.set()
+                raise _InjectedCrash("stop after the first nested merge is durable")
             return result
 
         def record_row(kind: str, row: PipelineRow, ctx: PluginContext) -> None:
@@ -368,8 +371,8 @@ def test_cold_public_resume_preserves_nearest_cursor_before_any_collector_call(t
                 patcher.setattr(JSONSource, "load", load)
                 patcher.setattr(RowProcessor, "_rederive_expand_binding", rederive)
                 if cancel:
-                    with pytest.raises(GracefulShutdownError):
-                        _run(env, shutdown_event=event)
+                    with pytest.raises(_InjectedCrash):
+                        _run(env)
                     assert interrupted and batches == []
                     published = _inner_continuations(env)
                     _assert_inner_cursors(published)
@@ -457,7 +460,7 @@ def test_nested_collector_release_restores_and_finishes_outer_scope(tmp_path: Pa
             "input": "exploded",
             "on_success": "inner_items",
             "on_error": "discard",
-            "options": {"array_field": "page", "output_field": "item", "schema": {"mode": "observed"}},
+            "options": {"array_field": "page", "output_field": "item", "index_field": "sub_index", "schema": {"mode": "observed"}},
         },
     ]
     raw["collectors"] = [
@@ -482,20 +485,22 @@ def test_nested_collector_release_restores_and_finishes_outer_scope(tmp_path: Pa
     ]
     settings = load_settings_from_yaml_string(yaml.safe_dump(raw))
     env = _build_pipeline(tmp_path, settings=settings)
-    event = threading.Event()
-    original_hold = RowProcessor._maybe_collector_token
+    real_mark_blocked = TokenSchedulerRepository.mark_blocked
 
-    def hold(self: RowProcessor, *args: Any, **kwargs: Any):
-        result = original_hold(self, *args, **kwargs)
-        if kwargs["collector_name"] == "outer_stitch" and result[0]:
-            event.set()
+    def mark_blocked(self: TokenSchedulerRepository, **kwargs: Any):
+        result = real_mark_blocked(self, **kwargs)
+        barrier_key = kwargs["barrier_key"]
+        if barrier_key is not None and barrier_key.startswith("collector:outer_stitch:"):
+            # The inner collector's release is now durably held at the outer
+            # collector; stop before the outer group can complete.
+            raise _InjectedCrash("stop after a nested release is held at the outer collector")
         return result
 
     try:
         with monkeypatch.context() as patcher:
-            patcher.setattr(RowProcessor, "_maybe_collector_token", hold)
-            with pytest.raises(GracefulShutdownError):
-                _run(env, shutdown_event=event)
+            patcher.setattr(TokenSchedulerRepository, "mark_blocked", mark_blocked)
+            with pytest.raises(_InjectedCrash):
+                _run(env)
         with env["db"].connection() as conn:
             blocked = conn.execute(
                 select(token_work_items_table).where(
