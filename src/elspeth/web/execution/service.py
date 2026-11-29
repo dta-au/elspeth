@@ -3250,13 +3250,6 @@ class ExecutionServiceImpl:
         """
         from elspeth.web.coordination.contracts import RecoveryRequiredReason, StartPermitState
 
-        async def refuse(error: ExecutionEnvelopeRefused) -> None:
-            # True covers a settlement that deferred without writing; the
-            # caller (the recovery coordinator) names those cases.
-            if settle_envelope_refusal is not None and await settle_envelope_refusal(error):
-                return
-            await self._record_recovery_refusal(run.id, session_operation_lease, error)
-
         obligation = self._execution_obligation(session_operation_lease)
         if session_operation_lease.context.fence.session_id != str(run.session_id):
             raise AuditIntegrityError("Recovered execution lease belongs to another session")
@@ -3290,7 +3283,10 @@ class ExecutionServiceImpl:
                     session_operation_context=session_operation_lease.context,
                 )
             except ExecutionEnvelopeRefused as exc:
-                await refuse(exc)
+                # The callback's True also covers a settlement that deferred
+                # without writing; the coordinator names those cases.
+                if settle_envelope_refusal is None or not await settle_envelope_refusal(exc):
+                    await self._record_recovery_refusal(run.id, session_operation_lease, exc)
                 return False
             approval_inputs = await run_sync_in_worker(
                 self._approval_inputs_from_frozen,
@@ -3334,7 +3330,8 @@ class ExecutionServiceImpl:
                     session_operation_context=session_operation_lease.context,
                 )
             except ExecutionEnvelopeRefused as exc:
-                await refuse(exc)
+                if settle_envelope_refusal is None or not await settle_envelope_refusal(exc):
+                    await self._record_recovery_refusal(run.id, session_operation_lease, exc)
                 return False
         assert run.pipeline_yaml is not None
         shutdown_event = threading.Event()

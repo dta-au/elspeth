@@ -2755,6 +2755,118 @@ def _stable_ast_bytes(node: ast.AST) -> bytes:
     return json.dumps(encode(node), ensure_ascii=False, separators=(",", ":")).encode()
 
 
+_RECOVERY_SETTLEMENT_CALLBACK = "settle_envelope_refusal"
+
+
+def _recovery_settlement_callback(member: _FunctionNode, root_names: set[str]) -> frozenset[str] | None:
+    """Admit recover_run's one optional envelope-refusal callback, or nothing.
+
+    The callback closes over the caller's lease, so it may run only while the
+    caller still owns that lease: inside an ``except ExecutionEnvelopeRefused``
+    handler of a restore, after the obligation is checked and before the
+    shutdown-map registration, watcher and submit that transfer it. Returns
+    the admitted extra parameter names, or None when the shape is not this.
+    """
+    parameters = member.args.posonlyargs + member.args.args + member.args.kwonlyargs
+    extra = {arg.arg for arg in parameters} - root_names
+    if member.args.vararg is not None or member.args.kwarg is not None:
+        return None
+    if not extra:
+        return frozenset()
+    if extra != {_RECOVERY_SETTLEMENT_CALLBACK}:
+        return None
+    keyword_only = member.args.kwonlyargs
+    default = member.args.kw_defaults[-1] if member.args.kw_defaults else None
+    if not (
+        keyword_only
+        and keyword_only[-1].arg == _RECOVERY_SETTLEMENT_CALLBACK
+        and isinstance(default, ast.Constant)
+        and default.value is None
+    ):
+        return None
+    parents = {child: node for node in ast.walk(member) for child in ast.iter_child_nodes(node)}
+
+    def top_level_index(call_target: str) -> int | None:
+        for index, statement in enumerate(member.body):
+            if (
+                isinstance(statement, ast.Assign)
+                and isinstance(statement.value, ast.Call)
+                and ast.unparse(statement.value.func) == call_target
+            ):
+                return index
+        return None
+
+    owned_from = top_level_index("self._execution_obligation")
+    watcher_at = top_level_index("self._create_loss_watcher")
+    if owned_from is None or watcher_at is None or watcher_at < 3:
+        return None
+    # The assert, the shutdown event and its map registration precede the
+    # watcher; the map registration is the first partial ownership state.
+    transfer_from = watcher_at - 3
+    reads = [
+        node
+        for node in ast.walk(member)
+        if isinstance(node, ast.Name) and node.id == _RECOVERY_SETTLEMENT_CALLBACK and isinstance(node.ctx, ast.Load)
+    ]
+    handlers: dict[int, list[str]] = {}
+    for read in reads:
+        parent = parents[read]
+        if (
+            isinstance(parent, ast.Compare)
+            and parent.left is read
+            and len(parent.ops) == 1
+            and isinstance(parent.ops[0], ast.Is)
+            and isinstance(parent.comparators[0], ast.Constant)
+            and parent.comparators[0].value is None
+        ):
+            form = "is None"
+        elif isinstance(parent, ast.Call) and parent.func is read and not parent.keywords and isinstance(parents[parent], ast.Await):
+            form = "call"
+        else:
+            return None
+        handler: ast.AST = parent
+        while not isinstance(handler, ast.ExceptHandler):
+            if handler is member or isinstance(handler, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+                return None
+            handler = parents[handler]
+        if not (
+            isinstance(handler.type, ast.Name)
+            and handler.type.id == "ExecutionEnvelopeRefused"
+            and handler.name is not None
+            and not any(
+                isinstance(node, ast.Name) and node.id == handler.name and not isinstance(node.ctx, ast.Load)
+                for statement in handler.body
+                for node in ast.walk(statement)
+            )
+        ):
+            return None
+        if form == "call":
+            call = parents[read]
+            assert isinstance(call, ast.Call)
+            if not (len(call.args) == 1 and isinstance(call.args[0], ast.Name) and call.args[0].id == handler.name):
+                return None
+        restore_try = parents[handler]
+        if not (
+            isinstance(restore_try, ast.Try)
+            and len(restore_try.body) == 1
+            and isinstance(restore_try.body[0], ast.Assign)
+            and isinstance(restore_try.body[0].value, ast.Await)
+            and isinstance(restore_try.body[0].value.value, ast.Call)
+            and ast.unparse(restore_try.body[0].value.value.func) == "self._restore_admitted_run"
+        ):
+            return None
+        top: ast.AST = restore_try
+        while parents[top] is not member:
+            top = parents[top]
+        assert isinstance(top, ast.stmt)
+        if not owned_from < member.body.index(top) < transfer_from:
+            return None
+        handlers.setdefault(id(handler), []).append(form)
+    if len(handlers) != 2 or any(sorted(forms) != ["call", "is None"] for forms in handlers.values()):
+        return None
+    return frozenset(extra)
+
+
 def _exact_recovery_lease_owner_edges(member: _FunctionNode) -> frozenset[int]:
     """Prove recover_run's bound submit and awaited no-completion cleanup."""
     if member.name != "recover_run":
@@ -3134,7 +3246,10 @@ def _exact_recovery_lease_owner_edges(member: _FunctionNode) -> frozenset[int]:
         + ([member.args.kwarg] if member.args.kwarg is not None else [])
     )
     parameter_origins = {arg.arg: {id(arg)} for arg in parameter_nodes}
-    if len(root_names) != len(root_uses) or root_names != parameter_origins.keys():
+    # One extra keyword-only parameter is admitted: the envelope-refusal
+    # callback, proved to run only while the caller still owns the lease.
+    settlement_callback = _recovery_settlement_callback(member, root_names)
+    if settlement_callback is None or len(root_names) != len(root_uses) or root_names != parameter_origins.keys() - settlement_callback:
         return frozenset()
     # Stable origin is insufficient if a new consumer receives the receiver
     # or one of the bound methods as a first-class value. Every receiver read
@@ -4799,6 +4914,75 @@ def test_execution_lease_ast_clones_ignore_foreign_parent_metadata(scanner: str)
     finally:
         shared_context.__dict__.clear()
         shared_context.__dict__.update(original_metadata)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "none",
+        "passes_lease",
+        "alias",
+        "outside_handler",
+        "after_registration",
+        "after_watcher",
+        "second_parameter",
+        "positional",
+        "required",
+        "broad_handler",
+    ],
+)
+def test_recovery_settlement_callback_runs_only_while_the_caller_owns_the_lease(mutation: str) -> None:
+    owner = _class_node(ExecutionServiceImpl)
+    recovery = next(member for member in owner.body if isinstance(member, ast.AsyncFunctionDef) and member.name == "recover_run")
+    roots = {"self", "run", "session_operation_lease", "resume_existing"}
+    handlers = [
+        node
+        for node in ast.walk(recovery)
+        if isinstance(node, ast.ExceptHandler) and isinstance(node.type, ast.Name) and node.type.id == "ExecutionEnvelopeRefused"
+    ]
+    assert len(handlers) == 2
+    callback_calls = [
+        node
+        for node in ast.walk(handlers[0])
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == _RECOVERY_SETTLEMENT_CALLBACK
+    ]
+    assert len(callback_calls) == 1
+
+    def statement_index(source: str) -> int:
+        return next(index for index, statement in enumerate(recovery.body) if ast.unparse(statement).startswith(source))
+
+    if mutation == "passes_lease":
+        callback_calls[0].args.append(ast.Name(id="session_operation_lease", ctx=ast.Load()))
+    elif mutation == "alias":
+        recovery.body.insert(statement_index("obligation = ") + 1, ast.parse(f"settle = {_RECOVERY_SETTLEMENT_CALLBACK}").body[0])
+    elif mutation == "outside_handler":
+        recovery.body.insert(
+            statement_index("assert run.pipeline_yaml"), ast.parse(f"await {_RECOVERY_SETTLEMENT_CALLBACK}(refusal)").body[0]
+        )
+    elif mutation in {"after_registration", "after_watcher"}:
+        # Move the admitted-path restore, with its handler, past the transfer.
+        moved = recovery.body.pop(statement_index("if restored is None:"))
+        watcher_at = statement_index("watcher = ")
+        recovery.body.insert(watcher_at if mutation == "after_registration" else watcher_at + 1, moved)
+    elif mutation == "second_parameter":
+        recovery.args.kwonlyargs.append(ast.arg(arg="other_callback"))
+        recovery.args.kw_defaults.append(ast.Constant(value=None))
+    elif mutation == "positional":
+        callback = recovery.args.kwonlyargs.pop()
+        recovery.args.args.append(callback)
+        recovery.args.defaults.append(recovery.args.kw_defaults.pop())
+    elif mutation == "required":
+        recovery.args.kw_defaults[-1] = None
+    elif mutation == "broad_handler":
+        handlers[0].type = ast.Name(id="Exception", ctx=ast.Load())
+    ast.fix_missing_locations(recovery)
+
+    if mutation == "none":
+        assert _recovery_settlement_callback(recovery, roots) == frozenset({_RECOVERY_SETTLEMENT_CALLBACK})
+        assert len(_exact_recovery_lease_owner_edges(recovery)) == 5
+    else:
+        assert _recovery_settlement_callback(recovery, roots) is None
+        assert _exact_recovery_lease_owner_edges(recovery) == frozenset()
 
 
 def test_submit_failure_terminalizes_under_same_context_before_authority_returns() -> None:
