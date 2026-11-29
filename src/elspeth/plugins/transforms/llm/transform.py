@@ -1313,7 +1313,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     requires_runtime_preflight = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:edb7157d2f4fde18"
+    source_file_hash: str | None = "sha256:2affa06478d56c7f"
     determinism: Determinism = Determinism.NON_DETERMINISTIC
     config_model = LLMConfig  # Base; get_config_model dispatches to provider-specific
     passes_through_input = True
@@ -1626,11 +1626,15 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
         priced = all(call.cost_usd is not None for call in calls)
         unpriced_reason: CostUnpricedReason | None = None
         if not priced:
-            # A price that is deliberately not looked up says so. Otherwise the
-            # reason names which configured field has no listed price, so the
-            # remedy shown never asks for a field that is already set.
+            # A price that is deliberately not looked up says so. Every reason
+            # names which configured field was priced, so the remedy shown never
+            # asks for a field that is already set.
             if identity is not None and not identity.looked_up:
-                unpriced_reason = CostUnpricedReason.PRICE_NOT_LOOKED_UP
+                unpriced_reason = (
+                    CostUnpricedReason.OVERRIDE_PRICE_NOT_LOOKED_UP
+                    if config.pricing_model is not None
+                    else CostUnpricedReason.PRICE_NOT_LOOKED_UP
+                )
             elif config.pricing_model is not None:
                 unpriced_reason = CostUnpricedReason.OVERRIDE_NOT_LISTED
             else:

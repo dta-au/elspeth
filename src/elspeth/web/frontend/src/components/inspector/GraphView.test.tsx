@@ -16,7 +16,7 @@ import type { InterpretationEvent } from "@/types/interpretation";
 import { compositionStateAuthorityFields } from "@/test/composerFixtures";
 import { projectValidationWorkspaceStatus } from "@/components/workspace/workspaceStatus";
 import { KNOWN_COST_COPY, knownCostFigure } from "@/lib/knownCostCopy";
-import type { KnownCostsReport, KnownPricedRowCost, KnownRowCost, ValidationResult } from "@/types/index";
+import type { KnownCostsReport, KnownCostUnpricedReason, KnownPricedRowCost, KnownRowCost, ValidationResult } from "@/types/index";
 import { useAuditReadinessStore } from "@/stores/auditReadinessStore";
 import { projectMatchingSnapshotToExecution } from "@/components/audit/useAuditReadinessSync";
 
@@ -753,6 +753,11 @@ describe("GraphView", () => {
       // The price is listed but deliberately not looked up, so the card never says it is not listed.
       text: "This model's price is not looked up, because the price library would contact the provider or sign in to find it. An operator can set pricing_model on this step to name the model it is priced as.",
     },
+    {
+      reason: "override_price_not_looked_up",
+      // The override is already set, so the operator is never told to set it.
+      text: "The price of the pricing model named on this step is not looked up, because the price library would contact the provider or sign in to find it.",
+    },
   ] as const)("explains an unpriced figure by its typed reason ($reason)", ({ reason, text }) => {
     const cost: KnownRowCost = {
       certainty: "plus_row_data", scope: "input_only", calls: [{ name: "single prompt", quantity: 12, unit: "input_tokens", cost_usd: null }],
@@ -765,14 +770,17 @@ describe("GraphView", () => {
     render(<GraphView />);
     const tip = within(screen.getByTestId("node-classify")).getByRole("tooltip");
     expect(tip).toHaveTextContent(text);
-    if (reason === "override_not_listed") {
-      expect(tip).not.toHaveTextContent("set pricing_model");
-      expect(tip).not.toHaveTextContent("No price is listed for this model.");
-    } else if (reason === "price_not_looked_up") {
-      expect(tip).not.toHaveTextContent("No price is listed for this model.");
-      expect(tip).not.toHaveTextContent("not in the price list");
-    } else {
-      expect(tip).not.toHaveTextContent("The pricing model named on this step");
+    // Wording each reason must never show: an override reason never asks for
+    // the field that is already set, and a price that is not looked up never
+    // says the model is unlisted. Total over the reasons, so a new one must say.
+    const forbidden: Record<KnownCostUnpricedReason, readonly string[]> = {
+      model_not_listed: ["The pricing model named on this step"],
+      override_not_listed: ["set pricing_model", "No price is listed for this model."],
+      price_not_looked_up: ["No price is listed for this model.", "not in the price list"],
+      override_price_not_looked_up: ["set pricing_model", "No price is listed for this model.", "not in the price list"],
+    };
+    for (const phrase of forbidden[reason]) {
+      expect(tip).not.toHaveTextContent(phrase);
     }
     // A priced field's wording never appears on an unpriced figure.
     for (const priced of Object.values(KNOWN_COST_COPY.pricedField)) {

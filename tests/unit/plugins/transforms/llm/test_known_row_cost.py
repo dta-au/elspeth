@@ -1037,7 +1037,7 @@ def test_a_sign_in_provider_is_never_resolved_on_the_cost_path(sign_in: str, sig
     # As a pricing override its price is not looked up and its tokens are shown.
     overridden = _llm(pricing_model=model).known_row_cost()
     assert isinstance(overridden, KnownRowCost)
-    assert overridden.unpriced_reason is CostUnpricedReason.PRICE_NOT_LOOKED_UP
+    assert overridden.unpriced_reason is CostUnpricedReason.OVERRIDE_PRICE_NOT_LOOKED_UP
     assert sign_in_spy == []
 
 
@@ -1110,8 +1110,34 @@ def test_a_price_not_looked_up_still_shows_the_token_counts(model: str, sign_in_
     assert cost.priced is False
     assert cost.per_row_cost_usd is None
     assert cost.price_source is CostPriceSource.NONE
-    assert cost.unpriced_reason is CostUnpricedReason.PRICE_NOT_LOOKED_UP
+    # The override is already set, so its reason never asks for it.
+    assert cost.unpriced_reason is CostUnpricedReason.OVERRIDE_PRICE_NOT_LOOKED_UP
     assert lookups == []
+    assert sign_in_spy == []
+
+
+def test_a_model_setting_whose_price_is_not_looked_up_names_the_model_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Without an override, the reason is the model setting's, whose copy may
+    # name the pricing_model remedy. The routes priced from the model setting
+    # pass their own provider (see the test below), so this branch is driven
+    # by an identity whose price is not looked up.
+    not_looked_up = KnownCostPricingIdentity(
+        model="openai/gpt-5", provider="openrouter", resolved_model="openai/gpt-5", catalogued=False, looked_up=False
+    )
+    monkeypatch.setattr(llm_module, "resolve_known_cost_identity", lambda **_kwargs: not_looked_up)
+    cost = _llm().known_row_cost()
+    assert isinstance(cost, KnownRowCost)
+    assert cost.priced is False
+    assert cost.unpriced_reason is CostUnpricedReason.PRICE_NOT_LOOKED_UP
+
+
+@pytest.mark.parametrize("route", ["openrouter", "bedrock"])
+@pytest.mark.parametrize("model", _NOT_LOOKED_UP_KEYS)
+def test_a_routed_model_setting_is_always_looked_up(route: str, model: str, sign_in_spy: list[str]) -> None:
+    # A route priced from the model setting passes itself as the provider, and
+    # LiteLLM's resolution keeps an explicit provider, so neither guard fires:
+    # a price is not looked up only for a pricing_model override.
+    assert resolve_known_cost_identity(model=model, provider=route).looked_up is True
     assert sign_in_spy == []
 
 

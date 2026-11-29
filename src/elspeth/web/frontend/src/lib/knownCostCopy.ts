@@ -46,6 +46,7 @@ export const KNOWN_COST_COPY = {
     model_not_listed: "No price is listed for this model. An operator can set pricing_model on this step to name the model it is priced as.",
     override_not_listed: "The pricing model named on this step is not in the price list, so no price is shown.",
     price_not_looked_up: "This model's price is not looked up, because the price library would contact the provider or sign in to find it. An operator can set pricing_model on this step to name the model it is priced as.",
+    override_price_not_looked_up: "The price of the pricing model named on this step is not looked up, because the price library would contact the provider or sign in to find it.",
   } satisfies Record<KnownCostUnpricedReason, string>,
   caveats: {
     row_data_substituted: "Row data is added to this prompt and is not counted.",

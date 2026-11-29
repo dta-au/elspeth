@@ -678,7 +678,11 @@ export type KnownCostPriceSource = "price_catalogue" | "none";
 export type KnownCostPricedField = "model_setting" | "pricing_model_override" | "none";
 
 /** Why an unpriced figure has no price; mirrors contracts/plugin_cost.py CostUnpricedReason. */
-export type KnownCostUnpricedReason = "model_not_listed" | "override_not_listed" | "price_not_looked_up";
+export type KnownCostUnpricedReason =
+  | "model_not_listed"
+  | "override_not_listed"
+  | "price_not_looked_up"
+  | "override_price_not_looked_up";
 
 export type KnownCostNote =
   | "row_data_substituted"
