@@ -28,12 +28,16 @@ from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationFence, SessionOperationKind
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
+from elspeth.plugins.transforms.llm.transform import LLMTransform
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.service import CatalogServiceImpl
 from elspeth.web.composer import composer_preflight as preflight_module
+from elspeth.web.composer import yaml_generator
 from elspeth.web.composer.discovery_cache import RuntimePreflightCache
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.dependencies import create_catalog_service
+from elspeth.web.execution import validation as validation_module
 from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.paths import NESTED_LOCAL_PATH_OPTION_KEYS, SINK_LOCAL_PATH_OPTION_KEYS, SOURCE_LOCAL_PATH_OPTION_KEYS
 from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
@@ -50,11 +54,14 @@ from elspeth.web.secrets.user_store import UserSecretStore
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
+from tests.unit.web.execution import test_preflight_yaml_round_trip as graph_fixtures
+from tests.unit.web.execution.test_compiled_id_stability import _llm_profile_policy_context
 
 from ._helpers import _make_settings
 from .test_runtime_preflight_blob_reuse import _BlobRows
 
 pytestmark = pytest.mark.anyio
+
 
 _USER = "user-1"
 
@@ -248,6 +255,103 @@ def real(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _RealRig:
         computes=computes,
         blobs=blobs,
     )
+
+
+def _llm_graph_and_profiles(tmp_path: Path) -> tuple[Any, OperatorProfileRegistry, PluginAvailabilitySnapshot]:
+    """A real one-LLM-node graph on a priced Bedrock profile, as the cost tests use."""
+    graph = graph_fixtures._graph(
+        tmp_path,
+        llm_nodes=1,
+        queries=2,
+        file_prompts=0,
+        prompt=lambda _node, _query: "Always {{ row.text }}",
+    )
+    profiles, snapshot = _llm_profile_policy_context(
+        llm_profile={"provider": "bedrock", "model": "bedrock/anthropic.claude-3-haiku-20240307-v1:0", "region_name": "us-east-1"}
+    )
+    return graph, profiles, snapshot
+
+
+@dataclass
+class _CostSpies:
+    """Counts plugin instantiation, cost collection and the LLM cost method."""
+
+    instantiated: list[str]
+    collected: list[object]
+    computed: list[object]
+
+
+@pytest.fixture
+def cost_spies(monkeypatch: pytest.MonkeyPatch) -> _CostSpies:
+    spies = _CostSpies(instantiated=[], collected=[], computed=[])
+    real_instantiate = validation_module.instantiate_runtime_plugins
+    real_collect = validation_module.collect_known_costs
+    real_cost = LLMTransform.known_row_cost
+
+    def instantiate(*args: Any, **kwargs: Any) -> Any:
+        bundle = real_instantiate(*args, **kwargs)
+        spies.instantiated.extend(type(wired.plugin).__name__ for wired in bundle.transforms)
+        return bundle
+
+    def collect(instantiated: Any) -> Any:
+        spies.collected.append(instantiated)
+        return real_collect(instantiated)
+
+    def cost(plugin: LLMTransform) -> Any:
+        spies.computed.append(plugin)
+        return real_cost(plugin)
+
+    monkeypatch.setattr(validation_module, "instantiate_runtime_plugins", instantiate)
+    monkeypatch.setattr(validation_module, "collect_known_costs", collect)
+    monkeypatch.setattr(LLMTransform, "known_row_cost", cost)
+    return spies
+
+
+async def test_composer_preflight_never_computes_known_costs(tmp_path: Path, cost_spies: _CostSpies) -> None:
+    """The planner's preflight instantiates a real LLM node and never asks it for a cost."""
+    graph, profiles, snapshot = _llm_graph_and_profiles(tmp_path)
+    service = ComposerServiceImpl(
+        create_catalog_service(),
+        _make_settings(data_dir=tmp_path),
+        plugin_snapshot_factory=lambda _user_id: snapshot,
+        operator_profile_registry=profiles,
+    )
+    session_id = str(graph_fixtures._SESSION_ID)
+    cold = service._preflight.runtime_preflight(graph.state, _USER, session_id, snapshot)
+    cached = await service._preflight.cached_runtime_preflight(
+        graph.state,
+        user_id=_USER,
+        session_id=session_id,
+        cache=service._preflight.new_cache(),
+        initial_version=graph.state.version,
+        session_scope="session:costs",
+        plugin_snapshot=snapshot,
+    )
+    assert type(cold) is ValidationResult
+    assert type(cached) is ValidationResult
+    assert cost_spies.instantiated == ["LLMTransform", "LLMTransform"]
+    assert cost_spies.collected == []
+    assert cost_spies.computed == []
+
+
+def test_cost_spies_count_the_route_only_entry(tmp_path: Path, cost_spies: _CostSpies) -> None:
+    """Positive control: the same graph and spies count the route-only cost path."""
+    graph, profiles, snapshot = _llm_graph_and_profiles(tmp_path)
+    result, report = validation_module.validate_pipeline_with_known_costs(
+        graph.state,
+        _make_settings(data_dir=tmp_path),
+        yaml_generator,
+        plugin_snapshot=snapshot,
+        profile_registry=profiles,
+        catalog=create_catalog_service(),
+        user_id=_USER,
+        session_id=str(graph_fixtures._SESSION_ID),
+    )
+    assert type(result) is ValidationResult
+    assert report.status == "computed"
+    assert cost_spies.instantiated == ["LLMTransform"]
+    assert len(cost_spies.collected) == 1
+    assert len(cost_spies.computed) == 1
 
 
 def _error_messages(result: ValidationResult) -> list[str]:

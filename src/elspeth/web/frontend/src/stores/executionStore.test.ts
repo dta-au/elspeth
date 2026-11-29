@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { useExecutionStore } from "./executionStore";
+import { knownCostsForState, useExecutionStore } from "./executionStore";
 import { useInterpretationEventsStore } from "./interpretationEventsStore";
 import { useSessionStore } from "./sessionStore";
 import { connectToRun } from "@/api/websocket";
@@ -9,6 +9,7 @@ import {
 } from "@/test/composerFixtures";
 import { resetStore } from "@/test/store-helpers";
 import type {
+  KnownCostsReport,
   Run,
   RunAccounting,
   RunDiagnostics,
@@ -92,6 +93,74 @@ describe("executionStore.validate", () => {
     expect(validatePipeline).toHaveBeenCalledWith("session-1", "state-1");
     expect(state.validationResult).toEqual(result);
     expect(state.isValidating).toBe(false);
+  });
+
+  it("keeps route-only known costs apart from the verdict, keyed to the validated state", async () => {
+    const verdict: ValidationResult = {
+      is_valid: true,
+      summary: "All checks passed",
+      checks: [],
+      errors: [],
+      warnings: [],
+      readiness: READY_READINESS,
+    };
+    const report: KnownCostsReport = {
+      status: "computed",
+      reason: null,
+      nodes: {
+        classify: {
+          state: "known",
+          cost: {
+            certainty: "exact",
+            basis: "static_text_model_encoding",
+            price_source: "price_catalogue",
+            priced_field: "model_setting",
+            scope: "input_only",
+            calls: [{ name: "single prompt", quantity: 40, unit: "input_tokens", cost_usd: 0.0001 }],
+            per_row_quantity: 40,
+            per_row_cost_usd: 0.0001,
+            priced: true,
+            unpriced_reason: null,
+            caveats: [],
+          },
+        },
+        mapper: { state: "no_cost_data", cost: null },
+      },
+    };
+    const { validatePipeline } = await import("@/api/client");
+    (validatePipeline as ReturnType<typeof vi.fn>).mockResolvedValue({ ...verdict, known_costs: report });
+
+    await useExecutionStore.getState().validate("session-1");
+
+    const state = useExecutionStore.getState();
+    expect(state.validationResult).toEqual(verdict);
+    expect(state.validationResult).not.toHaveProperty("known_costs");
+    expect(state.knownCosts).toEqual({ sessionId: "session-1", stateId: "state-1", version: 1, report });
+    expect(knownCostsForState(state.knownCosts, "session-1", { id: "state-1", version: 1 })).toEqual(report);
+    expect(knownCostsForState(state.knownCosts, "session-2", { id: "state-1", version: 1 })).toBeNull();
+    expect(knownCostsForState(state.knownCosts, "session-1", { id: "state-1", version: 2 })).toBeNull();
+    expect(knownCostsForState(state.knownCosts, "session-1", { id: "state-2", version: 1 })).toBeNull();
+    // A base verdict written by another path, such as an audit-readiness
+    // projection, leaves the separately keyed costs in place.
+    useExecutionStore.getState().setValidationResult(verdict);
+    expect(useExecutionStore.getState().knownCosts?.report).toEqual(report);
+    useExecutionStore.getState().clearValidation();
+    expect(useExecutionStore.getState().knownCosts).toBeNull();
+  });
+
+  it("drops stored costs when a new validation starts, fails or the store resets", async () => {
+    const report: KnownCostsReport = { status: "computed", reason: null, nodes: {} };
+    const seeded = { sessionId: "session-1", stateId: "state-1", version: 1, report };
+    const { validatePipeline } = await import("@/api/client");
+    (validatePipeline as ReturnType<typeof vi.fn>).mockRejectedValue({ status: 500, detail: "boom" });
+    useExecutionStore.setState({ knownCosts: seeded });
+
+    await useExecutionStore.getState().validate("session-1");
+
+    expect(useExecutionStore.getState().knownCosts).toBeNull();
+    useExecutionStore.setState({ knownCosts: seeded });
+    useExecutionStore.getState().reset();
+    expect(useExecutionStore.getState().knownCosts).toBeNull();
   });
 
   it("refreshes review cards repaired by backend validation", async () => {

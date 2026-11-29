@@ -15,6 +15,10 @@ import type { CompositionProposal, CompositionState, NodeSpec, EdgeSpec, BlobMet
 import type { InterpretationEvent } from "@/types/interpretation";
 import { compositionStateAuthorityFields } from "@/test/composerFixtures";
 import { projectValidationWorkspaceStatus } from "@/components/workspace/workspaceStatus";
+import { KNOWN_COST_COPY, knownCostFigure } from "@/lib/knownCostCopy";
+import type { KnownCostsReport, KnownPricedRowCost, KnownRowCost, ValidationResult } from "@/types/index";
+import { useAuditReadinessStore } from "@/stores/auditReadinessStore";
+import { projectMatchingSnapshotToExecution } from "@/components/audit/useAuditReadinessSync";
 
 // React Flow's measurement seam: the onNodesChange the graph hands the library,
 // and the updateNodeInternals spy its custom node calls when handles change.
@@ -275,6 +279,33 @@ function makeEdge(overrides: Partial<EdgeSpec> = {}): EdgeSpec {
   };
 }
 
+const COST_SESSION = "graph-session";
+const BASE_VERDICT: ValidationResult = {
+  is_valid: true, checks: [], errors: [],
+  readiness: { authoring_valid: true, execution_ready: true, completion_ready: true, blockers: [] },
+};
+
+/** Store route-only costs as validate() does: apart from the verdict, keyed to the state. */
+function seedKnownCosts(report: KnownCostsReport, version = 1): void {
+  useExecutionStore.setState({
+    validationResult: BASE_VERDICT,
+    knownCosts: { sessionId: COST_SESSION, stateId: "test-session", version, report },
+  });
+}
+
+function computedCosts(nodeId: string, cost: KnownRowCost): KnownCostsReport {
+  return { status: "computed", reason: null, nodes: { [nodeId]: { state: "known", cost } } };
+}
+
+/** The new typed fields every fixture shares: an own-encoding count priced from the catalogue. */
+const OWN_BASIS: Pick<KnownPricedRowCost, "basis" | "price_source" | "priced_field" | "unpriced_reason" | "caveats"> = {
+  basis: "static_text_model_encoding",
+  price_source: "price_catalogue",
+  priced_field: "model_setting",
+  unpriced_reason: null,
+  caveats: [],
+};
+
 function makeState(overrides: Partial<CompositionState> = {}): CompositionState {
   return {
     id: "test-session",
@@ -450,7 +481,8 @@ describe("GraphView", () => {
     // the NodeConfigPanel leaks its selection into every later test in file
     // order unless it is reset here.
     useSessionStore.setState({ selectedNodeId: null } as never);
-    useExecutionStore.setState({ validationResult: null } as never);
+    useExecutionStore.setState({ validationResult: null, knownCosts: null } as never);
+    resetStore(useAuditReadinessStore);
     resetStore(usePreferencesStore);
     resetStore(useInterpretationEventsStore);
     // OptionRows (rendered inside the node config panel) now reads the
@@ -569,6 +601,264 @@ describe("GraphView", () => {
     expect(within(node).getByText(`llm · ${label}`)).toHaveAttribute("title", `llm · ${label}`);
     expect(screen.getByRole("button", { name: new RegExp(`transform: classify.*${label}`) })).toBeInTheDocument();
     expect(node).not.toHaveTextContent("private-deployment");
+  });
+
+  it.each([
+    { certainty: "exact", basis: "static_text_model_encoding", label: KNOWN_COST_COPY.chips.exact },
+    { certainty: "fixed_text", basis: "static_text_proxy_encoding", label: KNOWN_COST_COPY.chips.fixed_text },
+    { certainty: "plus_row_data", basis: "static_text_proxy_encoding", label: KNOWN_COST_COPY.chips.plus_row_data },
+    { certainty: "highest_fixed", basis: "static_text_model_encoding", label: KNOWN_COST_COPY.chips.highest_fixed },
+    { certainty: "rough", basis: "static_text_proxy_encoding", label: KNOWN_COST_COPY.chips.rough },
+  ] as const)("shows the $label known-cost chip with a focusable explanation", ({ certainty, basis, label }) => {
+    const cost: KnownRowCost = {
+      certainty, scope: "input_only", calls: [{ name: "single prompt", quantity: 1234, unit: "input_tokens", cost_usd: 0.0037 }],
+      per_row_quantity: 1234, per_row_cost_usd: 0.0037, priced: true, ...OWN_BASIS, basis, caveats: ["quantity_approximate"],
+    };
+    useSessionStore.setState({ activeSessionId: COST_SESSION, compositionState: makeState({ nodes: [makeNode({ id: "classify", plugin: "llm" })] }) });
+    seedKnownCosts(computedCosts("classify", cost));
+    render(<GraphView />);
+    const node = screen.getByTestId("node-classify");
+    const chip = within(node).getByText(label);
+    const accessibleList = screen.getByRole("list", { name: /Pipeline components in source-to-sink order/ });
+    const focusTarget = within(accessibleList).getByRole("button", { name: new RegExp(label) });
+    expect(node).toHaveTextContent(KNOWN_COST_COPY.inputTokensPerRow);
+    expect(node).toHaveTextContent(KNOWN_COST_COPY.reply);
+    expect(node).toHaveTextContent(KNOWN_COST_COPY.note);
+    expect(chip).toHaveClass("graph-known-cost-chip", `graph-known-cost-chip--${certainty}`);
+    focusTarget.focus();
+    expect(focusTarget).toHaveFocus();
+    expect(focusTarget).toHaveAttribute("aria-describedby", "a11y-known-cost-tip-classify");
+    const tip = within(node).getByRole("tooltip");
+    expect(tip).toHaveTextContent(KNOWN_COST_COPY.explanations[certainty]);
+    expect(tip).toHaveTextContent(KNOWN_COST_COPY.tokenizer);
+    // "Here's how I know": the basis, the price source and the caveats.
+    expect(tip).toHaveTextContent(KNOWN_COST_COPY.basis[basis]);
+    expect(tip).toHaveTextContent(KNOWN_COST_COPY.pricedField.model_setting);
+    expect(tip).toHaveTextContent(KNOWN_COST_COPY.caveats.quantity_approximate);
+    expect(within(accessibleList).getByRole("tooltip")).toHaveTextContent(KNOWN_COST_COPY.explanations[certainty]);
+  });
+
+  it("never shows a proxy-counted fixed prompt as exact or in the success colour", () => {
+    const cost: KnownRowCost = {
+      certainty: "fixed_text", scope: "input_only", calls: [{ name: "single prompt", quantity: 40, unit: "input_tokens", cost_usd: 0.0001 }],
+      per_row_quantity: 40, per_row_cost_usd: 0.0001, priced: true, ...OWN_BASIS, basis: "static_text_proxy_encoding",
+    };
+    useSessionStore.setState({ activeSessionId: COST_SESSION, compositionState: makeState({ nodes: [makeNode({ id: "classify", plugin: "llm" })] }) });
+    seedKnownCosts(computedCosts("classify", cost));
+    render(<GraphView />);
+    const node = screen.getByTestId("node-classify");
+    expect(node).not.toHaveTextContent(KNOWN_COST_COPY.chips.exact);
+    const chip = within(node).getByText(KNOWN_COST_COPY.chips.fixed_text);
+    expect(chip).not.toHaveClass("graph-known-cost-chip--exact");
+    const css = readFileSync("src/components/inspector/inspector.css", "utf8");
+    const rule = (certainty: string) => css.match(new RegExp(`\\.graph-known-cost-chip--${certainty} \\{ color: ([^;]+); \\}`))?.[1];
+    // Control: the exact chip's rule is found and is the success colour.
+    expect(rule("exact")).toBe("var(--color-success)");
+    for (const certainty of ["fixed_text", "plus_row_data", "highest_fixed", "rough"]) {
+      expect(rule(certainty)).toBeDefined();
+      expect(rule(certainty)).not.toBe("var(--color-success)");
+    }
+  });
+
+  it("labels a maximum as the highest fixed part with the warning, and only a floor as at least", () => {
+    const base: KnownRowCost = {
+      certainty: "highest_fixed", scope: "input_only", calls: [{ name: "single prompt", quantity: 40, unit: "input_tokens", cost_usd: 0.0001 }],
+      per_row_quantity: 40, per_row_cost_usd: 0.0001, priced: true, ...OWN_BASIS,
+    };
+    expect(KNOWN_COST_COPY.explanations.highest_fixed).toBe(
+      "This counts only the fixed text in the longest version of this prompt. Your row data is extra, so a row can cost more, and the total grows with every row.",
+    );
+    expect(KNOWN_COST_COPY.chips.highest_fixed).toBe("Highest fixed part");
+    expect(knownCostFigure(base)).not.toContain(KNOWN_COST_COPY.floorPrefix.trim());
+    expect(knownCostFigure({ ...base, certainty: "rough" }).startsWith(KNOWN_COST_COPY.floorPrefix)).toBe(true);
+    // Row data of unknown size is added on top of a plus-row-data figure, so it too is a floor.
+    expect(knownCostFigure({ ...base, certainty: "plus_row_data" }).startsWith(KNOWN_COST_COPY.floorPrefix)).toBe(true);
+    for (const certainty of ["exact", "fixed_text"] as const) {
+      expect(knownCostFigure({ ...base, certainty })).not.toContain(KNOWN_COST_COPY.floorPrefix.trim());
+      // A response schema is billed as input but not counted, so the figure is a floor.
+      expect(knownCostFigure({ ...base, certainty, caveats: ["schema_parameter_not_counted"] }).startsWith(KNOWN_COST_COPY.floorPrefix)).toBe(true);
+    }
+    // A highest fixed part stays unprefixed even with the schema caveat.
+    expect(knownCostFigure({ ...base, caveats: ["schema_parameter_not_counted"] })).not.toContain(KNOWN_COST_COPY.floorPrefix.trim());
+    useSessionStore.setState({ activeSessionId: COST_SESSION, compositionState: makeState({ nodes: [makeNode({ id: "classify", plugin: "llm" })] }) });
+    seedKnownCosts(computedCosts("classify", base));
+    render(<GraphView />);
+    const node = screen.getByTestId("node-classify");
+    expect(within(node).getByText(KNOWN_COST_COPY.chips.highest_fixed)).toBeInTheDocument();
+    expect(within(node).getByRole("tooltip")).toHaveTextContent(KNOWN_COST_COPY.explanations.highest_fixed);
+    expect(node).not.toHaveTextContent(KNOWN_COST_COPY.floorPrefix.trim());
+  });
+
+  it("shows no price listed, a price that failed and no cost data as three distinct states", () => {
+    const cost: KnownRowCost = {
+      certainty: "plus_row_data", scope: "input_only", calls: [{ name: "single prompt", quantity: 12, unit: "input_tokens", cost_usd: null }],
+      per_row_quantity: 12, per_row_cost_usd: null, priced: false, ...OWN_BASIS, price_source: "none", priced_field: "none",
+      unpriced_reason: "model_not_listed",
+    };
+    useSessionStore.setState({
+      activeSessionId: COST_SESSION,
+      compositionState: makeState({
+        nodes: [
+          makeNode({ id: "classify", plugin: "llm" }),
+          makeNode({ id: "mapper", plugin: "field_mapper" }),
+          makeNode({ id: "unpriceable", plugin: "llm" }),
+        ],
+      }),
+    });
+    seedKnownCosts({
+      status: "computed",
+      reason: null,
+      nodes: {
+        classify: { state: "known", cost },
+        mapper: { state: "no_cost_data", cost: null },
+        unpriceable: { state: "price_unavailable", cost: null },
+      },
+    });
+    render(<GraphView />);
+    // Each card shows its own state's text and none of the other two.
+    const labels = {
+      classify: KNOWN_COST_COPY.noPrice,
+      mapper: KNOWN_COST_COPY.noCostData,
+      unpriceable: KNOWN_COST_COPY.priceUnavailable,
+    };
+    expect(new Set(Object.values(labels)).size).toBe(3);
+    for (const [nodeId, label] of Object.entries(labels)) {
+      const node = screen.getByTestId(`node-${nodeId}`);
+      expect(node).toHaveTextContent(label);
+      for (const other of Object.values(labels).filter((text) => text !== label)) {
+        expect(node).not.toHaveTextContent(other);
+      }
+    }
+    // A failed price carries no figure.
+    expect(screen.getByTestId("node-unpriceable")).not.toHaveTextContent(KNOWN_COST_COPY.inputTokensPerRow);
+    expect(screen.getByTestId("node-classify")).toHaveTextContent(KNOWN_COST_COPY.inputTokensPerRow);
+    const accessibleList = screen.getByRole("list", { name: /Pipeline components in source-to-sink order/ });
+    expect(within(accessibleList).getByRole("button", { name: new RegExp(KNOWN_COST_COPY.noCostData) })).toBeInTheDocument();
+    expect(within(accessibleList).getByRole("button", { name: new RegExp(KNOWN_COST_COPY.priceUnavailable) })).toBeInTheDocument();
+  });
+
+  it.each([
+    {
+      reason: "model_not_listed",
+      // The approved remedy: the step's model setting is not listed, so name the override field.
+      text: "No price is listed for this model. An operator can set pricing_model on this step to name the model it is priced as.",
+    },
+    {
+      reason: "override_not_listed",
+      // The override is already set, so the operator is never told to set it.
+      text: "The pricing model named on this step is not in the price list, so no price is shown.",
+    },
+  ] as const)("explains an unpriced figure by its typed reason ($reason)", ({ reason, text }) => {
+    const cost: KnownRowCost = {
+      certainty: "plus_row_data", scope: "input_only", calls: [{ name: "single prompt", quantity: 12, unit: "input_tokens", cost_usd: null }],
+      per_row_quantity: 12, per_row_cost_usd: null, priced: false, ...OWN_BASIS, price_source: "none", priced_field: "none",
+      unpriced_reason: reason,
+    };
+    expect(KNOWN_COST_COPY.unpriced[reason]).toBe(text);
+    useSessionStore.setState({ activeSessionId: COST_SESSION, compositionState: makeState({ nodes: [makeNode({ id: "classify", plugin: "llm" })] }) });
+    seedKnownCosts(computedCosts("classify", cost));
+    render(<GraphView />);
+    const tip = within(screen.getByTestId("node-classify")).getByRole("tooltip");
+    expect(tip).toHaveTextContent(text);
+    if (reason === "override_not_listed") {
+      expect(tip).not.toHaveTextContent("set pricing_model");
+      expect(tip).not.toHaveTextContent("No price is listed for this model.");
+    } else {
+      expect(tip).not.toHaveTextContent("The pricing model named on this step");
+    }
+    // A priced field's wording never appears on an unpriced figure.
+    for (const priced of Object.values(KNOWN_COST_COPY.pricedField)) {
+      expect(tip).not.toHaveTextContent(priced);
+    }
+  });
+
+  it("pins the note and identical tokenizer wording", () => {
+    expect(KNOWN_COST_COPY.note).toBe("any additional data you send is on top of this");
+    expect(KNOWN_COST_COPY.tokenizer).toBe("Token counts are approximate and can be higher or lower than the model's own count. Real usage is usually higher.");
+    const css = readFileSync("src/components/inspector/inspector.css", "utf8");
+    expect(css).toContain(".graph-a11y-list li:focus-within .graph-a11y-known-cost-tip");
+    expect(css).toContain(".graph-known-cost-tip-wrap:hover .graph-known-cost-tip");
+  });
+
+  it("shows tokens without a price and nothing when figures are unavailable", () => {
+    const cost: KnownRowCost = {
+      certainty: "plus_row_data", scope: "input_only", calls: [{ name: "single prompt", quantity: 12, unit: "input_tokens", cost_usd: null }],
+      per_row_quantity: 12, per_row_cost_usd: null, priced: false, ...OWN_BASIS, price_source: "none", priced_field: "none",
+      unpriced_reason: "model_not_listed",
+    };
+    useSessionStore.setState({ activeSessionId: COST_SESSION, compositionState: makeState({ nodes: [makeNode({ id: "classify", plugin: "llm" })] }) });
+    seedKnownCosts(computedCosts("classify", cost));
+    const view = render(<GraphView />);
+    expect(screen.getByTestId("node-classify")).toHaveTextContent(KNOWN_COST_COPY.noPrice);
+    // The no-price help names the operator's remedy.
+    expect(within(screen.getByTestId("node-classify")).getByRole("tooltip")).toHaveTextContent(KNOWN_COST_COPY.unpriced.model_not_listed);
+    // A priced figure says which configured field was priced instead.
+    act(() =>
+      seedKnownCosts(
+        computedCosts("classify", {
+          ...cost, priced: true, per_row_cost_usd: 0.0001, price_source: "price_catalogue", priced_field: "pricing_model_override", unpriced_reason: null,
+        }),
+      ),
+    );
+    view.rerender(<GraphView />);
+    const pricedTip = within(screen.getByTestId("node-classify")).getByRole("tooltip");
+    expect(pricedTip).toHaveTextContent(KNOWN_COST_COPY.pricedField.pricing_model_override);
+    expect(pricedTip).not.toHaveTextContent(KNOWN_COST_COPY.pricedField.model_setting);
+    expect(pricedTip).not.toHaveTextContent(KNOWN_COST_COPY.unpriced.model_not_listed);
+    act(() => seedKnownCosts({ status: "unavailable", reason: "before_plugin_instantiation", nodes: {} }));
+    view.rerender(<GraphView />);
+    expect(screen.getByTestId("node-classify")).not.toHaveTextContent(KNOWN_COST_COPY.noPrice);
+    expect(screen.getByTestId("node-classify")).not.toHaveTextContent(KNOWN_COST_COPY.inputTokensPerRow);
+    expect(within(screen.getByTestId("node-classify")).queryByText(KNOWN_COST_COPY.chips.plus_row_data)).not.toBeInTheDocument();
+  });
+
+  it.each(["validate first", "audit snapshot first"] as const)(
+    "keeps the cost card across a matching audit-readiness projection (%s)",
+    (order) => {
+      const cost: KnownRowCost = {
+        certainty: "exact", scope: "input_only", calls: [{ name: "single prompt", quantity: 40, unit: "input_tokens", cost_usd: 0.0001 }],
+        per_row_quantity: 40, per_row_cost_usd: 0.0001, priced: true, ...OWN_BASIS,
+      };
+      useSessionStore.setState({ activeSessionId: COST_SESSION, compositionState: makeState({ nodes: [makeNode({ id: "classify", plugin: "llm" })] }) });
+      useAuditReadinessStore.setState({
+        snapshotsBySession: {
+          [COST_SESSION]: { session_id: COST_SESSION, composition_version: 1, checked_at: "2026-11-28T00:00:00Z", rows: [], validation_result: BASE_VERDICT },
+        },
+      } as never);
+      const project = () => projectMatchingSnapshotToExecution(COST_SESSION, 1, useExecutionStore.getState().setValidationResult);
+      if (order === "validate first") {
+        seedKnownCosts(computedCosts("classify", cost));
+        project();
+      } else {
+        project();
+        seedKnownCosts(computedCosts("classify", cost));
+      }
+      render(<GraphView />);
+      expect(useExecutionStore.getState().validationResult).toEqual(BASE_VERDICT);
+      expect(screen.getByTestId("node-classify")).toHaveTextContent(KNOWN_COST_COPY.inputTokensPerRow);
+      act(() => project());
+      expect(screen.getByTestId("node-classify")).toHaveTextContent(KNOWN_COST_COPY.inputTokensPerRow);
+    },
+  );
+
+  it("hides the cost card once the graph shows another version or session", () => {
+    const cost: KnownRowCost = {
+      certainty: "exact", scope: "input_only", calls: [{ name: "single prompt", quantity: 40, unit: "input_tokens", cost_usd: 0.0001 }],
+      per_row_quantity: 40, per_row_cost_usd: 0.0001, priced: true, ...OWN_BASIS,
+    };
+    const nodes = [makeNode({ id: "classify", plugin: "llm" })];
+    useSessionStore.setState({ activeSessionId: COST_SESSION, compositionState: makeState({ nodes }) });
+    seedKnownCosts(computedCosts("classify", cost));
+    render(<GraphView />);
+    expect(screen.getByTestId("node-classify")).toHaveTextContent(KNOWN_COST_COPY.inputTokensPerRow);
+    act(() => useSessionStore.setState({ compositionState: makeState({ nodes, version: 2 }) }));
+    expect(screen.getByTestId("node-classify")).not.toHaveTextContent(KNOWN_COST_COPY.inputTokensPerRow);
+    act(() => useSessionStore.setState({ compositionState: makeState({ nodes, id: "other-state" }) }));
+    expect(screen.getByTestId("node-classify")).not.toHaveTextContent(KNOWN_COST_COPY.inputTokensPerRow);
+    act(() => useSessionStore.setState({ activeSessionId: "other-session", compositionState: makeState({ nodes }) }));
+    expect(screen.getByTestId("node-classify")).not.toHaveTextContent(KNOWN_COST_COPY.inputTokensPerRow);
+    act(() => useSessionStore.setState({ activeSessionId: COST_SESSION }));
+    expect(screen.getByTestId("node-classify")).toHaveTextContent(KNOWN_COST_COPY.inputTokensPerRow);
   });
 
   it("counts nodes and shows success and failure outputs with LLM selection in the Graph tab", async () => {

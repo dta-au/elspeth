@@ -10,11 +10,13 @@ values or dropping unknown fields.
 from __future__ import annotations
 
 from datetime import datetime
+from enum import StrEnum
 from typing import Annotated, Any, ClassVar, Final, Literal, Self, TypeAliasType, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from elspeth.contracts import OPERATION_TYPE_VALUES, NodeStateStatus, Operation, OperationType, TerminalOutcome
+from elspeth.contracts.plugin_cost import KnownRowCost
 from elspeth.contracts.provider_rejection import SafeRequestRejection
 from elspeth.web.sessions.protocol import (
     OPERATOR_COMPLETION_RUN_STATUS_VALUES,
@@ -286,6 +288,67 @@ class ValidationResult(_StrictResponse):
     # prose errors or parser side effects.
     readiness: ValidationReadiness
     semantic_contracts: list[SemanticEdgeContractResponse] = []
+
+
+class KnownCostsUnavailableReason(StrEnum):
+    BEFORE_PLUGIN_INSTANTIATION = "before_plugin_instantiation"
+
+
+class KnownCostNodeState(StrEnum):
+    """Every transform node's entry: a known cost, no cost data, or a price that failed."""
+
+    KNOWN = "known"
+    NO_COST_DATA = "no_cost_data"
+    # A price the price list does hold could not be read or applied; this is
+    # a failure, distinct from a known cost whose model has no listed price.
+    PRICE_UNAVAILABLE = "price_unavailable"
+
+
+class KnownCostNode(_StrictResponse):
+    """One transform node's display-only cost state; ``cost`` is present only when known."""
+
+    state: KnownCostNodeState
+    cost: KnownRowCost | None
+
+    @model_validator(mode="after")
+    def _cost_only_when_known(self) -> Self:
+        if (self.state is KnownCostNodeState.KNOWN) == (self.cost is None):
+            raise ValueError("A known-cost node carries a cost exactly when its state is known")
+        return self
+
+    @classmethod
+    def known(cls, cost: KnownRowCost) -> KnownCostNode:
+        return cls(state=KnownCostNodeState.KNOWN, cost=cost)
+
+    @classmethod
+    def no_cost_data(cls) -> KnownCostNode:
+        return cls(state=KnownCostNodeState.NO_COST_DATA, cost=None)
+
+    @classmethod
+    def price_unavailable(cls) -> KnownCostNode:
+        return cls(state=KnownCostNodeState.PRICE_UNAVAILABLE, cost=None)
+
+
+class KnownCostsReport(_StrictResponse):
+    """Route-only display facts; never part of a validation verdict.
+
+    When computed, every transform node has an entry; a node with no entry is
+    not a transform.
+    """
+
+    status: Literal["computed", "unavailable"]
+    reason: KnownCostsUnavailableReason | None
+    nodes: dict[str, KnownCostNode]
+
+    @classmethod
+    def unavailable(cls, reason: KnownCostsUnavailableReason) -> KnownCostsReport:
+        return cls(status="unavailable", reason=reason, nodes={})
+
+
+class SessionValidationResponse(ValidationResult):
+    """POST /validate annotation outside the composer preflight model."""
+
+    known_costs: KnownCostsReport
 
 
 class ExecuteRequest(_StrictResponse):
