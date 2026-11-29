@@ -47,7 +47,9 @@ EXPECTED_EXTERNAL_TAGS = {
     "azure_document_intelligence": ("azure", "document", "ocr", "enrichment", "http"),
     "azure_prompt_shield": ("azure", "prompt-shield", "security"),
     "blob_fetch": ("http", "network", "blob"),
+    "embedding": ("embedding", "vector", "rag"),
     "llm": ("llm", "generation", "structured-output"),
+    "sqlite_vec_search": ("rag", "retrieval", "vector-search", "local"),
     "web_scrape": ("http", "network", "scraping"),
 }
 EXPECTED_EXTERNAL_NAMES = set(EXPECTED_EXTERNAL_TAGS)
@@ -77,6 +79,14 @@ _REQUIRED_GUIDANCE = {
     "azure_ai_search": (
         ("rag retrieval", "azure ai search", "ranked", "provenance", "untrusted before llm"),
         ("indexing", "generating answers"),
+    ),
+    "sqlite_vec_search": (
+        ("rag retrieval", "sqlite_vec_index", "ranked", "provenance", "lexical", "untrusted before llm"),
+        ("indexing", "answer generation"),
+    ),
+    "embedding": (
+        ("semantic", "operator-configured", "openai-compatible", "sqlite_vec_index"),
+        ("search", "hashing"),
     ),
     "aws_bedrock_prompt_shield": (
         ("pre-llm", "prompt attack", "operator profile", "default aws credential chain"),

@@ -1,10 +1,9 @@
 # Azure AI Search RAG retrieval
 
 Retrieves ranked context for each question from an existing Azure AI Search
-index with the `azure_ai_search` transform. It does not
-build the index and it does not generate an answer: populate the index with
-Azure's own indexer, and add an `llm` transform after retrieval when an answer
-is required.
+index with the `azure_ai_search` transform. It does not generate an answer:
+add an `llm` transform after retrieval when an answer is required. Populate the
+index with Azure's own indexer, or from rows with `index_pipeline.yaml` (below).
 
 ## Run
 
@@ -19,6 +18,31 @@ elspeth run --settings examples/azure_search_rag/settings.yaml --execute
 A query key is enough; the transform never writes to the index. Before the
 first row the run counts the documents in the index, records that call in the
 audit trail, and refuses to start against a missing or empty one.
+
+## Populate the index from rows
+
+`index_pipeline.yaml` writes `documents.csv` into the index with the
+`azure_ai_search_index` sink, using the same field names `settings.yaml`
+queries (`chunk_id`, `chunk`, `title`):
+
+```bash
+export AZURE_SEARCH_ADMIN_KEY=<admin key>
+elspeth run --settings examples/azure_search_rag/index_pipeline.yaml --execute
+```
+
+The sink needs an admin key (or a managed identity with the
+`Search Index Data Contributor` role); a query key cannot write. It never
+creates or changes the index schema, so the index and its fields must exist
+first. Each row is one document, replaced if its key already exists; a key
+may hold only letters, digits, `_`, `-` and `=`. A row whose key or text is
+invalid, or that Azure rejects with a per-document 400, goes to
+`on_write_failure`; any other failure stops the run. A write whose response
+was lost is checked by reading the document back by key before it is retried.
+
+Azure's integrated vectorizer embeds queries, not pushed documents. These rows
+carry no vectors, so in `hybrid` mode they are found by the keyword leg only.
+To give them vectors, add `field_vector` and `field_mapping.vector_field`, with
+a row column of embeddings from the model the index's vectorizer uses.
 
 ## What the index must provide
 

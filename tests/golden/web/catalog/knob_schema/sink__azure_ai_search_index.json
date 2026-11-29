@@ -1,0 +1,158 @@
+{
+  "knob_schema": {
+    "fields": [
+      {
+        "description": "Enter one JSON object. Worked example: {\"mode\": \"fixed\", \"fields\": [\"doc_id: str\", \"page_count: int\", \"note: str?\"]}. Every entry in \"fields\" is the string \"name: type\", where type is one of str, int, float, bool, any, and a trailing \"?\" marks the field optional (\"note: str?\" is an optional string). Field names must be valid Python identifiers \u2014 write \"doc_id\", not \"doc-id\" or \"doc.id\". Modes: \"fixed\" accepts exactly these fields, \"flexible\" accepts these plus any extras the data carries, and \"observed\" infers every field from the data \u2014 with \"observed\" leave \"fields\" out entirely ({\"mode\": \"observed\"}).",
+        "kind": "json-value",
+        "label": "Schema",
+        "name": "schema",
+        "nullable": false,
+        "placeholder": "{\"mode\": \"fixed\", \"fields\": [\"doc_id: str\", \"note: str?\"]}",
+        "required": true,
+        "tier": "common"
+      },
+      {
+        "description": "Azure AI Search service URL, https://<service>.search.windows.net.",
+        "kind": "text",
+        "label": "Endpoint",
+        "name": "endpoint",
+        "nullable": false,
+        "required": true,
+        "tier": "common"
+      },
+      {
+        "description": "Name of the existing index to write into.",
+        "kind": "text",
+        "label": "Index",
+        "name": "index",
+        "nullable": false,
+        "required": true,
+        "tier": "common"
+      },
+      {
+        "default": null,
+        "description": "Admin key. Mutually exclusive with use_managed_identity.",
+        "kind": "text",
+        "label": "API Key",
+        "name": "api_key",
+        "nullable": true,
+        "required": false,
+        "tier": "common"
+      },
+      {
+        "default": false,
+        "description": "Authenticate with the host's managed identity.",
+        "kind": "checkbox",
+        "label": "Use Managed Identity",
+        "name": "use_managed_identity",
+        "nullable": false,
+        "required": false,
+        "tier": "common"
+      },
+      {
+        "default": null,
+        "description": "Client id of a user-assigned managed identity.",
+        "kind": "text",
+        "label": "Client ID",
+        "name": "client_id",
+        "nullable": true,
+        "required": false,
+        "tier": "common"
+      },
+      {
+        "default": "2024-07-01",
+        "description": "Azure AI Search REST API version.",
+        "kind": "text",
+        "label": "API Version",
+        "name": "api_version",
+        "nullable": false,
+        "required": false,
+        "tier": "common"
+      },
+      {
+        "default": 30.0,
+        "description": "Total wall-clock seconds for each index or lookup request.",
+        "kind": "number-float",
+        "label": "Request Timeout",
+        "name": "request_timeout",
+        "nullable": false,
+        "required": false,
+        "tier": "common"
+      },
+      {
+        "default": "id",
+        "description": "Index key field.",
+        "kind": "text",
+        "label": "Field ID",
+        "name": "field_id",
+        "nullable": false,
+        "required": false,
+        "tier": "common"
+      },
+      {
+        "default": "content",
+        "description": "Index string field holding the chunk text.",
+        "kind": "text",
+        "label": "Field Content",
+        "name": "field_content",
+        "nullable": false,
+        "required": false,
+        "tier": "common"
+      },
+      {
+        "default": null,
+        "description": "Optional index field for the citation title.",
+        "kind": "text",
+        "label": "Field Title",
+        "name": "field_title",
+        "nullable": true,
+        "required": false,
+        "tier": "common"
+      },
+      {
+        "default": null,
+        "description": "Optional index field for the citation link.",
+        "kind": "text",
+        "label": "Field URL",
+        "name": "field_url",
+        "nullable": true,
+        "required": false,
+        "tier": "common"
+      },
+      {
+        "default": null,
+        "description": "Optional index vector field, written from field_mapping.vector_field.",
+        "kind": "text",
+        "label": "Field Vector",
+        "name": "field_vector",
+        "nullable": true,
+        "required": false,
+        "tier": "common"
+      },
+      {
+        "description": "Maps row fields to the document key, content and other fields.",
+        "kind": "json-object",
+        "label": "Field Mapping",
+        "name": "field_mapping",
+        "nullable": false,
+        "required": true,
+        "tier": "common"
+      },
+      {
+        "default": "overwrite",
+        "description": "An existing document with the same key is replaced; overwrite is the only policy.",
+        "enum": [
+          "overwrite"
+        ],
+        "kind": "enum",
+        "label": "On Duplicate",
+        "name": "on_duplicate",
+        "nullable": false,
+        "required": false,
+        "tier": "common"
+      }
+    ]
+  },
+  "plugin_kind": "sink",
+  "plugin_name": "azure_ai_search_index"
+}

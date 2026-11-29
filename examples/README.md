@@ -80,14 +80,17 @@ These examples run locally with no credentials or external services.
 |---------|---------------------|
 | [`threshold_gate_container`](threshold_gate_container/) | The threshold-gate pipeline packaged with `/app/pipeline/` paths for Docker |
 
-### RAG retrieval (Azure AI Search)
+### RAG retrieval
 
-Retrieval uses the `azure_ai_search` transform. The Chroma examples were
-removed in 0.8.18 with Chroma support.
+Azure AI Search retrieval uses the `azure_ai_search` transform, and the
+`azure_ai_search_index` sink populates an index from rows. Local retrieval uses
+a local SQLite file with the sqlite-vec extension through the `sqlite_vec_index` sink and `sqlite_vec_search`
+transform. The Chroma examples were removed in 0.8.18 with Chroma support.
 
 | Example | What It Demonstrates |
 |---------|---------------------|
-| [`azure_search_rag`](azure_search_rag/) | RAG retrieval against an existing Azure AI Search index — field mapping, search modes, score ranges, managed identity (requires `AZURE_SEARCH_ENDPOINT`, `AZURE_SEARCH_INDEX`, `AZURE_SEARCH_API_KEY`) |
+| [`azure_search_rag`](azure_search_rag/) | RAG retrieval against an existing Azure AI Search index — field mapping, search modes, score ranges, managed identity — and `index_pipeline.yaml`, which writes rows into the index (requires `AZURE_SEARCH_ENDPOINT`, `AZURE_SEARCH_INDEX`, `AZURE_SEARCH_API_KEY`; the index pipeline needs an admin key) |
+| [`sqlite_vec_rag_indexed`](sqlite_vec_rag_indexed/) | Offline RAG: index a CSV corpus into a local SQLite (sqlite-vec) collection, then retrieve context per question (`depends_on`); lexical embedding, no model download (requires the `sqlite-vec` extra) |
 
 ### 0.6.0 — Multi-Worker & Concurrent Scheduling
 
@@ -242,3 +245,4 @@ A fresh checkout has no such artifacts and needs no reset.
 | **Retry under faults** | [`chaosllm_endurance`](chaosllm_endurance/) — 5 retries with exponential backoff against ChaosLLM |
 | **Stress testing** | [`large_scale_test`](large_scale_test/) or [`chaosllm_endurance`](chaosllm_endurance/) |
 | **RAG against Azure AI Search** | [`azure_search_rag`](azure_search_rag/) — hybrid retrieval from an existing index |
+| **Local RAG, no server** | [`sqlite_vec_rag_indexed`](sqlite_vec_rag_indexed/) — index then retrieve with an embedded store |

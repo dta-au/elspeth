@@ -144,6 +144,43 @@ def _reject_web_scrape_auth_literal(raw_config: Mapping[str, object]) -> None:
             raise ValueError("web_scrape auth.credential must be an exact environment secret reference")
 
 
+@trust_boundary(
+    tier=3,
+    source="raw operator YAML or in-memory plugin options before environment expansion",
+    source_param="raw_config",
+    suppresses=("R5",),
+    invariant=(
+        "rejects an openai_compatible embedding api_key on any transform unless it is one exact environment secret "
+        "reference; unrecognized container shapes are left for settings validation"
+    ),
+    test_ref="tests/unit/core/test_config.py::test_embedding_api_key_requires_exact_env_reference",
+)
+def _reject_embedding_api_key_literal(raw_config: Mapping[str, object]) -> None:
+    """An embedding service key must come from a named environment secret, never YAML text.
+
+    Keyed on the option shape (``options.embedding`` with provider
+    ``openai_compatible``), not on plugin names, so every transform that takes
+    an embedding service is covered. A keyless service (no ``api_key``) passes.
+    """
+    transforms = raw_config["transforms"] if "transforms" in raw_config else None
+    if not isinstance(transforms, list):
+        return
+    for transform in transforms:
+        if not isinstance(transform, Mapping) or "options" not in transform:
+            continue
+        options = transform["options"]
+        if not isinstance(options, Mapping) or "embedding" not in options:
+            continue
+        embedding = options["embedding"]
+        if not isinstance(embedding, Mapping) or "provider" not in embedding or embedding["provider"] != "openai_compatible":
+            continue
+        if "api_key" not in embedding:
+            continue
+        api_key = embedding["api_key"]
+        if not isinstance(api_key, str) or _EXACT_ENV_SECRET.fullmatch(api_key) is None:
+            raise ValueError("embedding api_key must be an exact environment secret reference such as ${EMBEDDING_API_KEY}")
+
+
 def _plugin_bearing_sections() -> dict[str, str]:
     """Return ``{section_name: container_shape}`` for every plugin-bearing section.
 
@@ -451,6 +488,7 @@ def load_settings(
         raise ValueError("Power Automate nonlive loading requires admitted archive context")
     _reject_sensitive_plugin_env_placeholders_before_expansion(raw_config)
     _reject_web_scrape_auth_literal(raw_config)
+    _reject_embedding_api_key_literal(raw_config)
 
     # Lower `llm` transform nodes that select an operator profile alias into
     # their private executable provider config, mirroring the web
@@ -526,6 +564,7 @@ def load_settings_from_config_dict(
     _reject_sensitive_plugin_env_placeholders_before_expansion(raw_config, expand_env_vars=expand_env_vars)
     if expand_env_vars:
         _reject_web_scrape_auth_literal(raw_config)
+        _reject_embedding_api_key_literal(raw_config)
     # Structural profile-selector checks (unknown alias, ambiguous
     # profile+provider) always run; the credential-materializing rewrite only
     # runs when the caller opted into host environment expansion (see

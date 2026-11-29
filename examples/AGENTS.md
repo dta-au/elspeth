@@ -54,6 +54,7 @@ These run immediately with no setup:
 | `schema_contracts_demo` | 5 | Schema validation contracts |
 | `scope_collector` | 3 docs (8 pages) | `scopes:` + `collectors:` — an EXPAND group closed by a barrier; run one `settings*.yaml` at a time. Both variants end PARTIAL/exit 1 **by design** (one page is malformed by construction); the exit code does NOT distinguish them — the OUTPUT ROWS do. `settings.yaml` (`require_all`) writes 2 rows, withholding any statistic for the incomplete document; `settings_best_effort.yaml` writes 3, reporting that document's mean over a denominator of 2 |
 | `threshold_gate` | 8 | Numeric threshold routing |
+| `sqlite_vec_rag_indexed` | 10 index + 5 query | Local RAG: `query_pipeline.yaml` runs `index_pipeline.yaml` first (`depends_on`), which writes 10 documents into a local SQLite (sqlite-vec) collection with `sqlite_vec_index`; then `sqlite_vec_search` retrieves context for 5 questions. Both runs COMPLETED/exit 0, sharing `runs/audit.db`; all 5 questions are written to `output/results.jsonl`. Needs the `sqlite-vec` extra (in `[all]`); lexical `hashing` embedding, no model download |
 
 Run pattern:
 ```bash

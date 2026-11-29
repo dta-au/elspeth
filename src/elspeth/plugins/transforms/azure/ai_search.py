@@ -86,7 +86,7 @@ class AzureAISearchTransform(RetrievalTransformBase):
 
     name = "azure_ai_search"
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:619153c20bac6efa"
+    source_file_hash: str | None = "sha256:7c9018231ab91721"
     determinism: Determinism = Determinism.EXTERNAL_CALL
     config_model = AzureAISearchConfig
     passes_through_input = True
@@ -104,8 +104,8 @@ class AzureAISearchTransform(RetrievalTransformBase):
         "before LLM consumption even when it comes from an approved index."
     )
     usage_when_not_to_use = (
-        "Not for indexing documents or generating answers: populate the index with Azure's own indexer, "
-        "and add an llm transform after retrieval when an answer is required."
+        "Not for indexing documents or generating answers: populate the index with Azure's own indexer or the "
+        "azure_ai_search_index sink, and add an llm transform after retrieval when an answer is required."
     )
     example_use = (
         "transform:\n"

@@ -73,6 +73,7 @@ examples:
     table: "not in AGENTS.md; examples/README.md lists it (requires AZURE_SEARCH_ENDPOINT)"
     configs:
       settings.yaml: {class: NETWORK, note: "Azure AI Search retrieval (AGENTS.md L251)"}
+      index_pipeline.yaml: {class: NETWORK, note: "writes documents.csv into an existing Azure AI Search index (admin key)"}
   batch_aggregation:
     class: NON-NETWORK
     table: "AGENTS.md L28"
@@ -299,6 +300,12 @@ examples:
     table: "not in AGENTS.md; examples/README.md L133"
     configs:
       settings.yaml: {class: NETWORK, note: "Power Automate HTTP trigger source and sink (AGENTS.md L257)"}
+  sqlite_vec_rag_indexed:
+    class: NON-NETWORK
+    table: "AGENTS.md L57"
+    configs:
+      index_pipeline.yaml: {class: NON-NETWORK, covered_by: sqlite_vec_rag_indexed, note: "run as the query pipeline's dependency"}
+      query_pipeline.yaml: {class: NON-NETWORK, case: sqlite_vec_rag_indexed}
   rate_limited_llm:
     class: NON-NETWORK
     table: "AGENTS.md L160 (shared ChaosLLM on 8199)"
@@ -881,6 +888,18 @@ cases:
     expectation_source: "AGENTS.md L53, L73: 2 documents, PARTIAL/exit 1, 1 quarantined, 3 page rows"
     audit:
       - {db: examples/pdf_rasterize/runs/audit.db, runs: 1, status: [completed_with_failures], source_rows: 2, sinks: {pages: 3, quarantine: 1}}
+
+  - id: sqlite_vec_rag_indexed
+    example: sqlite_vec_rag_indexed
+    command: elspeth run --settings examples/sqlite_vec_rag_indexed/query_pipeline.yaml --execute
+    expect_exit: [0]
+    configs: [examples/sqlite_vec_rag_indexed/index_pipeline.yaml, examples/sqlite_vec_rag_indexed/query_pipeline.yaml]
+    requires:
+      python_modules: [sqlite_vec]
+    expectation_source: "AGENTS.md L57: 10 index + 5 query rows (index runs as the declared dependency), all 5 questions written"
+    audit:
+      - {label: index, db: examples/sqlite_vec_rag_indexed/runs/audit.db, runs: 2, run_index: 0, status: [completed], source_rows: 10}
+      - {label: query, db: examples/sqlite_vec_rag_indexed/runs/audit.db, runs: 2, run_index: 1, status: [completed], source_rows: 5, sinks: {output: 5}}
 
   - id: schema_contracts_demo
     example: schema_contracts_demo

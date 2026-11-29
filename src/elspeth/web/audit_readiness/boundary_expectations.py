@@ -182,6 +182,7 @@ EXPECTED_SOURCE_DETERMINISMS: dict[str, Determinism] = {
 
 EXPECTED_SINK_DETERMINISMS: dict[str, Determinism] = {
     "aws_s3": Determinism.IO_WRITE,
+    "azure_ai_search_index": Determinism.EXTERNAL_CALL,
     "azure_blob": Determinism.IO_WRITE,
     "csv": Determinism.IO_WRITE,
     "database": Determinism.IO_WRITE,
@@ -189,6 +190,7 @@ EXPECTED_SINK_DETERMINISMS: dict[str, Determinism] = {
     "document": Determinism.IO_WRITE,
     "json": Determinism.IO_WRITE,
     "power_automate": Determinism.EXTERNAL_CALL,
+    "sqlite_vec_index": Determinism.IO_WRITE,
     "text": Determinism.IO_WRITE,
 }
 
@@ -219,6 +221,7 @@ EXPECTED_TRANSFORM_DETERMINISMS: dict[str, Determinism] = {
     "batch_stats": Determinism.DETERMINISTIC,
     "batch_threshold_summary": Determinism.DETERMINISTIC,
     "batch_top_k": Determinism.DETERMINISTIC,
+    "embedding": Determinism.EXTERNAL_CALL,
     "field_mapper": Determinism.DETERMINISTIC,
     # DETERMINISTIC, not IO_READ: file_inject's file content is materialized into
     # its config at load (as reference_join's table is), so the transform opens
@@ -231,6 +234,9 @@ EXPECTED_TRANSFORM_DETERMINISMS: dict[str, Determinism] = {
     "passthrough": Determinism.DETERMINISTIC,
     "pdf_rasterize": Determinism.IO_READ,
     "azure_ai_search": Determinism.EXTERNAL_CALL,
+    # EXTERNAL_CALL, not IO_READ: retrieved text is untrusted content from a
+    # store outside the pipeline, so it fails shield coverage closed like azure_ai_search.
+    "sqlite_vec_search": Determinism.EXTERNAL_CALL,
     # DETERMINISTIC, not IO_READ: reference_join's table is materialized into its
     # config at load, so the transform opens nothing at row time.
     "reference_join": Determinism.DETERMINISTIC,

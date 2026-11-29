@@ -1,0 +1,45 @@
+# Populate an existing Azure AI Search index from documents.csv with the
+# azure_ai_search_index sink, so settings.yaml can query it.
+#
+# Requires AZURE_SEARCH_ENDPOINT, AZURE_SEARCH_INDEX and AZURE_SEARCH_ADMIN_KEY
+# (an admin key: writing documents needs more than a query key). The index must
+# already exist with the fields named below; see README.md.
+sources:
+  primary:
+    plugin: csv
+    on_success: index
+    options:
+      path: examples/azure_search_rag/documents.csv
+      schema:
+        mode: fixed
+        fields:
+        - 'doc_id: str'
+        - 'title: str'
+        - 'body: str'
+      on_validation_failure: discard
+
+sinks:
+  index:
+    plugin: azure_ai_search_index
+    on_write_failure: discard
+    options:
+      endpoint: ${AZURE_SEARCH_ENDPOINT}
+      index: ${AZURE_SEARCH_INDEX}
+      api_key: ${AZURE_SEARCH_ADMIN_KEY}
+      # The same index field names settings.yaml queries.
+      field_id: chunk_id
+      field_content: chunk
+      field_title: title
+      field_mapping:
+        id_field: doc_id
+        content_field: body
+        title_field: title
+      schema:
+        mode: fixed
+        fields:
+        - 'doc_id: str'
+        - 'title: str'
+        - 'body: str'
+
+landscape:
+  url: sqlite:///examples/azure_search_rag/runs/audit.db

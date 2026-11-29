@@ -306,6 +306,7 @@ real/
 examples/retention_purge/payloads/*
 examples/**/output/*
 examples/**/runs/*
+examples/**/vector_store/*
 !examples/*/output/
 !examples/*/runs/
 !examples/*/output/.gitkeep

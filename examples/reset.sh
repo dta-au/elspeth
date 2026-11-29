@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Reset every shipped example to a clean baseline: remove the local audit
-# trails that accumulate across runs.
+# trails and embedded vector stores that accumulate across runs.
 #
 # ELSPETH is pre-1.0 and does NOT migrate audit databases in place, so a stale
 # runs/audit.db written under an earlier schema epoch makes a bare `elspeth run`
@@ -19,4 +19,7 @@ find . -type d -name runs -prune -print0 | while IFS= read -r -d '' d; do
   rm -f "$d"/*.db "$d"/*.db-wal "$d"/*.db-shm
 done
 
-echo "Examples reset: cleared runs/*.db* under $SCRIPT_DIR"
+# Embedded vector stores (sqlite_vec_rag_indexed).
+find . -type d -name vector_store -prune -exec rm -rf {} +
+
+echo "Examples reset: cleared runs/*.db* and vector_store/ under $SCRIPT_DIR"

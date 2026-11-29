@@ -5,10 +5,18 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, cast
+from typing import Any, TypedDict, cast
 
 from elspeth.contracts.hashing import stable_hash
 from elspeth.engine._error_hash import compute_error_hash
+
+
+class DiversionAttributionRecord(TypedDict):
+    """One attribution as plan evidence records it: the same keys and values as ``as_mapping``."""
+
+    error_hash: str
+    ordinal: int
+    reason_hash: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +33,9 @@ class DiversionAttribution:
             "ordinal": self.ordinal,
             "reason_hash": self.reason_hash,
         }
+
+    def as_record(self) -> DiversionAttributionRecord:
+        return {"error_hash": self.error_hash, "ordinal": self.ordinal, "reason_hash": self.reason_hash}
 
 
 def build_diversion_attribution(*, ordinal: int, reason: str) -> DiversionAttribution:

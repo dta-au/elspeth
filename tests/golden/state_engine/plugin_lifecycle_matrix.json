@@ -34,6 +34,39 @@
       "release_lane": "live-aws"
     },
     {
+      "plugin_key": "sink:azure_ai_search_index",
+      "kind": "sink",
+      "module": "elspeth.plugins.sinks.azure_ai_search_index_sink",
+      "qualname": "AzureAISearchIndexSink",
+      "source_path": "src/elspeth/plugins/sinks/azure_ai_search_index_sink.py",
+      "determinism": "external_call",
+      "execution_model": "sink-batch",
+      "lifecycle_owners": {
+        "on_start": "elspeth.plugins.sinks.azure_ai_search_index_sink:AzureAISearchIndexSink",
+        "write": "elspeth.plugins.sinks.azure_ai_search_index_sink:AzureAISearchIndexSink",
+        "flush": "elspeth.plugins.sinks.azure_ai_search_index_sink:AzureAISearchIndexSink",
+        "on_complete": "elspeth.plugins.infrastructure.base:BaseSink",
+        "close": "elspeth.plugins.sinks.azure_ai_search_index_sink:AzureAISearchIndexSink"
+      },
+      "source_hash_present": true,
+      "sink_effect_capability": "member",
+      "sink_effect_modes": [
+        "overwrite"
+      ],
+      "variants": [
+        "api-key",
+        "managed-identity"
+      ],
+      "external_observation_required": true,
+      "applicable_pb_boundaries": [
+        "PB-06",
+        "PB-07",
+        "PB-09"
+      ],
+      "local_fixture": "provider-contract-fake",
+      "release_lane": "live-azure"
+    },
+    {
       "plugin_key": "sink:azure_blob",
       "kind": "sink",
       "module": "elspeth.plugins.sinks.azure_blob_sink",
@@ -263,6 +296,38 @@
         "PB-09"
       ],
       "local_fixture": "real-process-http",
+      "release_lane": "local"
+    },
+    {
+      "plugin_key": "sink:sqlite_vec_index",
+      "kind": "sink",
+      "module": "elspeth.plugins.sinks.local_vector_index_sink",
+      "qualname": "LocalVectorIndexSink",
+      "source_path": "src/elspeth/plugins/sinks/local_vector_index_sink.py",
+      "determinism": "io_write",
+      "execution_model": "sink-batch",
+      "lifecycle_owners": {
+        "on_start": "elspeth.plugins.sinks.local_vector_index_sink:LocalVectorIndexSink",
+        "write": "elspeth.plugins.sinks.local_vector_index_sink:LocalVectorIndexSink",
+        "flush": "elspeth.plugins.sinks.local_vector_index_sink:LocalVectorIndexSink",
+        "on_complete": "elspeth.plugins.infrastructure.base:BaseSink",
+        "close": "elspeth.plugins.sinks.local_vector_index_sink:LocalVectorIndexSink"
+      },
+      "source_hash_present": true,
+      "sink_effect_capability": "member",
+      "sink_effect_modes": [
+        "overwrite"
+      ],
+      "variants": [
+        "default"
+      ],
+      "external_observation_required": false,
+      "applicable_pb_boundaries": [
+        "PB-06",
+        "PB-07",
+        "PB-09"
+      ],
+      "local_fixture": "hermetic",
       "release_lane": "local"
     },
     {
@@ -1361,6 +1426,34 @@
       "release_lane": "local"
     },
     {
+      "plugin_key": "transform:embedding",
+      "kind": "transform",
+      "module": "elspeth.plugins.transforms.embedding",
+      "qualname": "EmbeddingTransform",
+      "source_path": "src/elspeth/plugins/transforms/embedding.py",
+      "determinism": "external_call",
+      "execution_model": "row-transform",
+      "lifecycle_owners": {
+        "on_start": "elspeth.plugins.transforms.embedding:EmbeddingTransform",
+        "process": "elspeth.plugins.transforms.embedding:EmbeddingTransform",
+        "on_complete": "elspeth.plugins.infrastructure.base:BaseTransform",
+        "close": "elspeth.plugins.transforms.embedding:EmbeddingTransform"
+      },
+      "source_hash_present": true,
+      "sink_effect_capability": null,
+      "sink_effect_modes": [],
+      "variants": [
+        "default"
+      ],
+      "external_observation_required": false,
+      "applicable_pb_boundaries": [
+        "PB-02",
+        "PB-09"
+      ],
+      "local_fixture": "provider-contract-fake",
+      "release_lane": "local"
+    },
+    {
       "plugin_key": "transform:field_mapper",
       "kind": "transform",
       "module": "elspeth.plugins.transforms.field_mapper",
@@ -1639,6 +1732,34 @@
       "applicable_pb_boundaries": [
         "PB-02",
         "PB-04",
+        "PB-09"
+      ],
+      "local_fixture": "hermetic",
+      "release_lane": "local"
+    },
+    {
+      "plugin_key": "transform:sqlite_vec_search",
+      "kind": "transform",
+      "module": "elspeth.plugins.transforms.rag.local_vector_search",
+      "qualname": "LocalVectorSearchTransform",
+      "source_path": "src/elspeth/plugins/transforms/rag/local_vector_search.py",
+      "determinism": "external_call",
+      "execution_model": "row-transform",
+      "lifecycle_owners": {
+        "on_start": "elspeth.plugins.transforms.rag.core:RetrievalTransformBase",
+        "process": "elspeth.plugins.transforms.rag.core:RetrievalTransformBase",
+        "on_complete": "elspeth.plugins.transforms.rag.core:RetrievalTransformBase",
+        "close": "elspeth.plugins.transforms.rag.core:RetrievalTransformBase"
+      },
+      "source_hash_present": true,
+      "sink_effect_capability": null,
+      "sink_effect_modes": [],
+      "variants": [
+        "default"
+      ],
+      "external_observation_required": false,
+      "applicable_pb_boundaries": [
+        "PB-02",
         "PB-09"
       ],
       "local_fixture": "hermetic",

@@ -2166,3 +2166,31 @@ def test_web_scrape_auth_requires_exact_env_reference_for_file_settings(tmp_path
     base["transforms"][0]["options"]["auth"]["credential"] = "${WEB_SEARCH_TOKEN:-fallback}"
     with pytest.raises(ValueError, match="exact environment secret reference"):
         _reject_web_scrape_auth_literal(base)
+
+
+def test_embedding_api_key_requires_exact_env_reference(tmp_path: Path) -> None:
+    from elspeth.config_loading import _reject_embedding_api_key_literal, load_settings
+
+    embedding: dict[str, object] = {"provider": "openai_compatible", "model": "m", "dimensions": 8, "api_key": "literal-key"}
+    base = {"transforms": [{"plugin": "embedding", "options": {"embedding": embedding}}]}
+    with pytest.raises(ValueError, match=r"embedding api_key must be an exact environment secret reference"):
+        _reject_embedding_api_key_literal(base)
+    config_path = tmp_path / "settings.yaml"
+    config_path.write_text(
+        "transforms:\n  - plugin: sqlite_vec_search\n    options:\n      embedding:\n"
+        "        provider: openai_compatible\n        api_key: literal-key\n"
+    )
+    with pytest.raises(ValueError, match=r"embedding api_key must be an exact environment secret reference"):
+        load_settings(config_path)
+    embedding["api_key"] = {"secret_ref": "EMBEDDING_API_KEY"}
+    with pytest.raises(ValueError, match="exact environment secret reference"):
+        _reject_embedding_api_key_literal(base)
+    embedding["api_key"] = "${EMBEDDING_API_KEY:-fallback}"
+    with pytest.raises(ValueError, match="exact environment secret reference"):
+        _reject_embedding_api_key_literal(base)
+    embedding["api_key"] = "${EMBEDDING_API_KEY}"
+    _reject_embedding_api_key_literal(base)
+    # A keyless local service and the offline hashing source carry no key to check.
+    del embedding["api_key"]
+    _reject_embedding_api_key_literal(base)
+    _reject_embedding_api_key_literal({"transforms": [{"plugin": "sqlite_vec_search", "options": {"embedding": {"provider": "hashing"}}}]})

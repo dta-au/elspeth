@@ -1006,9 +1006,11 @@ For local file sinks (`csv`, `json`, `text`), `options.collision_policy` can mak
 | `database` | Write to SQL database |
 | `azure_blob` | Write to Azure Blob Storage |
 | `dataverse` | Write to Microsoft Dataverse via OData v4 REST API |
+| `azure_ai_search_index` | Write rows as documents into an existing Azure AI Search index, with the field names `azure_ai_search` reads ([example](../../examples/azure_search_rag/README.md#populate-the-index-from-rows)) |
+| `sqlite_vec_index` | Write rows as embedded documents into a collection in a local SQLite file (sqlite-vec) for `sqlite_vec_search`: it embeds the text itself with the lexical `hashing` embedding, or stores the vectors an `embedding` transform wrote (needs the `sqlite-vec` extra; [example](../../examples/sqlite_vec_rag_indexed/README.md)) |
 
 The `chroma_sink` sink was removed in 0.8.18; settings that name it are refused
-as an unknown plugin.
+as an unknown plugin. `sqlite_vec_index` replaces it for local collections.
 
 ### Text sink contract
 
@@ -1610,7 +1612,9 @@ hosted server, which is why the web boundary pins `base_url` separately.
 | `aws_textract_document_analysis` | Extract text, tables, forms, and layout from S3-hosted documents through Amazon Textract |
 | `aws_textract_inline_analysis` | Synchronously analyze payload-store documents (managed blobs) through Amazon Textract `AnalyzeDocument` |
 | `pdf_rasterize` | Render each page of a payload-store PDF into a PNG payload, one output row per page — the on-ramp for multipage PDFs into `aws_textract_inline_analysis` |
-| `azure_ai_search` | Azure RAG: enriches rows with ranked, cited context from an existing Azure AI Search index ([example](../../examples/azure_search_rag/README.md)); the only retrieval transform since 0.8.18 removed the Chroma-backed `rag_retrieval` |
+| `azure_ai_search` | Azure RAG: enriches rows with ranked, cited context from an existing Azure AI Search index ([example](../../examples/azure_search_rag/README.md)) |
+| `sqlite_vec_search` | Local RAG: enriches rows with ranked, cited context from a collection built by `sqlite_vec_index`, matched lexically by the built-in `hashing` embedding or by meaning through an operator-configured `openai_compatible` embeddings service; the model and size must match the collection's (needs the `sqlite-vec` extra; [example](../../examples/sqlite_vec_rag_indexed/README.md)); replaces the Chroma-backed `rag_retrieval` removed in 0.8.18 |
+| `embedding` | Adds a semantic vector for one text field to each row from an operator-configured OpenAI-compatible embeddings service, one recorded call per row; the key must be an environment secret reference ([example](../../examples/sqlite_vec_rag_indexed/README.md#searching-by-meaning)) |
 | `reference_join` | Add named fields through one or several independent lookups against configuration-bound reference tables (`reference_file` on the CLI, an `inline_content` blob on the web) — fixed at run start, never read at row time |
 | `file_inject` | Write the whole content of configuration-bound files into row fields, either every file on every row or one file chosen by a row value (`content_file` on the CLI, an uploaded `inline_content` blob on the web) — fixed at run start, never read at row time ([options](#bound-files-as-row-fields)) |
 

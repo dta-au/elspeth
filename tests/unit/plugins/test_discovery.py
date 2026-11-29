@@ -262,10 +262,8 @@ class TestDiscoverAllPlugins:
 
         # Expected counts verified during migration from hookimpl files
         EXPECTED_SOURCE_COUNT = 10  # Runtime discovery includes the Power Automate HTTP source.
-        EXPECTED_TRANSFORM_COUNT = (
-            41  # Includes the complete-source batch_duplicate_annotator, file_inject and azure_content_understanding.
-        )
-        EXPECTED_SINK_COUNT = 9  # Runtime discovery includes the Power Automate member-effect sink.
+        EXPECTED_TRANSFORM_COUNT = 43  # Includes the complete-source batch_duplicate_annotator, file_inject, azure_content_understanding, sqlite_vec_search and embedding.
+        EXPECTED_SINK_COUNT = 11  # Includes the Power Automate member-effect sink and the two vector index sinks.
 
         discovered = discover_all_plugins()
 
@@ -303,7 +301,7 @@ class TestDiscoverAllPlugins:
         pb09 = next(leg for leg in catalog["legs"] if leg["id"] == "PB-09")
         catalog_keys = {case["plugin_key"] for case in pb09["required_cases"]}
 
-        assert len(live_keys) == 60
+        assert len(live_keys) == 64
         assert live_keys == golden_keys == catalog_keys
 
         dataverse_modes = get_args(DataverseAuthConfig.model_fields["method"].annotation)
@@ -321,6 +319,7 @@ class TestDiscoverAllPlugins:
             "transform:aws_textract_inline_analysis": set(get_args(TextractAuthMode)),
             "transform:azure_ai_search": {mode.replace("_", "-") for mode in get_args(AzureSearchAuthMode)},
             "transform:llm": set(LLMTransform.discriminated_variants()[1]),
+            "sink:azure_ai_search_index": {mode.replace("_", "-") for mode in get_args(AzureSearchAuthMode)},
             "sink:azure_blob": set(get_args(AzureAuthMethod)),
             "sink:dataverse": set(dataverse_modes),
             "sink:power_automate": power_automate_modes,
@@ -329,7 +328,7 @@ class TestDiscoverAllPlugins:
         golden_pairs = {(entry["plugin_key"], variant) for entry in matrix["plugins"] for variant in entry["variants"]}
         catalog_pairs = {(case["plugin_key"], case["variant_id"]) for case in pb09["required_cases"]}
 
-        assert len(expected_pairs) == 81
+        assert len(expected_pairs) == 86
         assert expected_pairs == golden_pairs == catalog_pairs
         assert {case["case_id"] for case in pb09["required_cases"]} == {
             plugin_key if variant == "default" else f"{plugin_key}@{variant}" for plugin_key, variant in expected_pairs

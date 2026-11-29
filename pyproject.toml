@@ -166,6 +166,14 @@ mcp = [
     "mcp>=1.27,<2",  # Model Context Protocol SDK
 ]
 
+sqlite-vec = [
+    # SQLite vector extension behind the sqlite_vec_index sink and sqlite_vec_search
+    # transform. Imported only when a store is opened, so discovery and the
+    # plugin catalog stay complete without this extra. Pinned exactly: it ships a
+    # native loadable library, so a version change is a reviewed change.
+    "sqlite-vec==0.1.9",
+]
+
 security = [
     # SQLCipher DBAPI2 binding for AES-256 encryption at rest
     "sqlcipher3>=0.6.2,<1",
@@ -252,6 +260,8 @@ all = [
     "langfuse>=5.2,<6",
     # security dependencies
     "sqlcipher3>=0.6.2,<1",
+    # sqlite-vec dependencies
+    "sqlite-vec==0.1.9",
     # webui dependencies
     "fastapi>=0.136,<1",
     "uvicorn[standard]>=0.46,<1",
@@ -405,6 +415,9 @@ exclude = [
 # (or packages that may legitimately be missing because they require
 # system libraries that aren't always present in the build environment,
 # e.g. sqlcipher3 → libsqlcipher).
+# sqlite_vec: verified on the installed sqlite-vec 0.1.9 on 2026-11-29; the
+# package is __init__.py and vec0.so with no py.typed (its RECORD lists both
+# and nothing else).
 module = [
     "opentelemetry.*",
     "azure.*",
@@ -413,6 +426,7 @@ module = [
     "ijson.*",
     "ddtrace.*",
     "sqlcipher3.*",
+    "sqlite_vec",
     "pypdfium2",
     "pypdfium2.*",
     "pypdfium2_raw",

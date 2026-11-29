@@ -139,6 +139,10 @@ allowed_dict_patterns:
   - "src/elspeth/plugins/sinks/csv_sink.py:CSVSink._get_field_names_and_display:row"
   - "src/elspeth/plugins/sinks/json_sink.py:JSONSink.write:rows (list)"
   - "src/elspeth/plugins/sinks/power_automate.py:PowerAutomateSink.write:rows (list)"
+  - "src/elspeth/plugins/sinks/local_vector_index_sink.py:LocalVectorIndexSink.write:rows (list)"
+  - "src/elspeth/plugins/sinks/azure_ai_search_index_sink.py:AzureAISearchIndexSink.write:rows (list)"
+  # One pipeline row (Tier 2 row data) read for its vector field, as CSVSink reads one for its fields.
+  - "src/elspeth/plugins/sinks/azure_ai_search_index_sink.py:AzureAISearchIndexSink._extract_vector:row"
   - "src/elspeth/plugins/infrastructure/display_headers.py:apply_display_headers:rows (list)"
   - "src/elspeth/plugins/infrastructure/display_headers.py:apply_display_headers:return (list)"
 
@@ -229,6 +233,8 @@ allowed_dict_patterns:
   - "src/elspeth/plugins/transforms/llm/transform.py:LLMTransform.probe_config:return"
   - "src/elspeth/plugins/sources/llm/source.py:LLMSource.probe_config:return"
   - "src/elspeth/plugins/transforms/azure/ai_search.py:AzureAISearchTransform.probe_config:return"
+  - "src/elspeth/plugins/transforms/rag/local_vector_search.py:LocalVectorSearchTransform.probe_config:return"
+  - "src/elspeth/plugins/transforms/embedding.py:EmbeddingTransform.probe_config:return"
   # Sink probe_config, same contract as the transform hook above: a sink that
   # declares input_semantic_requirements() must be instantiable in isolation
   # so tests/invariants/test_semantic_requirements_are_satisfiable can read it.
@@ -480,6 +486,12 @@ allowed_dict_patterns:
   - "src/elspeth/plugins/transforms/rag/core.py:RetrievalTransformBase.__init__:config"
   # Azure AI Search transform (config is user YAML — Tier 3 boundary, parsed into AzureAISearchConfig)
   - "src/elspeth/plugins/transforms/azure/ai_search.py:AzureAISearchTransform.__init__:config"
+  # Local vector search, embedding transform and the two vector-index sinks (config is plugin YAML,
+  # parsed into each plugin's own pydantic config model in __init__)
+  - "src/elspeth/plugins/transforms/rag/local_vector_search.py:LocalVectorSearchTransform.__init__:config"
+  - "src/elspeth/plugins/transforms/embedding.py:EmbeddingTransform.__init__:config"
+  - "src/elspeth/plugins/sinks/local_vector_index_sink.py:LocalVectorIndexSink.__init__:config"
+  - "src/elspeth/plugins/sinks/azure_ai_search_index_sink.py:AzureAISearchIndexSink.__init__:config"
   # _process_fn.work is now Mapping[str, Any] (IM-2 fix — the pool hands off
   # ctx.row, which is MappingProxyType after RowContext.__post_init__
   # freezes it). _QuerySuccess.fields is likewise Mapping[str, Any].
