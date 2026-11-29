@@ -145,8 +145,6 @@ allowed_dict_patterns:
   # Source plugins - row validation
   - "src/elspeth/plugins/sources/text_source.py:TextSource._validate_and_yield:row"
   - "src/elspeth/plugins/sources/blob_rows.py:BlobRowsSource._validate_and_yield:row"
-  # Shared source admission: validates the candidate row before any schema publication.
-  - "src/elspeth/plugins/sources/_schema_admission.py:admit_source_row:row"
 
   # Pooling executor - row processing
   # _execute_single.row is now Mapping[str, Any] (IM-2 fix — freeze_fields

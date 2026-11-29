@@ -63,7 +63,7 @@ class PowerAutomateSource(BaseSource, CanonicalJSONSourceReadCapability):
     name = "power_automate"
     plugin_version = "1.0.0"
     determinism = Determinism.EXTERNAL_CALL
-    source_file_hash: str | None = "sha256:2fd2a8a270c1fdc5"
+    source_file_hash: str | None = "sha256:e7b87b7c52c48cc0"
     config_model = PowerAutomateSourceConfig
     _normalizes_external_names = True
     observed_value_type: ClassVar[str | None] = None
@@ -247,16 +247,16 @@ class PowerAutomateSource(BaseSource, CanonicalJSONSourceReadCapability):
         if prospective_resolution is None:
             return self._reject_candidate(candidate, ctx, source_row_index=source_row_index, code="row_field_collision")
         normalized = {prospective_resolution.resolution_mapping[key]: value for key, value in candidate.items()}
-        validated_row: dict[str, Any] | None = None
+        validated: PluginSchema | None = None
         try:
-            validated_row = self._schema_class.model_validate(normalized).to_row()
+            validated = self._schema_class.model_validate(normalized)
         except ValidationError:
-            validated_row = None
-        if validated_row is None:
+            validated = None
+        if validated is None:
             return self._reject_candidate(candidate, ctx, source_row_index=source_row_index, code="row_schema_invalid")
         try:
             admitted = admit_source_row(
-                validated_row,
+                validated,
                 schema_config=self._schema_config,
                 builder=self._contract_builder,
                 contract=self.get_schema_contract(),
@@ -270,7 +270,7 @@ class PowerAutomateSource(BaseSource, CanonicalJSONSourceReadCapability):
         self._contract_builder = admitted.builder
         self._field_resolution = admitted.resolution
         self.set_schema_contract(admitted.contract)
-        return SourceRow.valid(validated_row, contract=admitted.contract, source_row_index=source_row_index)
+        return SourceRow.valid(admitted.row, contract=admitted.contract, source_row_index=source_row_index)
 
     def get_field_resolution(self) -> tuple[Mapping[str, str], str | None] | None:
         if self._field_resolution is None:

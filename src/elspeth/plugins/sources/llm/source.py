@@ -126,7 +126,7 @@ class LLMSource(BaseSource):
     name = "llm"
     determinism = Determinism.NON_DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:ffb8864ae4eee579"
+    source_file_hash: str | None = "sha256:6723cfcd6fb76395"
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     capability_tags: tuple[str, ...] = ("llm", "generation", "single-row")
@@ -495,14 +495,13 @@ class LLMSource(BaseSource):
 
         try:
             validated = self._schema_class.model_validate(output)
-            validated_row = validated.to_row()
         except ValidationError as exc:
             yield from self._validation_failure(output, safe_validation_error_text(exc, self._schema_class), ctx)
             return
 
         try:
             admitted = admit_source_row(
-                validated_row,
+                validated,
                 schema_config=self._schema_config,
                 builder=self._contract_builder,
                 contract=self.get_schema_contract(),
@@ -510,11 +509,11 @@ class LLMSource(BaseSource):
                 infer_sparse=False,
             )
         except ContractRowRejected as exc:
-            yield from self._validation_failure(validated_row, str(exc), ctx)
+            yield from self._validation_failure(validated.to_row(), str(exc), ctx)
             return
         self._contract_builder = admitted.builder
         self.set_schema_contract(admitted.contract)
-        yield SourceRow.valid(validated_row, contract=admitted.contract, source_row_index=0)
+        yield SourceRow.valid(admitted.row, contract=admitted.contract, source_row_index=0)
 
     def _validation_failure(self, row: Mapping[str, Any], error: str, ctx: SourceContext) -> Iterator[SourceRow]:
         self._validation_failure_handled = True

@@ -31,6 +31,13 @@ _LAYOUTS = (
 )
 
 
+class _ClosableBlobService(azure._BlobServiceClientFake):
+    """The shared blob-service fake, plus the close() that source teardown calls."""
+
+    def close(self) -> None:
+        return None
+
+
 @pytest.fixture(params=_LAYOUTS, ids=["-".join(layout) for layout in _LAYOUTS])
 def layout(request: pytest.FixtureRequest) -> tuple[str, str]:
     return request.param
@@ -65,7 +72,8 @@ def _loaded_source(
             source, _, ctx = s3._source_for(data, format=format, **options)
         elif adapter == "azure":
             source = azure._make_source(azure._base_config(format=format, **options))
-            stack.enter_context(patch(azure.PATCH_AUTH, return_value=azure._fake_blob_service(data)))
+            service = _ClosableBlobService(azure._fake_blob_service(data).container_client)
+            stack.enter_context(patch(azure.PATCH_AUTH, return_value=service))
             ctx = azure._SourceContextFake()
         elif adapter == "dataverse":
             config = dataverse._fetchxml_config(**options) if format == "fetchxml" else dataverse._base_config(**options)

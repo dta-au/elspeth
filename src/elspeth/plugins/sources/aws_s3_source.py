@@ -932,7 +932,7 @@ class AWSS3Source(BaseSource):
     name = "aws_s3"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:6db5056cf3716d36"
+    source_file_hash: str | None = "sha256:27d106735b6abcdc"
     config_model = AWSS3SourceConfig
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
 
@@ -1516,50 +1516,43 @@ class AWSS3Source(BaseSource):
 
         try:
             validated = self._schema_class.model_validate(row_to_validate)
-            validated_row = validated.to_row()
-            admitted = admit_source_row(
-                validated_row,
-                schema_config=self._schema_config,
-                builder=self._contract_builder,
-                contract=self.get_schema_contract(),
-                resolution=prospective_resolution,
-                infer_sparse=self._format in ("json", "jsonl"),
-            )
-            self._contract_builder = admitted.builder
-            self.set_schema_contract(admitted.contract)
-            self._field_resolution = admitted.resolution
-            self._first_valid_row_processed = True
-            yield SourceRow.valid(validated_row, contract=admitted.contract, source_row_index=source_row_index)
-        except (ContractFieldLimitExceeded, ContractRowRejected) as exc:
-            message = str(exc)
-            ctx.record_validation_error(
-                row=row_to_validate,
-                error=message,
-                schema_mode=self._schema_config.mode,
-                destination=self._on_validation_failure,
-            )
-            if self._on_validation_failure != "discard":
-                yield SourceRow.quarantined(
-                    row=row_to_validate,
-                    error=message,
-                    destination=self._on_validation_failure,
-                    source_row_index=source_row_index,
-                )
         except ValidationError as exc:
-            message = safe_validation_error_text(exc, self._schema_class)
-            ctx.record_validation_error(
-                row=row_to_validate,
-                error=message,
-                schema_mode=self._schema_config.mode,
-                destination=self._on_validation_failure,
-            )
-            if self._on_validation_failure != "discard":
-                yield SourceRow.quarantined(
-                    row=row_to_validate,
-                    error=message,
-                    destination=self._on_validation_failure,
-                    source_row_index=source_row_index,
+            rejected_row, message = row_to_validate, safe_validation_error_text(exc, self._schema_class)
+        else:
+            try:
+                admitted = admit_source_row(
+                    validated,
+                    schema_config=self._schema_config,
+                    builder=self._contract_builder,
+                    contract=self.get_schema_contract(),
+                    resolution=prospective_resolution,
+                    infer_sparse=self._format in ("json", "jsonl"),
                 )
+            except ContractRowRejected as exc:
+                # The text names fields and types, never a value.
+                rejected_row, message = validated.to_row(), str(exc)
+            except ContractFieldLimitExceeded as exc:
+                rejected_row, message = row_to_validate, str(exc)
+            else:
+                self._contract_builder = admitted.builder
+                self.set_schema_contract(admitted.contract)
+                self._field_resolution = admitted.resolution
+                self._first_valid_row_processed = True
+                yield SourceRow.valid(admitted.row, contract=admitted.contract, source_row_index=source_row_index)
+                return
+        ctx.record_validation_error(
+            row=rejected_row,
+            error=message,
+            schema_mode=self._schema_config.mode,
+            destination=self._on_validation_failure,
+        )
+        if self._on_validation_failure != "discard":
+            yield SourceRow.quarantined(
+                row=rejected_row,
+                error=message,
+                destination=self._on_validation_failure,
+                source_row_index=source_row_index,
+            )
 
     def get_field_resolution(self) -> tuple[Mapping[str, str], str | None] | None:
         if self._field_resolution is None:

@@ -9,11 +9,12 @@ Handles the "infer-and-lock" pattern for OBSERVED and FLEXIBLE modes:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
 
+from elspeth.contracts.errors import ContractViolation
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
 
 _MAX_INFERRED_CONTRACT_FIELDS = 1024
@@ -24,7 +25,16 @@ class ContractFieldLimitExceeded(ValueError):
 
 
 class ContractRowRejected(ValueError):
-    """The candidate does not satisfy the established contract."""
+    """The candidate does not satisfy the established contract.
+
+    The message is assembled only from each violation's own text, which names
+    fields and types. A violation never renders the row value it inspected, so
+    this text is safe to record beside a quarantined row.
+    """
+
+    def __init__(self, violations: Sequence[ContractViolation]) -> None:
+        self.violations: tuple[ContractViolation, ...] = tuple(violations)
+        super().__init__("; ".join(str(violation) for violation in self.violations))
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,7 +154,7 @@ class ContractBuilder:
         previous = self._contract
         violations = previous.validate(row)
         if violations:
-            raise ContractRowRejected("; ".join(str(item) for item in violations))
+            raise ContractRowRejected(violations)
         candidate = previous
         if (first and not previous.locked) or (not first and previous.mode != "FIXED"):
             candidate = self._infer_missing_fields(row, field_resolution, enforce_field_cap=True)
@@ -152,7 +162,7 @@ class ContractBuilder:
             candidate = candidate.with_locked()
         violations = candidate.validate(row)
         if violations:
-            raise ContractRowRejected("; ".join(str(item) for item in violations))
+            raise ContractRowRejected(violations)
         return ValidatedRow(self, previous, candidate, MappingProxyType(dict(field_resolution)), first)
 
     def _commit(self, row: ValidatedRow, *, first: bool) -> SchemaContract:

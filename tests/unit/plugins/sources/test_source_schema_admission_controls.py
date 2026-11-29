@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 import elspeth.contracts.contract_builder as contract_builder
+from elspeth.contracts import PluginSchema
+from elspeth.contracts.schema import SchemaConfig
+from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.json_source import JSONSource
 from tests.unit.plugins.sources import test_azure_blob_source as azure
 from tests.unit.plugins.sources.test_sparse_commit_order import _LAYOUTS, _loaded_source
@@ -131,3 +134,30 @@ def test_repeated_load_keeps_previously_accepted_inferred_types(tmp_path: Path, 
         assert source.get_field_resolution() == resolution
     finally:
         source.close()
+
+
+def test_contract_rejection_text_carries_no_row_value(tmp_path: Path, layout: tuple[str, str]) -> None:
+    value = "row-value-7f3a9c"
+    rows = [{"known": 0, "id": 1}, {"known": 0, "id": value}]
+    with _loaded_source(layout, tmp_path, rows, mode="observed", policy="quarantine") as (_source, iterator):
+        emitted = list(iterator)
+        assert [row.is_quarantined for row in emitted] == [False, True]
+        rejected = emitted[1]
+        # The row itself still travels to the quarantine destination.
+        assert rejected.row == {"known": 0, "id": value}
+        error = rejected.quarantine_error
+        assert error is not None
+        assert value not in error
+        assert "'id'" in error and "'int'" in error and "'str'" in error
+
+
+def test_admission_refuses_a_row_that_is_not_a_validated_schema_instance() -> None:
+    with pytest.raises(TypeError, match="validated PluginSchema"):
+        admit_source_row(
+            cast(PluginSchema, {"id": 1}),
+            schema_config=SchemaConfig.from_dict({"mode": "observed"}),
+            builder=None,
+            contract=None,
+            resolution=None,
+            infer_sparse=True,
+        )

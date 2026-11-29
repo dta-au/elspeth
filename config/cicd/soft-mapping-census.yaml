@@ -462,7 +462,7 @@ files:
   src/elspeth/plugins/sources/null_source.py:
     dict[str, Any]: 1
   src/elspeth/plugins/sources/power_automate.py:
-    dict[str, Any]: 2
+    dict[str, Any]: 1
   src/elspeth/plugins/sources/text_source.py:
     Mapping[str, object]: 1
     dict[str, Any]: 2
@@ -1116,6 +1116,6 @@ totals:
   Mapping[str, object]: 319
   MutableMapping[str, Any]: 9
   boundary: 70
-  dict[str, Any]: 1113
+  dict[str, Any]: 1112
   dict[str, object]: 398
-  soft: 2657
+  soft: 2656

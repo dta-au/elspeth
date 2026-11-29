@@ -62,3 +62,13 @@ def test_resolution_commit_requires_matching_validated_names() -> None:
     assert good.for_validated_row(permit) is good
     with pytest.raises(ValueError, match="does not match"):
         different.for_validated_row(permit)
+
+
+def test_rejection_text_names_fields_and_types_only() -> None:
+    contract = SchemaContract(mode="OBSERVED", fields=(make_field("id", int),), locked=True)
+    value = "row-value-7f3a9c"
+    with pytest.raises(ContractRowRejected) as caught:
+        ContractBuilder(contract).validate_row({"id": value}, {"id": "id"}, first=False)
+    assert value not in str(caught.value)
+    assert str(caught.value) == "Field 'id' (id) expected type 'int', got 'str'"
+    assert [type(item).__name__ for item in caught.value.violations] == ["TypeMismatchViolation"]

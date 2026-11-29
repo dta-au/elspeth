@@ -163,7 +163,7 @@ class CSVSource(BaseSource):
     name = "csv"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:652c0ff868b5de9f"
+    source_file_hash: str | None = "sha256:996f821f6d839de3"
     # Structural observed-cell fact (elspeth-e6e552ce34): csv.reader yields
     # strings, and observed schemas preserve parsed cells untouched (module
     # docstring), so under mode: observed EVERY emitted cell is str by
@@ -627,11 +627,13 @@ class CSVSource(BaseSource):
             # Validate row against schema
             try:
                 validated = self._schema_class.model_validate(row)
-                validated_row = validated.to_row()
 
+                # The contract enforces inferred types: pydantic extra="allow"
+                # accepts any type for extras. Inference from the first valid
+                # row is committed only once that row passes this check.
                 try:
                     admitted = admit_source_row(
-                        validated_row,
+                        validated,
                         schema_config=self._schema_config,
                         builder=self._contract_builder,
                         contract=self.get_schema_contract(),
@@ -639,6 +641,7 @@ class CSVSource(BaseSource):
                         infer_sparse=False,
                     )
                 except ContractRowRejected as exc:
+                    validated_row = validated.to_row()
                     ctx.record_validation_error(
                         row=validated_row,
                         error=str(exc),
@@ -658,7 +661,7 @@ class CSVSource(BaseSource):
                 first_valid_row_processed = True
 
                 yield SourceRow.valid(
-                    validated_row,
+                    admitted.row,
                     contract=admitted.contract,
                     source_row_index=row_num - 1,
                 )

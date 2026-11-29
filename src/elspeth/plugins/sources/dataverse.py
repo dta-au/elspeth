@@ -304,7 +304,7 @@ class DataverseSource(BaseSource):
     _normalizes_external_names = True
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:98bbbae6c0f42b57"
+    source_file_hash: str | None = "sha256:7e1e7e18e723d1d3"
     determinism = Determinism.EXTERNAL_CALL  # Live REST API, not static file read
     config_model = DataverseSourceConfig
 
@@ -1040,7 +1040,6 @@ class DataverseSource(BaseSource):
                     # Validate against schema
                     try:
                         validated = self._schema_class.model_validate(normalized_row)
-                        validated_row = validated.to_row()
                     except ValidationError as e:
                         # Input-free text: str(e) echoes the offending Tier-3
                         # value into audit surfaces (elspeth-a300402c58).
@@ -1063,7 +1062,7 @@ class DataverseSource(BaseSource):
 
                     try:
                         admitted = admit_source_row(
-                            validated_row,
+                            validated,
                             schema_config=self._schema_config,
                             builder=self._contract_builder,
                             contract=self.get_schema_contract(),
@@ -1071,6 +1070,7 @@ class DataverseSource(BaseSource):
                             infer_sparse=True,
                         )
                     except (ContractFieldLimitExceeded, ContractRowRejected) as e:
+                        validated_row = validated.to_row()
                         ctx.record_validation_error(
                             row=validated_row,
                             error=str(e),
@@ -1091,7 +1091,7 @@ class DataverseSource(BaseSource):
                     self._field_resolution = admitted.resolution
                     self._first_valid_row_processed = True
                     self._rows_yielded += 1
-                    yield SourceRow.valid(validated_row, contract=admitted.contract, source_row_index=current_source_row_index)
+                    yield SourceRow.valid(admitted.row, contract=admitted.contract, source_row_index=current_source_row_index)
 
         except DataverseClientError as e:
             self._record_page_call(
