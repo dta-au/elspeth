@@ -5927,10 +5927,8 @@ class TestComposerSamplingConfig:
         kwargs = mock_acomp.call_args_list[0].kwargs
         assert "temperature" not in kwargs
         assert "seed" not in kwargs
-        assert guard_requests == [
-            {"userPrompt": "Hello", "documents": []},
-            {"userPrompt": "", "documents": ['{"cache_control":{"type":"ephemeral"}}']},
-        ]
+        # One call carries the user prompt with the documents.
+        assert guard_requests == [{"userPrompt": "Hello", "documents": ['{"cache_control":{"type":"ephemeral"}}']}]
 
     @pytest.mark.asyncio
     async def test_call_text_llm_sends_configured_temperature_and_seed(self) -> None:

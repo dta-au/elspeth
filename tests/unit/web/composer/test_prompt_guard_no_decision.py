@@ -12,7 +12,13 @@ from uuid import uuid4
 import pytest
 
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.prompt_guard import PromptGuardCall, PromptGuardCallResult, PromptGuardDecision, PromptGuardRequest
+from elspeth.contracts.prompt_guard import (
+    PromptGuardCall,
+    PromptGuardCallPlan,
+    PromptGuardCallResult,
+    PromptGuardDecision,
+    PromptGuardRequest,
+)
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.composer.prompt_guard import PromptGuardMount, PromptGuardRefused, inspect_prompt_guard_request
 from elspeth.web.composer.provider_quota import ProviderInvocationOwner
@@ -79,6 +85,21 @@ class _GeneratorContextClient(_CallClient):
     async def request_context(self) -> AsyncIterator[None]:
         with suppress(Exception, asyncio.CancelledError):
             yield
+
+
+class _PartialNoDecisionClient(_GeneratorContextClient):
+    def plan_calls(self, request: PromptGuardRequest) -> PromptGuardCallPlan:
+        if not request.documents:
+            return super().plan_calls(request)
+        return PromptGuardCallPlan(
+            tuple(PromptGuardCall(str(index).encode(), (index,), bool(request.user_prompt)) for index in range(len(request.documents)))
+        )
+
+    async def inspect_call(self, call: PromptGuardCall) -> PromptGuardCallResult:
+        self.calls.append(call)
+        if len(self.calls) == 2:
+            raise RuntimeError("call ended")
+        return PromptGuardCallResult(PromptGuardDecision("allow", "clean"))
 
 
 class _SuppressingContext(AbstractAsyncContextManager[None]):
@@ -161,9 +182,25 @@ async def test_deadline_without_a_call_decision_is_audited_and_admits_no_units(g
     first_calls = len(client.calls)
     client.action = "allow"
     await _check(mount, owner, texts=units)
-    assert len(client.calls) - first_calls == 2
+    assert len(client.calls) - first_calls == 1
     assert [call.payload for call in client.calls[first_calls:]] == [call.payload for call in client.calls[:first_calls]]
     assert _last_check(engine, custodies[0])["disposition"] == "allow"
+
+
+@pytest.mark.asyncio
+async def test_no_decision_after_an_allow_admits_only_the_completed_call(guard_sessions) -> None:
+    engine, open_owner = guard_sessions
+    owner = open_owner()
+    client = _PartialNoDecisionClient()
+    mount = PromptGuardMount(client)
+    texts = [_event(i) + "x" * 9000 for i in range(2)]
+    custodies = []
+    with pytest.raises(PromptGuardRefused) as caught:
+        await _check(mount, owner, texts=texts, custody_out=custodies)
+    assert caught.value.disposition == "unavailable"
+    assert _last_check(engine, custodies[0])["reason"] == "service_error"
+    custody = await _check(mount, owner, texts=texts)
+    assert _last_check(engine, custody)["units_scanned"] == 1
 
 
 def _request() -> PromptGuardRequest:

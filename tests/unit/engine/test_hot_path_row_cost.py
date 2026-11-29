@@ -88,11 +88,11 @@ _PINS: dict[str, dict[str, dict[str, object]]] = {
     "sqlite": {
         "linear": {
             "counters": {
-                "statements": (586, 97),
+                "statements": (587, 97),
                 "commits": (67, 13),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (16, 13),
-                "contracts.hashing.canonical_json": (92, 45),
+                "contracts.hashing.canonical_json": (106, 45),
                 "contracts.hashing.stable_hash": (29, 15),
             },
             "sql_buckets": _bucket_pins("""
@@ -137,7 +137,7 @@ SELECT run_sources 3 0
 SELECT run_workers 1 0
 SELECT runs 4 0
 SELECT sink_effect_attempts 26 0
-SELECT sink_effect_members 9 0
+SELECT sink_effect_members 10 0
 SELECT sink_effect_streams 11 0
 SELECT sink_effects 51 0
 SELECT token_lineage_frames 1 1
@@ -161,11 +161,11 @@ UPDATE token_work_items 1 2
         },
         "fork": {
             "counters": {
-                "statements": (621, 338),
+                "statements": (622, 338),
                 "commits": (70, 45),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (20, 20),
-                "contracts.hashing.canonical_json": (100, 75),
+                "contracts.hashing.canonical_json": (114, 75),
                 "contracts.hashing.stable_hash": (33, 22),
             },
             "sql_buckets": _bucket_pins("""
@@ -219,7 +219,7 @@ SELECT run_sources 3 0
 SELECT run_workers 1 2
 SELECT runs 4 0
 SELECT sink_effect_attempts 26 0
-SELECT sink_effect_members 9 0
+SELECT sink_effect_members 10 0
 SELECT sink_effect_streams 11 0
 SELECT sink_effects 51 0
 SELECT token_lineage_frames 1 8
@@ -246,11 +246,11 @@ UPDATE token_work_items 1 11
     "postgres": {
         "linear": {
             "counters": {
-                "statements": (501, 79),
+                "statements": (502, 79),
                 "commits": (67, 13),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (16, 13),
-                "contracts.hashing.canonical_json": (92, 45),
+                "contracts.hashing.canonical_json": (106, 45),
                 "contracts.hashing.stable_hash": (29, 15),
             },
             "sql_buckets": {
@@ -291,7 +291,7 @@ UPDATE token_work_items 1 11
                 "SELECT run_workers": (1, 0),
                 "SELECT runs": (4, 0),
                 "SELECT sink_effect_attempts": (26, 0),
-                "SELECT sink_effect_members": (9, 0),
+                "SELECT sink_effect_members": (10, 0),
                 "SELECT sink_effect_streams": (11, 0),
                 "SELECT sink_effects": (51, 0),
                 "SELECT token_lineage_frames": (1, 1),
@@ -316,11 +316,11 @@ UPDATE token_work_items 1 11
         },
         "fork": {
             "counters": {
-                "statements": (528, 263),
+                "statements": (529, 263),
                 "commits": (70, 45),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (20, 20),
-                "contracts.hashing.canonical_json": (100, 75),
+                "contracts.hashing.canonical_json": (114, 75),
                 "contracts.hashing.stable_hash": (33, 22),
             },
             "sql_buckets": {
@@ -370,7 +370,7 @@ UPDATE token_work_items 1 11
                 "SELECT run_workers": (1, 2),
                 "SELECT runs": (4, 0),
                 "SELECT sink_effect_attempts": (26, 0),
-                "SELECT sink_effect_members": (9, 0),
+                "SELECT sink_effect_members": (10, 0),
                 "SELECT sink_effect_streams": (11, 0),
                 "SELECT sink_effects": (51, 0),
                 "SELECT token_lineage_frames": (1, 8),

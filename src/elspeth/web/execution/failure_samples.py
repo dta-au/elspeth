@@ -50,7 +50,7 @@ which reads ``node_states.error_json`` and ``operations.error_message``
 directly and applies its own redaction at the LLM boundary.
 
 Read discipline: the audit DB is our own store, so a *malformed* record still
-fails loudly (``json.loads`` raising, a missing required ``reason`` key
+fails loudly (``canonical_json_loads`` raising, a missing required ``reason`` key
 raising ``KeyError``) rather than being defaulted past — see
 ``ExecutionServiceImpl`` for the narrow transient-failure wrap.  The
 membership check below is about untrusted *values*, not about shape: it must
@@ -60,7 +60,6 @@ into it.
 
 from __future__ import annotations
 
-import json
 from collections import Counter
 from dataclasses import dataclass
 from typing import Literal, get_args
@@ -68,6 +67,7 @@ from typing import Literal, get_args
 from sqlalchemy import select
 
 from elspeth.contracts.errors import TransformErrorCategory
+from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.terminal_transform_failures import deciding_collector_group_failures, deciding_transform_errors
 
@@ -219,9 +219,9 @@ def load_top_failure_categories(
             # always persists a non-NULL JSON object on every
             # transform_errors INSERT. A NULL or non-JSON value read here is
             # therefore corruption of our own audit data, and the bare
-            # ``json.loads`` raising is the prescribed loud failure — not a
-            # case to filter away or default past.
-            details = json.loads(error_details_json)
+            # ``canonical_json_loads`` raising is the prescribed loud failure —
+            # not a case to filter away or default past.
+            details = canonical_json_loads(error_details_json)
             # Aggregate on the FULL node id — bounding is a rendering concern,
             # and truncating here would collapse two distinct long ids into
             # one bucket.

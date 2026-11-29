@@ -136,6 +136,10 @@ class AzurePromptGuardClient(PromptGuardClient):
     def timeout_seconds(self) -> float:
         return self._settings.timeout_seconds
 
+    @property
+    def pack_characters(self) -> int:
+        return PROMPT_GUARD_MAX_TEXT_CHARACTERS
+
     def plan_calls(self, request: PromptGuardRequest) -> PromptGuardCallPlan:
         if type(request) is not PromptGuardRequest:
             raise AuditIntegrityError("Prompt guard requires an owned immutable request")
@@ -194,13 +198,24 @@ class AzurePromptGuardClient(PromptGuardClient):
         except LookupError:
             raise AuditIntegrityError("Prompt guard physical call lacks a request context") from None
         url = f"{self._settings.endpoint}/contentsafety/text:shieldPrompt?api-version={AZURE_PROMPT_SHIELDS_API_VERSION}"
-        # Transport errors are not caught here: they unwind through the request's client, as one failure mapping
-        # covers the whole client lifetime (``request_context``). The content headers are sent in the order a JSON
-        # body gives them: ``Content-Length`` then ``Content-Type``.
+        # Content headers follow the encoded body's length and type.
         headers = {"Content-Length": str(len(call.payload)), "Content-Type": "application/json"}
+        try:
+            return await self._send_call(client, call, url=url, headers=headers)
+        except httpx.TimeoutException:
+            return PromptGuardCallResult(PromptGuardDecision("unavailable", "timeout"), True)
+        except httpx.TransportError:
+            return PromptGuardCallResult(PromptGuardDecision("unavailable", "service_error"), True)
+
+    async def _send_call(
+        self, client: httpx.AsyncClient, call: PromptGuardCall, *, url: str, headers: dict[str, str]
+    ) -> PromptGuardCallResult:
         async with client.stream("POST", url, content=call.payload, headers=headers) as response:
             if response.status_code != 200:
-                return PromptGuardCallResult(PromptGuardDecision("unavailable", "service_error"))
+                return PromptGuardCallResult(
+                    PromptGuardDecision("unavailable", "service_error"),
+                    response.status_code == 429 or 500 <= response.status_code <= 599,
+                )
             if response.headers.get("content-encoding", "identity").lower() != "identity":
                 return PromptGuardCallResult(PromptGuardDecision("unavailable", "invalid_response"))
             body = bytearray()

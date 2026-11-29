@@ -24,7 +24,6 @@ stored counts and sizes are read, never content.
 
 from __future__ import annotations
 
-import json
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -32,6 +31,7 @@ from typing import Any, Literal, final
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus, ContextBudgetAnchorStatus, ToolContractDialect
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.prompt_guard import detach_prompt_guard_messages
 from elspeth.core.canonical import canonical_json
 from elspeth.web.composer.context_budget import (
@@ -101,7 +101,7 @@ def _call_anchor(
         return ContextBudgetAnchor(reason="request_unavailable")
     if private.canonical is None:
         return ContextBudgetAnchor(reason=private.reasons[0])
-    captured = json.loads(private.canonical)
+    captured = canonical_json_loads(private.canonical)
     old_messages = captured["messages"]
     old_tools = captured["tools"] or []
     wire = len(canonical_json({"messages": old_messages, "tools": old_tools}).encode("utf-8"))

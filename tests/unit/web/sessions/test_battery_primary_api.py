@@ -19,10 +19,11 @@ from elspeth.web.sessions.models import chat_messages_table, composition_states_
 from elspeth.web.sessions.protocol import CompositionStateData
 from elspeth.web.sessions.routes._helpers import _message_response
 from elspeth.web.sessions.routes.messages import register_message_routes
+from tests.fixtures import persist_compose_service
 from tests.unit.evals.composer_battery import threadgen as tg
-from tests.unit.web.sessions.test_persist_compose_turn import _make_session
 
-pytest_plugins = ("tests.unit.web.sessions.test_persist_compose_turn",)
+_make_session = persist_compose_service._make_session
+service = persist_compose_service.service
 
 
 def test_real_primary_writer_stamps_only_applied_call(service):

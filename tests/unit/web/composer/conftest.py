@@ -74,7 +74,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, get_args, get_origin
@@ -1341,3 +1341,11 @@ def _fenced_compose_for_legacy_tests(monkeypatch):
     carry no session-operation context acquire an exact, short-lived COMPOSE
     lease (the shared adapter in tests/helpers/composer_lease.py)."""
     install_fenced_compose_adapter(monkeypatch)
+
+
+@pytest.fixture
+def guard_sessions(tmp_path: Path) -> Iterator[tuple[Any, Any]]:
+    """The engine and an owner factory for prompt guard reuse tests (tests/helpers/prompt_guard_shield.py)."""
+    from tests.helpers.prompt_guard_shield import guard_session_scope
+
+    yield from guard_session_scope(tmp_path)

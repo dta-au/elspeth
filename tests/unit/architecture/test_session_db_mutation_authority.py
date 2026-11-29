@@ -6121,7 +6121,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         1,
         None,
         # The refusal-cause import: +1 line above; POSITION only.
-        line=512,
+        line=513,
         connection_escape=True,
     ),
     WriterIdentity(
@@ -6140,10 +6140,11 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # A run revived before the cancel's re-read re-raises the refusal (a
         # missing run alone fails closed); body text only, cc91630c… -> the
         # value below, line unchanged.
+        # Merged after a sibling change that adds a line above: POSITION only.
         "cffd9c4cde587511",
         1,
         None,
-        line=657,
+        line=658,
         connection_escape=True,
     ),
     # db303fc21: a resume reads the run's stored prompt-input evidence on a
@@ -6159,7 +6160,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         1,
         None,
         # The refusal-cause import: +1 line above; POSITION only.
-        line=629,
+        line=630,
     ),
     # ADR-047 fresh-time amendment: the PRAGMA verifier installs the reviewed
     # commit guard; three advisory lease readers use the fresh clock helper.
@@ -6594,7 +6595,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # The refusal-cause import and the prepared cancel's ended-run arm:
         # +13 lines above; POSITION only.
         # The prepared cancel deferring a revived run: +4 lines above; POSITION only.
-        line=925,
+        line=926,
     ),
     # C6 stage 3 (ADR-047): the barrier journal's database-clock read for
     # hold ages; the read connection is handed to read_landscape_transaction_time.

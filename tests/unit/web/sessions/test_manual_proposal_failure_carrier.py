@@ -35,9 +35,10 @@ from elspeth.web.sessions.pipeline_rejection_custody import (
     original_outcome_group,
     reject_pipeline_with_required_custody,
 )
+from tests.fixtures import composer_operation_store
 from tests.unit.web.sessions.test_pipeline_rejection_required import prepared_rejection
 
-pytest_plugins = ("tests.unit.web.coordination.test_composer_operation_authority",)
+operation_store = composer_operation_store.operation_store
 pytestmark = pytest.mark.timeout(30, method="thread")
 
 

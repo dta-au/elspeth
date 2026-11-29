@@ -802,8 +802,8 @@ async def test_auto_title_physical_transport_attempt_has_one_quota_outcome(
                 assert len(requests) == 1
                 assert turn.coordinator.all_completed
                 turn.assert_audit(guards=1, calls=1, private=0)
-                # One check: the user prompt and the documents in separate calls.
-                assert len(turn.requests) == 2
+                # One check: one call carrying the user prompt with the documents.
+                assert len(turn.requests) == 1
                 with engine.connect() as connection:
                     attempt = connection.execute(select(quota_provider_attempts_table)).one()
                     usage = connection.execute(select(token_usage_ledger_table)).one()

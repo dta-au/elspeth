@@ -9,17 +9,15 @@ from threading import Event
 from uuid import UUID, uuid4
 
 import pytest
-import structlog
 from sqlalchemy import delete, inspect, select, update
 from sqlalchemy.exc import IntegrityError
-from tests.fixtures.identities import ensure_test_identity
+from tests.fixtures import composer_operation_store
 
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.coordination.composer_operation_authority import ComposerAsyncOperationAuthority
 from elspeth.web.coordination.database_clock import database_now
 from elspeth.web.coordination.rate_limit_authority import ComposerQuotaAdmission, RepositoryRateLimitAuthority
-from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.sessions.composer_operations import (
     ComposerOperationActiveError,
     ComposerOperationAssistantWrite,
@@ -36,33 +34,9 @@ from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import composer_async_operations_table as jobs
 from elspeth.web.sessions.models import session_operation_fences_table as fences
 from elspeth.web.sessions.models import sessions_table
-from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.schemas import ChatMessageResponse, MessageWithStateResponse, RecomposeRequest, SendMessageRequest
-from elspeth.web.sessions.service import SessionServiceImpl
-from elspeth.web.sessions.telemetry import build_sessions_telemetry
 
-
-@pytest.fixture
-def operation_store(tmp_path):
-    engine = create_session_engine(f"sqlite:///{tmp_path / 'operations.db'}")
-    initialize_session_schema(engine)
-    with engine.begin() as conn:
-        ensure_test_identity(conn, identity_id="alice")
-    repository = SQLiteLocalSessionOperationAuthority(engine)
-    session = repository.create_session_with_initial_fence(
-        user_id="alice", title="Durable", auth_provider_type="local", owner_instance_id="test-owner", lease_seconds=30
-    )
-    authority = ComposerAsyncOperationAuthority(engine, owner_instance_id="test-owner", claim_lease_seconds=30)
-    service = SessionServiceImpl(
-        engine,
-        data_dir=tmp_path,
-        telemetry=build_sessions_telemetry(),
-        log=structlog.get_logger("test.storage"),
-        session_operation_authority=repository,
-        owner_instance_id="test-owner",
-    )
-    yield engine, repository, authority, service, session.id
-    engine.dispose()
+operation_store = composer_operation_store.operation_store
 
 
 async def _wait_for_thread_event(event: Event) -> None:

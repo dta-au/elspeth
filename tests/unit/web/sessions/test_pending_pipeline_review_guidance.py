@@ -21,11 +21,12 @@ from elspeth.web.composer.tools import execute_tool
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.routes._helpers import _initial_composition_state
+from tests.fixtures import composer_operation_store
 from tests.integration.web.composer.test_pipeline_proposal_lifecycle import _runnable_pipeline
 from tests.unit.web.coordination.test_composer_operation_authority import start
 from tests.unit.web.sessions.test_pipeline_rejection_callers import mounted_app
 
-pytest_plugins = ("tests.unit.web.coordination.test_composer_operation_authority",)
+operation_store = composer_operation_store.operation_store
 
 
 @pytest.mark.asyncio

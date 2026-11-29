@@ -473,11 +473,10 @@ async def test_unchanged_graph_first_block_and_changed_failure_cause_are_saved(t
             _assert_required_route_guard_checks(guard_envelopes[guard_count:], guard_mount, roles=["advisor"] * expected_attempts)
             guard_count += expected_attempts
             assert len(guard_envelopes) == guard_count
-            # A check whose units were all allowed earlier in this session
-            # under the same policy makes no service call.
+            # Each check states every service request it made: its sent calls
+            # and their retries.
             checks = [envelope["check"] for envelope in guard_envelopes]
-            assert all(check["units_scanned"] or check["units_reused"] for check in checks)
-            assert len(guard_requests) >= sum(1 for check in checks if check["units_scanned"])
+            assert len(guard_requests) == sum(check["calls_sent"] + check["calls_retried"] for check in checks)
             assert_prompt_guard_wire_payloads(guard_requests, user_prompt="Retry review")
             reviews = [
                 row.tool_calls[0]["review"]

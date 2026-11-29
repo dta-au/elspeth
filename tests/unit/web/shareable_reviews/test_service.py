@@ -3148,6 +3148,15 @@ def test_parse_blob_reads_v2_snapshot_files() -> None:
     assert parsed.files[0]["sha256"] == "a" * 64
 
 
+def test_parse_blob_preserves_canonical_double_in_snapshot() -> None:
+    blob = _v2_blob(composition_snapshot={"threshold": float(2**60)})
+
+    parsed = ShareableReviewService._parse_blob(canonical_json(blob).encode())
+
+    assert parsed.blob["composition_snapshot"]["threshold"] == float(2**60)
+    assert type(parsed.blob["composition_snapshot"]["threshold"]) is float
+
+
 def _file_entry(**overrides: object) -> dict[str, Any]:
     entry: dict[str, Any] = dict(_v2_blob()["files"][0])
     entry.update(overrides)

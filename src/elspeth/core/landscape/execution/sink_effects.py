@@ -21,6 +21,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectPlan,
     SinkEffectReconcileResult,
     SinkEffectReservationRequest,
+    SinkEffectResponseLostCause,
     SinkEffectRole,
 )
 from elspeth.core.landscape._database_ops import DatabaseOps
@@ -221,8 +222,16 @@ class SinkEffectRepository:
         *,
         recovery_lease: SinkEffectLease | None = None,
         coordination_token: CoordinationToken,
+        cause: SinkEffectResponseLostCause = SinkEffectResponseLostCause.UNRECORDED,
+        refusal_type: str | None = None,
     ) -> SinkEffectAttempt:
-        return self._lifecycle.mark_response_lost(attempt_id, recovery_lease=recovery_lease, coordination_token=coordination_token)
+        return self._lifecycle.mark_response_lost(
+            attempt_id,
+            recovery_lease=recovery_lease,
+            coordination_token=coordination_token,
+            cause=cause,
+            refusal_type=refusal_type,
+        )
 
     def finalize(self, request: SinkEffectFinalizeRequest, *, coordination_token: CoordinationToken) -> SinkEffectFinalizationResult:
         """Finalize one exact effect winner and all dependent audit state."""
