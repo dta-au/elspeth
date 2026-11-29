@@ -722,10 +722,14 @@ async def test_recovery_pass_cancellation_is_not_deferred(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_integrity_failure_on_one_run_does_not_stop_recovery_of_another(
+async def test_integrity_failure_on_one_run_still_visits_the_next_run_and_changes_its_state(
     tmp_path, monkeypatch, execution_fixture: ExecutionTestCustody
 ):
-    """Real path: the first run's fence is missing at acquire; the second run is still recovered."""
+    """Real path: the first run's fence is missing at acquire; the second run is still visited.
+
+    The second run has no baseline, so its visit moves it to RECOVERY_REQUIRED
+    (MISSING_BASELINE): proof the pass reached it, not that it was resumed.
+    """
     import asyncio
     from unittest.mock import AsyncMock
 

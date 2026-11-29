@@ -177,6 +177,7 @@ security = [
 webui = [
     # Web UX -- LLM Composer MVP
     "fastapi>=0.136,<1",
+    "starlette>=1,<2",  # imported directly by the web app, middleware and session routes; fastapi alone allows <1
     "uvicorn[standard]>=0.46,<1",
     "PyJWT[crypto]>=2.15,<3",
     "python-multipart>=0.0.27",

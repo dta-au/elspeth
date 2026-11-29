@@ -6971,8 +6971,11 @@ class TestWebScrapeUnsupportedSelectorValidation:
 
     @staticmethod
     def _state(tmp_path: Path, next_link_selector: str) -> CompositionState:
-        text_path = tmp_path / "urls.txt"
-        text_path.write_text("https://example.com/\n")
+        # Source paths must resolve under data_dir/blobs/<session> to pass path_allowlist.
+        blobs_dir = tmp_path / "blobs" / "test-session"
+        blobs_dir.mkdir(parents=True)
+        text_path = blobs_dir / "urls.txt"
+        text_path.write_text("https://example.com/\n", encoding="utf-8")
         return CompositionState(
             source=SourceSpec(
                 plugin="text",

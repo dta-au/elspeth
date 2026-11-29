@@ -98,6 +98,7 @@ _NON_RUNTIME_EXTRAS = frozenset({"dev", "all"})
 _UNDECLARED_IMPORT_ALLOWLIST: dict[str, str] = {
     "pydantic_core": "pydantic pins pydantic-core to one exact version; a separate range could only conflict",
     "ddtrace": "optional Datadog exporter: a TYPE_CHECKING import plus a guarded ImportError with an install hint; no extra",
+    "pytest": "elspeth.testing.pytest_xdist_auto is a pytest11 entry-point plugin: only pytest imports it, so pytest is present",
 }
 
 
@@ -114,18 +115,32 @@ def _declared_runtime_distributions() -> frozenset[str]:
     return frozenset(_normalise(Requirement(item).name) for item in requirements)
 
 
-def _first_party_module_stems() -> frozenset[str]:
-    package = REPO_ROOT / "src" / "elspeth"
-    return frozenset(path.stem for path in package.rglob("*.py")) | frozenset(path.name for path in package.rglob("*") if path.is_dir())
+# Script-mode imports of our own modules: top-level name -> (the only files allowed to
+# import it that way, the module file their sys.path fallback loads). Anything else no
+# installed distribution provides fails closed.
+_SCRIPT_MODE_FIRST_PARTY: dict[str, tuple[frozenset[str], str]] = {
+    "process_watchdog_wire": (
+        frozenset({"src/elspeth/composer_mcp/portable_supervisor.py", "src/elspeth/web/process_watchdog_helper.py"}),
+        "src/elspeth/contracts/process_watchdog_wire.py",
+    ),
+}
 
 
-def _src_top_level_imports() -> dict[str, str]:
-    """Top-level module -> first import site, over every import statement in src/elspeth.
+def _is_script_mode_first_party(module: str, sites: list[str]) -> bool:
+    if module not in _SCRIPT_MODE_FIRST_PARTY:
+        return False
+    importers, provided = _SCRIPT_MODE_FIRST_PARTY[module]
+    assert (REPO_ROOT / provided).is_file(), f"script-mode module {provided} no longer exists"
+    return all(site.rpartition(":")[0] in importers for site in sites)
+
+
+def _src_top_level_imports() -> dict[str, list[str]]:
+    """Top-level module -> every import site, over every import statement in src/elspeth.
 
     Nested, function-local and TYPE_CHECKING imports all count: click was only
     ever imported inside functions.
     """
-    sites: dict[str, str] = {}
+    sites: dict[str, list[str]] = {}
     for path in sorted((REPO_ROOT / "src" / "elspeth").rglob("*.py")):
         for node in ast.walk(ast.parse(path.read_text(), str(path))):
             if isinstance(node, ast.Import):
@@ -138,22 +153,22 @@ def _src_top_level_imports() -> dict[str, str]:
                 top = module.partition(".")[0]
                 if top in sys.stdlib_module_names or top in {"elspeth", "__future__"}:
                     continue
-                sites.setdefault(top, f"{path.relative_to(REPO_ROOT)}:{node.lineno}")
+                sites.setdefault(top, []).append(f"{path.relative_to(REPO_ROOT)}:{node.lineno}")
     return sites
 
 
 def _undeclared_imports() -> dict[str, str]:
     declared = _declared_runtime_distributions()
     distributions = importlib.metadata.packages_distributions()
-    first_party = _first_party_module_stems()
     undeclared: dict[str, str] = {}
-    for module, site in _src_top_level_imports().items():
+    for module, sites in _src_top_level_imports().items():
         owners = {_normalise(name) for name in distributions.get(module, ())}
+        site = sites[0]
         if not owners:
-            # Not installed under any distribution. A script-mode import of one
-            # of our own modules (sys.path fallback) is first party; anything
-            # else is an import nobody declared, so it fails closed.
-            if module in first_party:
+            # Not installed under any distribution. Only a listed script-mode
+            # import of one of our own modules is first party; anything else is
+            # an import nobody declared, so it fails closed.
+            if _is_script_mode_first_party(module, sites):
                 continue
             undeclared[module] = f"{site} (no installed distribution provides it)"
         elif not owners & declared:
