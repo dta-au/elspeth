@@ -80,12 +80,12 @@ environment credentials and remote service access.
 
 - **No defensive programming** against our own code. Access typed fields directly (`obj.field`), not defensively (`getattr(obj, "field", None)`). See [Data Trust and Error Handling](docs/guides/data-trust-and-error-handling.md) for the trust-boundary rationale.
 - **Three-tier trust model.** Handle errors differently based on data origin: crash on audit data corruption, quarantine bad user data, validate external API responses at the boundary.
-- **Consider backwards compatibility from 0.8.5 onward.** Compatibility layers
-  and deprecation paths are permitted when justified by supported interfaces,
-  data or workflows; perpetual support for historical versions is not promised.
-  State the supported boundary and preserve existing preserve/refuse contracts
-  unless a separate change is approved. Remove obsolete and commented-out code;
-  this policy alone does not authorize migrations, resets or downgrades.
+- **No backwards compatibility before 1.0.** 1.0 will carry full backwards
+  compatibility. Do not write migration code, dual reads or fallback parsers
+  for older versions or formats. State every breaking change, and preserve
+  existing preserve/refuse contracts unless a separate change is approved.
+  Remove obsolete and commented-out code; this policy alone does not authorize
+  migrations, resets or downgrades.
 - **Test through production code paths.** Integration tests must use `ExecutionGraph.from_plugin_instances()` and `instantiate_plugins_from_config()`, not manually constructed objects.
 
 ## Writing Tests
