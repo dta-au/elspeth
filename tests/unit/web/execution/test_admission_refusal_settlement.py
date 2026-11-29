@@ -117,3 +117,269 @@ def test_competing_resume_is_blocked_until_refusal_settlement_finishes(request, 
         )
         assert repositories.run_lifecycle.get_run(run.run_id).status is RunStatus.RUNNING
         repositories.run_coordination.release_seat(token=token)
+
+
+@pytest.mark.parametrize("owner_status", [status for status in RunStatus if status is not RunStatus.RUNNING])
+@pytest.mark.parametrize("owner_ends", ["before_the_refusal", "between_the_read_and_the_takeover"])
+def test_refused_start_of_a_run_that_ends_on_its_own_keeps_the_runs_outcome(request, monkeypatch, owner_status, owner_ends):
+    """A run that ends on its own while its refused start is settled keeps its own outcome.
+
+    The control ends it before the refusal reads the run; the interleave ends it
+    after that read and before the takeover. Both leave the runs row exactly as
+    the owner wrote it. An ended failure settles the Sessions refusal once; an
+    ended success refuses to settle, in both orders, without writing Sessions.
+    """
+    from unittest.mock import create_autospec
+
+    from sqlalchemy import select
+
+    from elspeth.contracts.errors import AuditIntegrityError
+    from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
+    from elspeth.core.landscape.schema import runs_table
+
+    execution_service = request.getfixturevalue("service")
+    sessions = request.getfixturevalue("mock_session_service")
+    loop = request.getfixturevalue("real_loop")
+    with LandscapeDB.in_memory() as db:
+        repositories = RecorderFactory(db)
+        run = repositories.run_lifecycle.begin_run(
+            {},
+            CANONICAL_VERSION,
+            run_id=str(uuid4()),
+            openrouter_catalog_sha256="a" * 64,
+            openrouter_catalog_source="bundled",
+        )
+        owner = leader_token_for(db, run.run_id)
+        owner_rows = []
+
+        def owner_records_its_outcome():
+            repositories.run_lifecycle.complete_run(owner_status, coordination_token=owner)
+            repositories.run_coordination.release_seat(token=owner)
+            with db.engine.connect() as conn:
+                owner_rows.append(conn.execute(select(runs_table)).all())
+
+        if owner_ends == "before_the_refusal":
+            owner_records_its_outcome()
+        else:
+            real_acquire = RunCoordinationRepository.acquire_run_leadership
+
+            def owner_ends_before_the_takeover(self, *, run_id, worker_id, window_seconds, entry_point):
+                if not owner_rows:
+                    owner_records_its_outcome()
+                return real_acquire(self, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds, entry_point=entry_point)
+
+            monkeypatch.setattr(RunCoordinationRepository, "acquire_run_leadership", owner_ends_before_the_takeover)
+        execution_service._blob_service = create_autospec(BlobServiceImpl, instance=True)
+        execution_service._blob_service.finalize_run_output_blobs.return_value = BlobFinalizationResult(finalized=(), errors=())
+        with patch("elspeth.web.execution.service.open_landscape_db", return_value=nullcontext(db)):
+            if owner_status in {RunStatus.FAILED, RunStatus.INTERRUPTED}:
+                loop.run_until_complete(execution_service._settle_admission_refusal(UUID(run.run_id), _execute_lease()))
+                sessions.session_operation_authority.mutate.assert_called_once()
+            else:
+                with pytest.raises(AuditIntegrityError, match="Admission refusal conflicts with a successful Landscape result"):
+                    loop.run_until_complete(execution_service._settle_admission_refusal(UUID(run.run_id), _execute_lease()))
+                sessions.session_operation_authority.mutate.assert_not_called()
+                # The lease owns its child failure: close surfaces it while
+                # still releasing lifecycle resources.
+                with pytest.raises(AuditIntegrityError, match="Admission refusal conflicts with a successful Landscape result"):
+                    loop.run_until_complete(_execute_lease().close())
+                assert _execute_lease().closed
+        assert len(owner_rows) == 1, "the owner's completion never ran"
+        with db.engine.connect() as conn:
+            assert conn.execute(select(runs_table)).all() == owner_rows[0]
+
+
+@pytest.mark.asyncio
+async def test_refused_start_of_a_run_revived_before_its_reread_defers_without_writing(request, monkeypatch):
+    """A resume that revives the run between the refusal's takeover and its re-read wins: the refusal defers.
+
+    The owner ends the run, the refusal's takeover is refused as not running,
+    and a real resume takeover revives the run before the re-read. The
+    refusal defers (a race, not corruption): it writes neither store, the
+    run stays running for the next recovery pass, and the registered EXECUTE
+    lease closes clean with no lifecycle failure recorded, because the
+    refusal never fails the lease-owned task.
+    """
+    import asyncio
+    from unittest.mock import create_autospec
+
+    from sqlalchemy import select
+    from structlog.testing import capture_logs
+
+    from elspeth.contracts.checkpoint import ResumeRefusalCause
+    from elspeth.contracts.coordination import mint_worker_id
+    from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
+    from elspeth.core.landscape.schema import run_coordination_events_table, runs_table
+
+    execution_service = request.getfixturevalue("service")
+    sessions = request.getfixturevalue("mock_session_service")
+    custody = request.getfixturevalue("execution_fixture")
+    session_id = uuid4()
+    registry = custody.registry(asyncio.get_running_loop())
+    lease = await custody.acquire(
+        registry,
+        custody.observe_authority(session_id).authority,
+        session_id=session_id,
+        owner_instance_id="admission-refusal-test",
+        lease_seconds=30,
+    )
+    # Fixture close still closes it if the test fails before the close below.
+    custody.track_route_lease(lease)
+    with LandscapeDB.in_memory() as db:
+        repositories = RecorderFactory(db)
+        run = repositories.run_lifecycle.begin_run(
+            {},
+            CANONICAL_VERSION,
+            run_id=str(uuid4()),
+            openrouter_catalog_sha256="a" * 64,
+            openrouter_catalog_source="bundled",
+        )
+        owner = leader_token_for(db, run.run_id)
+        image = {}
+        real_acquire = RunCoordinationRepository.acquire_run_leadership
+
+        def owner_ends_then_a_resume_revives(self, *, run_id, worker_id, window_seconds, entry_point):
+            if entry_point != "web-admission-refusal":
+                return real_acquire(self, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds, entry_point=entry_point)
+            repositories.run_lifecycle.complete_run(RunStatus.FAILED, coordination_token=owner)
+            repositories.run_coordination.release_seat(token=owner)
+            try:
+                return real_acquire(self, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds, entry_point=entry_point)
+            finally:
+                real_acquire(self, run_id=run_id, worker_id=mint_worker_id(run_id), window_seconds=window_seconds, entry_point="resume")
+                with db.engine.connect() as conn:
+                    image["runs"] = conn.execute(select(runs_table)).all()
+                    image["events"] = conn.execute(select(run_coordination_events_table)).all()
+
+        monkeypatch.setattr(RunCoordinationRepository, "acquire_run_leadership", owner_ends_then_a_resume_revives)
+        execution_service._blob_service = create_autospec(BlobServiceImpl, instance=True)
+        execution_service._blob_service.finalize_run_output_blobs.return_value = BlobFinalizationResult(finalized=(), errors=())
+        with patch("elspeth.web.execution.service.open_landscape_db", return_value=nullcontext(db)), capture_logs() as logs:
+            assert await execution_service._settle_admission_refusal(UUID(run.run_id), lease) is None
+            # The EXECUTE close observes every owned child and records each
+            # failure in the registry (which requests a process shutdown).
+            closing = asyncio.ensure_future(lease.close())
+            await asyncio.wait({closing})
+        assert registry.observe_ready() == ()
+        assert closing.exception() is None
+        assert lease.closed
+        deferrals = [entry for entry in logs if entry["event"] == "run_recovery_settlement_deferred"]
+        assert [(entry["run_id"], entry["settlement"], entry["refusal_cause"]) for entry in deferrals] == [
+            (run.run_id, "admission_refusal", ResumeRefusalCause.RUN_NOT_RUNNING.value)
+        ]
+        # complete_admission_refusal is the only write that ends candidacy.
+        sessions.session_operation_authority.mutate.assert_not_called()
+        execution_service._blob_service.finalize_run_output_blobs.assert_not_called()
+        assert image, "the revival never ran"
+        with db.engine.connect() as conn:
+            assert conn.execute(select(runs_table)).all() == image["runs"]
+            assert conn.execute(select(run_coordination_events_table)).all() == image["events"]
+            assert conn.execute(select(runs_table.c.status)).scalar_one() == RunStatus.RUNNING.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "arm",
+    ["leader_live_at_takeover", "status_changed_at_seat", "leader_live_at_seat", "not_finalized_at_seat"],
+)
+async def test_refused_takeover_or_reconciliation_seat_defers_without_a_sessions_write(request, monkeypatch, arm):
+    """Each refusal the settlement reads as a race is logged as a deferral and fails nothing.
+
+    leader_live_at_takeover: the running run's live leader still holds the seat.
+    status_changed_at_seat: the takeover records the run FAILED, then a real
+    resume revives it before the reconciliation seat. leader_live_at_seat: the
+    run ended FAILED and its leader still holds the seat. not_finalized_at_seat
+    is injected: this caller always passes an expected status, which the seat
+    checks first, so a revived run is refused as a changed status instead.
+
+    In every arm Sessions are untouched, no output is finalized, Landscape keeps
+    what the race left, and the registered EXECUTE lease closes clean.
+    """
+    import asyncio
+    from unittest.mock import create_autospec
+
+    from sqlalchemy import select
+    from structlog.testing import capture_logs
+
+    from elspeth.contracts.checkpoint import ResumeRefusalCause
+    from elspeth.contracts.coordination import mint_worker_id
+    from elspeth.core.checkpoint.recovery import NonResumableRunError
+    from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
+    from elspeth.core.landscape.schema import run_coordination_events_table, runs_table
+
+    expected_cause, expected_status = {
+        "leader_live_at_takeover": (ResumeRefusalCause.LEADER_LIVE, RunStatus.RUNNING),
+        "status_changed_at_seat": (ResumeRefusalCause.TERMINAL_STATUS_CHANGED, RunStatus.RUNNING),
+        "leader_live_at_seat": (ResumeRefusalCause.LEADER_LIVE, RunStatus.FAILED),
+        "not_finalized_at_seat": (ResumeRefusalCause.RUN_NOT_FINALIZED, RunStatus.FAILED),
+    }[arm]
+    execution_service = request.getfixturevalue("service")
+    sessions = request.getfixturevalue("mock_session_service")
+    custody = request.getfixturevalue("execution_fixture")
+    session_id = uuid4()
+    registry = custody.registry(asyncio.get_running_loop())
+    lease = await custody.acquire(
+        registry,
+        custody.observe_authority(session_id).authority,
+        session_id=session_id,
+        owner_instance_id="admission-refusal-test",
+        lease_seconds=30,
+    )
+    # Fixture close still closes it if the test fails before the close below.
+    custody.track_route_lease(lease)
+    with LandscapeDB.in_memory() as db:
+        repositories = RecorderFactory(db)
+        run = repositories.run_lifecycle.begin_run(
+            {},
+            CANONICAL_VERSION,
+            run_id=str(uuid4()),
+            openrouter_catalog_sha256="a" * 64,
+            openrouter_catalog_source="bundled",
+        )
+        owner = leader_token_for(db, run.run_id)
+        image = {}
+
+        def record_image():
+            with db.engine.connect() as conn:
+                image["runs"] = conn.execute(select(runs_table)).all()
+                image["events"] = conn.execute(select(run_coordination_events_table)).all()
+
+        if arm in {"leader_live_at_seat", "not_finalized_at_seat"}:
+            repositories.run_lifecycle.complete_run(RunStatus.FAILED, coordination_token=owner)
+        if arm in {"status_changed_at_seat", "not_finalized_at_seat"}:
+            repositories.run_coordination.release_seat(token=owner)
+        real_seat = RunCoordinationRepository.acquire_reconciliation_leadership
+
+        def race_at_the_seat(self, *, run_id, worker_id, window_seconds, expected_status):
+            if arm == "status_changed_at_seat":
+                assert repositories.run_lifecycle.get_run(run_id).status is RunStatus.FAILED, "the takeover never recorded FAILED"
+                RunCoordinationRepository.acquire_run_leadership(
+                    self, run_id=run_id, worker_id=mint_worker_id(run_id), window_seconds=window_seconds, entry_point="resume"
+                )
+            record_image()
+            if arm == "not_finalized_at_seat":
+                raise NonResumableRunError(run_id, "injected refusal", cause=ResumeRefusalCause.RUN_NOT_FINALIZED)
+            return real_seat(self, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds, expected_status=expected_status)
+
+        monkeypatch.setattr(RunCoordinationRepository, "acquire_reconciliation_leadership", race_at_the_seat)
+        if arm == "leader_live_at_takeover":
+            record_image()
+        execution_service._blob_service = create_autospec(BlobServiceImpl, instance=True)
+        with patch("elspeth.web.execution.service.open_landscape_db", return_value=nullcontext(db)), capture_logs() as logs:
+            assert await execution_service._settle_admission_refusal(UUID(run.run_id), lease) is None
+            closing = asyncio.ensure_future(lease.close())
+            await asyncio.wait({closing})
+        assert registry.observe_ready() == ()
+        assert closing.exception() is None
+        assert lease.closed
+        deferrals = [entry for entry in logs if entry["event"] == "run_recovery_settlement_deferred"]
+        assert [(entry["run_id"], entry["settlement"], entry["refusal_cause"]) for entry in deferrals] == [
+            (run.run_id, "admission_refusal", expected_cause.value)
+        ]
+        sessions.session_operation_authority.mutate.assert_not_called()
+        execution_service._blob_service.finalize_run_output_blobs.assert_not_called()
+        assert image, "the refusal never reached the race"
+        with db.engine.connect() as conn:
+            assert conn.execute(select(runs_table)).all() == image["runs"]
+            assert conn.execute(select(run_coordination_events_table)).all() == image["events"]
+            assert conn.execute(select(runs_table.c.status)).scalar_one() == expected_status.value

@@ -56,7 +56,9 @@ def test_release_cancels_only_the_successfully_released_grant(monkeypatch: pytes
     setup = make_recorder_with_run()
     predecessor = setup.coordination_token
     expire_leader_seat(setup.db, setup.run_id)
-    successor = setup.factory.run_coordination.acquire_run_leadership(run_id=setup.run_id, worker_id="successor", window_seconds=80)
+    successor = setup.factory.run_coordination.acquire_run_leadership(
+        run_id=setup.run_id, worker_id="successor", window_seconds=80, entry_point="resume"
+    )
     forgotten: list[DeadlineKey] = []
     original = run_coordination_repository.forget_issued_deadline
 

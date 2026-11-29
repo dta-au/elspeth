@@ -29,6 +29,7 @@ from elspeth.contracts import (
 )
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.auth import AuthProviderType
+from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.coordination import (
     DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
     CoordinationToken,
@@ -700,12 +701,28 @@ class RunLifecycleRepository:
             # token can reach this arm, including an exact duplicate retry.
             token = CoordinationToken(binding.run_id, worker_id, leader.leader_epoch)
         else:
-            token = self._coordination_repo.acquire_run_leadership(
-                run_id=binding.run_id,
-                worker_id=worker_id,
-                window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
-                entry_point="cancel-prepared",
-            )
+            from elspeth.core.checkpoint.recovery import NonResumableRunError
+
+            try:
+                token = self._coordination_repo.acquire_run_leadership(
+                    run_id=binding.run_id,
+                    worker_id=worker_id,
+                    window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+                    entry_point="cancel-prepared",
+                )
+            except NonResumableRunError as exc:
+                if exc.cause is not ResumeRefusalCause.RUN_NOT_RUNNING:
+                    raise
+                # The run ended on its own after the advisory read above. It
+                # keeps its own outcome; the cancellation has nothing to write.
+                ended = self.get_run(binding.run_id)
+                if ended is None:
+                    raise AuditIntegrityError("Prepared cancellation lost its run record") from exc
+                if ended.status not in _TERMINAL_RUN_STATUSES:
+                    # A resume or prepared restart revived the run in the gap.
+                    # That is a race, not corruption: the caller defers.
+                    raise
+                return ended
         try:
             if pre_effect_guard is not None:
                 pre_effect_guard()

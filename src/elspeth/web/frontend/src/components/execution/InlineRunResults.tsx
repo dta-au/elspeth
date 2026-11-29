@@ -453,6 +453,18 @@ export function InlineRunResults({
       </div>
 
       {!isCollapsed && <DiscardSummaryWarning run={displayRun} />}
+      {/* A run the server settled while this tab was not attached (reload,
+          another tab) has no live progress, so ProgressView is not mounted.
+          Show its settlement message here; keyed only on the typed settlement. */}
+      {!isCollapsed &&
+        !showProgress &&
+        displayRun?.status === "cancelled" &&
+        displayRun.settlement != null &&
+        displayRun.error && (
+          <div className="progress-cancelled-msg" data-testid="run-settlement-message">
+            {displayRun.error}
+          </div>
+        )}
       {!isCollapsed && showProgress && <ProgressView />}
       {!isCollapsed && outputRunId && <NarrativeResultsBranch runId={outputRunId} />}
 

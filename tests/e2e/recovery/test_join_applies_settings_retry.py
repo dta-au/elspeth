@@ -80,7 +80,10 @@ def test_elspeth_join_retries_a_transient_under_the_runs_retry_settings(tmp_path
     with db.engine.begin() as conn:
         conn.execute(update(runs_table).where(runs_table.c.run_id == run_id).values(status=RunStatus.RUNNING.value, completed_at=None))
     factory.run_coordination.acquire_run_leadership(
-        run_id=run_id, worker_id=f"worker:{run_id}:real-leader", window_seconds=_GUARD_LIVE_SEAT_WINDOW_SECONDS
+        run_id=run_id,
+        worker_id=f"worker:{run_id}:real-leader",
+        window_seconds=_GUARD_LIVE_SEAT_WINDOW_SECONDS,
+        entry_point="resume",
     )
     source_node_id = graph.get_sources()[0]
     target_node_id = graph.get_next_node(source_node_id)

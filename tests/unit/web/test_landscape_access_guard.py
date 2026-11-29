@@ -202,7 +202,16 @@ def test_real_web_tree_has_only_the_reviewed_direct_call_map() -> None:
         ("src/elspeth/web/execution/outputs.py", "from_url"),
         # observe_run and _reconcile_resumable_terminal both pass the
         # explicit deployment-owned create_tables policy into LandscapeDB.
+        # The coordinator is built from an explicit URL, create_tables policy
+        # and passphrase and holds no WebSettings, so it cannot route through
+        # open_landscape_db; the two entries below share that shape.
         ("src/elspeth/web/execution/recovery.py", "from_url"),
+        ("src/elspeth/web/execution/recovery.py", "from_url"),
+        # interruption_entry_point reads an interruption's coordination entry
+        # point under the same constructor-owned policy as observe_run.
+        ("src/elspeth/web/execution/recovery.py", "from_url"),
+        # _settle_recovery's abandon of a leaderless run opens the Landscape
+        # under the same constructor-owned policy as _reconcile_resumable_terminal.
         ("src/elspeth/web/execution/recovery.py", "from_url"),
         ("src/elspeth/web/landscape_access.py", "from_url"),
         ("src/elspeth/web/sessions/routes/runs.py", "from_url"),

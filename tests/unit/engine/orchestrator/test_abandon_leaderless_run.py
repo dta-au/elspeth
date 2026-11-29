@@ -278,3 +278,29 @@ class TestAbandonLeaderlessRun:
         assert exc_info.value.cause is ResumeRefusalCause.LEADER_LIVE
         assert _run_status(setup) is RunStatus.RUNNING
         assert _abandoned_token_ids(setup) == []
+
+    def test_leader_failure_between_preflight_and_cas_is_kept(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A lapsed leader that fails and releases its seat after the preflight keeps its FAILED; nothing is abandoned."""
+        setup, _token_ids = _leaderless_run()
+        owner = leader_coordination_token(setup.factory, setup.run_id)
+        real_inspect = inspect_leaderless_run
+        after_owner_failure: list[list[str]] = []
+
+        def inspect_then_leader_fails(db: object, run_id: str) -> object:
+            preflight = real_inspect(setup.db, run_id)
+            setup.factory.run_lifecycle.complete_run(RunStatus.FAILED, coordination_token=owner)
+            setup.factory.run_coordination.release_seat(token=owner)
+            # The owner's own FAILED finalize records its undecided tokens (ADR-038).
+            after_owner_failure.append(_abandoned_token_ids(setup))
+            return preflight
+
+        monkeypatch.setattr("elspeth.engine.orchestrator.abandon.inspect_leaderless_run", inspect_then_leader_fails)
+
+        with pytest.raises(NonResumableRunError) as exc_info:
+            abandon_leaderless_run(setup.db, setup.run_id)
+
+        assert exc_info.value.cause is ResumeRefusalCause.RUN_NOT_RUNNING
+        assert _run_status(setup) is RunStatus.FAILED
+        # The refused abandon added nothing to what the owner's failure recorded.
+        assert _abandoned_token_ids(setup) == after_owner_failure[0]
+        assert setup.factory.run_coordination.seat_holder(run_id=setup.run_id) is None

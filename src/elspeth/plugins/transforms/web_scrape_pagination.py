@@ -52,6 +52,10 @@ class PaginationConfig(BaseModel):
             # ValueError; it must become a ValueError so pydantic reports it.
             except (soupsieve.SelectorSyntaxError, ValueError, TypeError) as exc:
                 raise ValueError("next_link_selector is not a valid CSS selector") from exc
+            # soupsieve parses pseudo-elements (a::before) and at-rules but
+            # cannot match them, and raises NotImplementedError.
+            except NotImplementedError as exc:
+                raise ValueError("next_link_selector is an unsupported CSS selector") from exc
         return self
 
 
