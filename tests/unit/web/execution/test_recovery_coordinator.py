@@ -8,6 +8,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.enums import RunStatus
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.execution.recovery import RecoveryObservation, project_terminal
 from elspeth.web.sessions.engine import create_session_engine
@@ -602,5 +603,255 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
             "mid-read": [],
         }
         assert order == expected_order[route]
+    finally:
+        engine.dispose()
+
+
+# --- Q19 (b): a recovery pass visits every candidate, then re-raises the first non-retryable failure (else the first) ---
+
+
+class _Candidates:
+    """Discovery double: the recoverable runs a pass sees, in order."""
+
+    def __init__(self, runs):
+        self._runs = tuple(runs)
+
+    async def list_recoverable_run_records(self):
+        return self._runs
+
+
+class _LiveRuns:
+    def __init__(self, live_ids=()):
+        self._live = frozenset(live_ids)
+
+    def get_live_run_ids(self):
+        return self._live
+
+
+def _loop_coordinator(monkeypatch, runs, failures, *, live_ids=()):
+    """A coordinator whose per-candidate step records each visit and raises the scripted failure."""
+    from types import SimpleNamespace
+
+    from elspeth.web.execution.recovery import RunRecoveryCoordinator
+
+    candidates = [SimpleNamespace(id=run_id) for run_id in runs]
+    coordinator = RunRecoveryCoordinator(_Candidates(candidates), _LiveRuns(live_ids), None, landscape_url="sqlite://", create_tables=False)
+    visited = []
+
+    async def recover_candidate(candidate):
+        visited.append(candidate.id)
+        if candidate.id in failures:
+            raise failures[candidate.id]
+
+    monkeypatch.setattr(coordinator, "_recover_candidate", recover_candidate)
+    return coordinator, visited
+
+
+def _operational_error():
+    from sqlalchemy.exc import OperationalError
+
+    return OperationalError("UPDATE runs", {}, Exception("database is locked"))
+
+
+def _refused_admission():
+    from elspeth.web.async_workers import WORKER_ADMISSION_REFUSED
+
+    return WORKER_ADMISSION_REFUSED("shared pool admission refused")
+
+
+@pytest.mark.parametrize(
+    ("make_failure", "retryable"),
+    [
+        pytest.param(_operational_error, True, id="operational"),
+        pytest.param(_refused_admission, True, id="refused-admission"),
+        pytest.param(lambda: ExceptionGroup("refusals", [_refused_admission(), _refused_admission()]), True, id="group-of-refusals"),
+        pytest.param(lambda: ExceptionGroup("mixed", [_refused_admission(), RuntimeError("x")]), False, id="group-with-other"),
+        pytest.param(lambda: ExceptionGroup("operational", [_operational_error()]), False, id="group-of-operational"),
+        pytest.param(
+            lambda: ExceptionGroup("outer", [ExceptionGroup("inner", [_refused_admission()]), _refused_admission()]),
+            True,
+            id="nested-group-of-refusals",
+        ),
+        pytest.param(
+            lambda: ExceptionGroup("outer", [ExceptionGroup("inner", [_refused_admission(), RuntimeError("x")])]),
+            False,
+            id="nested-mixed-group",
+        ),
+        pytest.param(lambda: AuditIntegrityError("corrupt"), False, id="audit-integrity"),
+        pytest.param(lambda: RuntimeError("restore failed"), False, id="runtime"),
+    ],
+)
+def test_retryable_recovery_failure_is_the_periodic_sweepers_classification(make_failure, retryable):
+    from elspeth.web.execution.recovery import is_retryable_recovery_failure
+
+    assert is_retryable_recovery_failure(make_failure()) is retryable
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "make_failure",
+    [
+        pytest.param(lambda: AuditIntegrityError("corrupt"), id="audit-integrity"),
+        pytest.param(lambda: RuntimeError("restore failed"), id="runtime"),
+        pytest.param(_operational_error, id="operational"),
+    ],
+)
+async def test_recovery_pass_visits_every_candidate_and_reraises_the_first_failure(monkeypatch, make_failure):
+    """The later failure is retryable, so the first failure is re-raised whatever its kind."""
+    runs = ["run-a", "run-b", "run-c", "run-d"]
+    first = make_failure()
+    later = _operational_error()
+    coordinator, visited = _loop_coordinator(monkeypatch, runs, {"run-a": first, "run-c": later})
+
+    with pytest.raises(type(first)) as caught:
+        await coordinator.recover()
+
+    assert caught.value is first
+    assert visited == runs
+
+
+@pytest.mark.asyncio
+async def test_recovery_pass_reraises_a_later_integrity_failure_ahead_of_a_retryable_first_failure(monkeypatch):
+    """Maintainer ruling: a non-retryable failure is re-raised in preference to a retryable one.
+
+    The periodic sweeper would retry the OperationalError and hide the
+    corruption; the pass re-raises the AuditIntegrityError instead. Each
+    failure is logged as it happens, then one event names the re-raised run.
+    """
+    from structlog.testing import capture_logs
+
+    first = _operational_error()
+    integrity = AuditIntegrityError("corrupt leadership context")
+    coordinator, visited = _loop_coordinator(monkeypatch, ["run-a", "run-b"], {"run-a": first, "run-b": integrity})
+
+    with capture_logs() as logs, pytest.raises(AuditIntegrityError) as caught:
+        await coordinator.recover()
+
+    assert caught.value is integrity
+    assert visited == ["run-a", "run-b"]
+    recovery_events = [
+        (entry["event"], entry["run_id"], entry["error_type"], entry["retryable"])
+        for entry in logs
+        if entry["event"] in {"run_recovery_candidate_failed", "run_recovery_pass_reraising"}
+    ]
+    assert recovery_events == [
+        ("run_recovery_candidate_failed", "run-a", "OperationalError", True),
+        ("run_recovery_candidate_failed", "run-b", "AuditIntegrityError", False),
+        ("run_recovery_pass_reraising", "run-b", "AuditIntegrityError", False),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_recovery_pass_with_only_retryable_failures_reraises_the_first(monkeypatch):
+    first = _operational_error()
+    second = _refused_admission()
+    coordinator, visited = _loop_coordinator(monkeypatch, ["run-a", "run-b"], {"run-a": first, "run-b": second})
+
+    with pytest.raises(type(first)) as caught:
+        await coordinator.recover()
+
+    assert caught.value is first
+    assert visited == ["run-a", "run-b"]
+
+
+@pytest.mark.asyncio
+async def test_recovery_pass_without_failures_visits_every_non_live_candidate(monkeypatch):
+    coordinator, visited = _loop_coordinator(monkeypatch, ["run-a", "run-b", "run-c"], {}, live_ids={"run-b"})
+
+    await coordinator.recover()
+
+    assert visited == ["run-a", "run-c"]
+
+
+@pytest.mark.asyncio
+async def test_recovery_pass_cancellation_is_not_deferred(monkeypatch):
+    import asyncio
+
+    from structlog.testing import capture_logs
+
+    earlier = RuntimeError("restore failed")
+    coordinator, visited = _loop_coordinator(
+        monkeypatch, ["run-a", "run-b", "run-c"], {"run-a": earlier, "run-b": asyncio.CancelledError()}
+    )
+
+    with capture_logs() as logs, pytest.raises(asyncio.CancelledError):
+        await coordinator.recover()
+
+    assert visited == ["run-a", "run-b"]
+    # A failure seen before the cancellation is logged as it happened; no pass event follows.
+    assert [entry["run_id"] for entry in logs if entry["event"] == "run_recovery_candidate_failed"] == ["run-a"]
+    assert not [entry for entry in logs if entry["event"] == "run_recovery_pass_reraising"]
+
+
+@pytest.mark.asyncio
+async def test_integrity_failure_on_one_run_still_visits_the_next_run_and_changes_its_state(
+    tmp_path, monkeypatch, execution_fixture: ExecutionTestCustody
+):
+    """Real path: the first run's fence is missing at acquire; the second run is still visited.
+
+    The second run has no baseline, so its visit moves it to RECOVERY_REQUIRED
+    (MISSING_BASELINE): proof the pass reached it, not that it was resumed.
+    """
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from elspeth.core.landscape.database import LandscapeDB
+    from elspeth.web.blobs.service import BlobServiceImpl
+    from elspeth.web.coordination.contracts import FenceLossReason, RecoveryRequiredReason, RunSagaState, SessionOperationFenceLost
+    from elspeth.web.execution.recovery import RunRecoveryCoordinator
+    from elspeth.web.sessions.models import session_operation_fences_table
+    from tests.unit.web.execution.test_session_operation_lease import _execution_service
+
+    engine = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
+    initialize_session_schema(engine)
+    sessions = SessionServiceImpl(engine, telemetry=build_sessions_telemetry(), log=structlog.get_logger("test"))
+
+    async def seed_run():
+        session_id = _insert_session(engine)
+        compose = seed_live_operation_context(engine, session_id, operation_kind=SessionOperationKind.COMPOSE)
+        run_id = UUID(
+            await _seed_active_run(
+                engine,
+                session_id,
+                session_operation_context=compose,
+                status="pending",
+                source={"plugin": "csv", "on_success": "rows", "options": {"path": "input.csv"}, "on_validation_failure": "discard"},
+            )
+        )
+        execute = seed_live_operation_context(engine, session_id, operation_kind=SessionOperationKind.EXECUTE)
+        await sessions.update_run_status(run_id, "running", session_operation_context=execute)
+        sessions.session_operation_authority.release(execute)
+        return await sessions.get_run(run_id)
+
+    corrupt_run = await seed_run()
+    healthy_run = await seed_run()
+    discover = sessions.list_recoverable_run_records
+
+    async def discover_corrupt_first():
+        candidates = {run.id: run for run in await discover()}
+        assert set(candidates) == {corrupt_run.id, healthy_run.id}
+        with engine.begin() as connection:
+            connection.execute(
+                delete(session_operation_fences_table).where(session_operation_fences_table.c.session_id == str(corrupt_run.session_id))
+            )
+        return (candidates[corrupt_run.id], candidates[healthy_run.id])
+
+    monkeypatch.setattr(sessions, "list_recoverable_run_records", discover_corrupt_first)
+    landscape_url = f"sqlite:///{tmp_path / 'landscape.db'}"
+    with LandscapeDB.from_url(landscape_url):
+        pass
+    execution, _, _ = _execution_service(asyncio.get_running_loop(), execution_fixture)
+    recover_run = AsyncMock(spec=execution.recover_run, return_value=False)
+    monkeypatch.setattr(execution, "recover_run", recover_run)
+    coordinator = RunRecoveryCoordinator(
+        sessions, execution, BlobServiceImpl(engine, tmp_path), landscape_url=landscape_url, create_tables=False
+    )
+    try:
+        with pytest.raises(SessionOperationFenceLost) as caught:
+            await coordinator.recover()
+        assert caught.value.reason is FenceLossReason.MISSING
+        healthy = await sessions.get_run(healthy_run.id)
+        assert healthy.saga_state is RunSagaState.RECOVERY_REQUIRED
+        assert healthy.recovery_required_reason is RecoveryRequiredReason.MISSING_BASELINE
     finally:
         engine.dispose()

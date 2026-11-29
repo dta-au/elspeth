@@ -137,7 +137,7 @@ from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.deployment_contract import resolve_deployment_state_mode
 from elspeth.web.deployment_profiles import deployment_startup_profile, read_platform_identity, resolve_instance_id
 from elspeth.web.execution.progress import ProgressBroadcaster
-from elspeth.web.execution.recovery import RunRecoveryCoordinator
+from elspeth.web.execution.recovery import RunRecoveryCoordinator, is_retryable_recovery_failure
 from elspeth.web.execution.routes import create_execution_router
 from elspeth.web.execution.run_progress_reader import RepositoryRunProgressReader
 from elspeth.web.execution.runtime_preflight import RuntimePreflightCoordinator
@@ -535,12 +535,8 @@ async def _periodic_orphan_cleanup(
                 )
             consecutive_failures = 0
         except (OperationalError, WORKER_ADMISSION_REFUSED, ExceptionGroup) as cleanup_exc:
-            if cleanup_exc is archive_cap_original:
+            if cleanup_exc is archive_cap_original or not is_retryable_recovery_failure(cleanup_exc):
                 raise
-            if isinstance(cleanup_exc, ExceptionGroup):
-                _refusals, other = cleanup_exc.split(WORKER_ADMISSION_REFUSED)
-                if other is not None:
-                    raise
             # OperationalError and refused shared-pool admissions are retried
             # up to the same consecutive-failure bound. Other failures
             # propagate, terminating the task so the fault surfaces at

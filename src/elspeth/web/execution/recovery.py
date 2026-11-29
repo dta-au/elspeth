@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Literal, cast
 
 import structlog
 from sqlalchemy import select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
 from elspeth.contracts.enums import RunStatus
@@ -23,7 +23,7 @@ from elspeth.core.landscape.run_coordination_repository import _REVIVING_ENTRY_P
 from elspeth.core.landscape.schema import run_coordination_events_table, run_start_admissions_table
 from elspeth.engine.orchestrator.abandon import abandon_leaderless_run
 from elspeth.plugins.sinks._local_file_effects import LocalFilePreconditionError
-from elspeth.web.async_workers import run_sync_in_worker
+from elspeth.web.async_workers import WORKER_ADMISSION_REFUSED, run_sync_in_worker
 from elspeth.web.blobs.protocol import BlobNotFoundError, BlobQuotaExceededError, BlobStateError
 from elspeth.web.coordination.contracts import (
     CancellationSource,
@@ -410,6 +410,30 @@ def project_settlement(
     )
 
 
+def is_retryable_recovery_failure(failure: BaseException) -> bool:
+    """The one retry classification for recovery passes.
+
+    The periodic sweeper retries exactly these failures, and a recovery pass
+    re-raises a failure outside them in preference: an OperationalError, a
+    refused shared-pool admission, or an ExceptionGroup made only of refused
+    admissions. Anything else cannot be fixed by retrying the next interval.
+    """
+    if isinstance(failure, (OperationalError, WORKER_ADMISSION_REFUSED)):
+        return True
+    if isinstance(failure, ExceptionGroup):
+        _refusals, other = failure.split(WORKER_ADMISSION_REFUSED)
+        return other is None
+    return False
+
+
+def _failure_to_reraise(failures: list[Exception]) -> Exception | None:
+    """The first non-retryable failure of a pass, else its first failure."""
+    for failure in failures:
+        if not is_retryable_recovery_failure(failure):
+            return failure
+    return failures[0] if failures else None
+
+
 class RunRecoveryCoordinator:
     """Claim expired web ownership, then reconcile or transfer to an executor."""
 
@@ -431,11 +455,44 @@ class RunRecoveryCoordinator:
         self._landscape_passphrase = landscape_passphrase
 
     async def recover(self) -> None:
+        """Visit every recoverable run, then re-raise one failure.
+
+        One run's failure, an integrity failure included, must not stop the
+        recovery of the others, and it is never swallowed: each failed run is
+        logged with its own id and exception type, and once every candidate has
+        been visited the first non-retryable failure (else the first failure)
+        is raised to the caller unchanged, so corruption is not hidden behind a
+        transient error the periodic sweeper would retry. Each failure is
+        logged as it happens, so a later hang or kill cannot lose it; one
+        event after the loop names the run whose failure is re-raised.
+        Cancellation (a BaseException) still ends the pass at once.
+        """
         candidates = await self._sessions.list_recoverable_run_records()
+        failures: list[tuple[str, Exception]] = []
         for candidate in candidates:
             if str(candidate.id) in self._execution.get_live_run_ids():
                 continue
-            await self._recover_candidate(candidate)
+            try:
+                await self._recover_candidate(candidate)
+            except Exception as failure:
+                failures.append((str(candidate.id), failure))
+                slog.error(
+                    "run_recovery_candidate_failed",
+                    run_id=str(candidate.id),
+                    error_type=type(failure).__name__,
+                    retryable=is_retryable_recovery_failure(failure),
+                )
+        reraised = _failure_to_reraise([recorded for _, recorded in failures])
+        if reraised is not None:
+            reraised_run_id = next(run_id for run_id, recorded in failures if recorded is reraised)
+            slog.error(
+                "run_recovery_pass_reraising",
+                run_id=reraised_run_id,
+                error_type=type(reraised).__name__,
+                retryable=is_retryable_recovery_failure(reraised),
+                failed_runs=len(failures),
+            )
+            raise reraised
 
     async def _rebind(self, run: RunRecord, lease: SessionOperationLease) -> bool:
         try:
