@@ -98,6 +98,11 @@ qualification, a published tag or an image.
   version changes. An unlocked install no longer depends on other packages to
   bring them in; before, a newer `typer` could leave `elspeth` unable to
   import its replay and verify commands.
+- **Changed:** rows sent to `azure_content_understanding` whose result has
+  `contents: null` or an invalid content `kind` go to the transform's
+  `on_error` as `malformed_response` and are not retried. They were successful
+  rows with empty markdown or a page count of zero. Results with
+  `markdown: null` are unchanged (empty markdown).
 
 ### Added
 
@@ -214,6 +219,12 @@ qualification, a published tag or an image.
   refused as an unsupported CSS selector when the configuration is validated.
   Web validation now reports it as a failed plugin check instead of failing
   with a server error.
+- Azure Content Understanding: a completed analysis whose `contents` is null,
+  or whose content item has a missing, null, non-string or unknown `kind`
+  (only `document` and `audioVisual`, exact case), fails the row as
+  `malformed_response` instead of producing a successful row with empty output
+  or a page count of zero. The error names the type or a fixed reason, never
+  the returned value.
 - Web Composer: an approval request that fails pipeline validation now
   returns the same 422 response as the execute route, including its `kind`
   field.
