@@ -1038,6 +1038,26 @@ def test_a_sign_in_pricing_model_is_never_resolved_by_runtime_cost_recovery(sign
     assert sign_in_spy == []
 
 
+def test_a_provider_queried_for_model_info_is_never_priced(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A catalogued Lemonade model: LiteLLM's model-info lookup would ask the
+    # provider's server, so the price is unavailable on both cost paths.
+    # The runtime calculator catches every exception, so the evidence is the
+    # recorded lookups, not a raise.
+    model = next(key for key in sorted(litellm.model_cost) if key.startswith("lemonade/"))
+    lookups: list[str] = []
+
+    def no_lookup(model: str, **_kwargs: object) -> object:
+        lookups.append(model)
+        raise AssertionError("model info was looked up")
+
+    monkeypatch.setattr(litellm, "get_model_info", no_lookup)
+    with pytest.raises(KnownInputPricingError, match="provider's server"):
+        resolve_known_cost_identity(model=model, provider=None)
+    usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+    assert calculate_missing_provider_cost(usage, pricing_model=model) == (None, "not_available")
+    assert lookups == []
+
+
 _COLD_CHILD = r"""
 import json, socket, sys
 attempts = []
@@ -1096,3 +1116,87 @@ def test_cold_import_and_cost_collection_are_offline(tmp_path: Path) -> None:
     assert report["priced"] == [True, True]
     assert report["encodings_loaded"] == 2
     assert list(cache.iterdir()) == []
+
+
+_OFFLINE_GATE_CHILD = r"""
+import json, socket, sys
+attempts = []
+current = ["(import)"]
+
+def denied(*args, **kwargs):
+    attempts.append(current[0])
+    raise OSError("offline guard")
+
+socket.socket.connect = denied
+socket.socket.connect_ex = denied
+socket.create_connection = denied
+socket.getaddrinfo = denied
+try:
+    socket.create_connection(("192.0.2.1", 443))
+except OSError:
+    pass
+control = list(attempts)
+attempts.clear()
+
+from elspeth.core.llm_pricing import (
+    KnownInputPricingError,
+    calculate_missing_provider_cost,
+    known_uncached_input_cost,
+    resolve_known_cost_identity,
+)
+from elspeth.plugins.transforms.llm.transform import _MODEL_IDENTITY_ROUTES
+
+import litellm
+
+def no_sign_in(*args, **kwargs):
+    raise AssertionError("a provider sign-in started")
+
+litellm.ChatGPTConfig._get_openai_compatible_provider_info = no_sign_in
+litellm.GithubCopilotConfig._get_openai_compatible_provider_info = no_sign_in
+
+names = set(litellm.model_cost) | {f"{provider.value}/x" for provider in litellm.provider_list}
+usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+for name in sorted(names):
+    for provider in (None, *sorted(_MODEL_IDENTITY_ROUTES)):
+        current[0] = f"known-cost {provider}:{name}"
+        try:
+            identity = resolve_known_cost_identity(model=name, provider=provider)
+            known_uncached_input_cost(identity, prompt_tokens=100)
+        except KnownInputPricingError:
+            pass
+    current[0] = f"runtime {name}"
+    calculate_missing_provider_cost(usage, pricing_model=name)
+print(json.dumps({"control": control, "names": len(names), "attempts": attempts[:20], "attempt_count": len(attempts)}))
+"""
+
+
+def test_no_model_name_or_provider_makes_the_cost_paths_open_a_connection(tmp_path: Path) -> None:
+    """Class gate: the display-only and runtime cost paths are offline for every name LiteLLM knows.
+
+    It drives every catalogue key and a synthetic name for every provider
+    LiteLLM lists (dynamic-info providers mostly have no catalogue entry), in a
+    cold interpreter so no cached lookup hides a query, with connections
+    refused. A provider whose model-info lookup queries its server, or a new
+    sign-in provider, fails here.
+
+    The provider list is read from ``litellm.provider_list`` at test time, so a
+    LiteLLM upgrade that adds a provider is covered automatically. A list that
+    shrinks or comes back empty would let the gate pass vacuously, so the
+    control below requires at least 100 providers (155 in LiteLLM 1.102.2).
+    """
+    assert len(litellm.provider_list) >= 100, len(litellm.provider_list)
+    env = {key: value for key, value in os.environ.items() if key != "LITELLM_LOCAL_MODEL_COST_MAP"}
+    env["TIKTOKEN_CACHE_DIR"] = str(tmp_path)
+    child = subprocess.run(
+        [sys.executable, "-c", _OFFLINE_GATE_CHILD],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert child.returncode == 0, child.stderr[-4000:]
+    report = json.loads(child.stdout.strip().splitlines()[-1])
+    assert report["control"] == ["(import)"]
+    assert report["names"] > len(litellm.provider_list)
+    assert report["attempts"] == [], report["attempt_count"]

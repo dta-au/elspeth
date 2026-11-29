@@ -10,7 +10,7 @@ import math
 import re
 from collections.abc import Mapping
 from types import MemberDescriptorType
-from typing import Any, cast
+from typing import Any, Final, cast
 
 import structlog
 
@@ -48,6 +48,45 @@ def resolution_signs_in(model: str, provider: str | None) -> bool:
     from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
 
     return declared_authenticating_provider(model, provider) is not None
+
+
+PROVIDERS_QUERIED_FOR_MODEL_INFO: Final[frozenset[str]] = frozenset({"huggingface", "lemonade", "ollama", "ollama_chat"})
+"""Providers LiteLLM queries over the network for model info.
+
+For these, ``litellm.get_model_info`` can ask a server about the model:
+Lemonade's server for every model, Ollama's server for a model outside the
+catalogue, and the Hugging Face hub for a model's configuration. LiteLLM
+declares no such set, so it is named here. The offline gate in the
+known-row-cost tests drives every catalogue key and every LiteLLM provider
+with connections refused, so a LiteLLM upgrade that adds another such
+provider fails that gate.
+"""
+
+
+def model_info_queries_provider(resolved_provider: str) -> bool:
+    """Whether LiteLLM's model-info lookup for this RESOLVED provider queries the provider's server.
+
+    Matched exactly against the provider LiteLLM's resolution returned, never
+    against the raw model name. Callers check it after resolution and before
+    ``litellm.get_model_info``.
+    """
+    return resolved_provider in PROVIDERS_QUERIED_FOR_MODEL_INFO
+
+
+def _resolved_provider(model: str) -> str | None:
+    """The provider LiteLLM's resolution names for ``model``, or ``None`` when it names none.
+
+    Callers check ``resolution_signs_in`` first.
+    """
+    import litellm
+    from litellm.exceptions import BadRequestError
+
+    try:
+        resolved_provider: str
+        _, resolved_provider, _, _ = litellm.get_llm_provider(model=model)
+    except BadRequestError:
+        return None
+    return resolved_provider
 
 
 def _litellm_model_name(model: str) -> str:
@@ -95,6 +134,8 @@ def resolve_known_cost_identity(*, model: str, provider: str | None) -> KnownCos
             resolved_model=model,
             catalogued=model in litellm.model_cost,
         )
+    if model_info_queries_provider(resolved_provider):
+        raise KnownInputPricingError("LiteLLM asks the provider's server for this model's information, so its price is not looked up")
     candidates = (model, resolved_model, f"{resolved_provider}/{resolved_model}")
     return KnownCostPricingIdentity(
         model=model,
@@ -607,6 +648,11 @@ def calculate_missing_provider_cost(
         # LiteLLM's calculator would resolve this name by starting a provider
         # sign-in, so the cost stays unavailable.
         _log.debug("planner_cost_recovery", reason="pricing_model_signs_in")
+        return None, PROVIDER_COST_SOURCE_NOT_AVAILABLE
+
+    resolved_provider = _resolved_provider(pricing_model)
+    if resolved_provider is not None and model_info_queries_provider(resolved_provider):
+        _log.debug("planner_cost_recovery", reason="pricing_model_queries_provider")
         return None, PROVIDER_COST_SOURCE_NOT_AVAILABLE
 
     try:
