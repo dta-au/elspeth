@@ -431,11 +431,32 @@ class RunRecoveryCoordinator:
         self._landscape_passphrase = landscape_passphrase
 
     async def recover(self) -> None:
+        """Visit every recoverable run, then re-raise the first failure.
+
+        One run's failure, an integrity failure included, must not stop the
+        recovery of the others, and it is never swallowed: each failed run is
+        logged with its own id and exception type, and once every candidate has
+        been visited the first failure is raised to the caller unchanged.
+        Cancellation (a BaseException) still ends the pass at once.
+        """
         candidates = await self._sessions.list_recoverable_run_records()
+        first_failure: Exception | None = None
         for candidate in candidates:
             if str(candidate.id) in self._execution.get_live_run_ids():
                 continue
-            await self._recover_candidate(candidate)
+            try:
+                await self._recover_candidate(candidate)
+            except Exception as failure:
+                slog.error(
+                    "run_recovery_candidate_failed",
+                    run_id=str(candidate.id),
+                    error_type=type(failure).__name__,
+                    reraised_after_pass=first_failure is None,
+                )
+                if first_failure is None:
+                    first_failure = failure
+        if first_failure is not None:
+            raise first_failure
 
     async def _rebind(self, run: RunRecord, lease: SessionOperationLease) -> bool:
         try:
