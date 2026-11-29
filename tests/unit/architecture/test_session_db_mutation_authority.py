@@ -5565,7 +5565,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="f98bc6d74193a045",
         ordinal=1,
         authority="SessionOperationAuthority",
-        line=5182,
+        line=5200,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -6088,7 +6088,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "0de24f98742971fb",
         1,
         None,
-        line=511,
+        line=512,
         connection_escape=True,
     ),
     WriterIdentity(
@@ -6103,7 +6103,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "4ed1cfc16f58ffe9",
         1,
         None,
-        line=656,
+        line=657,
         connection_escape=True,
     ),
     # db303fc21: a resume reads the run's stored prompt-input evidence on a
@@ -6118,7 +6118,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "72ff90d555ef50a7",
         1,
         None,
-        line=628,
+        line=629,
     ),
     # ADR-047 fresh-time amendment: the PRAGMA verifier installs the reviewed
     # commit guard; three advisory lease readers use the fresh clock helper.
@@ -6538,7 +6538,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "c585a80de69ed5e2",
         1,
         None,
-        line=908,
+        line=909,
     ),
     # C6 stage 3 (ADR-047): the barrier journal's database-clock read for
     # hold ages; the read connection is handed to read_landscape_transaction_time.

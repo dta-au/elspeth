@@ -71,7 +71,8 @@ def _remote_response(request: httpx.Request, *, outcome: str, requests: list[htt
         ("document_unit", True, "required", 422, "prompt_guard_unsupported_input", "unsupported_input", 0),
         ("user_unit", False, "required", 422, "prompt_guard_unsupported_input", "unsupported_input", 0),
         ("document_unit", False, "required", 422, "prompt_guard_unsupported_input", "unsupported_input", 0),
-        ("unavailable", True, "required", 503, "prompt_guard_unavailable", "service_error", 1),
+        # The prompt-only call that gets a 503 is sent again once with the same payload; a blocked call is not.
+        ("unavailable", True, "required", 503, "prompt_guard_unavailable", "service_error", 2),
         ("blocked", True, "debug-when-unconfigured", 422, "prompt_guard_blocked", "policy_blocked", 1),
         ("unconfigured", False, "required", 503, "prompt_guard_unavailable", "guard_not_configured", 0),
     ],
@@ -128,6 +129,7 @@ async def test_actual_guard_refusal_preserves_local_cause_and_remote_fail_closed
     assert check[0]["operation_epoch"] == custody.context.fence.operation_epoch
     assert check[0]["audit_id"] == caught.value.audit_id
     assert len(requests) == expected_http_calls
+    assert len({request.content for request in requests}) <= 1, "a retry resends the same payload"
     assert custody.attempt is None and custody.call is None
     with engine.connect() as connection:
         assert connection.execute(select(quota_provider_attempts_table)).all() == []
@@ -218,10 +220,10 @@ async def test_unconfigured_debug_capacity_preserves_complete_model_wire_and_aud
     [
         ("user_unit", True, "debug-when-unconfigured", 422, "prompt_guard_unsupported_input", "unsupported_input", 0),
         ("user_unit", True, "required", 422, "prompt_guard_unsupported_input", "unsupported_input", 0),
-        # The user prompt and the documents are inspected in separate calls;
-        # both are submitted before the first refusal is returned.
+        # One call carries the user prompt with the document. The call that
+        # gets a 503 is sent again once with the same payload; a blocked call is not.
         ("unavailable", True, "required", 503, "prompt_guard_unavailable", "service_error", 2),
-        ("blocked", True, "debug-when-unconfigured", 422, "prompt_guard_blocked", "policy_blocked", 2),
+        ("blocked", True, "debug-when-unconfigured", 422, "prompt_guard_blocked", "policy_blocked", 1),
     ],
     ids=["configured-debug", "local-required", "azure-unavailable", "azure-blocked"],
 )
@@ -326,6 +328,7 @@ async def test_actual_async_authoring_refusal_persists_and_replays_safe_cause(
             ).one()
         assert fence.released_at is not None
         assert len(requests) == expected_http_calls and sdk_calls == []
+        assert len({request.content for request in requests}) <= 1, "a retry resends the same payload"
         serialized = json.dumps(public) + json.dumps(deep_thaw(checks))
         assert user not in serialized and _REMOTE_BODY not in serialized
         assert "offline-guard-key" not in serialized and "offline-model-key" not in serialized

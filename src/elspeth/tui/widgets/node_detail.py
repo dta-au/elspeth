@@ -5,6 +5,7 @@ from typing import Any, cast
 
 import structlog
 
+from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.tui.types import (
     ArtifactDisplay,
     CoalesceErrorDisplay,
@@ -106,7 +107,7 @@ def _parse_json_object(field_name: str, value: Any, state_id: str) -> dict[str, 
     """Parse a JSON audit field that must contain an object."""
     if not isinstance(value, str):
         raise TypeError(f"{field_name} must be str, got {type(value).__name__} - audit integrity violation in state {state_id}")
-    parsed = json.loads(value)
+    parsed = canonical_json_loads(value)
     if not isinstance(parsed, dict):
         raise TypeError(f"{field_name} must parse to dict, got {type(parsed).__name__} - audit integrity violation in state {state_id}")
     return cast(dict[str, object], parsed)

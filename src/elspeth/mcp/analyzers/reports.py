@@ -8,12 +8,12 @@ All functions accept (db, factory) as their first two parameters.
 
 from __future__ import annotations
 
-import json
 from collections import Counter
 from typing import Any
 
 from elspeth.contracts.enums import CallStatus, NodeType, RoutingMode
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import LandscapeReadRepositories, RecorderFactory
 from elspeth.mcp.types import (
@@ -516,12 +516,12 @@ def get_error_analysis(db: LandscapeDB, factory: AnalyzerRepositories, run_id: s
         "validation_errors": {
             "total": sum(r["count"] for r in validation_summary),
             "by_source": validation_summary,  # type: ignore[typeddict-item]
-            "sample_data": [json.loads(r[0]) if r[0] else None for r in sample_val],
+            "sample_data": [canonical_json_loads(r[0]) if r[0] else None for r in sample_val],
         },
         "transform_errors": {
             "total": sum(r["count"] for r in transform_summary),
             "by_transform": transform_summary,  # type: ignore[typeddict-item]
-            "sample_details": [json.loads(r[0]) if r[0] else None for r in sample_trans],
+            "sample_details": [canonical_json_loads(r[0]) if r[0] else None for r in sample_trans],
         },
         "collector_group_failures": {
             "groups_total": len(failed_groups),

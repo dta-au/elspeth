@@ -26,12 +26,12 @@ structured ``context`` carries the group-level cause and nothing row-derived:
 
 from __future__ import annotations
 
-import json
 from collections.abc import Iterable
 from dataclasses import dataclass
 
 from elspeth.contracts.enums import CollectorGroupFailureReason, GroupSettlementReason
 from elspeth.contracts.errors import AuditIntegrityError, ExecutionError
+from elspeth.contracts.hashing import canonical_json_loads
 
 COLLECTOR_GROUP_FAILURE_TYPE = "CollectorGroupFailure"
 """The ``ExecutionError`` type a collector group-failure hold records."""
@@ -95,7 +95,7 @@ def parse_collector_group_failure_hold(token_id: str, node_id: str, error_json: 
     """
     if error_json is None:
         raise AuditIntegrityError(f"FAILED collector hold of token {token_id!r} at {node_id!r} has no error_json")
-    error = json.loads(error_json)
+    error = canonical_json_loads(error_json)
     if type(error) is not dict or "type" not in error:
         raise AuditIntegrityError(f"FAILED collector hold of token {token_id!r} at {node_id!r} has a malformed error_json")
     if error["type"] != COLLECTOR_GROUP_FAILURE_TYPE:

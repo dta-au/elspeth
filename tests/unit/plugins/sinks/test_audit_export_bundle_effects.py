@@ -140,7 +140,11 @@ def _snapshot(
 
 
 def _forged_snapshot(record: dict[str, object]) -> tuple[SinkEffectAuditExportSnapshotInput, dict[str, bytes]]:
-    chunk_bytes = canonical_json(record).encode("utf-8") + b"\n"
+    return _forged_snapshot_frame(canonical_json(record).encode("utf-8"))
+
+
+def _forged_snapshot_frame(frame: bytes) -> tuple[SinkEffectAuditExportSnapshotInput, dict[str, bytes]]:
+    chunk_bytes = frame + b"\n"
     chunk_hash = hashlib.sha256(chunk_bytes).hexdigest()
     chunk = AuditExportSnapshotChunkInput(0, f"sha256:{chunk_hash}", chunk_hash, len(chunk_bytes), 1)
     manifest_object = {
@@ -276,6 +280,54 @@ def test_verification_records_have_a_dedicated_csv_with_exact_difference_evidenc
     assert [row["differences_json"] for row in rows] == [record["differences_json"] for record in records]
     assert [row["is_match"] for row in rows] == ["True", "False", ""]
     assert [row["source_call_id"] for row in rows] == ["source-0", "source-1", ""]
+
+
+@pytest.mark.parametrize(
+    ("value", "cell"),
+    [
+        pytest.param(float(2**60), "1.152921504606847e+18", id="2**60"),
+        pytest.param(float(2**53), "9007199254740992.0", id="2**53"),
+        pytest.param(-float(2**60), "-1.152921504606847e+18", id="minus-2**60"),
+        pytest.param([float(2**60)], "[1.152921504606847e+18]", id="list-of-2**60"),
+    ],
+)
+def test_csv_bundle_with_a_double_beyond_2_53_verifies(tmp_path: Path, value: object, cell: str) -> None:
+    record = {"record_type": "node", "run_id": "run-1", "node_id": "n", "config": {"value": value}}
+    snapshot, _manifest_bytes = _snapshot(records=(record,), signed=True)
+    stage = _stage(_prepare(tmp_path / "audit", snapshot))
+    resolver = MappingAuditExportVerificationKeyResolver({"audit-key-v1": b"audit-test-key"})
+
+    report = verify_audit_export(stage, key_resolver=resolver)
+
+    assert report.authenticated is True
+    with (stage / "node.csv").open(newline="", encoding="utf-8") as stream:
+        rows = list(csv.DictReader(stream))
+    assert rows[0]["config.value"] == cell
+
+
+def test_csv_bundle_refuses_a_non_canonical_over_range_integer_frame_as_input_error(tmp_path: Path) -> None:
+    canonical_frame = canonical_json({"record_type": "node", "run_id": "run-1", "node_id": "n", "config": {"value": float(2**60)}}).encode(
+        "utf-8"
+    )
+    frame = canonical_frame.replace(b"1152921504606847000", b"1152921504606846977")
+    assert frame != canonical_frame
+    snapshot, _objects = _forged_snapshot_frame(frame)
+
+    # The decoder refuses an over-range integer literal that is not a double's
+    # canonical form, so the frame is refused as invalid JSON.
+    with pytest.raises(bundle_effects.AuditExportBundleInputError, match="verified data chunk contains invalid JSON"):
+        _prepare(tmp_path / "audit", snapshot)
+
+
+def test_csv_bundle_keeps_a_safe_integer_as_an_integer(tmp_path: Path) -> None:
+    record = {"record_type": "node", "run_id": "run-1", "node_id": "n", "config": {"value": 2**53 - 1}}
+    snapshot, _manifest_bytes = _snapshot(records=(record,))
+
+    stage = _stage(_prepare(tmp_path / "audit", snapshot))
+    with (stage / "node.csv").open(newline="", encoding="utf-8") as stream:
+        rows = list(csv.DictReader(stream))
+
+    assert rows[0]["config.value"] == "9007199254740991"
 
 
 @pytest.mark.parametrize("signed", [False, True])

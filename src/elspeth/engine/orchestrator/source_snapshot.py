@@ -14,6 +14,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
+from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.results import SourceRow
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.core.canonical import stable_hash
@@ -48,7 +49,7 @@ def load_committed_source_snapshot(
     if metadata_bytes is None:
         raise AuditIntegrityError(f"Source {source_name!r} snapshot metadata exceeds its bound")
     try:
-        metadata = json.loads(metadata_bytes)
+        metadata = canonical_json_loads(metadata_bytes)
     except json.JSONDecodeError as exc:
         raise AuditIntegrityError("Source snapshot metadata is invalid") from exc
     if type(metadata) is not dict or set(metadata) != {"source_snapshot_ref", "source_snapshot_version"}:

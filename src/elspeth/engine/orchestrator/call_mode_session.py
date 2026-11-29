@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -21,6 +20,7 @@ from elspeth.contracts.call_mode import (
 from elspeth.contracts.enums import CallStatus, CallType, NodeType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, VerificationMismatchError
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.json_parser import parse_json_strict
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.landscape.row_data import CallDataState
@@ -262,7 +262,7 @@ class AuditedCallModeSession:
                     raise AuditIntegrityError(f"Source error call {call.call_id} has incomplete response archive")
                 if call.error_json is None:
                     raise AuditIntegrityError(f"Source error call {call.call_id} lacks structured error evidence")
-                parsed_error = json.loads(call.error_json)
+                parsed_error = canonical_json_loads(call.error_json)
                 if type(parsed_error) is not dict:
                     raise AuditIntegrityError(f"Source error call {call.call_id} lacks structured error evidence")
                 if call.call_type is CallType.LLM and (
@@ -331,7 +331,7 @@ class AuditedCallModeSession:
             raise AuditIntegrityError(f"Source error call {call.call_id} has incomplete retained response")
         error_data: Mapping[str, Any] | None = None
         if call.error_json is not None:
-            parsed = json.loads(call.error_json)
+            parsed = canonical_json_loads(call.error_json)
             if type(parsed) is not dict:
                 raise AuditIntegrityError(f"Source call {call.call_id} error evidence is malformed")
             error_data = parsed
@@ -770,7 +770,7 @@ class AuditedCallModeSession:
             else:
                 recorded_response = None
                 differences["source_response"] = source_response.state.value
-            recorded_error = json.loads(call.error_json) if call.error_json is not None else None
+            recorded_error = canonical_json_loads(call.error_json) if call.error_json is not None else None
             if not differences:
                 if call.status is not live_status:
                     differences["status"] = {"source": call.status.value, "current": live_status.value}

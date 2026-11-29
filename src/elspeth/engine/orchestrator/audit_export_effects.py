@@ -37,6 +37,7 @@ from elspeth.contracts.audit_export import (
     derive_registry_key_hash,
 )
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.hashing import canonical_json, canonical_json_loads
 from elspeth.contracts.sink_effects import (
     AuditExportFormat,
     AuditExportSignedManifestInput,
@@ -259,11 +260,15 @@ def _manifest_verifier(
 ) -> Callable[[bytes, AuditExportSignedManifestInput], None]:
     def verify(content: bytes, descriptor: AuditExportSignedManifestInput) -> None:
         try:
-            value = json.loads(content)
+            value = canonical_json_loads(content)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:  # pragma: no cover - reader validates first
             raise ValueError("audit export final manifest is not JSON") from exc
         if type(value) is not dict:
             raise TypeError("audit export final manifest must be an exact object")
+        # The verifier compares the canonical re-encoding with its input, so the
+        # signing body below is derived from exactly the bytes it was given.
+        if canonical_json(value).encode("utf-8") != content:
+            raise ValueError("audit export final manifest is not exact canonical JSON")
         manifest = cast(dict[str, ClosedAuditExportJSON], value)
         if "signature" in manifest:
             signature = manifest.pop("signature")

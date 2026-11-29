@@ -6,7 +6,7 @@ import asyncio
 import json
 from hashlib import sha256
 from unittest.mock import MagicMock
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import litellm
 import pytest
@@ -21,22 +21,14 @@ from elspeth.contracts.prompt_guard import (
     PromptGuardRequest,
     PromptGuardTrust,
 )
-from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer import provider_gateway
 from elspeth.web.composer import service as service_module
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.graph_recovery import GraphRecoveryContext
 from elspeth.web.composer.prompt_guard import PromptGuardMount, PromptGuardRefused, enforce_prompt_guard, prompt_guard_user_scope
-from elspeth.web.composer.provider_quota import ProviderInvocationFamily, ProviderInvocationOwner
+from elspeth.web.composer.provider_quota import ProviderInvocationFamily
 from elspeth.web.composer.service import ComposerServiceImpl
-from elspeth.web.required_work import (
-    RequiredAuthorityKind,
-    RequiredWorkAuthority,
-    RequiredWorkBinding,
-    RequiredWorkCoordinator,
-    RequiredWorkRole,
-)
 from elspeth.web.sessions import _auto_title
 from elspeth.web.sessions.models import (
     chat_messages_table,
@@ -47,9 +39,11 @@ from elspeth.web.sessions.models import (
 )
 from elspeth.web.sessions.protocol import CompositionStateData
 from elspeth.web.sessions.routes._helpers import _persist_turn_audit_cohort, _state_from_record
+from tests.fixtures import prompt_guard_invocation
 from tests.helpers.prompt_guard_clients import SingleCallPromptGuardClient, request_from_call
 from tests.unit.web.composer._helpers import _empty_state, _make_settings, _mock_catalog
-from tests.unit.web.sessions.test_token_usage_adapters import _quota_service
+
+invocation = prompt_guard_invocation.invocation
 
 
 class _Client(SingleCallPromptGuardClient):
@@ -87,24 +81,6 @@ def _check_requests(requests: list[PromptGuardRequest]) -> list[list[PromptGuard
 
 def _inspected_documents(requests: list[PromptGuardRequest]) -> str:
     return "\n".join(document for request in requests for document in request.documents)
-
-
-@pytest.fixture
-def invocation(tmp_path):
-    engine, authority, service = _quota_service(tmp_path)
-    session = authority.create_session_with_initial_fence(
-        user_id="alice", title="Wiring", auth_provider_type="local", owner_instance_id="owner", lease_seconds=60
-    )
-    context = authority.acquire(
-        session_id=session.id, operation_kind=SessionOperationKind.COMPOSE, owner_instance_id="owner", lease_seconds=60
-    )
-    coordinator = RequiredWorkCoordinator(
-        RequiredWorkAuthority(RequiredAuthorityKind.SYNCHRONOUS_COMPOSE, context, invocation_id=str(uuid4()))
-    )
-    owner = ProviderInvocationOwner(service=service, required_work=RequiredWorkBinding(coordinator, 0, 0, RequiredWorkRole.TURN))
-    yield engine, service, owner, coordinator
-    authority.release(context)
-    engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -353,8 +329,8 @@ async def test_real_advisor_format_retry_gets_its_own_guard_and_preserves_prior_
     assert len(checks) == 2 and len(sdk_calls) == 1
     assert {request.role for request in client.requests} == {"advisor"}
     assert checks[0][0].request_hash != checks[1][0].request_hash
-    # The retry's user prompt was allowed by the first check: only new documents go.
-    assert [request.user_prompt for request in checks[1]] == [""]
+    # The retry's check sends its documents with the user prompt.
+    assert [request.user_prompt for request in checks[1]] == ["Compare columns."]
     assert len(caught.value.llm_calls) == len(recorder.llm_calls) == 1
     with engine.connect() as connection:
         assert len(connection.execute(select(quota_provider_attempts_table)).all()) == 1
@@ -554,8 +530,8 @@ async def test_guard_refusal_has_no_model_audit_or_provider_retry(invocation, mo
 
 
 @pytest.mark.asyncio
-async def test_adapter_timeout_ends_the_whole_check_before_the_documents_request(invocation):
-    # An adapter's own TimeoutError ends the whole check as a timeout: the documents request is never sent.
+async def test_adapter_timeout_ends_the_whole_check_without_another_request(invocation):
+    # A TimeoutError raised by the adapter itself ends the whole check as a timeout; a timeout result marked retryable is retried once.
     engine, _service, owner, coordinator = invocation
 
     class TimingOutClient(_Client):
@@ -574,7 +550,10 @@ async def test_adapter_timeout_ends_the_whole_check_before_the_documents_request
             user_prompt="Compare columns.",
             trusted_message_indexes=frozenset(),
         )
-    assert [request.documents for request in client.requests] == [()]
+    # One call carries the prompt with the document; the raised error ends the check with no retry.
+    assert [(request.user_prompt, request.documents) for request in client.requests] == [
+        ("Compare columns.", ('{"content":"Graph evidence","role":"tool"}',))
+    ]
     with engine.connect() as connection:
         rows = connection.execute(select(chat_messages_table)).all()
     check = rows[0].tool_calls[0]["check"]
