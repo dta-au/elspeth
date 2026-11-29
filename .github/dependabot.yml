@@ -1,4 +1,8 @@
 version: 2
+# Every entry sets rebase-strategy "disabled". Dependabot otherwise rebases an
+# open update pull request whenever it conflicts with main, and each rebase
+# starts a full CI run on the shared self-hosted runners. To refresh one pull
+# request, comment "@dependabot rebase" on it.
 updates:
   - package-ecosystem: "uv"
     directory: "/"
@@ -7,6 +11,7 @@ updates:
       day: "monday"
       time: "09:00"
       timezone: "Australia/Canberra"
+    rebase-strategy: "disabled"
     labels:
       - "dependencies"
       - "python"
@@ -22,6 +27,7 @@ updates:
       day: "monday"
       time: "09:15"
       timezone: "Australia/Canberra"
+    rebase-strategy: "disabled"
     labels:
       - "dependencies"
       - "python"
@@ -38,6 +44,7 @@ updates:
       day: "monday"
       time: "09:30"
       timezone: "Australia/Canberra"
+    rebase-strategy: "disabled"
     labels:
       - "dependencies"
       - "javascript"
@@ -53,6 +60,7 @@ updates:
       day: "monday"
       time: "10:00"
       timezone: "Australia/Canberra"
+    rebase-strategy: "disabled"
     labels:
       - "dependencies"
       - "frontend"
@@ -68,6 +76,7 @@ updates:
       day: "monday"
       time: "10:30"
       timezone: "Australia/Canberra"
+    rebase-strategy: "disabled"
     labels:
       - "dependencies"
       - "ci"
@@ -83,6 +92,7 @@ updates:
       day: "monday"
       time: "11:00"
       timezone: "Australia/Canberra"
+    rebase-strategy: "disabled"
     labels:
       - "dependencies"
       - "docker"
@@ -94,6 +104,7 @@ updates:
       day: "monday"
       time: "11:15"
       timezone: "Australia/Canberra"
+    rebase-strategy: "disabled"
     labels:
       - "dependencies"
       - "docker"
