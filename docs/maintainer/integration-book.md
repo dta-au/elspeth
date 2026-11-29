@@ -829,18 +829,21 @@ the integrator's order rules [I] unless marked [M].
   logs. Each session prunes only its own `~/.pt/<session>/` folder. Why: unpruned
   basetemps filled the root disk to zero bytes and failed three sessions'
   runs.
-- [M 2026-11-30] Move every retired integration lane off the SSD to the
-  SATA bulk disk: its lane folder under `.claude/lanes/`, any of its
-  worktrees that are kept, and its `~/.pt/<session>/` temp. A lane is retired
-  when its release has landed or the lead integrator closes it. The custody
-  holder names the target directory and does the move as part of the
-  end-of-release cleanup. Decide what to delete under the cleanup rules in
-  section 8 first; whatever is kept is moved, not left on the SSD. Move a
-  kept worktree with `git worktree move`, so git's registration follows it,
-  and check `git worktree list` afterwards. Why: the SSD also holds the CI
-  runners' working space. On 2026-11-30 it ran out of space during a release
-  CI and failed the running jobs; retired lane folders and worktrees held a
-  large share of it.
+- [M 2026-11-30] Nothing retired stays on the SSD. At the end-of-release
+  cleanup the custody holder deletes each retired integration lane: its lane
+  folder under `.claude/lanes/`, its worktrees and its `~/.pt/<session>/`
+  temp. A lane is retired when its release has landed or the lead integrator
+  closes it. Delete means delete: look at each item; proofs, probes, test
+  evidence and landed content go, with no bundles or archives. The deletion
+  rules in section 8 apply.
+- [M 2026-11-30] Keep only unlanded product code, or an item that a named
+  pending decision depends on, and move what is kept off the SSD to the SATA
+  bulk disk; the custody holder names the target directory. Move a kept
+  worktree with `git worktree move`, so git's registration follows it, and
+  check `git worktree list` afterwards.
+- Why: the SSD also holds the CI runners' working space. On 2026-11-30 it ran
+  out of space during a release CI and failed the running jobs; lane folders
+  and worktrees under `.claude/` held about 47 GB of it.
 
 **Runners and waits**
 
@@ -1265,6 +1268,9 @@ and there are no tutorial-special paths. Read them there.
 - [ ] Main's post-merge CI green; tag the release merge; image workflow green.
 - [ ] Hygiene: `scripts/worktree-cleanup.sh`, merged branches, Dependabot;
       list anything dirty or unmerged for the maintainer.
+- [ ] Retired lanes deleted, or their kept items moved to the bulk disk
+      (section 7, Temp and disk); report the space freed with `du` before
+      and after.
 - [ ] Hand over to the next integrator; declare done to all peers.
 
 **Taking over as integrator**
