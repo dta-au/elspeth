@@ -50,7 +50,7 @@ from elspeth.core.dag.group_bindings import CloserKind, GroupBinding, GroupBindi
 from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.core.landscape.scheduler_repository import GroupLoss, token_from_journal_item
-from elspeth.engine.work_items import WorkItem, WorkItemFactory, resolve_merged_branch_barrier
+from elspeth.engine.work_items import WorkItem, WorkItemFactory
 
 if TYPE_CHECKING:
     from elspeth.contracts import (
@@ -292,8 +292,7 @@ class BarrierIntakeCoordinator:
         route_collector_release: Callable[..., CollectorRelease] | None = None,
         merged_continuation_cursor: Callable[
             [TokenInfo, CoalesceName], tuple[CoalesceName | None, RowUnionName | None, CollectorName | None]
-        ]
-        | None = None,
+        ],
     ) -> None:
         self._run_id = run_id
         self._scheduler = scheduler
@@ -1137,28 +1136,10 @@ class BarrierIntakeCoordinator:
                 kind=BarrierIntakeDispositionKind.PENDING_SINK,
                 results=(replace(terminal_result, scheduler_pending_sink=True),),
             )
-        # A nested branch's release still carries an OUTER fork frame (this
-        # coalesce's own frame is popped) — resolve the continuation's
-        # barrier context FRESH from that branch identity, never reuse
-        # coalesce_name (the barrier it was just released from): see
-        # resolve_merged_branch_barrier's docstring (elspeth-0bd2cde19a / E1b).
-        continuation_collector_name: CollectorName | None = None
-        if self._merged_continuation_cursor is not None:
-            # The processor's cursor derivation covers the scope case too: a
-            # coalesce INSIDE a scope releases the scope's member, whose
-            # continuation must hold at the collector (the collector cursor
-            # replaces the coalesce cursor; see
-            # RowProcessor._merged_continuation_cursor).
-            continuation_coalesce_name, continuation_row_union_name, continuation_collector_name = self._merged_continuation_cursor(
-                outcome.merged_token, coalesce_name
-            )
-        else:
-            continuation_coalesce_name, continuation_row_union_name = resolve_merged_branch_barrier(
-                outcome.merged_token.branch_name,
-                completed_coalesce_name=coalesce_name,
-                branch_to_coalesce=self._branch_to_coalesce,
-                branch_to_row_union=self._branch_to_row_union,
-            )
+        # Every merge entry point uses the processor's nearest-barrier resolver.
+        continuation_coalesce_name, continuation_row_union_name, continuation_collector_name = self._merged_continuation_cursor(
+            outcome.merged_token, coalesce_name
+        )
         merged_item = self._work_items.create(
             token=outcome.merged_token,
             current_node_id=coalesce_node_id,
@@ -1787,7 +1768,10 @@ class BarrierRecoveryCoordinator:
             # frame — the same two-authority check the live intake applies.
             is_collector_row = item.collector_name is not None and item.collector_name in collector_names
             if is_collector_row:
-                frame = item.lineage_path[-1] if item.lineage_path else None
+                if self._collector_executor is None:
+                    raise OrchestrationInvariantError("Collector journal restore requires a collector executor")
+                own = innermost_own_frame(item.lineage_path, is_release_group=self._collector_executor.is_release_group)
+                frame = None if own is None else own[1]
                 expected_key = (
                     collector_barrier_key(str(item.collector_name), frame.group_id)
                     if frame is not None and frame.kind is FrameKind.EXPAND

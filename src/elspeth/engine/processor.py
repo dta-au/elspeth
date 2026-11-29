@@ -90,7 +90,7 @@ from elspeth.engine.token_traversal import (
 from elspeth.engine.token_traversal import (
     _TransformTerminal as _TransformTerminal,  # re-export
 )
-from elspeth.engine.work_items import WorkItem, WorkItemFactory, resolve_merged_branch_barrier
+from elspeth.engine.work_items import WorkItem, WorkItemFactory
 
 if TYPE_CHECKING:
     from elspeth.contracts import (
@@ -4885,31 +4885,19 @@ class RowProcessor:
         )
 
     def _released_collector_cursor(self, token: TokenInfo) -> tuple[CoalesceName | None, RowUnionName | None, CollectorName | None]:
-        """Barrier cursor for a token a collector just released (spec §7 rules 2/5).
+        """Nearest remaining bound barrier for collector and coalesce releases.
 
-        ``collect_tokens`` popped the closed group's EXPAND frame and minted
-        the release with its OWN release-group EXPAND frame INNERMOST
-        (META-37: ``(EXPAND, release_group_id, own token_id)``,
-        data_flow ``collect_tokens``) — so the innermost frame is never the
-        enclosing region, and reading ``lineage_path[-1]`` alone left a
-        release inside a fork with no cursor at all (it then terminal-
-        defaulted past the coalesce to a nonexistent sink). Walk OUTWARD
-        past inert/unbound frames — the ``_first_bound_frame`` discipline —
-        to the first frame that names an enclosing barrier: a FORK frame
-        resolves through the branch maps
-        (``resolve_merged_branch_barrier``'s nested arm; a branch feeding
-        neither map has no barrier and the walk continues), an EXPAND frame
-        through the binding registry with the META-9.1 re-derivation (a
-        collector-in-collector nest). The release-group frame itself
-        resolves INERT structurally, not heuristically: its
-        ``group_records.opener_token_id`` is the representative MEMBER,
-        which holds no node_state at any declared opener node
-        (``collect_tokens`` never calls ``register_expand_group``), so the
-        re-derivation classifies it undeclared and the walk moves outward.
-        A release with no remaining bound frame carries no cursor — an
-        ordinary consumer or a sink awaits it.
+        Select each candidate through the own-frame walk, which skips written
+        collector release groups. A candidate with no bound closer is inert
+        for routing, so continue with its enclosing path. Unknown expansion
+        bindings are re-derived from durable opener state before advancing.
         """
-        for frame in reversed(token.lineage_path):
+        remaining = token.lineage_path
+        while (
+            own := innermost_own_frame(remaining, is_release_group=lambda gid: self._token_manager.is_release_group(self._run_id, gid))
+        ) is not None:
+            index, frame = own
+            remaining = remaining[:index]
             if frame.kind is FrameKind.FORK:
                 branch_key = BranchName(frame.member_key)
                 if branch_key in self._branch_to_coalesce:
@@ -4926,19 +4914,18 @@ class RowProcessor:
         return None, None, None
 
     def _enclosing_collector_cursor(self, token: TokenInfo) -> CollectorName | None:
-        """The collector cursor a token owes its ENCLOSING scope, if its
-        innermost frame is a bound EXPAND frame (spec §7 rules 2/5).
+        """The collector cursor a token owes its enclosing scope, if its
+        own frame below release provenance is a bound EXPAND frame.
 
         Resolved through the registry with the META-9.1 re-derivation, so a
         release on a worker that never ran the opener still finds the
-        binding. None when the innermost frame is not EXPAND, or the
+        binding. None when the own frame is not EXPAND, or the
         expansion is undeclared (inert).
         """
-        if not token.lineage_path:
+        own = innermost_own_frame(token.lineage_path, is_release_group=lambda gid: self._token_manager.is_release_group(self._run_id, gid))
+        if own is None or own[1].kind is not FrameKind.EXPAND:
             return None
-        frame = token.lineage_path[-1]
-        if frame.kind is not FrameKind.EXPAND:
-            return None
+        frame = own[1]
         binding = self._group_bindings.binding_for(frame)
         if binding is None:
             binding = self._rederive_expand_binding(frame)
@@ -4953,28 +4940,15 @@ class RowProcessor:
     ) -> tuple[CoalesceName | None, RowUnionName | None, CollectorName | None]:
         """Barrier cursor for a coalesce merge's released continuation.
 
-        ``resolve_merged_branch_barrier`` covers the flat case (the completed
-        name, load-bearing for a terminal coalesce's sink resolution) and the
-        nested-fork case (the enclosing branch's own barrier). A coalesce
-        INSIDE A SCOPE is the third shape: the merged token's remaining
-        innermost frame is the scope's bound EXPAND frame, so the
-        continuation is that group's member and must hold at the collector —
-        the collector cursor REPLACES the completed coalesce name (such a
-        coalesce is never terminal: its output has to reach the collector,
-        so the flat name is not load-bearing there). One cursor per item
-        (``WorkItem``'s one-barrier rule).
+        Resolve the nearest remaining bound frame before applying the flat
+        terminal-coalesce fallback. An enclosing scope's collector takes
+        precedence over a more distant fork's closer. An unbound fork with
+        no remaining closer continues through its ordinary consumer.
         """
-        coalesce_name, row_union_name = resolve_merged_branch_barrier(
-            merged_token.branch_name,
-            completed_coalesce_name=completed_coalesce_name,
-            branch_to_coalesce=self._branch_to_coalesce,
-            branch_to_row_union=self._branch_to_row_union,
-        )
-        if merged_token.branch_name is None:
-            enclosing = self._enclosing_collector_cursor(merged_token)
-            if enclosing is not None:
-                return None, None, enclosing
-        return coalesce_name, row_union_name, None
+        cursor = self._released_collector_cursor(merged_token)
+        if cursor != (None, None, None):
+            return cursor
+        return (completed_coalesce_name if merged_token.branch_name is None else None), None, None
 
     def route_collector_release(
         self,
@@ -5435,7 +5409,10 @@ class RowProcessor:
             # compound address pairs the cursor's collector with the member's
             # own EXPAND group — a single collector spans many concurrent
             # groups, so the bare name is not an address.
-            frame = item.token.lineage_path[-1] if item.token.lineage_path else None
+            own = innermost_own_frame(
+                item.token.lineage_path, is_release_group=lambda gid: self._token_manager.is_release_group(self._run_id, gid)
+            )
+            frame = None if own is None else own[1]
             if frame is None or frame.kind is not FrameKind.EXPAND:
                 raise OrchestrationInvariantError(
                     f"Work item for token {item.token.token_id!r} carries collector cursor {item.collector_name!r} "

@@ -381,6 +381,7 @@ def _make_coordinator(
         resume_checkpoint_id=None,
         flush_batch=_flush_batch,
         complete_coalesce_fire=_complete_coalesce_fire,
+        merged_continuation_cursor=lambda token, name: (name if token.branch_name is None else None, None, None),
         terminal_coalesce_row_result=_terminal_coalesce_row_result,
         emit_token_completed=lambda token, *, outcome, path, sink_name=None: None,
         settle_failed_coalesce_group=_settle_failed_coalesce_group,

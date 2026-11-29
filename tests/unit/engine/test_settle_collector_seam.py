@@ -302,6 +302,7 @@ def _coordinator(
         resume_checkpoint_id=resume_checkpoint_id,
         flush_batch=lambda node_id, transform, ctx, trigger_type: ((), []),
         complete_coalesce_fire=lambda **kwargs: None,
+        merged_continuation_cursor=lambda token, name: (_ for _ in ()).throw(AssertionError("not reached")),
         terminal_coalesce_row_result=lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("not reached")),
         emit_token_completed=recorder.emit_token_completed,
         settle_failed_coalesce_group=lambda consumed_tokens, **kwargs: [],

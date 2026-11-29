@@ -9,7 +9,7 @@ Task 6/7 suite seeds ``collector_name`` through fixtures; these do not).
 from __future__ import annotations
 
 from typing import Any, cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -397,13 +397,17 @@ class TestReleaseCursorDerivation:
             )
         )
         registry.register_expand_group("g-outer", opener_name="outer_explode")
-        return _make_processor(
+        processor = _make_processor(
             factory,
             branch_to_coalesce={BranchName("path_a"): CoalesceName("merge")},
             branch_to_row_union={BranchName("path_u"): RowUnionName("union")},
             coalesce_node_ids={CoalesceName("merge"): NodeID("coalesce::merge")},
             group_bindings=registry,
         )
+        # Dispatch-only frames model ordinary groups; durable release fixtures
+        # below keep the real predicate and mint their groups through the writer.
+        processor._token_manager.is_release_group = Mock(return_value=False)
+        return processor
 
     def test_no_remaining_frame_carries_no_cursor(self) -> None:
         token = make_token_info(data={})
@@ -635,7 +639,7 @@ class TestNestedReleaseCursor:
         union_node = NodeID("row_union::variants")
         after_merge = NodeID("after-merge")
         after_union = NodeID("after-union")
-        return _make_processor(
+        processor = _make_processor(
             factory,
             coalesce_node_ids={CoalesceName("merge"): merge_node},
             row_union_node_ids={RowUnionName("variants"): union_node},
@@ -651,6 +655,8 @@ class TestNestedReleaseCursor:
             },
             group_bindings=registry,
         )
+        processor._token_manager.is_release_group = Mock(return_value=False)
+        return processor
 
     def test_merged_continuation_cursor_three_shapes(self) -> None:
         _db, factory = _make_factory()
