@@ -61,6 +61,7 @@ from elspeth.plugins.transforms.llm.model_catalog import (
 )
 from elspeth.web.application_finalizers import ApplicationFinalizerOwner
 from elspeth.web.async_workers import (
+    WORKER_ADMISSION_REFUSED,
     AsyncWorkerAdmissionTimeoutError,
     configure_required_executor_recovery,
     required_generation_unavailable,
@@ -533,7 +534,7 @@ async def _periodic_orphan_cleanup(
                     create_tables=create_tables,
                 )
             consecutive_failures = 0
-        except Exception as cleanup_exc:
+        except (OperationalError, WORKER_ADMISSION_REFUSED, ExceptionGroup) as cleanup_exc:
             if cleanup_exc is archive_cap_original or not is_retryable_recovery_failure(cleanup_exc):
                 raise
             # OperationalError and refused shared-pool admissions are retried
