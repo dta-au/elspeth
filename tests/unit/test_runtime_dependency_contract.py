@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ast
 import base64
 import hashlib
 import importlib.metadata
+import sys
 import tomllib
 from pathlib import Path
 
@@ -86,3 +88,85 @@ def test_each_litellm_extra_excludes_leaking_multidict_versions(extra: str) -> N
     selected = [package for package in locked if package["name"] == "multidict"]
     assert len(selected) == 1
     assert selected[0]["version"] in requirement.specifier
+
+
+# Every third-party module that src/elspeth imports must come from a distribution
+# the project declares (base dependencies or a runtime extra). A module that only
+# arrives through another package's requirements works until that package drops
+# it: newer typer stopped requiring click, and replay failed at import.
+_NON_RUNTIME_EXTRAS = frozenset({"dev", "all"})
+_UNDECLARED_IMPORT_ALLOWLIST: dict[str, str] = {
+    "pydantic_core": "pydantic pins pydantic-core to one exact version; a separate range could only conflict",
+    "ddtrace": "optional Datadog exporter: a TYPE_CHECKING import plus a guarded ImportError with an install hint; no extra",
+}
+
+
+def _normalise(name: str) -> str:
+    return name.replace("_", "-").replace(".", "-").lower()
+
+
+def _declared_runtime_distributions() -> frozenset[str]:
+    project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())["project"]
+    requirements = list(project["dependencies"])
+    for extra, items in project["optional-dependencies"].items():
+        if extra not in _NON_RUNTIME_EXTRAS:
+            requirements.extend(items)
+    return frozenset(_normalise(Requirement(item).name) for item in requirements)
+
+
+def _first_party_module_stems() -> frozenset[str]:
+    package = REPO_ROOT / "src" / "elspeth"
+    return frozenset(path.stem for path in package.rglob("*.py")) | frozenset(path.name for path in package.rglob("*") if path.is_dir())
+
+
+def _src_top_level_imports() -> dict[str, str]:
+    """Top-level module -> first import site, over every import statement in src/elspeth.
+
+    Nested, function-local and TYPE_CHECKING imports all count: click was only
+    ever imported inside functions.
+    """
+    sites: dict[str, str] = {}
+    for path in sorted((REPO_ROOT / "src" / "elspeth").rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(), str(path))):
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module is not None:
+                modules = [node.module]
+            else:
+                continue
+            for module in modules:
+                top = module.partition(".")[0]
+                if top in sys.stdlib_module_names or top in {"elspeth", "__future__"}:
+                    continue
+                sites.setdefault(top, f"{path.relative_to(REPO_ROOT)}:{node.lineno}")
+    return sites
+
+
+def _undeclared_imports() -> dict[str, str]:
+    declared = _declared_runtime_distributions()
+    distributions = importlib.metadata.packages_distributions()
+    first_party = _first_party_module_stems()
+    undeclared: dict[str, str] = {}
+    for module, site in _src_top_level_imports().items():
+        owners = {_normalise(name) for name in distributions.get(module, ())}
+        if not owners:
+            # Not installed under any distribution. A script-mode import of one
+            # of our own modules (sys.path fallback) is first party; anything
+            # else is an import nobody declared, so it fails closed.
+            if module in first_party:
+                continue
+            undeclared[module] = f"{site} (no installed distribution provides it)"
+        elif not owners & declared:
+            undeclared[module] = f"{site} (provided by {sorted(owners)}, none declared)"
+    return undeclared
+
+
+def test_every_src_third_party_import_is_a_declared_dependency() -> None:
+    unexpected = {module: site for module, site in _undeclared_imports().items() if module not in _UNDECLARED_IMPORT_ALLOWLIST}
+    assert not unexpected, f"src/elspeth imports modules no declared dependency provides: {unexpected}"
+
+
+def test_undeclared_import_allowlist_has_no_stale_entries() -> None:
+    undeclared = _undeclared_imports()
+    stale = sorted(module for module in _UNDECLARED_IMPORT_ALLOWLIST if module not in undeclared)
+    assert not stale, f"allow-listed modules are no longer imported or are now declared; remove them: {stale}"
