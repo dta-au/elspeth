@@ -702,6 +702,16 @@ class RunRecoveryCoordinator:
             return await self._execution.recover_run(run, lease, resume_existing=observation.status is not None)
 
         async def settle(refused: ExecutionEnvelopeRefused) -> bool:
+            # True means the settlement took this refusal, not that the run is
+            # now settled. ``_settle_recovery`` also returns after writing
+            # nothing when it defers: the rebind is refused (the fence was
+            # lost), the abandon is refused (a competing leader took the seat,
+            # or the run ended after observation), or the re-observed run is
+            # not one it settles (for example FAILED by its owner). A user
+            # cancel that supersedes it ends the run instead. In each case the
+            # next pass observes a changed run, so recording recovery-required
+            # here would claim a mismatch for a run whose state is now another
+            # actor's. The pre-fix drift step deferred the same way.
             settlement = select_recovery_settlement(
                 sources_complete=observation.sources_complete,
                 cause=refused.reason,
@@ -1006,9 +1016,14 @@ class RunRecoveryCoordinator:
                 await self._settle_recovery(run, observation, lease, settlement)
                 return
             # The drift verdict is the envelope refusal at ``recover_run``'s own
-            # restore sites, so a run reaches it only after every check base
-            # makes before a restore, admission included, in both governance
-            # modes. A run refused there takes base's route unchanged.
+            # restore sites, so a run reaches it only after the checks base
+            # makes before that restore, in base's order. Governance off: the
+            # lease fence, a durable cancel, the admission assessment, then the
+            # archived/owner check. Governance on: the lease fence, a durable
+            # cancel and the archived/owner check; base restores before it
+            # assesses admission in that mode, so the verdict precedes
+            # admission there. A run refused by any of these checks takes
+            # base's route unchanged.
             transferred = await self._reconcile_or_transfer(
                 run,
                 observation,

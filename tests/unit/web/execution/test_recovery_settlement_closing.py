@@ -861,34 +861,6 @@ async def test_interrupted_complete_run_takes_base_reconcile_without_drift_check
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "restore_error",
-    [
-        pytest.param(RuntimeError("Authenticated user_id is required for web plugin policy run recovery."), id="defect"),
-        pytest.param(OSError("package file unreadable"), id="storage"),
-        pytest.param(SQLAlchemyError("identity database unavailable"), id="database"),
-    ],
-)
-async def test_queued_run_restore_error_propagates_as_base(
-    world_factory, monkeypatch: pytest.MonkeyPatch, restore_error: Exception
-) -> None:
-    """The envelope is restored only inside ``recover_run``, so a restore error is base's: it propagates and nothing settles."""
-    world = await world_factory(status="pending", finalize_fails=False)
-    _admitted_input(world, monkeypatch)
-    world.execution.recover_run = AsyncMock(spec=ExecutionServiceImpl.recover_run, side_effect=restore_error)
-    settle = AsyncMock(spec=world.coordinator._settle_recovery, side_effect=AssertionError("no settlement without an envelope refusal"))
-    monkeypatch.setattr(world.coordinator, "_settle_recovery", settle)
-
-    with pytest.raises(type(restore_error)):
-        await _recover_once(world, monkeypatch, RecoveryObservation(None, False, None))
-
-    row = world.row()
-    assert (row.status, row.error, row.cancellation_source) == ("pending", None, None)
-    world.execution.recover_run.assert_awaited_once()
-    settle.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_materialized", [False, True], ids=["still-running", "cancel-materialized"])
 async def test_user_cancel_on_an_active_run_replays_usage_then_closes(
     world_factory, monkeypatch: pytest.MonkeyPatch, cancel_materialized: bool

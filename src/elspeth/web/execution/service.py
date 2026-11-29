@@ -3251,6 +3251,8 @@ class ExecutionServiceImpl:
         from elspeth.web.coordination.contracts import RecoveryRequiredReason, StartPermitState
 
         async def refuse(error: ExecutionEnvelopeRefused) -> None:
+            # True covers a settlement that deferred without writing; the
+            # caller (the recovery coordinator) names those cases.
             if settle_envelope_refusal is not None and await settle_envelope_refusal(error):
                 return
             await self._record_recovery_refusal(run.id, session_operation_lease, error)

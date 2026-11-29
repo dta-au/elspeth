@@ -433,14 +433,31 @@ async def test_recovery_acquisition_propagates_missing_fence_integrity_failure(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route", ["admission-refused", "admitted-drift", "mid-read"])
+@pytest.mark.parametrize(
+    "route",
+    [
+        # Discriminators: a restore ahead of ``recover_run``'s checks changes ``order``.
+        "admission-refused",
+        "admitted-drift",
+        "admitted-no-settlement",
+        "restore-error",
+        # Pins, not discriminators: the same before and after the restore moved
+        # into ``recover_run``. Governance on restores before admission (base's
+        # order), through the first refusal handler; mid-read never restores.
+        "governance-on-drift",
+        "mid-read",
+    ],
+)
 async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, tmp_path, execution_fixture: ExecutionTestCustody, route):
     """The real ``recover_run`` is the only envelope restore a recovered run reaches.
 
-    Trained-operator mode with governance off: an admission refusal (such as a
+    Trained-operator mode. Governance off: an admission refusal (such as a
     disabled owner) is settled before any restore; an admitted run's envelope
-    refusal selects the drift settlement; a run interrupted mid-read settles
-    with no restore and no admission.
+    refusal selects the drift settlement, or, when it selects none, is recorded
+    as recovery-required; a restore error propagates. Governance on: the
+    refusal at the first restore site selects the drift settlement with no
+    admission. A run interrupted mid-read settles with no restore and no
+    admission.
     """
     import asyncio
     from types import SimpleNamespace
@@ -505,8 +522,15 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
 
     async def restore(*args, **kwargs):
         order.append("restore")
+        if route == "restore-error":
+            raise OSError("package file unreadable")
+        if route == "admitted-no-settlement":
+            # Selects no settlement, so the callback returns False.
+            raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SOURCE_UNAVAILABLE)
         raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED)
 
+    if route == "governance-on-drift":
+        monkeypatch.setattr(execution._settings, "workflow_governance", "on")
     execution_sessions.assess_run_start_admission.side_effect = assess
     execution_sessions.get_session.return_value = SimpleNamespace(archived_at=None, user_id="owner", auth_provider_type="local")
     monkeypatch.setattr(execution, "_restore_admitted_run", AsyncMock(spec=execution._restore_admitted_run, side_effect=restore))
@@ -536,26 +560,43 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
     settle = AsyncMock(spec=coordinator._settle_recovery)
     monkeypatch.setattr(coordinator, "_settle_recovery", settle)
     try:
-        await coordinator.recover()
+        if route == "restore-error":
+            with pytest.raises(OSError, match="package file unreadable"):
+                await coordinator.recover()
+        else:
+            await coordinator.recover()
 
         assert len(acquired) == 1
         lease = acquired[0]
         assert lease.closed
         assert executor.submit_calls == []
-        recovery_required.assert_not_awaited()
         if route == "admission-refused":
             assert order == ["admission"]
             admission_refusal.assert_awaited_once_with(run.id, lease)
-            settle.assert_not_awaited()
-        elif route == "admitted-drift":
-            assert order == ["admission", "restore"]
+        else:
             admission_refusal.assert_not_awaited()
+        if route == "admitted-no-settlement":
+            recovery_required.assert_awaited_once()
+            recorded_run_id, recorded_lease, recorded = recovery_required.await_args.args
+            assert (recorded_run_id, recorded_lease, recorded.reason) == (run.id, lease, EnvelopeRecoveryReason.SOURCE_UNAVAILABLE)
+        else:
+            recovery_required.assert_not_awaited()
+        if route in {"admitted-drift", "governance-on-drift"}:
             settle.assert_awaited_once()
             assert settle.await_args.args[3] is BUILD_CHANGED_IMPLEMENTATION
-        else:
-            assert order == []
-            admission_refusal.assert_not_awaited()
+        elif route == "mid-read":
             settle.assert_awaited_once()
             assert settle.await_args.args[3] is MID_READ
+        else:
+            settle.assert_not_awaited()
+        expected_order = {
+            "admission-refused": ["admission"],
+            "admitted-drift": ["admission", "restore"],
+            "admitted-no-settlement": ["admission", "restore"],
+            "restore-error": ["admission", "restore"],
+            "governance-on-drift": ["restore"],
+            "mid-read": [],
+        }
+        assert order == expected_order[route]
     finally:
         engine.dispose()
