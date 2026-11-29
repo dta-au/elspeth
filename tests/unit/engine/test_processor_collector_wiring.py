@@ -668,6 +668,21 @@ class TestNestedReleaseCursor:
         assert processor._merged_continuation_cursor(flat, CoalesceName("inner")) == (CoalesceName("inner"), None, None)
         assert processor._merged_continuation_cursor(nested_fork, CoalesceName("inner")) == (CoalesceName("merge"), None, None)
 
+    @pytest.mark.parametrize(
+        ("branch", "expected"),
+        [
+            ("path_u", (None, RowUnionName("variants"), None)),
+            ("consumer_path", (None, None, None)),
+        ],
+        ids=["enclosing-branch-feeds-a-union", "enclosing-branch-feeds-a-consumer"],
+    )
+    def test_merged_continuation_cursor_follows_the_enclosing_fork_branch(self, branch: str, expected: tuple[Any, Any, Any]) -> None:
+        """An enclosing fork branch names its own closer, or none: never the completed coalesce."""
+        _db, factory = _make_factory()
+        processor = self._processor(factory)
+        nested = make_token_info(data={}, lineage_path=(LineageFrame(kind=FrameKind.FORK, group_id="fg", member_key=branch),))
+        assert processor._merged_continuation_cursor(nested, CoalesceName("inner")) == expected
+
     def test_row_union_release_inside_a_scope_carries_the_collector_cursor(self) -> None:
         _db, factory = _make_factory()
         processor = self._processor(factory)

@@ -216,7 +216,6 @@ def _make_collector_coordinator(
         clock=MockClock(start=100.0),
         aggregation_settings={_AGG_NODE: object()},
         coalesce_node_ids={},
-        branch_to_coalesce={},
         coordination_token=leader_coordination_token(setup.factory, setup.run_id),
         scheduler_lease_owner="leader-1",
         live_barrier_holds={},

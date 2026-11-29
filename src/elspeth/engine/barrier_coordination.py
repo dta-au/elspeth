@@ -44,7 +44,7 @@ from elspeth.contracts.freeze import deep_freeze
 from elspeth.contracts.identity import LineageFrame, innermost_own_frame, path_fork_group_id
 from elspeth.contracts.results import FailureInfo, failed_barrier_group_results
 from elspeth.contracts.scheduler import BatchMembershipSpec, BufferedOutcomeSpec, GroupLossSpec, TokenWorkItem
-from elspeth.contracts.types import BranchName, CoalesceName, CollectorName, NodeID, RowUnionName
+from elspeth.contracts.types import CoalesceName, CollectorName, NodeID, RowUnionName
 from elspeth.core.config import GateSettings
 from elspeth.core.dag.group_bindings import CloserKind, GroupBinding, GroupBindingRegistry
 from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
@@ -268,7 +268,6 @@ class BarrierIntakeCoordinator:
         clock: Clock,
         aggregation_settings: Mapping[NodeID, AggregationSettings],
         coalesce_node_ids: Mapping[CoalesceName, NodeID],
-        branch_to_coalesce: Mapping[BranchName, CoalesceName],
         coordination_token: CoordinationToken | None,
         scheduler_lease_owner: str,
         live_barrier_holds: dict[str, _LiveBarrierHold],
@@ -282,7 +281,6 @@ class BarrierIntakeCoordinator:
         take_pending_group_losses: Callable[[], tuple[GroupLossSpec, ...]],
         row_union_executor: RowUnionExecutor | None = None,
         row_union_node_ids: Mapping[RowUnionName, NodeID] | None = None,
-        branch_to_row_union: Mapping[BranchName, RowUnionName] | None = None,
         complete_row_union_fire: Callable[..., None] | None = None,
         released_row_union_items: Callable[..., tuple[WorkItem, ...]] | None = None,
         group_bindings: GroupBindingRegistry | None = None,
@@ -306,7 +304,6 @@ class BarrierIntakeCoordinator:
         self._clock = clock
         self._aggregation_settings = aggregation_settings
         self._coalesce_node_ids = coalesce_node_ids
-        self._branch_to_coalesce = branch_to_coalesce
         self._coordination_token = coordination_token
         self._scheduler_lease_owner = scheduler_lease_owner
         self._live_barrier_holds = live_barrier_holds
@@ -320,7 +317,6 @@ class BarrierIntakeCoordinator:
         self._take_pending_group_losses = take_pending_group_losses
         self._row_union_executor = row_union_executor
         self._row_union_node_ids: Mapping[RowUnionName, NodeID] = row_union_node_ids or {}
-        self._branch_to_row_union: Mapping[BranchName, RowUnionName] = branch_to_row_union or {}
         self._complete_row_union_fire = complete_row_union_fire
         self._released_row_union_items = released_row_union_items
         self._group_bindings: GroupBindingRegistry = group_bindings if group_bindings is not None else GroupBindingRegistry(bindings=())
