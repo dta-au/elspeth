@@ -22,6 +22,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
+from elspeth.contracts.contract_builder import ValidatedRow
 from elspeth.contracts.field_spelling import (
     NORMALIZATION_ALGORITHM_VERSION,
     header_normalization_remedy,
@@ -210,6 +211,12 @@ class FieldResolution:
         object.__setattr__(self, "resolution_mapping", MappingProxyType(dict(self.resolution_mapping)))
         effective_headers = tuple(self.effective_headers) if self.effective_headers else tuple(self.final_headers)
         object.__setattr__(self, "effective_headers", effective_headers)
+
+    def for_validated_row(self, row: ValidatedRow) -> FieldResolution:
+        """Publish only the names checked with the row's schema proposal."""
+        if self.resolution_mapping != row.field_resolution:
+            raise ValueError("Field resolution does not match the validated row")
+        return self
 
 
 def resolve_field_names(

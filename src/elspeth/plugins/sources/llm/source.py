@@ -19,7 +19,7 @@ from elspeth.contracts import CallType, Determinism, PluginSchema, RunMode, Sour
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.contexts import LifecycleContext, SourceContext
-from elspeth.contracts.contract_builder import ContractBuilder
+from elspeth.contracts.contract_builder import ContractBuilder, ContractRowRejected
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.plugin_assistance import PluginAssistance
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, PluginCapability, WebConfigAuthority
@@ -35,6 +35,7 @@ from elspeth.plugins.infrastructure.clients.base import TelemetryEmitCallback
 from elspeth.plugins.infrastructure.clients.llm import LLMClientError, build_llm_call_request
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.telemetry import emit_resource_cleanup_failed, make_warn_telemetry_before_start
+from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.llm.config import (
     SOURCE_PROVIDER_CONFIGS,
     AzureOpenAILLMSourceConfig,
@@ -125,7 +126,7 @@ class LLMSource(BaseSource):
     name = "llm"
     determinism = Determinism.NON_DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:de4aa949d26f8c1e"
+    source_file_hash: str | None = "sha256:ffb8864ae4eee579"
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     capability_tags: tuple[str, ...] = ("llm", "generation", "single-row")
@@ -499,19 +500,21 @@ class LLMSource(BaseSource):
             yield from self._validation_failure(output, safe_validation_error_text(exc, self._schema_class), ctx)
             return
 
-        if self._contract_builder is not None:
-            contract = self._contract_builder.process_first_row(
+        try:
+            admitted = admit_source_row(
                 validated_row,
-                {field_name: field_name for field_name in validated_row},
+                schema_config=self._schema_config,
+                builder=self._contract_builder,
+                contract=self.get_schema_contract(),
+                resolution=None,
+                infer_sparse=False,
             )
-            self.set_schema_contract(contract)
-        contract = self.require_schema_contract()
-        violations = contract.validate(validated_row) if contract.locked else ()
-        if violations:
-            yield from self._validation_failure(validated_row, "; ".join(str(item) for item in violations), ctx)
+        except ContractRowRejected as exc:
+            yield from self._validation_failure(validated_row, str(exc), ctx)
             return
-
-        yield SourceRow.valid(validated_row, contract=contract, source_row_index=0)
+        self._contract_builder = admitted.builder
+        self.set_schema_contract(admitted.contract)
+        yield SourceRow.valid(validated_row, contract=admitted.contract, source_row_index=0)
 
     def _validation_failure(self, row: Mapping[str, Any], error: str, ctx: SourceContext) -> Iterator[SourceRow]:
         self._validation_failure_handled = True

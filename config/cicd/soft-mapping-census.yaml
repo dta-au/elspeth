@@ -58,7 +58,7 @@ files:
   src/elspeth/contracts/contexts.py:
     dict[str, Any]: 9
   src/elspeth/contracts/contract_builder.py:
-    dict[str, Any]: 3
+    dict[str, Any]: 2
   src/elspeth/contracts/contract_propagation.py:
     dict[str, Any]: 2
   src/elspeth/contracts/contract_records.py:
@@ -435,6 +435,8 @@ files:
   src/elspeth/plugins/sinks/text_sink.py:
     Mapping[str, object]: 1
     dict[str, Any]: 3
+  src/elspeth/plugins/sources/_schema_admission.py:
+    dict[str, Any]: 1
   src/elspeth/plugins/sources/aws_s3_source.py:
     Mapping[str, Any]: 1
     Mapping[str, object]: 3

@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from elspeth.contracts import AuditCharacteristic, Determinism, PluginSchema, RunMode, SourceRow
 from elspeth.contracts.contexts import LifecycleContext, RateLimitRegistryProtocol, SourceContext
-from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded
+from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded, ContractRowRejected
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_assistance import PluginAssistance
@@ -20,6 +20,7 @@ from elspeth.plugins.infrastructure.base import BaseSource
 from elspeth.plugins.infrastructure.clients.power_automate import PowerAutomateOperationClient
 from elspeth.plugins.infrastructure.power_automate import PROTOCOL, PowerAutomateSourceConfig, parse_read_response
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
+from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.field_normalization import (
     ExternalHeaderError,
     FieldMappingCollisionError,
@@ -62,7 +63,7 @@ class PowerAutomateSource(BaseSource, CanonicalJSONSourceReadCapability):
     name = "power_automate"
     plugin_version = "1.0.0"
     determinism = Determinism.EXTERNAL_CALL
-    source_file_hash: str | None = "sha256:d3d5582f9968f4f5"
+    source_file_hash: str | None = "sha256:2fd2a8a270c1fdc5"
     config_model = PowerAutomateSourceConfig
     _normalizes_external_names = True
     observed_value_type: ClassVar[str | None] = None
@@ -253,29 +254,23 @@ class PowerAutomateSource(BaseSource, CanonicalJSONSourceReadCapability):
             validated_row = None
         if validated_row is None:
             return self._reject_candidate(candidate, ctx, source_row_index=source_row_index, code="row_schema_invalid")
-        contract = self.get_schema_contract()
-        if contract is not None and contract.locked and contract.validate(validated_row):
-            return self._reject_candidate(candidate, ctx, source_row_index=source_row_index, code="row_contract_invalid")
-        field_limit_exceeded = False
         try:
-            if contract is None:
-                builder = ContractBuilder(
-                    create_contract_from_config(self._schema_config, field_resolution=prospective_resolution.resolution_mapping)
-                )
-                builder.process_first_row(validated_row, prospective_resolution.resolution_mapping)
-                self._contract_builder = builder
-                contract = builder.contract
-            elif self._contract_builder is not None:
-                contract = self._contract_builder.process_sparse_fields(validated_row, prospective_resolution.resolution_mapping)
+            admitted = admit_source_row(
+                validated_row,
+                schema_config=self._schema_config,
+                builder=self._contract_builder,
+                contract=self.get_schema_contract(),
+                resolution=prospective_resolution,
+                infer_sparse=True,
+            )
+        except ContractRowRejected:
+            return self._reject_candidate(candidate, ctx, source_row_index=source_row_index, code="row_contract_invalid")
         except ContractFieldLimitExceeded:
-            field_limit_exceeded = True
-        if field_limit_exceeded:
             return self._reject_candidate(candidate, ctx, source_row_index=source_row_index, code="row_field_limit")
-        if contract is None:
-            raise FrameworkBugError("Power Automate source failed to establish a contract")
-        self._field_resolution = prospective_resolution
-        self.set_schema_contract(contract)
-        return SourceRow.valid(validated_row, contract=contract, source_row_index=source_row_index)
+        self._contract_builder = admitted.builder
+        self._field_resolution = admitted.resolution
+        self.set_schema_contract(admitted.contract)
+        return SourceRow.valid(validated_row, contract=admitted.contract, source_row_index=source_row_index)
 
     def get_field_resolution(self) -> tuple[Mapping[str, str], str | None] | None:
         if self._field_resolution is None:

@@ -22,7 +22,7 @@ from pydantic import Field, JsonValue, ValidationError, field_validator, model_v
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts import Call, CallStatus, CallType, Determinism, PluginSchema, SourceRow
 from elspeth.contracts.contexts import LifecycleContext, LimiterProtocol, SourceContext
-from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded
+from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded, ContractRowRejected
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.events import DataverseLoadStatistics
@@ -49,6 +49,7 @@ from elspeth.plugins.infrastructure.config_base import (
     declared_source_schema_field_names,
 )
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
+from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.field_normalization import (
     ExternalHeaderError,
     FieldResolution,
@@ -303,7 +304,7 @@ class DataverseSource(BaseSource):
     _normalizes_external_names = True
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:0336007dfd949edf"
+    source_file_hash: str | None = "sha256:98bbbae6c0f42b57"
     determinism = Determinism.EXTERNAL_CALL  # Live REST API, not static file read
     config_model = DataverseSourceConfig
 
@@ -760,9 +761,8 @@ class DataverseSource(BaseSource):
         return result, prospective_resolution
 
     def _normalize_row_fields(self, row: dict[str, Any], is_first_row: bool) -> dict[str, Any]:
-        """Normalize and commit field resolution for direct trusted callers."""
-        normalized, prospective_resolution = self._prepare_normalized_row_fields(row, is_first_row)
-        self._field_resolution = prospective_resolution
+        """Preview normalized values without publishing row metadata."""
+        normalized, _ = self._prepare_normalized_row_fields(row, is_first_row)
         return normalized
 
     def _verify_recorded_page_call(
@@ -1061,87 +1061,37 @@ class DataverseSource(BaseSource):
                             )
                         continue
 
-                    # Lock contract on first valid row (FLEXIBLE/OBSERVED)
-                    if not self._first_valid_row_processed and self._contract_builder is not None:
-                        resolution_map: Mapping[str, str]
-                        resolution_map = prospective_resolution.resolution_mapping
-
-                        try:
-                            self._contract_builder.process_first_row(validated_row, resolution_map)
-                        except ContractFieldLimitExceeded as e:
-                            ctx.record_validation_error(
+                    try:
+                        admitted = admit_source_row(
+                            validated_row,
+                            schema_config=self._schema_config,
+                            builder=self._contract_builder,
+                            contract=self.get_schema_contract(),
+                            resolution=prospective_resolution,
+                            infer_sparse=True,
+                        )
+                    except (ContractFieldLimitExceeded, ContractRowRejected) as e:
+                        ctx.record_validation_error(
+                            row=validated_row,
+                            error=str(e),
+                            schema_mode=self._schema_config.mode,
+                            destination=self._on_validation_failure,
+                        )
+                        self._quarantine_count += 1
+                        if self._on_validation_failure != "discard":
+                            yield SourceRow.quarantined(
                                 row=validated_row,
                                 error=str(e),
-                                schema_mode=self._schema_config.mode,
                                 destination=self._on_validation_failure,
+                                source_row_index=current_source_row_index,
                             )
-                            self._quarantine_count += 1
-                            if self._on_validation_failure != "discard":
-                                yield SourceRow.quarantined(
-                                    row=validated_row,
-                                    error=str(e),
-                                    destination=self._on_validation_failure,
-                                    source_row_index=current_source_row_index,
-                                )
-                            continue
-                        self.set_schema_contract(self._contract_builder.contract)
-                        self._first_valid_row_processed = True
-
-                    # Validate against locked contract to catch type drift on
-                    # inferred fields. Pydantic extra="allow" accepts any type
-                    # for extras — the contract enforces inferred types here.
-                    contract = self._contract_builder.contract if self._contract_builder is not None else self.require_schema_contract()
-                    if self._contract_builder is not None and contract.mode in ("OBSERVED", "FLEXIBLE"):
-                        # Dataverse rows can be sparse across pages/FetchXML
-                        # result sets. If a later row emits a new attribute,
-                        # its SourceRow contract must carry the audit/header
-                        # metadata before validation and yield.
-                        try:
-                            contract = self._contract_builder.process_sparse_fields(
-                                validated_row,
-                                prospective_resolution.resolution_mapping,
-                            )
-                        except ContractFieldLimitExceeded as e:
-                            ctx.record_validation_error(
-                                row=validated_row,
-                                error=str(e),
-                                schema_mode=self._schema_config.mode,
-                                destination=self._on_validation_failure,
-                            )
-                            self._quarantine_count += 1
-                            if self._on_validation_failure != "discard":
-                                yield SourceRow.quarantined(
-                                    row=validated_row,
-                                    error=str(e),
-                                    destination=self._on_validation_failure,
-                                    source_row_index=current_source_row_index,
-                                )
-                            continue
-                        self.set_schema_contract(contract)
-
-                    self._field_resolution = prospective_resolution
-                    if contract.locked:
-                        violations = contract.validate(validated_row)
-                        if violations:
-                            error_msg = "; ".join(str(v) for v in violations)
-                            ctx.record_validation_error(
-                                row=validated_row,
-                                error=error_msg,
-                                schema_mode=self._schema_config.mode,
-                                destination=self._on_validation_failure,
-                            )
-                            self._quarantine_count += 1
-                            if self._on_validation_failure != "discard":
-                                yield SourceRow.quarantined(
-                                    row=validated_row,
-                                    error=error_msg,
-                                    destination=self._on_validation_failure,
-                                    source_row_index=current_source_row_index,
-                                )
-                            continue
-
+                        continue
+                    self._contract_builder = admitted.builder
+                    self.set_schema_contract(admitted.contract)
+                    self._field_resolution = admitted.resolution
+                    self._first_valid_row_processed = True
                     self._rows_yielded += 1
-                    yield SourceRow.valid(validated_row, contract=contract, source_row_index=current_source_row_index)
+                    yield SourceRow.valid(validated_row, contract=admitted.contract, source_row_index=current_source_row_index)
 
         except DataverseClientError as e:
             self._record_page_call(

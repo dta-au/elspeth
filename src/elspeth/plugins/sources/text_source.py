@@ -18,7 +18,7 @@ from pydantic import Field, ValidationError, field_validator
 
 from elspeth.contracts import Determinism, PluginSchema, SourceRow
 from elspeth.contracts.contexts import SourceContext
-from elspeth.contracts.contract_builder import ContractBuilder
+from elspeth.contracts.contract_builder import ContractBuilder, ContractRowRejected
 from elspeth.contracts.emitted_option import EmittedToOutput
 from elspeth.contracts.plugin_assistance import PluginAssistance
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
@@ -33,6 +33,7 @@ from elspeth.plugins.infrastructure.text_decoding import (
     escaped_line_to_bytes,
     line_byte_codec,
 )
+from elspeth.plugins.sources._schema_admission import admit_source_row
 
 
 class TextSourceConfig(SourceDataConfig):
@@ -62,7 +63,7 @@ class TextSource(BaseSource):
     name = "text"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:8e0ba35f39bd4546"
+    source_file_hash: str | None = "sha256:d58da3e80c5f09e3"
     config_model = TextSourceConfig
     _on_validation_failure: str
 
@@ -243,37 +244,22 @@ class TextSource(BaseSource):
             validated = self._schema_class.model_validate(row)
             validated_row = validated.to_row()
 
-            if self._contract_builder is not None and not self._first_valid_row_processed:
-                field_resolution = {self._column: self._column}
-                self._contract_builder.process_first_row(validated_row, field_resolution)
-                self.set_schema_contract(self._contract_builder.contract)
-                self._first_valid_row_processed = True
-
-            contract = self.require_schema_contract()
-            if contract.locked:
-                violations = contract.validate(validated_row)
-                if violations:
-                    error_msg = "; ".join(str(v) for v in violations)
-                    ctx.record_validation_error(
-                        row=validated_row,
-                        error=error_msg,
-                        schema_mode=self._schema_config.mode,
-                        destination=self._on_validation_failure,
-                    )
-                    if self._on_validation_failure != "discard":
-                        yield SourceRow.quarantined(
-                            row=validated_row,
-                            error=error_msg,
-                            destination=self._on_validation_failure,
-                            source_row_index=source_row_index,
-                        )
-                    return
-
-            yield SourceRow.valid(validated_row, contract=contract, source_row_index=source_row_index)
-        except ValidationError as exc:
+            admitted = admit_source_row(
+                validated_row,
+                schema_config=self._schema_config,
+                builder=self._contract_builder,
+                contract=self.get_schema_contract(),
+                resolution=None,
+                infer_sparse=False,
+            )
+            self._contract_builder = admitted.builder
+            self.set_schema_contract(admitted.contract)
+            self._first_valid_row_processed = True
+            yield SourceRow.valid(validated_row, contract=admitted.contract, source_row_index=source_row_index)
+        except (ValidationError, ContractRowRejected) as exc:
             # Input-free text: str(exc) echoes the offending Tier-3 value
             # into audit surfaces (elspeth-a300402c58).
-            error_text = safe_validation_error_text(exc, self._schema_class)
+            error_text = safe_validation_error_text(exc, self._schema_class) if isinstance(exc, ValidationError) else str(exc)
             ctx.record_validation_error(
                 row=row,
                 error=error_text,

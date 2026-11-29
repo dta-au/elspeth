@@ -894,20 +894,31 @@ class TestFieldNormalization:
             assert key.isidentifier(), f"Key '{key}' is not a valid identifier"
 
     def test_field_resolution_populated_on_first_row(self) -> None:
-        """Field resolution mapping is created on the first row."""
-        source = _make_source(_base_config())
+        """Field resolution mapping is published with the first accepted row."""
+        source = _make_source_for_load([_make_page([{"contactid": "abc"}])], _base_config())
         assert source._field_resolution is None
         source._normalize_row_fields({"contactid": "abc"}, is_first_row=True)
+        assert source._field_resolution is None
+        rows = list(source.load(_mock_source_context()))
+        assert len(rows) == 1 and not rows[0].is_quarantined
         assert source._field_resolution is not None
+        source.close()
 
     def test_field_resolution_reused_on_subsequent_rows(self) -> None:
         """Field resolution mapping is reused (not re-created) for subsequent rows."""
-        source = _make_source(_base_config())
-        source._normalize_row_fields({"contactid": "abc"}, is_first_row=True)
-        resolution1 = source._field_resolution
-        source._normalize_row_fields({"contactid": "def"}, is_first_row=False)
-        resolution2 = source._field_resolution
-        assert resolution1 is resolution2
+        source = _make_source_for_load([_make_page([{"contactid": "abc"}, {"contactid": "def"}])], _base_config())
+        iterator = source.load(_mock_source_context())
+        try:
+            assert not next(iterator).is_quarantined
+            resolution1 = source._field_resolution
+            assert resolution1 is not None
+            assert not next(iterator).is_quarantined
+            resolution2 = source._field_resolution
+            assert resolution1 is resolution2
+            assert list(iterator) == []
+        finally:
+            iterator.close()
+            source.close()
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -2174,10 +2185,11 @@ class TestGetFieldResolution:
         source = _make_source(_base_config())
         assert source.get_field_resolution() is None
 
-    def test_returns_mapping_after_normalization(self) -> None:
+    def test_returns_mapping_after_acceptance(self) -> None:
         """get_field_resolution returns the mapping and version after rows are processed."""
-        source = _make_source(_base_config())
-        source._normalize_row_fields({"contactid": "abc"}, is_first_row=True)
+        source = _make_source_for_load([_make_page([{"contactid": "abc"}])], _base_config())
+        rows = list(source.load(_mock_source_context()))
+        assert len(rows) == 1 and not rows[0].is_quarantined
 
         result = source.get_field_resolution()
         assert result is not None
@@ -2185,16 +2197,19 @@ class TestGetFieldResolution:
         assert isinstance(mapping, Mapping)
         assert version is not None
         assert isinstance(version, str)
+        source.close()
 
     def test_returns_mapping_with_already_clean_names(self) -> None:
         """get_field_resolution works when field names are already clean identifiers."""
-        source = _make_source(_base_config())
-        source._normalize_row_fields({"contactid": "abc"}, is_first_row=True)
+        source = _make_source_for_load([_make_page([{"contactid": "abc"}])], _base_config())
+        rows = list(source.load(_mock_source_context()))
+        assert len(rows) == 1 and not rows[0].is_quarantined
 
         result = source.get_field_resolution()
         assert result is not None
         mapping, _ = result
         assert mapping["contactid"] == "contactid"
+        source.close()
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -2482,14 +2497,14 @@ class TestNormalizeFieldQuarantine:
         normalize_field_name. The quarantine behavior (catching this
         ValueError in load()) is tested separately below.
         """
-        source = _make_source(_base_config())
-
-        # Build the initial resolution mapping from a valid row
-        source._normalize_row_fields({"contactid": "abc"}, is_first_row=True)
+        source = _make_source_for_load([_make_page([{"contactid": "abc"}])], _base_config())
+        rows = list(source.load(_mock_source_context()))
+        assert len(rows) == 1 and not rows[0].is_quarantined
 
         # A subsequent row with a new field that normalizes to empty raises
         with pytest.raises(ValueError, match="empty"):
             source._normalize_row_fields({"!!!": "value", "contactid": "abc"}, is_first_row=False)
+        source.close()
 
     def test_normalize_error_in_load_yields_quarantined_row(self) -> None:
         """In the full load() path, normalize errors yield quarantined rows."""
@@ -2728,18 +2743,24 @@ class TestDataverseSparseFieldMapping:
         quarantine the sparse first row nor mis-map the later-only key. Order-
         independence pins both the quarantine and the else-branch mis-mapping."""
         # Sparse row first; mapped 'Customer Name' appears only in the later row.
-        src = _make_source(_base_config(field_mapping={"customer_name": "client_name"}))
-        r1 = src._normalize_row_fields({"contactid": "1"}, is_first_row=True)
-        r2 = src._normalize_row_fields({"contactid": "2", "Customer Name": "Alice"}, is_first_row=False)
-        assert r1 == {"contactid": "1"}
-        assert r2 == {"contactid": "2", "client_name": "Alice"}
+        rows = [{"contactid": "1"}, {"contactid": "2", "Customer Name": "Alice"}]
+        config = _base_config(field_mapping={"customer_name": "client_name"})
+        src = _make_source_for_load([_make_page(rows)], config)
+        try:
+            emitted = list(src.load(_mock_source_context()))
+            assert [row.is_quarantined for row in emitted] == [False, False]
+            assert [row.row for row in emitted] == [{"contactid": "1"}, {"contactid": "2", "client_name": "Alice"}]
+        finally:
+            src.close()
 
         # Reversed order must produce identical normalized output.
-        src2 = _make_source(_base_config(field_mapping={"customer_name": "client_name"}))
-        r1b = src2._normalize_row_fields({"contactid": "2", "Customer Name": "Alice"}, is_first_row=True)
-        r2b = src2._normalize_row_fields({"contactid": "1"}, is_first_row=False)
-        assert r1b == {"contactid": "2", "client_name": "Alice"}
-        assert r2b == {"contactid": "1"}
+        src2 = _make_source_for_load([_make_page(list(reversed(rows)))], config)
+        try:
+            emitted = list(src2.load(_mock_source_context()))
+            assert [row.is_quarantined for row in emitted] == [False, False]
+            assert [row.row for row in emitted] == [{"contactid": "2", "client_name": "Alice"}, {"contactid": "1"}]
+        finally:
+            src2.close()
 
 
 class TestFieldResolutionUnion:
