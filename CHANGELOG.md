@@ -96,8 +96,9 @@ qualification, a published tag or an image.
   holding a very large number canonically. No release since 0.8.16 writes
   such rows.
 - **Changed:** the package now declares `click`, `rich` and `soupsieve` as
-  direct dependencies, and the `webui` extra declares `starlette`. No locked
-  version changes. An unlocked install no longer depends on other packages to
+  direct dependencies, and the `webui` extra declares `starlette`. The `llm`,
+  `webui` and `all` extras declare `tiktoken`, which the LLM node's offline
+  token counts import directly. No locked version changes. An unlocked install no longer depends on other packages to
   bring them in; before, a newer `typer` could leave `elspeth` unable to
   import its replay and verify commands.
 - **Changed:** rows sent to `azure_content_understanding` whose result has
