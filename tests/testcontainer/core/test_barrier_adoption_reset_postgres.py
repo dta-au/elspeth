@@ -87,7 +87,9 @@ def test_stale_restore_reset_preserves_successor_adoption(postgres_db: Landscape
             .where(run_coordination_table.c.run_id == run.run_id)
             .values(leader_heartbeat_expires_at=func.current_timestamp() - timedelta(seconds=1))
         )
-    successor = factory.run_coordination.acquire_run_leadership(run_id=run.run_id, worker_id=f"successor-{run.run_id}", window_seconds=80)
+    successor = factory.run_coordination.acquire_run_leadership(
+        run_id=run.run_id, worker_id=f"successor-{run.run_id}", window_seconds=80, entry_point="resume"
+    )
     assert successor.leader_epoch == former.leader_epoch + 1
     assert factory.scheduler.reset_adoption_marker_to_pending(work_item_ids=[item.work_item_id], coordination_token=successor) == 1
 
@@ -244,7 +246,9 @@ def test_collector_pre_hold_reset_is_fenced_and_readopts_once(postgres_db: Lands
             .where(run_coordination_table.c.run_id == run.run_id)
             .values(leader_heartbeat_expires_at=func.current_timestamp() - timedelta(seconds=1))
         )
-    successor = factory.run_coordination.acquire_run_leadership(run_id=run.run_id, worker_id=f"successor-{run.run_id}", window_seconds=80)
+    successor = factory.run_coordination.acquire_run_leadership(
+        run_id=run.run_id, worker_id=f"successor-{run.run_id}", window_seconds=80, entry_point="resume"
+    )
     with pytest.raises(RunLeadershipLostError):
         factory.scheduler.reset_adoption_marker_to_pending(work_item_ids=[item.work_item_id], coordination_token=former)
     assert factory.scheduler.reset_adoption_marker_to_pending(work_item_ids=[item.work_item_id], coordination_token=successor) == 1

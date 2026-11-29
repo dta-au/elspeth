@@ -833,6 +833,8 @@ export interface Run {
    * validation; mutually exclusive with `accounting`. */
   accounting_corruption?: RunAccountingCorruption | null;
   error: string | null;
+  /** Recovery settled this run; `error` carries the reason to show. */
+  settlement?: "stopped_by_system" | null;
   started_at: string;
   finished_at: string | null;
   composition_version: number;

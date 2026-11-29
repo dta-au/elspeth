@@ -366,7 +366,9 @@ def test_expired_lease_is_invisible_to_its_own_holders_sweep() -> None:
         conn.execute(
             update(run_coordination_table).where(run_coordination_table.c.run_id == RUN_ID).values(leader_heartbeat_expires_at=expired_at)
         )
-    leader = RunCoordinationRepository(engine).acquire_run_leadership(run_id=RUN_ID, worker_id="resume-sweeper", window_seconds=3600)
+    leader = RunCoordinationRepository(engine).acquire_run_leadership(
+        run_id=RUN_ID, worker_id="resume-sweeper", window_seconds=3600, entry_point="resume"
+    )
     assert leader.leader_epoch == 2
 
     # A different lease_owner — the resume-sweep identity — recovers it.

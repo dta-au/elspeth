@@ -278,6 +278,7 @@ def _acquire_leader_process(
         run_id=run_id,
         worker_id=worker_id,
         window_seconds=10**9,
+        entry_point="resume",
     )
     assert token == CoordinationToken(run_id=run_id, worker_id=worker_id, leader_epoch=expected_epoch)
 
@@ -295,6 +296,7 @@ def _refuse_live_seat_process(
             run_id=run_id,
             worker_id=worker_id,
             window_seconds=10**9,
+            entry_point="resume",
         )
 
 

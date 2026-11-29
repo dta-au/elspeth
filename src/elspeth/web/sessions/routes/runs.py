@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from typing import Annotated
 
 from elspeth.web.execution.schemas import RunAccounting, RunAccountingCorruption
+from elspeth.web.execution.settlement import stored_recovery_settlement
 
 from ._helpers import (
     SESSION_TERMINAL_RUN_STATUS_VALUES,
@@ -118,6 +119,7 @@ def register_run_routes(router: APIRouter) -> None:
                     accounting=accounting,
                     accounting_corruption=accounting_corruption,
                     error=run.error,
+                    settlement=stored_recovery_settlement(status=run.status, cancellation_source=run.cancellation_source),
                     started_at=run.started_at,
                     finished_at=run.finished_at,
                     composition_version=version,

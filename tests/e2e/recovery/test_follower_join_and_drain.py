@@ -132,6 +132,7 @@ def _seat_run_with_live_leader(
         run_id=crashed.run_id,
         worker_id=leader_id,
         window_seconds=window_seconds,
+        entry_point="resume",
     )
 
 
@@ -1438,6 +1439,7 @@ class TestFollowerLifecycle:
             run_id=crashed.run_id,
             worker_id=leader_id,
             window_seconds=5.0,
+            entry_point="resume",
         )
         follower_id = _join_follower(crashed, leader_token)
 
@@ -1813,6 +1815,7 @@ def _run_real_follower(
         run_id=run_id,
         worker_id=f"worker:{run_id}:real-leader",
         window_seconds=_GUARD_LIVE_SEAT_WINDOW_SECONDS,
+        entry_point="resume",
     )
     source_node_id = graph.get_sources()[0]
     target_node_id = graph.get_next_node(source_node_id)
@@ -2220,6 +2223,7 @@ transforms:
                 run_id=self.run_id,
                 worker_id=f"worker:{self.run_id}:real-leader",
                 window_seconds=_GUARD_LIVE_SEAT_WINDOW_SECONDS,
+                entry_point="resume",
             )
             follower_plugins = _instantiate_plugins_for_runtime_preflight(self.settings, purpose=SinkEffectExecutionPurpose.FOLLOWER)
             self.execution_sinks, self.execution_modes, self.admission = _preflight_execution_sinks(

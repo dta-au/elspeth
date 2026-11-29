@@ -154,6 +154,7 @@ from elspeth.web.sessions.protocol import (
     OperationReceiptFence,
     PendingInterpretationCreationResult,
     PendingInterpretationPolicy,
+    RecoverySettlementSupersededError,
     RunAlreadyActiveError,
     RunEventRecord,
     RunRecord,
@@ -1960,12 +1961,20 @@ class _RepositoryRunMutations:
         )
         return RunSagaState(run.saga_state)
 
-    def mark_recovery_outputs_finalized(self, *, run_id: UUID) -> None:
+    def mark_recovery_outputs_finalized(self, *, run_id: UUID, finalize_failure: str | None) -> None:
+        """Close a terminal run's output step.
+
+        ``finalize_failure`` closes it after recovery gave up on finalizing the
+        outputs: the failure is recorded in the same UPDATE (kept out of the
+        way of an error the run already carries) so the stop is never silent.
+        """
         state = self.__state
         state._require_active()
         self._require_execute()
         state._validate_uuid(run_id, field_name="run_id")
-        result = _resolve_mutation_connection(state._connection_token).execute(
+        if finalize_failure is not None and (type(finalize_failure) is not str or not finalize_failure.strip()):
+            raise TypeError("finalize_failure must be a non-blank str")
+        statement = (
             update(runs_table)
             .where(
                 runs_table.c.id == str(run_id),
@@ -1974,6 +1983,9 @@ class _RepositoryRunMutations:
             )
             .values(saga_state="terminal")
         )
+        if finalize_failure is not None:
+            statement = statement.values(error=func.coalesce(runs_table.c.error, finalize_failure))
+        result = _resolve_mutation_connection(state._connection_token).execute(statement)
         if result.rowcount != 1:
             raise SessionDerivedCustodyError
 
@@ -1992,6 +2004,67 @@ class _RepositoryRunMutations:
                 runs_table.c.status.in_(("pending", "running")),
             )
             .values(saga_state="recovery_required", recovery_required_reason=reason.value)
+        )
+        if result.rowcount != 1:
+            raise SessionDerivedCustodyError
+
+    def mark_recovery_settlement(self, *, run_id: UUID, reason: RecoveryRequiredReason, message: str) -> None:
+        """Attach the audited recovery cause to a reconciler-cancelled run."""
+        state = self.__state
+        state._require_active()
+        self._require_execute()
+        state._validate_uuid(run_id, field_name="run_id")
+        if type(reason) is not RecoveryRequiredReason:
+            raise TypeError("reason must be an exact RecoveryRequiredReason")
+        if type(message) is not str or not message:
+            raise TypeError("message must be a non-empty exact string")
+        result = _resolve_mutation_connection(state._connection_token).execute(
+            update(runs_table)
+            .where(
+                runs_table.c.id == str(run_id),
+                runs_table.c.session_id == state._session_id,
+                runs_table.c.status == "cancelled",
+                runs_table.c.cancel_requested_at.is_(None),
+                runs_table.c.error.is_(None) | (runs_table.c.error == message),
+                runs_table.c.cancellation_source.is_(None)
+                | ((runs_table.c.cancellation_source == "reconciler") & (runs_table.c.recovery_required_reason == reason.value)),
+            )
+            .values(cancellation_source="reconciler", recovery_required_reason=reason.value, error=message)
+        )
+        if result.rowcount != 1:
+            raise SessionDerivedCustodyError
+
+    def require_recovery_settlement_open(self, *, run_id: UUID) -> None:
+        """Refuse a recovery settlement once the user's cancellation is durable.
+
+        Cancel requests take the same session lock as this transaction, so the
+        locked read is current: user intent always wins over recovery.
+        """
+        state = self.__state
+        state._require_active()
+        self._require_execute()
+        if state._require_run(run_id).cancel_requested_at is not None:
+            raise RecoverySettlementSupersededError(run_id)
+
+    def mark_unclosable_success_recovery_required(self, *, run_id: UUID) -> None:
+        """Fail closed a successful run whose terminal event recovery cannot write honestly.
+
+        Its outcome stays as recorded; ``recovery_required`` takes it out of
+        discovery so an operator can inspect the disagreement.
+        """
+        state = self.__state
+        state._require_active()
+        self._require_execute()
+        state._validate_uuid(run_id, field_name="run_id")
+        result = _resolve_mutation_connection(state._connection_token).execute(
+            update(runs_table)
+            .where(
+                runs_table.c.id == str(run_id),
+                runs_table.c.session_id == state._session_id,
+                runs_table.c.status.in_(("completed", "completed_with_failures", "empty")),
+                runs_table.c.saga_state == "cancel_pending",
+            )
+            .values(saga_state="recovery_required", recovery_required_reason=RecoveryRequiredReason.UNKNOWN.value)
         )
         if result.rowcount != 1:
             raise SessionDerivedCustodyError
