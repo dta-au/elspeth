@@ -205,8 +205,8 @@ qualification, a published tag or an image.
 - Resume: a run whose process died after a collector arrival was adopted but
   before its hold opened now resumes; it was refused with "No entry in
   state_ids". An arrival whose group had already adopted a member loss is
-  still refused at resume, and so is an arrival at a collector nested inside
-  another group.
+  still refused at resume, and so is a row that a nested collector released
+  into the collector around it.
 - Sink effects: when a sink's write has happened but the result it returned
   cannot be recorded, the attempt is now recorded as `response_lost`, with the
   cause `result_refused` and the refusing error's type name (from a closed

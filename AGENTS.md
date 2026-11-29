@@ -258,7 +258,8 @@ working around it.
 ## Validation evidence
 
 - Ready reports must cite gate, mutation, death-matrix
-  (`tests/e2e/recovery/*_process_death_matrix*.py`) and PostgreSQL
+  (`tests/e2e/recovery/*_process_death_matrix*.py`), depth-5 resume
+  (`tests/e2e/recovery/test_depth5_resume_post_settlement.py`) and PostgreSQL
   (`-m testcontainer`) results from the MERGED tree, not the pre-merge branch.
 - After a merge, rerun the full suite on the merged tree.
 - Re-check any cited `file:line` references, since the merge may have moved
@@ -301,10 +302,10 @@ working around it.
 These bind every contributor and agent, including one that inherits work
 started by another.
 
-- Never add `timeout` wrappers to test runners.
+- Never add `timeout` wrappers to runner scripts.
 - Never edit a runner script while a run is live.
 - Before killing any process, test or non-test, have someone other than the
-  one who started it confirm that it is safe to stop.
+  one doing the kill confirm that it is safe to stop.
 - Briefs for external review tools must be read-only. No write or test steps.
 - Pin cleanup is 'clean as you go', not a separate removal project.
 - Before writing a memory rule, check it is not already recorded.
