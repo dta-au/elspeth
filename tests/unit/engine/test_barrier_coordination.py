@@ -1132,6 +1132,7 @@ class TestCollectorAdoptionRecovery:
         adopted_loss_groups: frozenset[tuple[str, str]] = frozenset(),
         reset_count: int = 0,
         reset_error: AuditIntegrityError | None = None,
+        release_groups: frozenset[str] = frozenset(),
     ) -> tuple[Mock, Mock, Mock]:
         from elspeth.contracts.types import CollectorName
         from elspeth.core.landscape.scheduler.restore_read_model import CollectorAdoptionHistory
@@ -1156,6 +1157,9 @@ class TestCollectorAdoptionRecovery:
             adopted_loss_groups=adopted_loss_groups,
         )
         collector = Mock(spec=CollectorExecutor)
+        # The executor's release predicate answers from the written group
+        # record: true only for a group a collector minted for its release.
+        collector.is_release_group.side_effect = lambda group_id: group_id in release_groups
         coordinator = BarrierRecoveryCoordinator(
             run_id="run-1",
             scheduler=scheduler,
@@ -1312,6 +1316,40 @@ class TestCollectorAdoptionRecovery:
             expected_count=1,
         )
         assert collector.restore_from_journal.call_args.kwargs["items"] == []
+
+    def test_nested_release_row_is_keyed_by_its_enclosing_group(self) -> None:
+        """A release held at an outer collector carries its release frame innermost; the key names the outer group."""
+        row = _collector_blocked_row("tok-release", "group-outer")
+        row = replace(
+            row, lineage_path=(*row.lineage_path, LineageFrame(kind=FrameKind.EXPAND, group_id="group-release", member_key="tok-release"))
+        )
+        scheduler, _, collector = self._restore(
+            [row],
+            open_ids={row.token_id: "hold-release"},
+            state_tokens=frozenset({row.token_id}),
+            release_groups=frozenset({"group-release"}),
+        )
+        scheduler.reset_adoption_marker_to_pending.assert_not_called()
+        assert collector.restore_from_journal.call_args.kwargs["items"] == [row]
+
+    @pytest.mark.parametrize("shape", ("key_names_release_group", "innermost_frame_is_an_open_group", "every_frame_is_a_release"))
+    def test_collector_row_whose_key_disagrees_with_its_own_frame_is_refused(self, shape: str) -> None:
+        """The restore still refuses a row whose key is not the one its own frame derives."""
+        from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
+
+        row = _collector_blocked_row("tok-release", "group-outer")
+        row = replace(
+            row, lineage_path=(*row.lineage_path, LineageFrame(kind=FrameKind.EXPAND, group_id="group-inner", member_key="tok-release"))
+        )
+        release_groups = frozenset({"group-inner"})
+        if shape == "key_names_release_group":
+            row = replace(row, barrier_key=collector_barrier_key("stitch", "group-inner"))
+        elif shape == "innermost_frame_is_an_open_group":
+            release_groups = frozenset()
+        else:
+            release_groups = frozenset({"group-inner", "group-outer"})
+        with pytest.raises(AuditIntegrityError, match="journal corruption"):
+            self._restore([row], open_ids={row.token_id: "hold-release"}, release_groups=release_groups)
 
     def test_refused_reset_stops_before_collector_hydration(self) -> None:
         """The reset verb's own exact-count refusal propagates; nothing is restored into the executor."""
