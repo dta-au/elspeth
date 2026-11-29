@@ -540,6 +540,33 @@ def test_boundary_errors_never_echo_provider_content(result_body: dict[str, Any]
     assert _PROVIDER_VALUE not in json.dumps(result.reason)
 
 
+@pytest.mark.parametrize(
+    ("result_body", "message"),
+    [
+        pytest.param({"contents": None}, "result.contents must be list, got NoneType", id="contents-null"),
+        pytest.param(
+            {"contents": [{k: v for k, v in _DOC.items() if k != "kind"}]},
+            "contents[].kind must be document or audioVisual, got missing",
+            id="kind-missing",
+        ),
+        pytest.param({"contents": [{**_DOC, "kind": None}]}, "contents[].kind must be str, got NoneType", id="kind-null"),
+        pytest.param({"contents": [{**_DOC, "kind": 42}]}, "contents[].kind must be str, got int", id="kind-int"),
+    ],
+)
+def test_null_contents_and_invalid_kinds_fail_the_row_with_a_fixed_message(result_body: dict[str, Any], message: str) -> None:
+    with pytest.raises(MalformedResponseError) as raised:
+        parse_result_contents(result_body)
+    assert str(raised.value) == message
+
+    result = _run(
+        _transform(page_count_field="p"),
+        _FakeClient(_post_202(), [_Resp(200, body={"id": "op", "status": "Succeeded", "result": result_body})]),
+    )
+    assert result.status == "error"
+    assert result.reason == {"reason": "malformed_response", "message": message}
+    assert result.retryable is False
+
+
 def test_parse_result_contents_audio_contents_carry_no_pages() -> None:
     parsed = parse_result_contents({"contents": [{"kind": "audioVisual", "markdown": "speech", "startTimeMs": 0, "endTimeMs": 5}]})
     assert (len(parsed), parsed.page_count, parsed.markdown()) == (1, 0, "speech")

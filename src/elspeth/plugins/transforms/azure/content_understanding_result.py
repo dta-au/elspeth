@@ -83,7 +83,7 @@ class ResultContents:
         "1 <= startPageNumber <= endPageNumber; never coerces"
     ),
     test_ref="tests/unit/plugins/transforms/azure/test_content_understanding.py::test_parse_result_contents_rejects_malformed_results",
-    test_fingerprint="b672158d3571db7833d66eeff9824ab8fbff6ba79617f53caecfeb355d90185e",
+    test_fingerprint="29181967b56349cf52b965fcba03d7da65b849b7325cb3e610ab27583596d911",
 )
 def parse_result_contents(result: Mapping[str, Any]) -> ResultContents:
     """Validate ``result.contents`` and construct the owned ``ResultContents``."""
