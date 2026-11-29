@@ -14,6 +14,8 @@ import pytest
 import typer
 from packaging.requirements import Requirement
 
+from tests.helpers.tree_gate import iter_gate_sources
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -149,8 +151,9 @@ def _src_top_level_imports() -> dict[str, list[str]]:
     ever imported inside functions.
     """
     sites: dict[str, list[str]] = {}
-    for path in sorted((REPO_ROOT / "src" / "elspeth").rglob("*.py")):
-        for node in ast.walk(ast.parse(path.read_text(), str(path))):
+    for parsed in iter_gate_sources(REPO_ROOT / "src" / "elspeth"):
+        path = parsed.path
+        for node in ast.walk(parsed.tree):
             if isinstance(node, ast.Import):
                 modules = [alias.name for alias in node.names]
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module is not None:
