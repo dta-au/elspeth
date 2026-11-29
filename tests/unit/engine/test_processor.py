@@ -83,6 +83,7 @@ from elspeth.plugins.transforms.batch_replicate import BatchReplicateConfig
 from elspeth.testing import make_contract, make_pipeline_row, make_row, make_source_row, make_token_info
 from tests.fixtures.audit_hashing import fake_error_hash
 from tests.fixtures.factories import make_context
+from tests.fixtures.group_lineage import ensure_expand_group_record, ensure_fork_group_record
 from tests.fixtures.landscape import (
     await_database_time,
     landscape_database_now,
@@ -2982,6 +2983,9 @@ class TestDurableSchedulerResumeDrain:
             coalesce_name="merge",
             member_token=leader_coordination_token(factory, "test-run").membership,
         )
+        # A real fork mints its group record with its frames; the restore
+        # reads that record for every frame it walks.
+        ensure_fork_group_record(factory, run_id="test-run", group_id="fork-1", opener_token_id="token-held-a")
         return str(row.row_id)
 
     def test_resume_restores_coalesce_pending_from_blocked_rows(self) -> None:
@@ -3895,6 +3899,9 @@ class TestReadyEmissionEnqueueParity:
                 lineage_path=(LineageFrame(kind=FrameKind.EXPAND, group_id="expand-1", member_key="token-merged-1"),),
             )
             _persist_token_for_scheduler(factory, token)
+            # A real expansion mints its group record with its frames; the
+            # collector barrier key reads that record for the member's frame.
+            ensure_expand_group_record(factory, run_id="test-run", group_id="expand-1", opener_token_id=token.token_id)
             item = WorkItem(
                 token=token,
                 current_node_id=continue_node,
