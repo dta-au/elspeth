@@ -48,7 +48,7 @@ def test_readme_upgrading_section_states_the_standing_policy() -> None:
     preamble = " ".join(readme.split(UPGRADING_HEADING, maxsplit=1)[1].split("\n### ", maxsplit=1)[0].split())
 
     assert "Apply each release's upgrade actions in order, oldest first" in preamble
-    assert "Backwards compatibility is permitted and considered from 0.8.5 within explicitly supported boundaries" in preamble
+    assert "There is no backwards compatibility before 1.0; 1.0 will carry full backwards compatibility" in preamble
     assert "None of these releases authorizes an in-place migration, reset or downgrade" in preamble
     assert "](CHANGELOG.md)" in preamble
 
@@ -64,9 +64,10 @@ def test_readme_operational_cutover_states_the_live_schema_epochs() -> None:
     assert f"Session epoch {SESSION_SCHEMA_EPOCH} and Landscape epoch {SQLITE_SCHEMA_EPOCH} are unchanged from 0.8.18" in text
     assert "this release adds no schema-epoch cutover" in text
     assert "existing 0.8.18 session and Landscape stores open unchanged" in text
-    assert "Finish or abandon interrupted runs with an LLM step before upgrading" in text
+    assert "Resuming a run across a release is not supported: finish or abandon interrupted runs before upgrading" in text
+    assert "every interrupted web run is refused, and so is a CLI run with an LLM step" in text
     assert "Upgrading from 0.8.17 or earlier means applying the 0.8.18 and 0.8.17 upgrade notes first" in text
-    assert "Backwards compatibility is permitted and considered from 0.8.5 within explicitly supported boundaries" in text
+    assert "There is no backwards compatibility before 1.0; 1.0 will carry full backwards compatibility" in text
     assert "authorizes no in-place migration, reset or downgrade" in text
     assert f"Package metadata is {version};" in text
     assert "the package version alone does not establish qualification or image publication" in text

@@ -98,11 +98,13 @@ upgrade actions.
 
 Session epoch 79 and Landscape epoch 51 are unchanged from 0.8.18; this release
 adds no schema-epoch cutover, and existing 0.8.18 session and Landscape stores
-open unchanged. Finish or abandon interrupted runs with an LLM step before
-upgrading; they cannot be resumed afterwards. Upgrading from 0.8.17 or earlier
-means applying the 0.8.18 and 0.8.17 upgrade notes first; the upgrading section
-below lists what each earlier release requires. Backwards compatibility is permitted and considered from
-0.8.5 within explicitly supported boundaries.
+open unchanged. Resuming a run across a release is not supported: finish or
+abandon interrupted runs before upgrading. After this upgrade every interrupted
+web run is refused, and so is a CLI run with an LLM step, a config gate, a
+coalesce, a queue or a row union. Upgrading from 0.8.17 or earlier means
+applying the 0.8.18 and 0.8.17 upgrade notes first; the upgrading section below
+lists what each earlier release requires. There is no backwards compatibility
+before 1.0; 1.0 will carry full backwards compatibility.
 This release authorizes no in-place migration, reset or downgrade. Package
 metadata is 0.8.19; the package version alone does not establish qualification
 or image publication. Automatic image publication from main is held; verify
@@ -113,9 +115,9 @@ the release tag and image digest before installing a published image.
 Apply each release's upgrade actions in order, oldest first. This section
 holds only what an operator must do or know; the [release notes](CHANGELOG.md)
 carry each release's full upgrade notes, and the
-[deployment runbooks](docs/runbooks/index.md) cover the procedures. Backwards
-compatibility is permitted and considered from 0.8.5 within explicitly
-supported boundaries. None of these releases authorizes an in-place migration,
+[deployment runbooks](docs/runbooks/index.md) cover the procedures. There is
+no backwards compatibility before 1.0; 1.0 will carry full backwards
+compatibility. None of these releases authorizes an in-place migration,
 reset or downgrade.
 
 ### 0.8.18

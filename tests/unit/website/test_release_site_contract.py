@@ -76,7 +76,7 @@ def test_changelog_preserves_historical_epochs_and_documents_current_compatibili
     assert f"The session epoch stays at {SESSION_SCHEMA_EPOCH} and the Landscape epoch at {SQLITE_SCHEMA_EPOCH}" in current_text
     assert "0.8.18 session and Landscape stores open unchanged" in current_text
     assert "**Upgrading from 0.8.17 or earlier: apply the 0.8.18 and 0.8.17 upgrade notes first.**" in current_text
-    assert "**Finish or abandon interrupted runs with an LLM step before upgrading.**" in current_text
+    assert "**Finish or abandon interrupted runs before upgrading.** Resuming a run across a release is not supported" in current_text
     assert "This authorizes no migration, reset, restamping or downgrade" in current_text
     assert "The 0.8.19 tag and container publication follow successful required checks and the protected merge" in current_text
     # 0.8.18 is history, pinned against its own section.
