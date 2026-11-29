@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import copy
 import faulthandler
 import inspect
 import json
@@ -2156,6 +2157,10 @@ def _is_exact_progress_callback_edge(call: ast.Call, callback: ast.AST) -> bool:
 # direct call. Nothing else about the shape is admitted — a different keyword,
 # callee, member, or binding is still an escape.
 _VALIDATE_PIPELINE_MODULE = "elspeth.web.execution.validation"
+# The two validator entry points that take the blob callbacks. Each name is
+# admitted only when it is itself bound exactly once by an exact import from
+# _VALIDATE_PIPELINE_MODULE; one bound name never admits a call to the other.
+_VALIDATOR_ENTRY_NAMES = ("validate_pipeline", "validate_pipeline_with_known_costs")
 _PROOF_DIAGNOSTICS_MODULE = "elspeth.web.composer.tools.generation"
 _PROOF_RESOLVER_MEMBER = "_authoritative_proof_blob_resolver"
 
@@ -2214,6 +2219,44 @@ def _unique_local_callable(function: _FunctionNode, name: str, enclosing: dict[i
             return None
         scope = enclosing.get(id(scope))
     return None
+
+
+def _scope_definitions(scope: _FunctionNode, name: str) -> tuple[ast.AST, ...]:
+    """Every def or class named ``name`` directly in ``scope``'s body, live or dead, outside nested function bodies."""
+    return tuple(
+        child
+        for node in _walk_function_body_without_nested_functions(scope)
+        for child in ast.iter_child_nodes(node)
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and child.name == name
+    )
+
+
+def _lexical_local_callable(function: _FunctionNode, name: str, enclosing: dict[int, _FunctionNode]) -> _FunctionNode | None:
+    """The local def that ``name`` names in ``function``'s lexical scope chain, or None when the chain defines no such def.
+
+    Local defs are never looked up by bare name across the class: two members may each define a
+    helper with the same name, and only the lexically visible one is the edge's target. When no
+    scope in the chain defines ``name`` (live or dead), it is not a local edge. Otherwise the
+    reference must resolve to exactly one plain def of the innermost defining scope; anything
+    else is refused, never skipped, because a direct call is not an escape and an unfollowed local
+    helper would pass silently. Any other binding between the reference and that def (parameter,
+    assignment, import, comprehension or class-body target, ``del``, ``global``/``nonlocal``,
+    including in a nested body) therefore refuses rather than shadows: ``_binding_nodes``
+    over-counts, which is safe only when a count means refuse.
+    """
+    chain: list[_FunctionNode] = []
+    scope: _FunctionNode | None = function
+    while scope is not None:
+        chain.append(scope)
+        scope = enclosing.get(id(scope))
+    defining = [candidate for candidate in chain if _scope_definitions(candidate, name)]
+    if not defining:
+        return None
+    definition = _unique_local_callable(function, name, enclosing)
+    assert definition is not None and any(definition is candidate for candidate in _scope_definitions(defining[0], name)), (
+        f"local callable {name!r} referenced in {function.name} does not resolve to exactly one lexical definition"
+    )
+    return definition
 
 
 def _is_exact_asyncio_thread_edge(
@@ -2357,11 +2400,11 @@ def _is_exact_envelope_blob_verifier_edge(call: ast.Call, keyword: ast.keyword) 
     )
 
 
-def _is_exact_blob_metadata_callback_edge(call: ast.Call, keyword: ast.keyword) -> bool:
-    """Follow the validator's exact metadata and content-read callbacks."""
+def _is_exact_blob_metadata_callback_edge(call: ast.Call, keyword: ast.keyword, bound_validators: frozenset[str]) -> bool:
+    """Follow the validators' exact metadata and content-read callbacks."""
     return (
         isinstance(call.func, ast.Name)
-        and call.func.id == "validate_pipeline"
+        and call.func.id in bound_validators
         and keyword.arg in {"blob_get_metadata", "blob_get_content"}
         and any(candidate is keyword for candidate in call.keywords)
         and isinstance(keyword.value, ast.Name)
@@ -2457,10 +2500,27 @@ def _binding_nodes(
         or (isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name == name)
         or (isinstance(node, ast.MatchMapping) and node.rest == name)
         or (isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names)
-        or (isinstance(node, (ast.Import, ast.ImportFrom)) and any((alias.asname or alias.name) == name for alias in node.names))
-        or (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == name)
+        # A def's own name is bound in the ENCLOSING scope, not in its body: a walker that yields the
+        # root def must not make a recursive helper look rebound inside itself.
+        or (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == name and node is not function)
     ]
-    return (*parameters, *bindings)
+    # One binding per alias, not per statement: ``from m import a, b as a`` binds ``a`` twice.
+    import_bindings = [
+        alias
+        for node in live_nodes
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in node.names
+        if (alias.asname or alias.name) == name
+    ]
+    # A nested body (or a dead branch) is not in ``live_nodes``, but a ``nonlocal``/``global``
+    # declaration there can still rebind this name; each one counts as a binding.
+    live_ids = {id(node) for node in live_nodes}
+    hidden_declarations = [
+        node
+        for node in ast.walk(function)
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names and id(node) not in live_ids
+    ]
+    return (*parameters, *bindings, *import_bindings, *hidden_declarations)
 
 
 def _has_unique_exact_event_bus_binding(
@@ -2552,8 +2612,8 @@ def _execution_reachability(owner: ast.ClassDef) -> _ExecutionReachability:
     enclosing = _enclosing_function_map(owner)
     parent = {child: node for node in ast.walk(owner) for child in ast.iter_child_nodes(node)}
     members = {member.name: member for member in owner.body if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))}
-    local_functions = {
-        nested.name: nested
+    local_function_names = {
+        nested.name
         for member in members.values()
         for nested in ast.walk(member)
         if isinstance(nested, (ast.FunctionDef, ast.AsyncFunctionDef)) and nested is not member
@@ -2571,8 +2631,10 @@ def _execution_reachability(owner: ast.ClassDef) -> _ExecutionReachability:
         result.append(function)
         live_nodes = _reachable_function_nodes(function)
         exact_event_bus_bound = _has_unique_exact_event_bus_binding(function, live_nodes)
-        exact_validator_bound = _has_unique_exact_import_binding(
-            function, live_nodes, name="validate_pipeline", module=_VALIDATE_PIPELINE_MODULE
+        bound_validators = frozenset(
+            name
+            for name in _VALIDATOR_ENTRY_NAMES
+            if _has_unique_exact_import_binding(function, live_nodes, name=name, module=_VALIDATE_PIPELINE_MODULE)
         )
         exact_diagnostics_bound = _has_unique_exact_import_binding(
             function, live_nodes, name="compute_proof_diagnostics", module=_PROOF_DIAGNOSTICS_MODULE
@@ -2624,11 +2686,10 @@ def _execution_reachability(owner: ast.ClassDef) -> _ExecutionReachability:
                 exact_consumer_calls.append(call)
             callable_edges: list[ast.expr] = []
             if isinstance(call.func, ast.Name):
-                if isinstance(local_functions.get(call.func.id), ast.AsyncFunctionDef):
+                resolved = _lexical_local_callable(function, call.func.id, enclosing) if call.func.id in local_function_names else None
+                if isinstance(resolved, ast.AsyncFunctionDef):
                     if _is_scheduled_local_coroutine(call, parent, function, enclosing):
-                        definition = _unique_local_callable(function, call.func.id, enclosing)
-                        assert definition is not None
-                        pending.append(definition)
+                        pending.append(resolved)
                 else:
                     callable_edges.append(call.func)
             delegated_edges: list[ast.expr] = []
@@ -2657,7 +2718,7 @@ def _execution_reachability(owner: ast.ClassDef) -> _ExecutionReachability:
             delegated_edges.extend(
                 keyword.value
                 for keyword in call.keywords
-                if exact_validator_bound and isinstance(keyword.value, ast.Name) and _is_exact_blob_metadata_callback_edge(call, keyword)
+                if isinstance(keyword.value, ast.Name) and _is_exact_blob_metadata_callback_edge(call, keyword, bound_validators)
             )
             delegated_edges.extend(
                 keyword.value
@@ -2666,7 +2727,11 @@ def _execution_reachability(owner: ast.ClassDef) -> _ExecutionReachability:
             )
             admitted.update(id(edge) for edge in delegated_edges)
             callable_edges.extend(delegated_edges)
-            pending.extend(local_functions[edge.id] for edge in callable_edges if isinstance(edge, ast.Name) and edge.id in local_functions)
+            for edge in callable_edges:
+                if isinstance(edge, ast.Name) and edge.id in local_function_names:
+                    definition = _lexical_local_callable(function, edge.id, enclosing)
+                    if definition is not None:
+                        pending.append(definition)
         for statement in (candidate for candidate in live_nodes if isinstance(candidate, ast.Return)):
             if _is_exact_proof_resolver_return_edge(function, statement, exact_consumer_calls=tuple(exact_consumer_calls)):
                 assert isinstance(statement.value, ast.Call)
@@ -2755,8 +2820,135 @@ def _stable_ast_bytes(node: ast.AST) -> bytes:
     return json.dumps(encode(node), ensure_ascii=False, separators=(",", ":")).encode()
 
 
-def _exact_recovery_lease_owner_edges(member: _FunctionNode) -> frozenset[int]:
-    """Prove recover_run's bound submit and awaited no-completion cleanup."""
+_RECOVERY_SETTLEMENT_CALLBACK = "settle_envelope_refusal"
+
+
+def _recovery_settlement_callback(member: _FunctionNode, root_names: set[str]) -> frozenset[str] | None:
+    """Admit recover_run's one optional envelope-refusal callback, or nothing.
+
+    The callback closes over the caller's lease, so it may run only while the
+    caller still owns that lease: inside an ``except ExecutionEnvelopeRefused``
+    handler of a restore, after the obligation is checked and before the
+    shutdown-map registration, watcher and submit that transfer it. Each of
+    the two handlers must be exactly the reviewed one, and its ``try`` exactly
+    the restore with no other handler, ``else`` or ``finally``. Returns the
+    admitted extra parameter names, or None when the shape is not this.
+    """
+    parameters = member.args.posonlyargs + member.args.args + member.args.kwonlyargs
+    extra = {arg.arg for arg in parameters} - root_names
+    # check: varargs
+    if member.args.vararg is not None or member.args.kwarg is not None:
+        return None
+    if not extra:
+        return frozenset()
+    # check: one-extra
+    if extra != {_RECOVERY_SETTLEMENT_CALLBACK}:
+        return None
+    # The callback is the last keyword-only parameter, defaulting to None.
+    # check: last-keyword-none-default
+    if not (
+        member.args.kwonlyargs
+        and member.args.kwonlyargs[-1].arg == _RECOVERY_SETTLEMENT_CALLBACK
+        and isinstance(member.args.kw_defaults[-1], ast.Constant)
+        and member.args.kw_defaults[-1].value is None
+    ):
+        return None
+    parents = {child: node for node in ast.walk(member) for child in ast.iter_child_nodes(node)}
+
+    def top_level_index(call_target: str) -> int | None:
+        for index, statement in enumerate(member.body):
+            if (
+                isinstance(statement, ast.Assign)
+                and isinstance(statement.value, ast.Call)
+                and ast.unparse(statement.value.func) == call_target
+            ):
+                return index
+        return None
+
+    owned_from = top_level_index("self._execution_obligation")
+    watcher_at = top_level_index("self._create_loss_watcher")
+    # Each read's nearest enclosing handler, or None when it has none. Every
+    # read must then sit in one of exactly two exact refusal handlers.
+    handlers: dict[int, ast.ExceptHandler | None] = {}
+    for read in ast.walk(member):
+        if not (isinstance(read, ast.Name) and read.id == _RECOVERY_SETTLEMENT_CALLBACK and isinstance(read.ctx, ast.Load)):
+            continue
+        enclosing: ast.AST | None = read
+        while enclosing is not None and not isinstance(enclosing, ast.ExceptHandler):
+            enclosing = parents.get(enclosing)
+        handlers[id(enclosing)] = enclosing if isinstance(enclosing, ast.ExceptHandler) else None
+    # check: two-handlers
+    if len(handlers) != 2:
+        return None
+    for handler in handlers.values():
+        # check: exact-handler
+        if (
+            handler is None
+            or handler.name is None
+            or ast.dump(handler, include_attributes=False)
+            != ast.dump(_expected_recovery_refusal_handler(handler.name), include_attributes=False)
+        ):
+            return None
+        restore_try = parents[handler]
+        # check: exact-try
+        if not (
+            isinstance(restore_try, ast.Try)
+            and len(restore_try.handlers) == 1
+            and not restore_try.orelse
+            and not restore_try.finalbody
+            and len(restore_try.body) == 1
+            and isinstance(restore_try.body[0], ast.Assign)
+            and isinstance(restore_try.body[0].value, ast.Await)
+            and isinstance(restore_try.body[0].value.value, ast.Call)
+            and ast.unparse(restore_try.body[0].value.value.func) == "self._restore_admitted_run"
+        ):
+            return None
+        top: ast.AST = restore_try
+        through_if_bodies = True
+        while parents[top] is not member:
+            parent = parents[top]
+            through_if_bodies = through_if_bodies and isinstance(parent, ast.If) and any(item is top for item in parent.body)
+            top = parent
+        # check: if-chain
+        if not through_if_bodies:
+            return None
+        index = next(position for position, statement in enumerate(member.body) if statement is top)
+        # The assert, the shutdown event and its map registration precede the
+        # watcher; the map registration is the first partial ownership state.
+        # check: position
+        if owned_from is None or watcher_at is None or not owned_from < index < watcher_at - 3:
+            return None
+    return frozenset(extra)
+
+
+def _expected_recovery_refusal_handler(name: str) -> ast.ExceptHandler:
+    """The one reviewed refusal handler, with its exception bound to ``name``."""
+    source = (
+        "async def _():\n"
+        "    try:\n"
+        "        pass\n"
+        f"    except ExecutionEnvelopeRefused as {name}:\n"
+        f"        if {_RECOVERY_SETTLEMENT_CALLBACK} is None or not await {_RECOVERY_SETTLEMENT_CALLBACK}({name}):\n"
+        f"            await self._record_recovery_refusal(run.id, session_operation_lease, {name})\n"
+        "        return False\n"
+    )
+    function = ast.parse(source).body[0]
+    assert isinstance(function, ast.AsyncFunctionDef) and isinstance(function.body[0], ast.Try)
+    return function.body[0].handlers[0]
+
+
+_RECOVERY_REVIEWED_SHAPE = "da62ba9b03df923038a68baeef47d9f1fecf2fc632af640300327b9d39a1dd77"
+
+
+def _exact_recovery_lease_owner_edges(
+    member: _FunctionNode, *, reviewed_shape: str = _RECOVERY_REVIEWED_SHAPE, shapes_seen: list[str] | None = None
+) -> frozenset[int]:
+    """Prove recover_run's bound submit and awaited no-completion cleanup.
+
+    ``shapes_seen`` receives the canonical hash when the structural proof
+    reaches it. A mutant test passes that hash back as ``reviewed_shape`` so
+    the structural checks, not the pin, must reject the mutant.
+    """
     if member.name != "recover_run":
         return frozenset()
     parents = {child: node for node in ast.walk(member) for child in ast.iter_child_nodes(node)}
@@ -3134,7 +3326,10 @@ def _exact_recovery_lease_owner_edges(member: _FunctionNode) -> frozenset[int]:
         + ([member.args.kwarg] if member.args.kwarg is not None else [])
     )
     parameter_origins = {arg.arg: {id(arg)} for arg in parameter_nodes}
-    if len(root_names) != len(root_uses) or root_names != parameter_origins.keys():
+    # One extra keyword-only parameter is admitted: the envelope-refusal
+    # callback, proved to run only while the caller still owns the lease.
+    settlement_callback = _recovery_settlement_callback(member, root_names)
+    if settlement_callback is None or len(root_names) != len(root_uses) or root_names != parameter_origins.keys() - settlement_callback:
         return frozenset()
     # Stable origin is insufficient if a new consumer receives the receiver
     # or one of the bound methods as a first-class value. Every receiver read
@@ -3443,8 +3638,10 @@ def _exact_recovery_lease_owner_edges(member: _FunctionNode) -> frozenset[int]:
             node.id = alpha_roles[node.id]
         elif isinstance(node, ast.ExceptHandler) and node.name in alpha_roles:
             node.name = alpha_roles[node.name]
-    reviewed_shape = "62ef866a864fe68cb8158187e2902f2b39c2b995d5c1e65fe60cbfe819a7d067"
-    if hashlib.sha256(_stable_ast_bytes(canonical)).hexdigest() != reviewed_shape:
+    shape = hashlib.sha256(_stable_ast_bytes(canonical)).hexdigest()
+    if shapes_seen is not None:
+        shapes_seen.append(shape)
+    if shape != reviewed_shape:
         return frozenset()
     return frozenset(
         id(node)
@@ -3466,6 +3663,7 @@ def _caller_lease_escapes(member: _FunctionNode) -> bool:
         "self._signal_shutdown_on_operation_loss": 0,
         "self._settle_admission_refusal": 1,
         "self._materialize_durable_cancellation": 1,
+        "self._settle_engine_recovery_refusal": 1,
         "self._record_recovery_refusal": 1,
         "self._record_run_token_usage": 1,
         "self._admit_run_llm_call": 1,
@@ -3743,6 +3941,158 @@ def test_provider_quota_callback_edges_require_exact_governance_and_transferred_
         assert "_admit_run_llm_call" in findings.escaped_class_helpers
 
 
+def _settlement_coordinator_execution_uses(roots: frozenset[str]) -> tuple[str, ...]:
+    """Every way the recovery coordinator, entered at ``roots``, can reach the execution service.
+
+    The closure is computed transitively over the coordinator's own methods,
+    so a new helper is covered as soon as a reachable method refers to it.
+    ``__init__`` is always a root, since constructing the coordinator runs it.
+    A use is any ``self._execution`` access (outside ``__init__``'s one
+    store), any ``self`` that is not an attribute receiver (passed onward,
+    aliased, or handed to ``getattr``/``type``), any dunder attribute of
+    ``self``, and any use of ``__init__``'s execution parameter besides that store.
+    """
+    from elspeth.web.execution.recovery import RunRecoveryCoordinator
+
+    coordinator = _class_node(RunRecoveryCoordinator)
+    methods = {member.name: member for member in coordinator.body if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    reached: set[str] = set()
+    pending = [name for name in sorted(roots | {"__init__"}) if name in methods]
+    missing = sorted(roots - methods.keys())
+    while pending:
+        name = pending.pop()
+        if name in reached:
+            continue
+        reached.add(name)
+        for node in ast.walk(methods[name]):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "self"
+                and node.attr in methods
+                and node.attr not in reached
+            ):
+                pending.append(node.attr)
+    uses = [f"{name}: not a coordinator method" for name in missing]
+    init = methods["__init__"]
+    init_parameters = [parameter.arg for parameter in init.args.args]
+    execution_parameter = init_parameters[2] if len(init_parameters) > 2 else None
+    for name in sorted(reached):
+        method = methods[name]
+        parents = {child: node for node in ast.walk(method) for child in ast.iter_child_nodes(node)}
+        for node in ast.walk(method):
+            if not isinstance(node, ast.Name):
+                continue
+            parent = parents.get(node)
+            if node.id == "self":
+                if not (isinstance(parent, ast.Attribute) and parent.value is node):
+                    uses.append(f"{name}:{node.lineno}: bare self {ast.unparse(parent) if parent is not None else 'self'}")
+                    continue
+                assert isinstance(parent, ast.Attribute)
+                if parent.attr.startswith("__"):
+                    uses.append(f"{name}:{node.lineno}: {ast.unparse(parent)}")
+                elif parent.attr == "_execution":
+                    statement = parents.get(parent)
+                    is_init_store = (
+                        name == "__init__"
+                        and isinstance(parent.ctx, ast.Store)
+                        and isinstance(statement, ast.Assign)
+                        and statement.targets == [parent]
+                        and isinstance(statement.value, ast.Name)
+                        and statement.value.id == execution_parameter
+                    )
+                    if not is_init_store:
+                        uses.append(f"{name}:{node.lineno}: {ast.unparse(parents.get(parent, parent))}")
+            elif name == "__init__" and node.id == execution_parameter and isinstance(node.ctx, ast.Load):
+                statement = parent
+                if not (
+                    isinstance(statement, ast.Assign)
+                    and statement.value is node
+                    and len(statement.targets) == 1
+                    and ast.unparse(statement.targets[0]) == "self._execution"
+                ):
+                    uses.append(f"__init__:{node.lineno}: execution parameter {ast.unparse(statement) if statement else node.id}")
+    return tuple(uses)
+
+
+def _proven_settlement_coordinator_self_edges(owner: ast.ClassDef) -> frozenset[int]:
+    """The one reviewed bare ``self``: the engine-refusal hook's recovery coordinator.
+
+    ``_settle_engine_recovery_refusal`` constructs ``RunRecoveryCoordinator``
+    with the execution service and calls only its settlement methods. That
+    single constructor argument is admitted while the coordinator code those
+    calls reach provably never touches the execution service; any other bare
+    ``self`` stays a finding.
+    """
+    hooks = [
+        member for member in owner.body if isinstance(member, ast.AsyncFunctionDef) and member.name == "_settle_engine_recovery_refusal"
+    ]
+    if len(hooks) != 1:
+        return frozenset()
+    hook = hooks[0]
+    imported = [
+        alias
+        for node in ast.walk(hook)
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+        if (alias.asname or alias.name) == "RunRecoveryCoordinator"
+    ]
+    importers = [node for node in ast.walk(hook) if isinstance(node, ast.ImportFrom) and imported and imported[0] in node.names]
+    if not (
+        len(imported) == 1
+        and imported[0].name == "RunRecoveryCoordinator"
+        and imported[0].asname is None
+        and len(importers) == 1
+        and importers[0].module == "elspeth.web.execution.recovery"
+        and importers[0].level == 0
+    ):
+        return frozenset()
+    constructors = [
+        node
+        for node in ast.walk(hook)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "RunRecoveryCoordinator"
+    ]
+    if len(constructors) != 1:
+        return frozenset()
+    constructor = constructors[0]
+    if not (len(constructor.args) == 3 and isinstance(constructor.args[1], ast.Name) and constructor.args[1].id == "self"):
+        return frozenset()
+    parents = {child: node for node in ast.walk(hook) for child in ast.iter_child_nodes(node)}
+    assignment = parents.get(constructor)
+    if not (isinstance(assignment, ast.Assign) and len(assignment.targets) == 1 and isinstance(assignment.targets[0], ast.Name)):
+        return frozenset()
+    name = assignment.targets[0].id
+    if [node for node in ast.walk(hook) if isinstance(node, ast.Name) and node.id == name and not isinstance(node.ctx, ast.Load)] != [
+        assignment.targets[0]
+    ]:
+        return frozenset()
+    roots: set[str] = set()
+    for node in ast.walk(hook):
+        if not (isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Load)):
+            continue
+        attribute = parents.get(node)
+        call = parents.get(attribute) if attribute is not None else None
+        if not (isinstance(attribute, ast.Attribute) and attribute.value is node and isinstance(call, ast.Call) and call.func is attribute):
+            return frozenset()
+        roots.add(attribute.attr)
+    if not roots or _settlement_coordinator_execution_uses(frozenset(roots)):
+        return frozenset()
+    return frozenset({id(constructor.args[1])})
+
+
+def test_engine_refusal_settlement_coordinator_never_reaches_execution() -> None:
+    """The proof behind the one admitted bare ``self`` in the execution service.
+
+    Controls: the coordinator's own recovery entry points do read the
+    execution service, and the instrument must report them.
+    """
+    owner = _class_node(ExecutionServiceImpl)
+    assert _settlement_coordinator_execution_uses(frozenset({"_settle_recovery"})) == ()
+    assert len(_proven_settlement_coordinator_self_edges(owner)) == 1
+    for control in ("recover", "_reconcile_or_transfer"):
+        assert any("self._execution" in use for use in _settlement_coordinator_execution_uses(frozenset({control}))), control
+
+
 def test_every_worker_run_blob_progress_output_and_terminal_effect_uses_same_context() -> None:
     """No helper may mint a context or silently fall back to legacy writers."""
     owner = _class_node(ExecutionServiceImpl)
@@ -3836,6 +4186,8 @@ def test_every_worker_run_blob_progress_output_and_terminal_effect_uses_same_con
             and not (isinstance(node.value, ast.Name) and node.value.id == "self")
         )
     ]
+    settlement_coordinator_edges = _proven_settlement_coordinator_self_edges(owner)
+    dynamic_self_access = [node for node in dynamic_self_access if id(node) not in settlement_coordinator_edges]
     assert dynamic_self_access == [], "execution helpers must not escape static authority analysis through dynamic self access"
 
     unsafe_effect_lambdas = [
@@ -4014,7 +4366,7 @@ def _assert_edge_control(case: _EdgeControlCase) -> None:
 
 _BLOB_METADATA_EDGE = """
     def _entry(self, state, *, session_id, session_operation_context):
-        from {module} import {validator}
+        {imports}
 
         def _blob_get_metadata(blob_id):
             return self._call_async({receiver}.get_blob(blob_id, session_operation_context={context}))
@@ -4022,11 +4374,14 @@ _BLOB_METADATA_EDGE = """
         return {validator}(state, session_id=session_id, {keyword}=_blob_get_metadata)
 """
 
+_COST_VALIDATOR = "validate_pipeline_with_known_costs"
+
 
 def _blob_metadata_case(
     *,
     module: str = _VALIDATE_PIPELINE_MODULE,
     validator: str = "validate_pipeline",
+    imports: str | None = None,
     keyword: str = "blob_get_metadata",
     receiver: str = "self._blob_service",
     context: str = "session_operation_context",
@@ -4034,8 +4389,9 @@ def _blob_metadata_case(
     context_offenders: tuple[str, ...] = (),
     unresolved_receiver_count: int = 0,
 ) -> _EdgeControlCase:
+    import_lines = f"from {module} import {validator}" if imports is None else imports
     return _EdgeControlCase(
-        body=_BLOB_METADATA_EDGE.format(module=module, validator=validator, keyword=keyword, receiver=receiver, context=context),
+        body=_BLOB_METADATA_EDGE.format(imports=import_lines, validator=validator, keyword=keyword, receiver=receiver, context=context),
         closure="_blob_get_metadata",
         admitted=admitted,
         context_offenders=context_offenders,
@@ -4052,35 +4408,338 @@ def _blob_metadata_case(
         ("other-module-binding-escapes", _blob_metadata_case(module="elspeth.web.execution.staging", admitted=False)),
         ("admitted-wrong-context-flagged", _blob_metadata_case(admitted=True, context="other_context", context_offenders=("get_blob",))),
         ("admitted-wrong-receiver-flagged", _blob_metadata_case(admitted=True, receiver="self._staging", unresolved_receiver_count=1)),
+        ("cost-entry-exact-admitted", _blob_metadata_case(validator=_COST_VALIDATOR, admitted=True)),
+        (
+            "cost-entry-shared-import-admitted",
+            _blob_metadata_case(
+                validator=_COST_VALIDATOR,
+                imports=f"from {_VALIDATE_PIPELINE_MODULE} import validate_pipeline, {_COST_VALIDATOR}",
+                admitted=True,
+            ),
+        ),
+        (
+            "cost-entry-other-module-escapes",
+            _blob_metadata_case(validator=_COST_VALIDATOR, module="elspeth.web.execution.staging", admitted=False),
+        ),
+        (
+            "cost-entry-not-admitted-by-the-sibling-binding",
+            _blob_metadata_case(
+                validator=_COST_VALIDATOR,
+                imports=(
+                    f"from {_VALIDATE_PIPELINE_MODULE} import validate_pipeline\n"
+                    f"        from elspeth.web.execution.staging import {_COST_VALIDATOR}"
+                ),
+                admitted=False,
+            ),
+        ),
+        (
+            "cost-entry-wrong-context-flagged",
+            _blob_metadata_case(validator=_COST_VALIDATOR, admitted=True, context="other_context", context_offenders=("get_blob",)),
+        ),
+        (
+            "cost-entry-wrong-receiver-flagged",
+            _blob_metadata_case(validator=_COST_VALIDATOR, admitted=True, receiver="self._staging", unresolved_receiver_count=1),
+        ),
+        (
+            "validate-pipeline-not-admitted-by-the-cost-entry-binding",
+            _blob_metadata_case(
+                imports=(
+                    "from elspeth.web.execution.staging import validate_pipeline\n"
+                    f"        from {_VALIDATE_PIPELINE_MODULE} import {_COST_VALIDATOR}"
+                ),
+                admitted=False,
+            ),
+        ),
+        (
+            "exact-import-plus-local-rebinding-escapes",
+            _blob_metadata_case(
+                imports=f"from {_VALIDATE_PIPELINE_MODULE} import validate_pipeline\n        validate_pipeline = check_pipeline",
+                admitted=False,
+            ),
+        ),
+        (
+            "same-statement-alias-rebinding-escapes",
+            _blob_metadata_case(
+                imports=f"from {_VALIDATE_PIPELINE_MODULE} import validate_pipeline, check_pipeline as validate_pipeline",
+                admitted=False,
+            ),
+        ),
+        (
+            "nested-nonlocal-rebinding-escapes",
+            _blob_metadata_case(
+                imports=(
+                    f"from {_VALIDATE_PIPELINE_MODULE} import validate_pipeline\n\n"
+                    "        def _swap():\n"
+                    "            nonlocal validate_pipeline\n"
+                    "            validate_pipeline = check_pipeline"
+                ),
+                admitted=False,
+            ),
+        ),
     ],
 )
-def test_blob_metadata_callback_edge_admits_only_the_exact_validate_pipeline_keyword(case_id: str, case: _EdgeControlCase) -> None:
+def test_blob_metadata_callback_edge_admits_only_the_exact_validator_keyword(case_id: str, case: _EdgeControlCase) -> None:
     _assert_edge_control(case)
 
 
 _BLOB_CONTENT_EDGE = """
     def _entry(self, state, *, session_id, session_operation_context):
-        from {module} import validate_pipeline
+        from {module} import {validator}
 
         def _blob_get_content(blob_id):
             return self._call_async(self._blob_service.read_blob_content(blob_id, session_operation_context=session_operation_context))
 
-        return validate_pipeline(state, session_id=session_id, {keyword}=_blob_get_content)
+        return {validator}(state, session_id=session_id, {keyword}=_blob_get_content)
 """
 
 
+@pytest.mark.parametrize("validator", ["validate_pipeline", _COST_VALIDATOR])
 @pytest.mark.parametrize(("keyword", "admitted"), [("blob_get_content", True), ("blob_content", False)])
-def test_blob_content_callback_edge_requires_exact_validator_keyword(keyword: str, admitted: bool) -> None:
+def test_blob_content_callback_edge_requires_exact_validator_keyword(keyword: str, admitted: bool, validator: str) -> None:
     """A renamed content callback is again an unreachable effect, not an accepted shortcut."""
     _assert_edge_control(
         _EdgeControlCase(
-            body=_BLOB_CONTENT_EDGE.format(module=_VALIDATE_PIPELINE_MODULE, keyword=keyword),
+            body=_BLOB_CONTENT_EDGE.format(module=_VALIDATE_PIPELINE_MODULE, validator=validator, keyword=keyword),
             closure="_blob_get_content",
             admitted=admitted,
             effect_name="read_blob_content",
             escaped_decoys=("read_blob_content",),
         )
     )
+
+
+_SAME_NAME_LOCAL_HELPERS = """
+    def _entry(self, state, *, session_id, session_operation_context):
+        def _step():
+            return self._reads()
+
+        return _step()
+
+    def _reads(self):
+        return None
+
+    def _other_reads(self):
+        return None
+
+    def _unreached(self):
+        def _step():
+            return self._other_reads()
+
+        return _step()
+"""
+
+_SAME_NAME_ASYNC_LOCAL_HELPERS = """
+    async def _entry(self, state, *, session_id, session_operation_context):
+        async def _step():
+            return self._reads()
+
+        return await _step()
+
+    def _reads(self):
+        return None
+
+    def _other_reads(self):
+        return None
+
+    async def _unreached(self):
+        async def _step():
+            return self._other_reads()
+
+        return await _step()
+"""
+
+_RECURSIVE_LOCAL_HELPER = """
+    def _entry(self, state, *, session_id, session_operation_context):
+        def _step(depth):
+            if depth:
+                return _step(depth - 1)
+            return self._reads()
+
+        return _step(1)
+
+    def _reads(self):
+        return None
+
+    def _other_reads(self):
+        return None
+"""
+
+
+@pytest.mark.parametrize(
+    "body", [_SAME_NAME_LOCAL_HELPERS, _SAME_NAME_ASYNC_LOCAL_HELPERS, _RECURSIVE_LOCAL_HELPER], ids=["sync", "async", "recursive"]
+)
+def test_local_helper_edge_follows_the_lexically_visible_definition(body: str) -> None:
+    """Two members each defining ``_step``: the edge in ``_entry`` follows ``_entry``'s own body, never the other's."""
+    reachable = [function.name for function in _execution_reachability(_synthetic_owner(body)).reachable]
+    assert "_reads" in reachable, reachable
+    assert "_other_reads" not in reachable, reachable
+
+
+def test_recursive_local_helper_reference_resolves_to_the_helper_itself() -> None:
+    owner = _synthetic_owner(_RECURSIVE_LOCAL_HELPER)
+    step = next(node for node in ast.walk(owner) if isinstance(node, ast.FunctionDef) and node.name == "_step")
+    assert _lexical_local_callable(step, "_step", _enclosing_function_map(owner)) is step
+
+
+_OTHER_MEMBER_DEFINES_STEP = """
+    def _reads(self):
+        return None
+
+    def _other_reads(self):
+        return None
+
+    def _unreached(self):
+        def _step():
+            return self._other_reads()
+
+        return _step()
+"""
+
+_UNFOLLOWABLE_LOCAL_HELPERS = {
+    "defined-twice-in-one-scope": """
+    def _entry(self, state, *, session_id, session_operation_context):
+        def _step():
+            return self._reads()
+
+        def _step():
+            return None
+
+        return _step()
+""",
+    "definition-plus-rebinding": """
+    def _entry(self, state, *, session_id, session_operation_context):
+        def _step():
+            return self._reads()
+
+        _step = self._other_reads
+        return _step()
+""",
+    "definition-only-in-dead-code": """
+    def _entry(self, state, *, session_id, session_operation_context):
+        return _step()
+
+        def _step():
+            return self._reads()
+""",
+    # The shapes below bind ``_step`` in ``inner`` in a way ``_binding_nodes`` counts (some of
+    # them do not shadow in Python), while ``_entry`` still defines it: refused, never skipped.
+    "inner-nonlocal": """
+    def _entry(self, state, *, session_id, session_operation_context):
+        def _step():
+            return self._reads()
+
+        def inner():
+            nonlocal _step
+            return _step()
+
+        return inner()
+""",
+    "inner-comprehension-target": """
+    def _entry(self, state, *, session_id, session_operation_context):
+        def _step():
+            return self._reads()
+
+        def inner(xs):
+            names = [_step for _step in xs]
+            return _step(), names
+
+        return inner([])
+""",
+    "inner-class-body-assignment": """
+    def _entry(self, state, *, session_id, session_operation_context):
+        def _step():
+            return self._reads()
+
+        def inner():
+            class K:
+                _step = 1
+
+            return _step(), K
+
+        return inner()
+""",
+    "deeper-nested-global": """
+    def _entry(self, state, *, session_id, session_operation_context):
+        def _step():
+            return self._reads()
+
+        def inner():
+            def deeper():
+                global _step
+
+            deeper()
+            return _step()
+
+        return inner()
+""",
+    "inner-del": """
+    def _entry(self, state, *, session_id, session_operation_context):
+        def _step():
+            return self._reads()
+
+        def inner():
+            del _step
+            return _step()
+
+        return inner()
+""",
+    "inner-parameter-shadowing": """
+    def _entry(self, state, *, session_id, session_operation_context):
+        def _step():
+            return self._reads()
+
+        def inner(_step):
+            return _step()
+
+        return inner(None)
+""",
+    "inner-dead-definition-over-outer-live-definition": """
+    def _entry(self, state, *, session_id, session_operation_context):
+        def _step():
+            return self._other_reads()
+
+        def inner():
+            return _step()
+
+            def _step():
+                return self._reads()
+
+        return inner()
+""",
+}
+
+
+@pytest.mark.parametrize("body", list(_UNFOLLOWABLE_LOCAL_HELPERS.values()), ids=list(_UNFOLLOWABLE_LOCAL_HELPERS))
+def test_local_helper_edge_refuses_a_local_definition_it_cannot_follow(body: str) -> None:
+    """A local name the gate cannot follow to one plain def is refused, never skipped as non-local."""
+    with pytest.raises(AssertionError, match="does not resolve to exactly one lexical definition"):
+        _execution_reachability(_synthetic_owner(body + _OTHER_MEMBER_DEFINES_STEP))
+
+
+_NON_LOCAL_SAME_NAME = {
+    "import": """
+    def _entry(self, state, *, session_id, session_operation_context):
+        from elspeth.web.execution.staging import _step
+
+        return _step()
+""",
+    "parameter": """
+    def _entry(self, state, *, session_id, session_operation_context, _step=None):
+        return _step()
+""",
+    "module-name": """
+    def _entry(self, state, *, session_id, session_operation_context):
+        return _step()
+""",
+}
+
+
+@pytest.mark.parametrize("body", list(_NON_LOCAL_SAME_NAME.values()), ids=list(_NON_LOCAL_SAME_NAME))
+def test_name_without_a_local_definition_is_not_a_local_edge(body: str) -> None:
+    """Another member's helper of the same name is neither followed nor a refusal."""
+    reachable = [function.name for function in _execution_reachability(_synthetic_owner(body + _OTHER_MEMBER_DEFINES_STEP)).reachable]
+    assert "_entry" in reachable, reachable
+    assert "_other_reads" not in reachable, reachable
 
 
 _PROOF_RESOLVER_EDGE = """
@@ -4419,6 +5078,12 @@ def test_admission_cleanup_scanner_controls(mutation: str) -> None:
     elif mutation == "rebind":
         settlement.body.insert(0, ast.parse("lease = other_lease").body[0])
     ast.fix_missing_locations(owner)
+    if mutation == "coroutine_rebound":
+        # A local coroutine that is both defined and rebound has no single lexical definition: the
+        # reachability walk refuses it outright instead of leaving its body to the decoy check.
+        with pytest.raises(AssertionError, match=r"local callable 'finish_cleanup'.*does not resolve to exactly one lexical definition"):
+            _execution_effect_findings(owner)
+        return
     findings = _execution_effect_findings(owner)
     decoys = [_call_name(call) for call in findings.unreachable_decoys]
     if mutation in {
@@ -4428,7 +5093,6 @@ def test_admission_cleanup_scanner_controls(mutation: str) -> None:
         "dead",
         "unscheduled",
         "decorated",
-        "coroutine_rebound",
         "duplicate_callback",
         "rebind",
     }:
@@ -4541,6 +5205,12 @@ def _assert_async_completion_close_owner(owner: ast.ClassDef, helper: ast.AsyncF
     assert len(handler.body) == 1 and ast.unparse(handler.body[0]) == "failed_loss_watcher = original"
     close_try = close_function.body[close_function.body.index(join) + 1]
     assert isinstance(close_try, ast.Try) and len(close_try.body) == 1
+    # No statement ahead of the owned close may leave the method.
+    assert not any(
+        isinstance(node, (ast.Return, ast.Raise))
+        for statement in close_function.body[: close_function.body.index(close_try)]
+        for node in ast.walk(statement)
+    ), "an early exit can skip the owned close"
     close_edge = close_try.body[0]
     assert isinstance(close_edge, ast.Expr) and isinstance(close_edge.value, ast.Await) and close_edge.value.value is close_call
     helper_closes = [node for node in ast.walk(helper) if isinstance(node, ast.Call) and ast.unparse(node.func) == "lease.close"]
@@ -4644,6 +5314,158 @@ def test_execution_lease_ast_clones_ignore_foreign_parent_metadata(scanner: str)
     finally:
         shared_context.__dict__.clear()
         shared_context.__dict__.update(original_metadata)
+
+
+_RECOVERY_CALLBACK_MUTATIONS = (
+    # parameters
+    "star_args",
+    "star_kwargs",
+    "extra_positional",
+    "second_parameter",
+    "positional",
+    "not_last",
+    "required",
+    "non_none_default",
+    # reads and handlers
+    "alias",
+    "outside_handler",
+    "missing_handler",
+    "third_handler",
+    "passes_lease",
+    "scheduled_call",
+    "bare_call",
+    "keyword_argument",
+    "rebound_exception",
+    "missing_read",
+    "dropped_return",
+    "extra_statement",
+    "broad_handler",
+    # the restore try
+    "finally_on_try",
+    "else_on_try",
+    "non_restore_try",
+    # ownership position
+    "in_loop",
+    "before_obligation",
+    "after_registration",
+    "after_watcher",
+)
+
+
+@pytest.mark.parametrize("mutation", ["none", *_RECOVERY_CALLBACK_MUTATIONS])
+def test_recovery_settlement_callback_runs_only_while_the_caller_owns_the_lease(mutation: str) -> None:
+    owner = _class_node(ExecutionServiceImpl)
+    recovery = next(member for member in owner.body if isinstance(member, ast.AsyncFunctionDef) and member.name == "recover_run")
+    roots = {"self", "run", "session_operation_lease", "resume_existing"}
+    handlers = [
+        node
+        for node in ast.walk(recovery)
+        if isinstance(node, ast.ExceptHandler) and isinstance(node.type, ast.Name) and node.type.id == "ExecutionEnvelopeRefused"
+    ]
+    assert len(handlers) == 2
+    handler = handlers[0]
+    assert handler.name is not None
+    refusal_if = handler.body[0]
+    assert isinstance(refusal_if, ast.If)
+    callback_calls = [
+        node
+        for node in ast.walk(handler)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == _RECOVERY_SETTLEMENT_CALLBACK
+    ]
+    assert len(callback_calls) == 1
+    restore_try = next(node for node in ast.walk(recovery) if isinstance(node, ast.Try) and any(item is handler for item in node.handlers))
+    callback = _RECOVERY_SETTLEMENT_CALLBACK
+
+    def statement_index(source: str) -> int:
+        return next(index for index, statement in enumerate(recovery.body) if ast.unparse(statement).startswith(source))
+
+    def refusal_test(source: str) -> None:
+        refusal_if.test = ast.parse(source.format(cb=callback, exc=handler.name), mode="eval").body
+
+    if mutation == "star_args":
+        recovery.args.vararg = ast.arg(arg="extra_args")
+    elif mutation == "star_kwargs":
+        recovery.args.kwarg = ast.arg(arg="extra_kwargs")
+    elif mutation == "extra_positional":
+        recovery.args.args.append(ast.arg(arg="other_input"))
+    elif mutation == "second_parameter":
+        recovery.args.kwonlyargs.append(ast.arg(arg="other_callback"))
+        recovery.args.kw_defaults.append(ast.Constant(value=None))
+    elif mutation == "positional":
+        recovery.args.args.append(recovery.args.kwonlyargs.pop())
+        recovery.args.defaults.append(recovery.args.kw_defaults.pop())
+    elif mutation == "not_last":
+        recovery.args.kwonlyargs.reverse()
+        recovery.args.kw_defaults.reverse()
+    elif mutation == "required":
+        recovery.args.kw_defaults[-1] = None
+    elif mutation == "non_none_default":
+        recovery.args.kw_defaults[-1] = ast.Constant(value=0)
+    elif mutation == "alias":
+        recovery.body.insert(statement_index("obligation = ") + 1, ast.parse(f"settle = {callback}").body[0])
+    elif mutation == "outside_handler":
+        recovery.body.insert(statement_index("assert run.pipeline_yaml"), ast.parse(f"await {callback}(refusal)").body[0])
+    elif mutation == "missing_handler":
+        handler.body[0] = refusal_if.body[0]
+    elif mutation == "third_handler":
+        admitted_restore = statement_index("if restored is None:")
+        recovery.body.insert(admitted_restore + 1, copy.deepcopy(recovery.body[admitted_restore]))
+    elif mutation == "passes_lease":
+        callback_calls[0].args.append(ast.Name(id="session_operation_lease", ctx=ast.Load()))
+    elif mutation == "scheduled_call":
+        refusal_test("{cb} is None or not asyncio.create_task({cb}({exc}))")
+    elif mutation == "bare_call":
+        refusal_test("{cb} is None or not {cb}({exc})")
+    elif mutation == "keyword_argument":
+        refusal_test("{cb} is None or not await {cb}({exc}, record=False)")
+    elif mutation == "rebound_exception":
+        handler.body.insert(0, ast.parse(f"{handler.name} = unrelated_refusal").body[0])
+    elif mutation == "missing_read":
+        refusal_test("not await {cb}({exc})")
+    elif mutation == "dropped_return":
+        handler.body.pop()
+    elif mutation == "extra_statement":
+        handler.body.insert(0, ast.parse(f"{handler.name}.lease = session_operation_lease").body[0])
+    elif mutation == "broad_handler":
+        handler.type = ast.Name(id="Exception", ctx=ast.Load())
+    elif mutation == "finally_on_try":
+        restore_try.finalbody = [ast.Pass()]
+    elif mutation == "else_on_try":
+        restore_try.orelse = [ast.Pass()]
+    elif mutation == "non_restore_try":
+        restore = restore_try.body[0]
+        assert isinstance(restore, ast.Assign) and isinstance(restore.value, ast.Await) and isinstance(restore.value.value, ast.Call)
+        assert isinstance(restore.value.value.func, ast.Attribute)
+        restore.value.value.func.attr = "_restore_unadmitted_run"
+    elif mutation == "in_loop":
+        admitted_restore = recovery.body[statement_index("if restored is None:")]
+        assert isinstance(admitted_restore, ast.If)
+        loop = ast.parse("for _attempt in range(2):\n    pass\n").body[0]
+        assert isinstance(loop, ast.For)
+        loop.body = admitted_restore.body
+        admitted_restore.body = [loop]
+    elif mutation == "before_obligation":
+        governed = recovery.body.pop(statement_index("if self._settings.workflow_governance"))
+        recovery.body.insert(statement_index("obligation = "), governed)
+    elif mutation in {"after_registration", "after_watcher"}:
+        # Move the admitted-path restore, with its handler, past the transfer.
+        moved = recovery.body.pop(statement_index("if restored is None:"))
+        watcher_at = statement_index("watcher = ")
+        recovery.body.insert(watcher_at if mutation == "after_registration" else watcher_at + 1, moved)
+    ast.fix_missing_locations(recovery)
+
+    shapes_seen: list[str] = []
+    edges = _exact_recovery_lease_owner_edges(recovery, shapes_seen=shapes_seen)
+    if mutation == "none":
+        assert _recovery_settlement_callback(recovery, roots) == frozenset({callback})
+        assert shapes_seen == [_RECOVERY_REVIEWED_SHAPE]
+        assert len(edges) == 5
+    else:
+        assert _recovery_settlement_callback(recovery, roots) is None
+        # Accept the mutant's own canonical shape, so the pin is not what rejects it.
+        if shapes_seen:
+            edges = _exact_recovery_lease_owner_edges(recovery, reviewed_shape=shapes_seen[0])
+        assert edges == frozenset()
 
 
 def test_submit_failure_terminalizes_under_same_context_before_authority_returns() -> None:

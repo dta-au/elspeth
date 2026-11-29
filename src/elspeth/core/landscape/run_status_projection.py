@@ -9,6 +9,7 @@ from sqlalchemy import func, select
 from elspeth.contracts import NodeStateStatus, NodeType
 from elspeth.contracts.enums import FrameKind, GroupSettlementReason
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.core.landscape._database_ops import ReadOnlyDatabaseOps
 from elspeth.core.landscape.schema import (
     node_states_table,
@@ -224,7 +225,7 @@ class AuditRunStatusProjection:
                     f"states, so this is a Tier-1 audit-database integrity violation."
                 )
             try:
-                error_payload = json.loads(db_row.error_json)
+                error_payload = canonical_json_loads(db_row.error_json)
             except json.JSONDecodeError as exc:
                 raise AuditIntegrityError(
                     f"FAILED barrier node_state for node {db_row.node_id!r} / row {db_row.row_id!r} in run "

@@ -48,7 +48,7 @@ def test_readme_upgrading_section_states_the_standing_policy() -> None:
     preamble = " ".join(readme.split(UPGRADING_HEADING, maxsplit=1)[1].split("\n### ", maxsplit=1)[0].split())
 
     assert "Apply each release's upgrade actions in order, oldest first" in preamble
-    assert "Backwards compatibility is permitted and considered from 0.8.5 within explicitly supported boundaries" in preamble
+    assert "There is no backwards compatibility before 1.0; 1.0 will carry full backwards compatibility" in preamble
     assert "None of these releases authorizes an in-place migration, reset or downgrade" in preamble
     assert "](CHANGELOG.md)" in preamble
 
@@ -59,19 +59,33 @@ def test_readme_operational_cutover_states_the_live_schema_epochs() -> None:
     readme = _readme_text()
     text = _section(readme, f"\n## What changed in {version}\n")
 
-    assert f"{version} changes canonical hashing for new runs" in text
-    assert "improves worker coordination and recovery" in text
-    assert f"Session epoch {SESSION_SCHEMA_EPOCH} and Landscape epoch {SQLITE_SCHEMA_EPOCH} are unchanged from 0.8.17" in text
+    assert f"{version} settles stuck web runs with a reason" in text
+    assert "shows a known per-row input cost on LLM nodes" in text
+    assert f"Session epoch {SESSION_SCHEMA_EPOCH} and Landscape epoch {SQLITE_SCHEMA_EPOCH} are unchanged from 0.8.18" in text
     assert "this release adds no schema-epoch cutover" in text
-    assert "existing 0.8.17 session and Landscape stores open unchanged" in text
-    assert "Finish CLI runs and interrupted web runs before upgrading" in text
-    assert "Upgrading from 0.8.16 or earlier means applying the 0.8.17 and 0.8.16 upgrade notes first" in text
-    assert "Backwards compatibility is permitted and considered from 0.8.5 within explicitly supported boundaries" in text
+    assert "existing 0.8.18 session and Landscape stores open unchanged" in text
+    assert "Resuming a run across a release is not supported: finish or abandon interrupted runs before upgrading" in text
+    assert "every interrupted web run is refused, and so is a CLI run with an LLM step" in text
+    assert "Upgrading from 0.8.17 or earlier means applying the 0.8.18 and 0.8.17 upgrade notes first" in text
+    assert "There is no backwards compatibility before 1.0; 1.0 will carry full backwards compatibility" in text
     assert "authorizes no in-place migration, reset or downgrade" in text
     assert f"Package metadata is {version};" in text
     assert "the package version alone does not establish qualification or image publication" in text
     assert "Automatic image publication from main is held" in text
     assert "verify the release tag and image digest" in text
+
+
+def test_readme_keeps_the_0_8_18_upgrade_actions_as_a_historical_pin() -> None:
+    """The 0.8.18 entry keeps its run, Chroma and connection-sizing guidance."""
+    text = _upgrade_notes(_readme_text(), "0.8.18")
+
+    assert "0.8.18 changed no schema epoch; 0.8.17 session and Landscape stores open unchanged" in text
+    assert "Finish CLI runs and interrupted web runs before upgrading" in text
+    assert "a run recorded before canonical version `sha256-rfc8785-v2` cannot be continued" in text
+    assert "Upgrading from 0.8.16 or earlier means applying the 0.8.17 and 0.8.16 upgrade notes first" in text
+    assert "Chroma support is removed" in text
+    assert "size `max_connections` for 12 session-database connections per web process" in text
+    assert "Package metadata is" not in text
 
 
 def test_readme_keeps_the_0_8_17_upgrade_actions_as_a_historical_pin() -> None:

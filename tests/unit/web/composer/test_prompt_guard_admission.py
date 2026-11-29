@@ -14,7 +14,8 @@ from sqlalchemy import select
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
 from elspeth.contracts.prompt_guard import (
     PROMPT_GUARD_TRUST_KEY,
-    PromptGuardClient,
+    PromptGuardCall,
+    PromptGuardCallResult,
     PromptGuardDecision,
     PromptGuardRequest,
     PromptGuardTrust,
@@ -33,10 +34,11 @@ from elspeth.web.required_work import (
 )
 from elspeth.web.sessions.composer_operation_errors import project_composer_operation_error
 from elspeth.web.sessions.models import chat_messages_table, quota_provider_attempts_table
+from tests.helpers.prompt_guard_clients import SingleCallPromptGuardClient, request_from_call
 from tests.unit.web.sessions.test_token_usage_adapters import _quota_service
 
 
-class _GuardClient(PromptGuardClient):
+class _GuardClient(SingleCallPromptGuardClient):
     def __init__(self, decision: PromptGuardDecision) -> None:
         self.decision = decision
         self.requests: list[PromptGuardRequest] = []
@@ -53,9 +55,9 @@ class _GuardClient(PromptGuardClient):
     def timeout_seconds(self) -> float:
         return 1.0
 
-    async def inspect(self, request: PromptGuardRequest) -> PromptGuardDecision:
-        self.requests.append(request)
-        return self.decision
+    async def inspect_call(self, call: PromptGuardCall) -> PromptGuardCallResult:
+        self.requests.append(request_from_call(call))
+        return PromptGuardCallResult(self.decision)
 
 
 @pytest.fixture
@@ -106,14 +108,12 @@ async def test_allow_commits_sanitized_check_under_exact_family_before_return(au
     assert len(checks) == 1
     assert checks[0]["disposition"] == "allow"
     assert checks[0]["operation_id"] == custody.context.fence.operation_id
-    prompt_request, document_request = client.requests
-    assert checks[0]["request_hash"] == prompt_request.request_hash == document_request.request_hash
-    assert (checks[0]["units_scanned"], checks[0]["units_reused"]) == (2, 0)
+    (document_request,) = client.requests
+    assert checks[0]["request_hash"] == document_request.request_hash
+    assert (checks[0]["units_scanned"], checks[0]["units_reused"]) == (1, 0)
     serialized = json.dumps(checks)
     assert "TOOL-EVIDENCE-CANARY" not in serialized and "TRUSTED-RUBRIC-CANARY" not in serialized
-    # The user prompt and the documents are inspected in separate calls.
-    assert (prompt_request.user_prompt, prompt_request.documents) == (messages[-1]["content"], ())
-    assert document_request.user_prompt == ""
+    assert document_request.user_prompt == messages[-1]["content"]
     assert "TOOL-EVIDENCE-CANARY" in document_request.documents[0]
     assert "TRUSTED-RUBRIC-CANARY" not in json.dumps(document_request.documents)
     with engine.connect() as connection:
@@ -271,7 +271,7 @@ async def test_cancellation_joins_checker_and_commits_cancelled_audit_before_ret
     joined = asyncio.Event()
 
     class WaitingClient(_GuardClient):
-        async def inspect(self, request):
+        async def inspect_call(self, call):
             entered.set()
             try:
                 await asyncio.Future()

@@ -148,7 +148,13 @@ def _request(
         else attempt_evidence
     )
     factory.execution.sink_effects.record_attempt_result(
-        SinkEffectAttemptResult(attempt_id=attempt.attempt_id, evidence=recorded_evidence, latency_ms=1.0),
+        SinkEffectAttemptResult(
+            attempt_id=attempt.attempt_id,
+            evidence=recorded_evidence,
+            latency_ms=1.0,
+            member_scoped=False,
+            effect_member_ordinals=frozenset(range(len(members))),
+        ),
         coordination_token=leader_coordination_token(factory, effect.run_id),
     )
     return SinkEffectFinalizeRequest(
@@ -425,6 +431,8 @@ def test_result_derived_reconciled_retry_preserves_ordinals_and_returns_winner(
             attempt_id=attempt.attempt_id,
             evidence=encode_sink_effect_returned_result(reconciliation),
             latency_ms=1.0,
+            member_scoped=False,
+            effect_member_ordinals=frozenset({0, 1}),
         ),
         coordination_token=leader_coordination_token(factory, effect.run_id),
     )
@@ -650,6 +658,8 @@ def test_failsink_finalization_requires_and_uses_exact_primary_linkage(
                 )
             ),
             latency_ms=1.0,
+            member_scoped=False,
+            effect_member_ordinals=frozenset({0}),
         ),
         coordination_token=leader_coordination_token(factory, primary.run_id),
     )
@@ -776,6 +786,8 @@ def test_failsink_finalization_requires_and_uses_exact_primary_linkage(
                 )
             ),
             latency_ms=1.0,
+            member_scoped=False,
+            effect_member_ordinals=frozenset({0}),
         ),
         coordination_token=leader_coordination_token(factory, primary.run_id),
     )

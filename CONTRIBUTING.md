@@ -80,12 +80,12 @@ environment credentials and remote service access.
 
 - **No defensive programming** against our own code. Access typed fields directly (`obj.field`), not defensively (`getattr(obj, "field", None)`). See [Data Trust and Error Handling](docs/guides/data-trust-and-error-handling.md) for the trust-boundary rationale.
 - **Three-tier trust model.** Handle errors differently based on data origin: crash on audit data corruption, quarantine bad user data, validate external API responses at the boundary.
-- **Consider backwards compatibility from 0.8.5 onward.** Compatibility layers
-  and deprecation paths are permitted when justified by supported interfaces,
-  data or workflows; perpetual support for historical versions is not promised.
-  State the supported boundary and preserve existing preserve/refuse contracts
-  unless a separate change is approved. Remove obsolete and commented-out code;
-  this policy alone does not authorize migrations, resets or downgrades.
+- **No backwards compatibility before 1.0.** 1.0 will carry full backwards
+  compatibility. Do not write migration code, dual reads or fallback parsers
+  for older versions or formats. State every breaking change, and preserve
+  existing preserve/refuse contracts unless a separate change is approved.
+  Remove obsolete and commented-out code; this policy alone does not authorize
+  migrations, resets or downgrades.
 - **Test through production code paths.** Integration tests must use `ExecutionGraph.from_plugin_instances()` and `instantiate_plugins_from_config()`, not manually constructed objects.
 
 ## Writing Tests
@@ -624,6 +624,64 @@ The path is resolved from the config file's own directory, not the repo root.
 Distinct backend and frontend ports do not isolate it, so two concurrent
 Playwright runs in one worktree corrupt each other's authenticated state. Run
 every Playwright suite sequentially per worktree.
+
+### Gate: no test module loaded as a pytest plugin
+
+**Pins:** that no module under `tests/` (conftests included) names, in
+`pytest_plugins`, a module whose last dotted component starts with `test_` or
+ends with `_test`.
+`tests/unit/architecture/test_pytest_plugin_targets.py` enumerates through
+`iter_gate_sources` and reads the AST, never the text. Those two leaf shapes
+are pytest's default `python_files` (`test_*.py` and `*_test.py`), so the
+gate also fails if the configuration ever sets `python_files` to other
+patterns; update its leaf rule to match them.
+
+```bash
+.venv/bin/python -m pytest tests/unit/architecture/test_pytest_plugin_targets.py
+```
+
+**Why.** A fixture borrowed from a test module this way resolves by
+accident. Inside a package, pytest registers a module's fixtures once: if the
+provider file is collected before its consumer, the fixtures stay scoped to
+the provider and the consumer fails with `fixture '...' not found`. Outside a
+package, the provider is imported under two module names, each with its own
+module state, and adding an `__init__.py` breaks every consumer. Sorted
+collection order hid both.
+
+**What it accepts.** The gate fails closed on anything it cannot read
+statically. It accepts only a module-level plain assignment (`=` with one
+target, or an annotated assignment with a value) of a literal: a string,
+which the gate splits on commas exactly as pytest does, or a list or tuple of
+strings, whose elements pytest does not split. Every other place the name is
+spelled as a variable, an attribute, an import, a keyword, or the name of a
+`def`, `class`, `except` capture or `match` capture is a finding at its file
+and line: an assignment inside a function, class or
+`if`/`try` block, `+=`, `.append`/`.extend`/`.insert` or any other method
+call, an item write, `del`, destructuring, a chained assignment
+(`alias = pytest_plugins = []` would let `alias.append` change the list), a
+walrus, an annotation without a value, a read
+of the name (so an alias cannot be mutated later), an import of it, a `def`
+or `class` of that name, and an attribute named `pytest_plugins` on any
+object. The gate also fails when its walk did
+not reach its own file or found no declaration at all, so a wrong root cannot
+pass it vacuously; it does not pin which declarations exist.
+
+**Limits.** It does not see a write that never spells the name
+(`globals()` or `vars()` item writes, `setattr`, `exec`), a star import of a
+module that declares it, a module `__getattr__`, plugins named outside
+`tests/` (`-p` options, `PYTEST_PLUGINS`), or a fixture module that itself
+imports from a test module: only the named module's last component is
+checked. Nor does it report a spelling that cannot bind the module's name: a
+function or lambda parameter, a type parameter, a bare `global` or `nonlocal`
+(a write after it is a finding), or the module in `from pytest_plugins import x`.
+
+**Fixing a red.** Move the shared fixture, and every helper it needs, into a
+module under `tests/fixtures/` or the nearest common `conftest.py`. Bind it in
+each user by assignment (`operation_store = composer_operation_store.operation_store`);
+pytest discovers that module attribute as the user's own fixture. Do not use
+`from ... import operation_store`: ruff reports F401 and F811 where a test
+takes the fixture as an argument. A `tests/fixtures/` module may still be
+listed in `pytest_plugins` when its fixtures are meant to be global.
 
 ### Gate walker and scratch directory
 

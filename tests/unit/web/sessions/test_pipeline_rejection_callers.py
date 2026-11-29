@@ -41,10 +41,11 @@ from elspeth.web.sessions.manual_proposal_failure import ComposerManualProposalF
 from elspeth.web.sessions.models import composition_proposals_table, proposal_events_table
 from elspeth.web.sessions.routes._helpers import _initial_composition_state
 from elspeth.web.sessions.routes.composer import pipeline_settlement
+from tests.fixtures import composer_operation_store
 from tests.fixtures.composer_fakes import install_restricted_plugin_policy, interpretation_surfacing_stub
 from tests.unit.web.sessions.test_pipeline_rejection_required import prepared_rejection
 
-pytest_plugins = ("tests.unit.web.coordination.test_composer_operation_authority",)
+operation_store = composer_operation_store.operation_store
 
 # Bounds a hang in the planner resource-race test. The passing path takes
 # milliseconds; the guard only decides how long a genuine hang runs before the

@@ -11,6 +11,7 @@ from elspeth.contracts.call_data import HTTPCallRequest
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import CallStatus, CallType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, VerificationMismatchError
+from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.row_data import CallDataResult, CallDataState
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession, _verification_response
@@ -73,6 +74,27 @@ def test_replay_consumes_exact_source_call_and_fails_on_missing_occurrence() -> 
     assert lookup["current_call_index"] == 0
 
 
+def test_replay_preserves_canonical_double_in_error_evidence() -> None:
+    factory, call = _factory()
+    call.status = CallStatus.ERROR
+    call.error_json = canonical_json({"kind": "source_error", "value": float(2**60)})
+    session = AuditedCallModeSession(
+        factory, current_run_id="current", source_run_id="source", mode=RunMode.REPLAY, coordination_token=_CURRENT_TOKEN
+    )
+
+    evidence = session.replay_call(
+        call_type=CallType.HTTP,
+        request_data={"method": "GET", "url": "https://example.org/"},
+        current_state_id="current-state",
+        current_operation_id=None,
+        current_call_index=0,
+    )
+
+    assert evidence.error_data is not None
+    assert evidence.error_data["value"] == float(2**60)
+    assert type(evidence.error_data["value"]) is float
+
+
 def test_missing_archived_response_refuses_before_replay() -> None:
     factory, _ = _factory()
     factory.execution.get_call_response_data.return_value = CallDataResult(state=CallDataState.HASH_ONLY, data=None)
@@ -125,6 +147,42 @@ def test_verify_persists_mismatch_and_refuses_success() -> None:
     assert "All other response fields are compared" in message
     assert "x-request-id, Set-Cookie, cf-ray, rate-limit headers, and system_fingerprint" in message
     assert "Both complete raw responses remain in the audit trail" in message
+
+
+def test_verify_rehashes_canonical_double_in_recorded_error_equal_to_live_error() -> None:
+    factory, call = _factory()
+    call.status = CallStatus.ERROR
+    error = {"kind": "source_error", "value": float(2**60)}
+    call.error_json = canonical_json(error)
+    session = AuditedCallModeSession(
+        factory, current_run_id="current", source_run_id="source", mode=RunMode.VERIFY, coordination_token=_CURRENT_TOKEN
+    )
+    session.admit_verify_call(
+        call_type=CallType.HTTP,
+        request_data={"method": "GET", "url": "https://example.org/"},
+        current_state_id="current-state",
+        current_operation_id=None,
+        current_call_index=0,
+    )
+
+    decision = session.verify_call(
+        call_type=CallType.HTTP,
+        request_data={"method": "GET", "url": "https://example.org/"},
+        current_state_id="current-state",
+        current_operation_id=None,
+        current_call_index=0,
+        current_call_id="current-call",
+        live_status=CallStatus.ERROR,
+        live_response_data={"status_code": 200, "transport": {"body_b64": ""}},
+        live_error_data=dict(error),
+    )
+
+    assert decision.differences == {}
+    assert decision.is_match is True
+    recorded = factory.execution.record_verification_decision.call_args.kwargs
+    assert recorded["is_match"] is True
+    assert recorded["differences_json"] == "{}"
+    session.assert_complete()
 
 
 @pytest.mark.parametrize("call_type", [CallType.HTTP, CallType.HTTP_REDIRECT])

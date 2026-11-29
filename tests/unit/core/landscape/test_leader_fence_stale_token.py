@@ -252,7 +252,7 @@ def _stale_attempt_request() -> SinkEffectAttemptRequest:
 
 
 def _stale_attempt_result() -> SinkEffectAttemptResult:
-    return SinkEffectAttemptResult(attempt_id=_STALE_ATTEMPT_ID, evidence={}, latency_ms=1.0)
+    return SinkEffectAttemptResult(attempt_id=_STALE_ATTEMPT_ID, evidence={}, latency_ms=1.0, member_scoped=False)
 
 
 def _stale_commit_result() -> SinkEffectCommitResult:
@@ -1660,6 +1660,38 @@ class TestValidTokenFenceSemantics:
         assert reset == 2
         assert [_work_item_row(db, token_id)["barrier_adopted_epoch"] for token_id, _work_item_id in blocked_ids] == [None, None]
         assert _work_item_row(db, terminal_token_id)["barrier_adopted_epoch"] == token.leader_epoch
+
+    def test_reset_adoption_marker_to_pending_exact_count_mismatch_rolls_back(self, db: LandscapeDB, token: CoordinationToken) -> None:
+        """With ``expected_count``, a short reset raises inside the transaction and resets nothing.
+
+        Two BLOCKED adopted rows and one terminal row are passed with an
+        expected count of three. Only two can reset, so the verb refuses, and
+        because the refusal is inside the fenced transaction both BLOCKED rows
+        keep their adoption marker. The matching count then resets both.
+        """
+        repo = TokenSchedulerRepository(db.engine)
+        blocked = [self._adopt_blocked_row(db, repo, sequence=sequence, token=token) for sequence in (0, 1)]
+        terminal_token_id, terminal_work_item_id = self._adopt_blocked_row(db, repo, sequence=2, token=token)
+        with db.engine.begin() as conn:
+            conn.execute(
+                update(token_work_items_table)
+                .where(token_work_items_table.c.work_item_id == terminal_work_item_id)
+                .values(status=TokenWorkStatus.TERMINAL.value)
+            )
+        ids = [work_item_id for _token_id, work_item_id in blocked] + [terminal_work_item_id]
+
+        with pytest.raises(AuditIntegrityError, match=r"reset 2 BLOCKED rows .* expected exactly 3"):
+            repo.reset_adoption_marker_to_pending(work_item_ids=ids, coordination_token=token, expected_count=3)
+
+        assert [_work_item_row(db, token_id)["barrier_adopted_epoch"] for token_id, _work_item_id in blocked] == [
+            token.leader_epoch,
+            token.leader_epoch,
+        ], "a refused exact-count reset must roll back every row it touched"
+        assert _work_item_row(db, terminal_token_id)["barrier_adopted_epoch"] == token.leader_epoch
+        assert _fence_refusals(db, "reset_adoption_marker_to_pending") == []
+
+        assert repo.reset_adoption_marker_to_pending(work_item_ids=ids, coordination_token=token, expected_count=2) == 2
+        assert [_work_item_row(db, token_id)["barrier_adopted_epoch"] for token_id, _work_item_id in blocked] == [None, None]
 
     def test_reset_adoption_marker_to_pending_empty_ids_opens_no_transaction(self, db: LandscapeDB, token: CoordinationToken) -> None:
         """No ids means no database effect, so the early return precedes the fence entirely.

@@ -78,17 +78,20 @@ class ResultContents:
     source_param="result",
     suppresses=("R1", "R5"),
     invariant=(
-        "raises MalformedResponseError unless result.contents is a list of objects whose markdown, when present, "
-        "is a str and whose document contents carry integer 1 <= startPageNumber <= endPageNumber; never coerces"
+        "raises MalformedResponseError unless result.contents is a list of objects whose kind is document or "
+        "audioVisual, whose markdown, when non-null, is a str, and whose document contents carry integer "
+        "1 <= startPageNumber <= endPageNumber; never coerces"
     ),
     test_ref="tests/unit/plugins/transforms/azure/test_content_understanding.py::test_parse_result_contents_rejects_malformed_results",
-    test_fingerprint="2824d62aeb7783c0629e3607f9ce795aebeadcff6a1f4b00f99277711de2057f",
+    test_fingerprint="29181967b56349cf52b965fcba03d7da65b849b7325cb3e610ab27583596d911",
 )
 def parse_result_contents(result: Mapping[str, Any]) -> ResultContents:
     """Validate ``result.contents`` and construct the owned ``ResultContents``."""
     if "contents" not in result:
         raise MalformedResponseError("result.contents is required")
-    contents = facet_list(result, "contents")
+    contents = result["contents"]
+    if not isinstance(contents, list):
+        raise MalformedResponseError(f"result.contents must be list, got {type(contents).__name__}")
     items: list[Mapping[str, Any]] = []
     markdown_parts: list[str] = []
     page_count = 0
@@ -101,7 +104,16 @@ def parse_result_contents(result: Mapping[str, Any]) -> ResultContents:
             if not isinstance(markdown, str):
                 raise MalformedResponseError(f"contents[].markdown must be str, got {type(markdown).__name__}")
             markdown_parts.append(markdown)
-        if content.get("kind") == "document":
+        if "kind" not in content:
+            raise MalformedResponseError("contents[].kind must be document or audioVisual, got missing")
+        kind = content["kind"]
+        # Report the type or a fixed reason, never the provider's value: the
+        # message lands in audit error records and the value is unbounded.
+        if not isinstance(kind, str):
+            raise MalformedResponseError(f"contents[].kind must be str, got {type(kind).__name__}")
+        if kind not in {"document", "audioVisual"}:
+            raise MalformedResponseError("contents[].kind must be document or audioVisual, got an unknown kind")
+        if kind == "document":
             start = content.get("startPageNumber")
             end = content.get("endPageNumber")
             if type(start) is not int or type(end) is not int or not 1 <= start <= end <= _MAX_PAGE_NUMBER:

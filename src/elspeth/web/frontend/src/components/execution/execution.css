@@ -6,7 +6,7 @@
    .progress-failed-msg, .progress-errors, .progress-errors-*, .progress-error-*,
    .run-outcome-notice*, .runs-history-backdrop, .runs-history-drawer,
    .runs-history-drawer-header, .runs-history-drawer-body, .runs-history-list,
-   .runs-history-item, .runs-history-item-corruption.
+   .runs-history-item, .runs-history-item-corruption, .runs-history-settlement.
    (The remaining .runs-history-* row/typography rules are historical tenants
    of header.css:6; the drawer SURFACE rules live here with the component.) */
 
@@ -141,6 +141,18 @@
   color: var(--color-error);
   font-size: var(--font-size-sm);
   font-weight: 600;
+}
+
+/* Why the system stopped a cancelled run (the typed settlement message), shown
+   in the normal view beside the StatusBadge. It takes the type and spacing of
+   .runs-history-item-corruption, its neighbour in the same actions row, so the
+   two row messages line up. It is not an alert, so it carries none of that
+   rule's error border, tint or weight. It uses the secondary text colour, like
+   the drawer heading. */
+.runs-history-settlement {
+  padding: var(--space-2xs) var(--space-sm);
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-sm);
 }
 
 /* Per-STATE failure provenance, rendered at one site regardless of the detail

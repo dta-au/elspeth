@@ -8,7 +8,6 @@ All functions accept (db, factory) as their first two parameters.
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Mapping
 from contextlib import nullcontext
@@ -16,7 +15,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from elspeth.contracts import NodeStateStatus
 from elspeth.contracts.audit import CallVerification
-from elspeth.contracts.hashing import repr_hash, stable_hash
+from elspeth.contracts.hashing import canonical_json_loads, repr_hash, stable_hash
 from elspeth.contracts.identity import path_branch_name, path_expand_group_id, path_fork_group_id
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.core.landscape.database import LandscapeDB
@@ -638,7 +637,7 @@ def get_errors(
                     "error_id": row.error_id,
                     "node_id": row.node_id,
                     "row_hash": row.row_hash,
-                    "row_data": json.loads(row.row_data_json) if row.row_data_json else None,
+                    "row_data": canonical_json_loads(row.row_data_json) if row.row_data_json else None,
                     "schema_mode": row.schema_mode,
                     "created_at": row.created_at.isoformat() if row.created_at else None,
                 }
@@ -658,8 +657,8 @@ def get_errors(
                     "error_id": row.error_id,
                     "token_id": row.token_id,
                     "transform_id": row.transform_id,
-                    "row_data": json.loads(row.row_data_json) if row.row_data_json else None,
-                    "error_details": json.loads(row.error_details_json) if row.error_details_json else None,
+                    "row_data": canonical_json_loads(row.row_data_json) if row.row_data_json else None,
+                    "error_details": canonical_json_loads(row.error_details_json) if row.error_details_json else None,
                     "created_at": row.created_at.isoformat() if row.created_at else None,
                 }
                 for row in rows
@@ -762,9 +761,9 @@ def get_node_states(
             "completed_at": row.completed_at.isoformat() if row.completed_at else None,
         }
         if include_context:
-            record["context_after"] = json.loads(row.context_after_json) if row.context_after_json else None
-            record["error"] = json.loads(row.error_json) if row.error_json else None
-            record["success_reason"] = json.loads(row.success_reason_json) if row.success_reason_json else None
+            record["context_after"] = canonical_json_loads(row.context_after_json) if row.context_after_json else None
+            record["error"] = canonical_json_loads(row.error_json) if row.error_json else None
+            record["success_reason"] = canonical_json_loads(row.success_reason_json) if row.success_reason_json else None
         results.append(record)
 
     return results
@@ -930,7 +929,7 @@ def list_collisions(
             offset += len(rows)
 
             for row in rows:
-                context = json.loads(row.context_after_json)
+                context = canonical_json_loads(row.context_after_json)
 
                 # Extract collision value fingerprints: {field: [[branch, fingerprint], ...]}.
                 # Legacy rows may still contain raw values; those are fingerprinted

@@ -41,6 +41,7 @@ from elspeth import __version__
 from elspeth.contracts import RunStatus
 from elspeth.contracts.blobs import BlobRecord
 from elspeth.contracts.chargeable_admission import ChargeableAdmissionPolicy
+from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, mint_worker_id
 from elspeth.contracts.credential_material import scrub_credential_material
 from elspeth.contracts.errors import AuditIntegrityError
@@ -60,6 +61,7 @@ from elspeth.plugins.transforms.llm.model_catalog import (
 )
 from elspeth.web.application_finalizers import ApplicationFinalizerOwner
 from elspeth.web.async_workers import (
+    WORKER_ADMISSION_REFUSED,
     AsyncWorkerAdmissionTimeoutError,
     configure_required_executor_recovery,
     required_generation_unavailable,
@@ -135,7 +137,7 @@ from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.deployment_contract import resolve_deployment_state_mode
 from elspeth.web.deployment_profiles import deployment_startup_profile, read_platform_identity, resolve_instance_id
 from elspeth.web.execution.progress import ProgressBroadcaster
-from elspeth.web.execution.recovery import RunRecoveryCoordinator
+from elspeth.web.execution.recovery import RunRecoveryCoordinator, is_retryable_recovery_failure
 from elspeth.web.execution.routes import create_execution_router
 from elspeth.web.execution.run_progress_reader import RepositoryRunProgressReader
 from elspeth.web.execution.runtime_preflight import RuntimePreflightCoordinator
@@ -247,6 +249,13 @@ _COMPOSER_BOOT_PROBE_DEADLINE_SECONDS = 45.0
 # loop calls with at most 200 completion tokens (11 archived calls, prompts of
 # 56k-104k tokens): p50 1.6 s, max 2.75 s.
 _COMPOSER_PLANNER_BOOT_PROBE_TIMEOUT_SECONDS = 5.0
+
+
+def _composer_boot_probe_time(loop: asyncio.AbstractEventLoop) -> float:
+    """Read the boot-probe budget clock without changing asyncio's timer clock."""
+    return loop.time()
+
+
 # httpx's connect and read timeouts are per operation: the read timeout
 # bounds each wait for a chunk, so a response that trickles in never trips it.
 # The prime is therefore also held to a total deadline, which is what the boot
@@ -378,14 +387,31 @@ def _finalize_orphaned_landscape_runs(
                 # still live means the run is NOT orphaned and is left alone.
                 try:
                     coordination_token = _acquire_orphaned_run_leadership(repositories, run_id=landscape_run_id)
-                except NonResumableRunError:
-                    structlog.get_logger().warning(
-                        "orphan_landscape_run_leader_live",
+                except NonResumableRunError as exc:
+                    if exc.cause is ResumeRefusalCause.LEADER_LIVE:
+                        structlog.get_logger().warning(
+                            "orphan_landscape_run_leader_live",
+                            landscape_run_id=landscape_run_id,
+                            operator_action="run still led by a live worker; reconciliation deferred",
+                        )
+                        continue
+                    if exc.cause is not ResumeRefusalCause.RUN_NOT_RUNNING:
+                        structlog.get_logger().warning(
+                            "orphan_landscape_run_takeover_refused",
+                            landscape_run_id=landscape_run_id,
+                            refusal_cause=exc.cause.value,
+                            operator_action="takeover refused; reconciliation deferred",
+                        )
+                        continue
+                    # The run ended on its own after the read above. It keeps
+                    # its own outcome, exactly as a run that had ended before
+                    # the read: reconciliation is complete with no write here.
+                    structlog.get_logger().info(
+                        "orphan_landscape_run_ended_before_takeover",
                         landscape_run_id=landscape_run_id,
-                        operator_action="run still led by a live worker; reconciliation deferred",
                     )
-                    continue
-                _finalize_orphan_as_interrupted(repositories, coordination_token=coordination_token)
+                else:
+                    _finalize_orphan_as_interrupted(repositories, coordination_token=coordination_token)
             complete_run_ids.update(session_run_ids)
     if absent_run_ids:
         structlog.get_logger().error(
@@ -468,12 +494,15 @@ async def _periodic_orphan_cleanup(
         await asyncio.sleep(interval_seconds)
         cancelled = 0
         live_run_ids: frozenset[str] = frozenset()
+        archive_cap_original: OSError | None = None
         try:
             try:
                 await session_service.reconcile_consumed_archives()
+            # A refused admission is an OSError, so this handler, not the outer one, takes it here.
             except OSError as cleanup_exc:
                 archive_cleanup_failures += 1
                 if archive_cleanup_failures >= _ORPHAN_CLEANUP_MAX_CONSECUTIVE_FAILURES:
+                    archive_cap_original = cleanup_exc
                     raise
                 slog.error(
                     "periodic_archive_cleanup_pending",
@@ -505,14 +534,13 @@ async def _periodic_orphan_cleanup(
                     create_tables=create_tables,
                 )
             consecutive_failures = 0
-        except OperationalError as cleanup_exc:
-            # Only OperationalError is retried — the one DB failure class
-            # that models transient contention (lock timeout, dropped
-            # connection, sqlite-busy) rather than standing operator or
-            # programmer state. Every other SQLAlchemyError subclass
-            # (ProgrammingError, IntegrityError, ...), OSError, and
-            # SchemaCompatibilityError propagates, terminating the task
-            # so the fault surfaces at lifespan shutdown (the outer
+        except (OperationalError, WORKER_ADMISSION_REFUSED, ExceptionGroup) as cleanup_exc:
+            if cleanup_exc is archive_cap_original or not is_retryable_recovery_failure(cleanup_exc):
+                raise
+            # OperationalError and refused shared-pool admissions are retried
+            # up to the same consecutive-failure bound. Other failures
+            # propagate, terminating the task so the fault surfaces at
+            # lifespan shutdown (the outer
             # contextlib.suppress narrows to CancelledError only) —
             # retrying those every interval can never fix them.
             # The retry itself is bounded: past the consecutive-failure
@@ -1026,7 +1054,7 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
             # surface probes its own endpoint and capability even when model IDs
             # match. Every request shares one deadline (see
             # _COMPOSER_BOOT_PROBE_DEADLINE_SECONDS).
-            probe_deadline = loop.time() + _COMPOSER_BOOT_PROBE_DEADLINE_SECONDS
+            probe_deadline = _composer_boot_probe_time(loop) + _COMPOSER_BOOT_PROBE_DEADLINE_SECONDS
             for probe_request in build_composer_probe_requests(settings, env=os.environ):
                 composer_probe_start = time.monotonic()
                 probe_status = "started"
@@ -1049,7 +1077,7 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
                     "structured_output": is_advisor,
                     "probe_status": probe_status,
                 }
-                remaining = probe_deadline - loop.time()
+                remaining = probe_deadline - _composer_boot_probe_time(loop)
                 probe_timeout = min(remaining, _COMPOSER_PLANNER_BOOT_PROBE_TIMEOUT_SECONDS) if role == "planner" else remaining
                 try:
                     if remaining <= 0:

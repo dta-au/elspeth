@@ -33,7 +33,7 @@ import socket
 from collections.abc import Iterator, MutableMapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import cast
+from typing import cast, get_args
 
 import pytest
 from sqlalchemy import create_engine, delete, event, insert, select, update
@@ -57,6 +57,7 @@ from elspeth.core.landscape.run_coordination_repository import (
     CoordinationEventRow,
     RunCoordinationRepository,
     SeatReleaseOutcome,
+    TakeoverEntryPoint,
     fenced_leader_transaction,
     record_coordination_events,
     verify_and_extend_leader_fence,
@@ -81,6 +82,11 @@ RUN_ID = "run-coord-1"
 # ``run_workers.registered_at``); never a deadline the repository compares.
 NOW = datetime(2026, 6, 12, 12, 0, 0, tzinfo=UTC)
 WINDOW = 80.0
+# The takeover matrix is read from the live entry-point type, so a new entry
+# point lands on the finalizing side unless it is added to _REVIVING here.
+_REVIVING: tuple[TakeoverEntryPoint, ...] = ("resume", "prepared-restart")
+_FINALIZING_ENTRY_POINTS = tuple(entry for entry in get_args(TakeoverEntryPoint) if entry not in _REVIVING)
+_ENDED_STATUSES = tuple(status.value for status in RunStatus if status is not RunStatus.RUNNING)
 
 
 class _PostgresEngineWithoutPragmas:
@@ -340,7 +346,7 @@ class TestAcquireRunLeadershipCAS:
             conn.execute(update(runs_table).where(runs_table.c.run_id == RUN_ID).values(reproducibility_grade="full_reproducible"))
         _expire_seat(engine)
 
-        repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
+        repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW, entry_point="resume")
 
         with engine.connect() as conn:
             run = conn.execute(select(runs_table.c.status, runs_table.c.reproducibility_grade).where(runs_table.c.run_id == RUN_ID)).one()
@@ -355,7 +361,7 @@ class TestAcquireRunLeadershipCAS:
 
         leader_b = mint_worker_id(RUN_ID)
         before = landscape_database_now(engine)
-        token = repo.acquire_run_leadership(run_id=RUN_ID, worker_id=leader_b, window_seconds=WINDOW)
+        token = repo.acquire_run_leadership(run_id=RUN_ID, worker_id=leader_b, window_seconds=WINDOW, entry_point="resume")
         after = landscape_database_now(engine)
 
         assert token == CoordinationToken(run_id=RUN_ID, worker_id=leader_b, leader_epoch=2)
@@ -378,7 +384,7 @@ class TestAcquireRunLeadershipCAS:
         register_run_leader(repo, run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
         _expire_seat(engine)
 
-        token = repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
+        token = repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW, entry_point="resume")
         assert token.leader_epoch == 2
         with engine.connect() as conn:
             assert conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == RUN_ID)).scalar_one() == "running"
@@ -389,12 +395,12 @@ class TestAcquireRunLeadershipCAS:
         register_run_leader(repo, run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
         _expire_seat(engine)
         leader_b = mint_worker_id(RUN_ID)
-        repo.acquire_run_leadership(run_id=RUN_ID, worker_id=leader_b, window_seconds=WINDOW)
+        repo.acquire_run_leadership(run_id=RUN_ID, worker_id=leader_b, window_seconds=WINDOW, entry_point="resume")
         events_before = _events(engine)
 
         loser_c = mint_worker_id(RUN_ID)
         with pytest.raises(NonResumableRunError) as excinfo:
-            repo.acquire_run_leadership(run_id=RUN_ID, worker_id=loser_c, window_seconds=WINDOW)
+            repo.acquire_run_leadership(run_id=RUN_ID, worker_id=loser_c, window_seconds=WINDOW, entry_point="resume")
 
         assert "run leadership is held by" in str(excinfo.value)
         assert leader_b in str(excinfo.value)
@@ -412,7 +418,7 @@ class TestAcquireRunLeadershipCAS:
         """Epoch-21 invariant: begin_run mints the seat; a missing row is Tier-1."""
         _seed_run(engine, status="failed")
         with pytest.raises(AuditIntegrityError, match="no run_coordination seat row"):
-            repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
+            repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW, entry_point="resume")
 
     @pytest.mark.parametrize("terminal_status", ["completed", "completed_with_failures", "empty"])
     def test_immutable_success_backstop_refuses_takeover_with_zero_mutation(
@@ -438,7 +444,7 @@ class TestAcquireRunLeadershipCAS:
 
         loser = mint_worker_id(RUN_ID)
         with pytest.raises(AuditIntegrityError, match=r"from COMPLETED .*immutable|Successful terminal runs are immutable"):
-            repo.acquire_run_leadership(run_id=RUN_ID, worker_id=loser, window_seconds=WINDOW)
+            repo.acquire_run_leadership(run_id=RUN_ID, worker_id=loser, window_seconds=WINDOW, entry_point="resume")
 
         # Zero mutation: seat still vacant at epoch 1, run status untouched,
         # no loser registry row, no new ledger rows.
@@ -449,6 +455,93 @@ class TestAcquireRunLeadershipCAS:
             assert conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == RUN_ID)).scalar_one() == terminal_status
             assert conn.execute(select(run_workers_table.c.worker_id).where(run_workers_table.c.worker_id == loser)).one_or_none() is None
         assert _events(engine) == events_before
+
+    @pytest.mark.parametrize("entry_point", _FINALIZING_ENTRY_POINTS)
+    @pytest.mark.parametrize("ended_status", _ENDED_STATUSES)
+    def test_finalizing_takeover_refuses_a_run_that_is_no_longer_running(
+        self, engine: Tier1Engine, repo: RunCoordinationRepository, entry_point: TakeoverEntryPoint, ended_status: str
+    ) -> None:
+        """Every takeover that is not a resume or a prepared restart finalizes only a running run.
+
+        A vacant seat on an ended run is refused with zero mutation. A
+        succeeded run gets the same plain refusal, not the immutable-success
+        AuditIntegrityError.
+        """
+        _seed_run(engine, status=ended_status)
+        token_a = register_run_leader(repo, run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
+        repo.release_seat(token=token_a)
+        before = _coordination_image(engine)
+
+        with pytest.raises(NonResumableRunError) as exc_info:
+            repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW, entry_point=entry_point)
+
+        assert exc_info.value.cause is ResumeRefusalCause.RUN_NOT_RUNNING
+        assert _coordination_image(engine) == before
+
+    @pytest.mark.parametrize("entry_point", get_args(TakeoverEntryPoint))
+    def test_every_takeover_of_a_running_run_with_a_lapsed_seat_is_admitted(
+        self, engine: Tier1Engine, repo: RunCoordinationRepository, entry_point: TakeoverEntryPoint
+    ) -> None:
+        _seed_run(engine, status="running")
+        register_run_leader(repo, run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
+        _expire_seat(engine)
+
+        token = repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW, entry_point=entry_point)
+
+        assert token.leader_epoch == 2
+        with engine.connect() as conn:
+            assert conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == RUN_ID)).scalar_one() == "running"
+
+    @pytest.mark.parametrize("entry_point", _REVIVING)
+    @pytest.mark.parametrize("ended_status", ["failed", "interrupted"])
+    def test_resuming_takeovers_still_flip_an_ended_run_to_running(
+        self, engine: Tier1Engine, repo: RunCoordinationRepository, entry_point: TakeoverEntryPoint, ended_status: str
+    ) -> None:
+        """Only a resume or a prepared restart takes over an ended run, flipping it to running."""
+        _seed_run(engine, status=ended_status)
+        token_a = register_run_leader(repo, run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
+        repo.release_seat(token=token_a)
+
+        token = repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW, entry_point=entry_point)
+
+        assert token.leader_epoch == 2
+        with engine.connect() as conn:
+            assert conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == RUN_ID)).scalar_one() == "running"
+
+    @pytest.mark.parametrize("entry_point", _REVIVING)
+    @pytest.mark.parametrize("terminal_status", ["completed", "completed_with_failures", "empty"])
+    def test_resuming_takeovers_of_a_succeeded_run_hit_the_immutable_success_backstop(
+        self, engine: Tier1Engine, repo: RunCoordinationRepository, entry_point: TakeoverEntryPoint, terminal_status: str
+    ) -> None:
+        _seed_run(engine, status=terminal_status)
+        token_a = register_run_leader(repo, run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
+        repo.release_seat(token=token_a)
+        before = _coordination_image(engine)
+
+        with pytest.raises(AuditIntegrityError, match="Successful terminal runs are immutable"):
+            repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW, entry_point=entry_point)
+
+        assert _coordination_image(engine) == before
+
+    @pytest.mark.parametrize("status", ["running", "failed", "interrupted"])
+    def test_unknown_entry_point_is_refused_before_any_read_or_write(
+        self, engine: Tier1Engine, repo: RunCoordinationRepository, status: str
+    ) -> None:
+        """The entry point is recorded verbatim, so a label outside the closed set never takes a seat."""
+        _seed_run(engine, status=status)
+        register_run_leader(repo, run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
+        _expire_seat(engine)
+        before = _coordination_image(engine)
+
+        with pytest.raises(AuditIntegrityError, match="Unknown run-leadership takeover entry point 'cli-resume-test'"):
+            repo.acquire_run_leadership(
+                run_id=RUN_ID,
+                worker_id=mint_worker_id(RUN_ID),
+                window_seconds=WINDOW,
+                entry_point=cast(TakeoverEntryPoint, "cli-resume-test"),
+            )
+
+        assert _coordination_image(engine) == before
 
 
 class TestAcquireExportLeadership:
@@ -584,7 +677,7 @@ class TestIdentityEviction:
 
         leader_b = mint_worker_id(RUN_ID)
         before = landscape_database_now(engine)
-        repo.acquire_run_leadership(run_id=RUN_ID, worker_id=leader_b, window_seconds=WINDOW)
+        repo.acquire_run_leadership(run_id=RUN_ID, worker_id=leader_b, window_seconds=WINDOW, entry_point="resume")
         after = landscape_database_now(engine)
 
         deposed = _worker_row(engine, leader_a)
@@ -603,7 +696,7 @@ class TestIdentityEviction:
         stale_follower = mint_worker_id(RUN_ID)
         _seed_follower(engine, stale_follower, heartbeat_expires_at=landscape_database_now(engine) - timedelta(seconds=3600))  # long dead
 
-        repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
+        repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW, entry_point="resume")
 
         follower = _worker_row(engine, stale_follower)
         assert follower["status"] == "active"  # housekeeping eviction is slice 4, under the full §C.2 predicate
@@ -787,7 +880,7 @@ class TestWriteLockHeld:
             # A live-or-frozen peer holds the WAL write lock (BEGIN IMMEDIATE
             # taken at BEGIN by the slice-1 write-intent discipline).
             with begin_write(holder_engine), pytest.raises(WriteLockHeldError) as excinfo:
-                repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
+                repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW, entry_point="resume")
         finally:
             event.remove(engine, "connect", _shrink_busy_timeout)
 
@@ -946,7 +1039,9 @@ class TestReleaseSeatAndSeatHolder:
         token = register_run_leader(repo, run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
         repo.release_seat(token=token)
 
-        new_token = repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
+        new_token = repo.acquire_run_leadership(
+            run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW, entry_point="resume"
+        )
         assert new_token.leader_epoch == 2
         # No incumbent to evict on the vacant-seat arm.
         assert [e for e in _events(engine) if e["event_type"] == "worker_evict"] == []
@@ -1034,7 +1129,7 @@ class TestRegistryVerbs:
         deposed = register_run_leader(repo, run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
         _expire_seat(engine)
         usurper = mint_worker_id(RUN_ID)
-        repo.acquire_run_leadership(run_id=RUN_ID, worker_id=usurper, window_seconds=WINDOW)
+        repo.acquire_run_leadership(run_id=RUN_ID, worker_id=usurper, window_seconds=WINDOW, entry_point="resume")
 
         events_before = _events(engine)
         snapshot = repo.worker_heartbeat(member_token=deposed.membership, window_seconds=WINDOW)
@@ -1166,7 +1261,7 @@ class TestRunCoordinationTruthTables:
         before = _coordination_image(engine)
         monkeypatch.setattr(coordination_module, "read_landscape_decision_time", lambda _conn: database_now)
         with pytest.raises(NonResumableRunError, match="run leadership is held by"):
-            repo.acquire_run_leadership(run_id=RUN_ID, worker_id="leader-b", window_seconds=WINDOW)
+            repo.acquire_run_leadership(run_id=RUN_ID, worker_id="leader-b", window_seconds=WINDOW, entry_point="resume")
         assert incumbent.leader_epoch == 1
         assert _coordination_image(engine) == before
 
@@ -1184,6 +1279,7 @@ class TestRunCoordinationTruthTables:
             run_id=RUN_ID,
             worker_id="leader-b",
             window_seconds=WINDOW,
+            entry_point="resume",
         )
         after = landscape_database_now(engine)
 
@@ -1431,7 +1527,7 @@ class TestEventLedgerDiscipline:
         before = [e["event_id"] for e in _events(engine)]
 
         with pytest.raises(NonResumableRunError):
-            repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
+            repo.acquire_run_leadership(run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW, entry_point="resume")
 
         assert [e["event_id"] for e in _events(engine)] == before
 

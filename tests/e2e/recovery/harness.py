@@ -786,6 +786,7 @@ def _craft_crashed_lease(
             run_id=crashed.run_id,
             worker_id=f"fixture-seeder:{lease_owner}",
             window_seconds=300,
+            entry_point="resume",
         )
     else:
         leader = leader_token_for(crashed.db, crashed.run_id)

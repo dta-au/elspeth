@@ -27,9 +27,10 @@ from elspeth.web.execution.diagnostics import llm_safe_diagnostics_snapshot
 from elspeth.web.execution.schemas import RunDiagnosticsResponse
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.prompt_guard_config import PromptGuardSettings
+from tests.fixtures import prompt_guard_invocation
 from tests.unit.web.composer.test_prompt_guard_wiring import _guarded_service
 
-pytest_plugins = ("tests.unit.web.composer.test_prompt_guard_wiring",)
+invocation = prompt_guard_invocation.invocation
 
 _USER = "Preserve the neutral record fields."
 
@@ -80,7 +81,7 @@ async def _inspect(azure, messages, *, user=_USER, role="composer"):
         content_parts=evidence.content_parts,
         tool_argument_parts=evidence.tool_argument_parts,
     )
-    decision = await client.inspect(request)
+    decision = await prompt_guard.inspect_prompt_guard_request(client, request)
     return decision, request, evidence, sent
 
 

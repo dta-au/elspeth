@@ -10,7 +10,6 @@ materialization into the payload store.
 from __future__ import annotations
 
 import hashlib
-import json
 from collections import OrderedDict
 from collections.abc import Collection, Iterator
 from concurrent.futures import Future
@@ -154,10 +153,6 @@ def _exact_index_key(call_index: int) -> int:
     if issubclass(type(call_index), int):
         return int.__int__(call_index)
     raise TypeError(f"call_index holds {type(call_index).__qualname__}, not int")
-
-
-def _reject_non_finite_json_constant(value: str) -> None:
-    raise ValueError(f"non-finite JSON constant {value!r}")
 
 
 class CallAuditRepository:
@@ -1093,7 +1088,7 @@ class CallAuditRepository:
         if type(is_match) not in (bool, type(None)):
             raise TypeError("is_match must be bool or None")
         try:
-            differences = json.loads(differences_json, parse_constant=_reject_non_finite_json_constant)
+            differences = canonical_json_loads(differences_json)
         except ValueError as exc:
             raise ValueError("differences_json must be valid finite JSON") from exc
         if type(differences) is not dict:

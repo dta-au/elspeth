@@ -277,6 +277,41 @@ def test_fresh_owner_adopts_only_linked_pending_output_custody(engine):
         assert blob.custody_operation_epoch == fresh.fence.operation_epoch
 
 
+@pytest.mark.parametrize(
+    ("status", "saga_state", "rediscovered"),
+    [
+        # Terminal status landed, closing steps (terminal event, output
+        # finalization) unfinished: the run must be found.
+        ("cancelled", "cancel_pending", True),
+        ("failed", "cancel_pending", True),
+        ("completed", "cancel_pending", True),
+        # Closed runs, and runs failed closed for an operator, are never revisited.
+        ("cancelled", "terminal", False),
+        ("completed", "terminal", False),
+        ("completed", "recovery_required", False),
+    ],
+)
+def test_terminal_run_with_unfinished_closing_steps_is_rediscovered(engine, status, saga_state, rediscovered):
+    """A terminal run whose saga is still ``cancel_pending`` is revisited; a closed one never is."""
+    authority, context, run, _ = _admission(engine)
+    with engine.begin() as conn:
+        conn.execute(
+            update(runs_table)
+            .where(runs_table.c.id == str(run.id))
+            .values(
+                status=status,
+                saga_state=saga_state,
+                error="Run failed: sink unavailable" if status == "failed" else None,
+                landscape_run_id=str(run.id),
+                cancel_requested_at=datetime.now(UTC),
+                finished_at=datetime.now(UTC),
+            )
+        )
+    authority.release(context)
+    candidates = RepositoryGlobalRunRecoveryAuthority(engine).list_recoverable_run_records()
+    assert [candidate.id for candidate in candidates] == ([run.id] if rediscovered else [])
+
+
 def test_terminal_event_reconciliation_is_idempotent(engine):
     from elspeth.web.sessions.models import run_events_table
 

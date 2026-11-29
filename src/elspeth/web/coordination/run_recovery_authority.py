@@ -23,6 +23,7 @@ from elspeth.web.sessions.protocol import (
     LANDSCAPE_RECONCILIATION_ABSENT_SUFFIX,
     LANDSCAPE_RECONCILIATION_COMPLETE_SUFFIX,
     LANDSCAPE_RECONCILIATION_PENDING_SUFFIX,
+    SESSION_TERMINAL_RUN_STATUS_VALUES,
     RunRecord,
     SessionRunStatus,
 )
@@ -69,6 +70,28 @@ def _run_record_from_row(row: Any) -> RunRecord:
         cancellation_source=CancellationSource(row.cancellation_source) if row.cancellation_source is not None else None,
         saga_state=RunSagaState(row.saga_state),
         recovery_required_reason=RecoveryRequiredReason(row.recovery_required_reason) if row.recovery_required_reason is not None else None,
+    )
+
+
+def _recoverable_run_predicate() -> ColumnElement[bool]:
+    """Runs the recovery pass must still visit.
+
+    Active runs, runs whose saga is still mid-flight, and a user-cancelled run
+    whose terminal status landed but whose closing steps did not. The owner
+    marks the saga terminal only after both the terminal event and output
+    finalization succeed, so a terminal status with ``cancel_pending`` means a
+    crash, a missing event or a failed finalize (which may already have marked
+    the blob ``error``), and nothing else would ever close it. A run whose
+    closing steps finished has saga ``terminal`` and is never revisited.
+    """
+    return (runs_table.c.saga_state != "recovery_required") & (
+        runs_table.c.status.in_(("pending", "running"))
+        | runs_table.c.saga_state.in_(("running", "admission_refusal_pending"))
+        | (
+            (runs_table.c.saga_state == "cancel_pending")
+            & runs_table.c.status.in_(sorted(SESSION_TERMINAL_RUN_STATUS_VALUES))
+            & runs_table.c.session_id.in_(select(sessions_table.c.id).where(sessions_table.c.archived_at.is_(None)))
+        )
     )
 
 
@@ -142,23 +165,14 @@ class RepositoryGlobalRunRecoveryAuthority:
         Every candidate is rechecked under the ordinary session lock.
         """
         with self._engine.connect() as conn:
-            candidates = conn.execute(
-                select(runs_table.c.id, runs_table.c.session_id).where(
-                    runs_table.c.status.in_(("pending", "running")) | runs_table.c.saga_state.in_(("running", "admission_refusal_pending")),
-                    runs_table.c.saga_state != "recovery_required",
-                )
-            ).all()
+            candidates = conn.execute(select(runs_table.c.id, runs_table.c.session_id).where(_recoverable_run_predicate())).all()
         result: list[RunRecord] = []
         for candidate in candidates:
             with locked_session_transaction(self._engine, candidate.session_id) as conn:
                 if not self._session_allows_recovery(conn, session_id=candidate.session_id, database_now=_database_now(conn)):
                     continue
-                row = conn.execute(select(runs_table).where(runs_table.c.id == candidate.id)).one_or_none()
-                if (
-                    row is not None
-                    and row.saga_state != "recovery_required"
-                    and (row.status in {"pending", "running"} or row.saga_state in {"running", "admission_refusal_pending"})
-                ):
+                row = conn.execute(select(runs_table).where(runs_table.c.id == candidate.id, _recoverable_run_predicate())).one_or_none()
+                if row is not None:
                     result.append(_run_record_from_row(row))
         return tuple(result)
 

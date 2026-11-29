@@ -17,7 +17,7 @@ from urllib.parse import parse_qsl, urlsplit
 from elspeth.contracts.credential_material import CredentialTraversalPolicy, find_credential_material
 from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, CallType, TerminalOutcome, TerminalPath
 from elspeth.contracts.freeze import deep_freeze, deep_thaw, freeze_fields, require_int
-from elspeth.contracts.hashing import canonical_json
+from elspeth.contracts.hashing import canonical_json, canonical_json_loads
 from elspeth.contracts.results import ArtifactDescriptor, require_no_artifact_uri_credentials
 from elspeth.contracts.secret_scrub import scrub_text_for_audit
 from elspeth.contracts.sink_effect_http import SinkEffectHTTPPost, SinkEffectHTTPPostFactory
@@ -181,6 +181,21 @@ class SinkEffectAttemptState(StrEnum):
     ERROR = "error"
 
 
+class SinkEffectResponseLostCause(StrEnum):
+    """Why an attempt was classified ``response_lost``.
+
+    Either way the outcome is unrecorded and must be reconciled. Only
+    RESULT_REFUSED asserts something: the call returned, and the executor
+    refused the returned result before recording it. UNRECORDED asserts
+    nothing: no answer was recorded, but one may have arrived. A refusal
+    while recording the result, a result outside the closed union, and every
+    attempt written before this cause existed all carry UNRECORDED.
+    """
+
+    UNRECORDED = "unrecorded"
+    RESULT_REFUSED = "result_refused"
+
+
 def _require_exact_enum[EnumT: StrEnum](value: object, enum_type: type[EnumT], field_name: str) -> None:
     if not isinstance(value, enum_type):
         raise TypeError(f"{field_name} must be {enum_type.__name__}, got {type(value).__name__}")
@@ -289,6 +304,62 @@ def _freeze_bounded_evidence(evidence: Mapping[str, object], field_name: str) ->
     if find_credential_material(detached, _SINK_EFFECT_EVIDENCE_CREDENTIAL_POLICY, purpose="conservative") is not None:
         raise ValueError(f"{field_name} must be credential-free (known secret form detected)")
     return frozen
+
+
+SINK_EFFECT_COMMIT_RESULT_SCHEMA: Final = "sink-effect-commit-result-v1"
+SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V1: Final = "sink-effect-reconcile-result-v1"
+SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V2: Final = "sink-effect-reconcile-result-v2"
+
+
+def sink_effect_descriptor_payload(descriptor: ArtifactDescriptor | None) -> dict[str, object] | None:
+    """The durable JSON shape of a returned result's descriptor."""
+    if descriptor is None:
+        return None
+    return {
+        "artifact_type": descriptor.artifact_type,
+        "content_hash": descriptor.content_hash,
+        "metadata": None if descriptor.metadata is None else deep_thaw(descriptor.metadata),
+        "path_or_uri": descriptor.path_or_uri,
+        "size_bytes": descriptor.size_bytes,
+    }
+
+
+def sink_effect_returned_result_body(
+    result: SinkEffectCommitResult | SinkEffectReconcileResult,
+    *,
+    schema: str,
+    kind: SinkEffectReconcileKind | None = None,
+) -> dict[str, object]:
+    """A commit or reconcile result's durable record without its top-level ordinal lists.
+
+    The single source of that shape, built from the result's descriptor and
+    evidence. ``encode_sink_effect_returned_result`` builds the record from it
+    and adds only the two ordinal lists, which an effect-level attempt record
+    exempts from its evidence check and validates as effect members. The
+    result constructors run that same evidence check over this same body
+    before the sink's effect is durable, so the effect-level attempt record of
+    a result that constructs passes that check after the commit. ``kind`` is
+    the reconcile kind the record names, if any.
+    """
+    return {
+        "descriptor": sink_effect_descriptor_payload(result.descriptor),
+        "evidence": deep_thaw(result.evidence),
+        "schema": schema,
+        **({} if kind is None else {"kind": kind.value}),
+    }
+
+
+def _require_returned_result_record_within_bound(
+    result: SinkEffectCommitResult | SinkEffectReconcileResult,
+    *,
+    schema: str,
+    kind: SinkEffectReconcileKind | None,
+    field_name: str,
+) -> None:
+    body = sink_effect_returned_result_body(result, schema=schema, kind=kind)
+    # The same check, over the same body, that the effect-level attempt record
+    # runs: the 64 KiB bound, credential material, and the scan's limits.
+    _freeze_bounded_evidence(body, field_name)
 
 
 @trust_boundary(
@@ -560,7 +631,7 @@ class SinkEffectMember:
             if self.routing_context.primary_effect_id != self.primary_effect_id:
                 raise ValueError("routing context must match the member primary linkage")
         try:
-            lineage = json.loads(self.lineage_json)
+            lineage = canonical_json_loads(self.lineage_json)
         except json.JSONDecodeError as exc:
             raise ValueError("lineage_json must be canonical JSON") from exc
         if type(lineage) is not list or canonical_json(lineage) != self.lineage_json:
@@ -685,6 +756,11 @@ class SinkEffectAttemptResult:
     attempt_id: str
     evidence: Mapping[str, object]
     latency_ms: float
+    member_scoped: bool = field(kw_only=True)
+    # The effect's member ordinals. An effect-level envelope that carries
+    # top-level ordinals must state them: those ordinals are exempt from the
+    # 64 KiB bound only because they must name distinct members of the effect.
+    effect_member_ordinals: frozenset[int] | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         _require_lower_hex_64(self.attempt_id, "attempt_id")
@@ -692,9 +768,53 @@ class SinkEffectAttemptResult:
             raise TypeError("latency_ms must be a finite number")
         if not math.isfinite(self.latency_ms) or self.latency_ms < 0:
             raise ValueError("latency_ms must be finite and non-negative")
+        if type(self.member_scoped) is not bool:
+            raise TypeError("member_scoped must be an exact bool")
+        if self.effect_member_ordinals is not None and type(self.effect_member_ordinals) is not frozenset:
+            raise TypeError("effect_member_ordinals must be a frozenset or None")
         object.__setattr__(self, "latency_ms", float(self.latency_ms))
-        object.__setattr__(self, "evidence", _freeze_bounded_evidence(self.evidence, "evidence"))
+        if self.member_scoped:
+            if self.effect_member_ordinals is not None:
+                raise ValueError("a member-scoped attempt result must not carry effect_member_ordinals")
+            frozen_evidence = _freeze_bounded_evidence(self.evidence, "member-scoped evidence")
+        else:
+            # Freeze first, then check and read only the frozen snapshot, so
+            # the checks below and the stored value are the same mapping.
+            frozen_evidence = deep_freeze(self.evidence)
+            if not isinstance(frozen_evidence, Mapping):
+                raise TypeError("evidence must be a mapping")
+            bounded_evidence = {key: value for key, value in frozen_evidence.items() if key not in _EFFECT_LEVEL_ORDINAL_KEYS}
+            _freeze_bounded_evidence(bounded_evidence, "effect-level evidence excluding top-level ordinals")
+            claimed: set[int] = set()
+            for key in sorted(_EFFECT_LEVEL_ORDINAL_KEYS & frozen_evidence.keys()):
+                if self.effect_member_ordinals is None:
+                    raise ValueError(f"effect-level evidence carrying {key} requires effect_member_ordinals")
+                _claim_effect_member_ordinals(key, frozen_evidence[key], self.effect_member_ordinals, claimed)
+            # The byte bound above skips the ordinals, but the stored record is
+            # the canonical JSON of the whole envelope: encode it here so an
+            # unencodable value fails at construction, never at persistence.
+            canonical_json(deep_thaw(frozen_evidence))
+        object.__setattr__(self, "evidence", frozen_evidence)
         freeze_fields(self, "evidence")
+
+
+_EFFECT_LEVEL_ORDINAL_KEYS: Final[frozenset[str]] = frozenset({"accepted_ordinals", "diverted_ordinals"})
+
+
+def _claim_effect_member_ordinals(key: str, ordinals: object, member_ordinals: frozenset[int], claimed: set[int]) -> None:
+    """Refuse top-level ordinals that are not distinct members of the effect.
+
+    This bounds the stored partition by the effect's member count. Whether the
+    partition covers the request exactly is still finalization's check.
+    """
+    if type(ordinals) not in (list, tuple):
+        raise TypeError(f"effect-level {key} must be a sequence of ordinals")
+    for ordinal in cast("Sequence[object]", ordinals):
+        if type(ordinal) is not int or ordinal not in member_ordinals:
+            raise ValueError(f"effect-level {key} names an ordinal outside the effect's members")
+        if ordinal in claimed:
+            raise ValueError("effect-level accepted_ordinals and diverted_ordinals must name distinct members")
+        claimed.add(ordinal)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1151,7 +1271,7 @@ def _verify_content_bytes(content: object, expected_hash: str, expected_size: in
         "TypeError when a manifest field has the wrong exact type; never accepts a manifest it cannot verify"
     ),
     test_ref="tests/unit/contracts/test_sink_effect_contract.py::test_verify_signed_manifest_bytes_rejects_non_dict_json",
-    test_fingerprint="dadcc96c98b9a10e70a0a07b7fed5ad86b568d2121bc531ab4cb34b0070229d9",
+    test_fingerprint="bc74d8350ad68f874379f35e40853fbb91098556466871467dd87c588034043b",
 )
 def _verify_signed_manifest_bytes(
     content: bytes,
@@ -1161,7 +1281,7 @@ def _verify_signed_manifest_bytes(
 ) -> None:
     try:
         decoded = content.decode("utf-8")
-        manifest = json.loads(decoded)
+        manifest = canonical_json_loads(decoded)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError("signed manifest must be canonical JSON UTF-8") from exc
     if not isinstance(manifest, dict) or canonical_json(manifest).encode("utf-8") != content:
@@ -1505,6 +1625,21 @@ class SinkEffectCommitResult:
             raise TypeError("descriptor must be ArtifactDescriptor")
         frozen_evidence = _freeze_bounded_evidence(self.evidence, "evidence")
         object.__setattr__(self, "evidence", deep_freeze(frozen_evidence))
+        # Every effect-level record this result can be written as (its commit
+        # record, and both applied reconcile records a resume writes from the
+        # same descriptor and evidence) passes, here, the same evidence check
+        # the effect-level attempt record runs: the 64 KiB bound, credential
+        # material, and the scan's limits. A result that would fail it is
+        # refused before the commit, while a sink that builds its result
+        # inside its transaction can still roll back, not after it.
+        # A member-scoped attempt record also carries the ordinal lists; it is
+        # bounded when it is written, not here.
+        for schema, kind in (
+            (SINK_EFFECT_COMMIT_RESULT_SCHEMA, None),
+            (SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V1, SinkEffectReconcileKind.APPLIED_WITH_EXACT_DESCRIPTOR),
+            (SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V2, SinkEffectReconcileKind.APPLIED_WITH_EXACT_DESCRIPTOR),
+        ):
+            _require_returned_result_record_within_bound(self, schema=schema, kind=kind, field_name="commit result record")
         accepted = _freeze_ordinal_sequence(self.accepted_ordinals, "accepted_ordinals")
         diverted = _freeze_ordinal_sequence(self.diverted_ordinals, "diverted_ordinals")
         object.__setattr__(self, "accepted_ordinals", tuple(accepted))
@@ -1541,6 +1676,8 @@ class SinkEffectReconcileResult:
             object.__setattr__(self, "diverted_ordinals", tuple(diverted))
         frozen_evidence = _freeze_bounded_evidence(self.evidence, "evidence")
         object.__setattr__(self, "evidence", deep_freeze(frozen_evidence))
+        schema = SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V1 if self.accepted_ordinals is None else SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V2
+        _require_returned_result_record_within_bound(self, schema=schema, kind=self.kind, field_name="reconcile result record")
 
     @property
     def may_commit(self) -> bool:
@@ -1655,7 +1792,10 @@ class RestagingSinkEffectCapability:
 
 
 __all__ = [
+    "SINK_EFFECT_COMMIT_RESULT_SCHEMA",
     "SINK_EFFECT_PROTOCOL_VERSION",
+    "SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V1",
+    "SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V2",
     "AuditExportFormat",
     "AuditExportSignedManifestInput",
     "AuditExportSigningMode",
@@ -1691,7 +1831,10 @@ __all__ = [
     "SinkEffectReconcileKind",
     "SinkEffectReconcileResult",
     "SinkEffectReservationRequest",
+    "SinkEffectResponseLostCause",
     "SinkEffectRole",
     "SinkEffectRuntimeBinding",
     "SinkEffectState",
+    "sink_effect_descriptor_payload",
+    "sink_effect_returned_result_body",
 ]

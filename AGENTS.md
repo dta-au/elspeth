@@ -22,6 +22,13 @@ When the user expresses intent to perform new work or fix an existing issue, per
 
 All work must be done inside the project folder inside the project root or a work tree. Under no Circumstances should project work ever be done or stored inside /tmp . Temporary files (`TMPDIR`, pytest `--basetemp`) are not project work: put them on disk outside `/tmp`, under `~/.pt/<session>/<lane>`, and delete a run's basetemp when it exits 0.
 
+## Public repo hygiene
+
+This is a public repository. Never write security weaknesses, bypass methods
+or protection gaps into commit messages, scope docs, PR text or branch names.
+Describe the fix in neutral terms and keep exploit details in private channels
+only.
+
 ## Working Directory Discipline
 
 - The Bash tool persists its working directory across calls. Begin any script,
@@ -248,6 +255,16 @@ working around it.
   you (per-stage logs, recorded exit codes, a frozen-tree check); read its
   `summary.txt`, not its terminal output.
 
+## Validation evidence
+
+- Ready reports must cite gate, mutation, death-matrix
+  (`tests/e2e/recovery/*_process_death_matrix*.py`), depth-5 resume
+  (`tests/e2e/recovery/test_depth5_resume_post_settlement.py`) and PostgreSQL
+  (`-m testcontainer`) results from the MERGED tree, not the pre-merge branch.
+- After a merge, rerun the full suite on the merged tree.
+- Re-check any cited `file:line` references, since the merge may have moved
+  them.
+
 ## Subagent Reporting
 
 - Brief every subagent to write its findings to a file and return only the
@@ -265,6 +282,13 @@ working around it.
   inline, so either scope its brief narrow enough to survive the channel or
   pick a different type.
 
+## Reporting
+
+- When asked about example or test results, report per-item outcomes (e.g.
+  each entry in `examples/`), not the wrapper's exit code.
+- Don't overstate severity.
+- Mark findings as confirmed or suspected until they are verified.
+
 ## Editing Rules
 
 - Do not use `sed`, `awk`, or scripted line-number rewrites to resolve merge
@@ -272,6 +296,19 @@ working around it.
   file.
 - Never add `# noqa`, `# type: ignore`, or lint suppressions to make a gate
   pass; fix the underlying issue or report it as blocked.
+
+## Process rules (standing)
+
+These bind every contributor and agent, including one that inherits work
+started by another.
+
+- Never add `timeout` wrappers to runner scripts.
+- Never edit a runner script while a run is live.
+- Before killing any process, test or non-test, have someone other than the
+  one doing the kill confirm that it is safe to stop.
+- Briefs for external review tools must be read-only. No write or test steps.
+- Pin cleanup is 'clean as you go', not a separate removal project.
+- Before writing a memory rule, check it is not already recorded.
 
 ## Commit Hygiene
 
@@ -282,6 +319,13 @@ working around it.
   before every commit, rebase or push.
 - Run the lint gate (ruff) locally before pushing; do not rely on CI to
   surface unused imports or formatting.
+
+## Shared CI capacity
+
+CI capacity is shared and limited. Do not push a release branch (e.g.
+`release/0.8.N+1`) until its predecessor (`release/0.8.N`) has landed. Push
+only when the branch can actually merge, and say why the push is needed before
+doing it.
 
 ## Scope Discipline
 
@@ -312,8 +356,9 @@ holds:
   upgrade needs, plainly in the upgrade notes;
 - keep the current preserve/refuse contracts: a store or record the release
   cannot read is refused, never silently reinterpreted;
-- corrupt stored data fails closed; a shape an older writer legitimately
-  produced in a store the release still opens must still read;
+- corrupt or unrecognised stored data fails closed: a reader accepts only the
+  shapes the current code writes. A store from an older release is either
+  refused or migrated by hand, and the break is stated in the upgrade notes;
 - this policy grants no authority to run migrations, reset, wipe or downgrade
   any store. Those need the maintainer.
 

@@ -485,6 +485,7 @@ def _append_crashed_refund_row(ctx: _MultiSourceResumeContext) -> str:
         run_id=ctx.run_id,
         worker_id="legacy-source-row-seeder",
         window_seconds=300,
+        entry_point="resume",
     )
     row, token = factory.data_flow.create_row_with_token(
         coordination_token=seed_authority,

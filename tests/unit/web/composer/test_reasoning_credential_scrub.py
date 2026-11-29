@@ -14,9 +14,10 @@ from elspeth.web.composer.llm_response_parsing import build_llm_call_record
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.provider_quota import ProviderCallCustody
 from elspeth.web.credential_guard import CredentialMaterialRefused
+from tests.fixtures import provider_custody as provider_custody_fixtures
 from tests.unit.web.composer._helpers import _make_llm_response
 
-pytest_plugins = ("tests.unit.web.test_credential_guard",)
+provider_custody = provider_custody_fixtures.provider_custody
 
 REASONING = '"password": "Client emailed the admin pass..."'
 # Visible output is refused only for a recognized pattern; the keyword assignment

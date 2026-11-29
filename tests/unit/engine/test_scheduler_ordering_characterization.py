@@ -311,7 +311,9 @@ def test_live_lease_is_not_reclaimable_and_expired_lease_recovers_exactly_once()
         conn.execute(
             update(run_coordination_table).where(run_coordination_table.c.run_id == RUN_ID).values(leader_heartbeat_expires_at=expired_seat)
         )
-    authority = RunCoordinationRepository(engine).acquire_run_leadership(run_id=RUN_ID, worker_id="replacement-leader", window_seconds=3600)
+    authority = RunCoordinationRepository(engine).acquire_run_leadership(
+        run_id=RUN_ID, worker_id="replacement-leader", window_seconds=3600, entry_point="resume"
+    )
     assert repo.recover_expired_leases(coordination_token=authority) == 1
     assert repo.recover_expired_leases(coordination_token=authority) == 0
 

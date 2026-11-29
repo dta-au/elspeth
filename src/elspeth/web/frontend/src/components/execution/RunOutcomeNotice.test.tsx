@@ -160,6 +160,22 @@ describe("RunOutcomeNotice", () => {
     expect(visualBanner()).toHaveClass("alert-banner--warning");
   });
 
+  it("announces a typed settlement message but keeps ordinary cancellation generic", () => {
+    const message = "ELSPETH was updated while this run was in progress, and the run cannot continue on the new version; run it again.";
+    render(<RunOutcomeNotice />);
+    act(() => {
+      useExecutionStore.setState({ runs: [{ id: "run-1", status: "cancelled", settlement: "stopped_by_system", error: message } as never] });
+      seedOutcome({ runId: "run-1", status: "cancelled", sessionId: "sess-1" });
+    });
+    expect(statusRegion()).toHaveTextContent(message);
+    expect(visualBanner()).toHaveTextContent(message);
+    act(() => {
+      useExecutionStore.setState({ runs: [{ id: "run-1", status: "cancelled", settlement: null, error: message } as never] });
+    });
+    expect(statusRegion()).toHaveTextContent("Pipeline execution was cancelled.");
+    expect(statusRegion()).not.toHaveTextContent("run it again");
+  });
+
   it("'View run' dispatches the Run artifact intent for the outcome's session and acknowledges", () => {
     const artifactRequests: RequestArtifactViewDetail[] = [];
     const onArtifactRequest = (event: Event): void => {

@@ -48,6 +48,17 @@ def test_replay_serial_worker_setting_can_differ_from_parallel_source() -> None:
     admit_source_configuration(factory, source_run_id="source", config=config, canonical_version="v1")
 
 
+def test_replay_accepts_canonical_double_in_source_settings() -> None:
+    factory = Mock(spec=RecorderFactory)
+    settings = {"sources": {"primary": {"plugin": "csv", "threshold": float(2**60)}}}
+    factory.run_lifecycle.get_run.return_value = SimpleNamespace(
+        settings_json=canonical_json(settings), config_hash=stable_hash(settings), canonical_version="v1"
+    )
+    config = SimpleNamespace(config=settings)
+
+    admit_source_configuration(factory, source_run_id="source", config=config, canonical_version="v1")
+
+
 def test_source_settings_hash_and_canonical_version_are_checked() -> None:
     factory = Mock(spec=RecorderFactory)
     source = _run_record()

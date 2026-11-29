@@ -184,6 +184,7 @@ def _resume_during_projection(url: str, run_id: str, control: Connection) -> Non
                 run_id=run_id,
                 worker_id=mint_worker_id(run_id),
                 window_seconds=30,
+                entry_point="resume",
             )
         except NonResumableRunError:
             control.send("refused")

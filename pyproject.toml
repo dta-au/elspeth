@@ -1,6 +1,6 @@
 [project]
 name = "elspeth"
-version = "0.8.18"
+version = "0.8.19"
 description = "Auditable Sense/Decide/Act pipelines for high-reliability systems"
 readme = "README.md"
 requires-python = ">=3.14"
@@ -21,6 +21,8 @@ dependencies = [
     # CLI and TUI
     "typer>=0.25,<1",  # Stable CLI framework
     "textual>=7.5,<8",  # TUI framework with breaking changes in major versions
+    "click>=8.2.1,<9",  # imported directly by cli.py (replay/verify, ParameterSource); newer typer no longer pulls it
+    "rich>=14.2,<15",  # imported directly by cli.py for console panels
 
     # Configuration
     "dynaconf>=3.2.13,<4",  # Configuration management
@@ -90,6 +92,7 @@ dependencies = [
     "fsspec>=2026.6.0",  # floor for the tokenizers -> huggingface-hub chain (litellm extras): fixes CVE-2026-104851 template execution
     "html2text>=2024.2.26",  # backs web_scrape + web_scrape_extraction transforms
     "beautifulsoup4>=4.14,<5",  # paired with html2text in web_scrape
+    "soupsieve>=2.5,<5",  # imported directly to validate CSS selectors in web_scrape extraction and pagination
     "pypdfium2>=5.13,<6",  # backs the pdf_rasterize transform (imported only inside its worker subprocess)
 ]
 
@@ -139,6 +142,7 @@ llm = [
     "httpx>=0.28,<1",  # HTTP client (inherited from main deps)
     "openai>=2.36,<3",  # OpenAI SDK
     "litellm>=1.102.0,<2",  # Bundled pricing includes the production GPT-5.6 Terra model
+    "tiktoken>=0.12,<1",  # imported directly for offline token counts on LLM nodes; litellm alone allows 0.8
     "aiohttp>=3.14.4,<4",  # LiteLLM transport: fixes CVE-2026-111063/111064 and GHSA-2g87-pp6c-29x5
     "multidict>=6.9.1,<7",  # LiteLLM's aiohttp dependency: fixes CVE-2026-104874 reference leaks
 ]
@@ -174,6 +178,7 @@ security = [
 webui = [
     # Web UX -- LLM Composer MVP
     "fastapi>=0.136,<1",
+    "starlette>=1,<2",  # imported directly by the web app, middleware and session routes; fastapi alone allows <1
     "uvicorn[standard]>=0.46,<1",
     "PyJWT[crypto]>=2.15,<3",
     "python-multipart>=0.0.27",
@@ -181,6 +186,7 @@ webui = [
     "httpx>=0.28,<1",
     "bcrypt>=4.3,<5",
     "litellm>=1.102.0,<2",
+    "tiktoken>=0.12,<1",  # Same direct requirement as the llm extra
     "aiohttp>=3.14.4,<4",  # Same security floor as the independently installable llm extra
     "multidict>=6.9.1,<7",  # Same security floor as the independently installable llm extra
     # Prometheus metrics exposition endpoint (B1-r3 MeterProvider precondition)
@@ -233,6 +239,7 @@ all = [
     "jinja2>=3.1,<4",
     "openai>=2.36,<3",
     "litellm>=1.102.0,<2",
+    "tiktoken>=0.12,<1",  # Same direct requirement as the llm extra
     "aiohttp>=3.14.4,<4",  # Same security floor as llm/webui for the independently authored all extra
     "multidict>=6.9.1,<7",  # Same security floor as llm/webui for the independently authored all extra
     # azure dependencies

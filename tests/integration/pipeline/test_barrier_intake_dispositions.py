@@ -96,7 +96,7 @@ def _usurp_seat(db: LandscapeDB) -> None:
                 leader_heartbeat_expires_at=expired,
             )
         )
-    RunCoordinationRepository(db.engine).acquire_run_leadership(run_id=RUN_ID, worker_id=USURPER, window_seconds=300)
+    RunCoordinationRepository(db.engine).acquire_run_leadership(run_id=RUN_ID, worker_id=USURPER, window_seconds=300, entry_point="resume")
 
 
 def _real_coalesce_executor(factory: Any, clock: MockClock, *, policy: str, branches: tuple[str, ...] = ("a", "b")) -> CoalesceExecutor:

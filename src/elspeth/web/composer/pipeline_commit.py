@@ -23,6 +23,7 @@ from elspeth.contracts.composer_audit import (
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json as primitive_canonical_json
+from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.secrets import WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.contracts.trust_boundary import trust_boundary
@@ -353,7 +354,7 @@ def _bind_executor_content_hash(
     if invocation.result_canonical is None:
         raise AuditIntegrityError("successful pipeline dispatch is missing canonical result")
     try:
-        payload = json.loads(invocation.result_canonical)
+        payload = canonical_json_loads(invocation.result_canonical)
     except json.JSONDecodeError as exc:
         raise AuditIntegrityError("successful pipeline dispatch result is malformed") from exc
     if type(payload) is not dict:

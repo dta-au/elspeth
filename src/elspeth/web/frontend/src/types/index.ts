@@ -652,6 +652,89 @@ export interface ValidationResult {
 }
 
 /**
+ * POST /validate only: the verdict plus a separate display-only cost report.
+ * The report never becomes part of a stored or projected ValidationResult.
+ */
+export interface SessionValidationResponse extends ValidationResult {
+  known_costs?: KnownCostsReport;
+}
+
+export interface KnownCostCall {
+  name: string;
+  quantity: number;
+  unit: "input_tokens";
+  cost_usd: number | null;
+}
+
+/** What a per-row figure is; mirrors contracts/plugin_cost.py CostCertainty. */
+export type KnownCostCertainty = "exact" | "fixed_text" | "plus_row_data" | "highest_fixed" | "rough";
+
+/** How the quantity was obtained ("here's how I know"). */
+export type KnownCostBasis = "static_text_model_encoding" | "static_text_proxy_encoding";
+
+export type KnownCostPriceSource = "price_catalogue" | "none";
+
+/** Which configured field was priced; the payload never carries its value. */
+export type KnownCostPricedField = "model_setting" | "pricing_model_override" | "none";
+
+/** Why an unpriced figure has no price; mirrors contracts/plugin_cost.py CostUnpricedReason. */
+export type KnownCostUnpricedReason =
+  | "model_not_listed"
+  | "override_not_listed"
+  | "price_not_looked_up"
+  | "override_price_not_looked_up";
+
+export type KnownCostNote =
+  | "row_data_substituted"
+  | "variable_text_not_counted"
+  | "images_sent"
+  | "lookup_values_not_counted"
+  | "schema_parameter_not_counted"
+  | "quantity_approximate";
+
+interface KnownRowCostFacts {
+  certainty: KnownCostCertainty;
+  basis: KnownCostBasis;
+  scope: "input_only" | "whole_operation";
+  calls: KnownCostCall[];
+  per_row_quantity: number;
+  caveats: KnownCostNote[];
+}
+
+/** A priced figure names its price source and the field priced, and has no unpriced reason. */
+export interface KnownPricedRowCost extends KnownRowCostFacts {
+  priced: true;
+  price_source: Exclude<KnownCostPriceSource, "none">;
+  priced_field: Exclude<KnownCostPricedField, "none">;
+  per_row_cost_usd: number;
+  unpriced_reason: null;
+}
+
+/** An unpriced figure has no price source or priced field, and always says why. */
+export interface KnownUnpricedRowCost extends KnownRowCostFacts {
+  priced: false;
+  price_source: "none";
+  priced_field: "none";
+  per_row_cost_usd: null;
+  unpriced_reason: KnownCostUnpricedReason;
+}
+
+/** Mirrors the contract's ties between priced, the price fields and the unpriced reason. */
+export type KnownRowCost = KnownPricedRowCost | KnownUnpricedRowCost;
+
+/** Every transform node's entry: a known cost, no cost data, or a price that failed. */
+export type KnownCostNode =
+  | { state: "known"; cost: KnownRowCost }
+  | { state: "no_cost_data"; cost: null }
+  | { state: "price_unavailable"; cost: null };
+
+export interface KnownCostsReport {
+  status: "computed" | "unavailable";
+  reason: "before_plugin_instantiation" | null;
+  nodes: Record<string, KnownCostNode>;
+}
+
+/**
  * Derived three-state pipeline validation status.
  *
  * - "valid": no errors, no warnings — fully runnable
@@ -717,6 +800,13 @@ export const TERMINAL_RUN_STATUS_VALUES = [
 ] as const;
 export type TerminalRunStatus = (typeof TERMINAL_RUN_STATUS_VALUES)[number];
 
+export const LIVE_RUN_STATUS_VALUES = ["pending", "running"] as const;
+export type LiveRunStatus = (typeof LIVE_RUN_STATUS_VALUES)[number];
+
+export function isLiveRunStatus(status: RunStatus): status is LiveRunStatus {
+  return (LIVE_RUN_STATUS_VALUES as readonly RunStatus[]).includes(status);
+}
+
 export function isTerminalRunStatus(
   status: RunStatus,
 ): status is TerminalRunStatus {
@@ -728,7 +818,23 @@ export function isTerminalRunStatus(
 // without adding it to RUN_STATUS_VALUES, this fails to compile.
 type _AssertTerminalSubset = TerminalRunStatus extends RunStatus ? true : never;
 const _terminalSubsetCheck: _AssertTerminalSubset = true;
+type _AssertLiveSubset = LiveRunStatus extends RunStatus ? true : never;
+const _liveSubsetCheck: _AssertLiveSubset = true;
 void _terminalSubsetCheck;
+void _liveSubsetCheck;
+
+// Compile-time assertion: every RunStatus is exactly one of live or terminal.
+// Some sites ask "is this run still in flight?" as !isTerminalRunStatus(...)
+// (the run-list poll, the history drawer's Cancel, the WebSocket's live
+// check); for every typed status that is the answer isLiveRunStatus gives.
+// A status added to RUN_STATUS_VALUES without a class, or with both, fails
+// to compile here.
+type _AssertLiveOrTerminal = [Exclude<RunStatus, LiveRunStatus | TerminalRunStatus>] extends [never] ? true : never;
+type _AssertNotBothLiveAndTerminal = [Extract<LiveRunStatus, TerminalRunStatus>] extends [never] ? true : never;
+const _liveOrTerminalCheck: _AssertLiveOrTerminal = true;
+const _notBothLiveAndTerminalCheck: _AssertNotBothLiveAndTerminal = true;
+void _liveOrTerminalCheck;
+void _notBothLiveAndTerminalCheck;
 
 /**
  * Source-ingestion counts. Every field counts ROWS, not tokens
@@ -810,6 +916,8 @@ export interface Run {
    * validation; mutually exclusive with `accounting`. */
   accounting_corruption?: RunAccountingCorruption | null;
   error: string | null;
+  /** Recovery settled this run; `error` carries the reason to show. */
+  settlement?: "stopped_by_system" | null;
   started_at: string;
   finished_at: string | null;
   composition_version: number;

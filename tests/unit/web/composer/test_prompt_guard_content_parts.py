@@ -25,7 +25,14 @@ from elspeth.contracts.prompt_guard import (
     detach_prompt_guard_messages,
 )
 from elspeth.web.composer.audit import BufferingRecorder
-from elspeth.web.composer.prompt_guard import PromptGuardMount, PromptGuardRefused, _request, enforce_prompt_guard, prompt_guard_user_scope
+from elspeth.web.composer.prompt_guard import (
+    PromptGuardMount,
+    PromptGuardRefused,
+    _request,
+    enforce_prompt_guard,
+    inspect_prompt_guard_request,
+    prompt_guard_user_scope,
+)
 from elspeth.web.composer.prompt_guard_clients import AzurePromptGuardClient
 from elspeth.web.composer.prompt_guard_rendering import json_content_parts
 from elspeth.web.composer.provider_gateway import ProviderGateway, _litellm_acompletion
@@ -221,7 +228,7 @@ async def test_large_structured_tool_arguments_keep_exact_wire_and_all_untrusted
         observed.append(json.loads(sent.content))
         return _allow(sent)
 
-    decision = await AzurePromptGuardClient(_settings(), http_transport=httpx.MockTransport(serve)).inspect(request)
+    decision = await inspect_prompt_guard_request(AzurePromptGuardClient(_settings(), http_transport=httpx.MockTransport(serve)), request)
     assert decision.disposition == "allow"
     assert tuple(document for body in observed for document in body["documents"]) == request.documents
     assert PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY not in json.dumps(evidence.messages)
@@ -241,7 +248,7 @@ async def test_long_history_is_packed_losslessly_and_sent_to_actual_azure_adapte
         observed.append(json.loads(sent.content))
         return _allow(sent)
 
-    decision = await AzurePromptGuardClient(_settings(), http_transport=httpx.MockTransport(serve)).inspect(request)
+    decision = await inspect_prompt_guard_request(AzurePromptGuardClient(_settings(), http_transport=httpx.MockTransport(serve)), request)
     assert decision.disposition == "allow"
     assert tuple(document for body in observed for document in body["documents"]) == request.documents
     assert all(body["userPrompt"] == "Build a graph" for body in observed)
@@ -278,11 +285,16 @@ async def test_complete_large_reply_context_uses_real_guard_before_fenced_sdk(au
     requests = []
     request_evidence = []
     original_pack = prompt_guard._pack_documents
+    original_keyed_pack = prompt_guard._pack_keyed_units
     original_request = prompt_guard._request
 
-    def observe_pack(complete_units):
+    def observe_pack(complete_units, *, limit):
         units.append(tuple(complete_units))
-        return original_pack(complete_units)
+        return original_pack(complete_units, limit=limit)
+
+    def observe_keyed_pack(keyed_units, *, limit):
+        units.append(tuple(sent for sent, _key in keyed_units))
+        return original_keyed_pack(keyed_units, limit=limit)
 
     def observe_request(**kwargs):
         request_evidence.append(deepcopy(kwargs))
@@ -291,6 +303,7 @@ async def test_complete_large_reply_context_uses_real_guard_before_fenced_sdk(au
         return request, supported
 
     monkeypatch.setattr(prompt_guard, "_pack_documents", observe_pack)
+    monkeypatch.setattr(prompt_guard, "_pack_keyed_units", observe_keyed_pack)
     monkeypatch.setattr(prompt_guard, "_request", observe_request)
     inspected = []
 
@@ -353,7 +366,8 @@ async def test_complete_large_reply_context_uses_real_guard_before_fenced_sdk(au
     assert len(requests) == len(request_evidence) == 1 and len(units) == 2
     assert set(units[1]) <= set(units[0])
     assert {unit.split(":\n", 1)[-1] for unit in units[1]} == {unit.split(":\n", 1)[-1] for unit in units[0]}
-    assert prompt_calls == [{"userPrompt": user, "documents": []}]
+    # The prompt travels with the documents, so no call carries the prompt alone.
+    assert prompt_calls == []
     request, supported = requests[0]
     assert supported
     assert request.user_prompt == user
@@ -494,8 +508,8 @@ async def test_later_azure_batch_prevents_sdk_and_durably_settles_one_check(auth
 
     async def serve(sent):
         observed.append(json.loads(sent.content))
-        # The user prompt is inspected alone; the first document batch passes.
-        if not observed[-1]["documents"] or sum(1 for body in observed if body["documents"]) == 1:
+        # The first document batch passes.
+        if sum(1 for body in observed if body["documents"]) == 1:
             return _allow(sent)
         if outcome == "service_error":
             return httpx.Response(503)
@@ -541,9 +555,11 @@ async def test_later_azure_batch_prevents_sdk_and_durably_settles_one_check(auth
     else:
         with pytest.raises(PromptGuardRefused):
             await task
-    assert len(observed) == 3
-    assert observed[0] == {"userPrompt": "Build a graph", "documents": []}
-    assert all(body["userPrompt"] == "" for body in observed[1:])
+    # Every call carries the prompt with documents; a service failure is retried once with the same payload.
+    assert len(observed) == (3 if outcome == "service_error" else 2)
+    assert all(body["userPrompt"] == "Build a graph" and body["documents"] for body in observed)
+    if outcome == "service_error":
+        assert observed[2] == observed[1]
     sent_documents = "".join(document for body in observed for document in body["documents"])
     assert "registered catalog" not in sent_documents
     assert "node 0:" in sent_documents and "node 1:" in sent_documents

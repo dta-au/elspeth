@@ -193,6 +193,7 @@ def _run_record_stub(**overrides: Any) -> SimpleNamespace:
         "landscape_run_id": None,
         "pipeline_yaml": None,
         "cancel_requested_at": None,
+        "cancellation_source": None,
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -1108,7 +1109,7 @@ def test_worker_settles_terminal_saga_only_after_output_finalization(
     if finalization in {"failure", "partial", "stale_owner", "settlement_error"} or post_status_error is not None:
         transaction.runs.mark_recovery_outputs_finalized.assert_not_called()
     else:
-        transaction.runs.mark_recovery_outputs_finalized.assert_called_once_with(run_id=UUID(run_id))
+        transaction.runs.mark_recovery_outputs_finalized.assert_called_once_with(run_id=UUID(run_id), finalize_failure=None)
 
 
 @pytest.mark.parametrize("finalization_succeeds", [True, False])
@@ -1132,7 +1133,7 @@ def test_cancelled_worker_settles_saga_after_terminal_status(
     service._run_pipeline(run_id, "source:\n  plugin: csv", shutdown, session_operation_lease=_execute_lease())
     assert mock_session_service.update_run_status.call_args.kwargs["status"] == "cancelled"
     if finalization_succeeds:
-        transaction.runs.mark_recovery_outputs_finalized.assert_called_once_with(run_id=UUID(run_id))
+        transaction.runs.mark_recovery_outputs_finalized.assert_called_once_with(run_id=UUID(run_id), finalize_failure=None)
     else:
         transaction.runs.mark_recovery_outputs_finalized.assert_not_called()
 
@@ -4178,6 +4179,48 @@ def test_durable_recovery_refusal_preserves_reason_without_terminalizing(
     finalize.assert_not_called()
 
 
+def test_engine_refusal_hook_envelope_refusal_is_recorded(service: ExecutionServiceImpl) -> None:
+    """An envelope refusal raised by the engine-refusal hook is recorded like the worker's own envelope refusals.
+
+    The hook runs inside the worker's refusal handler, where the sibling
+    ``ExecutionEnvelopeRefused`` handler does not apply.
+    """
+    from elspeth.contracts.checkpoint import ResumeRefusalCause
+    from elspeth.core.checkpoint.recovery import NonResumableRunError
+    from elspeth.web.execution.envelope import EnvelopeRecoveryReason, ExecutionEnvelopeRefused
+
+    run_id = uuid4()
+    refused = ExecutionEnvelopeRefused(EnvelopeRecoveryReason.INVALID_ENVELOPE)
+    record = AsyncMock(spec=service._record_recovery_refusal)
+    with (
+        patch.object(
+            service,
+            "_restore_admitted_run",
+            new=AsyncMock(
+                spec=service._restore_admitted_run,
+                side_effect=NonResumableRunError(str(run_id), "topology changed", cause=ResumeRefusalCause.CHECKPOINT_TOPOLOGY_CHANGED),
+            ),
+        ),
+        patch.object(
+            service,
+            "_settle_engine_recovery_refusal",
+            new=AsyncMock(spec=service._settle_engine_recovery_refusal, side_effect=refused),
+        ) as hook,
+        patch.object(service, "_record_recovery_refusal", new=record),
+    ):
+        service._run_pipeline(
+            str(run_id),
+            _TEST_PIPELINE_YAML,
+            threading.Event(),
+            session_operation_lease=_execute_lease(),
+            durable_admission=True,
+            resume_existing=True,
+        )
+    hook.assert_awaited_once()
+    record.assert_awaited_once()
+    assert record.await_args.args[0] == run_id and record.await_args.args[2] is refused
+
+
 @pytest.mark.parametrize(("seat", "marked"), [("lapsed", True), ("live", False)])
 def test_durable_recovery_refusal_defers_only_to_a_live_leader_seat(
     service: ExecutionServiceImpl, mock_session_service: MagicMock, mock_settings: _WebSettingsStub, tmp_path: Path, seat: str, marked: bool
@@ -4239,6 +4282,86 @@ def test_durable_recovery_refusal_defers_only_to_a_live_leader_seat(
         transaction.runs.mark_recovery_required.assert_not_called()
     mock_session_service.update_run_status.assert_not_called()
     finalize.assert_not_called()
+
+
+@pytest.mark.parametrize("reviver", ["still_running", "already_finished"])
+def test_worker_takeover_refused_for_a_revived_run_writes_nothing(
+    service: ExecutionServiceImpl, mock_session_service: MagicMock, mock_settings: _WebSettingsStub, tmp_path: Path, reviver: str
+) -> None:
+    """A refused takeover of a run another process revived is settled by that process.
+
+    The recovery worker meets NonResumableRunError(RUN_NOT_RUNNING) when a
+    resume revived the run between its read and its takeover. Whether the
+    reviver still holds the seat or has already finished the run, the worker
+    writes no recovery-required label (no compatibility mismatch happened) and
+    leaves the runs row exactly as the reviver left it.
+    """
+    from sqlalchemy import select
+    from structlog.testing import capture_logs
+
+    from elspeth.contracts.checkpoint import ResumeRefusalCause
+    from elspeth.contracts.hashing import CANONICAL_VERSION
+    from elspeth.core.checkpoint.recovery import NonResumableRunError
+    from elspeth.core.landscape.database import LandscapeDB
+    from elspeth.core.landscape.factory import RecorderFactory
+    from elspeth.core.landscape.schema import runs_table
+    from elspeth.web.sessions.protocol import SessionOperationMutationTransaction, SessionOperationRunMutations
+    from tests.fixtures.landscape import leader_token_for
+
+    run_id = uuid4()
+    mock_settings.landscape_url = f"sqlite:///{tmp_path / 'audit.db'}"
+    with LandscapeDB.from_url(mock_settings.landscape_url, create_tables=True) as db:
+        repositories = RecorderFactory(db)
+        repositories.run_lifecycle.begin_run(
+            config={},
+            canonical_version=CANONICAL_VERSION,
+            run_id=str(run_id),
+            openrouter_catalog_sha256="0" * 64,
+            openrouter_catalog_source="bundled",
+        )
+        if reviver == "already_finished":
+            reviver_token = leader_token_for(db, str(run_id))
+            repositories.run_lifecycle.complete_run(RunStatus.FAILED, coordination_token=reviver_token)
+            repositories.run_coordination.release_seat(token=reviver_token)
+        with db.engine.connect() as conn:
+            runs_before = conn.execute(select(runs_table)).all()
+    transaction = MagicMock(spec=SessionOperationMutationTransaction)
+    transaction.runs = MagicMock(spec=SessionOperationRunMutations)
+    mock_session_service.session_operation_authority.mutate.side_effect = lambda _context, action: action(transaction)
+    mock_session_service.assess_run_start_admission.return_value = SimpleNamespace(state=StartPermitState.PENDING, execution_refusal=None)
+    mock_session_service.issue_run_start_permit.return_value = SimpleNamespace(
+        state=StartPermitState.START_PERMITTED,
+        execution_refusal=None,
+        admission_decision=None,
+        permit_id=uuid4(),
+        permit_epoch=1,
+        subject_hash="a" * 64,
+    )
+    refusal = NonResumableRunError(str(run_id), "run is no longer running", cause=ResumeRefusalCause.RUN_NOT_RUNNING)
+    with (
+        patch("elspeth.core.landscape.run_start_admission.RunStartAdmissionRepository.observe", side_effect=refusal) as observe,
+        patch.object(service, "_finalize_output_blobs") as finalize,
+        capture_logs() as logs,
+    ):
+        service._run_pipeline(
+            str(run_id),
+            _TEST_PIPELINE_YAML,
+            threading.Event(),
+            session_operation_lease=_execute_lease(),
+            durable_admission=True,
+            resume_existing=True,
+            restored_envelope=cast(Any, SimpleNamespace(settings=None)),
+        )
+    observe.assert_called_once()
+    transaction.runs.mark_recovery_required.assert_not_called()
+    mock_session_service.update_run_status.assert_not_called()
+    finalize.assert_not_called()
+    deferrals = [entry for entry in logs if entry["event"] == "run_worker_takeover_deferred"]
+    assert [(entry["run_id"], entry["refusal_cause"], entry["log_level"]) for entry in deferrals] == [
+        (str(run_id), ResumeRefusalCause.RUN_NOT_RUNNING.value, "warning")
+    ]
+    with LandscapeDB.from_url(mock_settings.landscape_url, create_tables=False) as db, db.engine.connect() as conn:
+        assert conn.execute(select(runs_table)).all() == runs_before
 
 
 class TestP2aCleanupCatchNarrowing:

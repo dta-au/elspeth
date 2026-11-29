@@ -18,6 +18,7 @@ import { NarrativeResults } from "@/components/composer/NarrativeResults";
 import { useNarrativeMode } from "@/hooks/useNarrativeMode";
 import {
   isTerminalRunStatus,
+  isLiveRunStatus,
   type DiscardStageSummary,
   type DiscardSummary,
   type Run,
@@ -289,7 +290,7 @@ export function InlineRunResults({
     ? runs.filter((run) => !run.session_id || run.session_id === activeSessionId)
     : runs;
   const hasActiveOrPendingRun =
-    visibleRuns.some((run) => run.status === "pending" || run.status === "running") ||
+    visibleRuns.some((run) => isLiveRunStatus(run.status)) ||
     (progress !== null && !isTerminalRunStatus(progress.status));
 
   useEffect(() => {
@@ -452,6 +453,18 @@ export function InlineRunResults({
       </div>
 
       {!isCollapsed && <DiscardSummaryWarning run={displayRun} />}
+      {/* A run the server settled while this tab was not attached (reload,
+          another tab) has no live progress, so ProgressView is not mounted.
+          Show its settlement message here; keyed only on the typed settlement. */}
+      {!isCollapsed &&
+        !showProgress &&
+        displayRun?.status === "cancelled" &&
+        displayRun.settlement != null &&
+        displayRun.error && (
+          <div className="progress-cancelled-msg" data-testid="run-settlement-message">
+            {displayRun.error}
+          </div>
+        )}
       {!isCollapsed && showProgress && <ProgressView />}
       {!isCollapsed && outputRunId && <NarrativeResultsBranch runId={outputRunId} />}
 

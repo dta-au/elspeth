@@ -970,6 +970,7 @@ def test_expansion_restart_reuses_children_and_delivers_each_once() -> None:
         run_id=setup.run_id,
         worker_id="restart-reaper",
         window_seconds=300,
+        entry_point="resume",
     )
     processor, spy, setup, clock = _build(lease_owner=successor.worker_id, setup=setup)
     recovered = setup.factory.scheduler.recover_expired_leases(
@@ -1305,6 +1306,7 @@ def test_heartbeat_membership_loss_propagates_without_failure_disposition(surviv
             run_id=setup.run_id,
             worker_id="successor",
             window_seconds=300,
+            entry_point="resume",
         )
         refused_image.append(_durable_claim_image(setup, work_item_id))
         clock.advance(61.0)

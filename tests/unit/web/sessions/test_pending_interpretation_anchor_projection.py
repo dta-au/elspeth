@@ -66,6 +66,7 @@ from elspeth.web.sessions.protocol import CompositionStateRecord
 from elspeth.web.sessions.schemas import SendMessageRequest
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
+from tests.fixtures import composer_operation_store
 from tests.fixtures.identities import wire_test_pipeline_user_authority
 from tests.helpers.prompt_review import reviewed_anchor_for
 from tests.unit.web.composer import test_blob_inline_tools as blob_tools
@@ -73,7 +74,7 @@ from tests.unit.web.coordination.test_composer_operation_authority import admit
 from tests.unit.web.sessions.test_approved_file_prompt_keeps_guarantees import _save_state
 from tests.unit.web.sessions.test_graph_review_facts import begin, blocked, finish
 
-pytest_plugins = ("tests.unit.web.coordination.test_composer_operation_authority",)
+operation_store = composer_operation_store.operation_store
 
 ANCHOR_MESSAGE = "pending interpretation anchor changed after inline blob snapshot"
 LIVE_MESSAGE = "pending interpretation live state changed after inline blob snapshot"
