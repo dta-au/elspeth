@@ -33,7 +33,8 @@ from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_freeze, deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.prompt_guard import (
-    PromptGuardClient,
+    PromptGuardCall,
+    PromptGuardCallResult,
     PromptGuardContentPart,
     PromptGuardDecision,
     PromptGuardRequest,
@@ -84,7 +85,6 @@ from elspeth.web.composer.tools import execute_tool as _strict_execute_tool
 from elspeth.web.composer.turn_effects import AdvisorPublicationReview, TurnEvidence
 from elspeth.web.composer.withheld_replies import COMPOSER_WITHHELD_REPLY_KIND
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
-from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.execution.preflight import runtime_preflight_settings_hash
 from elspeth.web.execution.schemas import (
     ValidationCheck,
@@ -128,6 +128,8 @@ from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
 from tests.fixtures.required_executor import assert_owned_executor_fixture_settled
 from tests.helpers.advisor_review import parse_advisor_publication_review
+from tests.helpers.litellm_dispatch import Failure, Route, provider_failure
+from tests.helpers.prompt_guard_clients import SingleCallPromptGuardClient, request_from_call
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.composer._helpers import (
     FakeChoice,
@@ -751,7 +753,7 @@ async def test_guard_refusal_retains_committed_effect_integrity(
 
     from elspeth.web.dependencies import create_catalog_service
 
-    class CheckpointGuard(PromptGuardClient):
+    class CheckpointGuard(SingleCallPromptGuardClient):
         def __init__(self, decision: PromptGuardDecision) -> None:
             self.decision = decision
             self.requests: list[PromptGuardRequest] = []
@@ -768,9 +770,9 @@ async def test_guard_refusal_retains_committed_effect_integrity(
         def timeout_seconds(self) -> float:
             return 5.0
 
-        async def inspect(self, request: PromptGuardRequest) -> PromptGuardDecision:
-            self.requests.append(request)
-            return self.decision
+        async def inspect_call(self, call: PromptGuardCall) -> PromptGuardCallResult:
+            self.requests.append(request_from_call(call))
+            return PromptGuardCallResult(self.decision)
 
     primary_guard = CheckpointGuard(PromptGuardDecision("allow", "clean"))
     advisor_guard = CheckpointGuard(PromptGuardDecision("blocked", "policy_blocked"))
@@ -1272,7 +1274,9 @@ def test_freeform_planner_context_present_but_invalid_authorship_marker_crashes(
 
 class TestComposerTextOnlyResponse:
     @pytest.mark.asyncio
-    async def test_state_credentials_are_refused_before_prompt_serialization_or_provider(self) -> None:
+    async def test_held_state_is_not_rescanned_before_the_provider(self) -> None:
+        # The graph is the session's own data: a literal option value in it does not stop the
+        # turn before the provider. Credential admission runs where text arrives.
         service, session_id = _composer_service_with_session(_mock_catalog(), _make_settings())
         state = CompositionState(
             source=SourceSpec(
@@ -1288,16 +1292,12 @@ class TestComposerTextOnlyResponse:
             version=1,
         )
 
-        with (
-            patch("elspeth.web.composer.service.build_messages") as build,
-            patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as provider,
-            pytest.raises(CredentialMaterialRefused) as caught,
-        ):
-            await service.compose("Review this pipeline", [], state, session_id=session_id)
+        with patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as provider:
+            provider.return_value = _make_llm_response(content="Here is a review of the pipeline.")
+            result = await service.compose("Review this pipeline", [], state, session_id=session_id)
 
-        assert caught.value.surface == "composer_state_before_provider"
-        build.assert_not_called()
-        provider.assert_not_awaited()
+        assert isinstance(result, ComposerResult)
+        assert provider.await_count == 1
 
     @pytest.mark.asyncio
     async def test_non_build_text_only_returns_immediately(self) -> None:
@@ -3035,7 +3035,9 @@ class TestComposerMultiTurnToolCalls:
         _assert_checkpoint_reply(
             result,
             _no_tool_policy_module.compose_review_reply_withheld_message(
-                _no_tool_policy_module.compose_advisor_signoff_unrendered_unverified_message("", failure_class="unavailable"),
+                _no_tool_policy_module.compose_advisor_signoff_unrendered_unverified_message(
+                    "", failure_class="unavailable", draft_has_content=True
+                ),
                 reason="unavailable",
             ),
             raw="",
@@ -5925,10 +5927,8 @@ class TestComposerSamplingConfig:
         kwargs = mock_acomp.call_args_list[0].kwargs
         assert "temperature" not in kwargs
         assert "seed" not in kwargs
-        assert guard_requests == [
-            {"userPrompt": "Hello", "documents": []},
-            {"userPrompt": "", "documents": ['{"cache_control":{"type":"ephemeral"}}']},
-        ]
+        # One call carries the user prompt with the documents.
+        assert guard_requests == [{"userPrompt": "Hello", "documents": ['{"cache_control":{"type":"ephemeral"}}']}]
 
     @pytest.mark.asyncio
     async def test_call_text_llm_sends_configured_temperature_and_seed(self) -> None:
@@ -6283,6 +6283,78 @@ class TestComposerAvailabilityAndBadRequest:
         mock_sleep.assert_awaited_once_with(1.0)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("headers", "budget_seconds", "outcome", "calls", "delays"),
+        [
+            ({"retry-after": "3"}, None, "success", 2, [3.0]),
+            ({"retry-after-ms": "1500", "retry-after": "3"}, None, "success", 2, [1.5]),
+            ({"retry-after-ms": "bad", "retry-after": "3"}, None, "success", 2, [3.0]),
+            ({"retry-after": "bad"}, None, "success", 2, [1.0]),
+            # A Retry-After shorter than the step waits the step. This row sends it in
+            # milliseconds; "retry-after: 0" or a near HTTP date are other routes.
+            ({"retry-after-ms": "500"}, None, "success", 2, [1.0]),
+            ({}, None, "exhausted", 3, [1.0, 2.0]),
+            # The 30 s ceiling admits a Retry-After of exactly 30 s and refuses 31 s.
+            ({"retry-after": "30"}, 60.0, "success", 2, [30.0]),
+            ({"retry-after": "31"}, 60.0, "too-long", 1, []),
+            ({"retry-after": "6"}, 10.0, "deadline", 1, []),
+            ({}, None, "budget", 1, []),
+        ],
+        ids=(
+            "seconds",
+            "ms-wins",
+            "malformed-ms",
+            "malformed-seconds",
+            "below-step",
+            "exhausted",
+            "at-ceiling",
+            "over-ceiling",
+            "deadline",
+            "budget",
+        ),
+    )
+    async def test_real_rate_limit_uses_bounded_retry_and_audits_each_call(
+        self, headers: dict[str, str], budget_seconds: float | None, outcome: str, calls: int, delays: list[float]
+    ) -> None:
+        from litellm.exceptions import RateLimitError, RateLimitType
+
+        from elspeth.web.composer.provider_config import LLM_API_MAX_ATTEMPTS
+
+        service, session_id = _composer_service_with_session(catalog=_mock_catalog(), settings=_make_settings())
+        failure: Exception
+        if outcome == "budget":
+            # A budget-typed 429 exists only inside the LiteLLM proxy server; it never
+            # reaches the Composer, which receives a plain 429 on every route. This row
+            # covers the classifier's handling of the typed form, hand-built.
+            failure = RateLimitError(
+                message="private rate limit",
+                model="bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0",
+                llm_provider="bedrock",
+                response=Response(429, request=Request("POST", "https://example.invalid")),
+                rate_limit_type=RateLimitType.BUDGET,
+            )
+        else:
+            # Bedrock is the route where LiteLLM keeps the provider's Retry-After headers.
+            failure = await provider_failure("bedrock", "429_retry_after", retry_after_headers=headers)
+        responses: list[object] = [failure] * (LLM_API_MAX_ATTEMPTS if outcome == "exhausted" else 1)
+        if outcome == "success":
+            responses.append(_make_raw_llm_response(content="Recovered."))
+        with (
+            patch("litellm.acompletion", new_callable=AsyncMock, side_effect=responses) as mock_llm,
+            _mock_composer_retry_sleep() as mock_sleep,
+        ):
+            compose_kwargs = {} if budget_seconds is None else {"budget_seconds": budget_seconds}
+            if outcome == "success":
+                result = await service.compose("Hello", [], _empty_state(), session_id=session_id, **compose_kwargs)
+                _assert_checkpoint_reply(result, "Recovered.", count=0)
+                assert len(result.llm_calls) == calls
+            else:
+                with pytest.raises(RateLimitError):
+                    await service.compose("Hello", [], _empty_state(), session_id=session_id, **compose_kwargs)
+        assert mock_llm.call_count == calls
+        assert [call.args[0] for call in mock_sleep.await_args_list] == delays
+
+    @pytest.mark.asyncio
     async def test_real_service_unavailable_is_eligible_for_bounded_retry(self) -> None:
         from litellm.exceptions import ServiceUnavailableError
 
@@ -6300,6 +6372,66 @@ class TestComposerAvailabilityAndBadRequest:
         assert mock_llm.call_count == 2
         mock_sleep.assert_awaited_once()
         mock_sleep.assert_awaited_once_with(1.0)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("route", ("openai", "bedrock"))
+    async def test_real_quota_429_is_retried_and_stops_at_the_bound(self, route: Route) -> None:
+        """A quota 429 reaches the compose loop as an ordinary 429, so it is retried within the bound."""
+        from litellm.exceptions import RateLimitError
+
+        from elspeth.web.composer.provider_config import LLM_API_MAX_ATTEMPTS
+
+        service, session_id = _composer_service_with_session(catalog=_mock_catalog(), settings=_make_settings())
+        failures = [await provider_failure(route, "429_quota") for _ in range(LLM_API_MAX_ATTEMPTS)]
+        with (
+            patch("litellm.acompletion", new_callable=AsyncMock, side_effect=failures) as mock_llm,
+            _mock_composer_retry_sleep() as mock_sleep,
+            pytest.raises(RateLimitError),
+        ):
+            await service.compose("Hello", [], _empty_state(), session_id=session_id)
+        assert mock_llm.call_count == LLM_API_MAX_ATTEMPTS
+        assert [call.args[0] for call in mock_sleep.await_args_list] == [1.0, 2.0]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("route", "delays"), [("bedrock", [7.0]), ("openai", [1.0])])
+    async def test_real_429_waits_for_retry_after_only_where_the_header_survives(self, route: Route, delays: list[float]) -> None:
+        """Both 429s carry retry-after: 7. Only Bedrock's reaches the Composer; the OpenAI route waits the base delay."""
+        service, session_id = _composer_service_with_session(catalog=_mock_catalog(), settings=_make_settings())
+        failure = await provider_failure(route, "429_retry_after")
+        with (
+            patch(
+                "litellm.acompletion", new_callable=AsyncMock, side_effect=[failure, _make_raw_llm_response(content="Recovered.")]
+            ) as mock_llm,
+            _mock_composer_retry_sleep() as mock_sleep,
+        ):
+            result = await service.compose("Hello", [], _empty_state(), session_id=session_id)
+        _assert_checkpoint_reply(result, "Recovered.", count=0)
+        assert mock_llm.call_count == 2
+        assert [call.args[0] for call in mock_sleep.await_args_list] == delays
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("route", "failure"),
+        [
+            pytest.param("openai", "500", id="openai-500"),
+            pytest.param("openai", "connect", id="openai-connect"),
+            pytest.param("openai", "malformed_200", id="openai-unreadable-billed-200"),
+            pytest.param("anthropic", "read", id="anthropic-read"),
+            pytest.param("anthropic", "malformed_200", id="anthropic-unreadable-billed-200"),
+        ],
+    )
+    async def test_real_failure_that_may_follow_a_billed_response_is_not_retried(self, route: Route, failure: Failure) -> None:
+        """LiteLLM reports a transport failure or an unreadable billed response like a provider 500; none is re-sent."""
+        raised = await provider_failure(route, failure)
+        service, session_id = _composer_service_with_session(catalog=_mock_catalog(), settings=_make_settings())
+        with (
+            patch("litellm.acompletion", new_callable=AsyncMock, side_effect=raised) as mock_llm,
+            _mock_composer_retry_sleep() as mock_sleep,
+            pytest.raises(type(raised)),
+        ):
+            await service.compose("Hello", [], _empty_state(), session_id=session_id)
+        assert mock_llm.call_count == 1
+        mock_sleep.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_real_bad_gateway_is_not_retried(self) -> None:
@@ -7463,24 +7595,14 @@ class TestToolExecutionThreadOffloading:
 
     @pytest.mark.asyncio
     async def test_event_loop_not_blocked_during_tool_execution(self) -> None:
-        """Heartbeat regression: compose() must not block the event loop.
-
-        Runs compose() alongside an async heartbeat coroutine. If the
-        heartbeat fires on schedule (not delayed by blocking tool work),
-        the event loop was free during tool execution.
-        """
-        import time
-
+        """The loop must release a tool that is waiting in a worker thread."""
         catalog = _mock_catalog()
         settings = _make_settings()
         service, session_id = _composer_service_with_session(catalog=catalog, settings=settings)
         state = _empty_state()
-
-        # Blocking duration must be much larger than the gap threshold
-        # to avoid false positives on slow/shared CI runners where OS
-        # scheduler jitter can delay asyncio.sleep wakeups by 50-100ms.
-        tool_block_seconds = 1.0
-        heartbeat_interval = 0.05
+        tool_started = threading.Event()
+        tool_released = threading.Event()
+        release_observed: list[bool] = []
 
         def _blocking_tool(
             _tool_name: str,
@@ -7489,7 +7611,8 @@ class TestToolExecutionThreadOffloading:
             _catalog: Any,
             **kwargs: Any,
         ) -> ToolResult:
-            time.sleep(tool_block_seconds)
+            tool_started.set()
+            release_observed.append(tool_released.wait(timeout=10.0))
             return ToolResult(
                 success=True,
                 updated_state=current_state,
@@ -7498,12 +7621,10 @@ class TestToolExecutionThreadOffloading:
                 data=None,
             )
 
-        heartbeat_times: list[float] = []
-
-        async def heartbeat() -> None:
-            while True:
-                heartbeat_times.append(time.monotonic())
-                await asyncio.sleep(heartbeat_interval)
+        async def release_tool() -> None:
+            while not tool_started.is_set():
+                await asyncio.sleep(0)
+            tool_released.set()
 
         # Use a mutation tool — the original bug was specifically about
         # mutation tools running synchronously on the event loop.
@@ -7531,31 +7652,15 @@ class TestToolExecutionThreadOffloading:
             ),
         ):
             mock_llm.side_effect = [tool_call, text]
-            hb_task = asyncio.create_task(heartbeat())
+            release_task = asyncio.create_task(release_tool())
             try:
                 await service.compose("List sources", [], state, session_id=session_id)
             finally:
-                hb_task.cancel()
+                release_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
-                    await hb_task
+                    await release_task
 
-        # With 1.0s block and 50ms interval we expect ~20 heartbeats.
-        # Require at least 4 to catch partial stalls, not just total seizure.
-        min_expected = int(tool_block_seconds / heartbeat_interval) - 2
-        assert len(heartbeat_times) >= min(min_expected, 4), (
-            f"Only {len(heartbeat_times)} heartbeat(s) fired during {tool_block_seconds}s tool execution — event loop was likely blocked"
-        )
-
-        # Check that no heartbeat interval exceeds a generous threshold.
-        # If the event loop were blocked, one interval would be ≈ tool_block_seconds.
-        # The 5x multiplier (250ms) gives wide margin for OS scheduler jitter
-        # on shared CI runners while still catching a 1.0s event loop block.
-        max_allowed_gap = heartbeat_interval * 5  # 250ms threshold vs 1.0s block (4x safety)
-        for i in range(1, len(heartbeat_times)):
-            gap = heartbeat_times[i] - heartbeat_times[i - 1]
-            assert gap < max_allowed_gap, (
-                f"Heartbeat gap {gap:.3f}s exceeds {max_allowed_gap:.3f}s — event loop was blocked (tool takes {tool_block_seconds}s)"
-            )
+        assert release_observed and all(release_observed), "The event loop did not release the in-flight mutation tool"
 
 
 class TestToolArgumentError:

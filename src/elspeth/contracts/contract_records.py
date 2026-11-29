@@ -9,7 +9,6 @@ The pattern:
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -20,6 +19,7 @@ from elspeth.contracts.errors import (
     MissingFieldViolation,
     TypeMismatchViolation,
 )
+from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.type_normalization import CONTRACT_TYPE_MAP
 
 if TYPE_CHECKING:
@@ -159,7 +159,7 @@ class ContractAuditRecord:
         Returns:
             Restored ContractAuditRecord
         """
-        data = json.loads(json_str)
+        data = canonical_json_loads(json_str)
 
         # Tier 1 structural validation: crash on malformed JSON shape.
         if not isinstance(data, dict):

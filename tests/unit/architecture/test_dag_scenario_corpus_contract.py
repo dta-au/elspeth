@@ -78,6 +78,7 @@ from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts import Determinism, PipelineRow, PluginSchema, RunStatus
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
 from elspeth.core.dag import ExecutionGraph
+from elspeth.engine.orchestrator import landscape_registration
 from elspeth.engine.orchestrator.preflight import (
     assemble_and_validate_pipeline_config,
     execution_sinks_for_runtime,
@@ -1066,7 +1067,15 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # advance (seven manifest lines), engine:0.8.16 -> engine:0.8.17. Captured
 # from this file's parity failure (previous pin bf74a436...); substituting
 # engine:0.8.16 back into the canonical case JSON reproduces that pin.
-EXPECTED_CASE_REGISTRY_SHA256 = "3f9b841112794d76ef5877114807dcebf62a4f2bb34547f07eb18bc164f60d30"
+# 0.8.18 version cut: the same eight engine-owned plugin_version values
+# advance (seven manifest lines), engine:0.8.17 -> engine:0.8.18. Substituting
+# engine:0.8.17 back into the canonical case JSON reproduces the previous pin.
+# Engine version token: the same eight engine-owned plugin_version values now
+# read engine:$ENGINE_VERSION, which the harness emits only when a recorded
+# value equals engine:<installed elspeth version>, so later version changes
+# leave the manifest and this pin unchanged. Captured from this file's parity
+# failure (previous pin 759c63ad...).
+EXPECTED_CASE_REGISTRY_SHA256 = "92ac778a1b2193b286c1b1bda8c54a58323f5215385123a23862b95839149048"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",
@@ -3188,6 +3197,23 @@ def test_harness_preserves_sparse_durable_parent_ordinals_before_semantic_set_pr
             [(1, "parent-a"), (1, "parent-b")],
             token_keys,
         )
+
+
+def test_harness_tokenizes_only_the_running_engine_plugin_version() -> None:
+    assert corpus_harness.ENGINE_VERSION is landscape_registration.ENGINE_VERSION
+    running = f"engine:{landscape_registration.ENGINE_VERSION}"
+
+    assert corpus_harness._semantic_plugin_version(running) == "engine:$ENGINE_VERSION"
+    for recorded in (
+        f"{running}.1",
+        f"{running} ",
+        running.upper(),
+        "engine:0.0.0-other",
+        "engine:",
+        "1.0.0",
+        None,
+    ):
+        assert corpus_harness._semantic_plugin_version(recorded) == recorded
 
 
 def test_semantic_runtime_token_projection_uses_an_explicit_parent_set() -> None:

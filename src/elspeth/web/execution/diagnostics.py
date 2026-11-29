@@ -16,6 +16,7 @@ from sqlalchemy import and_, func, select
 from sqlalchemy.engine import Connection, make_url
 
 from elspeth.contracts.errors import TransformErrorCategory
+from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.secret_scrub import REDACTED_SECRET_TEXT
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.landscape.database import LandscapeDB
@@ -240,7 +241,7 @@ def _bounded_limit(limit: int) -> int:
 def _decode_json(value: str | None) -> Any | None:
     if value is None:
         return None
-    return json.loads(value)
+    return canonical_json_loads(value)
 
 
 @dataclass(frozen=True, slots=True)

@@ -2035,9 +2035,14 @@ class TestLifespanShutdown:
             guard_calls.append((args, kwargs))
             raise AssertionError("sessionless startup called Prompt Shields")
 
+        def forbid_guard_plan(*args, **kwargs):
+            guard_calls.append((args, kwargs))
+            raise AssertionError("sessionless startup planned a Prompt Shields request")
+
         monkeypatch.setattr(boot_probe, "probe_composer_config", record_real_probe)
         monkeypatch.setattr("litellm.acompletion", forbid_sdk)
-        monkeypatch.setattr("elspeth.web.composer.prompt_guard_clients.AzurePromptGuardClient.inspect", forbid_guard)
+        monkeypatch.setattr("elspeth.web.composer.prompt_guard_clients.AzurePromptGuardClient.plan_calls", forbid_guard_plan)
+        monkeypatch.setattr("elspeth.web.composer.prompt_guard_clients.AzurePromptGuardClient.inspect_call", forbid_guard)
         monkeypatch.setattr("elspeth.web.composer.provider_gateway.enforce_prompt_guard", forbid_guard)
         monkeypatch.setattr(app_module, "_COMPOSER_BOOT_CONFIG_COUNTER", counter)
         monkeypatch.setattr(app_module, "_COMPOSER_BOOT_CONFIG_PROBE_LATENCY", latency)
@@ -2584,29 +2589,58 @@ class TestLifespanShutdown:
         assert not fits(app_module._BOOT_PROVIDER_PROBE_BUDGET_SECONDS)
 
     @pytest.mark.asyncio
-    async def test_lifespan_records_transient_failure_when_composer_probe_times_out(self, monkeypatch, tmp_path) -> None:
+    @pytest.mark.parametrize(
+        ("deadline", "expected_timeouts", "expected_failure_classes"),
+        [
+            # The advisor's remainder (0.25) is above the planner cap (0.125),
+            # so capping the advisor too changes the vector.
+            pytest.param(0.5, [0.125, 0.125, 0.25], ["TimeoutError"] * 3, id="advisor_gets_the_remainder"),
+            # The second planner request enters with less than the cap left and
+            # is granted only that; the advisor then finds the deadline spent.
+            pytest.param(
+                0.1875,
+                [0.125, 0.0625],
+                ["TimeoutError", "TimeoutError", "SharedDeadlineExhausted"],
+                id="planner_gets_less_than_the_cap",
+            ),
+        ],
+    )
+    async def test_lifespan_records_transient_failure_when_composer_probe_times_out(
+        self,
+        monkeypatch,
+        tmp_path,
+        deadline: float,
+        expected_timeouts: list[float],
+        expected_failure_classes: list[str],
+    ) -> None:
         """Hanging probes time out as nonfatal transient failures, inside one shared deadline.
 
         Worst-case probe time is the shared deadline, not a sum of per-request
-        timeouts.
+        timeouts. The budget clock advances only by the timeout each hanging
+        probe was granted, so host load cannot spend the deadline. The values
+        are dyadic, so the deadline arithmetic is exact.
         """
         app = create_app(_settings(tmp_path, composer_boot_probe_enabled=True))
         counter = _RecordingCounter()
         latency = _RecordingHistogram()
         cancelled: list[str] = []
+        probe_clock = [100.0]
 
         async def _hanging_probe(request: ComposerProbeRequest) -> bool:
             try:
                 await asyncio.Event().wait()
             finally:
                 cancelled.append(request.surface)
+                # The most recent wait_for call is this probe's own.
+                probe_clock[0] += wait_for.call_args.kwargs["timeout"]
             return True
 
         monkeypatch.setattr("elspeth.web.composer.boot_probe.probe_composer_config", _hanging_probe)
         monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_CONFIG_COUNTER", counter)
         monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_CONFIG_PROBE_LATENCY", latency)
-        monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_PROBE_DEADLINE_SECONDS", 0.3)
-        monkeypatch.setattr("elspeth.web.app._COMPOSER_PLANNER_BOOT_PROBE_TIMEOUT_SECONDS", 0.1)
+        monkeypatch.setattr("elspeth.web.app._COMPOSER_BOOT_PROBE_DEADLINE_SECONDS", deadline)
+        monkeypatch.setattr("elspeth.web.app._COMPOSER_PLANNER_BOOT_PROBE_TIMEOUT_SECONDS", 0.125)
+        monkeypatch.setattr(app_module, "_composer_boot_probe_time", lambda _loop: probe_clock[0])
 
         async def _enter_and_exit_lifespan() -> None:
             async with lifespan(app):
@@ -2620,17 +2654,16 @@ class TestLifespanShutdown:
             await asyncio.wait_for(_enter_and_exit_lifespan(), timeout=5.0)
 
         timeouts = [call.kwargs["timeout"] for call in wait_for.call_args_list if call.kwargs["timeout"] != 5.0]
-        assert timeouts[:2] == [0.1, 0.1]
-        assert len(timeouts) == 3
-        # Every probe request fits inside the one deadline.
-        assert sum(timeouts) <= 0.3 + 0.01
-        assert 0.05 < timeouts[2] <= 0.1 + 0.01
-        assert cancelled == ["loop_tools", "planner_tools", "advisor"]
+        # Planner requests get min(remaining, cap); the advisor gets what remains.
+        assert timeouts == expected_timeouts
+        # Every request sent fits inside the one deadline.
+        assert sum(timeouts) == deadline
+        assert cancelled == ["loop_tools", "planner_tools", "advisor"][: len(expected_timeouts)]
         assert [attributes["probe_status"] for _amount, attributes in counter.calls] == ["transient_failure"] * 3
         assert len(latency.calls) == 3
         warnings = [entry for entry in logs if entry["event"] == "composer_boot_probe_transient_failure"]
         assert [warning["probed_surface"] for warning in warnings] == ["loop_tools", "planner_tools", "advisor"]
-        assert [warning["failure_class"] for warning in warnings] == ["TimeoutError"] * 3
+        assert [warning["failure_class"] for warning in warnings] == expected_failure_classes
         for warning in warnings[:2]:
             assert "structured_output_conformance_verified" not in warning
             assert "tool schemas unverified at boot" in warning["action"]
@@ -3189,10 +3222,9 @@ class TestPeriodicOrphanCleanup:
     async def test_continues_after_exception(self) -> None:
         """Periodic cleanup logs recoverable audit/DB failures and keeps running.
 
-        The catch in _periodic_orphan_cleanup is narrowed to
-        OperationalError — transient connection drop, lock timeout, or
-        SQLite-busy — the one failure class the loop must survive (and only
-        up to the consecutive-failure bound; see the escalation test below).
+        The catch in _periodic_orphan_cleanup retries OperationalError and
+        refused shared-pool admission, up to the consecutive-failure bound.
+        Other failure classes still end the task.
         A prior iteration used RuntimeError here, which is now the wrong
         signal: RuntimeError is a programmer-bug class and must propagate
         past the catch (see the companion programmer-bug test below).
@@ -3827,11 +3859,34 @@ class TestValidationErrorRedaction:
         assert candidate not in resp.text
         assert "<redacted-secret>" in resp.text
 
-    def test_malformed_url_in_request_is_a_fixed_value_free_refusal(self, tmp_path) -> None:
+    def test_malformed_url_without_credential_material_is_not_a_credential_refusal(self, tmp_path) -> None:
+        # Admission treats text the URL parser rejects as text: with no userinfo
+        # or credential parameter in it, it is not credential material.
         from elspeth.web.auth.models import UserIdentity
 
         client = self._authed_client(tmp_path)
-        candidate = "http://["
+        identity = UserIdentity(user_id="test-user", username="test-user")
+
+        with (
+            patch("elspeth.web.auth.admin_routes.get_current_user", autospec=True, return_value=identity),
+            patch("elspeth.web.auth.admin_routes.can_manage_local_accounts", autospec=True, return_value=True),
+        ):
+            resp = client.request(
+                "DELETE",
+                "/api/auth/admin/users/another-user",
+                headers={"X-Request-ID": "malformed-url-admitted"},
+                json={"reason": "http://["},
+            )
+
+        assert resp.status_code != 422, resp.text
+        assert "credential_material_rejected" not in resp.text
+
+    def test_malformed_url_with_userinfo_in_request_is_a_fixed_value_free_refusal(self, tmp_path) -> None:
+        from elspeth.web.auth.models import UserIdentity
+
+        client = self._authed_client(tmp_path)
+        # The URL parser rejects the bracket; the raw-text userinfo check still finds the credential.
+        candidate = "http://[operator:" + "hunter2" + "@db.example"
         identity = UserIdentity(user_id="test-user", username="test-user")
 
         with (
@@ -4570,6 +4625,7 @@ class TestDeploymentStateModeStartup:
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         settings = _external_settings(tmp_path, "azure-container-apps", composer_boot_probe_enabled=False)
+        from elspeth.web.coordination.upkeep_engine import create_lease_upkeep_engine as real_create_lease_upkeep_engine
         from elspeth.web.sessions.engine import create_session_engine as real_create_session_engine
         from elspeth.web.sessions.schema import initialize_session_schema as real_initialize_session_schema
 
@@ -4589,8 +4645,19 @@ class TestDeploymentStateModeStartup:
 
         monkeypatch.setattr(engine, "dispose", dispose)
         monkeypatch.setattr(app_module, "create_session_engine", lambda *_args, **_kwargs: engine)
+        # The upkeep pool joins the same stand-in; the PostgreSQL-only connect
+        # timeout does not apply to it, but the external branch must pass the
+        # main engine's timeout through.
+        upkeep_connect_timeouts: list[int | None] = []
+
+        def create_upkeep_stand_in(url: str, *, connect_timeout_seconds: int | None = None) -> Engine | None:
+            upkeep_connect_timeouts.append(connect_timeout_seconds)
+            return real_create_lease_upkeep_engine(url)
+
+        monkeypatch.setattr(app_module, "create_lease_upkeep_engine", create_upkeep_stand_in)
         monkeypatch.setattr(external_state_startup_module, "validate_only_schema_or_raise", lambda *_args, **_kwargs: None)
         app = create_app(settings)
+        assert upkeep_connect_timeouts == [external_state_startup_module._CONNECT_TIMEOUT_SECONDS]
 
         # The audit engine now starts before services. Model the externally
         # provisioned Landscape alongside the provisioned Sessions stand-in;
@@ -4889,7 +4956,8 @@ class TestAwsEcsValidateOnlyStartup:
         assert len(finalizers) == 3
         assert finalizers[0][0] is app
         assert finalizers[0][1] is app_module._dispose_session_engine
-        assert finalizers[0][2] == (engine,)
+        # In-memory SQLite has no separate lease-upkeep pool.
+        assert finalizers[0][2] == (engine, None)
         assert finalizers[1][0] is app
         assert finalizers[1][1] == app.state.auth_audit_recorder.close
         assert finalizers[1][2] == ()

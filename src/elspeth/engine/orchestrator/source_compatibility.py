@@ -7,6 +7,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.core.canonical import stable_hash
 
 if TYPE_CHECKING:
@@ -46,13 +47,13 @@ def admit_source_configuration(
     if source is None:
         raise AuditIntegrityError(f"Replay source run {source_run_id!r} disappeared")
     try:
-        source_settings = json.loads(source.settings_json)
+        source_settings = canonical_json_loads(source.settings_json)
     except json.JSONDecodeError as exc:
         raise AuditIntegrityError("Replay source settings are malformed") from exc
+    if source.canonical_version != canonical_version:
+        raise AuditIntegrityError(f"Replay source canonical version changed from {source.canonical_version!r} to {canonical_version!r}")
     if type(source_settings) is not dict or stable_hash(source_settings) != source.config_hash:
         raise AuditIntegrityError("Replay source settings hash is invalid")
-    if source.canonical_version != canonical_version:
-        raise AuditIntegrityError("Replay source canonical version differs")
     current_settings: dict[str, Any] = dict(config.config)
     for field in _INVOCATION_FIELDS:
         if field in source_settings:

@@ -60,7 +60,7 @@ class GuardedQuotaTurn:
     prior_rows: tuple
 
     def assert_audit(self, *, guards: int, calls: int, private: int) -> None:
-        """Account for the entire new cohort, including every guard row."""
+        """Account for the entire new cohort, including every guard row, written at the current version."""
         with self.engine.connect() as connection:
             rows = tuple(
                 connection.execute(
@@ -95,11 +95,9 @@ class GuardedQuotaTurn:
             assert check["policy_fingerprint"] == self.mount.client.policy_fingerprint
             assert len(check["request_hash"]) == 64
             assert all(character in "0123456789abcdef" for character in check["request_hash"])
-        # A check sends only units not already allowed in this session, the
-        # user prompt and the documents in separate calls; zero calls when
-        # nothing is new, which the check's own counts must then state.
-        assert len(self.requests) >= sum(1 for check in checks if check["units_scanned"])
-        assert bool(self.requests) is any(check["units_scanned"] for check in checks)
+        # Every allowed check states each request it made: its sent calls and
+        # their retries, and zero when nothing needed a call.
+        assert len(self.requests) == sum(check["calls_sent"] + check["calls_retried"] for check in checks)
         for request in self.requests:
             assert request.method == "POST"
             assert request.url.host == "guard.example.test"

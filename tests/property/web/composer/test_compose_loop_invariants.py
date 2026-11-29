@@ -48,7 +48,6 @@ from tests.property.web.composer.strategies import (
 import elspeth.web.composer.tool_batch as composer_tool_batch_module
 from elspeth.contracts.prompt_guard import (
     PromptGuardContentPart,
-    PromptGuardDecision,
     PromptGuardRequest,
     PromptGuardToolArgumentParts,
 )
@@ -310,14 +309,14 @@ def _make_harness(tmp_path: Path, *, session_state: SessionState = "empty") -> _
 
     def guard_client(settings: PromptGuardSettings) -> AzurePromptGuardClient:
         client = AzurePromptGuardClient(settings, http_transport=httpx.MockTransport(shield_response))
-        real_inspect = client.inspect
+        real_plan_calls = client.plan_calls
 
-        async def inspect(request: PromptGuardRequest) -> PromptGuardDecision:
+        def plan_calls(request: PromptGuardRequest):
             # Observe the request; only the real Azure adapter supplies its decision.
             guard_requests.append(request)
-            return await real_inspect(request)
+            return real_plan_calls(request)
 
-        guard_observers.enter_context(patch.object(client, "inspect", new=inspect))
+        guard_observers.enter_context(patch.object(client, "plan_calls", new=plan_calls))
         return client
 
     try:
@@ -451,14 +450,12 @@ def _assert_guard_row(harness: _Harness, row: Any) -> None:
     assert check["operation_epoch"] == harness.compose_context.fence.operation_epoch
     assert (check["role"], check["adapter"], check["mode"]) == ("advisor", "azure_prompt_shields", "required")
     assert (check["disposition"], check["reason"]) == ("allow", "clean")
-    # First check in the session: the user prompt and the documents are
-    # inspected in separate calls, so no document verdict depends on a prompt.
-    assert len(harness.guard_requests) == 2
-    prompt_request, document_request = harness.guard_requests
-    assert prompt_request.role == "advisor" and prompt_request.user_prompt == _CURRENT_REQUEST and prompt_request.documents == ()
-    assert document_request.role == "advisor" and document_request.user_prompt == "" and document_request.documents
+    # The check sends document units with the current request prompt.
+    assert len(harness.guard_requests) == 1
+    (document_request,) = harness.guard_requests
+    assert document_request.role == "advisor" and document_request.user_prompt == _CURRENT_REQUEST and document_request.documents
     assert check["policy_fingerprint"] == harness.guard_policy_fingerprint
-    assert check["request_hash"] == prompt_request.request_hash == document_request.request_hash
+    assert check["request_hash"] == document_request.request_hash
     assert check["units_reused"] == 0 and check["units_scanned"] > 1
     assert harness.guard_http_requests
     for payload in harness.guard_http_requests:
@@ -1066,7 +1063,7 @@ def _assert_completed_trace_ledger(
     )
     assert result.raw_assistant_content == ""
     base = no_tool_policy.compose_review_reply_withheld_message(
-        no_tool_policy.compose_advisor_signoff_unrendered_unverified_message("", failure_class="unavailable"),
+        no_tool_policy.compose_advisor_signoff_unrendered_unverified_message("", failure_class="unavailable", draft_has_content=True),
         reason="unavailable",
     )
     notice = f"Checkpoint save status: {saved_scope} Checkpoint evidence does not establish task completion."

@@ -20,10 +20,11 @@ from elspeth.web.sessions.manual_proposal_failure import ComposerManualProposalF
 from elspeth.web.sessions.models import session_operation_fences_table
 from elspeth.web.sessions.routes.composer import pipeline_settlement, proposals
 from elspeth.web.sessions.schemas import AcceptProposalRequest
+from tests.fixtures import composer_operation_store
 from tests.unit.web.sessions.test_pipeline_rejection_callers import mounted_app, originals
 from tests.unit.web.sessions.test_pipeline_rejection_required import prepared_rejection
 
-pytest_plugins = ("tests.unit.web.coordination.test_composer_operation_authority",)
+operation_store = composer_operation_store.operation_store
 
 
 @pytest.mark.asyncio

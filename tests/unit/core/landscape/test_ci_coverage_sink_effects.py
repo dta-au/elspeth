@@ -342,7 +342,17 @@ def _member_attempt(factory: RecorderFactory, effect, lease, result, *, ordinal:
     )
     if returned:
         factory.execution.sink_effects.record_attempt_result(
-            SinkEffectAttemptResult(attempt_id=attempt.attempt_id, evidence=encode_sink_effect_returned_result(result), latency_ms=1.0),
+            SinkEffectAttemptResult(
+                attempt_id=attempt.attempt_id,
+                evidence=encode_sink_effect_returned_result(result),
+                latency_ms=1.0,
+                member_scoped=ordinal is not None,
+                effect_member_ordinals=(
+                    None
+                    if ordinal is not None
+                    else frozenset(member.ordinal for member in factory.execution.sink_effects.get_members(effect.effect_id))
+                ),
+            ),
             coordination_token=token,
         )
     return attempt
@@ -435,7 +445,9 @@ def test_response_loss_and_returned_attempt_are_mutually_exclusive(db_factory: t
     assert repo.mark_response_lost(attempt.attempt_id, coordination_token=token) == first
     with pytest.raises(LandscapeRecordError, match="cannot return from state"):
         repo.record_attempt_result(
-            SinkEffectAttemptResult(attempt_id=attempt.attempt_id, evidence=encode_sink_effect_returned_result(result), latency_ms=1.0),
+            SinkEffectAttemptResult(
+                attempt_id=attempt.attempt_id, evidence=encode_sink_effect_returned_result(result), latency_ms=1.0, member_scoped=True
+            ),
             coordination_token=token,
         )
     second = _member_attempt(factory, effect, lease, result)
@@ -443,7 +455,9 @@ def test_response_loss_and_returned_attempt_are_mutually_exclusive(db_factory: t
         repo.mark_response_lost(second.attempt_id, coordination_token=token)
     with pytest.raises(LandscapeRecordError, match="divergent from the durable winner"):
         repo.record_attempt_result(
-            SinkEffectAttemptResult(attempt_id=second.attempt_id, evidence=encode_sink_effect_returned_result(result), latency_ms=2.0),
+            SinkEffectAttemptResult(
+                attempt_id=second.attempt_id, evidence=encode_sink_effect_returned_result(result), latency_ms=2.0, member_scoped=True
+            ),
             coordination_token=token,
         )
     assert first.state is SinkEffectAttemptState.RESPONSE_LOST
@@ -509,7 +523,9 @@ def test_returned_result_cannot_reanimate_a_missing_or_superseded_attempt(
         message = "cannot return"
     with pytest.raises(LandscapeRecordError, match=message):
         repo.record_attempt_result(
-            SinkEffectAttemptResult(attempt_id=attempt_id, evidence=encode_sink_effect_returned_result(result), latency_ms=1.0),
+            SinkEffectAttemptResult(
+                attempt_id=attempt_id, evidence=encode_sink_effect_returned_result(result), latency_ms=1.0, member_scoped=True
+            ),
             coordination_token=token,
         )
     assert repo.get_attempts(effect.effect_id)[0].state is not SinkEffectAttemptState.RETURNED

@@ -97,6 +97,7 @@ from elspeth.contracts.blobs import (
 )
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.core.canonical import canonical_json
@@ -913,7 +914,8 @@ class ShareableReviewService:
         # route holds writer authority). The facet re-proves that this is
         # still the current state in the same transaction as the insert.
         try:
-            self._session_operation_authority.mutate(
+            await run_sync_in_worker(
+                self._session_operation_authority.mutate,
                 session_operation_context,
                 lambda transaction: transaction.composer_completion.mark_ready_for_review(
                     composition_state_id=snapshot.state_id,
@@ -982,7 +984,7 @@ class ShareableReviewService:
                 reason="state_missing",
                 detail="No composition state exists for this session",
             )
-        event = self._latest_mark_ready_event(session_id=session_id, state_id=state_record.id, user_id=user_id)
+        event = await run_sync_in_worker(self._latest_mark_ready_event, session_id=session_id, state_id=state_record.id, user_id=user_id)
         if event is None:
             raise CompositionNotRunnableError(
                 reason="completion_event_missing",
@@ -1313,7 +1315,7 @@ class ShareableReviewService:
         including a partial or half-upgraded shape — is refused.
         """
         try:
-            parsed = json.loads(blob_bytes.decode("utf-8"))
+            parsed = canonical_json_loads(blob_bytes.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise InvalidToken("share snapshot decode failed") from exc
         if type(parsed) is not dict:

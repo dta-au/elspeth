@@ -29,6 +29,13 @@ _TRIVY_ACTION_RE = re.compile(r"aquasecurity/trivy-action@[0-9a-f]{40}")
 TRIVY_IGNOREFILE = REPO_ROOT / ".trivyignore.yaml"
 CI_WORKFLOW = WORKFLOW_DIR / "ci.yaml"
 _MAIN_SCAN_IGNOREFILE = "${{ env.CI_CHECKOUT_PATH }}/.trivyignore.yaml"
+# The only accepted main-image exceptions: unfixed High OpenSSL QUIC findings in
+# the distroless base image's Debian 13 libssl3t64, scoped to that exact package
+# version on every architecture (no arch/distro qualifiers).
+_ACCEPTED_TRIVY_EXCEPTIONS = {
+    "CVE-2026-107494": "pkg:deb/debian/libssl3t64@3.5.9-1~deb13u1",
+    "CVE-2026-124709": "pkg:deb/debian/libssl3t64@3.5.9-1~deb13u1",
+}
 _IGNORE_VULN_RE = re.compile(r"--ignore-vuln\s+(\S+)")
 
 _MAIN_SCAN_CASES = (
@@ -195,45 +202,81 @@ def test_main_release_scan_validator_rejects_missing_rebound_late_or_unretained_
         _assert_main_release_scan_contract(unscoped)
 
 
-def _pinned_requirement_version(package: str) -> str:
-    project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
-    pins = [dep.split("==", 1)[1].strip() for dep in project["dependencies"] if dep.split("==", 1)[0].strip() == package]
-    assert len(pins) == 1, f"expected exactly one exact pin for {package}, found {pins}"
-    return pins[0]
-
-
-def _pip_audit_ignored_vulns() -> set[str]:
+def _pip_audit_runs() -> list[str]:
     ci = _workflow(CI_WORKFLOW)
-    ignored: set[str] = set()
-    for _job_name, job in _executable_jobs(ci):
-        for step in job.get("steps", []):
-            run = step.get("run", "")
-            if "pip-audit" in run:
-                ignored.update(_IGNORE_VULN_RE.findall(run))
-    assert ignored, "found no pip-audit --ignore-vuln entries in ci.yaml; the instrument matched nothing"
-    return ignored
+    runs = [
+        step.get("run", "")
+        for _job_name, job in _executable_jobs(ci)
+        for step in job.get("steps", [])
+        if "pip-audit" in step.get("run", "")
+    ]
+    assert runs, "found no pip-audit step in ci.yaml; the instrument matched nothing"
+    return runs
 
 
-def test_trivy_exceptions_are_version_scoped_expiring_and_already_accepted_by_pip_audit() -> None:
-    entries = yaml.safe_load(TRIVY_IGNOREFILE.read_text(encoding="utf-8"))["vulnerabilities"]
-    assert entries, "the exception file exists but lists nothing"
-    chromadb_purl = f"pkg:pypi/chromadb@{_pinned_requirement_version('chromadb')}"
-    accepted = _pip_audit_ignored_vulns()
+def test_pip_audit_takes_no_vulnerability_exceptions() -> None:
+    """chromadb, the only pip-audit exception, left the dependency set in 0.8.18.
 
+    Its four server-side CVEs were the sole pip-audit ``--ignore-vuln`` entries.
+    With the package gone, any new Python exception is a fresh decision.
+    """
+    for run in _pip_audit_runs():
+        assert _IGNORE_VULN_RE.findall(run) == [], "pip-audit must take no --ignore-vuln exceptions"
+    locked = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))["package"]
+    assert "chromadb" not in {package["name"] for package in locked}
+
+
+def _assert_trivy_exceptions_are_exactly_the_accepted_set(entries: object) -> None:
+    assert isinstance(entries, list) and entries, "the exception file must list its entries"
+    ids = [entry["id"] for entry in entries]
+    assert sorted(ids) == sorted(_ACCEPTED_TRIVY_EXCEPTIONS), f"unaccepted or missing Trivy exception: {ids}"
     for entry in entries:
         vuln_id = entry["id"]
-        assert entry["purls"] == [chromadb_purl], f"{vuln_id} must be scoped to the pinned {chromadb_purl}"
+        assert set(entry) == {"id", "purls", "statement", "expired_at"}, f"{vuln_id} must not widen its scope"
+        assert entry["purls"] == [_ACCEPTED_TRIVY_EXCEPTIONS[vuln_id]], f"{vuln_id} must be scoped to one exact package version"
         assert isinstance(entry["expired_at"], date), f"{vuln_id} must carry an expiry date"
         assert entry["statement"].strip(), f"{vuln_id} must state why it does not apply"
-        assert vuln_id in accepted, f"{vuln_id} is not an accepted pip-audit exception in ci.yaml"
-    assert len({entry["id"] for entry in entries}) == len(entries)
+
+
+def test_trivy_exceptions_are_the_accepted_version_scoped_expiring_set() -> None:
+    document = yaml.safe_load(TRIVY_IGNOREFILE.read_text(encoding="utf-8"))
+    assert set(document) == {"vulnerabilities"}, "the exception file must hold vulnerability entries only"
+    _assert_trivy_exceptions_are_exactly_the_accepted_set(document["vulnerabilities"])
+
+
+def test_trivy_exception_validator_rejects_added_widened_or_unexpiring_entries() -> None:
+    entries = yaml.safe_load(TRIVY_IGNOREFILE.read_text(encoding="utf-8"))["vulnerabilities"]
+    _assert_trivy_exceptions_are_exactly_the_accepted_set(entries)
+
+    added = [*copy.deepcopy(entries), {**copy.deepcopy(entries[0]), "id": "CVE-2026-0001"}]
+    with pytest.raises(AssertionError, match="unaccepted or missing"):
+        _assert_trivy_exceptions_are_exactly_the_accepted_set(added)
+
+    unversioned = copy.deepcopy(entries)
+    unversioned[0]["purls"] = ["pkg:deb/debian/libssl3t64"]
+    with pytest.raises(AssertionError, match="one exact package version"):
+        _assert_trivy_exceptions_are_exactly_the_accepted_set(unversioned)
+
+    path_scoped = copy.deepcopy(entries)
+    path_scoped[1]["paths"] = ["**"]
+    with pytest.raises(AssertionError, match="must not widen"):
+        _assert_trivy_exceptions_are_exactly_the_accepted_set(path_scoped)
+
+    unexpiring = copy.deepcopy(entries)
+    unexpiring[0]["expired_at"] = "never"
+    with pytest.raises(AssertionError, match="expiry date"):
+        _assert_trivy_exceptions_are_exactly_the_accepted_set(unexpiring)
+
+
+def test_pip_audit_exception_instrument_detects_an_ignore() -> None:
+    assert _IGNORE_VULN_RE.findall("pip-audit --strict \\\n  --ignore-vuln CVE-2026-0001 \\\n") == ["CVE-2026-0001"]
 
 
 def test_gateway_image_scans_take_no_exceptions() -> None:
     build = _workflow(BUILD_WORKFLOW)["jobs"]["build-push"]
     for architecture in _PLATFORMS:
         step = _one_step(build, f"Scan published gateway {architecture} digest")
-        assert "trivyignores" not in step["with"], "the gateway image ships no chromadb and takes no exceptions"
+        assert "trivyignores" not in step["with"], "the gateway image takes no exceptions"
 
 
 def _assert_container_is_digest_pinned(job_name: str, job: dict[str, Any]) -> None:

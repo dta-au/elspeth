@@ -6,30 +6,23 @@ import json
 from collections.abc import Mapping
 
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.results import ArtifactDescriptor
 from elspeth.contracts.sink_effects import (
+    SINK_EFFECT_COMMIT_RESULT_SCHEMA,
+    SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V1,
+    SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V2,
     SinkEffectAttemptAction,
     SinkEffectCommitResult,
     SinkEffectInspection,
     SinkEffectInspectionMode,
     SinkEffectReconcileKind,
     SinkEffectReconcileResult,
+    sink_effect_returned_result_body,
 )
 from elspeth.core.landscape.errors import LandscapeRecordError
 
 SinkEffectReturnedResult = SinkEffectInspection | SinkEffectCommitResult | SinkEffectReconcileResult
-
-
-def _descriptor_payload(descriptor: ArtifactDescriptor | None) -> object:
-    if descriptor is None:
-        return None
-    return {
-        "artifact_type": descriptor.artifact_type,
-        "content_hash": descriptor.content_hash,
-        "metadata": None if descriptor.metadata is None else deep_thaw(descriptor.metadata),
-        "path_or_uri": descriptor.path_or_uri,
-        "size_bytes": descriptor.size_bytes,
-    }
 
 
 def _load_descriptor(value: object) -> ArtifactDescriptor | None:
@@ -58,30 +51,20 @@ def encode_sink_effect_returned_result(result: SinkEffectReturnedResult) -> Mapp
             "reference": result.reference,
             "schema": "sink-effect-inspection-result-v1",
         }
+    # The commit and reconcile records are the shared body (which the result
+    # constructors already bounded) plus the top-level ordinal lists.
     if type(result) is SinkEffectCommitResult:
-        return {
-            "accepted_ordinals": list(result.accepted_ordinals),
-            "descriptor": _descriptor_payload(result.descriptor),
-            "diverted_ordinals": list(result.diverted_ordinals),
-            "evidence": deep_thaw(result.evidence),
-            "schema": "sink-effect-commit-result-v1",
-        }
-    if type(result) is SinkEffectReconcileResult:
-        payload: dict[str, object] = {
-            "descriptor": _descriptor_payload(result.descriptor),
-            "evidence": deep_thaw(result.evidence),
-            "kind": result.kind.value,
-            "schema": "sink-effect-reconcile-result-v1",
-        }
-        if result.accepted_ordinals is not None and result.diverted_ordinals is not None:
-            payload.update(
-                {
-                    "accepted_ordinals": list(result.accepted_ordinals),
-                    "diverted_ordinals": list(result.diverted_ordinals),
-                    "schema": "sink-effect-reconcile-result-v2",
-                }
-            )
+        payload = sink_effect_returned_result_body(result, schema=SINK_EFFECT_COMMIT_RESULT_SCHEMA)
+        payload["accepted_ordinals"] = list(result.accepted_ordinals)
+        payload["diverted_ordinals"] = list(result.diverted_ordinals)
         return payload
+    if type(result) is SinkEffectReconcileResult:
+        if result.accepted_ordinals is not None and result.diverted_ordinals is not None:
+            payload = sink_effect_returned_result_body(result, schema=SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V2, kind=result.kind)
+            payload["accepted_ordinals"] = list(result.accepted_ordinals)
+            payload["diverted_ordinals"] = list(result.diverted_ordinals)
+            return payload
+        return sink_effect_returned_result_body(result, schema=SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V1, kind=result.kind)
     raise TypeError("result must be a closed sink-effect returned result")
 
 
@@ -91,7 +74,11 @@ def decode_sink_effect_returned_result(
 ) -> SinkEffectReturnedResult:
     """Decode and validate one durable provider-return envelope."""
     try:
-        payload = json.loads(evidence_json)
+        # The envelope was written by canonical_json; read it with its inverse.
+        # A plain json.loads turns an integral double of 2**53 or more into a
+        # different int, which the result constructors then refuse (or, for a
+        # descriptor read before they bounded it, silently keep).
+        payload = canonical_json_loads(evidence_json)
     except (TypeError, json.JSONDecodeError) as exc:
         raise LandscapeRecordError("sink effect returned attempt has invalid result JSON") from exc
     if type(payload) is not dict or "evidence" not in payload or type(payload["evidence"]) is not dict:
@@ -109,7 +96,7 @@ def decode_sink_effect_returned_result(
         if action is SinkEffectAttemptAction.COMMIT:
             if (
                 set(payload) != {"accepted_ordinals", "descriptor", "diverted_ordinals", "evidence", "schema"}
-                or payload["schema"] != "sink-effect-commit-result-v1"
+                or payload["schema"] != SINK_EFFECT_COMMIT_RESULT_SCHEMA
             ):
                 raise LandscapeRecordError("sink effect commit result envelope is divergent")
             descriptor = _load_descriptor(payload["descriptor"])
@@ -124,8 +111,8 @@ def decode_sink_effect_returned_result(
         v1_fields = {"descriptor", "evidence", "kind", "schema"}
         v2_fields = {*v1_fields, "accepted_ordinals", "diverted_ordinals"}
         if not (
-            (set(payload) == v1_fields and payload["schema"] == "sink-effect-reconcile-result-v1")
-            or (set(payload) == v2_fields and payload["schema"] == "sink-effect-reconcile-result-v2")
+            (set(payload) == v1_fields and payload["schema"] == SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V1)
+            or (set(payload) == v2_fields and payload["schema"] == SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V2)
         ):
             raise LandscapeRecordError("sink effect reconcile result envelope is divergent")
         if set(payload) == v2_fields:

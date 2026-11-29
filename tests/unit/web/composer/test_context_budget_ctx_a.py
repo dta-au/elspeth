@@ -10,7 +10,9 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.contracts.composer_provider_context import PrivateProviderContext
 from elspeth.contracts.errors import FrameworkBugError
+from elspeth.core.canonical import canonical_json
 from elspeth.web.composer import context_budget_history
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.context_budget import (
@@ -61,6 +63,22 @@ def test_anchor_excludes_mutable_content_and_matches_duplicate_messages_once():
     )
     assert changed.tokens is None
     assert changed.reason == "model_or_dialect_changed"
+
+
+def test_anchor_preserves_canonical_double_in_private_request() -> None:
+    messages = [{"role": "user", "content": "hello", "weight": float(2**60)}]
+    private_request = PrivateProviderContext(disposition="retained", canonical=canonical_json({"messages": messages, "tools": None}))
+    # The count must be plausible for the captured request's wire bytes, or the
+    # anchor is refused as an invalid prompt count before any comparison.
+    call = replace(_earlier_call(()), prompt_tokens=20, private_request=private_request)
+
+    anchor = context_budget_history.request_anchor(
+        calls=[call], model=call.model_requested, dialect=None, messages=messages, tools=None, mutable_positions=frozenset()
+    )
+
+    assert anchor.reason in ("anchored", "authored_evidence_unavailable")
+    assert anchor.tokens == 20
+    assert anchor.shared_bytes > 0
 
 
 @pytest.mark.asyncio
@@ -696,6 +714,7 @@ def test_planner_and_hatch_anchor_exclude_request_history(hatch):
         request_conversation_context=context,
         hatch_transcript_index=3 if hatch else None,
         hatch_transcript=transcript,
+        surface="hatch" if hatch else "planner",
         policy=policy(10000),
         history=ContextBudgetHistory.empty(),
         model=call.model_requested,
@@ -829,6 +848,7 @@ def test_planner_rejects_a_sheddable_position_missing_from_mutable_set(monkeypat
             request_conversation_context=context,
             hatch_transcript_index=None,
             hatch_transcript=None,
+            surface="planner",
             policy=policy(10_000_000),
             history=ContextBudgetHistory.empty(),
             model="test/model",

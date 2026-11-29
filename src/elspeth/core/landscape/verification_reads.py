@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-import math
 from collections.abc import Collection, Iterator
 from typing import Any
 
@@ -15,21 +13,11 @@ from elspeth.contracts import CallType
 from elspeth.contracts.audit import CallVerification
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.schema import call_verifications_table, calls_table, node_states_table, operations_table, runs_table
 
 type VerificationJSON = str | int | float | bool | None | list[VerificationJSON] | dict[str, VerificationJSON]
-
-
-def _finite_float(value: str) -> float:
-    result = float(value)
-    if not math.isfinite(result):
-        raise ValueError("non-finite verification difference")
-    return result
-
-
-def _reject_constant(value: str) -> None:
-    raise ValueError(f"non-finite JSON constant {value!r}")
 
 
 def _unique_object(pairs: list[tuple[str, VerificationJSON]]) -> dict[str, VerificationJSON]:
@@ -113,12 +101,7 @@ def _load(conn: Connection, row: Row[Any]) -> CallVerification:
     if type(row.differences_json) is not str:
         raise AuditIntegrityError("verification differences_json is not text")
     try:
-        differences = json.loads(
-            row.differences_json,
-            parse_constant=_reject_constant,
-            parse_float=_finite_float,
-            object_pairs_hook=_unique_object,
-        )
+        differences = canonical_json_loads(row.differences_json, object_pairs_hook=_unique_object)
     except (ValueError, TypeError, RecursionError) as exc:
         raise AuditIntegrityError("verification differences_json is not valid finite JSON") from exc
     if type(differences) is not dict:

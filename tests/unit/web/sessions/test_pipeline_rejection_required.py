@@ -20,9 +20,10 @@ from elspeth.web.sessions.pipeline_rejection_finish_once import (
     decode_pipeline_rejection_result,
 )
 from elspeth.web.sessions.protocol import RedactedPipelineArguments
+from tests.fixtures import composer_operation_store
 from tests.unit.web.sessions.test_atomic_pipeline_review_evidence import _prepared_pipeline
 
-pytest_plugins = ("tests.unit.web.coordination.test_composer_operation_authority",)
+operation_store = composer_operation_store.operation_store
 
 
 async def prepared_rejection(store):

@@ -22,6 +22,13 @@ When the user expresses intent to perform new work or fix an existing issue, per
 
 All work must be done inside the project folder inside the project root or a work tree. Under no Circumstances should project work ever be done or stored inside /tmp . Temporary files (`TMPDIR`, pytest `--basetemp`) are not project work: put them on disk outside `/tmp`, under `~/.pt/<session>/<lane>`, and delete a run's basetemp when it exits 0.
 
+## Public repo hygiene
+
+This is a public repository. Never write security weaknesses, bypass methods
+or protection gaps into commit messages, scope docs, PR text or branch names.
+Describe the fix in neutral terms and keep exploit details in private channels
+only.
+
 ## Working Directory Discipline
 
 - The Bash tool persists its working directory across calls. Begin any script,
@@ -63,11 +70,11 @@ ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE=shape-only-when-key-missing \
 elspeth run --settings examples/<name>/settings.yaml --execute
 ```
 
-### Canonical scripts: worktree cleanup, branch safety, full-suite gate
+### Canonical scripts: worktree cleanup, branch safety, full-suite gate, examples gate
 
-Three scripts under `scripts/` are the canonical way to do the tasks agents
-otherwise improvise by hand (the header of each one cites the transcript
-measurement and the incident behind every rule it enforces). All three are
+Four scripts under `scripts/` are the canonical way to do the tasks agents
+otherwise improvise by hand. Their headers explain the safety rules and the
+reasons behind them. All four are
 **dry-run by default** and print the exact commands they would run; nothing
 changes without `--execute`. Prefer them over retyping the underlying git and
 pytest incantations, and fix the script when a rule is wrong rather than
@@ -103,6 +110,15 @@ working around it.
   `-o pythonpath` and an exported `PYTHONPATH`, workers capped when sibling
   suites are on the box. From an agent shell use `--execute --detach` and poll
   the printed `.done` path. The suite is never piped through `tail`.
+- `scripts/examples-gate.sh [--execute] [--root DIR] [--only IDS] [--tmp-root DIR] [--log-dir DIR]`
+  runs every offline shipped example the way its documentation says and checks
+  its documented result, each in a fresh copy of an exported tree and, with
+  `--execute`, inside a bubblewrap (`bwrap`) private network the gate
+  self-tests first; it refuses to run without one. Case copies
+  go under `--tmp-root` (default `${XDG_CACHE_HOME:-$HOME/.cache}/elspeth-examples-gate`;
+  never `/tmp`, never inside the checkout). `summary.txt` records one PASS, FAIL,
+  NOTRUN or SKIP line per case, and a tree that changed during the run makes the
+  run fail (`frozen=NO`).
 
 ## Gotchas
 
@@ -239,6 +255,15 @@ working around it.
   you (per-stage logs, recorded exit codes, a frozen-tree check); read its
   `summary.txt`, not its terminal output.
 
+## Validation evidence
+
+- Ready reports must cite gate, mutation, death-matrix
+  (`tests/e2e/recovery/*_process_death_matrix*.py`), WS5 and PostgreSQL
+  (`-m testcontainer`) results from the MERGED tree, not the pre-merge branch.
+- After a merge, rerun the full suite on the merged tree.
+- Re-check any cited `file:line` references, since the merge may have moved
+  them.
+
 ## Subagent Reporting
 
 - Brief every subagent to write its findings to a file and return only the
@@ -256,6 +281,13 @@ working around it.
   inline, so either scope its brief narrow enough to survive the channel or
   pick a different type.
 
+## Reporting
+
+- When asked about example or test results, report per-item outcomes (e.g.
+  each entry in `examples/`), not the wrapper's exit code.
+- Don't overstate severity.
+- Mark findings as confirmed or suspected until they are verified.
+
 ## Editing Rules
 
 - Do not use `sed`, `awk`, or scripted line-number rewrites to resolve merge
@@ -263,6 +295,21 @@ working around it.
   file.
 - Never add `# noqa`, `# type: ignore`, or lint suppressions to make a gate
   pass; fix the underlying issue or report it as blocked.
+
+## Process rules (standing)
+
+These bind every session, including multi-session agents that inherit work
+from another session.
+
+- Never add `timeout` wrappers to lane runners.
+- Never edit `run.sh` or runner scripts while a run is live.
+- Cross-session verification is always required before killing processes,
+  test or non-test.
+- Briefs for external review agents (e.g. Codex) must be read-only. No write
+  or test steps.
+- Pin cleanup is 'clean as you go', not a separate removal project.
+- Before writing a memory rule, check whether another session already
+  recorded it.
 
 ## Commit Hygiene
 
@@ -273,6 +320,13 @@ working around it.
   before every commit, rebase or push.
 - Run the lint gate (ruff) locally before pushing; do not rely on CI to
   surface unused imports or formatting.
+
+## Shared CI runners
+
+There are only two shared CI runners. Do not push a release branch (e.g.
+`release/0.8.N+1`) until its predecessor (`release/0.8.N`) has landed. Push
+only when the branch can actually merge, and say why the push is needed before
+doing it.
 
 ## Scope Discipline
 
@@ -303,8 +357,9 @@ holds:
   upgrade needs, plainly in the upgrade notes;
 - keep the current preserve/refuse contracts: a store or record the release
   cannot read is refused, never silently reinterpreted;
-- corrupt stored data fails closed; a shape an older writer legitimately
-  produced in a store the release still opens must still read;
+- corrupt or unrecognised stored data fails closed: a reader accepts only the
+  shapes the current code writes. A store from an older release is either
+  refused or migrated by hand, and the break is stated in the upgrade notes;
 - this policy grants no authority to run migrations, reset, wipe or downgrade
   any store. Those need the maintainer.
 

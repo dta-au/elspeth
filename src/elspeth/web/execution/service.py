@@ -41,6 +41,7 @@ from sqlalchemy.exc import DBAPIError, DisconnectionError, InterfaceError, Opera
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 
 from elspeth.config_loading import load_settings_from_config_dict, load_settings_from_yaml_string
+from elspeth.contracts import hashing
 from elspeth.contracts.audit import SecretResolutionInput
 from elspeth.contracts.aws_s3 import S3ProfiledAuditIdentities
 from elspeth.contracts.aws_textract import TextractProfiledAuditIdentities
@@ -51,7 +52,7 @@ from elspeth.contracts.cli import ProgressEvent
 from elspeth.contracts.enums import CallType, NodeStateStatus, RunStatus, is_llm_authored_creation_modality
 from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError, IncompleteSourceResumeError
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.hashing import CANONICAL_VERSION, stable_hash
+from elspeth.contracts.hashing import canonical_json_loads, stable_hash
 from elspeth.contracts.plugin_capabilities import PluginCapability
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
 from elspeth.contracts.plugin_semantics import SemanticOutcome, UnknownSemanticPolicy
@@ -91,6 +92,8 @@ from elspeth.plugins.infrastructure.runtime_factory import (
 from elspeth.plugins.sources.blob_rows import BlobRowsEntry
 from elspeth.web.application_finalizers import ApplicationFinalizerCapability, ApplicationFinalizerKind
 from elspeth.web.async_workers import (
+    WORKER_ADMISSION_REFUSED,
+    AsyncWorkerAdmissionTimeoutError,
     _raise_lifecycle_originals,
     _retain_cancellation,
     run_application_finalizer_in_worker,
@@ -119,7 +122,6 @@ from elspeth.web.coordination.approval_authority import (
 from elspeth.web.coordination.contracts import RecoveryRequiredReason, SessionOperationFenceLost
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.quota_authority import TokenUsageEntry
-from elspeth.web.credential_guard import require_no_credential_material_in_state
 from elspeth.web.execution._semantic_helpers import semantic_affected_component_id
 from elspeth.web.execution._validation_materialization import (
     FILE_INJECT_PLUGIN,
@@ -212,6 +214,7 @@ from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, WebPlug
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from elspeth.web.plugin_policy.validation import validate_plugin_policy
 from elspeth.web.provider_config_policy import web_llm_retry_budget_policy_error
+from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.secrets.wiring_policy import runtime_secret_wiring_policy
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.prompt_file_review import (
@@ -261,10 +264,10 @@ _MAX_AUTHORITATIVE_PROOF_TEXT_CHARS = 1000
 # Execution loss watcher (``_signal_shutdown_on_operation_loss``). The watcher
 # is the only carrier of a durable ``cancel_requested_at`` written by another
 # replica to the worker that owns the run, so one transient session-DB error in
-# its poll must not end it. The healthy poll interval is unchanged; after a
-# transient session-DB error the interval doubles per consecutive failure up to
-# the cap, and from the escalation threshold onward every failure is logged at
-# error level. The lease-loss wait stays armed during every backoff interval.
+# its poll must not end it. The healthy poll interval is unchanged; after a transient
+# session-DB error or a refused shared-pool admission the interval doubles per consecutive
+# failure up to the cap, and from the escalation threshold onward every failure is logged
+# at error level. The lease-loss wait stays armed during every backoff interval.
 _LOSS_WATCHER_POLL_SECONDS = 0.25
 _LOSS_WATCHER_MAX_BACKOFF_SECONDS = 5.0
 _LOSS_WATCHER_ESCALATE_AFTER_FAILURES = 5
@@ -279,7 +282,7 @@ _LOSS_WATCHER_ESCALATE_AFTER_FAILURES = 5
 # - ``DisconnectionError``: the pool detected a dead connection at checkout.
 # The watcher also retries any other ``DBAPIError`` whose
 # ``connection_invalidated`` flag SQLAlchemy's disconnect detection set. All
-# other faults (``ProgrammingError``, ``IntegrityError``, an unflagged
+# other database faults (``ProgrammingError``, ``IntegrityError``, an unflagged
 # ``DBAPIError``, ``PendingRollbackError``) are logged and re-raised. ``get_run``
 # opens a fresh ``engine.begin()`` per poll, so no failed transaction carries
 # over between polls and a ``PendingRollbackError`` there would be a code defect.
@@ -291,7 +294,9 @@ _LOSS_WATCHER_TRANSIENT_DB_ERRORS: tuple[type[SQLAlchemyError], ...] = (
 )
 
 
-def _log_loss_watcher_poll_retry(exc: SQLAlchemyError, *, run_id: UUID, consecutive_failures: int) -> None:
+def _log_loss_watcher_poll_retry(
+    exc: SQLAlchemyError | AsyncWorkerAdmissionTimeoutError, *, run_id: UUID, consecutive_failures: int
+) -> None:
     """Log one transient loss-watcher poll failure; error level from the threshold on.
 
     Class names only, no ``exc_info``: SQLAlchemy cause chains carry the URL.
@@ -312,6 +317,24 @@ def _log_loss_watcher_poll_retry(exc: SQLAlchemyError, *, run_id: UUID, consecut
         )
 
 
+def _execution_pipeline_started(lease: SessionOperationLease) -> bool:
+    """Whether the run executor has begun this lease's pipeline Future.
+
+    Read from the Future bound to the lease's own acquisition obligation: a
+    Future the worker took (``running``) or finished after taking (``done``
+    and not cancelled) has started. No bound Future, or one still queued,
+    has not. A lease without that exact obligation counts as started, which
+    keeps the immediate record.
+    """
+    obligation = lease.execution_obligation
+    if type(obligation) is not ExecutionAcquisitionObligation:
+        return True
+    pipeline = obligation.pipeline
+    if pipeline is None:
+        return False
+    return pipeline.running() or (pipeline.done() and not pipeline.cancelled())
+
+
 def _log_loss_watcher_poll_failed(exc: SQLAlchemyError, *, run_id: UUID) -> None:
     """Log a non-transient loss-watcher poll failure before it propagates.
 
@@ -320,6 +343,25 @@ def _log_loss_watcher_poll_failed(exc: SQLAlchemyError, *, run_id: UUID) -> None
     """
     slog.error(
         "execution_loss_watcher_poll_failed",
+        run_id=str(run_id),
+        exc_class=type(exc).__name__,
+    )
+
+
+def _log_loss_watcher_failure_deferred(exc: BaseException, *, run_id: UUID) -> None:
+    """Log a queued run's watcher failure whose record is deferred.
+
+    The run's completion joins the watcher and raises this failure, which
+    fails that run's completion lifecycle. Whichever comes first, that
+    completion or shutdown seeing the dead watcher, records the failure in
+    the release registry. The record
+    keeps it in memory, seals the registry against new EXECUTE acquisitions
+    process-wide and requests process recovery. Until then the failure is
+    held only as the watcher's outcome, and this log line is the only trace
+    this step leaves. Class names only, no ``exc_info``.
+    """
+    slog.error(
+        "execution_loss_watcher_failure_deferred",
         run_id=str(run_id),
         exc_class=type(exc).__name__,
     )
@@ -1052,7 +1094,7 @@ def _run_token_usage_entries(landscape_db: LandscapeDB, *, landscape_run_id: str
         ).all()
     entries: list[TokenUsageEntry] = []
     for row in sorted([*state_calls, *operation_calls], key=lambda call: (call.created_at, call.call_id)):
-        config = json.loads(row.config_json)
+        config = canonical_json_loads(row.config_json)
         model = row.returned_model
         if model is None:
             model = row.plugin_name
@@ -1586,7 +1628,7 @@ class ExecutionServiceImpl:
         return ApprovalGateInputs(
             evidence=_build_web_plugin_policy_evidence(snapshot=frozen.plugin_snapshot, policy=self._web_plugin_policy),
             config_hash=stable_hash(audit_config),
-            canonical_version=CANONICAL_VERSION,
+            canonical_version=hashing.CANONICAL_VERSION,
             openrouter_catalog_sha256=catalog_sha,
             runtime_val_manifest_sha256=runtime_val_manifest_sha256(),
         )
@@ -1609,14 +1651,6 @@ class ExecutionServiceImpl:
         if record.session_id != session_id:
             raise StateAccessError(str(state_id))
         authored = state_from_record(record)
-        env_ref_names = (
-            frozenset(item.name for item in self._secret_service.list_refs(user_id)) if self._secret_service is not None else frozenset()
-        )
-        require_no_credential_material_in_state(
-            authored,
-            surface="composer_approval_state",
-            env_ref_names=env_ref_names,
-        )
         semantic_errors, _, semantic_contracts = validate_semantic_contracts(authored)
         if semantic_errors:
             raise SemanticContractViolationError(entries=semantic_errors, contracts=semantic_contracts)
@@ -2347,11 +2381,39 @@ class ExecutionServiceImpl:
         owner.task = task
         try:
             await self._signal_shutdown_on_operation_loss(owner.lease, shutdown_event, run_id=run_id, close_requested=owner.close_requested)
+        except RequiredGenerationUnavailable as original:
+            if self.execution_lease_release_registry.recovery.instance_draining.is_set():
+                owner.outcome = (task, None)
+                return
+            owner.outcome = (task, original)
+            self._stop_run_on_loss_watcher_death(owner.lease, shutdown_event, original, run_id=run_id)
+            raise
         except BaseException as original:
             owner.outcome = (task, original)
+            if not owner.close_requested.is_set():
+                self._stop_run_on_loss_watcher_death(owner.lease, shutdown_event, original, run_id=run_id)
             raise
         else:
             owner.outcome = (task, None)
+
+    def _stop_run_on_loss_watcher_death(
+        self, lease: SessionOperationLease, shutdown_event: threading.Event, original: BaseException, *, run_id: UUID
+    ) -> None:
+        """Stop the watched run at once; record the failure at once only if its pipeline has started.
+
+        The shutdown event is set first, so a pipeline that starts after the
+        check below finds it already set. For a run whose pipeline is still
+        queued behind another run's, the failure is recorded later, by that
+        run's completion joining this watcher or by shutdown seeing the dead
+        watcher, whichever comes first. Recording it now would seal the
+        registry and begin process recovery, stopping the run that is
+        executing. Until then the deferred failure is logged once.
+        """
+        shutdown_event.set()
+        if _execution_pipeline_started(lease):
+            self.execution_lease_release_registry.record_failure(original)
+        else:
+            _log_loss_watcher_failure_deferred(original, run_id=run_id)
 
     async def _join_loss_watcher(
         self,
@@ -2563,16 +2625,6 @@ class ExecutionServiceImpl:
         # Bridge CompositionStateRecord → CompositionState for generate_yaml().
         # The record stores raw dicts; generate_yaml() needs the typed domain object.
         authored_state = state_from_record(state_record)
-        credential_env_ref_names = (
-            frozenset(item.name for item in self._secret_service.list_refs(user_id))
-            if self._secret_service is not None and user_id is not None
-            else frozenset()
-        )
-        require_no_credential_material_in_state(
-            authored_state,
-            surface="composer_execution_state",
-            env_ref_names=credential_env_ref_names,
-        )
         try:
             completion_gates = parse_completion_gates(state_record.composer_meta)
         except ValueError as exc:
@@ -2686,10 +2738,10 @@ class ExecutionServiceImpl:
                                 f"Sink '{output.name}' {key}='{value}' resolves outside allowed output directories"
                             )
 
-        # Nested transform provider_config path allowlist — RAG retrieval
-        # transforms carry a local Chroma persist_directory under
-        # options.provider_config. It is a read/write target like a sink, so it
-        # is confined to the allowed SINK directories.
+        # Nested transform provider_config path allowlist: a transform may carry
+        # a local persist_directory under options.provider_config (no shipped
+        # plugin does since 0.8.18). It is a read/write target like a sink, so
+        # it is confined to the allowed SINK directories.
         if composition_state.nodes:
             from elspeth.web.paths import (
                 NESTED_LOCAL_PATH_OPTION_KEYS,
@@ -2753,9 +2805,8 @@ class ExecutionServiceImpl:
         # the SAME authoritative state preflight the /validate endpoint uses, BEFORE create_run,
         # and reject with a structured PipelineValidationError when invalid. This catches
         # the Mechanism-A classes (Graph/ValueSource/generic plugin-config) at the server
-        # boundary and closes the tutorial bypass; SchemaConfigModeViolation (post-emission
-        # row check) and the Chroma-SSRF plugin check (deferred network I/O) remain
-        # runtime-only by design.
+        # boundary and closes the tutorial bypass; SchemaConfigModeViolation (a post-emission
+        # row check) remains runtime-only by design.
 
         plugin_snapshot = self._plugin_snapshot_for_user(user_id, operation="execution")
 
@@ -3243,7 +3294,7 @@ class ExecutionServiceImpl:
 
         async def finish_cleanup() -> None:
             if self._blob_service is not None:
-                lease.guard_external_effect()
+                await run_sync_in_worker(lease.guard_external_effect)
                 outcome = await self._blob_service.finalize_run_output_blobs(
                     run_id,
                     success=False,
@@ -3309,7 +3360,6 @@ class ExecutionServiceImpl:
 
     async def _materialize_durable_cancellation(self, run: RunRecord, lease: SessionOperationLease) -> None:
         from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
-        from elspeth.contracts.hashing import CANONICAL_VERSION
         from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository, RunStartAdmissionState
         from elspeth.web.coordination.contracts import StartPermitState
         from elspeth.web.execution.envelope import EnvelopeRecoveryReason
@@ -3346,7 +3396,7 @@ class ExecutionServiceImpl:
                 repositories.run_lifecycle.materialize_cancelled_permit(
                     binding,
                     config,
-                    CANONICAL_VERSION,
+                    hashing.CANONICAL_VERSION,
                     openrouter_catalog_sha256=cancellation.openrouter_catalog_sha256,
                     openrouter_catalog_source=cancellation.openrouter_catalog_source,
                     initiated_by_user_id=cancellation.user_id,
@@ -3486,6 +3536,10 @@ class ExecutionServiceImpl:
                     return
                 try:
                     run = await self._session_service.get_run(run_id)
+                except WORKER_ADMISSION_REFUSED as exc:
+                    consecutive_poll_failures += 1
+                    _log_loss_watcher_poll_retry(exc, run_id=run_id, consecutive_failures=consecutive_poll_failures)
+                    continue
                 except _LOSS_WATCHER_TRANSIENT_DB_ERRORS as exc:
                     # Transient session-DB failure (lock contention, pool
                     # checkout timeout, dropped connection, failover). This task
@@ -3647,11 +3701,6 @@ class ExecutionServiceImpl:
             frozenset(self._secret_service.list_refs(user_id)) if self._secret_service is not None and user_id is not None else frozenset()
         )
         env_ref_names = frozenset(item.name for item in secret_inventory)
-        require_no_credential_material_in_state(
-            state,
-            surface="composer_validation_state",
-            env_ref_names=env_ref_names,
-        )
         plugin_snapshot = self._plugin_snapshot_for_user(user_id, operation="validation")
 
         async def _compute(blob_reads: BlobReadLog | None) -> ValidationResult:

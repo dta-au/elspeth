@@ -41,6 +41,7 @@ from uuid import UUID, uuid4
 import pytest
 import yaml
 from sqlalchemy import select, text
+from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.blobs import BlobCreator, BlobNotFoundError, BlobRecord, BlobStatus, StorageMimeType
 from elspeth.contracts.enums import CreationModality
@@ -309,7 +310,7 @@ class _FakeBlobService:
 
 @pytest.fixture
 def engine():
-    eng = create_session_engine("sqlite:///:memory:")
+    eng = create_session_engine("sqlite:///:memory:", poolclass=StaticPool, connect_args={"check_same_thread": False})
     initialize_session_schema(eng)
     return eng
 
@@ -3145,6 +3146,15 @@ def test_parse_blob_reads_v2_snapshot_files() -> None:
     assert parsed.import_allowed is True
     assert [entry["filename"] for entry in parsed.files] == ["customers.csv"]
     assert parsed.files[0]["sha256"] == "a" * 64
+
+
+def test_parse_blob_preserves_canonical_double_in_snapshot() -> None:
+    blob = _v2_blob(composition_snapshot={"threshold": float(2**60)})
+
+    parsed = ShareableReviewService._parse_blob(canonical_json(blob).encode())
+
+    assert parsed.blob["composition_snapshot"]["threshold"] == float(2**60)
+    assert type(parsed.blob["composition_snapshot"]["threshold"]) is float
 
 
 def _file_entry(**overrides: object) -> dict[str, Any]:

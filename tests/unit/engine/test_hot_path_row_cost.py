@@ -88,11 +88,11 @@ _PINS: dict[str, dict[str, dict[str, object]]] = {
     "sqlite": {
         "linear": {
             "counters": {
-                "statements": (586, 97),
+                "statements": (587, 97),
                 "commits": (67, 13),
                 "core.canonical.canonical_json": (20, 14),
-                "core.canonical.stable_hash": (16, 14),
-                "contracts.hashing.canonical_json": (92, 45),
+                "core.canonical.stable_hash": (16, 13),
+                "contracts.hashing.canonical_json": (106, 45),
                 "contracts.hashing.stable_hash": (29, 15),
             },
             "sql_buckets": _bucket_pins("""
@@ -137,7 +137,7 @@ SELECT run_sources 3 0
 SELECT run_workers 1 0
 SELECT runs 4 0
 SELECT sink_effect_attempts 26 0
-SELECT sink_effect_members 9 0
+SELECT sink_effect_members 10 0
 SELECT sink_effect_streams 11 0
 SELECT sink_effects 51 0
 SELECT token_lineage_frames 1 1
@@ -161,11 +161,11 @@ UPDATE token_work_items 1 2
         },
         "fork": {
             "counters": {
-                "statements": (621, 338),
+                "statements": (622, 338),
                 "commits": (70, 45),
                 "core.canonical.canonical_json": (24, 36),
-                "core.canonical.stable_hash": (20, 21),
-                "contracts.hashing.canonical_json": (100, 75),
+                "core.canonical.stable_hash": (20, 20),
+                "contracts.hashing.canonical_json": (114, 75),
                 "contracts.hashing.stable_hash": (33, 22),
             },
             "sql_buckets": _bucket_pins("""
@@ -219,7 +219,7 @@ SELECT run_sources 3 0
 SELECT run_workers 1 2
 SELECT runs 4 0
 SELECT sink_effect_attempts 26 0
-SELECT sink_effect_members 9 0
+SELECT sink_effect_members 10 0
 SELECT sink_effect_streams 11 0
 SELECT sink_effects 51 0
 SELECT token_lineage_frames 1 8
@@ -246,11 +246,11 @@ UPDATE token_work_items 1 11
     "postgres": {
         "linear": {
             "counters": {
-                "statements": (501, 79),
+                "statements": (502, 79),
                 "commits": (67, 13),
                 "core.canonical.canonical_json": (20, 14),
-                "core.canonical.stable_hash": (16, 14),
-                "contracts.hashing.canonical_json": (92, 45),
+                "core.canonical.stable_hash": (16, 13),
+                "contracts.hashing.canonical_json": (106, 45),
                 "contracts.hashing.stable_hash": (29, 15),
             },
             "sql_buckets": {
@@ -291,7 +291,7 @@ UPDATE token_work_items 1 11
                 "SELECT run_workers": (1, 0),
                 "SELECT runs": (4, 0),
                 "SELECT sink_effect_attempts": (26, 0),
-                "SELECT sink_effect_members": (9, 0),
+                "SELECT sink_effect_members": (10, 0),
                 "SELECT sink_effect_streams": (11, 0),
                 "SELECT sink_effects": (51, 0),
                 "SELECT token_lineage_frames": (1, 1),
@@ -316,11 +316,11 @@ UPDATE token_work_items 1 11
         },
         "fork": {
             "counters": {
-                "statements": (528, 263),
+                "statements": (529, 263),
                 "commits": (70, 45),
                 "core.canonical.canonical_json": (24, 36),
-                "core.canonical.stable_hash": (20, 21),
-                "contracts.hashing.canonical_json": (100, 75),
+                "core.canonical.stable_hash": (20, 20),
+                "contracts.hashing.canonical_json": (114, 75),
                 "contracts.hashing.stable_hash": (33, 22),
             },
             "sql_buckets": {
@@ -370,7 +370,7 @@ UPDATE token_work_items 1 11
                 "SELECT run_workers": (1, 2),
                 "SELECT runs": (4, 0),
                 "SELECT sink_effect_attempts": (26, 0),
-                "SELECT sink_effect_members": (9, 0),
+                "SELECT sink_effect_members": (10, 0),
                 "SELECT sink_effect_streams": (11, 0),
                 "SELECT sink_effects": (51, 0),
                 "SELECT token_lineage_frames": (1, 8),
@@ -668,6 +668,26 @@ def _assert_measurement(shape: str, dialect: str, measured: Mapping[int, tuple[C
 def test_sqlite_row_cost_pins(shape: str, tmp_path: Path) -> None:
     measured = _measure(shape, tmp_path, None)
     _assert_measurement(shape, "sqlite", measured)
+
+
+# Statement counts differ by dialect (session pragmas on SQLite, SET on PostgreSQL); the
+# hash and commit counters count engine work that does not depend on the database.
+_DIALECT_INDEPENDENT_COUNTERS = tuple(name for name in _COUNTERS if name != "statements")
+
+
+@pytest.mark.parametrize("shape", ("linear", "fork"))
+def test_dialect_independent_counter_pins_agree_across_dialects(shape: str) -> None:
+    """A re-pin of a hash or commit counter must move the SQLite and PostgreSQL tables together.
+
+    The PostgreSQL pins run only under the testcontainer selection, so this check is what
+    keeps a SQLite-only re-pin from landing green.
+    """
+    projected: dict[str, dict[str, object]] = {}
+    for dialect in ("sqlite", "postgres"):
+        counters = _PINS[dialect][shape]["counters"]
+        assert isinstance(counters, dict), (dialect, shape)
+        projected[dialect] = {name: counters[name] for name in _DIALECT_INDEPENDENT_COUNTERS}
+    assert projected["sqlite"] == projected["postgres"], f"{shape}: move both dialect tables by the measured amount"
 
 
 @pytest.fixture(scope="module")
