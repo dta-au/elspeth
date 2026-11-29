@@ -20,6 +20,7 @@ from pydantic import SecretStr
 from sqlalchemy import select
 from starlette.types import Message as ASGIMessage
 
+from elspeth.contracts.prompt_guard import PROMPT_GUARD_MAX_DOCUMENTS_PER_CALL, PROMPT_GUARD_MAX_TEXT_CHARACTERS
 from elspeth.web.app import create_app
 from elspeth.web.async_workers import run_stream_read_in_worker
 from elspeth.web.auth.local import LocalAuthProvider
@@ -147,14 +148,12 @@ async def _serve(
         payload = json.loads(request.content)
         assert set(payload) == {"userPrompt", "documents"}
         assert type(payload["documents"]) is list
-        assert all(type(document) is str for document in payload["documents"])
-        # The guard inspects the user prompt in its own call with no documents,
-        # and documents in calls with an empty user prompt (session reuse).
-        if payload["userPrompt"]:
-            assert payload["userPrompt"] == "Explain this request without changing the pipeline."
-            assert payload["documents"] == []
-        else:
-            assert payload["documents"], "a guard call with no user prompt carries documents"
+        assert all(type(document) is str and document for document in payload["documents"])
+        # Every guard call carries the turn's prompt, with the documents that call inspects
+        # packed within the per-call document count and text limits.
+        assert payload["userPrompt"] == "Explain this request without changing the pipeline."
+        assert len(payload["documents"]) <= PROMPT_GUARD_MAX_DOCUMENTS_PER_CALL
+        assert sum(len(document) for document in payload["documents"]) <= PROMPT_GUARD_MAX_TEXT_CHARACTERS
         guard_requests.append(request)
         return httpx.Response(
             200,
