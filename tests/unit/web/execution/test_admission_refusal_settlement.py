@@ -275,3 +275,111 @@ async def test_refused_start_of_a_run_revived_before_its_reread_defers_without_w
             assert conn.execute(select(runs_table)).all() == image["runs"]
             assert conn.execute(select(run_coordination_events_table)).all() == image["events"]
             assert conn.execute(select(runs_table.c.status)).scalar_one() == RunStatus.RUNNING.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "arm",
+    ["leader_live_at_takeover", "status_changed_at_seat", "leader_live_at_seat", "not_finalized_at_seat"],
+)
+async def test_refused_takeover_or_reconciliation_seat_defers_without_a_sessions_write(request, monkeypatch, arm):
+    """Each refusal the settlement reads as a race is logged as a deferral and fails nothing.
+
+    leader_live_at_takeover: the running run's live leader still holds the seat.
+    status_changed_at_seat: the takeover records the run FAILED, then a real
+    resume revives it before the reconciliation seat. leader_live_at_seat: the
+    run ended FAILED and its leader still holds the seat. not_finalized_at_seat
+    is injected: this caller always passes an expected status, which the seat
+    checks first, so a revived run is refused as a changed status instead.
+
+    In every arm Sessions are untouched, no output is finalized, Landscape keeps
+    what the race left, and the registered EXECUTE lease closes clean.
+    """
+    import asyncio
+    from unittest.mock import create_autospec
+
+    from sqlalchemy import select
+    from structlog.testing import capture_logs
+
+    from elspeth.contracts.checkpoint import ResumeRefusalCause
+    from elspeth.contracts.coordination import mint_worker_id
+    from elspeth.core.checkpoint.recovery import NonResumableRunError
+    from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
+    from elspeth.core.landscape.schema import run_coordination_events_table, runs_table
+
+    expected_cause, expected_status = {
+        "leader_live_at_takeover": (ResumeRefusalCause.LEADER_LIVE, RunStatus.RUNNING),
+        "status_changed_at_seat": (ResumeRefusalCause.TERMINAL_STATUS_CHANGED, RunStatus.RUNNING),
+        "leader_live_at_seat": (ResumeRefusalCause.LEADER_LIVE, RunStatus.FAILED),
+        "not_finalized_at_seat": (ResumeRefusalCause.RUN_NOT_FINALIZED, RunStatus.FAILED),
+    }[arm]
+    execution_service = request.getfixturevalue("service")
+    sessions = request.getfixturevalue("mock_session_service")
+    custody = request.getfixturevalue("execution_fixture")
+    session_id = uuid4()
+    registry = custody.registry(asyncio.get_running_loop())
+    lease = await custody.acquire(
+        registry,
+        custody.observe_authority(session_id).authority,
+        session_id=session_id,
+        owner_instance_id="admission-refusal-test",
+        lease_seconds=30,
+    )
+    # Fixture close still closes it if the test fails before the close below.
+    custody.track_route_lease(lease)
+    with LandscapeDB.in_memory() as db:
+        repositories = RecorderFactory(db)
+        run = repositories.run_lifecycle.begin_run(
+            {},
+            CANONICAL_VERSION,
+            run_id=str(uuid4()),
+            openrouter_catalog_sha256="a" * 64,
+            openrouter_catalog_source="bundled",
+        )
+        owner = leader_token_for(db, run.run_id)
+        image = {}
+
+        def record_image():
+            with db.engine.connect() as conn:
+                image["runs"] = conn.execute(select(runs_table)).all()
+                image["events"] = conn.execute(select(run_coordination_events_table)).all()
+
+        if arm in {"leader_live_at_seat", "not_finalized_at_seat"}:
+            repositories.run_lifecycle.complete_run(RunStatus.FAILED, coordination_token=owner)
+        if arm in {"status_changed_at_seat", "not_finalized_at_seat"}:
+            repositories.run_coordination.release_seat(token=owner)
+        real_seat = RunCoordinationRepository.acquire_reconciliation_leadership
+
+        def race_at_the_seat(self, *, run_id, worker_id, window_seconds, expected_status):
+            if arm == "status_changed_at_seat":
+                assert repositories.run_lifecycle.get_run(run_id).status is RunStatus.FAILED, "the takeover never recorded FAILED"
+                RunCoordinationRepository.acquire_run_leadership(
+                    self, run_id=run_id, worker_id=mint_worker_id(run_id), window_seconds=window_seconds, entry_point="resume"
+                )
+            record_image()
+            if arm == "not_finalized_at_seat":
+                raise NonResumableRunError(run_id, "injected refusal", cause=ResumeRefusalCause.RUN_NOT_FINALIZED)
+            return real_seat(self, run_id=run_id, worker_id=worker_id, window_seconds=window_seconds, expected_status=expected_status)
+
+        monkeypatch.setattr(RunCoordinationRepository, "acquire_reconciliation_leadership", race_at_the_seat)
+        if arm == "leader_live_at_takeover":
+            record_image()
+        execution_service._blob_service = create_autospec(BlobServiceImpl, instance=True)
+        with patch("elspeth.web.execution.service.open_landscape_db", return_value=nullcontext(db)), capture_logs() as logs:
+            assert await execution_service._settle_admission_refusal(UUID(run.run_id), lease) is None
+            closing = asyncio.ensure_future(lease.close())
+            await asyncio.wait({closing})
+        assert registry.observe_ready() == ()
+        assert closing.exception() is None
+        assert lease.closed
+        deferrals = [entry for entry in logs if entry["event"] == "run_recovery_settlement_deferred"]
+        assert [(entry["run_id"], entry["settlement"], entry["refusal_cause"]) for entry in deferrals] == [
+            (run.run_id, "admission_refusal", expected_cause.value)
+        ]
+        sessions.session_operation_authority.mutate.assert_not_called()
+        execution_service._blob_service.finalize_run_output_blobs.assert_not_called()
+        assert image, "the refusal never reached the race"
+        with db.engine.connect() as conn:
+            assert conn.execute(select(runs_table)).all() == image["runs"]
+            assert conn.execute(select(run_coordination_events_table)).all() == image["events"]
+            assert conn.execute(select(runs_table.c.status)).scalar_one() == expected_status.value

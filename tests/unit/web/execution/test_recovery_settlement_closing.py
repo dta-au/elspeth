@@ -235,6 +235,17 @@ async def test_user_cancel_superseding_an_interrupted_settlement_leaves_the_real
         world.set_row(cancel_requested_at=datetime.now(UTC), cancellation_source="user", saga_state="cancel_pending")
 
     monkeypatch.setattr(world.coordinator, "_reconcile_token_usage", cancel_lands)
+    reconcile = world.coordinator._reconcile_resumable_terminal
+    returned: list[object] = []
+
+    def record_result(*args: Any) -> bool:
+        # The awaiter only truth-tests this result, and the EXECUTE close
+        # ignores returned values, so its exact type is asserted here.
+        result = reconcile(*args)
+        returned.append(result)
+        return result
+
+    monkeypatch.setattr(world.coordinator, "_reconcile_resumable_terminal", record_result)
 
     try:
         with structlog.testing.capture_logs() as logs:
@@ -245,6 +256,7 @@ async def test_user_cancel_superseding_an_interrupted_settlement_leaves_the_real
         closing = asyncio.ensure_future(lease.close())
         await asyncio.wait({closing})
 
+    assert [(type(result), result) for result in returned] == [(bool, True)]
     assert registry.observe_ready() == ()
     assert closing.exception() is None
     assert lease.closed

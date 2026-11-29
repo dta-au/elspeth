@@ -872,10 +872,10 @@ class RunRecoveryCoordinator:
                     ).result()
             except RecoverySettlementSupersededError:
                 # Both transactions rolled back. Reported as a value, never
-                # raised and never as an exception instance: this runs as a
-                # lease-owned task, and the lease counts a raised or returned
-                # exception as a failed child at close even when the awaiter
-                # handles it.
+                # raised: this runs as a lease-owned task, and the lease
+                # records a raised exception as a failed child at close even
+                # when the awaiter handles it. A returned exception instance
+                # is not a supported result.
                 return True
             finally:
                 repositories.run_coordination.release_seat(token=token)

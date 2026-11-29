@@ -3406,10 +3406,11 @@ class ExecutionServiceImpl:
 
         def reconcile_landscape() -> ResumeRefusalCause | None:
             # A refused takeover or reconciliation seat is a race the next
-            # recovery pass re-observes. Its cause is returned, never raised and
-            # never as an exception instance: this runs as a lease-owned task,
-            # and the lease counts a raised or returned exception as a failed
-            # child at close even when the awaiter handles it.
+            # recovery pass re-observes, so its cause is returned, never raised:
+            # this runs as a lease-owned task, and the lease records a raised
+            # exception as a failed child at close even when the awaiter
+            # handles it. A returned exception instance is not a supported
+            # result.
             with open_landscape_db(self._settings) as db:
                 repositories = RecorderFactory(db)
                 existing = repositories.run_lifecycle.get_run(str(run_id))
@@ -3489,8 +3490,9 @@ class ExecutionServiceImpl:
         task = lease.create_task(asyncio.to_thread(reconcile_landscape), name="admission-refusal-reconciliation")
         deferred_cause = await asyncio.shield(task)
         if deferred_cause is not None:
-            # Nothing was written to either store; the refused run stays a
-            # recovery candidate.
+            # Sessions are untouched, so the refused run stays a recovery
+            # candidate. A refusal at the reconciliation seat can follow a
+            # takeover that already recorded the Landscape run FAILED.
             slog.warning(
                 "run_recovery_settlement_deferred",
                 run_id=str(run_id),
