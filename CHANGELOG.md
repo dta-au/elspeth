@@ -103,6 +103,16 @@ qualification, a published tag or an image.
   `on_error` as `malformed_response` and are not retried. They were successful
   rows with empty markdown or a page count of zero. Results with
   `markdown: null` are unchanged (empty markdown).
+- **Changed:** in the Web Composer, validating a pipeline whose LLM prompts
+  are written inline, not held in prompt files, is not served from the
+  validation cache, so each change to the pipeline runs one more full
+  validation than before. On the test host that adds about 1.4 s per change
+  for a pipeline of 25 LLM nodes with 3 queries each, and about 0.16 s for 4
+  LLM nodes with 2 queries each. Pipelines whose prompts are held in prompt
+  files are not affected.
+- **Changed:** the first validate in each web server process loads the
+  bundled tokenizer files once. On the test host that first validate took
+  about 0.8 s longer than before.
 
 ### Added
 
