@@ -667,6 +667,16 @@ def _refused_admission():
         pytest.param(lambda: ExceptionGroup("refusals", [_refused_admission(), _refused_admission()]), True, id="group-of-refusals"),
         pytest.param(lambda: ExceptionGroup("mixed", [_refused_admission(), RuntimeError("x")]), False, id="group-with-other"),
         pytest.param(lambda: ExceptionGroup("operational", [_operational_error()]), False, id="group-of-operational"),
+        pytest.param(
+            lambda: ExceptionGroup("outer", [ExceptionGroup("inner", [_refused_admission()]), _refused_admission()]),
+            True,
+            id="nested-group-of-refusals",
+        ),
+        pytest.param(
+            lambda: ExceptionGroup("outer", [ExceptionGroup("inner", [_refused_admission(), RuntimeError("x")])]),
+            False,
+            id="nested-mixed-group",
+        ),
         pytest.param(lambda: AuditIntegrityError("corrupt"), False, id="audit-integrity"),
         pytest.param(lambda: RuntimeError("restore failed"), False, id="runtime"),
     ],
@@ -705,8 +715,8 @@ async def test_recovery_pass_reraises_a_later_integrity_failure_ahead_of_a_retry
     """Maintainer ruling: a non-retryable failure is re-raised in preference to a retryable one.
 
     The periodic sweeper would retry the OperationalError and hide the
-    corruption; the pass re-raises the AuditIntegrityError instead, and the
-    log marks which failure was re-raised.
+    corruption; the pass re-raises the AuditIntegrityError instead. Each
+    failure is logged as it happens, then one event names the re-raised run.
     """
     from structlog.testing import capture_logs
 
@@ -719,10 +729,15 @@ async def test_recovery_pass_reraises_a_later_integrity_failure_ahead_of_a_retry
 
     assert caught.value is integrity
     assert visited == ["run-a", "run-b"]
-    failures = [entry for entry in logs if entry["event"] == "run_recovery_candidate_failed"]
-    assert [(entry["run_id"], entry["error_type"], entry["retryable"], entry["reraised_after_pass"]) for entry in failures] == [
-        ("run-a", "OperationalError", True, False),
-        ("run-b", "AuditIntegrityError", False, True),
+    recovery_events = [
+        (entry["event"], entry["run_id"], entry["error_type"], entry["retryable"])
+        for entry in logs
+        if entry["event"] in {"run_recovery_candidate_failed", "run_recovery_pass_reraising"}
+    ]
+    assert recovery_events == [
+        ("run_recovery_candidate_failed", "run-a", "OperationalError", True),
+        ("run_recovery_candidate_failed", "run-b", "AuditIntegrityError", False),
+        ("run_recovery_pass_reraising", "run-b", "AuditIntegrityError", False),
     ]
 
 
@@ -763,9 +778,9 @@ async def test_recovery_pass_cancellation_is_not_deferred(monkeypatch):
         await coordinator.recover()
 
     assert visited == ["run-a", "run-b"]
-    # A failure seen before the cancellation is still logged, and nothing is marked re-raised.
-    failures = [entry for entry in logs if entry["event"] == "run_recovery_candidate_failed"]
-    assert [(entry["run_id"], entry["reraised_after_pass"]) for entry in failures] == [("run-a", False)]
+    # A failure seen before the cancellation is logged as it happened; no pass event follows.
+    assert [entry["run_id"] for entry in logs if entry["event"] == "run_recovery_candidate_failed"] == ["run-a"]
+    assert not [entry for entry in logs if entry["event"] == "run_recovery_pass_reraising"]
 
 
 @pytest.mark.asyncio

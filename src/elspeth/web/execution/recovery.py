@@ -462,32 +462,36 @@ class RunRecoveryCoordinator:
         logged with its own id and exception type, and once every candidate has
         been visited the first non-retryable failure (else the first failure)
         is raised to the caller unchanged, so corruption is not hidden behind a
-        transient error the periodic sweeper would retry. Cancellation (a
-        BaseException) still ends the pass at once; failures seen before it
-        are still logged.
+        transient error the periodic sweeper would retry. Each failure is
+        logged as it happens, so a later hang or kill cannot lose it; one
+        event after the loop names the run whose failure is re-raised.
+        Cancellation (a BaseException) still ends the pass at once.
         """
         candidates = await self._sessions.list_recoverable_run_records()
         failures: list[tuple[str, Exception]] = []
-        reraised: Exception | None = None
-        try:
-            for candidate in candidates:
-                if str(candidate.id) in self._execution.get_live_run_ids():
-                    continue
-                try:
-                    await self._recover_candidate(candidate)
-                except Exception as failure:
-                    failures.append((str(candidate.id), failure))
-            reraised = _failure_to_reraise([recorded for _, recorded in failures])
-        finally:
-            for run_id, recorded in failures:
+        for candidate in candidates:
+            if str(candidate.id) in self._execution.get_live_run_ids():
+                continue
+            try:
+                await self._recover_candidate(candidate)
+            except Exception as failure:
+                failures.append((str(candidate.id), failure))
                 slog.error(
                     "run_recovery_candidate_failed",
-                    run_id=run_id,
-                    error_type=type(recorded).__name__,
-                    retryable=is_retryable_recovery_failure(recorded),
-                    reraised_after_pass=recorded is reraised,
+                    run_id=str(candidate.id),
+                    error_type=type(failure).__name__,
+                    retryable=is_retryable_recovery_failure(failure),
                 )
+        reraised = _failure_to_reraise([recorded for _, recorded in failures])
         if reraised is not None:
+            reraised_run_id = next(run_id for run_id, recorded in failures if recorded is reraised)
+            slog.error(
+                "run_recovery_pass_reraising",
+                run_id=reraised_run_id,
+                error_type=type(reraised).__name__,
+                retryable=is_retryable_recovery_failure(reraised),
+                failed_runs=len(failures),
+            )
             raise reraised
 
     async def _rebind(self, run: RunRecord, lease: SessionOperationLease) -> bool:
