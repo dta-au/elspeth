@@ -430,3 +430,132 @@ async def test_recovery_acquisition_propagates_missing_fence_integrity_failure(
         recover_run.assert_not_awaited()
     finally:
         engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["admission-refused", "admitted-drift", "mid-read"])
+async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, tmp_path, execution_fixture: ExecutionTestCustody, route):
+    """The real ``recover_run`` is the only envelope restore a recovered run reaches.
+
+    Trained-operator mode with governance off: an admission refusal (such as a
+    disabled owner) is settled before any restore; an admitted run's envelope
+    refusal selects the drift settlement; a run interrupted mid-read settles
+    with no restore and no admission.
+    """
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from uuid import uuid4
+
+    from elspeth.web.blobs.service import BlobServiceImpl
+    from elspeth.web.coordination.contracts import StartPermitState
+    from elspeth.web.coordination.lifecycle import SessionOperationLease
+    from elspeth.web.execution import recovery as recovery_module
+    from elspeth.web.execution.envelope import EnvelopeRecoveryReason, ExecutionEnvelopeRefused, RunExecutionInput
+    from elspeth.web.execution.recovery import RunRecoveryCoordinator
+    from elspeth.web.execution.settlement import BUILD_CHANGED_IMPLEMENTATION, MID_READ
+    from elspeth.web.sessions.protocol import RunStartPermitRecord, SessionOperationAuthority
+    from tests.unit.web.execution.test_session_operation_lease import _execution_service
+
+    session_id = uuid4()
+    observed = execution_fixture.observe_authority(session_id)
+    engine = observed.authority._engine
+    compose = observed.authority.acquire(
+        session_id=session_id,
+        operation_kind=SessionOperationKind.COMPOSE,
+        owner_instance_id="recovery-seed",
+        lease_seconds=30,
+    )
+    try:
+        run_id = UUID(
+            await _seed_active_run(
+                engine,
+                session_id,
+                session_operation_context=compose,
+                status="running" if route == "mid-read" else "pending",
+                source={"plugin": "csv", "on_success": "rows", "options": {"path": "input.csv"}, "on_validation_failure": "discard"},
+            )
+        )
+    finally:
+        observed.authority.release(compose)
+    actual_sessions = SessionServiceImpl(engine, telemetry=build_sessions_telemetry(), log=structlog.get_logger("test"))
+    run = await actual_sessions.get_run(run_id)
+    sessions = Mock(spec=SessionServiceImpl)
+    sessions.list_recoverable_run_records = AsyncMock(spec=SessionServiceImpl.list_recoverable_run_records, return_value=(run,))
+    sessions.get_run = AsyncMock(spec=SessionServiceImpl.get_run, return_value=run)
+    sessions.get_run_execution_input = AsyncMock(spec=SessionServiceImpl.get_run_execution_input, return_value=Mock(spec=RunExecutionInput))
+    sessions.session_operation_authority = observed.authority
+    sessions.session_operation_owner_instance_id = "recoverer"
+    sessions.session_operation_lease_seconds = 30
+    execution, execution_sessions, executor = _execution_service(asyncio.get_running_loop(), execution_fixture)
+    order: list[str] = []
+
+    async def assess(run_uuid, *, session_operation_context, approval=None):
+        order.append("admission")
+        state = StartPermitState.REFUSED if route == "admission-refused" else StartPermitState.START_PERMITTED
+        return RunStartPermitRecord(
+            run_id=str(run_uuid),
+            state=state,
+            permit_id=None,
+            permit_epoch=None,
+            subject_hash=None,
+            issued_at=None,
+            cancelled_at=None,
+        )
+
+    async def restore(*args, **kwargs):
+        order.append("restore")
+        raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED)
+
+    execution_sessions.assess_run_start_admission.side_effect = assess
+    execution_sessions.get_session.return_value = SimpleNamespace(archived_at=None, user_id="owner", auth_provider_type="local")
+    monkeypatch.setattr(execution, "_restore_admitted_run", AsyncMock(spec=execution._restore_admitted_run, side_effect=restore))
+    admission_refusal = AsyncMock(spec=execution._settle_admission_refusal)
+    monkeypatch.setattr(execution, "_settle_admission_refusal", admission_refusal)
+    recovery_required = AsyncMock(spec=execution._record_recovery_refusal)
+    monkeypatch.setattr(execution, "_record_recovery_refusal", recovery_required)
+    original_acquire = SessionOperationLease.acquire
+    acquired = []
+
+    async def observe_acquire(cls, authority: SessionOperationAuthority, **kwargs):
+        lease = await original_acquire(authority, **kwargs)
+        execution_fixture.track_route_lease(lease)
+        acquired.append(lease)
+        return lease
+
+    monkeypatch.setattr(SessionOperationLease, "acquire", classmethod(observe_acquire))
+    observation = (
+        RecoveryObservation(RunStatus.RUNNING, False, None, sources_complete=False)
+        if route == "mid-read"
+        else RecoveryObservation(None, False, None)
+    )
+    monkeypatch.setattr(recovery_module, "observe_run", Mock(spec=recovery_module.observe_run, return_value=observation))
+    coordinator = RunRecoveryCoordinator(
+        sessions, execution, BlobServiceImpl(engine, tmp_path), landscape_url="sqlite://", create_tables=False
+    )
+    settle = AsyncMock(spec=coordinator._settle_recovery)
+    monkeypatch.setattr(coordinator, "_settle_recovery", settle)
+    try:
+        await coordinator.recover()
+
+        assert len(acquired) == 1
+        lease = acquired[0]
+        assert lease.closed
+        assert executor.submit_calls == []
+        recovery_required.assert_not_awaited()
+        if route == "admission-refused":
+            assert order == ["admission"]
+            admission_refusal.assert_awaited_once_with(run.id, lease)
+            settle.assert_not_awaited()
+        elif route == "admitted-drift":
+            assert order == ["admission", "restore"]
+            admission_refusal.assert_not_awaited()
+            settle.assert_awaited_once()
+            assert settle.await_args.args[3] is BUILD_CHANGED_IMPLEMENTATION
+        else:
+            assert order == []
+            admission_refusal.assert_not_awaited()
+            settle.assert_awaited_once()
+            assert settle.await_args.args[3] is MID_READ
+    finally:
+        engine.dispose()

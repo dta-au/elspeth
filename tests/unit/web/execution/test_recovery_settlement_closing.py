@@ -24,14 +24,14 @@ from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.repository import _RepositoryRunMutations
 from elspeth.web.coordination.run_recovery_authority import _recoverable_run_predicate
 from elspeth.web.execution import recovery as recovery_module
-from elspeth.web.execution.envelope import EnvelopeRecoveryReason, RunExecutionInput
+from elspeth.web.execution.envelope import EnvelopeRecoveryReason, ExecutionEnvelopeRefused, RunExecutionInput
 from elspeth.web.execution.recovery import (
     _INTERRUPTION_LOOKUP_LEADERSHIPS,
     RecoveryObservation,
     RunRecoveryCoordinator,
     _interruption_entry_point,
 )
-from elspeth.web.execution.service import ExecutionServiceImpl, RunBridgeUnsettledError
+from elspeth.web.execution.service import ExecutionServiceImpl
 from elspeth.web.execution.settlement import BUILD_CHANGED_IMPLEMENTATION, MID_READ, stored_recovery_settlement
 from elspeth.web.execution_lease_cleanup import ExecutionAcquisitionObligation, ExecutionLeaseReleaseRegistry
 from elspeth.web.sessions.engine import create_session_engine
@@ -159,6 +159,23 @@ def _admitted_input(world: _World, monkeypatch: pytest.MonkeyPatch) -> None:
         "get_run_execution_input",
         AsyncMock(spec=SessionServiceImpl.get_run_execution_input, return_value=Mock(spec=RunExecutionInput)),
     )
+
+
+def _envelope_refusing_recover_run(world: _World, reason: EnvelopeRecoveryReason) -> None:
+    """``recover_run`` reaches its restore and the envelope refuses with ``reason``.
+
+    The real ``recover_run`` passes the refusal to its settle callback only after
+    every check it makes before a restore (admission included); the order itself
+    is pinned with the real method in ``test_recovery_coordinator``.
+    """
+
+    async def recover_run(run: RunRecord, lease: SessionOperationLease, *, resume_existing: bool, settle_envelope_refusal=None) -> bool:
+        assert settle_envelope_refusal is not None, "this branch has no drift step"
+        if not await settle_envelope_refusal(ExecutionEnvelopeRefused(reason)):
+            raise AssertionError("the envelope refusal selected no settlement")
+        return False
+
+    world.execution.recover_run = AsyncMock(spec=ExecutionServiceImpl.recover_run, side_effect=recover_run)
 
 
 @pytest.mark.asyncio
@@ -344,9 +361,7 @@ async def test_reentry_keeps_first_settlement_when_cause_changes(world_factory, 
         recovery_required_reason=BUILD_CHANGED_IMPLEMENTATION.reason.value,
     )
     # A later pass would now see a different cause; the settled row never asks.
-    world.execution.recovery_envelope_refusal = AsyncMock(
-        spec=ExecutionServiceImpl.recovery_envelope_refusal, return_value=EnvelopeRecoveryReason.RUNTIME_CHANGED
-    )
+    _envelope_refusing_recover_run(world, EnvelopeRecoveryReason.RUNTIME_CHANGED)
     await _recover_once(world, monkeypatch, RecoveryObservation(None, False, None))
     row = world.row()
     assert (row.status, row.saga_state, row.error, row.recovery_required_reason, row.cancellation_source) == (
@@ -356,7 +371,6 @@ async def test_reentry_keeps_first_settlement_when_cause_changes(world_factory, 
         BUILD_CHANGED_IMPLEMENTATION.reason.value,
         "reconciler",
     )
-    world.execution.recovery_envelope_refusal.assert_not_awaited()
     world.execution.recover_run.assert_not_called()
     assert world.event_count() == 1
 
@@ -399,9 +413,7 @@ async def test_settlement_finalize_failure_is_bounded_by_age(
     """
     world = await world_factory(status="running", finalize_fails=True, error_type=error_type)
     _admitted_input(world, monkeypatch)
-    world.execution.recovery_envelope_refusal = AsyncMock(
-        spec=ExecutionServiceImpl.recovery_envelope_refusal, return_value=EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED
-    )
+    _envelope_refusing_recover_run(world, EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED)
     if settled_minutes_ago is not None:
         # A settlement that committed on an earlier pass and failed to finalize.
         settled_at = datetime.now(UTC) - timedelta(minutes=settled_minutes_ago)
@@ -421,7 +433,8 @@ async def test_settlement_finalize_failure_is_bounded_by_age(
     assert (row.status, row.saga_state, row.error) == ("cancelled", expected_saga, BUILD_CHANGED_IMPLEMENTATION.message)
     assert world.event_count() == 1
     assert [entry["event"] for entry in logs if entry["event"].startswith("run_recovery_close")] == [log_event]
-    world.execution.recover_run.assert_not_called()
+    # Only the first pass reaches the restore (and its refusal); a settled row takes the close.
+    assert world.execution.recover_run.await_count == (1 if settled_minutes_ago is None else 0)
 
 
 @pytest.mark.asyncio
@@ -667,9 +680,7 @@ async def test_runtime_change_settles_a_queued_run_with_the_neutral_message(worl
     """The real selection path: the envelope refuses RUNTIME_CHANGED and the settlement writer stores it."""
     world = await world_factory(status="pending", finalize_fails=False)
     _admitted_input(world, monkeypatch)
-    world.execution.recovery_envelope_refusal = AsyncMock(
-        spec=ExecutionServiceImpl.recovery_envelope_refusal, return_value=EnvelopeRecoveryReason.RUNTIME_CHANGED
-    )
+    _envelope_refusing_recover_run(world, EnvelopeRecoveryReason.RUNTIME_CHANGED)
 
     await _recover_once(world, monkeypatch, RecoveryObservation(None, False, None))
 
@@ -682,7 +693,8 @@ async def test_runtime_change_settles_a_queued_run_with_the_neutral_message(worl
         _NEUTRAL_RUNTIME_MESSAGE,
     )
     assert stored_recovery_settlement(status=row.status, cancellation_source=row.cancellation_source) == "stopped_by_system"
-    world.execution.recover_run.assert_not_called()
+    world.execution.recover_run.assert_awaited_once()
+    assert world.execution.recover_run.await_args.kwargs["resume_existing"] is False
 
 
 @pytest.mark.asyncio
@@ -767,9 +779,6 @@ async def test_sessions_terminal_rows_take_base_route(
     seat = Mock(spec=world.coordinator._reconcile_resumable_terminal)
     monkeypatch.setattr(world.coordinator, "_reconcile_resumable_terminal", seat)
     world.execution.recover_run = AsyncMock(spec=ExecutionServiceImpl.recover_run, return_value=False)
-    world.execution.recovery_envelope_refusal = AsyncMock(
-        spec=ExecutionServiceImpl.recovery_envelope_refusal, side_effect=AssertionError("no drift step for a terminal row")
-    )
     observation = (
         RecoveryObservation(None, False, None)
         if landscape_status is None
@@ -786,7 +795,6 @@ async def test_sessions_terminal_rows_take_base_route(
 
     abandon.assert_not_called()
     close.assert_not_awaited()
-    world.execution.recovery_envelope_refusal.assert_not_awaited()
     if route == "seat":
         seat.assert_called_once()
         assert seat.call_args.args[1] is landscape_status
@@ -833,9 +841,7 @@ async def test_interrupted_complete_run_takes_base_reconcile_without_drift_check
         _interrupted_landscape_run(world)
     else:
         _abandoned_landscape_run(world.landscape_url, str(world.run_id), later_leaderships=0)
-    world.execution.recovery_envelope_refusal = AsyncMock(
-        spec=ExecutionServiceImpl.recovery_envelope_refusal, return_value=EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED
-    )
+    _envelope_refusing_recover_run(world, EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED)
 
     await _recover_once(world, monkeypatch, RecoveryObservation(RunStatus.INTERRUPTED, False, _fanout_accounting(), sources_complete=True))
 
@@ -849,92 +855,37 @@ async def test_interrupted_complete_run_takes_base_reconcile_without_drift_check
     )
     assert stored_recovery_settlement(status=row.status, cancellation_source=row.cancellation_source) is None
     assert world.event_count() == 1
-    world.execution.recovery_envelope_refusal.assert_not_awaited()
+    world.execution.recover_run.assert_not_awaited()
     world.blobs.finalize_run_output_blobs.assert_awaited_once()
     assert world.blobs.finalize_run_output_blobs.await_args.kwargs["success"] is False
-
-
-@pytest.mark.asyncio
-async def test_queued_run_restore_defect_propagates(world_factory, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A restore defect (not an environment outage) is never mistaken for an unavailable drift check."""
-    world = await world_factory(status="pending", finalize_fails=False)
-    _admitted_input(world, monkeypatch)
-    world.execution.recovery_envelope_refusal = AsyncMock(
-        spec=ExecutionServiceImpl.recovery_envelope_refusal,
-        side_effect=RuntimeError("Authenticated user_id is required for web plugin policy run recovery."),
-    )
-    world.execution.recover_run = AsyncMock(spec=ExecutionServiceImpl.recover_run, return_value=False)
-
-    with pytest.raises(RuntimeError, match="user_id is required"):
-        await _recover_once(world, monkeypatch, RecoveryObservation(None, False, None))
-
-    row = world.row()
-    assert (row.status, row.error, row.cancellation_source) == ("pending", None, None)
-    world.execution.recover_run.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "restore_error",
     [
+        pytest.param(RuntimeError("Authenticated user_id is required for web plugin policy run recovery."), id="defect"),
         pytest.param(OSError("package file unreadable"), id="storage"),
         pytest.param(SQLAlchemyError("identity database unavailable"), id="database"),
-        pytest.param(RunBridgeUnsettledError("gave_up", operation="BlobServiceImpl.get_blob"), id="loop-bridge"),
     ],
 )
-async def test_unavailable_drift_check_hands_a_queued_run_to_recover_run(
+async def test_queued_run_restore_error_propagates_as_base(
     world_factory, monkeypatch: pytest.MonkeyPatch, restore_error: Exception
 ) -> None:
-    """Base's ``recover_run`` runs as before (it may refuse the permit before any restore); no new raise."""
+    """The envelope is restored only inside ``recover_run``, so a restore error is base's: it propagates and nothing settles."""
     world = await world_factory(status="pending", finalize_fails=False)
     _admitted_input(world, monkeypatch)
-    world.execution.recovery_envelope_refusal = AsyncMock(spec=ExecutionServiceImpl.recovery_envelope_refusal, side_effect=restore_error)
-    world.execution.recover_run = AsyncMock(spec=ExecutionServiceImpl.recover_run, return_value=False)
-    settle = AsyncMock(spec=world.coordinator._settle_recovery, side_effect=AssertionError("no settlement without a drift verdict"))
+    world.execution.recover_run = AsyncMock(spec=ExecutionServiceImpl.recover_run, side_effect=restore_error)
+    settle = AsyncMock(spec=world.coordinator._settle_recovery, side_effect=AssertionError("no settlement without an envelope refusal"))
     monkeypatch.setattr(world.coordinator, "_settle_recovery", settle)
 
-    await _recover_once(world, monkeypatch, RecoveryObservation(None, False, None))
+    with pytest.raises(type(restore_error)):
+        await _recover_once(world, monkeypatch, RecoveryObservation(None, False, None))
 
+    row = world.row()
+    assert (row.status, row.error, row.cancellation_source) == ("pending", None, None)
     world.execution.recover_run.assert_awaited_once()
-    assert world.execution.recover_run.await_args.kwargs == {"resume_existing": False}
-    assert world.row().status == "pending"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("restore_error", "checks"),
-    [
-        pytest.param(RunBridgeUnsettledError("gave_up", operation="BlobServiceImpl.get_blob"), 1, id="loop-bridge-latches"),
-        pytest.param(OSError("package file unreadable"), 2, id="storage-checks-each"),
-    ],
-)
-async def test_loop_bridge_give_up_is_paid_once_per_pass(
-    world_factory, monkeypatch: pytest.MonkeyPatch, restore_error: Exception, checks: int
-) -> None:
-    """After a loop-bridge give-up, the pass's later candidates skip the drift check instead of waiting; the next pass checks again."""
-    world = await world_factory(status="pending", finalize_fails=False)
-    first, second = Mock(spec=RunRecord), Mock(spec=RunRecord)
-    first.id, second.id = uuid4(), uuid4()
-    monkeypatch.setattr(
-        world.sessions,
-        "list_recoverable_run_records",
-        AsyncMock(spec=SessionServiceImpl.list_recoverable_run_records, return_value=[first, second]),
-    )
-    world.execution.get_live_run_ids.return_value = set()
-    world.execution.recovery_envelope_refusal = AsyncMock(spec=ExecutionServiceImpl.recovery_envelope_refusal, side_effect=restore_error)
-    verdicts: list[object] = []
-
-    async def candidate(run: RunRecord) -> None:
-        # Each queued candidate asks for its drift verdict.
-        verdicts.append(await world.coordinator._drift_cause(run, world.lease))
-
-    monkeypatch.setattr(world.coordinator, "_recover_candidate", candidate)
-
-    await world.coordinator.recover()
-    assert verdicts == [None, None]
-    assert world.execution.recovery_envelope_refusal.await_count == checks
-    await world.coordinator.recover()
-    assert world.execution.recovery_envelope_refusal.await_count == 2 * checks
+    settle.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1569,13 +1520,12 @@ async def test_drift_settles_a_running_run_only_once_its_sources_are_complete(
     """A running run that is not settled mid-read reaches the drift verdict only with complete sources."""
     world = await world_factory(status="running", finalize_fails=False)
     _admitted_input(world, monkeypatch)
-    world.execution.recovery_envelope_refusal = AsyncMock(
-        spec=ExecutionServiceImpl.recovery_envelope_refusal, return_value=EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED
-    )
+    if settles:
+        _envelope_refusing_recover_run(world, EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED)
+    else:
+        world.execution.recover_run = AsyncMock(spec=ExecutionServiceImpl.recover_run, return_value=False)
     settle = AsyncMock(spec=world.coordinator._settle_recovery)
     monkeypatch.setattr(world.coordinator, "_settle_recovery", settle)
-    transfer = AsyncMock(spec=world.coordinator._reconcile_or_transfer, return_value=False)
-    monkeypatch.setattr(world.coordinator, "_reconcile_or_transfer", transfer)
 
     await _recover_once(
         world,
@@ -1583,11 +1533,11 @@ async def test_drift_settles_a_running_run_only_once_its_sources_are_complete(
         RecoveryObservation(RunStatus.RUNNING, False, None, sources_complete=sources_complete, admission_prepared=admission_prepared),
     )
 
+    world.execution.recover_run.assert_awaited_once()
     if settles:
         settle.assert_awaited_once()
         assert settle.await_args.args[3] is BUILD_CHANGED_IMPLEMENTATION
-        transfer.assert_not_awaited()
     else:
         settle.assert_not_awaited()
-        world.execution.recovery_envelope_refusal.assert_not_awaited()
-        transfer.assert_awaited_once()
+        # No settle callback: an envelope refusal here is recorded exactly as base records it.
+        assert world.execution.recover_run.await_args.kwargs == {"resume_existing": True}

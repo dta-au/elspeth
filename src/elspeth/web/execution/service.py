@@ -143,7 +143,6 @@ from elspeth.web.execution.completion_gates import (
 )
 from elspeth.web.execution.discard_summary import load_discard_summaries_from_db
 from elspeth.web.execution.envelope import (
-    EnvelopeRecoveryReason,
     ExecutionEnvelope,
     ExecutionEnvelopeRefused,
     RestoredExecutionEnvelope,
@@ -3160,25 +3159,6 @@ class ExecutionServiceImpl:
             auth_provider_type=auth_provider_type,
         )
 
-    async def recovery_envelope_refusal(self, run: RunRecord, lease: SessionOperationLease) -> EnvelopeRecoveryReason | None:
-        """Inspect a durable envelope without submitting or taking a Landscape seat."""
-        session = await self._session_service.get_session(run.session_id)
-        active = self._principal_is_active
-        if session.archived_at is not None or (
-            not self._trained_operator_mode and (active is None or not await run_sync_in_worker(active, session.user_id))
-        ):
-            return None  # recover_run retains its compatibility-mismatch authority path.
-        try:
-            await self._restore_admitted_run(
-                run,
-                user_id=session.user_id,
-                auth_provider_type=session.auth_provider_type,
-                session_operation_context=lease.context,
-            )
-        except ExecutionEnvelopeRefused as exc:
-            return exc.reason
-        return None
-
     async def _settle_engine_recovery_refusal(self, run_id: UUID, lease: SessionOperationLease, cause: ResumeRefusalCause) -> bool:
         """Settle a drift refusal raised after the recovery worker was submitted."""
         from elspeth.contracts.enums import RunStatus
@@ -3259,9 +3239,21 @@ class ExecutionServiceImpl:
         session_operation_lease: SessionOperationLease,
         *,
         resume_existing: bool,
+        settle_envelope_refusal: Callable[[ExecutionEnvelopeRefused], Coroutine[Any, Any, bool]] | None = None,
     ) -> bool:
-        """Rehydrate one admitted run and transfer its renewable web lease."""
+        """Rehydrate one admitted run and transfer its renewable web lease.
+
+        ``settle_envelope_refusal`` sees an envelope refusal at this method's
+        own restore sites, so it runs only after every check this method makes
+        before a restore. It returns whether it settled the run; when it did
+        not, the refusal is recorded as recovery-required.
+        """
         from elspeth.web.coordination.contracts import RecoveryRequiredReason, StartPermitState
+
+        async def refuse(error: ExecutionEnvelopeRefused) -> None:
+            if settle_envelope_refusal is not None and await settle_envelope_refusal(error):
+                return
+            await self._record_recovery_refusal(run.id, session_operation_lease, error)
 
         obligation = self._execution_obligation(session_operation_lease)
         if session_operation_lease.context.fence.session_id != str(run.session_id):
@@ -3296,7 +3288,7 @@ class ExecutionServiceImpl:
                     session_operation_context=session_operation_lease.context,
                 )
             except ExecutionEnvelopeRefused as exc:
-                await self._record_recovery_refusal(run.id, session_operation_lease, exc)
+                await refuse(exc)
                 return False
             approval_inputs = await run_sync_in_worker(
                 self._approval_inputs_from_frozen,
@@ -3340,7 +3332,7 @@ class ExecutionServiceImpl:
                     session_operation_context=session_operation_lease.context,
                 )
             except ExecutionEnvelopeRefused as exc:
-                await self._record_recovery_refusal(run.id, session_operation_lease, exc)
+                await refuse(exc)
                 return False
         assert run.pipeline_yaml is not None
         shutdown_event = threading.Event()

@@ -37,9 +37,9 @@ from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.quota_authority import TokenUsageEntry
 from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.execution.accounting import load_run_accounting_from_db
-from elspeth.web.execution.envelope import EnvelopeRecoveryReason
+from elspeth.web.execution.envelope import ExecutionEnvelopeRefused
 from elspeth.web.execution.schemas import CancelledData, CompletedData, FailedData, RunAccounting
-from elspeth.web.execution.service import RunBridgeUnsettledError, _run_token_usage_entries, close_execute_lease_before_transfer
+from elspeth.web.execution.service import _run_token_usage_entries, close_execute_lease_before_transfer
 from elspeth.web.execution.settlement import RecoverySettlement, select_recovery_settlement
 from elspeth.web.sessions.protocol import (
     SESSION_TERMINAL_RUN_STATUS_VALUES,
@@ -278,13 +278,6 @@ _CLOSE_ENVIRONMENT_ERRORS = (
     BlobStateError,
     LocalFilePreconditionError,
 )
-# What an envelope restore raises when its environment is unavailable, from its
-# raise sites: the Sessions, identity, user-secret and blob databases
-# (SQLAlchemyError); the package, dependency-metadata and retained-input file
-# reads (OSError, which includes TimeoutError); and the loop bridge of the blob
-# check, which gives up on a call that hangs (RunBridgeUnsettledError). A drift
-# or other verdict is ``ExecutionEnvelopeRefused``; anything else propagates.
-_RESTORE_ENVIRONMENT_ERRORS = (OSError, SQLAlchemyError, RunBridgeUnsettledError)
 
 
 def _log_settlement_superseded(run: RunRecord, settlement: RecoverySettlement) -> None:
@@ -436,13 +429,8 @@ class RunRecoveryCoordinator:
         self._landscape_url = landscape_url
         self._create_tables = create_tables
         self._landscape_passphrase = landscape_passphrase
-        # Set for the rest of a pass once a drift check's loop bridge gives up,
-        # so the drift check adds at most one give-up per pass (startup runs a
-        # pass before readiness).
-        self._drift_check_gave_up = False
 
     async def recover(self) -> None:
-        self._drift_check_gave_up = False
         candidates = await self._sessions.list_recoverable_run_records()
         for candidate in candidates:
             if str(candidate.id) in self._execution.get_live_run_ids():
@@ -667,39 +655,20 @@ class RunRecoveryCoordinator:
                 entries=observation.token_usage_entries,
             )
 
-    async def _drift_cause(self, run: RunRecord, lease: SessionOperationLease) -> EnvelopeRecoveryReason | None:
-        """The envelope's refusal cause, or None when the restore environment is unavailable.
-
-        Unavailable means no drift verdict: the run then takes base's route
-        (the plain terminal reconcile, or ``recover_run``), which base took
-        without this restore. After a loop-bridge give-up, later candidates in
-        the same pass skip the check and take base's route without waiting.
-        """
-        if self._drift_check_gave_up:
-            slog.warning(
-                "run_recovery_drift_check_unavailable",
-                run_id=str(run.id),
-                exc_class=RunBridgeUnsettledError.__name__,
-                operator_action="none; the run takes the ordinary recovery path",
-            )
-            return None
-        try:
-            return await self._execution.recovery_envelope_refusal(run, lease)
-        except _RESTORE_ENVIRONMENT_ERRORS as exc:
-            if isinstance(exc, RunBridgeUnsettledError):
-                self._drift_check_gave_up = True
-            slog.warning(
-                "run_recovery_drift_check_unavailable",
-                run_id=str(run.id),
-                exc_class=type(exc).__name__,
-                operator_action="none; the run takes the ordinary recovery path",
-            )
-            return None
-
-    async def _reconcile_or_transfer(self, run: RunRecord, observation: RecoveryObservation, lease: SessionOperationLease) -> bool:
+    async def _reconcile_or_transfer(
+        self,
+        run: RunRecord,
+        observation: RecoveryObservation,
+        lease: SessionOperationLease,
+        *,
+        settle_drift: bool = False,
+    ) -> bool:
         """Base's route: reconcile a terminal Landscape run, else hand the run to ``recover_run``.
 
-        Returns whether the lease was transferred to an executor.
+        With ``settle_drift``, an envelope refusal at ``recover_run``'s own
+        restore sites (after every check it makes before a restore) settles
+        the run when the refusal selects a settlement. Returns whether the
+        lease was transferred to an executor.
         """
         if observation.status is not None and observation.status != RunStatus.RUNNING:
             if observation.status in {RunStatus.FAILED, RunStatus.INTERRUPTED}:
@@ -729,7 +698,26 @@ class RunRecoveryCoordinator:
                 lambda tx: tx.runs.mark_recovery_required(run_id=run.id, reason=RecoveryRequiredReason.MISSING_BASELINE),
             )
             return False
-        return await self._execution.recover_run(run, lease, resume_existing=observation.status is not None)
+        if not settle_drift:
+            return await self._execution.recover_run(run, lease, resume_existing=observation.status is not None)
+
+        async def settle(refused: ExecutionEnvelopeRefused) -> bool:
+            settlement = select_recovery_settlement(
+                sources_complete=observation.sources_complete,
+                cause=refused.reason,
+                user_intent=False,
+            )
+            if settlement is None:
+                return False
+            await self._settle_recovery(run, observation, lease, settlement)
+            return True
+
+        return await self._execution.recover_run(
+            run,
+            lease,
+            resume_existing=observation.status is not None,
+            settle_envelope_refusal=settle,
+        )
 
     async def _settle_recovery(
         self,
@@ -1017,18 +1005,17 @@ class RunRecoveryCoordinator:
                     raise AuditIntegrityError("An interrupted read must select a recovery settlement")
                 await self._settle_recovery(run, observation, lease, settlement)
                 return
-            if observation.status is None or (observation.status == RunStatus.RUNNING and observation.sources_complete is True):
-                # An unavailable restore environment skips the drift verdict:
-                # ``recover_run`` below, exactly as base.
-                settlement = select_recovery_settlement(
-                    sources_complete=observation.sources_complete,
-                    cause=await self._drift_cause(run, lease),
-                    user_intent=False,
-                )
-                if settlement is not None:
-                    await self._settle_recovery(run, observation, lease, settlement)
-                    return
-            transferred = await self._reconcile_or_transfer(run, observation, lease)
+            # The drift verdict is the envelope refusal at ``recover_run``'s own
+            # restore sites, so a run reaches it only after every check base
+            # makes before a restore, admission included, in both governance
+            # modes. A run refused there takes base's route unchanged.
+            transferred = await self._reconcile_or_transfer(
+                run,
+                observation,
+                lease,
+                settle_drift=observation.status is None
+                or (observation.status == RunStatus.RUNNING and observation.sources_complete is True),
+            )
         finally:
             if not transferred and not obligation.completion_required:
                 await close_execute_lease_before_transfer(lease, primary=sys.exception())

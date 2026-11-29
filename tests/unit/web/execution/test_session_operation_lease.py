@@ -3892,7 +3892,7 @@ def test_engine_refusal_settlement_coordinator_never_reaches_execution() -> None
     owner = _class_node(ExecutionServiceImpl)
     assert _settlement_coordinator_execution_uses(frozenset({"_settle_recovery"})) == ()
     assert len(_proven_settlement_coordinator_self_edges(owner)) == 1
-    for control in ("recover", "_drift_cause"):
+    for control in ("recover", "_reconcile_or_transfer"):
         assert any("self._execution" in use for use in _settlement_coordinator_execution_uses(frozenset({control}))), control
 
 
