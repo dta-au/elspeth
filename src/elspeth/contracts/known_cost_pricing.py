@@ -34,10 +34,18 @@ class KnownCostPricingIdentity:
     its ``custom_llm_provider`` hint, or ``None``). ``resolved_model`` is the
     model name LiteLLM's resolution leaves once the provider is removed, and
     ``catalogued`` says whether that resolution reaches a catalogue entry that
-    LiteLLM admits for the resolved provider.
+    LiteLLM admits for the resolved provider. ``looked_up`` is ``False`` when
+    the price is deliberately not looked up, because LiteLLM would contact the
+    provider or sign in to it to find it; such an identity is never
+    ``catalogued``, so its token counts are shown without a price.
     """
 
     model: str
     provider: str | None
     resolved_model: str
     catalogued: bool
+    looked_up: bool
+
+    def __post_init__(self) -> None:
+        if self.catalogued and not self.looked_up:
+            raise ValueError("an identity whose price is not looked up is never catalogued")

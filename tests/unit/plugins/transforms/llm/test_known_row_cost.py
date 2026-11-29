@@ -17,6 +17,7 @@ from typing import Any, cast
 
 import litellm
 import pytest
+from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider as library_get_llm_provider
 from tiktoken.model import encoding_name_for_model
 
 import elspeth
@@ -1005,13 +1006,27 @@ def test_the_sign_in_spy_catches_a_resolution(sign_in_spy: list[str]) -> None:
     assert sign_in_spy == ["None:chatgpt/gpt-5"]
 
 
+def test_the_sign_in_spy_records_a_sign_in_it_does_not_intercept(sign_in_spy: list[str]) -> None:
+    # Control for the backstop: the resolver function itself, which LiteLLM's
+    # own modules (litellm.utils) import and call, bypasses the spy, and
+    # LiteLLM rewraps the refusal as BadRequestError, which a caller can
+    # swallow. The sign-in itself is still recorded.
+    assert library_get_llm_provider is not litellm.get_llm_provider
+    with pytest.raises(litellm.exceptions.BadRequestError):
+        library_get_llm_provider(model="chatgpt/gpt-5")
+    assert sign_in_spy == ["(device flow)"]
+
+
 @pytest.mark.parametrize("sign_in", SIGN_IN_PROVIDERS)
 def test_a_sign_in_provider_is_never_resolved_on_the_cost_path(sign_in: str, sign_in_spy: list[str]) -> None:
     model = f"{sign_in}/gpt-5"
-    with pytest.raises(KnownInputPricingError, match="signing in"):
-        resolve_known_cost_identity(model=model, provider=None)
-    with pytest.raises(KnownInputPricingError, match="signing in"):
-        resolve_known_cost_identity(model="gpt-5", provider=sign_in)
+    for identity in (
+        resolve_known_cost_identity(model=model, provider=None),
+        resolve_known_cost_identity(model="gpt-5", provider=sign_in),
+    ):
+        assert identity.looked_up is False
+        assert identity.catalogued is False
+        assert known_uncached_input_cost(identity, prompt_tokens=100) is None
     assert resolve_tokenizer_model(model=model, provider=None) == model
     assert resolve_tokenizer_model(model="gpt-5", provider=sign_in) == "gpt-5"
     # Routed through OpenRouter the first resolution is ordinary; the vendor
@@ -1019,9 +1034,10 @@ def test_a_sign_in_provider_is_never_resolved_on_the_cost_path(sign_in: str, sig
     routed = _llm(model=model).known_row_cost()
     assert isinstance(routed, KnownRowCost)
     assert routed.basis is CostBasis.STATIC_TEXT_PROXY_ENCODING
-    # As a pricing override it is the node's price-unavailable state.
-    with pytest.raises(KnownInputPricingError, match="signing in"):
-        _llm(pricing_model=model).known_row_cost()
+    # As a pricing override its price is not looked up and its tokens are shown.
+    overridden = _llm(pricing_model=model).known_row_cost()
+    assert isinstance(overridden, KnownRowCost)
+    assert overridden.unpriced_reason is CostUnpricedReason.PRICE_NOT_LOOKED_UP
     assert sign_in_spy == []
 
 
@@ -1040,7 +1056,7 @@ def test_a_sign_in_pricing_model_is_never_resolved_by_runtime_cost_recovery(sign
 
 def test_a_provider_queried_for_model_info_is_never_priced(monkeypatch: pytest.MonkeyPatch) -> None:
     # A catalogued Lemonade model: LiteLLM's model-info lookup would ask the
-    # provider's server, so the price is unavailable on both cost paths.
+    # provider's server, so the price is not looked up on either cost path.
     # The runtime calculator catches every exception, so the evidence is the
     # recorded lookups, not a raise.
     model = next(key for key in sorted(litellm.model_cost) if key.startswith("lemonade/"))
@@ -1051,11 +1067,77 @@ def test_a_provider_queried_for_model_info_is_never_priced(monkeypatch: pytest.M
         raise AssertionError("model info was looked up")
 
     monkeypatch.setattr(litellm, "get_model_info", no_lookup)
-    with pytest.raises(KnownInputPricingError, match="provider's server"):
-        resolve_known_cost_identity(model=model, provider=None)
+    identity = resolve_known_cost_identity(model=model, provider=None)
+    assert identity.looked_up is False
+    assert identity.catalogued is False
+    assert known_uncached_input_cost(identity, prompt_tokens=100) is None
     usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
     assert calculate_missing_provider_cost(usage, pricing_model=model) == (None, "not_available")
     assert lookups == []
+
+
+def _first_key(prefix: str) -> str:
+    keys: list[str] = sorted(litellm.model_cost)
+    return next(key for key in keys if key.startswith(prefix))
+
+
+# Listed names whose price is deliberately not looked up: one for each reason
+# (a model-info query to the provider's server, a provider sign-in).
+_NOT_LOOKED_UP_KEYS = (
+    _first_key("lemonade/"),
+    _first_key("ollama/"),
+    next(key for provider in SIGN_IN_PROVIDERS for key in _catalogue_priced(provider)),
+)
+
+
+@pytest.mark.parametrize("model", _NOT_LOOKED_UP_KEYS)
+def test_a_price_not_looked_up_still_shows_the_token_counts(model: str, sign_in_spy: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+    # The name IS in the price list, so the card must not say it is not listed,
+    # and the node's token counts are known whether or not it is priced. A
+    # raise here would become the node's price-unavailable state, which hides them.
+    assert model in litellm.model_cost
+    lookups: list[str] = []
+
+    def no_lookup(model: str, **_kwargs: object) -> object:
+        lookups.append(model)
+        raise AssertionError("model info was looked up")
+
+    monkeypatch.setattr(litellm, "get_model_info", no_lookup)
+    cost = _llm(pricing_model=model).known_row_cost()
+    assert isinstance(cost, KnownRowCost)
+    assert cost.per_row_quantity > 0
+    assert all(call.quantity > 0 for call in cost.calls)
+    assert cost.priced is False
+    assert cost.per_row_cost_usd is None
+    assert cost.price_source is CostPriceSource.NONE
+    assert cost.unpriced_reason is CostUnpricedReason.PRICE_NOT_LOOKED_UP
+    assert lookups == []
+    assert sign_in_spy == []
+
+
+def test_a_listed_but_unpriceable_override_keeps_its_listed_reason() -> None:
+    # Control for the reason above: an ordinary override with no price keeps
+    # its own reason, so the new reason is not applied to every unpriced figure.
+    cost = _llm(pricing_model="unknown/known-cost-probe").known_row_cost()
+    assert isinstance(cost, KnownRowCost)
+    assert cost.unpriced_reason is CostUnpricedReason.OVERRIDE_NOT_LISTED
+
+
+@pytest.mark.parametrize("value", [None, 7, b"openrouter"])
+def test_a_resolved_provider_that_is_not_a_string_raises(value: object, monkeypatch: pytest.MonkeyPatch) -> None:
+    # LiteLLM's resolver returns its provider as a string or raises; any other
+    # value breaks its contract and is never priced around.
+    monkeypatch.setattr(litellm, "get_llm_provider", lambda model, custom_llm_provider=None, **_kw: (model, value, None, None))
+    with pytest.raises(TypeError, match="not str"):
+        resolve_known_cost_identity(model="openai/gpt-4o", provider=None)
+    usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+    with pytest.raises(TypeError, match="not str"):
+        calculate_missing_provider_cost(usage, pricing_model="openai/gpt-4o")
+
+
+def test_an_identity_not_looked_up_is_never_catalogued() -> None:
+    with pytest.raises(ValueError, match="never catalogued"):
+        KnownCostPricingIdentity(model="m", provider=None, resolved_model="m", catalogued=True, looked_up=False)
 
 
 _COLD_CHILD = r"""
@@ -1149,12 +1231,23 @@ from elspeth.plugins.transforms.llm.transform import _MODEL_IDENTITY_ROUTES
 import litellm
 
 def no_sign_in(*args, **kwargs):
+    attempts.append(current[0] + " (sign-in)")
     raise AssertionError("a provider sign-in started")
 
 litellm.ChatGPTConfig._get_openai_compatible_provider_info = no_sign_in
 litellm.GithubCopilotConfig._get_openai_compatible_provider_info = no_sign_in
 
-names = set(litellm.model_cost) | {f"{provider.value}/x" for provider in litellm.provider_list}
+# Control: a sign-in reached by the real resolver is recorded although
+# LiteLLM rewraps the refusal and this caller swallows it.
+current[0] = "(sign-in control)"
+try:
+    litellm.get_llm_provider(model="chatgpt/gpt-5")
+except litellm.exceptions.BadRequestError:
+    pass
+sign_in_control = list(attempts)
+attempts.clear()
+
+names =set(litellm.model_cost) | {f"{provider.value}/x" for provider in litellm.provider_list}
 usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
 for name in sorted(names):
     for provider in (None, *sorted(_MODEL_IDENTITY_ROUTES)):
@@ -1166,7 +1259,7 @@ for name in sorted(names):
             pass
     current[0] = f"runtime {name}"
     calculate_missing_provider_cost(usage, pricing_model=name)
-print(json.dumps({"control": control, "names": len(names), "attempts": attempts[:20], "attempt_count": len(attempts)}))
+print(json.dumps({"control": control, "sign_in_control": sign_in_control, "names": len(names), "attempts": attempts[:20], "attempt_count": len(attempts)}))
 """
 
 
@@ -1176,8 +1269,9 @@ def test_no_model_name_or_provider_makes_the_cost_paths_open_a_connection(tmp_pa
     It drives every catalogue key and a synthetic name for every provider
     LiteLLM lists (dynamic-info providers mostly have no catalogue entry), in a
     cold interpreter so no cached lookup hides a query, with connections
-    refused. A provider whose model-info lookup queries its server, or a new
-    sign-in provider, fails here.
+    refused. A provider whose model-info lookup queries its server fails
+    here. A sign-in started by any path is recorded too, even when LiteLLM
+    rewraps the refusal and a caller swallows it.
 
     The provider list is read from ``litellm.provider_list`` at test time, so a
     LiteLLM upgrade that adds a provider is covered automatically. A list that
@@ -1198,5 +1292,6 @@ def test_no_model_name_or_provider_makes_the_cost_paths_open_a_connection(tmp_pa
     assert child.returncode == 0, child.stderr[-4000:]
     report = json.loads(child.stdout.strip().splitlines()[-1])
     assert report["control"] == ["(import)"]
+    assert report["sign_in_control"] == ["(sign-in control) (sign-in)"]
     assert report["names"] > len(litellm.provider_list)
     assert report["attempts"] == [], report["attempt_count"]

@@ -67,6 +67,9 @@ class CostUnpricedReason(StrEnum):
     MODEL_NOT_LISTED = "model_not_listed"
     # The step's pricing_model override is set but has no price in the price list.
     OVERRIDE_NOT_LISTED = "override_not_listed"
+    # The price is deliberately not looked up: the price library would contact
+    # the provider, or sign in to it, to find it.
+    PRICE_NOT_LOOKED_UP = "price_not_looked_up"
 
 
 class CostScope(StrEnum):

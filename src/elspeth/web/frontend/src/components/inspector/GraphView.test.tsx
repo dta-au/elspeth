@@ -748,6 +748,11 @@ describe("GraphView", () => {
       // The override is already set, so the operator is never told to set it.
       text: "The pricing model named on this step is not in the price list, so no price is shown.",
     },
+    {
+      reason: "price_not_looked_up",
+      // The price is listed but deliberately not looked up, so the card never says it is not listed.
+      text: "This model's price is not looked up, because the price library would contact the provider or sign in to find it. An operator can set pricing_model on this step to name the model it is priced as.",
+    },
   ] as const)("explains an unpriced figure by its typed reason ($reason)", ({ reason, text }) => {
     const cost: KnownRowCost = {
       certainty: "plus_row_data", scope: "input_only", calls: [{ name: "single prompt", quantity: 12, unit: "input_tokens", cost_usd: null }],
@@ -763,6 +768,9 @@ describe("GraphView", () => {
     if (reason === "override_not_listed") {
       expect(tip).not.toHaveTextContent("set pricing_model");
       expect(tip).not.toHaveTextContent("No price is listed for this model.");
+    } else if (reason === "price_not_looked_up") {
+      expect(tip).not.toHaveTextContent("No price is listed for this model.");
+      expect(tip).not.toHaveTextContent("not in the price list");
     } else {
       expect(tip).not.toHaveTextContent("The pricing model named on this step");
     }

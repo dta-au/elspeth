@@ -4,11 +4,13 @@ For the providers LiteLLM lists in ``PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INF
 its provider resolver runs an interactive device-code login, which waits for a
 person. ELSPETH never resolves such a model name for a cost or capability
 question. The spy replaces ``litellm.get_llm_provider``: an ordinary pair goes
-to the real resolver, and a sign-in pair is recorded and refused. LiteLLM turns
-errors raised inside its resolver into ``BadRequestError``, and some callers
-catch every exception, so a test must assert that the returned list is empty,
-not only that nothing raised. The two device-flow methods are patched to raise
-as well, as a backstop, so a missing guard can never wait on a login.
+to the real resolver, and a sign-in pair is recorded and refused. LiteLLM's own
+code also calls the resolver through ``litellm.utils``, which the spy does not
+replace, so the two device-flow methods are patched too: a sign-in that starts
+by any path is recorded and refused, and can never wait on a login. LiteLLM
+turns errors raised inside its resolver into ``BadRequestError``, and some
+callers catch every exception, so a test must assert that the returned list is
+empty, not only that nothing raised.
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ def install_sign_in_spy(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         return real(model=model, custom_llm_provider=custom_llm_provider, **kwargs)
 
     def no_sign_in(*_args: object, **_kwargs: object) -> object:
+        reached.append("(device flow)")
         raise AssertionError("a provider sign-in started")
 
     monkeypatch.setattr(litellm, "get_llm_provider", spy)
