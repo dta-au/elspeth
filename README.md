@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.14+](https://img.shields.io/badge/python-3.14+-blue.svg)](https://www.python.org/downloads/)
-![Status: 0.8.18](https://img.shields.io/badge/status-0.8.18-green.svg)
+![Status: 0.8.19](https://img.shields.io/badge/status-0.8.19-green.svg)
 
 ELSPETH builds, validates, runs, and audits data and LLM workflows whose
 outputs need to be reviewed and explained. You can author a pipeline in
@@ -89,27 +89,22 @@ ELSPETH supports audit export and optional signing. The
 [export settings and limits](docs/reference/configuration.md#export-settings)
 describe what is exported and how to configure it.
 
-## What changed in 0.8.18
+## What changed in 0.8.19
 
-0.8.18 changes canonical hashing for new runs, improves worker coordination
-and recovery, and fixes several Web Composer validation, request-size and
-credential-check paths. See the [release notes](CHANGELOG.md) for the specific
-behaviour and upgrade actions.
+0.8.19 settles stuck web runs with a reason, shows a known per-row input cost
+on LLM nodes, and fixes prompt-guard, audit-record, collector and recovery
+paths. See the [release notes](CHANGELOG.md) for the specific behaviour and
+upgrade actions.
 
-0.8.18 removes Chroma support: the `chroma_sink` sink, the `rag_retrieval`
-transform and Chroma collection probes. Settings and saved pipelines that use
-them are refused after upgrading; `azure_ai_search` is the retrieval transform.
-
-Session epoch 79 and Landscape epoch 51 are unchanged from 0.8.17; this release
-adds no schema-epoch cutover, and existing 0.8.17 session and Landscape stores
-open unchanged. Finish CLI runs and interrupted web runs before upgrading;
-runs admitted under earlier canonical or implementation versions cannot be
-continued. Upgrading from 0.8.16 or earlier means applying the 0.8.17 and
-0.8.16 upgrade notes first; the upgrading section below lists what each earlier
-release requires. Backwards compatibility is permitted and considered from
+Session epoch 79 and Landscape epoch 51 are unchanged from 0.8.18; this release
+adds no schema-epoch cutover, and existing 0.8.18 session and Landscape stores
+open unchanged. Finish or abandon interrupted runs with an LLM step before
+upgrading; they cannot be resumed afterwards. Upgrading from 0.8.17 or earlier
+means applying the 0.8.18 and 0.8.17 upgrade notes first; the upgrading section
+below lists what each earlier release requires. Backwards compatibility is permitted and considered from
 0.8.5 within explicitly supported boundaries.
 This release authorizes no in-place migration, reset or downgrade. Package
-metadata is 0.8.18; the package version alone does not establish qualification
+metadata is 0.8.19; the package version alone does not establish qualification
 or image publication. Automatic image publication from main is held; verify
 the release tag and image digest before installing a published image.
 
@@ -122,6 +117,21 @@ carry each release's full upgrade notes, and the
 compatibility is permitted and considered from 0.8.5 within explicitly
 supported boundaries. None of these releases authorizes an in-place migration,
 reset or downgrade.
+
+### 0.8.18
+
+0.8.18 changed no schema epoch; 0.8.17 session and Landscape stores open
+unchanged. Finish CLI runs and interrupted web runs before upgrading: a run
+recorded before canonical version `sha256-rfc8785-v2` cannot be continued, and
+a web run admitted under 0.8.17 is refused on resume as
+`IMPLEMENTATION_CHANGED`. Upgrading from 0.8.16 or earlier means applying the
+0.8.17 and 0.8.16 upgrade notes first.
+
+- Chroma support is removed: settings and saved pipelines that name
+  `chroma_sink` or `rag_retrieval`, or set `collection_probes`, are refused;
+  `azure_ai_search` is the retrieval transform.
+- On PostgreSQL, size `max_connections` for 12 session-database connections
+  per web process.
 
 ### 0.8.17
 

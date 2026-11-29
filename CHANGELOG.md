@@ -8,17 +8,227 @@ The full history is in the repository's releases and commit history.
 
 ---
 
-## Unreleased (0.8.19 integration branch)
+## 0.8.19 - 2026-11-30
+
+Web server recovery that settles stuck runs with a reason, a known per-row
+input cost on LLM nodes, prompt-guard checks that carry the check's prompt in
+every call, exact reading of large numbers in stored canonical JSON, honest
+sink-effect and collector audit records, and engine and web fixes for queued,
+failed and interrupted runs. The session epoch stays at 79 and the Landscape
+epoch at 51, so 0.8.18 session and Landscape stores open unchanged. Runs with
+an LLM step that were interrupted under 0.8.18 cannot be resumed after the
+upgrade; see the upgrade notes. The dated entry does not establish
+qualification, a published tag or an image.
+
+### Upgrade notes
+
+- **No schema epoch change.** The session epoch stays at 79 and the Landscape
+  epoch at 51, and no table, column or CHECK changes, so 0.8.18 session and
+  Landscape stores open unchanged. This authorizes no migration, reset,
+  restamping or downgrade.
+- **Upgrading from 0.8.17 or earlier: apply the 0.8.18 and 0.8.17 upgrade
+  notes first.**
+- **Finish or abandon interrupted runs with an LLM step before upgrading.**
+  This release changes the LLM transform's source, so such a run cannot be
+  resumed after the upgrade.
+- **Runs stopped by the system now end `cancelled` with a reason.** A run that
+  web server recovery settles ends with status `cancelled`, cancellation
+  source `reconciler` and `settlement: stopped_by_system`, with the reason in
+  `error`. Before, such a run stayed `running` and held its session until the
+  user cancelled it, or was cancelled without a message. Anything that reads
+  `cancelled` as a user's decision should check `cancellation_source` or
+  `settlement`.
+- **Runs already marked as needing recovery before the upgrade are not
+  settled automatically.** They stay held until the user cancels them, which
+  now frees the session in the same pass. The fix settles runs that get stuck
+  after the upgrade.
+- **A run interrupted while reading its input is settled even if its owner
+  can no longer start runs.** If the owner was disabled (or otherwise refused
+  at run start) before recovery, the run ends `cancelled` with the
+  interrupted-read message and its output files are kept as found. Before, it
+  ended `failed` as a refused run start, with its outputs marked failed, or
+  stayed held for recovery when workflow governance is on.
+- **A run that fails while it is being abandoned stays failed.** If a run
+  fails at the same moment it is being abandoned, it now stays failed instead
+  of being marked as interrupted; `elspeth abandon` reports that the run is no
+  longer running.
+- **Some interrupted runs are still cancelled without a message:** a run that
+  was shut down cleanly with all its input read (on the same or a changed
+  build), a run abandoned with `elspeth abandon`, and a run whose settlement
+  is interrupted by a second failure before it commits.
+- **Changed:** prompt-guard audit records are version 3: the version 2 fields
+  plus `calls_planned`, `calls_sent`, `calls_reused`, `calls_retried`,
+  `window_units` and `window_characters`. Stored records are not rewritten.
+- **Changed:** a custom `PromptGuardClient` subclass must implement
+  `plan_calls`, `inspect_call` and `request_context`; a subclass missing any
+  of them fails when it is created. A malformed composer prompt-guard setting
+  now names the Azure settings type in its error message; configuration keys
+  are unchanged.
+- **Changed:** when a run fails, `elspeth run` takes its outcome and routing
+  counts from the audit trail recorded after the run was marked failed. If
+  that summary cannot be read, the counts are reported as unknown, never as 0,
+  and JSON `run_completed` events carry `outcome_counts_known`.
+- **Changed:** new refused-result `response_lost` rows carry two extra keys in
+  their evidence, `cause` and `refusal_type`; an external tool that parses
+  that JSON strictly must accept them. Existing `response_lost` rows and their
+  hashes are unchanged, and no attempt state changes.
+- **Changed:** the database sink builds its result inside its write
+  transaction, so a write whose result exceeds the evidence bound now fails
+  and rolls back, where it previously committed rows the run could not then
+  record.
+- **Changed:** the TUI node detail, web run diagnostics and MCP
+  `get_node_states`/`get_errors` now show a stored very large number (2**53 or
+  more) in float notation, for example 1.152921504606847e+18, instead of
+  integer digits.
+- **Changed:** call verification refuses a recorded difference holding a
+  number too large for a double (for example 1e999) when it is recorded, with
+  the same error as before, instead of later. A stored verification row whose
+  integer exceeds the decoder's digit limit is now reported as an
+  audit-integrity error.
+- **Changed:** CSV audit-export bundles that hold a very large number (2**53
+  or more) now verify. A bundle frame holding a large integer that is not a
+  double's canonical spelling is refused with "verified data chunk contains
+  invalid JSON" (previously "verified data records must be exact canonical
+  JSON objects"); the error type is unchanged.
+- **Changed:** MCP `list_collisions` fingerprints a legacy collision value
+  holding a very large number canonically. No release since 0.8.16 writes
+  such rows.
+- **Changed:** the package now declares `click`, `rich` and `soupsieve` as
+  direct dependencies, and the `webui` extra declares `starlette`. No locked
+  version changes. An unlocked install no longer depends on other packages to
+  bring them in; before, a newer `typer` could leave `elspeth` unable to
+  import its replay and verify commands.
+
+### Added
+
+- Web Composer: the graph view's node card for an LLM node shows the known
+  uncached input cost per row. It counts each call's static prompt text with
+  the tokenizer files bundled with LiteLLM and prices each call. It is a
+  display, never a run total, budget or exact charge: when a prompt injects
+  row data the figure is a floor ("At least"), and a model with no catalogue
+  price shows the figure as unavailable. The figures never reach the planner.
+- Web API: run responses (`RunResponse`, `RunStatusResponse`) have a new
+  optional `settlement` field. The value `stopped_by_system` means recovery
+  ended the run, and `error` gives the reason. The web UI shows that reason in
+  the run outcome notice and the run history. The field is absent (`null`) for
+  every other run.
+
+### Changed
+
+- Web Composer prompt guard: every call in a check carries the check's
+  prompt, and already-allowed text of the same request is checked again with
+  it, within a bounded window. A transport error, HTTP 429 or HTTP 5xx gets one
+  retry inside the check deadline. Prompt-guard adapters now plan and run their
+  own calls; the Azure adapter keeps its limits, request bytes, headers and
+  decisions.
+- Pricing: a model name the pricing library authenticates on lookup is never
+  resolved for a cost or routing question; its node shows token counts with no
+  price, and runtime cost recovery reports the cost as unavailable.
+- Pricing for model names whose library lookup would query the provider's
+  server is not looked up: the node shows its token counts with no price, and
+  runtime cost recovery reports the cost as unavailable. This includes
+  catalogued Ollama and Lemonade names that previously showed $0.00.
 
 ### Fixed
 
-- Release publishing: the image smoke test no longer fails when the image user
-  and the CI runner are different users, so a tag publish can complete.
-- Web Composer: an approval request that fails pipeline validation now returns
-  the same 422 response as the execute route, including its `kind` field.
+- Web server recovery: a run left stuck after its process was killed, or after
+  the server was upgraded while it ran, is now settled by the next recovery
+  pass instead of staying `running` and holding its session. The run ends
+  `cancelled` with a message saying why, and the session can start its next
+  run without the user cancelling it first.
+- Web server recovery: a run stopped while it was still reading its input now
+  ends `cancelled` with "This run was interrupted while reading its input; run
+  it again." instead of being cancelled without a message.
+- Web server recovery: a run that cannot continue because ELSPETH was updated
+  while it was in progress ends `cancelled` with "ELSPETH was updated while
+  this run was in progress, and the run cannot continue on the new version;
+  run it again.", and a run whose runtime environment changed ends with "The
+  runtime environment changed while this run was in progress, and the run
+  cannot continue; run it again."
+- Web server: cancelling a run that is held for recovery now ends it in the
+  same recovery pass and frees the session. A user cancel made while recovery
+  is settling the same run takes precedence over the settlement.
+- Web server recovery: a cancelled run whose closing steps did not finish
+  because of a crash, including one left that way by an earlier release, is
+  closed by the next recovery pass.
+- Web server recovery: a completed run whose final event cannot be recorded
+  consistently is no longer retried on every pass. After 15 minutes it is
+  marked for operator attention and an error is logged; its outcome stays
+  `completed` and it does not block the session.
+- Web server recovery: a refused run start whose run is taken over or revived
+  by another process at the same moment is left for the next recovery pass,
+  instead of being marked as needing recovery for a compatibility mismatch.
+- Web server recovery: one run's failure no longer ends a recovery pass. The
+  pass visits every run, logs each failure with its run id, and then raises
+  the first failure that retrying cannot fix (anything other than a transient
+  database or worker-admission error), or the first failure if every one is
+  transient. At startup, every run is tried before the server refuses to
+  start.
+- `elspeth abandon` no longer marks a run interrupted when the run failed or
+  completed after the command checked it; the command now refuses that run,
+  and its own outcome stands.
+- Web: a run waiting for the execution worker shows "Queued — waiting to
+  start" instead of "Running", and Execute stays disabled while it waits,
+  including after the page is reloaded.
+- Web server: background owner loops (the archive sweep, the composer worker,
+  the loss watcher and the instance heartbeat) treat a refused worker-pool
+  admission as a bounded, retried failure instead of stopping.
+- Web Composer prompt guard: a check whose calls end without a decision is
+  recorded as unavailable (`service_error`), the request is refused, and no
+  text is admitted for reuse.
+- A failed run no longer reports every processed row as succeeded when its
+  output was refused or rolled back.
+- Engine: a collector flush that quarantined some members now completes the
+  run with failures (CLI "Run PARTIAL", exit 1) instead of failing the run's
+  end-of-run counter check.
+- Engine: a collector flush records the plugin's success reason and context in
+  the audit trail before any rows are released. A reason or context the audit
+  trail cannot record fails the flush like a plugin exception, and the group's
+  members stay held for the next attempt.
+- Resume: a run whose process died after a collector arrival was adopted but
+  before its hold opened now resumes; it was refused with "No entry in
+  state_ids". An arrival whose group had already adopted a member loss is
+  still refused at resume.
+- Sink effects: when a sink's write has happened but the result it returned
+  cannot be recorded, the attempt is now recorded as `response_lost`, with the
+  cause `result_refused` and the refusing error's type name (from a closed
+  set, never the message), so the next resume reconciles it. A lost answer
+  still records exactly the bytes it did before.
+- Sink effects: a sink's commit or reconcile result is checked against the
+  audit record's evidence rules (the 64 KiB bound and the credential-material
+  scan) when it is built, so a result that builds can always be recorded.
+  Other sinks than the database sink refuse at the same point as before, with
+  a clearer message.
+- Audit records holding an integral number of 2**53 or more now read back
+  exactly as written (the returned-attempt record, member lineage, the signed
+  audit-export manifest check and the final-manifest verifier, which also
+  checks its input is canonical).
+- Reading canonical JSON refuses an integer literal beyond the safe range
+  unless it is exactly a double's canonical form, instead of rounding it.
+  ELSPETH never writes such a literal, so only altered or corrupted records
+  are affected.
+- Web Composer planner: a tool schema holding an integral number of 2**53 or
+  more no longer stops the request. No shipped tool has one.
+- `web_scrape`: a CSS selector that the selector library parses but cannot
+  match, such as a pseudo-element (`p::before`) or an at-rule (`@page`), is
+  refused as an unsupported CSS selector when the configuration is validated.
+  Web validation now reports it as a failed plugin check instead of failing
+  with a server error.
+- Web Composer: an approval request that fails pipeline validation now
+  returns the same 422 response as the execute route, including its `kind`
+  field.
 - Web Composer: when a provider rejects a request as too large but its client
   library reports a rate limit or bad request, the recorded provider status is
   now the provider's 413.
+- Release publishing: the image smoke test no longer fails when the image user
+  and the CI runner are different users, so a tag publish can complete.
+
+### Publication and acceptance
+
+Automatic image publication from main remains held. The 0.8.19 tag and
+container publication follow successful required checks and the protected
+merge. Operator signing, live-provider acceptance and deployment remain
+separate steps.
 
 ## 0.8.18 - 2026-11-26
 
