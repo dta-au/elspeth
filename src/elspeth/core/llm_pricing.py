@@ -36,11 +36,30 @@ class KnownInputPricingError(Exception):
     """A pricing identity LiteLLM resolved to a catalogue entry could not be priced."""
 
 
+def resolution_signs_in(model: str, provider: str | None) -> bool:
+    """Whether LiteLLM's provider resolution of this pair would start a provider sign-in.
+
+    For the providers LiteLLM lists as authenticating on provider info, its
+    resolver runs an interactive OAuth device flow, which waits for a person
+    and calls the provider's login service. A model name the library
+    authenticates on lookup is never resolved for a cost or capability
+    question. LiteLLM's own declaration decides the set.
+    """
+    from litellm.litellm_core_utils.get_llm_provider_logic import declared_authenticating_provider
+
+    return declared_authenticating_provider(model, provider) is not None
+
+
 def _litellm_model_name(model: str) -> str:
-    """The model name LiteLLM's provider resolution leaves, or ``model`` when it names no provider."""
+    """The model name LiteLLM's provider resolution leaves, or ``model`` when it names no provider.
+
+    A model whose resolution would sign in is returned unchanged.
+    """
     import litellm
     from litellm.exceptions import BadRequestError
 
+    if resolution_signs_in(model, None):
+        return model
     try:
         resolved_model: str
         resolved_model, _, _, _ = litellm.get_llm_provider(model=model)
@@ -56,10 +75,15 @@ def resolve_known_cost_identity(*, model: str, provider: str | None) -> KnownCos
     admits its entry for the resolved provider, as LiteLLM's model-info
     lookup does. A bare key belonging to another provider (``gpt-4o`` is an
     OpenAI entry) is not this route's entry.
+
+    An identity whose resolution would sign in to the provider is not
+    resolved; it is a pricing failure, shown as price unavailable.
     """
     import litellm
     from litellm.exceptions import BadRequestError
 
+    if resolution_signs_in(model, provider):
+        raise KnownInputPricingError("LiteLLM resolves this provider by signing in, so its price is not looked up")
     try:
         resolved_model, resolved_provider, _, _ = litellm.get_llm_provider(model=model, custom_llm_provider=provider)
     except BadRequestError:
@@ -117,11 +141,14 @@ def resolve_tokenizer_model(*, model: str, provider: str | None) -> str:
 
     The route provider is removed first, then any vendor prefix LiteLLM
     itself recognises, so OpenRouter's ``openai/gpt-4o`` is tokenized as
-    ``gpt-4o``. A name LiteLLM does not resolve is returned unchanged.
+    ``gpt-4o``. A name LiteLLM does not resolve, or whose resolution would
+    sign in to the provider, is returned unchanged.
     """
     import litellm
     from litellm.exceptions import BadRequestError
 
+    if resolution_signs_in(model, provider):
+        return model
     try:
         resolved_model: str
         resolved_model, _, _, _ = litellm.get_llm_provider(model=model, custom_llm_provider=provider)
@@ -574,6 +601,12 @@ def calculate_missing_provider_cost(
         if exc.name != "litellm":
             raise
         _log.debug("planner_cost_recovery", reason="pricing_dependency_unavailable")
+        return None, PROVIDER_COST_SOURCE_NOT_AVAILABLE
+
+    if resolution_signs_in(pricing_model, None):
+        # LiteLLM's calculator would resolve this name by starting a provider
+        # sign-in, so the cost stays unavailable.
+        _log.debug("planner_cost_recovery", reason="pricing_model_signs_in")
         return None, PROVIDER_COST_SOURCE_NOT_AVAILABLE
 
     try:

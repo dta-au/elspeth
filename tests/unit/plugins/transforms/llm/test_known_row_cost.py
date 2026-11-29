@@ -39,6 +39,7 @@ from elspeth.core import known_cost_tokenizer
 from elspeth.core.known_cost_tokenizer import bundled_rank_path, known_cost_counter, load_bundled_encoding
 from elspeth.core.llm_pricing import (
     KnownInputPricingError,
+    calculate_missing_provider_cost,
     known_uncached_input_cost,
     resolve_known_cost_identity,
     resolve_tokenizer_model,
@@ -50,6 +51,7 @@ from elspeth.plugins.transforms.llm.multi_query import ResponseFormat
 from elspeth.plugins.transforms.llm.templates import PromptTemplate
 from elspeth.plugins.transforms.llm.transform import LLMTransform
 from elspeth.plugins.transforms.llm.validation import build_structured_response_directive
+from tests.helpers.litellm_sign_in import SIGN_IN_PROVIDERS, install_sign_in_spy
 
 _BEDROCK_HAIKU = "bedrock/anthropic.claude-3-haiku-20240307-v1:0"
 
@@ -973,6 +975,67 @@ def test_a_model_mapped_to_an_unbundled_encoding_is_counted_by_proxy(
 )
 def test_a_real_openrouter_model_name_gets_a_counter(model: str, basis: CostBasis) -> None:
     assert known_cost_counter(resolve_tokenizer_model(model=model, provider="openrouter")).basis is basis
+
+
+@pytest.fixture
+def sign_in_spy(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    return install_sign_in_spy(monkeypatch)
+
+
+def _catalogue_priced(provider: str) -> list[str]:
+    return sorted(
+        key
+        for key, entry in litellm.model_cost.items()
+        if key.startswith(f"{provider}/") and isinstance(entry, dict) and entry.get("input_cost_per_token")
+    )
+
+
+def test_the_library_names_the_sign_in_providers() -> None:
+    # Controls for the parametrisations below: an empty set would pass
+    # vacuously, and the runtime case can only reach the calculator's own
+    # provider resolution through a catalogue-priced name.
+    assert {"chatgpt", "github_copilot"} <= set(SIGN_IN_PROVIDERS)
+    assert any(_catalogue_priced(provider) for provider in SIGN_IN_PROVIDERS)
+
+
+def test_the_sign_in_spy_catches_a_resolution(sign_in_spy: list[str]) -> None:
+    # Control for the spy itself: an unguarded resolution is recorded and refused.
+    with pytest.raises(AssertionError, match="sign-in provider"):
+        litellm.get_llm_provider(model="chatgpt/gpt-5")
+    assert sign_in_spy == ["None:chatgpt/gpt-5"]
+
+
+@pytest.mark.parametrize("sign_in", SIGN_IN_PROVIDERS)
+def test_a_sign_in_provider_is_never_resolved_on_the_cost_path(sign_in: str, sign_in_spy: list[str]) -> None:
+    model = f"{sign_in}/gpt-5"
+    with pytest.raises(KnownInputPricingError, match="signing in"):
+        resolve_known_cost_identity(model=model, provider=None)
+    with pytest.raises(KnownInputPricingError, match="signing in"):
+        resolve_known_cost_identity(model="gpt-5", provider=sign_in)
+    assert resolve_tokenizer_model(model=model, provider=None) == model
+    assert resolve_tokenizer_model(model="gpt-5", provider=sign_in) == "gpt-5"
+    # Routed through OpenRouter the first resolution is ordinary; the vendor
+    # prefix it leaves would sign in, so it is counted by proxy.
+    routed = _llm(model=model).known_row_cost()
+    assert isinstance(routed, KnownRowCost)
+    assert routed.basis is CostBasis.STATIC_TEXT_PROXY_ENCODING
+    # As a pricing override it is the node's price-unavailable state.
+    with pytest.raises(KnownInputPricingError, match="signing in"):
+        _llm(pricing_model=model).known_row_cost()
+    assert sign_in_spy == []
+
+
+@pytest.mark.parametrize("sign_in", SIGN_IN_PROVIDERS)
+def test_a_sign_in_pricing_model_is_never_resolved_by_runtime_cost_recovery(sign_in: str, sign_in_spy: list[str]) -> None:
+    # A catalogue-priced sign-in name where one exists, so only the guard
+    # stands between the calculator and the provider sign-in; otherwise a
+    # plain name of that provider. The calculator's exceptions are caught, so
+    # the spy list, not a raise, is the evidence.
+    priced = _catalogue_priced(sign_in)
+    model = priced[0] if priced else f"{sign_in}/gpt-5"
+    usage = {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+    assert calculate_missing_provider_cost(usage, pricing_model=model) == (None, "not_available")
+    assert sign_in_spy == []
 
 
 _COLD_CHILD = r"""
