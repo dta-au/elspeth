@@ -808,7 +808,7 @@ class TestResumeFinalizesAsFailed:
             counters=ExecutionCounters(),
             pending_tokens={"default": []},
             processor=processor,
-            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE),
+            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE, shutdown_event=None),
             config=config,
             agg_transform_lookup={},
             coalesce_executor=None,
@@ -950,7 +950,7 @@ class TestResumeFinalizesAsFailed:
         )
         run_ctx = SimpleNamespace(
             processor=processor,
-            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE),
+            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE, shutdown_event=None),
             agg_transform_lookup={},
             coalesce_executor=None,
             coalesce_node_map={},
@@ -999,7 +999,7 @@ class TestResumeFinalizesAsFailed:
         )
         run_ctx = SimpleNamespace(
             processor=processor,
-            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE),
+            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE, shutdown_event=None),
             agg_transform_lookup={},
             coalesce_executor=None,
             coalesce_node_map={},
@@ -1061,7 +1061,7 @@ class TestResumeFinalizesAsFailed:
         )
         run_ctx = SimpleNamespace(
             processor=processor,
-            ctx=MagicMock(spec=PluginContext, run_id=processor.run_id, run_mode=RunMode.LIVE),
+            ctx=MagicMock(spec=PluginContext, run_id=processor.run_id, run_mode=RunMode.LIVE, shutdown_event=None),
             agg_transform_lookup={},
             coalesce_executor=None,
             coalesce_node_map={},
@@ -1115,7 +1115,7 @@ class TestResumeFinalizesAsFailed:
         )
         run_ctx = SimpleNamespace(
             processor=processor,
-            ctx=MagicMock(spec=PluginContext, run_id=processor.run_id, run_mode=RunMode.LIVE),
+            ctx=MagicMock(spec=PluginContext, run_id=processor.run_id, run_mode=RunMode.LIVE, shutdown_event=None),
             agg_transform_lookup={},
             coalesce_executor=None,
             coalesce_node_map={},
@@ -1232,7 +1232,7 @@ class TestResumeFinalizesAsFailed:
             counters=ExecutionCounters(),
             pending_tokens={"refunds_sink": []},
             processor=processor,
-            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE),
+            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE, shutdown_event=None),
             config=config,
             agg_transform_lookup={},
             coalesce_executor=None,
@@ -1300,7 +1300,7 @@ class TestResumeFinalizesAsFailed:
             counters=ExecutionCounters(),
             pending_tokens={"default": []},
             processor=processor,
-            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE),
+            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE, shutdown_event=None),
             config=config,
             agg_transform_lookup={},
             coalesce_executor=None,
@@ -1459,7 +1459,7 @@ class TestResumeFinalizesAsFailed:
             counters=ExecutionCounters(),
             pending_tokens={"refunds_sink": []},
             processor=processor,
-            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE),
+            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE, shutdown_event=None),
             config=config,
             agg_transform_lookup={},
             coalesce_executor=None,
@@ -1537,7 +1537,7 @@ class TestResumeFinalizesAsFailed:
             counters=ExecutionCounters(),
             pending_tokens={"refunds_sink": []},
             processor=processor,
-            ctx=MagicMock(spec=PluginContext, contract=orders_contract, run_mode=RunMode.LIVE),
+            ctx=MagicMock(spec=PluginContext, contract=orders_contract, run_mode=RunMode.LIVE, shutdown_event=None),
             config=config,
             agg_transform_lookup={},
             coalesce_executor=None,
@@ -1586,7 +1586,7 @@ class TestResumeFinalizesAsFailed:
         processor.summarize_unresolved_scheduler_work.return_value = ("READY count=1 node=transform-normalize",)
         run_ctx = SimpleNamespace(
             processor=processor,
-            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE),
+            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE, shutdown_event=None),
             agg_transform_lookup={},
             coalesce_executor=None,
             coalesce_node_map={},

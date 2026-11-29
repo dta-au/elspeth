@@ -14,6 +14,7 @@ from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_assistance import PluginAssistance
 from elspeth.contracts.schema_contract_factory import create_contract_from_config
+from elspeth.contracts.source_cancellation import SourceShutdownRequested
 from elspeth.contracts.source_read_verification import CanonicalJSONSourceReadCapability
 from elspeth.core.config import sanitize_node_config_for_audit
 from elspeth.plugins.infrastructure.base import BaseSource
@@ -56,13 +57,20 @@ class PowerAutomateSourceError(ValueError):
         self.code = code
 
 
+class PowerAutomateSourceCancelled(SourceShutdownRequested, PowerAutomateSourceError):
+    """A read was stopped by the run's cooperative cancellation signal."""
+
+    def __init__(self) -> None:
+        PowerAutomateSourceError.__init__(self, "source_cancelled")
+
+
 class PowerAutomateSource(BaseSource, CanonicalJSONSourceReadCapability):
     """Read a finite sequence of audited JSON pages, then admit each candidate row."""
 
     name = "power_automate"
     plugin_version = "1.0.0"
     determinism = Determinism.EXTERNAL_CALL
-    source_file_hash: str | None = "sha256:d3d5582f9968f4f5"
+    source_file_hash: str | None = "sha256:dfad007dd842d7f8"
     config_model = PowerAutomateSourceConfig
     _normalizes_external_names = True
     observed_value_type: ClassVar[str | None] = None
@@ -145,7 +153,7 @@ class PowerAutomateSource(BaseSource, CanonicalJSONSourceReadCapability):
         if self._closed:
             raise PowerAutomateSourceError("source_closed")
         if ctx.shutdown_event is not None and ctx.shutdown_event.is_set():
-            raise PowerAutomateSourceError("source_cancelled")
+            raise PowerAutomateSourceCancelled()
 
     def load(self, ctx: SourceContext) -> Iterator[SourceRow]:
         """Admit each whole page before exposing its ordered candidate rows."""

@@ -63,6 +63,7 @@ from elspeth.engine.scheduler_drain import (
 from elspeth.engine.scheduler_drain import (
     ProcessorMode,
     SchedulerDrainCoordinator,
+    UnstartedWorkInterrupted,
     is_scheduler_sink_bound_result,
     require_scheduler_outcome,
     require_scheduler_sink_name,
@@ -173,6 +174,7 @@ from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.core.landscape.scheduler_repository import (
     TokenSchedulerRepository,
 )
+from elspeth.engine.admission import WorkAdmissionRefused
 from elspeth.engine.clock import DEFAULT_CLOCK
 from elspeth.engine.executors import (
     AggregationExecutor,
@@ -2126,14 +2128,17 @@ class RowProcessor:
         ) -> None:
             self._record_flush_violation(build_flush_context(buffered_tokens, batch_id), violation)
 
-        result, buffered_tokens, batch_id = self._aggregation_executor.execute_flush(
-            node_id=node_id,
-            transform=cast(BatchTransformProtocol, transform),
-            ctx=ctx,
-            trigger_type=trigger_type,
-            validate_success=validate_success,
-            record_input_violation=record_input_violation,
-        )
+        try:
+            result, buffered_tokens, batch_id = self._aggregation_executor.execute_flush(
+                node_id=node_id,
+                transform=cast(BatchTransformProtocol, transform),
+                ctx=ctx,
+                trigger_type=trigger_type,
+                validate_success=validate_success,
+                record_input_violation=record_input_violation,
+            )
+        except WorkAdmissionRefused:
+            return (), []
 
         # Test doubles and compatibility adapters may return without invoking
         # the executor-owned precompletion callback; validate before their
@@ -2439,6 +2444,7 @@ class RowProcessor:
         ctx: PluginContext,
         *,
         attempt_offset: int,
+        allow_unstarted_shutdown: bool = False,
     ) -> tuple[TransformResult, TokenInfo, str | None]:
         """Execute transform with optional retry for transient failures.
 
@@ -2464,6 +2470,8 @@ class RowProcessor:
         Returns:
             Tuple of (TransformResult, updated TokenInfo, error_sink)
         """
+        if allow_unstarted_shutdown and ctx.shutdown_event is not None and ctx.shutdown_event.is_set():
+            raise UnstartedWorkInterrupted
         if self._retry_manager is None:
             # No retry configured - single attempt
             # Must still catch retryable exceptions and convert to error results
@@ -2476,13 +2484,18 @@ class RowProcessor:
                     attempt=attempt_offset,
                 )
             except InterruptedError as e:
+                state_id = stamped_node_state_id(e)
+                if isinstance(e, WorkAdmissionRefused) and state_id is None:
+                    if allow_unstarted_shutdown:
+                        raise UnstartedWorkInterrupted from e
+                    state_id = self._record_pre_attempt_shutdown_state(exc=e, transform=transform, token=token, attempt=attempt_offset)
                 return self._convert_retryable_to_error_result(
                     e,
                     transform,
                     token,
                     ctx,
                     reason="shutdown_requested",
-                    state_id=stamped_node_state_id(e),
+                    state_id=state_id,
                     retryable=False,
                 )
             except PluginRetryableError as e:
@@ -2515,8 +2528,11 @@ class RowProcessor:
         # DIVERT routing_event to the state that actually failed.
         attempt_tracker = {"current": attempt_offset}
         state_tracker: dict[str, str | None] = {"last_failed_state_id": None}
+        operation_invoked = False
 
         def execute_attempt() -> tuple[TransformResult, TokenInfo, str | None]:
+            nonlocal operation_invoked
+            operation_invoked = True
             attempt = attempt_tracker["current"]
             attempt_tracker["current"] += 1
             # The state id belongs to this attempt, never merely the most
@@ -2559,6 +2575,14 @@ class RowProcessor:
                 shutdown_event=ctx.shutdown_event,
             )
         except InterruptedError as e:
+            if (
+                allow_unstarted_shutdown
+                and isinstance(e, WorkAdmissionRefused)
+                and (not operation_invoked or attempt_tracker["current"] == attempt_offset + 1)
+                and stamped_node_state_id(e) is None
+                and state_tracker["last_failed_state_id"] is None
+            ):
+                raise UnstartedWorkInterrupted from e
             state_id = stamped_node_state_id(e) or state_tracker["last_failed_state_id"]
             if state_id is None:
                 state_id = self._record_pre_attempt_shutdown_state(

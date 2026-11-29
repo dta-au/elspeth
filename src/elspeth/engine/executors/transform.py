@@ -54,6 +54,7 @@ from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.engine._error_hash import compute_error_hash
+from elspeth.engine.admission import AdmissionPermit, WorkAdmissionRefused, admit_work
 from elspeth.engine.executors.declaration_dispatch import (
     run_post_emission_checks,
     run_pre_emission_checks,
@@ -574,6 +575,7 @@ class TransformExecutor:
     def _invoke_transform(
         self,
         *,
+        permit: AdmissionPermit,
         transform: TransformProtocol,
         batch_runtime: BatchTransformRuntime | None,
         token: TokenInfo,
@@ -588,6 +590,7 @@ class TransformExecutor:
         and timeout eviction, because those bracket ``guard.complete()`` and
         must stay with the guard.
         """
+        permit.consume()
         if batch_runtime is not None:
             # Batch transform: use accept() with SharedBatchAdapter
             # One adapter per transform, multiple waiters per adapter
@@ -866,6 +869,9 @@ class TransformExecutor:
             Exception: Re-raised from transform.process() after recording failure
             RuntimeError: Transform returned error but has no on_error configured
         """
+        permit = admit_work(ctx.shutdown_event)
+        if permit is None:
+            raise WorkAdmissionRefused("shutdown requested before transform admission")
         if transform.node_id is None:
             raise OrchestrationInvariantError(f"Transform '{transform.name}' executed without node_id - orchestrator bug")
         # Narrowed once; all downstream node-id plumbing uses this local.
@@ -944,6 +950,7 @@ class TransformExecutor:
                     # accept()+wait) lives in _invoke_transform; timing, FAILED
                     # completion, and timeout eviction stay here with the guard.
                     result = self._invoke_transform(
+                        permit=permit,
                         transform=transform,
                         batch_runtime=batch_runtime,
                         token=token,

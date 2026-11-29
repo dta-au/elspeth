@@ -281,6 +281,7 @@ def run_resume_processing_loop(
             pending_tokens=pending_tokens,
         )
 
+    interrupted_by_shutdown = interrupted_by_shutdown or (shutdown_event is not None and shutdown_event.is_set())
     if not interrupted_by_shutdown and row_union_executor is not None:
         handle_row_union_timeouts(
             row_union_executor=row_union_executor,
@@ -289,6 +290,7 @@ def run_resume_processing_loop(
             counters=counters,
         )
 
+    interrupted_by_shutdown = interrupted_by_shutdown or (shutdown_event is not None and shutdown_event.is_set())
     if not interrupted_by_shutdown and processor.has_scheduled_work():
         # Freshly ingested snapshot rows already contributed their terminal
         # results to pending_tokens. The durable PENDING_SINK rehydration sees
@@ -301,6 +303,10 @@ def run_resume_processing_loop(
         counters.rows_processed += len({result.token.row_id for result in newly_recovered})
         accumulate_row_outcomes(newly_recovered, counters, pending_tokens)
 
+    # Shutdown can change while a recovered claim is running. The drain has
+    # preserved unstarted work; carry that decision to the sink/checkpoint
+    # path before EOF can resolve its buffered groups or finalize the run.
+    interrupted_by_shutdown = interrupted_by_shutdown or (shutdown_event is not None and shutdown_event.is_set())
     if not interrupted_by_shutdown and flush_end_of_input:
         # CRITICAL: Flush remaining barriers only at true end-of-source.
         # ADR-030 §D steps 2-3 (slice 3): journal-quiescence gate, then the
@@ -316,6 +322,8 @@ def run_resume_processing_loop(
             coalesce_node_map=coalesce_node_map,
         )
 
+        if shutdown_event is not None and shutdown_event.is_set():
+            return True
         if processor.has_unresolved_scheduler_work():
             active_work = "; ".join(processor.summarize_unresolved_scheduler_work()) or "<unknown>"
             raise OrchestrationInvariantError(
@@ -743,6 +751,7 @@ class ResumeCoordinator:
         coordination_token: CoordinationToken,
         heartbeat: RunHeartbeatThread,
         duration_seconds: float,
+        shutdown_event: threading.Event | None,
     ) -> RunResult:
         """Complete the shared successful-resume ceremony."""
         # Durable post-condition, same as the fresh-run path
@@ -751,6 +760,18 @@ class ResumeCoordinator:
         # failure ceremony like sweep_deferred_invariants_or_crash.
         assert_bound_groups_settled_from_audit(self._db, run_id, graph)
         terminal_status, audit_counters = derive_resume_terminal_status_from_audit(factory, run_id)
+        heartbeat.check_and_raise()
+        if shutdown_event is not None and shutdown_event.is_set():
+            raise GracefulShutdownError(
+                rows_processed=audit_counters.rows_processed,
+                run_id=run_id,
+                rows_succeeded=audit_counters.rows_succeeded,
+                rows_failed=audit_counters.rows_failed,
+                rows_quarantined=audit_counters.rows_quarantined,
+                rows_routed_success=audit_counters.rows_routed_success,
+                rows_routed_failure=audit_counters.rows_routed_failure,
+                routed_destinations=dict(audit_counters.routed_destinations),
+            )
         factory.run_lifecycle.finalize_run(terminal_status, coordination_token=coordination_token)
         result = audit_counters.to_run_result(run_id, terminal_status)
 
@@ -1082,6 +1103,7 @@ class ResumeCoordinator:
                     coordination_token=coordination_token,
                     heartbeat=_heartbeat,
                     duration_seconds=0.0,
+                    shutdown_event=shutdown_event,
                 )
 
             with shutdown_ctx as active_event:
@@ -1160,6 +1182,7 @@ class ResumeCoordinator:
                 coordination_token=coordination_token,
                 heartbeat=_heartbeat,
                 duration_seconds=time.perf_counter() - resume_start_time,
+                shutdown_event=active_event,
             )
         except GracefulShutdownError as shutdown_exc:
             # ADR-030 §A.3: stop the heartbeat thread before the seat is released.
@@ -1290,25 +1313,6 @@ class ResumeCoordinator:
                 coordination_token=coordination_token,
             )
 
-            preflight_retry_manager = RetryManager(RuntimeRetryConfig.from_settings(settings.retry)) if settings is not None else None
-            try:
-                # The processor is built and the barrier journal restored (which
-                # mints the work of committed coalesce/aggregation residuals):
-                # every token must now be decided or covered before anything is
-                # re-driven or written to a sink.
-                refuse_unaccounted_resume(factory, coordination_token)
-                run_transform_runtime_preflights(
-                    factory,
-                    run_id,
-                    config,
-                    run_ctx.ctx,
-                    retry_manager=preflight_retry_manager,
-                    shutdown_event=shutdown_event,
-                )
-            except BaseException as pending_exc:
-                cleanup_plugins(config, run_ctx.ctx, include_source=False, pending_exc=pending_exc)
-                raise
-
             loop_ctx = LoopContext(
                 counters=ExecutionCounters(),
                 pending_tokens={name: [] for name in config.sinks},
@@ -1319,6 +1323,34 @@ class ResumeCoordinator:
                 coalesce_executor=run_ctx.coalesce_executor,
                 coalesce_node_map=run_ctx.coalesce_node_map,
             )
+            preflight_retry_manager = RetryManager(RuntimeRetryConfig.from_settings(settings.retry)) if settings is not None else None
+            try:
+                # The processor is built and the barrier journal restored (which
+                # mints the work of committed coalesce/aggregation residuals):
+                # every token must now be decided or covered before anything is
+                # re-driven or written to a sink.
+                refuse_unaccounted_resume(factory, coordination_token)
+                try:
+                    run_transform_runtime_preflights(
+                        factory,
+                        run_id,
+                        config,
+                        run_ctx.ctx,
+                        retry_manager=preflight_retry_manager,
+                        shutdown_event=shutdown_event,
+                        check_coordination_latch=check_coordination_latch,
+                    )
+                except GracefulShutdownError:
+                    # Restore may have remapped batches and rebuilt barrier
+                    # scalars. Retain that state without dispatching work or
+                    # entering the sink path merely to reach its checkpoint.
+                    if check_coordination_latch is not None:
+                        check_coordination_latch()
+                    self._checkpoints.checkpoint_interrupted_progress(loop_ctx, coordination_token=coordination_token)
+                    raise
+            except BaseException as pending_exc:
+                cleanup_plugins(config, run_ctx.ctx, include_source=False, pending_exc=pending_exc)
+                raise
 
             cleanup_pending_exc: BaseException | None = None
             try:

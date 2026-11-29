@@ -647,6 +647,17 @@ class RunLifecycleCoordinator:
 
             # Complete run with reproducibility grade computation
             _check_combined_coordination_latch()
+            if active_event is not None and active_event.is_set():
+                raise GracefulShutdownError(
+                    rows_processed=audit_counters.rows_processed,
+                    run_id=run.run_id,
+                    rows_succeeded=audit_counters.rows_succeeded,
+                    rows_failed=audit_counters.rows_failed,
+                    rows_quarantined=audit_counters.rows_quarantined,
+                    rows_routed_success=audit_counters.rows_routed_success,
+                    rows_routed_failure=audit_counters.rows_routed_failure,
+                    routed_destinations=dict(audit_counters.routed_destinations),
+                )
             self._finalize_led_run(factory, terminal_status, coordination_token=coordination_token)
             result = audit_counters.to_run_result(run.run_id, terminal_status)
             run_completed = True

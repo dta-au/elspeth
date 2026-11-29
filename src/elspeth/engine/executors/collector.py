@@ -49,6 +49,7 @@ from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.execution.node_states import serialize_completion_metadata
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.engine._error_hash import compute_error_hash
+from elspeth.engine.admission import AdmissionPermit, admit_work
 from elspeth.engine.aggregation_result import validated_quarantined_indices
 from elspeth.engine.clock import DEFAULT_CLOCK
 from elspeth.engine.executors.batch_contract_validation import (
@@ -249,6 +250,10 @@ class CollectorExecutor:
     def buffered_member_count(self) -> int:
         """Total in-memory buffered members across open groups (EOF diagnostics)."""
         return sum(len(g.arrived) for g in self._pending.values())
+
+    def has_pending_group_closes(self) -> bool:
+        """Whether complete groups or undelivered outcomes still need a sweep."""
+        return bool(self._restored_complete_keys or self._undelivered_sweep_outcomes)
 
     def is_release_group(self, group_id: str) -> bool:
         """META-38: the written release fact for ``group_id``, through this
@@ -835,12 +840,11 @@ class CollectorExecutor:
         )
 
     def flush_restored_complete_groups(self, ctx: PluginContext) -> tuple[CollectorOutcome, ...]:
-        """Post-restore flush-trigger sweep (I-8): close every group
-        :meth:`restore_from_journal` installed with an already-complete roster.
+        """Close complete rosters parked by restore or cooperative cancellation.
 
         The ``PluginContext``-bearing follow-up call that restore itself
-        cannot make. Call once per resume, after the ``restore_from_journal``
-        that parked the keys, from a ctx-bearing intake pass (the order
+        cannot make. Call from a ctx-bearing intake pass after restore, or
+        when a live close was deferred by cancellation (the order
         against the group-loss replay is NOT load-bearing — a roster
         completed by ledger-rebuilt losses is parked by restore itself) —
         the returned outcomes carry the same ``consumed_tokens`` a
@@ -881,8 +885,13 @@ class CollectorExecutor:
         outcomes, self._undelivered_sweep_outcomes = self._undelivered_sweep_outcomes, []
         try:
             while self._restored_complete_keys:
+                if ctx.shutdown_event is not None and ctx.shutdown_event.is_set():
+                    break
                 key = self._restored_complete_keys[0]
-                outcomes.append(self._close_group(key[0], key, self._pending[key], ctx))
+                outcome = self._close_group(key[0], key, self._pending[key], ctx)
+                if outcome.held:
+                    break
+                outcomes.append(outcome)
                 del self._restored_complete_keys[0]
         except BaseException:
             self._undelivered_sweep_outcomes = outcomes
@@ -934,7 +943,17 @@ class CollectorExecutor:
                 group_id=group_id,
                 closed_without_plugin=GroupSettlementReason.ALL_MEMBERS_LOST.value,
             )
-        return self._execute_flush(collector_name, key, pending, ctx)
+        # Finish committed adoption/notification bookkeeping, including
+        # plugin-free verdicts above, but preserve a complete arrived group
+        # instead of starting a fresh plugin after shutdown. Its OPEN holds
+        # reconstruct this close on public resume; the queue also supports
+        # continuing this executor after its caller clears the event.
+        permit = admit_work(ctx.shutdown_event)
+        if permit is None:
+            if key not in self._restored_complete_keys:
+                self._restored_complete_keys.append(key)
+            return CollectorOutcome(held=True, collector_name=collector_name, group_id=group_id)
+        return self._execute_flush(permit, collector_name, key, pending, ctx)
 
     def _fail_group(
         self,
@@ -1090,7 +1109,9 @@ class CollectorExecutor:
     # (record_batch_violation_failures, shared with the aggregation seam)
     # before the violation propagates.
 
-    def _execute_flush(self, collector_name: str, key: tuple[str, str], pending: _PendingGroup, ctx: PluginContext) -> CollectorOutcome:
+    def _execute_flush(
+        self, permit: AdmissionPermit, collector_name: str, key: tuple[str, str], pending: _PendingGroup, ctx: PluginContext
+    ) -> CollectorOutcome:
         """end_of_group flush: opener-ordinal order, transform-only, audit-guarded."""
         group_id = key[1]
         node_id = self._node_ids[collector_name]
@@ -1182,6 +1203,7 @@ class CollectorExecutor:
                         self._declared_input_proof, node_id=node_id, transform=transform, node_kind="Collector"
                     ),
                 )
+                permit.consume()
                 result = transform.process(pipeline_rows, ctx)
                 if result.status == "success":
                     if result.row is None and result.rows is None:
