@@ -1,6 +1,6 @@
 # ELSPETH Platform Architecture
 
-**Document date:** 9 November 2026
+**Document date:** 29 November 2026
 **Release covered:** 0.8.19 candidate
 **Audience:** Evaluators, technical leaders, architects, and assurance reviewers
 **Register:** Public-facing / technical
@@ -167,7 +167,8 @@ The platform still requires deployment choices by the adopting team:
 
 The supported AWS profile runs one web task on Fargate with Aurora PostgreSQL,
 EFS, task-role S3 access, Cognito, Bedrock, CloudWatch, and X-Ray. ELSPETH is
-still pre-1.0. The current candidate qualifies explicitly new compatible stores;
+still pre-1.0, and there is no backwards compatibility before 1.0. The current
+candidate qualifies explicitly new compatible stores;
 unsupported existing stores are preserved and refused before incompatible
 writes. Historical recreation procedures for the 0.8.0 boundary do not authorize
 a reset, migration or restamp for this candidate. See the current deployment

@@ -12,12 +12,12 @@ The full history is in the repository's releases and commit history.
 
 Web server recovery that settles stuck runs with a reason, a known per-row
 input cost on LLM nodes, prompt-guard checks that carry the check's prompt in
-every call, exact reading of large numbers in stored canonical JSON, honest
+every call, exact reading of large numbers in stored canonical JSON, accurate
 sink-effect and collector audit records, and engine and web fixes for queued,
 failed and interrupted runs. The session epoch stays at 79 and the Landscape
-epoch at 51, so 0.8.18 session and Landscape stores open unchanged. Runs with
-an LLM step that were interrupted under 0.8.18 cannot be resumed after the
-upgrade; see the upgrade notes. The dated entry does not establish
+epoch at 51, so 0.8.18 session and Landscape stores open unchanged. Resuming a
+run across a release is not supported, so finish or abandon interrupted runs
+before upgrading; see the upgrade notes. The dated entry does not establish
 qualification, a published tag or an image.
 
 ### Upgrade notes
@@ -28,9 +28,11 @@ qualification, a published tag or an image.
   restamping or downgrade.
 - **Upgrading from 0.8.17 or earlier: apply the 0.8.18 and 0.8.17 upgrade
   notes first.**
-- **Finish or abandon interrupted runs with an LLM step before upgrading.**
-  This release changes the LLM transform's source, so such a run cannot be
-  resumed after the upgrade.
+- **Finish or abandon interrupted runs before upgrading.** Resuming a run
+  across a release is not supported. After this upgrade every interrupted web
+  run is refused, and so is a CLI run with an LLM step (this release changes
+  the LLM transform's source) or with a config gate, coalesce, queue or row
+  union (these record the ELSPETH version).
 - **Runs stopped by the system now end `cancelled` with a reason.** A run that
   web server recovery settles ends with status `cancelled`, cancellation
   source `reconciler` and `settlement: stopped_by_system`, with the reason in
@@ -94,8 +96,9 @@ qualification, a published tag or an image.
   holding a very large number canonically. No release since 0.8.16 writes
   such rows.
 - **Changed:** the package now declares `click`, `rich` and `soupsieve` as
-  direct dependencies, and the `webui` extra declares `starlette`. No locked
-  version changes. An unlocked install no longer depends on other packages to
+  direct dependencies, and the `webui` extra declares `starlette`. The `llm`,
+  `webui` and `all` extras declare `tiktoken`, which the LLM node's offline
+  token counts import directly. No locked version changes. An unlocked install no longer depends on other packages to
   bring them in; before, a newer `typer` could leave `elspeth` unable to
   import its replay and verify commands.
 - **Changed:** rows sent to `azure_content_understanding` whose result has
@@ -136,13 +139,12 @@ qualification, a published tag or an image.
   retry inside the check deadline. Prompt-guard adapters now plan and run their
   own calls; the Azure adapter keeps its limits, request bytes, headers and
   decisions.
-- Pricing: a model name the pricing library authenticates on lookup is never
-  resolved for a cost or routing question; its node shows token counts with no
-  price, and runtime cost recovery reports the cost as unavailable.
-- Pricing for model names whose library lookup would query the provider's
-  server is not looked up: the node shows its token counts with no price, and
-  runtime cost recovery reports the cost as unavailable. This includes
-  catalogued Ollama and Lemonade names that previously showed $0.00.
+- Pricing: a model name is not looked up when the pricing library would sign
+  in to the provider or query the provider's server to price it. Its node
+  shows token counts with no price, and runtime cost recovery reports the cost
+  as unavailable. A name the library signs in for is also never resolved for
+  a routing question. Catalogued Ollama and Lemonade names, which previously
+  showed $0.00, now show token counts with no price.
 
 ### Fixed
 
@@ -203,7 +205,8 @@ qualification, a published tag or an image.
 - Resume: a run whose process died after a collector arrival was adopted but
   before its hold opened now resumes; it was refused with "No entry in
   state_ids". An arrival whose group had already adopted a member loss is
-  still refused at resume.
+  still refused at resume, and so is an arrival at a collector nested inside
+  another group.
 - Sink effects: when a sink's write has happened but the result it returned
   cannot be recorded, the attempt is now recorded as `response_lost`, with the
   cause `result_refused` and the refusing error's type name (from a closed
