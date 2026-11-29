@@ -570,6 +570,10 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
         lease = acquired[0]
         assert lease.closed
         assert executor.submit_calls == []
+        # ``recover_run`` only assesses admission; the permit is issued by the
+        # dispatched worker. A drift settlement after an allowed assessment
+        # therefore has no permit or charge of recovery's to release.
+        execution_sessions.issue_run_start_permit.assert_not_awaited()
         if route == "admission-refused":
             assert order == ["admission"]
             admission_refusal.assert_awaited_once_with(run.id, lease)
