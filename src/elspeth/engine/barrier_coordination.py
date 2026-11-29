@@ -1765,7 +1765,10 @@ class BarrierRecoveryCoordinator:
             is_collector_row = item.collector_name is not None and item.collector_name in collector_names
             if is_collector_row:
                 if self._collector_executor is None:
-                    raise OrchestrationInvariantError("Collector journal restore requires a collector executor")
+                    raise OrchestrationInvariantError(
+                        f"BLOCKED collector journal row for token {item.token_id!r} (run {self._run_id!r}) names collector "
+                        f"{item.collector_name!r} but no CollectorExecutor is configured."
+                    )
                 own = innermost_own_frame(item.lineage_path, is_release_group=self._collector_executor.is_release_group)
                 frame = None if own is None else own[1]
                 expected_key = (
