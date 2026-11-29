@@ -366,6 +366,56 @@ describe("InlineRunResults", () => {
     expect(screen.queryByText("No runs yet.")).not.toBeInTheDocument();
   });
 
+  it("shows a settled run's message after reload, when no progress is attached", async () => {
+    const message = "This run was interrupted while reading its input; run it again.";
+    const loadRuns = vi.fn(async () => "loaded" as const);
+    useExecutionStore.setState({
+      loadRuns,
+      activeRunId: null,
+      progress: null,
+      runs: [
+        {
+          id: "run-settled",
+          session_id: "sess-1",
+          status: "cancelled",
+          settlement: "stopped_by_system",
+          error: message,
+        },
+      ],
+    } as never);
+
+    render(<InlineRunResults />);
+
+    expect(await screen.findByTestId("run-settlement-message")).toHaveTextContent(message);
+    expect(screen.queryByTestId("progress-view-stub")).not.toBeInTheDocument();
+  });
+
+  it("keeps an ordinary cancelled run without a settlement message after reload", async () => {
+    const loadRuns = vi.fn(async () => "loaded" as const);
+    useExecutionStore.setState({
+      loadRuns,
+      activeRunId: null,
+      progress: null,
+      runs: [
+        {
+          id: "run-user-cancel",
+          session_id: "sess-1",
+          status: "cancelled",
+          settlement: null,
+          error: "raw diagnostic text",
+        },
+      ],
+    } as never);
+
+    render(<InlineRunResults />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("run-outputs-stub")).toHaveAttribute("data-run-id", "run-user-cancel");
+    });
+    expect(screen.queryByTestId("run-settlement-message")).not.toBeInTheDocument();
+    expect(screen.queryByText("raw diagnostic text")).not.toBeInTheDocument();
+  });
+
   it("shows unavailable with Retry when the initial history request fails", async () => {
     vi.spyOn(apiClient, "fetchRuns").mockRejectedValue(new Error("offline"));
     useExecutionStore.setState({ loadRuns: productionLoadRuns } as never);

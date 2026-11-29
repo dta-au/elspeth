@@ -48,6 +48,7 @@ from elspeth.contracts.aws_textract import TextractProfiledAuditIdentities
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chargeable_admission import ChargeableAdmissionDecision, ChargeableAdmissionRefused, ChargeableOperation
+from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.cli import ProgressEvent
 from elspeth.contracts.enums import CallType, NodeStateStatus, RunStatus, is_llm_authored_creation_modality
 from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError, IncompleteSourceResumeError
@@ -160,6 +161,7 @@ from elspeth.web.execution.errors import (
     CompletionGateIntegrityError,
     ExecutionApprovalRequired,
     ExecutionReadinessError,
+    KnownCostsRouteInvariantError,
     MalformedBlobRefError,
     PathAllowlistViolationError,
     PipelineValidationError,
@@ -190,6 +192,7 @@ from elspeth.web.execution.schemas import (
     CancelledData,
     CompletedData,
     FailedData,
+    KnownCostsReport,
     ProgressData,
     RunAccounting,
     RunEvent,
@@ -205,6 +208,7 @@ from elspeth.web.execution.secret_guard import (
     annotate_pipeline_yaml_with_secret_guard,
     evaluate_execution_secret_guard,
 )
+from elspeth.web.execution.settlement import select_recovery_settlement, stored_recovery_settlement
 from elspeth.web.execution.validation_memo import BlobReadLog, BlobReads, ValidationMemoKey, ValidationResultMemo
 from elspeth.web.execution_lease_cleanup import ExecutionAcquisitionObligation, ExecutionLeaseReleaseRegistry
 from elspeth.web.interpretation_state import InterpretationReviewPending, materialize_state_for_execution
@@ -1849,13 +1853,14 @@ class ExecutionServiceImpl:
         session_id: UUID | None,
         session_operation_context: SessionOperationContext,
         blob_reads: BlobReadLog | None = None,
+        known_costs_sink: list[KnownCostsReport] | None = None,
     ) -> ValidationResult:
         """Run the canonical 23 checks and bounded source proof in one worker.
 
         ``blob_reads`` is supplied only by the advisory validate_state memo.
         """
         from elspeth.web.composer.tools.generation import compute_proof_diagnostics
-        from elspeth.web.execution.validation import validate_pipeline
+        from elspeth.web.execution.validation import validate_pipeline, validate_pipeline_with_known_costs
 
         def _blob_get_metadata(blob_id: UUID) -> BlobRecord | None:
             if self._blob_service is None:
@@ -1898,20 +1903,40 @@ class ExecutionServiceImpl:
                 raise BlobNotFoundError(str(blob_id))
             return record, content
 
-        result = validate_pipeline(
-            state,
-            self._settings,
-            self._yaml_generator,
-            secret_service=self._secret_service,
-            secret_wiring_policy=self._secret_wiring_policy,
-            user_id=user_id,
-            blob_get_metadata=_observed_blob_metadata,
-            blob_get_content=_blob_get_content,
-            session_id=str(session_id) if session_id is not None else None,
-            plugin_snapshot=plugin_snapshot,
-            profile_registry=self._operator_profile_registry,
-            catalog=self._catalog,
-        )
+        # Two typed calls, not one call through a union: the base entry point
+        # returns only the verdict, and only the route-only sink asks for the
+        # separate display-only report.
+        if known_costs_sink is None:
+            result = validate_pipeline(
+                state,
+                self._settings,
+                self._yaml_generator,
+                secret_service=self._secret_service,
+                secret_wiring_policy=self._secret_wiring_policy,
+                user_id=user_id,
+                blob_get_metadata=_observed_blob_metadata,
+                blob_get_content=_blob_get_content,
+                session_id=str(session_id) if session_id is not None else None,
+                plugin_snapshot=plugin_snapshot,
+                profile_registry=self._operator_profile_registry,
+                catalog=self._catalog,
+            )
+        else:
+            result, known_costs = validate_pipeline_with_known_costs(
+                state,
+                self._settings,
+                self._yaml_generator,
+                secret_service=self._secret_service,
+                secret_wiring_policy=self._secret_wiring_policy,
+                user_id=user_id,
+                blob_get_metadata=_observed_blob_metadata,
+                blob_get_content=_blob_get_content,
+                session_id=str(session_id) if session_id is not None else None,
+                plugin_snapshot=plugin_snapshot,
+                profile_registry=self._operator_profile_registry,
+                catalog=self._catalog,
+            )
+            known_costs_sink.append(known_costs)
         if not result.is_valid:
             return result
 
@@ -3157,14 +3182,95 @@ class ExecutionServiceImpl:
             auth_provider_type=auth_provider_type,
         )
 
+    async def _settle_engine_recovery_refusal(self, run_id: UUID, lease: SessionOperationLease, cause: ResumeRefusalCause) -> bool:
+        """Settle a drift refusal raised after the recovery worker was submitted."""
+        from elspeth.contracts.enums import RunStatus
+        from elspeth.web.blobs.service import BlobServiceImpl
+        from elspeth.web.execution.recovery import RunRecoveryCoordinator, interrupted_by_its_owner, observe_run, should_settle_mid_read
+        from elspeth.web.sessions.service import SessionServiceImpl
+
+        run = await self._session_service.get_run(run_id)
+        if run.status in SESSION_TERMINAL_RUN_STATUS_VALUES:
+            # Sessions already committed this run's outcome; recovery never
+            # settles it. Base's refusal handling applies.
+            return False
+        if run.cancel_requested_at is not None:
+            try:
+                await self._materialize_durable_cancellation(run, lease, effects_may_have_begun=True)
+            except NonResumableRunError as exc:
+                # A live competing seat, or a run that ended first: the next
+                # pass re-observes it. Same trace as the coordinator's deferral.
+                slog.warning(
+                    "run_recovery_settlement_deferred",
+                    run_id=str(run_id),
+                    settlement="user_cancel",
+                    exc_class=type(exc).__name__,
+                    refusal_cause=exc.cause.value,
+                    operator_action="none; the next recovery pass re-observes this run",
+                )
+                return True
+            return True
+        observation = await run_sync_in_worker(
+            observe_run,
+            self._settings.get_landscape_url(),
+            str(run_id),
+            create_tables=False,
+            passphrase=self._settings.landscape_passphrase,
+        )
+        if observation.status == RunStatus.INTERRUPTED:
+            # The main route's rule: an interrupted run settles only when its
+            # owner interrupted it mid-read. Otherwise (complete sources, or
+            # an operator's abandon) base's refusal handling applies.
+            if not should_settle_mid_read(observation) or not await run_sync_in_worker(
+                interrupted_by_its_owner,
+                self._settings.get_landscape_url(),
+                str(run_id),
+                create_tables=False,
+                passphrase=self._settings.landscape_passphrase,
+            ):
+                return False
+        elif observation.status != RunStatus.RUNNING:
+            # A run that already ended (FAILED by its owner, or a success) or
+            # has no Landscape record is not settled here: base's refusal
+            # handling applies. The main route reconciles the same FAILED
+            # state to ``failed``.
+            return False
+        settlement = select_recovery_settlement(
+            sources_complete=observation.sources_complete,
+            cause=cause,
+            user_intent=False,
+        )
+        if settlement is None:
+            return False
+        blob_service = self._blob_service
+        if blob_service is None:
+            raise AuditIntegrityError("Recovery settlement requires blob service")
+        coordinator = RunRecoveryCoordinator(
+            cast("SessionServiceImpl", self._session_service),
+            self,
+            cast(BlobServiceImpl, blob_service),
+            landscape_url=self._settings.get_landscape_url(),
+            create_tables=False,
+            landscape_passphrase=self._settings.landscape_passphrase,
+        )
+        await coordinator._settle_recovery(run, observation, lease, settlement)
+        return True
+
     async def recover_run(
         self,
         run: RunRecord,
         session_operation_lease: SessionOperationLease,
         *,
         resume_existing: bool,
+        settle_envelope_refusal: Callable[[ExecutionEnvelopeRefused], Coroutine[Any, Any, bool]] | None = None,
     ) -> bool:
-        """Rehydrate one admitted run and transfer its renewable web lease."""
+        """Rehydrate one admitted run and transfer its renewable web lease.
+
+        ``settle_envelope_refusal`` sees an envelope refusal at this method's
+        own restore sites, so it runs only after every check this method makes
+        before a restore. It returns whether it settled the run; when it did
+        not, the refusal is recorded as recovery-required.
+        """
         from elspeth.web.coordination.contracts import RecoveryRequiredReason, StartPermitState
 
         obligation = self._execution_obligation(session_operation_lease)
@@ -3172,7 +3278,7 @@ class ExecutionServiceImpl:
             raise AuditIntegrityError("Recovered execution lease belongs to another session")
         if run.cancel_requested_at is not None:
             try:
-                await self._materialize_durable_cancellation(run, session_operation_lease)
+                await self._materialize_durable_cancellation(run, session_operation_lease, effects_may_have_begun=True)
             except NonResumableRunError:
                 # A still-live Landscape seat is retryable; do not project it.
                 return False
@@ -3200,7 +3306,10 @@ class ExecutionServiceImpl:
                     session_operation_context=session_operation_lease.context,
                 )
             except ExecutionEnvelopeRefused as exc:
-                await self._record_recovery_refusal(run.id, session_operation_lease, exc)
+                # The callback's True also covers a settlement that deferred
+                # without writing; the coordinator names those cases.
+                if settle_envelope_refusal is None or not await settle_envelope_refusal(exc):
+                    await self._record_recovery_refusal(run.id, session_operation_lease, exc)
                 return False
             approval_inputs = await run_sync_in_worker(
                 self._approval_inputs_from_frozen,
@@ -3244,7 +3353,8 @@ class ExecutionServiceImpl:
                     session_operation_context=session_operation_lease.context,
                 )
             except ExecutionEnvelopeRefused as exc:
-                await self._record_recovery_refusal(run.id, session_operation_lease, exc)
+                if settle_envelope_refusal is None or not await settle_envelope_refusal(exc):
+                    await self._record_recovery_refusal(run.id, session_operation_lease, exc)
                 return False
         assert run.pipeline_yaml is not None
         shutdown_event = threading.Event()
@@ -3308,36 +3418,71 @@ class ExecutionServiceImpl:
                 lambda transaction: transaction.runs.complete_admission_refusal(run_id=run_id),
             )
 
-        def reconcile_landscape() -> None:
+        def reconcile_landscape() -> ResumeRefusalCause | None:
+            # A refused takeover or reconciliation seat is a race the next
+            # recovery pass re-observes, so its cause is returned, never raised:
+            # this runs as a lease-owned task, and the lease records a raised
+            # exception as a failed child at close even when the awaiter
+            # handles it. A returned exception instance is not a supported
+            # result.
             with open_landscape_db(self._settings) as db:
                 repositories = RecorderFactory(db)
                 existing = repositories.run_lifecycle.get_run(str(run_id))
                 if existing is None:
                     asyncio.run_coroutine_threadsafe(finish_cleanup(), loop).result()
-                    return
+                    return None
                 if existing is not None and existing.status is RunStatus.RUNNING:
-                    transition_token = repositories.run_coordination.acquire_run_leadership(
-                        run_id=str(run_id),
-                        worker_id=mint_worker_id(str(run_id)),
-                        window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
-                        entry_point="web-admission-refusal",
-                    )
                     try:
-                        lease.guard_external_effect()
-                        repositories.run_lifecycle.complete_run(RunStatus.FAILED, coordination_token=transition_token)
-                    finally:
-                        repositories.run_coordination.release_seat(token=transition_token)
-                    expected_status = RunStatus.FAILED
+                        transition_token = repositories.run_coordination.acquire_run_leadership(
+                            run_id=str(run_id),
+                            worker_id=mint_worker_id(str(run_id)),
+                            window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+                            entry_point="web-admission-refusal",
+                        )
+                        try:
+                            lease.guard_external_effect()
+                            repositories.run_lifecycle.complete_run(RunStatus.FAILED, coordination_token=transition_token)
+                        finally:
+                            repositories.run_coordination.release_seat(token=transition_token)
+                        expected_status = RunStatus.FAILED
+                    except NonResumableRunError as exc:
+                        if exc.cause is ResumeRefusalCause.LEADER_LIVE:
+                            # A live leader holds the seat: it owns the run now.
+                            return exc.cause
+                        # Only the takeover raises this cause: the run ended on
+                        # its own after the read above. It keeps its own
+                        # outcome, reconciled exactly as a run read as ended.
+                        if exc.cause is not ResumeRefusalCause.RUN_NOT_RUNNING:
+                            raise
+                        ended = repositories.run_lifecycle.get_run(str(run_id))
+                        if ended is None:
+                            raise AuditIntegrityError("Admission refusal lost its Landscape run record") from exc
+                        if ended.status is RunStatus.RUNNING:
+                            # A resume or prepared restart revived the run in
+                            # the gap. That is a race, not corruption.
+                            return exc.cause
+                        expected_status = ended.status
                 else:
                     expected_status = existing.status
                 if expected_status not in {RunStatus.FAILED, RunStatus.INTERRUPTED}:
                     raise AuditIntegrityError("Admission refusal conflicts with a successful Landscape result")
-                reconciliation_token = repositories.run_coordination.acquire_reconciliation_leadership(
-                    run_id=str(run_id),
-                    worker_id=mint_worker_id(str(run_id)),
-                    window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
-                    expected_status=expected_status,
-                )
+                try:
+                    reconciliation_token = repositories.run_coordination.acquire_reconciliation_leadership(
+                        run_id=str(run_id),
+                        worker_id=mint_worker_id(str(run_id)),
+                        window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+                        expected_status=expected_status,
+                    )
+                except NonResumableRunError as exc:
+                    # The status moved, the run was revived, or a live leader
+                    # holds the seat since the read above.
+                    if exc.cause in {
+                        ResumeRefusalCause.TERMINAL_STATUS_CHANGED,
+                        ResumeRefusalCause.RUN_NOT_FINALIZED,
+                        ResumeRefusalCause.LEADER_LIVE,
+                    }:
+                        return exc.cause
+                    raise
                 try:
                     with fenced_leader_transaction(
                         db.engine,
@@ -3352,13 +3497,38 @@ class ExecutionServiceImpl:
                         asyncio.run_coroutine_threadsafe(finish_cleanup(), loop).result()
                 finally:
                     repositories.run_coordination.release_seat(token=reconciliation_token)
+                return None
 
         # The lock owner must not occupy the shared pool used by the awaited
         # Sessions/blob operations. Keep the task alive until authority releases.
         task = lease.create_task(asyncio.to_thread(reconcile_landscape), name="admission-refusal-reconciliation")
-        await asyncio.shield(task)
+        deferred_cause = await asyncio.shield(task)
+        if deferred_cause is not None:
+            # Sessions are untouched, so the refused run stays a recovery
+            # candidate. A refusal at the reconciliation seat can follow a
+            # takeover that already recorded the Landscape run FAILED.
+            slog.warning(
+                "run_recovery_settlement_deferred",
+                run_id=str(run_id),
+                settlement="admission_refusal",
+                exc_class=NonResumableRunError.__name__,
+                refusal_cause=deferred_cause.value,
+                operator_action="none; the next recovery pass re-observes this run",
+            )
 
-    async def _materialize_durable_cancellation(self, run: RunRecord, lease: SessionOperationLease) -> None:
+    async def _materialize_durable_cancellation(
+        self, run: RunRecord, lease: SessionOperationLease, *, effects_may_have_begun: bool
+    ) -> None:
+        """Record a durable user cancel in Landscape.
+
+        ``effects_may_have_begun`` is False for the pipeline worker's callers
+        that cancel before this process starts the pipeline (a fresh start, or
+        ``resume_existing`` False). There an EXECUTING admission contradicts
+        the cancel's own record, so it fails closed before any takeover. Only
+        a caller that may meet a run whose effects began (recovery) takes the
+        ``web-durable-cancel`` seat, whose takeover refuses a run that is no
+        longer running; that caller retries on its next pass.
+        """
         from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
         from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository, RunStartAdmissionState
         from elspeth.web.coordination.contracts import StartPermitState
@@ -3379,6 +3549,11 @@ class ExecutionServiceImpl:
                 repositories = RecorderFactory(db)
                 admission = RunStartAdmissionRepository(db).observe(binding)
                 if admission is not None and admission.state is RunStartAdmissionState.EXECUTING:
+                    if not effects_may_have_begun:
+                        raise AuditIntegrityError(
+                            f"Run {run.id} was cancelled before this process started its pipeline, but its admission "
+                            "records that its effects already began"
+                        )
                     token = repositories.run_coordination.acquire_run_leadership(
                         run_id=str(run.id),
                         worker_id=mint_worker_id(str(run.id)),
@@ -3593,6 +3768,7 @@ class ExecutionServiceImpl:
             finished_at=run.finished_at,
             accounting=accounting,
             error=run.error,
+            settlement=stored_recovery_settlement(status=run.status, cancellation_source=run.cancellation_source),
             landscape_run_id=run.landscape_run_id,
             cancel_requested=cancel_requested,
         )
@@ -3740,6 +3916,38 @@ class ExecutionServiceImpl:
             )
         return merge_completion_gates(result, completion_gates, state)
 
+    async def validate_state_with_known_costs(
+        self,
+        state: CompositionState,
+        *,
+        session_operation_context: SessionOperationContext,
+        user_id: str | None = None,
+        session_id: UUID | None = None,
+        completion_gates: CompletionGateFacts | None = None,
+    ) -> tuple[ValidationResult, KnownCostsReport]:
+        """Route-only validation; bypass the shared advisory result memo.
+
+        The memo stores only the base result. Recomputing here ties plugin facts
+        to this exact state and leaves all other validate_state callers alone.
+        """
+        plugin_snapshot = self._plugin_snapshot_for_user(user_id, operation="validation")
+        reports: list[KnownCostsReport] = []
+
+        def _preflight() -> ValidationResult:
+            return self._authoritative_state_preflight_sync(
+                state,
+                plugin_snapshot=plugin_snapshot,
+                user_id=user_id,
+                session_id=session_id,
+                session_operation_context=session_operation_context,
+                known_costs_sink=reports,
+            )
+
+        result = await run_sync_in_worker(_preflight)
+        if len(reports) != 1:
+            raise KnownCostsRouteInvariantError(report_count=len(reports))
+        return merge_completion_gates(result, completion_gates, state), reports[0]
+
     async def _blob_reads_still_current(
         self,
         blob_reads: BlobReads,
@@ -3883,7 +4091,9 @@ class ExecutionServiceImpl:
             if durable_admission and restored_envelope is None:
                 admitted_run = self._call_async(self._session_service.get_run(run_uuid))
                 if admitted_run.cancel_requested_at is not None:
-                    self._call_async(self._materialize_durable_cancellation(admitted_run, session_operation_lease))
+                    self._call_async(
+                        self._materialize_durable_cancellation(admitted_run, session_operation_lease, effects_may_have_begun=False)
+                    )
                     return None
             if durable_admission:
                 from elspeth.web.coordination.contracts import StartPermitState
@@ -3948,7 +4158,9 @@ class ExecutionServiceImpl:
                 if latest_run.cancel_requested_at is not None:
                     shutdown_event.set()
                 if shutdown_event.is_set() and not resume_existing:
-                    self._call_async(self._materialize_durable_cancellation(latest_run, session_operation_lease))
+                    self._call_async(
+                        self._materialize_durable_cancellation(latest_run, session_operation_lease, effects_may_have_begun=False)
+                    )
                     return None
             if not durable_admission:
                 admission_decision = self._call_async(
@@ -5018,6 +5230,29 @@ class ExecutionServiceImpl:
             return None
 
         except (NonResumableRunError, _RunRecoveryRequired) as exc:
+            if isinstance(exc, NonResumableRunError) and exc.cause is ResumeRefusalCause.RUN_NOT_RUNNING:
+                # A takeover was refused because another process revived the
+                # run first. That process settles it; recording recovery-required
+                # here would claim a compatibility mismatch that never happened.
+                slog.warning(
+                    "run_worker_takeover_deferred",
+                    run_id=run_id,
+                    exc_class=type(exc).__name__,
+                    refusal_cause=exc.cause.value,
+                    operator_action="none; the reviving process or the next recovery pass settles this run",
+                )
+                return None
+            if isinstance(exc, NonResumableRunError) and resume_existing:
+                # The hook runs inside this handler, so the sibling handlers
+                # above do not see what it raises. An envelope refusal from its
+                # cancel arm is recorded exactly as the handler above does.
+                try:
+                    settled = self._call_async(self._settle_engine_recovery_refusal(run_uuid, session_operation_lease, exc.cause))
+                except ExecutionEnvelopeRefused as refused:
+                    self._call_async(self._record_recovery_refusal(run_uuid, session_operation_lease, refused))
+                    return None
+                if settled:
+                    return None
             refusal_reason = exc.reason if isinstance(exc, _RunRecoveryRequired) else RecoveryRequiredReason.COMPATIBILITY_MISMATCH
             if landscape_db is not None:
                 repositories = RecorderFactory(landscape_db)
@@ -5393,7 +5628,7 @@ class ExecutionServiceImpl:
                     run_sync_in_worker(
                         self._session_service.session_operation_authority.mutate,
                         session_operation_context,
-                        lambda tx: tx.runs.mark_recovery_outputs_finalized(run_id=run_uuid),
+                        lambda tx: tx.runs.mark_recovery_outputs_finalized(run_id=run_uuid, finalize_failure=None),
                     )
                 )
         return None

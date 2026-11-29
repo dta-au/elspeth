@@ -21,6 +21,8 @@ dependencies = [
     # CLI and TUI
     "typer>=0.25,<1",  # Stable CLI framework
     "textual>=7.5,<8",  # TUI framework with breaking changes in major versions
+    "click>=8.2.1,<9",  # imported directly by cli.py (replay/verify, ParameterSource); newer typer no longer pulls it
+    "rich>=14.2,<15",  # imported directly by cli.py for console panels
 
     # Configuration
     "dynaconf>=3.2.13,<4",  # Configuration management
@@ -90,6 +92,7 @@ dependencies = [
     "fsspec>=2026.6.0",  # floor for the tokenizers -> huggingface-hub chain (litellm extras): fixes CVE-2026-104851 template execution
     "html2text>=2024.2.26",  # backs web_scrape + web_scrape_extraction transforms
     "beautifulsoup4>=4.14,<5",  # paired with html2text in web_scrape
+    "soupsieve>=2.5,<5",  # imported directly to validate CSS selectors in web_scrape extraction and pagination
     "pypdfium2>=5.13,<6",  # backs the pdf_rasterize transform (imported only inside its worker subprocess)
 ]
 
@@ -174,6 +177,7 @@ security = [
 webui = [
     # Web UX -- LLM Composer MVP
     "fastapi>=0.136,<1",
+    "starlette>=1,<2",  # imported directly by the web app, middleware and session routes; fastapi alone allows <1
     "uvicorn[standard]>=0.46,<1",
     "PyJWT[crypto]>=2.15,<3",
     "python-multipart>=0.0.27",

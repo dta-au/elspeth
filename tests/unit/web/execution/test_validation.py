@@ -6959,3 +6959,92 @@ class TestValidatePipelineRemovedChromaPlugins:
         assert result.is_valid is False
         messages = [error.message for error in result.errors]
         assert any(plugin in message for message in messages), messages
+
+
+class TestWebScrapeUnsupportedSelectorValidation:
+    """#88: a CSS selector soupsieve parses but cannot match is a validation error, not a crash.
+
+    Runs the real composer YAML generator, settings load and plugin
+    instantiation under a web principal; before the fix, soupsieve's
+    NotImplementedError escaped validate_pipeline (the route then answers 500).
+    """
+
+    @staticmethod
+    def _state(tmp_path: Path, next_link_selector: str) -> CompositionState:
+        # Source paths must resolve under data_dir/blobs/<session> to pass path_allowlist.
+        blobs_dir = tmp_path / "blobs" / "test-session"
+        blobs_dir.mkdir(parents=True)
+        text_path = blobs_dir / "urls.txt"
+        text_path.write_text("https://example.com/\n", encoding="utf-8")
+        return CompositionState(
+            source=SourceSpec(
+                plugin="text",
+                on_success="scrape_in",
+                options={"path": str(text_path), "column": "url", "schema": {"mode": "observed"}},
+                on_validation_failure="discard",
+            ),
+            nodes=(
+                NodeSpec(
+                    id="scrape",
+                    node_type="transform",
+                    plugin="web_scrape",
+                    input="scrape_in",
+                    on_success="main",
+                    on_error="discard",
+                    options={
+                        "schema": {"mode": "observed"},
+                        "url_field": "url",
+                        "content_field": "content",
+                        "fingerprint_field": "fingerprint",
+                        "format": "text",
+                        "pagination": {"mode": "next_link_css", "next_link_selector": next_link_selector},
+                        "http": {
+                            "abuse_contact": "ops@somecompany.gov.au",
+                            "scraping_reason": "User-authorised public web fetch",
+                            "allowed_origins": ["https://example.com"],
+                        },
+                    },
+                    condition=None,
+                    routes=None,
+                    fork_to=None,
+                    branches=None,
+                    policy=None,
+                    merge=None,
+                ),
+            ),
+            edges=(),
+            outputs=(
+                OutputSpec(
+                    name="main",
+                    plugin="json",
+                    options={"path": "outputs/out.json", "schema": {"mode": "observed"}},
+                    on_write_failure="discard",
+                ),
+            ),
+            metadata=PipelineMetadata(),
+            version=1,
+        )
+
+    @staticmethod
+    def _validate(state: CompositionState, tmp_path: Path) -> ValidationResult:
+        from types import SimpleNamespace
+
+        from elspeth.web.composer import yaml_generator as composer_yaml_generator
+
+        return validate_pipeline_for_web_principal(state, SimpleNamespace(data_dir=tmp_path), composer_yaml_generator)
+
+    def test_supported_selector_reaches_plugin_instantiation(self, tmp_path: Path) -> None:
+        """Control: the same pipeline with a supported selector instantiates its plugins."""
+        result = self._validate(self._state(tmp_path, "a.next"), tmp_path)
+
+        assert _check(result, "plugin_instantiation").passed is True, _check(result, "plugin_instantiation").detail
+
+    @pytest.mark.parametrize("selector", ["a::before", "@page"])
+    def test_unsupported_selector_is_a_plugin_instantiation_error(self, tmp_path: Path, selector: str) -> None:
+        result = self._validate(self._state(tmp_path, selector), tmp_path)
+
+        assert result.is_valid is False
+        assert _check(result, "plugin_instantiation").passed is False
+        assert any("next_link_selector is an unsupported CSS selector" in error.message for error in result.errors), [
+            error.message for error in result.errors
+        ]

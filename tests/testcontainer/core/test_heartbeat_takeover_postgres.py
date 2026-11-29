@@ -56,7 +56,7 @@ def test_heartbeat_and_takeover_serialize_without_either_deadlock_victim(postgre
     repo = RunCoordinationRepository(db.engine)
     run_id = f"heartbeat-lock-order-{first_waiter}"
     _seed_run(db, run_id=run_id, now=datetime.now(UTC))
-    token = register_run_leader(repo, run_id=run_id, worker_id=mint_worker_id(run_id), window_seconds=80)
+    token = register_run_leader(repo, run_id=run_id, worker_id=mint_worker_id(run_id), window_seconds=80, entry_point="resume")
     expire_leader_seat(db, run_id)
     gates = {name: threading.Event() for name in ("heartbeat", "takeover")}
     release = {name: threading.Event() for name in gates}
@@ -100,7 +100,10 @@ def test_heartbeat_and_takeover_serialize_without_either_deadlock_victim(postgre
     takeover = threading.Thread(
         name="takeover",
         target=invoke,
-        args=("takeover", lambda: repo.acquire_run_leadership(run_id=run_id, worker_id=mint_worker_id(run_id), window_seconds=80)),
+        args=(
+            "takeover",
+            lambda: repo.acquire_run_leadership(run_id=run_id, worker_id=mint_worker_id(run_id), window_seconds=80, entry_point="resume"),
+        ),
     )
     event.listen(db.engine, "before_cursor_execute", before_sql)
     event.listen(db.engine, "after_cursor_execute", after_sql)
@@ -156,7 +159,7 @@ def test_postgresql_blocked_heartbeat_returns_and_stop_completes(postgres_url: s
     repo = RunCoordinationRepository(db.engine)
     run_id = f"heartbeat-bounded-stop-{driver}"
     _seed_run(db, run_id=run_id, now=datetime.now(UTC))
-    token = register_run_leader(repo, run_id=run_id, worker_id=mint_worker_id(run_id), window_seconds=80)
+    token = register_run_leader(repo, run_id=run_id, worker_id=mint_worker_id(run_id), window_seconds=80, entry_point="resume")
     beat_pid: list[int] = []
 
     def capture_pid(conn: Any, _cursor: Any, statement: str, _params: Any, _context: Any, _many: bool) -> None:
@@ -223,7 +226,7 @@ def test_takeover_wins_before_old_heartbeat_and_refuses_the_evicted_member(postg
     repo = RunCoordinationRepository(db.engine)
     run_id = "takeover-before-heartbeat"
     _seed_run(db, run_id=run_id, now=datetime.now(UTC))
-    token = register_run_leader(repo, run_id=run_id, worker_id=mint_worker_id(run_id), window_seconds=80)
+    token = register_run_leader(repo, run_id=run_id, worker_id=mint_worker_id(run_id), window_seconds=80, entry_point="resume")
     expire_leader_seat(db, run_id)
     locked = threading.Event()
     release = threading.Event()
@@ -249,7 +252,10 @@ def test_takeover_wins_before_old_heartbeat_and_refuses_the_evicted_member(postg
     takeover = threading.Thread(
         name="takeover-first",
         target=invoke,
-        args=("takeover", lambda: repo.acquire_run_leadership(run_id=run_id, worker_id=mint_worker_id(run_id), window_seconds=80)),
+        args=(
+            "takeover",
+            lambda: repo.acquire_run_leadership(run_id=run_id, worker_id=mint_worker_id(run_id), window_seconds=80, entry_point="resume"),
+        ),
     )
     beat = threading.Thread(
         name="heartbeat-second",

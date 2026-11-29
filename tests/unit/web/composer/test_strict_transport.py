@@ -44,6 +44,7 @@ from elspeth.web.composer.strict_transport import (
     dialect_for,
     resolve_strict_transport,
 )
+from tests.helpers.litellm_sign_in import SIGN_IN_PROVIDERS, install_sign_in_spy
 from tests.helpers.tree_gate import iter_gate_sources
 from tests.unit.web.test_config import _REQUIRED_WEB_ENV, _settings
 
@@ -165,6 +166,13 @@ def _ids(case: _Case) -> str:
 @pytest.mark.parametrize("case", _CASES, ids=_ids)
 def test_routing_provider_matches_the_measured_litellm_literal(case: _Case) -> None:
     assert _routing_provider(case.model, case.api_base) == case.litellm_provider
+
+
+@pytest.mark.parametrize("sign_in", SIGN_IN_PROVIDERS)
+def test_a_sign_in_model_is_never_resolved_for_routing(sign_in: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    reached = install_sign_in_spy(monkeypatch)
+    assert _routing_provider(f"{sign_in}/gpt-5", None) is None
+    assert reached == []
 
 
 def test_the_pinned_azure_default_api_version_is_litellms() -> None:

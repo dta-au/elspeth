@@ -37,7 +37,10 @@ def test_reconciliation_seat_preserves_terminal_status_and_records_purpose(statu
         if status is not RunStatus.COMPLETED:
             with pytest.raises(NonResumableRunError):
                 factory.run_coordination.acquire_run_leadership(
-                    run_id="reconcile", worker_id=mint_worker_id("reconcile"), window_seconds=30
+                    run_id="reconcile",
+                    worker_id=mint_worker_id("reconcile"),
+                    window_seconds=30,
+                    entry_point="resume",
                 )
         factory.run_coordination.release_seat(token=reconciler)
 

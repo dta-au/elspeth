@@ -125,12 +125,14 @@ export function ProgressView() {
   const { progress, wsDisconnected, activeRunId } = useWebSocket();
   const wsStreamEnded = useExecutionStore((s) => s.wsStreamEnded);
   const cancel = useExecutionStore((s) => s.cancel);
+  const runs = useExecutionStore((s) => s.runs);
   const [showCancelConfirm, setShowCancelConfirm] = useState(false);
   const showAdvanced = useShowAdvanced();
   const compositionState = useSessionStore((s) => s.compositionState);
   const phraseFor = useMemo(() => makePhraseFor(compositionState), [compositionState]);
 
   if (!progress || !activeRunId) return null;
+  const settledRun = runs.find((run) => run.id === activeRunId);
 
   // Phase 2.2 (elspeth-0de989c56d): the operator-completion subset
   // (completed / completed_with_failures / empty) is also terminal — the
@@ -144,7 +146,10 @@ export function ProgressView() {
     progress.status === "failed";
   const cancelRequested = progress.cancel_requested === true && !isTerminal;
   const isPending = progress.status === "pending";
-  const statusAnnouncement = buildStatusAnnouncement(progress, cancelRequested);
+  const settlementMessage = progress.status === "cancelled" && settledRun?.settlement != null
+    ? settledRun.error
+    : null;
+  const statusAnnouncement = settlementMessage ?? buildStatusAnnouncement(progress, cancelRequested);
   const displayStatus = cancelRequested ? ("cancelling" as const) : progress.status;
   const progressBarLabel = isPending ? "Pipeline execution queued" : "Pipeline execution in progress";
 
@@ -325,7 +330,7 @@ export function ProgressView() {
           the polite live region at the top of the container. */}
       {progress.status === "cancelled" && (
         <div className="progress-cancelled-msg">
-          Pipeline execution was cancelled.
+          {settlementMessage ?? "Pipeline execution was cancelled."}
         </div>
       )}
 

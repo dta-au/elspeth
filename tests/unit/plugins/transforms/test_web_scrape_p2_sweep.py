@@ -212,3 +212,57 @@ def test_invalid_next_link_selector_is_a_plugin_config_error() -> None:
         raised = exc
 
     assert isinstance(raised, PluginConfigError), f"expected PluginConfigError, got {raised!r}"
+
+
+# --- #88: a selector soupsieve parses but cannot match is a config validation error ---
+# soupsieve raises NotImplementedError (not SelectorSyntaxError) for pseudo-elements
+# and at-rules; uncaught, it escaped config validation instead of refusing the config.
+
+_UNSUPPORTED_SELECTORS = ("p::before", "@page")
+
+
+def _scrape_options(**overrides: object) -> dict[str, object]:
+    options: dict[str, object] = {
+        "schema": {"mode": "observed"},
+        "url_field": "url",
+        "content_field": "content",
+        "fingerprint_field": "fingerprint",
+        "http": {
+            "abuse_contact": "test@example.com",
+            "scraping_reason": "Unsupported selector regression",
+            "allowed_origins": ["https://example.com"],
+        },
+    }
+    options.update(overrides)
+    return options
+
+
+@pytest.mark.parametrize("selector", _UNSUPPORTED_SELECTORS)
+@pytest.mark.parametrize(
+    ("position", "message"),
+    [
+        ("pagination", "next_link_selector is an unsupported CSS selector"),
+        ("records", "unsupported CSS selector"),
+        ("record_column", "unsupported CSS selector"),
+    ],
+)
+def test_unsupported_selector_is_a_plugin_config_error(position: str, message: str, selector: str) -> None:
+    if position == "pagination":
+        options = _scrape_options(format="text", pagination={"mode": "next_link_css", "next_link_selector": selector})
+    else:
+        column: dict[str, object] = {"field": "name"}
+        records_selector = "main li"
+        if position == "records":
+            records_selector = selector
+        else:
+            column["selector"] = selector
+        options = _scrape_options(format="text", records={"field": "candidates", "selector": records_selector, "columns": [column]})
+
+    raised: Exception | None = None
+    try:
+        WebScrapeConfig.from_dict(options, plugin_name="web_scrape")
+    except Exception as exc:
+        raised = exc
+
+    assert isinstance(raised, PluginConfigError), f"expected PluginConfigError, got {raised!r}"
+    assert message in str(raised)

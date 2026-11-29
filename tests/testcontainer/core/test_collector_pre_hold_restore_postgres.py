@@ -284,7 +284,9 @@ def exercise_pre_hold_reset_is_fenced_and_readopts_once(db: LandscapeDB, payload
 
     def depose_the_restorer() -> None:
         expire_leader_seat(db, RUN_ID)
-        RunCoordinationRepository(db.engine).acquire_run_leadership(run_id=RUN_ID, worker_id=_INTERLOPER, window_seconds=300)
+        RunCoordinationRepository(db.engine).acquire_run_leadership(
+            run_id=RUN_ID, worker_id=_INTERLOPER, window_seconds=300, entry_point="resume"
+        )
 
     resets = _record_resets(monkeypatch, before_first=depose_the_restorer)
 

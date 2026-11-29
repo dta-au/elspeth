@@ -75,7 +75,10 @@ def test_checkpoint_advanced_before_cas_is_restored_under_new_authority(tmp_path
 
     def advance_then_acquire(snapshot):
         previous = _coord(crashed).acquire_run_leadership(
-            run_id=crashed.run_id, worker_id="advancing-owner", window_seconds=_DEFAULT_LEASE_SECONDS
+            run_id=crashed.run_id,
+            worker_id="advancing-owner",
+            window_seconds=_DEFAULT_LEASE_SECONDS,
+            entry_point="resume",
         )
         manager.create_checkpoint(
             draft=CheckpointDraft(

@@ -111,13 +111,18 @@ function toneClassName(status: RunStatus): string {
 
 export function RunOutcomeNotice(): JSX.Element {
   const lastRunOutcome = useExecutionStore((s) => s.lastRunOutcome);
+  const runs = useExecutionStore((s) => s.runs);
   const acknowledgeRunOutcome = useExecutionStore(
     (s) => s.acknowledgeRunOutcome,
   );
   const bannerRef = useRef<HTMLDivElement | null>(null);
 
-  const message =
-    lastRunOutcome === null ? null : outcomeMessage(lastRunOutcome.status);
+  const settledRun = runs.find((run) => run.id === lastRunOutcome?.runId);
+  const message = lastRunOutcome === null
+    ? null
+    : lastRunOutcome.status === "cancelled" && settledRun?.settlement != null && settledRun.error
+      ? settledRun.error
+      : outcomeMessage(lastRunOutcome.status);
 
   // Acknowledging unmounts the visual banner. If focus is inside it at that
   // moment (keyboard Dismiss / View run), the browser would reset focus

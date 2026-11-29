@@ -206,13 +206,31 @@ def test_a_lost_worker_leaves_the_consumer_as_the_retryable_error_then_the_retry
 # --- a run retries the row on a new worker; only spent retries route it ------
 
 
-def _rag_run(tmp_path: Path, *, max_attempts: int) -> tuple[LandscapeDB, Any, Path, Path]:
-    """One row through a real ``rag_retrieval`` node (Chroma, ephemeral) under ``elspeth run``'s engine."""
-    chromadb = pytest.importorskip("chromadb")
-    collection = f"worker-loss-{tmp_path.name}"
-    chromadb.Client().get_or_create_collection(name=collection, metadata={"hnsw:space": "cosine"}).add(
-        documents=["Refunds are processed within 30 days of purchase."], ids=["policy-1"]
-    )
+class _OneChunkSearcher:
+    """An index backend that finds one chunk for every query (no network)."""
+
+    def __init__(self) -> None:
+        self.last_skipped_count = 0
+        self.last_skipped_reasons: list[dict[str, Any]] = []
+
+    def search(self, query: str, top_k: int, min_score: float, **audit: Any) -> list[RetrievalChunk]:
+        del query, top_k, min_score, audit
+        return [RetrievalChunk(content="Refunds are processed within 30 days of purchase.", score=0.9, source_id="policy-1", metadata={})]
+
+    def close(self) -> None:
+        return None
+
+
+def _rag_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, max_attempts: int) -> tuple[LandscapeDB, Any, Path, Path]:
+    """One row through a real ``azure_ai_search`` node under ``elspeth run``'s engine.
+
+    Only the index is replaced: the search backend finds one chunk, and the
+    index count probe (``runtime_preflight``, covered in
+    ``tests/unit/plugins/transforms/azure/test_ai_search.py``) is skipped. The
+    query template renders on the template worker as in a run.
+    """
+    monkeypatch.setattr(AzureAISearchTransform, "_build_searcher", lambda self, ctx: _OneChunkSearcher())
+    monkeypatch.setattr(AzureAISearchTransform, "runtime_preflight", lambda self, ctx: None)
     input_path = tmp_path / "input.jsonl"
     input_path.write_text(json.dumps({"id": 1, "q": "refund policy"}) + "\n")
     output_path = tmp_path / "output.jsonl"
@@ -232,19 +250,17 @@ sources:
         fields: ["id: int", "q: str"]
 transforms:
   - name: rag_0
-    plugin: rag_retrieval
+    plugin: azure_ai_search
     input: source_out
     on_success: output
     on_error: quarantine
     options:
       query_field: q
-      query_template: "Policy: {{{{ row.q }}}}"
+      query_template: "Policy: {{{{ query }}}}"
       output_prefix: kb
-      provider: chroma
-      provider_config:
-        collection: {collection}
-        mode: ephemeral
-        distance_function: cosine
+      endpoint: https://worker-loss.search.windows.net
+      index: policies
+      api_key: test-key
       top_k: 1
       min_score: 0.0
       on_no_results: continue
@@ -299,7 +315,7 @@ retry:
 def _rag_attempts(db: LandscapeDB, run_id: str) -> list[tuple[int, str, dict[str, Any] | None]]:
     with db.connection() as conn:
         node_id = conn.execute(
-            select(nodes_table.c.node_id).where(nodes_table.c.run_id == run_id).where(nodes_table.c.plugin_name == "rag_retrieval")
+            select(nodes_table.c.node_id).where(nodes_table.c.run_id == run_id).where(nodes_table.c.plugin_name == "azure_ai_search")
         ).scalar_one()
         states = conn.execute(
             select(node_states_table.c.attempt, node_states_table.c.status, node_states_table.c.error_json)
@@ -333,8 +349,8 @@ _LOST_ATTEMPT = {"exception": _LOST_TEXT, "type": "TemplateWorkerLostError"}
 
 @pytest.mark.timeout(120)
 @pytest.mark.usefixtures("first_worker_lost")
-def test_a_run_retries_a_row_whose_render_worker_was_lost_and_never_routes_it(tmp_path: Path) -> None:
-    db, result, output_path, quarantine_path = _rag_run(tmp_path, max_attempts=3)
+def test_a_run_retries_a_row_whose_render_worker_was_lost_and_never_routes_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db, result, output_path, quarantine_path = _rag_run(tmp_path, monkeypatch, max_attempts=3)
 
     assert result.status == RunStatus.COMPLETED
     assert (result.rows_processed, result.rows_succeeded, result.rows_quarantined) == (1, 1, 0)
@@ -347,8 +363,8 @@ def test_a_run_retries_a_row_whose_render_worker_was_lost_and_never_routes_it(tm
 
 @pytest.mark.timeout(120)
 @pytest.mark.usefixtures("every_worker_lost")
-def test_a_row_goes_to_on_error_only_when_its_retries_are_spent(tmp_path: Path) -> None:
-    db, result, _output_path, quarantine_path = _rag_run(tmp_path, max_attempts=2)
+def test_a_row_goes_to_on_error_only_when_its_retries_are_spent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db, result, _output_path, quarantine_path = _rag_run(tmp_path, monkeypatch, max_attempts=2)
 
     assert _rag_attempts(db, result.run_id) == [(0, "failed", _LOST_ATTEMPT), (1, "failed", _LOST_ATTEMPT)]
     assert _outcomes(db, result.run_id) == [("failure", "quarantine")]

@@ -400,6 +400,9 @@ export function RunsHistoryDrawer({ onClose, runsOverride }: RunsHistoryDrawerPr
                   <StatusBadge status={run.status}>
                     {run.status.replace(/_/g, " ")}
                   </StatusBadge>
+                  {run.status === "cancelled" && run.settlement != null && run.error && (
+                    <span className="runs-history-settlement">{run.error}</span>
+                  )}
                   {/* Explicit per-run audit-integrity failure
                       (elspeth-d5578ccd98): the backend ships this marker
                       INSTEAD of accounting when the run's recorded token
@@ -464,6 +467,7 @@ export function RunsHistoryDrawer({ onClose, runsOverride }: RunsHistoryDrawerPr
                         isEvaluating={diagnosticsEvaluatingByRunId[run.id] ?? false}
                         isLoading={diagnosticsLoadingByRunId[run.id] ?? false}
                         runError={run.error ?? null}
+                        settlement={run.settlement ?? null}
                         workingView={diagnosticsWorkingViewByRunId[run.id] ?? null}
                         onExplain={() => void evaluateRunDiagnostics(run.id)}
                         onRefresh={() => void loadRunDiagnostics(run.id)}
@@ -507,6 +511,7 @@ interface RunDiagnosticsPanelProps {
   isEvaluating: boolean;
   isLoading: boolean;
   runError: string | null;
+  settlement: "stopped_by_system" | null;
   workingView: RunDiagnosticsWorkingView | null;
   onExplain: () => void;
   onRefresh: () => void;
@@ -519,6 +524,7 @@ function RunDiagnosticsPanel({
   isEvaluating,
   isLoading,
   runError,
+  settlement,
   workingView,
   onExplain,
   onRefresh,
@@ -563,7 +569,7 @@ function RunDiagnosticsPanel({
         </div>
       )}
 
-      {showAdvanced && runError !== null && runError.trim().length > 0 && !diagnostics?.failure_detail && (
+      {showAdvanced && settlement === null && runError !== null && runError.trim().length > 0 && !diagnostics?.failure_detail && (
         <div role="alert" data-testid="run-stored-failure-detail" className="run-failure-detail">
           <div>Stored failure cause</div>
           <pre>{runError}</pre>

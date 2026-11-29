@@ -8299,6 +8299,7 @@ def test_divergent_sessions_and_landscape_clocks_never_cross_production_fence(
                 run_id=run_id,
                 worker_id="takeover-candidate",
                 window_seconds=80.0,
+                entry_point="resume",
             )
         except NonResumableRunError:
             pass

@@ -98,7 +98,10 @@ def test_admission_waiting_for_seat_reads_committed_run_status(
             try:
                 if transition == "resume-before-export":
                     outcomes["resume"] = RunCoordinationRepository(resume_db.engine).acquire_run_leadership(
-                        run_id=run_id, worker_id=resume_id, window_seconds=30
+                        run_id=run_id,
+                        worker_id=resume_id,
+                        window_seconds=30,
+                        entry_point="resume",
                     )
                 else:
                     outcomes["resume"] = RecorderFactory(resume_db).run_lifecycle.complete_run(
@@ -113,7 +116,9 @@ def test_admission_waiting_for_seat_reads_committed_run_status(
                 if transition == "resume-before-export":
                     outcomes["export"] = contender.acquire_export_leadership(run_id=run_id, worker_id=export_id, window_seconds=30)
                 else:
-                    outcomes["export"] = contender.acquire_run_leadership(run_id=run_id, worker_id=export_id, window_seconds=30)
+                    outcomes["export"] = contender.acquire_run_leadership(
+                        run_id=run_id, worker_id=export_id, window_seconds=30, entry_point="resume"
+                    )
             except BaseException as exc:
                 outcomes["export"] = exc
 

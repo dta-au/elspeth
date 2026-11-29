@@ -62,7 +62,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import Enum
-from typing import Literal, TypeIs
+from typing import Literal, TypeIs, get_args
 
 from sqlalchemy import insert, select, update
 from sqlalchemy.engine import Connection
@@ -177,6 +177,29 @@ _IMMUTABLE_SUCCESS_RUN_STATUSES = (
 )
 # Every terminal status: the only runs whose seat an audit-export re-drive may take (ADR-048 §4).
 _EXPORT_SEAT_RUN_STATUSES = (*_TAKEOVER_FLIPPABLE_RUN_STATUSES, *_IMMUTABLE_SUCCESS_RUN_STATUSES)
+
+# The entry points under which a worker takes a run's seat by takeover. Each is
+# recorded verbatim in the coordination event log, so the set is closed: an
+# unknown label is refused before the takeover transaction reads anything.
+TakeoverEntryPoint = Literal[
+    "resume",
+    "prepared-restart",
+    "abandon",
+    "web-durable-cancel",
+    "cancel-prepared",
+    "orphan-finalize",
+    "web-admission-refusal",
+]
+_TAKEOVER_ENTRY_POINTS: frozenset[str] = frozenset(get_args(TakeoverEntryPoint))
+
+# Only these take over a run that has ended, in order to run it again. Every
+# other takeover exists to finalize a run that is still RUNNING, and its
+# caller's status read is advisory: a leader whose seat lapsed may record its
+# own outcome (a genuine failure, or a success) and release the seat before
+# the takeover transaction. Flipping that outcome back to RUNNING would let the
+# caller overwrite it. So those takeovers refuse any status other than RUNNING
+# with zero mutation, and each caller keeps the run's own outcome.
+_REVIVING_ENTRY_POINTS: frozenset[TakeoverEntryPoint] = frozenset({"resume", "prepared-restart"})
 
 
 def _utc(value: datetime) -> datetime:
@@ -1008,16 +1031,25 @@ class RunCoordinationRepository:
         run_id: str,
         worker_id: str,
         window_seconds: float,
-        entry_point: str = "resume",
+        entry_point: TakeoverEntryPoint,
     ) -> CoordinationToken:
-        """The §B.4 seat-takeover CAS — resume()'s first durable act (TOCTOU closure).
+        """The §B.4 seat-takeover CAS — the first durable act of every takeover (TOCTOU closure).
+
+        ``entry_point`` is required and must be one of ``TakeoverEntryPoint``;
+        any other label is refused with ``AuditIntegrityError`` before the
+        transaction opens. Only ``resume`` and ``prepared-restart`` revive an
+        ended run; every other takeover finalizes a run that is still RUNNING
+        and is refused on any other status (step 1).
 
         One ``BEGIN IMMEDIATE`` transaction:
 
-        1. read the incumbent seat (``:prior``, may be vacant) and refuse a
-           terminally-successful run with ``AuditIntegrityError`` (the
-           immutable-success durable backstop — formerly update_run_status's
-           conditional UPDATE, subsumed by this verb);
+        1. read the incumbent seat (``:prior``, may be vacant) and the run's
+           status. A non-reviving takeover of a run that is not RUNNING is
+           refused with ``NonResumableRunError(RUN_NOT_RUNNING)`` and zero
+           mutation. A reviving takeover of a terminally-successful run is
+           refused with ``AuditIntegrityError`` (the immutable-success durable
+           backstop — formerly update_run_status's conditional UPDATE,
+           subsumed by this verb);
         2. seat CAS — bump ``leader_epoch``, claim the seat — admissible only
            when the seat is vacant or expired; rowcount 0 ⇒ ROLLBACK with zero
            mutation and ``NonResumableRunError("run leadership is held by
@@ -1039,6 +1071,10 @@ class RunCoordinationRepository:
         forensics (pids read on a plain read connection — WAL readers don't
         block on the writer).
         """
+        # Before BEGIN: under write contention a bad label must still be
+        # reported as itself, not as WriteLockHeldError.
+        if entry_point not in _TAKEOVER_ENTRY_POINTS:
+            raise AuditIntegrityError(f"Unknown run-leadership takeover entry point {entry_point!r}")
         try:
             with begin_write(self._engine) as conn:
                 token = self._acquire_run_leadership_on(
@@ -1062,7 +1098,7 @@ class RunCoordinationRepository:
         run_id: str,
         worker_id: str,
         window_seconds: float,
-        entry_point: str,
+        entry_point: TakeoverEntryPoint,
     ) -> CoordinationToken:
         # Acquire the seat before sampling its expiry decision. A transaction
         # start timestamp would retain the entire lock wait (ADR-047).
@@ -1096,6 +1132,16 @@ class RunCoordinationRepository:
         # the arbiter transaction, with zero mutation — a vacant seat on a
         # terminally-successful run is NOT an admissible takeover target.
         run_status = conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == run_id)).scalar_one_or_none()
+        if entry_point not in _REVIVING_ENTRY_POINTS and run_status != RunStatus.RUNNING.value:
+            # Refused here, in the arbiter transaction and under the seat
+            # lock, with zero mutation (see _REVIVING_ENTRY_POINTS).
+            from elspeth.core.checkpoint.recovery import NonResumableRunError
+
+            raise NonResumableRunError(
+                run_id,
+                f"run is no longer running (status {run_status!r})",
+                cause=ResumeRefusalCause.RUN_NOT_RUNNING,
+            )
         if run_status in _IMMUTABLE_SUCCESS_RUN_STATUSES:
             status_enum = RunStatus(run_status)
             raise AuditIntegrityError(

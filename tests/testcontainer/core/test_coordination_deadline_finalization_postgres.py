@@ -142,7 +142,9 @@ def test_coordination_deadline_pair_is_fresh_after_seat_lock_wait(db: LandscapeD
         result = _behind_seat_lock(
             db,
             leader,
-            lambda: repo.acquire_run_leadership(run_id=run.run_id, worker_id=f"takeover:{uuid4().hex}", window_seconds=WINDOW_SECONDS),
+            lambda: repo.acquire_run_leadership(
+                run_id=run.run_id, worker_id=f"takeover:{uuid4().hex}", window_seconds=WINDOW_SECONDS, entry_point="resume"
+            ),
         )
         assert isinstance(result, CoordinationToken)
         leader = result
@@ -170,7 +172,11 @@ def test_long_leader_body_renews_before_releasing_the_takeover_lock(db: Landscap
 
     def attempt_takeover() -> None:
         try:
-            outcome.append(repo.acquire_run_leadership(run_id=run.run_id, worker_id=f"rival:{uuid4().hex}", window_seconds=WINDOW_SECONDS))
+            outcome.append(
+                repo.acquire_run_leadership(
+                    run_id=run.run_id, worker_id=f"rival:{uuid4().hex}", window_seconds=WINDOW_SECONDS, entry_point="resume"
+                )
+            )
         except BaseException as exc:
             outcome.append(exc)
 
