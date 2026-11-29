@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import json
 import math
 import re
 import threading
@@ -41,6 +40,7 @@ from elspeth.contracts.errors import (
 )
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.plugin_assistance import PluginAssistance
 from elspeth.contracts.plugin_capabilities import ContentTrust, WebConfigAuthority
 from elspeth.contracts.schema import FieldDefinition
@@ -49,6 +49,7 @@ from elspeth.core.canonical import canonical_json
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.batching import BatchTransformMixin, OutputPort
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
+from elspeth.plugins.infrastructure.config_content import reject_duplicate_json_object_members
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.infrastructure.telemetry import make_warn_telemetry_before_start
 from elspeth.plugins.transforms.aws.replay_sdk import DeferredAWSClient, ReplayOnlySDK
@@ -347,7 +348,7 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
     name = "aws_textract_document_analysis"
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:6620af928e4bec44"
+    source_file_hash: str | None = "sha256:012e30eb702c3b66"
     config_model = AWSTextractDocumentAnalysisConfig
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED
@@ -901,31 +902,48 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
         if raw is None:
             raise AuditIntegrityError("Source Textract row lacks a recorded HeadBucket flight binding")
         try:
-            reason = json.loads(raw)
-        except json.JSONDecodeError as error:
+            reason = canonical_json_loads(raw, object_pairs_hook=reject_duplicate_json_object_members)
+        except (ValueError, TypeError, RecursionError) as error:
             raise AuditIntegrityError("Source Textract flight binding is malformed") from error
         if type(reason) is not dict:
             raise AuditIntegrityError("Source Textract flight binding is malformed")
-        flight_id: object = None
+        # Every nested container present must be a dict. One without a
+        # flight_id key is the pre-fix shape; a present flight_id must be a
+        # non-empty str. A pre-fix container never sits beside a binding.
+        nested: list[object] = []
         if "metadata" in reason:
             metadata = reason["metadata"]
-            if type(metadata) is dict and "bucket_region_verification" in metadata:
-                verification = metadata["bucket_region_verification"]
-                if type(verification) is dict and "flight_id" in verification:
-                    flight_id = verification["flight_id"]
-        if flight_id is None and "bucket_region_verification" in reason:
-            verification = reason["bucket_region_verification"]
-            if type(verification) is dict and "flight_id" in verification:
-                flight_id = verification["flight_id"]
-        if flight_id is None and "context" in reason:
-            context = reason["context"]
-            if type(context) is dict and "flight_id" in context:
-                flight_id = context["flight_id"]
-        if flight_id is None and "flight_id" in reason:
-            flight_id = reason["flight_id"]
-        if type(flight_id) is not str or not flight_id:
+            if type(metadata) is not dict:
+                raise AuditIntegrityError("Source Textract flight binding is malformed")
+            if "bucket_region_verification" in metadata:
+                nested.append(metadata["bucket_region_verification"])
+        if "bucket_region_verification" in reason:
+            nested.append(reason["bucket_region_verification"])
+        if "context" in reason:
+            nested.append(reason["context"])
+        flight_ids: list[object] = []
+        unbound_nested = False
+        for container in nested:
+            if type(container) is not dict:
+                raise AuditIntegrityError("Source Textract flight binding is malformed")
+            if "flight_id" in container:
+                flight_ids.append(container["flight_id"])
+            else:
+                unbound_nested = True
+        if "flight_id" in reason:
+            flight_ids.append(reason["flight_id"])
+        if not flight_ids:
             raise AuditIntegrityError("Source Textract row lacks a recorded HeadBucket flight binding")
-        return flight_id
+        bindings: list[str] = []
+        for flight_id in flight_ids:
+            if type(flight_id) is not str or not flight_id:
+                raise AuditIntegrityError("Source Textract flight binding is malformed")
+            bindings.append(flight_id)
+        if unbound_nested:
+            raise AuditIntegrityError("Source Textract flight binding is malformed")
+        if any(binding != bindings[0] for binding in bindings[1:]):
+            raise AuditIntegrityError("Source Textract flight bindings disagree")
+        return bindings[0]
 
     def _process_verified_document(
         self,
