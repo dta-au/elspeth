@@ -607,7 +607,7 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
         engine.dispose()
 
 
-# --- Q19 (b): a recovery pass visits every candidate and re-raises the first failure ---
+# --- Q19 (b): a recovery pass visits every candidate, then re-raises the first non-retryable failure (else the first) ---
 
 
 class _Candidates:
@@ -653,6 +653,30 @@ def _operational_error():
     return OperationalError("UPDATE runs", {}, Exception("database is locked"))
 
 
+def _refused_admission():
+    from elspeth.web.async_workers import WORKER_ADMISSION_REFUSED
+
+    return WORKER_ADMISSION_REFUSED("shared pool admission refused")
+
+
+@pytest.mark.parametrize(
+    ("make_failure", "retryable"),
+    [
+        pytest.param(_operational_error, True, id="operational"),
+        pytest.param(_refused_admission, True, id="refused-admission"),
+        pytest.param(lambda: ExceptionGroup("refusals", [_refused_admission(), _refused_admission()]), True, id="group-of-refusals"),
+        pytest.param(lambda: ExceptionGroup("mixed", [_refused_admission(), RuntimeError("x")]), False, id="group-with-other"),
+        pytest.param(lambda: ExceptionGroup("operational", [_operational_error()]), False, id="group-of-operational"),
+        pytest.param(lambda: AuditIntegrityError("corrupt"), False, id="audit-integrity"),
+        pytest.param(lambda: RuntimeError("restore failed"), False, id="runtime"),
+    ],
+)
+def test_retryable_recovery_failure_is_the_periodic_sweepers_classification(make_failure, retryable):
+    from elspeth.web.execution.recovery import is_retryable_recovery_failure
+
+    assert is_retryable_recovery_failure(make_failure()) is retryable
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "make_failure",
@@ -663,9 +687,10 @@ def _operational_error():
     ],
 )
 async def test_recovery_pass_visits_every_candidate_and_reraises_the_first_failure(monkeypatch, make_failure):
+    """The later failure is retryable, so the first failure is re-raised whatever its kind."""
     runs = ["run-a", "run-b", "run-c", "run-d"]
     first = make_failure()
-    later = RuntimeError("second failure")
+    later = _operational_error()
     coordinator, visited = _loop_coordinator(monkeypatch, runs, {"run-a": first, "run-c": later})
 
     with pytest.raises(type(first)) as caught:
@@ -676,11 +701,12 @@ async def test_recovery_pass_visits_every_candidate_and_reraises_the_first_failu
 
 
 @pytest.mark.asyncio
-async def test_recovery_pass_reraises_a_retryable_first_failure_and_logs_a_later_integrity_failure(monkeypatch):
-    """Pins the ruled choice: the FIRST failure is re-raised even when it is retryable.
+async def test_recovery_pass_reraises_a_later_integrity_failure_ahead_of_a_retryable_first_failure(monkeypatch):
+    """Maintainer ruling: a non-retryable failure is re-raised in preference to a retryable one.
 
-    The periodic sweeper retries OperationalError, so a later integrity failure
-    in the same pass is only logged here and surfaces on a later pass.
+    The periodic sweeper would retry the OperationalError and hide the
+    corruption; the pass re-raises the AuditIntegrityError instead, and the
+    log marks which failure was re-raised.
     """
     from structlog.testing import capture_logs
 
@@ -688,16 +714,29 @@ async def test_recovery_pass_reraises_a_retryable_first_failure_and_logs_a_later
     integrity = AuditIntegrityError("corrupt leadership context")
     coordinator, visited = _loop_coordinator(monkeypatch, ["run-a", "run-b"], {"run-a": first, "run-b": integrity})
 
-    with capture_logs() as logs, pytest.raises(type(first)) as caught:
+    with capture_logs() as logs, pytest.raises(AuditIntegrityError) as caught:
+        await coordinator.recover()
+
+    assert caught.value is integrity
+    assert visited == ["run-a", "run-b"]
+    failures = [entry for entry in logs if entry["event"] == "run_recovery_candidate_failed"]
+    assert [(entry["run_id"], entry["error_type"], entry["retryable"], entry["reraised_after_pass"]) for entry in failures] == [
+        ("run-a", "OperationalError", True, False),
+        ("run-b", "AuditIntegrityError", False, True),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_recovery_pass_with_only_retryable_failures_reraises_the_first(monkeypatch):
+    first = _operational_error()
+    second = _refused_admission()
+    coordinator, visited = _loop_coordinator(monkeypatch, ["run-a", "run-b"], {"run-a": first, "run-b": second})
+
+    with pytest.raises(type(first)) as caught:
         await coordinator.recover()
 
     assert caught.value is first
     assert visited == ["run-a", "run-b"]
-    failures = [entry for entry in logs if entry["event"] == "run_recovery_candidate_failed"]
-    assert [(entry["run_id"], entry["error_type"], entry["reraised_after_pass"]) for entry in failures] == [
-        ("run-a", "OperationalError", True),
-        ("run-b", "AuditIntegrityError", False),
-    ]
 
 
 @pytest.mark.asyncio
@@ -713,12 +752,20 @@ async def test_recovery_pass_without_failures_visits_every_non_live_candidate(mo
 async def test_recovery_pass_cancellation_is_not_deferred(monkeypatch):
     import asyncio
 
-    coordinator, visited = _loop_coordinator(monkeypatch, ["run-a", "run-b"], {"run-a": asyncio.CancelledError()})
+    from structlog.testing import capture_logs
 
-    with pytest.raises(asyncio.CancelledError):
+    earlier = RuntimeError("restore failed")
+    coordinator, visited = _loop_coordinator(
+        monkeypatch, ["run-a", "run-b", "run-c"], {"run-a": earlier, "run-b": asyncio.CancelledError()}
+    )
+
+    with capture_logs() as logs, pytest.raises(asyncio.CancelledError):
         await coordinator.recover()
 
-    assert visited == ["run-a"]
+    assert visited == ["run-a", "run-b"]
+    # A failure seen before the cancellation is still logged, and nothing is marked re-raised.
+    failures = [entry for entry in logs if entry["event"] == "run_recovery_candidate_failed"]
+    assert [(entry["run_id"], entry["reraised_after_pass"]) for entry in failures] == [("run-a", False)]
 
 
 @pytest.mark.asyncio
