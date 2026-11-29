@@ -778,16 +778,18 @@ class SinkEffectAttemptResult:
                 raise ValueError("a member-scoped attempt result must not carry effect_member_ordinals")
             frozen_evidence = _freeze_bounded_evidence(self.evidence, "member-scoped evidence")
         else:
-            if not isinstance(self.evidence, Mapping):
+            # Freeze first, then check and read only the frozen snapshot, so
+            # the checks below and the stored value are the same mapping.
+            frozen_evidence = deep_freeze(self.evidence)
+            if not isinstance(frozen_evidence, Mapping):
                 raise TypeError("evidence must be a mapping")
-            bounded_evidence = {key: value for key, value in self.evidence.items() if key not in _EFFECT_LEVEL_ORDINAL_KEYS}
+            bounded_evidence = {key: value for key, value in frozen_evidence.items() if key not in _EFFECT_LEVEL_ORDINAL_KEYS}
             _freeze_bounded_evidence(bounded_evidence, "effect-level evidence excluding top-level ordinals")
             claimed: set[int] = set()
-            for key in sorted(_EFFECT_LEVEL_ORDINAL_KEYS & self.evidence.keys()):
+            for key in sorted(_EFFECT_LEVEL_ORDINAL_KEYS & frozen_evidence.keys()):
                 if self.effect_member_ordinals is None:
                     raise ValueError(f"effect-level evidence carrying {key} requires effect_member_ordinals")
-                _claim_effect_member_ordinals(key, self.evidence[key], self.effect_member_ordinals, claimed)
-            frozen_evidence = deep_freeze(self.evidence)
+                _claim_effect_member_ordinals(key, frozen_evidence[key], self.effect_member_ordinals, claimed)
             # The byte bound above skips the ordinals, but the stored record is
             # the canonical JSON of the whole envelope: encode it here so an
             # unencodable value fails at construction, never at persistence.
