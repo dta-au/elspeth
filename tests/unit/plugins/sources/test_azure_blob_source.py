@@ -125,6 +125,9 @@ class _BlobServiceClientFake:
     def get_container_client(self, _container: str) -> _BlobContainerClientFake:
         return self.container_client
 
+    def close(self) -> None:
+        """The real service client is closed by source teardown."""
+
 
 def _fake_blob_service(data: object = b"", *, download_error: BaseException | None = None) -> _BlobServiceClientFake:
     return _BlobServiceClientFake(_BlobContainerClientFake(_BlobClientFake(data=data, download_error=download_error)))

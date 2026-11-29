@@ -160,9 +160,12 @@ class ContractBuilder:
             candidate = self._infer_missing_fields(row, field_resolution, enforce_field_cap=True)
         if first and not candidate.locked:
             candidate = candidate.with_locked()
-        violations = candidate.validate(row)
-        if violations:
-            raise ContractRowRejected(violations)
+        if candidate is not previous:
+            # Only a grown or newly locked proposal needs its own check; an
+            # unchanged contract already passed above.
+            violations = candidate.validate(row)
+            if violations:
+                raise ContractRowRejected(violations)
         return ValidatedRow(self, previous, candidate, MappingProxyType(dict(field_resolution)), first)
 
     def _commit(self, row: ValidatedRow, *, first: bool) -> SchemaContract:

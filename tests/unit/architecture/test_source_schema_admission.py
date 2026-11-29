@@ -76,6 +76,9 @@ def _violations(module: str, tree: ast.Module) -> list[str]:
             self.admissions.pop()
             self.scope.pop()
 
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            self.visit_FunctionDef(ast.FunctionDef(name=node.name, args=node.args, body=node.body, decorator_list=node.decorator_list))
+
         def visit_Call(self, node: ast.Call) -> None:
             origin = _origin(node.func, bindings)
             if origin in CONSTRUCTORS and (module, ".".join(self.scope)) != CONSTRUCTORS[origin]:
@@ -133,6 +136,7 @@ def test_source_schema_publication_uses_validation_authority() -> None:
         f"from {BUILDER} import ValidatedRow\nAlias = ValidatedRow\ndef make():\n return Alias(None, None, None, {{}}, True)",
         f"from {ADMISSION} import SourceSchemaAdmission\ndef make():\n return SourceSchemaAdmission(None, None, None)",
         "def publish(self, prospective_resolution):\n self._field_resolution = prospective_resolution",
+        "async def publish(self, prospective_resolution):\n self._field_resolution = prospective_resolution",
     ],
 )
 def test_publication_guard_detects_unchecked_construction(source: str) -> None:
