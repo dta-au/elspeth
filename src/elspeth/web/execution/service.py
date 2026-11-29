@@ -52,7 +52,7 @@ from elspeth.contracts.cli import ProgressEvent
 from elspeth.contracts.enums import CallType, NodeStateStatus, RunStatus, is_llm_authored_creation_modality
 from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError, IncompleteSourceResumeError
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.hashing import canonical_json_loads, stable_hash
 from elspeth.contracts.plugin_capabilities import PluginCapability
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
 from elspeth.contracts.plugin_semantics import SemanticOutcome, UnknownSemanticPolicy
@@ -1094,7 +1094,7 @@ def _run_token_usage_entries(landscape_db: LandscapeDB, *, landscape_run_id: str
         ).all()
     entries: list[TokenUsageEntry] = []
     for row in sorted([*state_calls, *operation_calls], key=lambda call: (call.created_at, call.call_id)):
-        config = json.loads(row.config_json)
+        config = canonical_json_loads(row.config_json)
         model = row.returned_model
         if model is None:
             model = row.plugin_name
