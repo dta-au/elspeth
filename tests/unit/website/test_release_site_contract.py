@@ -54,6 +54,7 @@ def test_changelog_preserves_historical_epochs_and_documents_current_compatibili
     current_heading = f"\n## {CURRENT_VERSION} - "
     assert changelog.count(current_heading) == 1
     current_release = changelog.split(current_heading, maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
+    release_0818 = changelog.split("\n## 0.8.18 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
     release_0817 = changelog.split("\n## 0.8.17 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
     release_0816 = changelog.split("\n## 0.8.16 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
     release_0815 = changelog.split("\n## 0.8.15 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
@@ -73,11 +74,21 @@ def test_changelog_preserves_historical_epochs_and_documents_current_compatibili
     release_date = current_release.splitlines()[0].strip()
     assert date.fromisoformat(release_date).isoformat() == release_date
     assert f"The session epoch stays at {SESSION_SCHEMA_EPOCH} and the Landscape epoch at {SQLITE_SCHEMA_EPOCH}" in current_text
-    assert "0.8.17 session and Landscape stores open unchanged" in current_text
-    assert "**Upgrading from 0.8.16 or earlier: apply the 0.8.17 and 0.8.16 upgrade notes first.**" in current_text
-    assert "sha256-rfc8785-v2" in current_text
-    assert "canonical_version_changed" in current_text
+    assert "0.8.18 session and Landscape stores open unchanged" in current_text
+    assert "**Upgrading from 0.8.17 or earlier: apply the 0.8.18 and 0.8.17 upgrade notes first.**" in current_text
+    assert "**Finish or abandon interrupted runs with an LLM step before upgrading.**" in current_text
     assert "This authorizes no migration, reset, restamping or downgrade" in current_text
+    assert "The 0.8.19 tag and container publication follow successful required checks and the protected merge" in current_text
+    # 0.8.18 is history, pinned against its own section.
+    text_0818 = " ".join(release_0818.split())
+    assert release_0818.splitlines()[0].strip() == "2026-11-26"
+    assert "The session epoch stays at 79 and the Landscape epoch at 51" in text_0818
+    assert "0.8.17 session and Landscape stores open unchanged" in text_0818
+    assert "**Upgrading from 0.8.16 or earlier: apply the 0.8.17 and 0.8.16 upgrade notes first.**" in text_0818
+    assert "sha256-rfc8785-v2" in text_0818
+    assert "canonical_version_changed" in text_0818
+    assert "This authorizes no migration, reset, restamping or downgrade" in text_0818
+    assert "The 0.8.18 tag and container publication follow successful required checks and the protected merge" in text_0818
     # The 0.8.17 hotfix is history, pinned against its own section.
     text_0817 = " ".join(release_0817.split())
     assert release_0817.splitlines()[0].strip() == "2026-11-23"

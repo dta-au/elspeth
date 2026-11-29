@@ -122,6 +122,18 @@ class CompletionGateIntegrityError(Exception):
         super().__init__("Persisted completion-gate facts failed integrity validation.")
 
 
+class KnownCostsRouteInvariantError(Exception):
+    """The route-only validation did not hand back exactly one known-cost report.
+
+    The cost entry point appends one report per run; any other count is a
+    defect in the route's own wiring, never a user or data condition.
+    """
+
+    def __init__(self, *, report_count: int) -> None:
+        self.report_count = report_count
+        super().__init__(f"Route-only validation returned {report_count} known-cost reports; exactly one is required.")
+
+
 class ExecuteRequestValidationError(ValueError):
     """Caller-authored /execute request data failed validation.
 

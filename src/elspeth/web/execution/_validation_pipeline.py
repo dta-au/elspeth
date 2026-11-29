@@ -12,7 +12,7 @@ from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
 from elspeth.contracts.secrets import WebSecretResolver
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer.state import CompositionState
-from elspeth.web.execution._validation_model import PhaseTermination
+from elspeth.web.execution._validation_model import InstantiatedRuntime, PhaseTermination
 from elspeth.web.execution._validation_runtime import (
     _DictSettingsLoader,
     _GraphBuilder,
@@ -48,6 +48,7 @@ class _ValidationRunImpl(Protocol):
         session_id: str | None = None,
         mcp_root_authority: McpConfiguredRootAuthority | None = None,
         dependencies: ValidationDependencies,
+        on_instantiated: Callable[[InstantiatedRuntime], None] | None = None,
     ) -> ValidationResult: ...
 
 
@@ -91,6 +92,7 @@ class ValidationPipeline:
         allow_pending_interpretation_placeholders: bool = False,
         session_id: str | None = None,
         mcp_root_authority: McpConfiguredRootAuthority | None = None,
+        on_instantiated: Callable[[InstantiatedRuntime], None] | None = None,
     ) -> ValidationResult:
         """Delegate to the injected implementation, converting terminations.
 
@@ -119,6 +121,7 @@ class ValidationPipeline:
                 session_id=session_id,
                 mcp_root_authority=mcp_root_authority,
                 dependencies=self.dependencies,
+                on_instantiated=on_instantiated,
             )
         except PhaseTermination as termination:
             return termination.result

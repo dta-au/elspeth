@@ -2157,6 +2157,10 @@ def _is_exact_progress_callback_edge(call: ast.Call, callback: ast.AST) -> bool:
 # direct call. Nothing else about the shape is admitted — a different keyword,
 # callee, member, or binding is still an escape.
 _VALIDATE_PIPELINE_MODULE = "elspeth.web.execution.validation"
+# The two validator entry points that take the blob callbacks. Each name is
+# admitted only when it is itself bound exactly once by an exact import from
+# _VALIDATE_PIPELINE_MODULE; one bound name never admits a call to the other.
+_VALIDATOR_ENTRY_NAMES = ("validate_pipeline", "validate_pipeline_with_known_costs")
 _PROOF_DIAGNOSTICS_MODULE = "elspeth.web.composer.tools.generation"
 _PROOF_RESOLVER_MEMBER = "_authoritative_proof_blob_resolver"
 
@@ -2215,6 +2219,44 @@ def _unique_local_callable(function: _FunctionNode, name: str, enclosing: dict[i
             return None
         scope = enclosing.get(id(scope))
     return None
+
+
+def _scope_definitions(scope: _FunctionNode, name: str) -> tuple[ast.AST, ...]:
+    """Every def or class named ``name`` directly in ``scope``'s body, live or dead, outside nested function bodies."""
+    return tuple(
+        child
+        for node in _walk_function_body_without_nested_functions(scope)
+        for child in ast.iter_child_nodes(node)
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and child.name == name
+    )
+
+
+def _lexical_local_callable(function: _FunctionNode, name: str, enclosing: dict[int, _FunctionNode]) -> _FunctionNode | None:
+    """The local def that ``name`` names in ``function``'s lexical scope chain, or None when the chain defines no such def.
+
+    Local defs are never looked up by bare name across the class: two members may each define a
+    helper with the same name, and only the lexically visible one is the edge's target. When no
+    scope in the chain defines ``name`` (live or dead), it is not a local edge. Otherwise the
+    reference must resolve to exactly one plain def of the innermost defining scope; anything
+    else is refused, never skipped, because a direct call is not an escape and an unfollowed local
+    helper would pass silently. Any other binding between the reference and that def (parameter,
+    assignment, import, comprehension or class-body target, ``del``, ``global``/``nonlocal``,
+    including in a nested body) therefore refuses rather than shadows: ``_binding_nodes``
+    over-counts, which is safe only when a count means refuse.
+    """
+    chain: list[_FunctionNode] = []
+    scope: _FunctionNode | None = function
+    while scope is not None:
+        chain.append(scope)
+        scope = enclosing.get(id(scope))
+    defining = [candidate for candidate in chain if _scope_definitions(candidate, name)]
+    if not defining:
+        return None
+    definition = _unique_local_callable(function, name, enclosing)
+    assert definition is not None and any(definition is candidate for candidate in _scope_definitions(defining[0], name)), (
+        f"local callable {name!r} referenced in {function.name} does not resolve to exactly one lexical definition"
+    )
+    return definition
 
 
 def _is_exact_asyncio_thread_edge(
@@ -2358,11 +2400,11 @@ def _is_exact_envelope_blob_verifier_edge(call: ast.Call, keyword: ast.keyword) 
     )
 
 
-def _is_exact_blob_metadata_callback_edge(call: ast.Call, keyword: ast.keyword) -> bool:
-    """Follow the validator's exact metadata and content-read callbacks."""
+def _is_exact_blob_metadata_callback_edge(call: ast.Call, keyword: ast.keyword, bound_validators: frozenset[str]) -> bool:
+    """Follow the validators' exact metadata and content-read callbacks."""
     return (
         isinstance(call.func, ast.Name)
-        and call.func.id == "validate_pipeline"
+        and call.func.id in bound_validators
         and keyword.arg in {"blob_get_metadata", "blob_get_content"}
         and any(candidate is keyword for candidate in call.keywords)
         and isinstance(keyword.value, ast.Name)
@@ -2458,10 +2500,27 @@ def _binding_nodes(
         or (isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name == name)
         or (isinstance(node, ast.MatchMapping) and node.rest == name)
         or (isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names)
-        or (isinstance(node, (ast.Import, ast.ImportFrom)) and any((alias.asname or alias.name) == name for alias in node.names))
-        or (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == name)
+        # A def's own name is bound in the ENCLOSING scope, not in its body: a walker that yields the
+        # root def must not make a recursive helper look rebound inside itself.
+        or (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == name and node is not function)
     ]
-    return (*parameters, *bindings)
+    # One binding per alias, not per statement: ``from m import a, b as a`` binds ``a`` twice.
+    import_bindings = [
+        alias
+        for node in live_nodes
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in node.names
+        if (alias.asname or alias.name) == name
+    ]
+    # A nested body (or a dead branch) is not in ``live_nodes``, but a ``nonlocal``/``global``
+    # declaration there can still rebind this name; each one counts as a binding.
+    live_ids = {id(node) for node in live_nodes}
+    hidden_declarations = [
+        node
+        for node in ast.walk(function)
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names and id(node) not in live_ids
+    ]
+    return (*parameters, *bindings, *import_bindings, *hidden_declarations)
 
 
 def _has_unique_exact_event_bus_binding(
@@ -2553,8 +2612,8 @@ def _execution_reachability(owner: ast.ClassDef) -> _ExecutionReachability:
     enclosing = _enclosing_function_map(owner)
     parent = {child: node for node in ast.walk(owner) for child in ast.iter_child_nodes(node)}
     members = {member.name: member for member in owner.body if isinstance(member, (ast.FunctionDef, ast.AsyncFunctionDef))}
-    local_functions = {
-        nested.name: nested
+    local_function_names = {
+        nested.name
         for member in members.values()
         for nested in ast.walk(member)
         if isinstance(nested, (ast.FunctionDef, ast.AsyncFunctionDef)) and nested is not member
@@ -2572,8 +2631,10 @@ def _execution_reachability(owner: ast.ClassDef) -> _ExecutionReachability:
         result.append(function)
         live_nodes = _reachable_function_nodes(function)
         exact_event_bus_bound = _has_unique_exact_event_bus_binding(function, live_nodes)
-        exact_validator_bound = _has_unique_exact_import_binding(
-            function, live_nodes, name="validate_pipeline", module=_VALIDATE_PIPELINE_MODULE
+        bound_validators = frozenset(
+            name
+            for name in _VALIDATOR_ENTRY_NAMES
+            if _has_unique_exact_import_binding(function, live_nodes, name=name, module=_VALIDATE_PIPELINE_MODULE)
         )
         exact_diagnostics_bound = _has_unique_exact_import_binding(
             function, live_nodes, name="compute_proof_diagnostics", module=_PROOF_DIAGNOSTICS_MODULE
@@ -2625,11 +2686,10 @@ def _execution_reachability(owner: ast.ClassDef) -> _ExecutionReachability:
                 exact_consumer_calls.append(call)
             callable_edges: list[ast.expr] = []
             if isinstance(call.func, ast.Name):
-                if isinstance(local_functions.get(call.func.id), ast.AsyncFunctionDef):
+                resolved = _lexical_local_callable(function, call.func.id, enclosing) if call.func.id in local_function_names else None
+                if isinstance(resolved, ast.AsyncFunctionDef):
                     if _is_scheduled_local_coroutine(call, parent, function, enclosing):
-                        definition = _unique_local_callable(function, call.func.id, enclosing)
-                        assert definition is not None
-                        pending.append(definition)
+                        pending.append(resolved)
                 else:
                     callable_edges.append(call.func)
             delegated_edges: list[ast.expr] = []
@@ -2658,7 +2718,7 @@ def _execution_reachability(owner: ast.ClassDef) -> _ExecutionReachability:
             delegated_edges.extend(
                 keyword.value
                 for keyword in call.keywords
-                if exact_validator_bound and isinstance(keyword.value, ast.Name) and _is_exact_blob_metadata_callback_edge(call, keyword)
+                if isinstance(keyword.value, ast.Name) and _is_exact_blob_metadata_callback_edge(call, keyword, bound_validators)
             )
             delegated_edges.extend(
                 keyword.value
@@ -2667,7 +2727,11 @@ def _execution_reachability(owner: ast.ClassDef) -> _ExecutionReachability:
             )
             admitted.update(id(edge) for edge in delegated_edges)
             callable_edges.extend(delegated_edges)
-            pending.extend(local_functions[edge.id] for edge in callable_edges if isinstance(edge, ast.Name) and edge.id in local_functions)
+            for edge in callable_edges:
+                if isinstance(edge, ast.Name) and edge.id in local_function_names:
+                    definition = _lexical_local_callable(function, edge.id, enclosing)
+                    if definition is not None:
+                        pending.append(definition)
         for statement in (candidate for candidate in live_nodes if isinstance(candidate, ast.Return)):
             if _is_exact_proof_resolver_return_edge(function, statement, exact_consumer_calls=tuple(exact_consumer_calls)):
                 assert isinstance(statement.value, ast.Call)
@@ -4302,7 +4366,7 @@ def _assert_edge_control(case: _EdgeControlCase) -> None:
 
 _BLOB_METADATA_EDGE = """
     def _entry(self, state, *, session_id, session_operation_context):
-        from {module} import {validator}
+        {imports}
 
         def _blob_get_metadata(blob_id):
             return self._call_async({receiver}.get_blob(blob_id, session_operation_context={context}))
@@ -4310,11 +4374,14 @@ _BLOB_METADATA_EDGE = """
         return {validator}(state, session_id=session_id, {keyword}=_blob_get_metadata)
 """
 
+_COST_VALIDATOR = "validate_pipeline_with_known_costs"
+
 
 def _blob_metadata_case(
     *,
     module: str = _VALIDATE_PIPELINE_MODULE,
     validator: str = "validate_pipeline",
+    imports: str | None = None,
     keyword: str = "blob_get_metadata",
     receiver: str = "self._blob_service",
     context: str = "session_operation_context",
@@ -4322,8 +4389,9 @@ def _blob_metadata_case(
     context_offenders: tuple[str, ...] = (),
     unresolved_receiver_count: int = 0,
 ) -> _EdgeControlCase:
+    import_lines = f"from {module} import {validator}" if imports is None else imports
     return _EdgeControlCase(
-        body=_BLOB_METADATA_EDGE.format(module=module, validator=validator, keyword=keyword, receiver=receiver, context=context),
+        body=_BLOB_METADATA_EDGE.format(imports=import_lines, validator=validator, keyword=keyword, receiver=receiver, context=context),
         closure="_blob_get_metadata",
         admitted=admitted,
         context_offenders=context_offenders,
@@ -4340,35 +4408,338 @@ def _blob_metadata_case(
         ("other-module-binding-escapes", _blob_metadata_case(module="elspeth.web.execution.staging", admitted=False)),
         ("admitted-wrong-context-flagged", _blob_metadata_case(admitted=True, context="other_context", context_offenders=("get_blob",))),
         ("admitted-wrong-receiver-flagged", _blob_metadata_case(admitted=True, receiver="self._staging", unresolved_receiver_count=1)),
+        ("cost-entry-exact-admitted", _blob_metadata_case(validator=_COST_VALIDATOR, admitted=True)),
+        (
+            "cost-entry-shared-import-admitted",
+            _blob_metadata_case(
+                validator=_COST_VALIDATOR,
+                imports=f"from {_VALIDATE_PIPELINE_MODULE} import validate_pipeline, {_COST_VALIDATOR}",
+                admitted=True,
+            ),
+        ),
+        (
+            "cost-entry-other-module-escapes",
+            _blob_metadata_case(validator=_COST_VALIDATOR, module="elspeth.web.execution.staging", admitted=False),
+        ),
+        (
+            "cost-entry-not-admitted-by-the-sibling-binding",
+            _blob_metadata_case(
+                validator=_COST_VALIDATOR,
+                imports=(
+                    f"from {_VALIDATE_PIPELINE_MODULE} import validate_pipeline\n"
+                    f"        from elspeth.web.execution.staging import {_COST_VALIDATOR}"
+                ),
+                admitted=False,
+            ),
+        ),
+        (
+            "cost-entry-wrong-context-flagged",
+            _blob_metadata_case(validator=_COST_VALIDATOR, admitted=True, context="other_context", context_offenders=("get_blob",)),
+        ),
+        (
+            "cost-entry-wrong-receiver-flagged",
+            _blob_metadata_case(validator=_COST_VALIDATOR, admitted=True, receiver="self._staging", unresolved_receiver_count=1),
+        ),
+        (
+            "validate-pipeline-not-admitted-by-the-cost-entry-binding",
+            _blob_metadata_case(
+                imports=(
+                    "from elspeth.web.execution.staging import validate_pipeline\n"
+                    f"        from {_VALIDATE_PIPELINE_MODULE} import {_COST_VALIDATOR}"
+                ),
+                admitted=False,
+            ),
+        ),
+        (
+            "exact-import-plus-local-rebinding-escapes",
+            _blob_metadata_case(
+                imports=f"from {_VALIDATE_PIPELINE_MODULE} import validate_pipeline\n        validate_pipeline = check_pipeline",
+                admitted=False,
+            ),
+        ),
+        (
+            "same-statement-alias-rebinding-escapes",
+            _blob_metadata_case(
+                imports=f"from {_VALIDATE_PIPELINE_MODULE} import validate_pipeline, check_pipeline as validate_pipeline",
+                admitted=False,
+            ),
+        ),
+        (
+            "nested-nonlocal-rebinding-escapes",
+            _blob_metadata_case(
+                imports=(
+                    f"from {_VALIDATE_PIPELINE_MODULE} import validate_pipeline\n\n"
+                    "        def _swap():\n"
+                    "            nonlocal validate_pipeline\n"
+                    "            validate_pipeline = check_pipeline"
+                ),
+                admitted=False,
+            ),
+        ),
     ],
 )
-def test_blob_metadata_callback_edge_admits_only_the_exact_validate_pipeline_keyword(case_id: str, case: _EdgeControlCase) -> None:
+def test_blob_metadata_callback_edge_admits_only_the_exact_validator_keyword(case_id: str, case: _EdgeControlCase) -> None:
     _assert_edge_control(case)
 
 
 _BLOB_CONTENT_EDGE = """
     def _entry(self, state, *, session_id, session_operation_context):
-        from {module} import validate_pipeline
+        from {module} import {validator}
 
         def _blob_get_content(blob_id):
             return self._call_async(self._blob_service.read_blob_content(blob_id, session_operation_context=session_operation_context))
 
-        return validate_pipeline(state, session_id=session_id, {keyword}=_blob_get_content)
+        return {validator}(state, session_id=session_id, {keyword}=_blob_get_content)
 """
 
 
+@pytest.mark.parametrize("validator", ["validate_pipeline", _COST_VALIDATOR])
 @pytest.mark.parametrize(("keyword", "admitted"), [("blob_get_content", True), ("blob_content", False)])
-def test_blob_content_callback_edge_requires_exact_validator_keyword(keyword: str, admitted: bool) -> None:
+def test_blob_content_callback_edge_requires_exact_validator_keyword(keyword: str, admitted: bool, validator: str) -> None:
     """A renamed content callback is again an unreachable effect, not an accepted shortcut."""
     _assert_edge_control(
         _EdgeControlCase(
-            body=_BLOB_CONTENT_EDGE.format(module=_VALIDATE_PIPELINE_MODULE, keyword=keyword),
+            body=_BLOB_CONTENT_EDGE.format(module=_VALIDATE_PIPELINE_MODULE, validator=validator, keyword=keyword),
             closure="_blob_get_content",
             admitted=admitted,
             effect_name="read_blob_content",
             escaped_decoys=("read_blob_content",),
         )
     )
+
+
+_SAME_NAME_LOCAL_HELPERS = """
+    def _entry(self, state, *, session_id, session_operation_context):
+        def _step():
+            return self._reads()
+
+        return _step()
+
+    def _reads(self):
+        return None
+
+    def _other_reads(self):
+        return None
+
+    def _unreached(self):
+        def _step():
+            return self._other_reads()
+
+        return _step()
+"""
+
+_SAME_NAME_ASYNC_LOCAL_HELPERS = """
+    async def _entry(self, state, *, session_id, session_operation_context):
+        async def _step():
+            return self._reads()
+
+        return await _step()
+
+    def _reads(self):
+        return None
+
+    def _other_reads(self):
+        return None
+
+    async def _unreached(self):
+        async def _step():
+            return self._other_reads()
+
+        return await _step()
+"""
+
+_RECURSIVE_LOCAL_HELPER = """
+    def _entry(self, state, *, session_id, session_operation_context):
+        def _step(depth):
+            if depth:
+                return _step(depth - 1)
+            return self._reads()
+
+        return _step(1)
+
+    def _reads(self):
+        return None
+
+    def _other_reads(self):
+        return None
+"""
+
+
+@pytest.mark.parametrize(
+    "body", [_SAME_NAME_LOCAL_HELPERS, _SAME_NAME_ASYNC_LOCAL_HELPERS, _RECURSIVE_LOCAL_HELPER], ids=["sync", "async", "recursive"]
+)
+def test_local_helper_edge_follows_the_lexically_visible_definition(body: str) -> None:
+    """Two members each defining ``_step``: the edge in ``_entry`` follows ``_entry``'s own body, never the other's."""
+    reachable = [function.name for function in _execution_reachability(_synthetic_owner(body)).reachable]
+    assert "_reads" in reachable, reachable
+    assert "_other_reads" not in reachable, reachable
+
+
+def test_recursive_local_helper_reference_resolves_to_the_helper_itself() -> None:
+    owner = _synthetic_owner(_RECURSIVE_LOCAL_HELPER)
+    step = next(node for node in ast.walk(owner) if isinstance(node, ast.FunctionDef) and node.name == "_step")
+    assert _lexical_local_callable(step, "_step", _enclosing_function_map(owner)) is step
+
+
+_OTHER_MEMBER_DEFINES_STEP = """
+    def _reads(self):
+        return None
+
+    def _other_reads(self):
+        return None
+
+    def _unreached(self):
+        def _step():
+            return self._other_reads()
+
+        return _step()
+"""
+
+_UNFOLLOWABLE_LOCAL_HELPERS = {
+    "defined-twice-in-one-scope": """
+    def _entry(self, state, *, session_id, session_operation_context):
+        def _step():
+            return self._reads()
+
+        def _step():
+            return None
+
+        return _step()
+""",
+    "definition-plus-rebinding": """
+    def _entry(self, state, *, session_id, session_operation_context):
+        def _step():
+            return self._reads()
+
+        _step = self._other_reads
+        return _step()
+""",
+    "definition-only-in-dead-code": """
+    def _entry(self, state, *, session_id, session_operation_context):
+        return _step()
+
+        def _step():
+            return self._reads()
+""",
+    # The shapes below bind ``_step`` in ``inner`` in a way ``_binding_nodes`` counts (some of
+    # them do not shadow in Python), while ``_entry`` still defines it: refused, never skipped.
+    "inner-nonlocal": """
+    def _entry(self, state, *, session_id, session_operation_context):
+        def _step():
+            return self._reads()
+
+        def inner():
+            nonlocal _step
+            return _step()
+
+        return inner()
+""",
+    "inner-comprehension-target": """
+    def _entry(self, state, *, session_id, session_operation_context):
+        def _step():
+            return self._reads()
+
+        def inner(xs):
+            names = [_step for _step in xs]
+            return _step(), names
+
+        return inner([])
+""",
+    "inner-class-body-assignment": """
+    def _entry(self, state, *, session_id, session_operation_context):
+        def _step():
+            return self._reads()
+
+        def inner():
+            class K:
+                _step = 1
+
+            return _step(), K
+
+        return inner()
+""",
+    "deeper-nested-global": """
+    def _entry(self, state, *, session_id, session_operation_context):
+        def _step():
+            return self._reads()
+
+        def inner():
+            def deeper():
+                global _step
+
+            deeper()
+            return _step()
+
+        return inner()
+""",
+    "inner-del": """
+    def _entry(self, state, *, session_id, session_operation_context):
+        def _step():
+            return self._reads()
+
+        def inner():
+            del _step
+            return _step()
+
+        return inner()
+""",
+    "inner-parameter-shadowing": """
+    def _entry(self, state, *, session_id, session_operation_context):
+        def _step():
+            return self._reads()
+
+        def inner(_step):
+            return _step()
+
+        return inner(None)
+""",
+    "inner-dead-definition-over-outer-live-definition": """
+    def _entry(self, state, *, session_id, session_operation_context):
+        def _step():
+            return self._other_reads()
+
+        def inner():
+            return _step()
+
+            def _step():
+                return self._reads()
+
+        return inner()
+""",
+}
+
+
+@pytest.mark.parametrize("body", list(_UNFOLLOWABLE_LOCAL_HELPERS.values()), ids=list(_UNFOLLOWABLE_LOCAL_HELPERS))
+def test_local_helper_edge_refuses_a_local_definition_it_cannot_follow(body: str) -> None:
+    """A local name the gate cannot follow to one plain def is refused, never skipped as non-local."""
+    with pytest.raises(AssertionError, match="does not resolve to exactly one lexical definition"):
+        _execution_reachability(_synthetic_owner(body + _OTHER_MEMBER_DEFINES_STEP))
+
+
+_NON_LOCAL_SAME_NAME = {
+    "import": """
+    def _entry(self, state, *, session_id, session_operation_context):
+        from elspeth.web.execution.staging import _step
+
+        return _step()
+""",
+    "parameter": """
+    def _entry(self, state, *, session_id, session_operation_context, _step=None):
+        return _step()
+""",
+    "module-name": """
+    def _entry(self, state, *, session_id, session_operation_context):
+        return _step()
+""",
+}
+
+
+@pytest.mark.parametrize("body", list(_NON_LOCAL_SAME_NAME.values()), ids=list(_NON_LOCAL_SAME_NAME))
+def test_name_without_a_local_definition_is_not_a_local_edge(body: str) -> None:
+    """Another member's helper of the same name is neither followed nor a refusal."""
+    reachable = [function.name for function in _execution_reachability(_synthetic_owner(body + _OTHER_MEMBER_DEFINES_STEP)).reachable]
+    assert "_entry" in reachable, reachable
+    assert "_other_reads" not in reachable, reachable
 
 
 _PROOF_RESOLVER_EDGE = """
@@ -4707,6 +5078,12 @@ def test_admission_cleanup_scanner_controls(mutation: str) -> None:
     elif mutation == "rebind":
         settlement.body.insert(0, ast.parse("lease = other_lease").body[0])
     ast.fix_missing_locations(owner)
+    if mutation == "coroutine_rebound":
+        # A local coroutine that is both defined and rebound has no single lexical definition: the
+        # reachability walk refuses it outright instead of leaving its body to the decoy check.
+        with pytest.raises(AssertionError, match=r"local callable 'finish_cleanup'.*does not resolve to exactly one lexical definition"):
+            _execution_effect_findings(owner)
+        return
     findings = _execution_effect_findings(owner)
     decoys = [_call_name(call) for call in findings.unreachable_decoys]
     if mutation in {
@@ -4716,7 +5093,6 @@ def test_admission_cleanup_scanner_controls(mutation: str) -> None:
         "dead",
         "unscheduled",
         "decorated",
-        "coroutine_rebound",
         "duplicate_callback",
         "rebind",
     }:

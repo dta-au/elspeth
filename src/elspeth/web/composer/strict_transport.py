@@ -127,10 +127,15 @@ def _routing_provider(model: str, api_base: str | None) -> str | None:
     The single Tier-3 read of LiteLLM's resolver. Only index 1 of its tuple
     is read (index 2 can be an API key LiteLLM read from the environment).
     An unknown model raises ``BadRequestError``, which means "no provider";
-    any other exception is a LiteLLM bug and propagates.
+    any other exception is a LiteLLM bug and propagates. A model name the
+    library authenticates on lookup is never resolved, so it names no provider.
     """
     import litellm
 
+    from elspeth.core.llm_pricing import resolution_signs_in
+
+    if resolution_signs_in(model, None):
+        return None
     try:
         resolved = litellm.get_llm_provider(model=model, api_base=api_base)
     except litellm.exceptions.BadRequestError:
