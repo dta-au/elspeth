@@ -480,3 +480,34 @@ class TestCanonicalJsonLoadsIsTheEncodersInverse:
         assert type(top) is int
         assert nested == {"x": value}
         assert type(nested["x"]) is int
+
+    def test_an_object_pairs_hook_can_refuse_a_duplicate_key(self) -> None:
+        def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            result: dict[str, object] = {}
+            for key, value in pairs:
+                if key in result:
+                    raise ValueError(f"duplicate key {key!r}")
+                result[key] = value
+            return result
+
+        with pytest.raises(ValueError, match="duplicate key 'x'"):
+            canonical_json_loads('{"x": 1, "x": 2}', object_pairs_hook=unique)
+        # Without the hook the decoder keeps json.loads' last-key-wins reading.
+        assert canonical_json_loads('{"x": 1, "x": 2}') == {"x": 2}
+
+    def test_an_object_pairs_hook_keeps_the_canonical_number_reading(self) -> None:
+        seen: list[list[tuple[str, object]]] = []
+
+        def record(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            seen.append(pairs)
+            return dict(pairs)
+
+        text = canonical_json({"x": float(2**60), "nested": {"y": float(2**60)}})
+        restored = canonical_json_loads(text, object_pairs_hook=record)
+
+        assert restored == {"x": float(2**60), "nested": {"y": float(2**60)}}
+        assert type(restored["x"]) is float
+        assert type(restored["nested"]["y"]) is float
+        assert canonical_json(restored) == text
+        # The hook saw every object, inner first, with the numbers already decoded.
+        assert seen == [[("y", float(2**60))], [("nested", {"y": float(2**60)}), ("x", float(2**60))]]

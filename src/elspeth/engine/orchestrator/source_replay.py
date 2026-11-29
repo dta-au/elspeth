@@ -258,7 +258,7 @@ def _quarantine_details(
     outcome = quarantined[0]
     if outcome.sink_name is None:
         raise AuditIntegrityError(f"Source replay row {row_id}: quarantine destination missing")
-    error_record = json.loads(source_failure.error_json)
+    error_record = canonical_json_loads(source_failure.error_json)
     if type(error_record) is not dict or "exception" not in error_record:
         raise AuditIntegrityError(f"Source replay row {row_id}: malformed source validation error evidence")
     exception = error_record["exception"]
@@ -303,7 +303,7 @@ def prepare_audited_sources(
         node = nodes[record.source_node_id]
         if node.plugin_name != source.name:
             raise AuditIntegrityError(f"Source replay run {replay_from}: source {name!r} plugin identity differs")
-        audited_config = json.loads(node.config_json)
+        audited_config = canonical_json_loads(node.config_json)
         if type(audited_config) is not dict or stable_hash(audited_config) != node.config_hash:
             raise AuditIntegrityError(f"Source replay run {replay_from}: source {name!r} audited config is corrupt")
         if "source_name" not in audited_config:

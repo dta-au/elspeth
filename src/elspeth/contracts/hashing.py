@@ -17,7 +17,7 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any, TypeGuard
 
 import rfc8785
@@ -129,7 +129,11 @@ def _refuse_non_finite_literal(literal: str) -> Any:
     raise json.JSONDecodeError(f"non-finite JSON constant {literal!r} is not canonical JSON", literal, 0)
 
 
-def canonical_json_loads(text: str | bytes) -> Any:
+def canonical_json_loads(
+    text: str | bytes,
+    *,
+    object_pairs_hook: Callable[[list[tuple[str, Any]]], Any] | None = None,
+) -> Any:
     """Parse text that ``canonical_json`` produced back into the value it encoded.
 
     The one inverse of the encoder, for every reader of canonical row
@@ -148,12 +152,17 @@ def canonical_json_loads(text: str | bytes) -> Any:
     back as that double. NaN / Infinity never appear in canonical JSON and
     are refused as a decode error, including numeric literals that overflow
     to infinity during Python's float conversion.
+
+    ``object_pairs_hook`` is passed straight to ``json.loads``, so a reader can
+    add an object rule (such as refusing a duplicate key) without losing the
+    canonical number handling.
     """
     return json.loads(
         text,
         parse_int=_parse_canonical_integer_literal,
         parse_float=_parse_canonical_float_literal,
         parse_constant=_refuse_non_finite_literal,
+        object_pairs_hook=object_pairs_hook,
     )
 
 

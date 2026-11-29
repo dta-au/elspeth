@@ -12,7 +12,7 @@ from sqlalchemy import Connection, select
 from elspeth.contracts.blobs import BLOB_REF_PATH_PREFIX, BlobForkPlanEntry, fork_blob_id
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.hashing import canonical_json
+from elspeth.contracts.hashing import canonical_json, canonical_json_loads
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.web.sessions.models import blobs_table, chat_messages_table
 from elspeth.web.sessions.protocol import CompositionValidationError, serialize_composition_validation_errors
@@ -54,7 +54,7 @@ def _fork_blob_plan_from_content(
     expected_operation_id: str,
 ) -> tuple[BlobForkPlanEntry, ...]:
     try:
-        raw = json.loads(content)
+        raw = canonical_json_loads(content)
     except (TypeError, json.JSONDecodeError) as exc:
         raise AuditIntegrityError("staged fork blob plan is not valid JSON") from exc
     if type(raw) is not dict or set(raw) != {
@@ -121,7 +121,7 @@ def _fork_blob_plan_from_content(
 def _fork_blob_plan_identity_from_content(content: str) -> tuple[UUID, UUID, str]:
     """Validate and return the custody identity of one retained fork-plan row."""
     try:
-        raw = json.loads(content)
+        raw = canonical_json_loads(content)
     except (TypeError, json.JSONDecodeError) as exc:
         raise AuditIntegrityError("staged fork blob plan is not valid JSON") from exc
     if type(raw) is not dict or set(raw) != {

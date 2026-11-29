@@ -97,6 +97,7 @@ from elspeth.contracts.blobs import (
 )
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.core.canonical import canonical_json
@@ -1314,7 +1315,7 @@ class ShareableReviewService:
         including a partial or half-upgraded shape — is refused.
         """
         try:
-            parsed = json.loads(blob_bytes.decode("utf-8"))
+            parsed = canonical_json_loads(blob_bytes.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise InvalidToken("share snapshot decode failed") from exc
         if type(parsed) is not dict:

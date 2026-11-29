@@ -8,7 +8,6 @@ an arbitrary hash as authority to read an unrelated payload in the store.
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
@@ -20,6 +19,7 @@ from elspeth.contracts.call_data import MultipartPart
 from elspeth.contracts.enums import CallStatus, CallType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.payload_store import IntegrityError, PayloadStore
 from elspeth.contracts.pdf_render import PDF_RENDER_FORMAT, PDF_RENDER_RETIRED_FORMATS
 from elspeth.contracts.schema_contract import SchemaContract
@@ -173,7 +173,7 @@ def collect_source_payload_refs(
         if reason_json is None:
             continue
         try:
-            reason = json.loads(reason_json)
+            reason = canonical_json_loads(reason_json)
         except (UnicodeDecodeError, ValueError) as exc:
             raise AuditIntegrityError(f"Source run {source_run_id}: state {state.state_id} success reason is invalid JSON") from exc
         metadata = reason["metadata"] if type(reason) is dict and "metadata" in reason else None
