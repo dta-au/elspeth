@@ -45,6 +45,7 @@ from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_lifecycle_repository import RunLifecycleRepository
+from elspeth.engine.admission import WorkPrevented
 from elspeth.engine.coalesce_executor import CoalesceExecutor
 from elspeth.engine.orchestrator import PipelineConfig, prepare_for_run
 from elspeth.engine.orchestrator.cleanup import cleanup_plugins
@@ -111,6 +112,7 @@ def _mock_processor() -> MagicMock:
     processor = MagicMock(spec=RowProcessor)
     processor.row_union_executor = None
     processor.collector_executor = None
+    processor.work_prevented = WorkPrevented()
     return processor
 
 
