@@ -25,6 +25,7 @@ from elspeth.core.landscape.schema import runs_table, token_outcomes_table, toke
 from elspeth.engine.orchestrator import resume as resume_module
 from elspeth.engine.orchestrator import run_lifecycle, source_iteration
 from elspeth.engine.orchestrator.sink_flush import SinkFlushCoordinator
+from elspeth.engine.orchestrator.source_iteration import SourceIterationDriver
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from tests.integration.pipeline.test_barrier_hold_payload import build_pipeline, run_pipeline
@@ -216,6 +217,28 @@ def _stop_as_the_sink_handoff_begins(monkeypatch: pytest.MonkeyPatch, event: thr
     monkeypatch.setattr(SinkFlushCoordinator, "flush_and_write_sinks", stop_then_write)
 
 
+def _stop_as_the_work_loop_returns(monkeypatch: pytest.MonkeyPatch, event: threading.Event, path: str) -> None:
+    """Request the stop after the last drain and end-of-input pass, before the orchestrator reads the loop's result."""
+    if path == "fresh":
+        original_source_loop = SourceIterationDriver.run_main_processing_loop
+
+        def source_loop_then_stop(self: SourceIterationDriver, *args: Any, **kwargs: Any) -> Any:
+            result = original_source_loop(self, *args, **kwargs)
+            event.set()
+            return result
+
+        monkeypatch.setattr(SourceIterationDriver, "run_main_processing_loop", source_loop_then_stop)
+    else:
+        original_resume_loop = resume_module.run_resume_processing_loop
+
+        def resume_loop_then_stop(*args: Any, **kwargs: Any) -> bool:
+            result = original_resume_loop(*args, **kwargs)
+            event.set()
+            return result
+
+        monkeypatch.setattr(resume_module, "run_resume_processing_loop", resume_loop_then_stop)
+
+
 def _fail_first_run(env: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
     def fault(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
         raise _BacklogFault("fault after expansion")
@@ -240,17 +263,25 @@ def _resume_with(env: dict[str, Any], event: threading.Event) -> Any:
     )
 
 
+@pytest.mark.parametrize("point", ["work-loop-returns", "sink-handoff-begins"])
 @pytest.mark.parametrize("path", ["fresh", "resume"])
-def test_stop_as_the_sink_handoff_begins_with_nothing_undecided_stamps_the_derived_status(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+def test_stop_after_the_last_drain_with_nothing_undecided_stamps_the_derived_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, point: str
 ) -> None:
     """The stop lands after the last drain and before the sink handoff's own check; it prevented nothing."""
+
+    def plant_stop(event: threading.Event) -> None:
+        if point == "work-loop-returns":
+            _stop_as_the_work_loop_returns(monkeypatch, event, path)
+        else:
+            _stop_as_the_sink_handoff_begins(monkeypatch, event)
+
     control = build_pipeline(tmp_path / "control", _PIPELINE, _ROWS)
     assert run_pipeline(control).status is RunStatus.COMPLETED
     env = build_pipeline(tmp_path, _PIPELINE, _ROWS)
     event = threading.Event()
     if path == "fresh":
-        _stop_as_the_sink_handoff_begins(monkeypatch, event)
+        plant_stop(event)
         catalog_sha256, catalog_source = env["catalog"]
         result = env["orchestrator"].run(
             env["config"],
@@ -263,7 +294,7 @@ def test_stop_as_the_sink_handoff_begins_with_nothing_undecided_stamps_the_deriv
         )
     else:
         _fail_first_run(env, monkeypatch)
-        _stop_as_the_sink_handoff_begins(monkeypatch, event)
+        plant_stop(event)
         result = _resume_with(env, event)
 
     assert event.is_set()
