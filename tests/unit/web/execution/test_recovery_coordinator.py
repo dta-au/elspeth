@@ -479,7 +479,12 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
     from elspeth.web.execution.envelope import EnvelopeRecoveryReason, ExecutionEnvelopeRefused, RunExecutionInput
     from elspeth.web.execution.recovery import RunRecoveryCoordinator
     from elspeth.web.execution.settlement import BUILD_CHANGED_IMPLEMENTATION, MID_READ
-    from elspeth.web.sessions.protocol import RunStartPermitRecord, SessionOperationAuthority
+    from elspeth.web.sessions.protocol import (
+        RunStartPermitRecord,
+        SessionOperationAuthority,
+        SessionOperationMutationTransaction,
+        SessionOperationRunMutations,
+    )
     from tests.unit.web.execution.test_session_operation_lease import _execution_service
 
     session_id = uuid4()
@@ -604,7 +609,8 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
             assert len(writes) == 1
             context, write = writes[0].args
             assert context == lease.context
-            tx = Mock()
+            tx = Mock(spec=SessionOperationMutationTransaction)
+            tx.runs = Mock(spec=SessionOperationRunMutations)
             write(tx)
             tx.runs.mark_recovery_required_unless_cancelled.assert_called_once_with(
                 run_id=run.id, reason=RecoveryRequiredReason.INCOMPLETE_SOURCE
