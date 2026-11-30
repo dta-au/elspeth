@@ -482,7 +482,7 @@ def _record_cut_end_of_input_pass(processor: EndOfInputBarrierProcessorPort) -> 
     no members awaiting a verdict. A pipeline that merely has a collector owes
     nothing by that fact alone.
     """
-    if processor.owed_barrier_work().any:
+    if processor.owed_barrier_work().any or processor.collector_executor is not None:
         processor.work_prevented.record()
 
 
