@@ -460,12 +460,13 @@ def _group_verdicts(env: dict[str, Any]) -> list[str]:
         return sorted(conn.execute(select(collector_group_failures_table.c.failure_reason)).scalars().all())
 
 
-@pytest.mark.parametrize("policy", ["require_all", "best_effort"])
+# require_all only: a best_effort group whose members are all lost closes with no
+# durable verdict, so an unsettled group and a settled one read the same.
 @pytest.mark.parametrize("cut", ["fault-before-the-last-member", "stop-between-two-loss-adoptions"])
-def test_group_reopened_by_a_loss_settles_on_the_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str, cut: str) -> None:
+def test_group_reopened_by_a_loss_settles_on_the_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cut: str) -> None:
     """Every member of a group is lost, and the run is cut after the first loss is adopted. The resume
     reopens the group from the second loss alone, and must still see the first one and settle the group."""
-    body = _COLLECTOR_ARM.replace("policy: require_all", f"policy: {policy}")
+    body = _COLLECTOR_ARM
     docs = [{"id": 1, "items": [11, 12]}]
     original_adopt = TokenSchedulerRepository.adopt_group_losses
 
