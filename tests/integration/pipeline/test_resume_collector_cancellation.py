@@ -432,3 +432,87 @@ def test_stop_at_the_last_end_of_input_intake_leaves_an_empty_group_for_the_resu
     assert actual == expected
     with env["db"].connection() as conn:
         assert conn.execute(select(collector_group_failures_table.c.failure_reason)).scalars().all() == ["collector_missing_members"]
+
+
+def _group_verdicts(env: dict[str, Any]) -> list[str]:
+    with env["db"].connection() as conn:
+        return sorted(conn.execute(select(collector_group_failures_table.c.failure_reason)).scalars().all())
+
+
+@pytest.mark.parametrize("policy", ["require_all", "best_effort"])
+@pytest.mark.parametrize("cut", ["fault-before-the-last-member", "stop-between-two-loss-adoptions"])
+def test_group_reopened_by_a_loss_settles_on_the_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str, cut: str) -> None:
+    """Every member of a group is lost, and the run is cut after the first loss is adopted. The resume
+    reopens the group from the second loss alone, and must still see the first one and settle the group."""
+    body = _COLLECTOR_ARM.replace("policy: require_all", f"policy: {policy}")
+    docs = [{"id": 1, "items": [11, 12]}]
+    original_adopt = TokenSchedulerRepository.adopt_group_losses
+
+    def lose_every_member(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+        return TransformResult.error({"reason": "deliberate_failure"}, retryable=False)
+
+    def collector_must_not_run(self: BatchStats, rows: list[PipelineRow], ctx: PluginContext) -> TransformResult:
+        pytest.fail("a group with no surviving member must close without a plugin")
+
+    monkeypatch.setattr(BatchStats, "process", collector_must_not_run)
+    with monkeypatch.context() as control_patch:
+        control_patch.setattr(ValueTransform, "process", lose_every_member)
+        control_env = build_pipeline(tmp_path / "control", body, docs)
+        control = run_pipeline(control_env).to_dict()
+    control_verdicts = _group_verdicts(control_env)
+
+    env = build_pipeline(tmp_path / "cut", body, docs)
+    event = threading.Event()
+    adoptions = 0
+    members = 0
+
+    def fault_on_the_second_member(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+        nonlocal members
+        members += 1
+        if members == 2:
+            raise _BacklogFault("fault before the last member is decided")
+        return TransformResult.error({"reason": "deliberate_failure"}, retryable=False)
+
+    def stop_after_the_first_adoption(self: TokenSchedulerRepository, **kwargs: Any):
+        nonlocal adoptions
+        result = original_adopt(self, **kwargs)
+        adoptions += 1
+        if adoptions == 1:
+            event.set()
+        return result
+
+    catalog_sha256, catalog_source = env["catalog"]
+    with monkeypatch.context() as cut_patch:
+        if cut == "stop-between-two-loss-adoptions":
+            cut_patch.setattr(ValueTransform, "process", lose_every_member)
+            cut_patch.setattr(TokenSchedulerRepository, "adopt_group_losses", stop_after_the_first_adoption)
+        else:
+            cut_patch.setattr(ValueTransform, "process", fault_on_the_second_member)
+        with pytest.raises(GracefulShutdownError if cut == "stop-between-two-loss-adoptions" else _BacklogFault):
+            env["orchestrator"].run(
+                env["config"],
+                graph=env["graph"],
+                settings=env["settings"],
+                payload_store=env["payload_store"],
+                openrouter_catalog_sha256=catalog_sha256,
+                openrouter_catalog_source=catalog_source,
+                shutdown_event=event,
+            )
+    with env["db"].connection() as conn:
+        # Exactly one loss is adopted and no member is held at the collector:
+        # the group's only trace is the loss ledger.
+        epochs = conn.execute(select(group_losses_table.c.adopted_epoch)).scalars().all()
+        assert len([epoch for epoch in epochs if epoch is not None]) == 1
+        assert conn.execute(select(token_work_items_table.c.work_item_id).where(token_work_items_table.c.status == "blocked")).all() == []
+    assert _group_verdicts(env) == []
+
+    with monkeypatch.context() as resume_patch:
+        resume_patch.setattr(ValueTransform, "process", lose_every_member)
+        resumed = resume_pipeline(env).to_dict()
+
+    control.pop("run_id")
+    resumed.pop("run_id")
+    assert _group_verdicts(env) == control_verdicts
+    assert resumed == control
+    with env["db"].connection() as conn:
+        assert None not in conn.execute(select(group_losses_table.c.adopted_epoch)).scalars().all()
