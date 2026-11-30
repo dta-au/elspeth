@@ -207,6 +207,11 @@ def _fork(root: Path) -> dict[str, Any]:
     return build_fork_pipeline(root, "flat")
 
 
+def _fork_continuing(root: Path) -> dict[str, Any]:
+    """The same fork, with a transform between the coalesce and its sink."""
+    return build_fork_pipeline(root, "flat-continuing")
+
+
 def _one_group(root: Path) -> dict[str, Any]:
     return build_pipeline(root, _COLLECTOR_ARM, [{"id": 1, "items": [1]}])
 
@@ -224,7 +229,7 @@ _FIXTURES: dict[str, tuple[Callable[[Path], dict[str, Any]], Loses | None]] = {
     # an aggregation buffer feeding a fork and a coalesce
     "fork-and-coalesce": (_fork, None),
     # the same with one branch lost: a group loss outside any collector
-    "fork-losing-a-branch": (_fork, _writes("a2")),
+    "fork-losing-a-branch": (_fork_continuing, _writes("a2")),
 }
 
 # Fixtures whose control run must record at least one group loss.

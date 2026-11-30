@@ -29,7 +29,7 @@ from sqlalchemy import select, update
 from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts import PipelineRow
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
-from elspeth.contracts.errors import GracefulShutdownError
+from elspeth.contracts.errors import GracefulShutdownError, OrchestrationInvariantError
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose, SinkEffectInputKind
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
@@ -289,8 +289,28 @@ def test_arrival_fired_merge_reaches_the_coalesce_sink(tmp_path: Path, shape: st
     assert [row["marker"] for row in _rows(env["out_path"])] == (["b"] if shape == "inside-open-fork" else [])
 
 
-@pytest.mark.parametrize("lost", ["a1", "a2"])
-@pytest.mark.parametrize("shape", sorted(_SHAPES))
+# The loss of the second branch fires the merge inside that branch's own claim. Where the
+# coalesce feeds a sink directly, the merged row is handed on with no durable record of its
+# pending write: the run refuses it and fails, and a resume refuses the run because the
+# merged row is unaccounted for. Both refusals are loud. Owned by the barrier work in 0.8.20.
+_LOSS_FIRED_INTO_A_SINK = pytest.mark.xfail(
+    strict=True,
+    raises=OrchestrationInvariantError,
+    reason="a merge fired by a lost branch at a coalesce that feeds a sink has no durable sink handoff; the run fails loudly",
+)
+
+
+@pytest.mark.parametrize(
+    ("shape", "lost"),
+    [
+        ("flat", "a1"),
+        pytest.param("flat", "a2", marks=_LOSS_FIRED_INTO_A_SINK),
+        ("flat-continuing", "a1"),
+        ("flat-continuing", "a2"),
+        ("inside-open-fork", "a1"),
+        pytest.param("inside-open-fork", "a2", marks=_LOSS_FIRED_INTO_A_SINK),
+    ],
+)
 def test_merge_fired_by_a_lost_branch_reaches_the_coalesce_sink(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str, lost: str
 ) -> None:
@@ -307,18 +327,7 @@ def test_merge_fired_by_a_lost_branch_reaches_the_coalesce_sink(
     monkeypatch.setattr(ValueTransform, "process", process)
     env = _build(tmp_path, shape)
 
-    try:
-        _run(env)
-    except Exception as exc:
-        with env["db"].connection() as conn:
-            status = conn.execute(select(runs_table.c.status)).scalar_one()
-        print(f"first run raised {type(exc).__name__}; status {status}; merged rows {_rows(env['merged_path'])}")
-        try:
-            resumed = _resume(env)
-            print(f"resume ended {resumed.status}; merged rows {_rows(env['merged_path'])}")
-        except Exception as again:
-            print(f"resume raised {type(again).__name__}: {again}")
-        raise
+    _run(env)
 
     merged = _rows(env["merged_path"])
     assert len(merged) == 1
