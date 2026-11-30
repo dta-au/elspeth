@@ -646,8 +646,7 @@ def fenced_leader_transaction(
         raise TypeError("leader fencing requires a CoordinationToken")
     try:
         with begin_write(engine) as conn:
-            if verb != "complete_barrier":
-                verify_and_extend_leader_fence(conn, token=token, window_seconds=window_seconds, verb=verb)
+            verify_and_extend_leader_fence(conn, token=token, window_seconds=window_seconds, verb=verb)
             yield conn
             if has_issued_deadline(conn, key=_leader_deadline_key(token)):
                 _renew_leader_deadline_on(conn, token=token, window_seconds=window_seconds, verb=verb)
