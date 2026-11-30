@@ -2495,6 +2495,7 @@ class RowProcessor:
                     if allow_unstarted_shutdown:
                         raise UnstartedWorkInterrupted from e
                     state_id = self._record_pre_attempt_shutdown_state(exc=e, transform=transform, token=token, attempt=attempt_offset)
+                self._work_prevented.record()
                 return self._convert_retryable_to_error_result(
                     e,
                     transform,
