@@ -6,6 +6,8 @@ same order every time at one worker. Each such run must be one of:
 
 - equal to the uninterrupted control;
 - interrupted or failed, and equal to the control after one resume;
+- interrupted with source rows unread, where the resume check says so and
+  asks for a fresh run (a source without a resume snapshot);
 - different, with the difference declared: a row the stop cut is recorded as
   failed with a cancellation reason.
 
@@ -24,6 +26,7 @@ import pytest
 from sqlalchemy import select
 
 from elspeth.contracts import PipelineRow
+from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.core.checkpoint import RecoveryManager
 from elspeth.core.landscape.schema import (
@@ -71,11 +74,14 @@ def _run(env: dict[str, Any], event: threading.Event) -> None:
     )
 
 
-def _resume(env: dict[str, Any]) -> None:
+def _resume(env: dict[str, Any]) -> bool:
+    """Resume the run. False when the resume is refused because the source was not read to its end."""
     with env["db"].connection() as conn:
         run_id = conn.execute(select(runs_table.c.run_id)).scalar_one()
     recovery = RecoveryManager(env["db"], env["checkpoints"])
     check = recovery.can_resume(run_id, env["graph"])
+    if not check.can_resume and check.cause is ResumeRefusalCause.SOURCE_NOT_EXHAUSTED:
+        return False
     assert check.can_resume, check.reason
     env["orchestrator"].resume(
         resume_point=recovery.get_resume_point(run_id, env["graph"]),
@@ -84,6 +90,7 @@ def _resume(env: dict[str, Any]) -> None:
         settings=env["settings"],
         payload_store=env["payload_store"],
     )
+    return True
 
 
 def _status(env: dict[str, Any]) -> str:
@@ -179,7 +186,12 @@ def _sweep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fixture: str) -> tup
         resumed = first_status in {"interrupted", "failed"}
         if resumed:
             try:
-                _resume(env)
+                if not _resume(env):
+                    # Declared: the run is recorded interrupted and the resume
+                    # says a fresh run is needed, because rows were left unread.
+                    assert first_status == "interrupted"
+                    classes["interrupted-source-unread"] += 1
+                    continue
             except Exception as exc:
                 silent.append((stop_at, f"{first_status} after {raised}; the resume raised {type(exc).__name__}: {exc}"))
                 classes["resume-raised"] += 1
@@ -205,7 +217,7 @@ def test_a_stop_at_any_read_is_equal_resumable_or_declared(tmp_path: Path, monke
     assert silent == []
     # The sweep must reach a stop that interrupts and a stop that changes nothing.
     assert classes["resumed-equal"] > 0
-    assert classes["equal"] + classes["resumed-equal"] + classes["declared-cancelled-row"] == reads
+    assert classes["equal"] + classes["resumed-equal"] + classes["declared-cancelled-row"] + classes["interrupted-source-unread"] == reads
 
 
 def test_the_sweep_sees_a_stop_that_is_not_recorded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
