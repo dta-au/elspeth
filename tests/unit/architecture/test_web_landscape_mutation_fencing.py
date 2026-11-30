@@ -1015,7 +1015,18 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
 # nothing ran under (same verb and lease-owner arguments as the drain's
 # existing failure arm). Measured by listing the scanner's callers on this
 # tree and on a git archive of faf7b8bad; no other caller differs.
-_EXPECTED_CALL_COUNT = 278
+# Source admission (2026-11-30): 277 -> 275. Arrived 1, departed 3, moved 0.
+# Departed: DataverseSource._load_rows -> ctx.record_validation_error#5 and #6
+# (the first-row and sparse field-cap handlers and the contract handler are now
+# one handler, #4, after the shared admission step) and
+# JSONSource._validate_and_yield -> ctx.record_validation_error#1 (the contract
+# handler now records through JSONSource._record_validation_failure, as the
+# other handlers in that method do). Arrived:
+# BlobRowsSource._validate_and_yield -> ctx.record_validation_error#2 (the
+# contract handler this source did not have). Measured with this file's own
+# scanner against a git archive of faf7b8bad, which reproduces 277.
+# Both together: 277 -> 276 (278 less the net two departures above).
+_EXPECTED_CALL_COUNT = 276
 # Release integration retains the ACA callers and the Dataverse lifecycle
 # wrapper: six validation writes move from load() to _load_rows().
 # AGG-ERROR-EDGE: 0b7a9382… -> d82c45a5…, the one caller added above.
@@ -1048,7 +1059,10 @@ _EXPECTED_CALL_COUNT = 278
 # departure named at _EXPECTED_CALL_COUNT.
 # Work admission: b7256fe4… -> the value below, the move and the arrival
 # named at _EXPECTED_CALL_COUNT.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "df81ab44ecf1dacbfcaa7e560ff94cb725d7c0f5849927391e68cec3aa291428"
+# Source admission (2026-11-30): b7256fe4… -> the value below, the one arrival
+# and three departures named at _EXPECTED_CALL_COUNT.
+# Both together: the value below, measured on the tree that carries both.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "5888154bf45a607ccc06518923758d4b7f6d37deb48526c4a9f3e81a63c875d2"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,

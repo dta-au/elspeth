@@ -246,6 +246,19 @@ class TestBlobRowsValidationFailureText:
             list(source.load(ctx))
 
 
+class TestBlobRowsFieldSet:
+    def test_every_emitted_row_carries_exactly_the_declared_field_set(self, ctx: PluginContext) -> None:
+        from elspeth.plugins.sources.blob_rows import _ROW_FIELDS
+
+        source, _ = _make_source(_config([_entry(1), _entry(2)]))
+        rows = list(source.load(ctx))
+
+        assert len(rows) == 2
+        assert all(tuple(row.row) == _ROW_FIELDS for row in rows)
+        contract = source.require_schema_contract()
+        assert tuple(field.normalized_name for field in contract.fields) == _ROW_FIELDS
+
+
 class TestBlobRowsDiscovery:
     def test_manager_discovers_blob_rows(self) -> None:
         from elspeth.plugins.infrastructure.manager import PluginManager

@@ -541,12 +541,13 @@ from typing import Any
 from pydantic import Field, ValidationError
 
 from elspeth.contracts import Determinism, PluginSchema, SourceRow
-from elspeth.contracts.contract_builder import ContractBuilder
+from elspeth.contracts.contract_builder import ContractBuilder, ContractRowRejected
 from elspeth.contracts.schema_contract_factory import create_contract_from_config
 from elspeth.plugins.infrastructure.base import BaseSource
 from elspeth.plugins.infrastructure.config_base import SourceDataConfig
 from elspeth.contracts.contexts import SourceContext
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
+from elspeth.plugins.sources._schema_admission import admit_source_row
 
 
 class MySourceConfig(SourceDataConfig):
@@ -603,35 +604,41 @@ class MySource(BaseSource):
 
             try:
                 validated = self._schema_class.model_validate(row)
-                validated_row = validated.to_row()
 
-                if self._contract_builder is not None and not self._first_valid_row_processed:
-                    field_resolution = {field: field for field in validated_row}
-                    self._contract_builder.process_first_row(validated_row, field_resolution)
-                    self.set_schema_contract(self._contract_builder.contract)
-                    self._first_valid_row_processed = True
-
-                contract = self.require_schema_contract()
-                if contract.locked:
-                    violations = contract.validate(validated_row)
-                    if violations:
-                        error_msg = "; ".join(str(v) for v in violations)
-                        ctx.record_validation_error(
+                # Check the row against the contract BEFORE publishing anything
+                # it would add. Store the builder and contract only once the
+                # row is accepted; a rejected row must leave both unchanged.
+                try:
+                    admitted = admit_source_row(
+                        validated,
+                        schema_config=self._schema_config,
+                        builder=self._contract_builder,
+                        contract=self.get_schema_contract(),
+                        resolution=None,  # this source has no header normalization
+                        infer_sparse=False,  # every row has the same fields
+                        source_row_index=index,
+                    )
+                except ContractRowRejected as e:
+                    validated_row = validated.to_row()
+                    ctx.record_validation_error(
+                        row=validated_row,
+                        error=str(e),
+                        schema_mode=self._schema_config.mode,
+                        destination=self._on_validation_failure,
+                    )
+                    if self._on_validation_failure != "discard":
+                        yield SourceRow.quarantined(
                             row=validated_row,
-                            error=error_msg,
-                            schema_mode=self._schema_config.mode,
+                            error=str(e),
                             destination=self._on_validation_failure,
+                            source_row_index=index,
                         )
-                        if self._on_validation_failure != "discard":
-                            yield SourceRow.quarantined(
-                                row=validated_row,
-                                error=error_msg,
-                                destination=self._on_validation_failure,
-                                source_row_index=index,
-                            )
-                        continue
+                    continue
+                self._contract_builder = admitted.builder
+                self.set_schema_contract(admitted.contract)
+                self._first_valid_row_processed = True
 
-                yield SourceRow.valid(validated_row, contract=contract, source_row_index=index)
+                yield admitted.source_row
 
             except ValidationError as e:
                 ctx.record_validation_error(
