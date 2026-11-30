@@ -3021,9 +3021,9 @@ class RowProcessor:
         barrier coordinator, lost-branch in _notify_coalesce_closer_of_loss) so the audit
         RowResult shape cannot drift between them.
 
-        This constructs ONLY the RowResult — it does NOT emit telemetry or record outcomes.
-        Each call site retains its own telemetry handling (e.g. _notify_coalesce_closer_of_loss
-        deliberately does not emit TokenCompleted here, deferring to accumulate_row_outcomes).
+        This constructs only the RowResult; callers handle the scheduler handoff,
+        telemetry, and outcome recording. The loss-notification caller does not
+        emit TokenCompleted here.
         """
         sink_name = self._nav.resolve_coalesce_sink(coalesce_name, context=context)
         return RowResult(
@@ -3932,23 +3932,22 @@ class RowProcessor:
             if outcome.join_group_id is None:
                 raise OrchestrationInvariantError("CoalesceOutcome.merged_token is set but join_group_id is None — invariant violated")
             if self._nav.resolve_next_node(coalesce_node_id) is None:
+                terminal_result = self._terminal_coalesce_row_result(
+                    outcome.merged_token,
+                    coalesce_name,
+                    join_group_id=outcome.join_group_id,
+                    context=f"branch-loss notification for row '{current_token.row_id}'",
+                )
                 self._complete_coalesce_fire(
                     coalesce_name=coalesce_name,
                     consumed_tokens=tuple(outcome.consumed_tokens),
                     scope_row_id=current_token.row_id,
+                    merged_sink_result=terminal_result,
                 )
-                # Terminal coalesce — no downstream transforms.
-                # Do NOT emit TokenCompleted here: the merged token still
-                # needs to flow through the sink write for durable recording.
-                # Telemetry is emitted later by accumulate_row_outcomes.
-                return [
-                    self._terminal_coalesce_row_result(
-                        outcome.merged_token,
-                        coalesce_name,
-                        join_group_id=outcome.join_group_id,
-                        context=f"branch-loss notification for row '{current_token.row_id}'",
-                    ),
-                ]
+                # Terminal coalesce — the merged sink handoff is durable with
+                # the consumed inputs. The returned result carries that handoff
+                # to the sink write. No TokenCompleted is emitted here.
+                return [replace(terminal_result, scheduler_pending_sink=True)]
             # Non-terminal — consume held siblings and emit the merged child's
             # READY continuation in ONE atomic journal transition (F1/D6),
             # then resume the merged token at the coalesce step.
@@ -4766,12 +4765,11 @@ class RowProcessor:
 
         Consumes the fired group's BLOCKED rows and emits the merged output in
         the same transaction (F1/D6) — a crash after the branches are consumed
-        can no longer lose the merged output. Non-terminal coalesces pass
-        ``merged_item`` (a READY continuation); intake-fired TERMINAL
-        coalesces pass ``merged_sink_result`` (the COALESCED sink-bound
-        result), emitted as a fresh PENDING_SINK row on the terminal lane so
-        the merged output is journal-durable before the in-process sink write
-        (closing the historical in-claim memory-only ride).
+        can no longer lose the merged output. Non-terminal and timeout/EOF
+        coalesces pass ``merged_item`` (a READY continuation); intake- and
+        loss-fired terminal coalesces pass ``merged_sink_result`` (the
+        COALESCED sink-bound result), emitted as a fresh PENDING_SINK row
+        before the in-process sink write.
 
         COALESCE barriers share ONE ``barrier_key`` (the coalesce_name) across
         every row pending at the coalesce, so ``scope_row_id`` (the firing
