@@ -464,7 +464,7 @@ def drain_late_work_to_sinks(
     """
     late_results = processor.drain_scheduled_work(ctx)
     work_prevented = work_was_prevented(processor.work_prevented)
-    if not late_results:
+    if not late_results and not work_prevented:
         return False
     accumulate_row_outcomes(late_results, counters, pending_tokens)
     flush_sinks(work_prevented)
