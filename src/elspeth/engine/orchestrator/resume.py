@@ -752,6 +752,7 @@ class ResumeCoordinator:
         coordination_token: CoordinationToken,
         heartbeat: RunHeartbeatThread,
         duration_seconds: float,
+        shutdown_event: threading.Event | None,
     ) -> RunResult:
         """Complete the shared successful-resume ceremony."""
         # Durable post-condition, same as the fresh-run path
@@ -761,6 +762,17 @@ class ResumeCoordinator:
         assert_bound_groups_settled_from_audit(self._db, run_id, graph)
         terminal_status, audit_counters = derive_resume_terminal_status_from_audit(factory, run_id)
         heartbeat.check_and_raise()
+        if shutdown_requested(shutdown_event):
+            raise GracefulShutdownError(
+                rows_processed=audit_counters.rows_processed,
+                run_id=run_id,
+                rows_succeeded=audit_counters.rows_succeeded,
+                rows_failed=audit_counters.rows_failed,
+                rows_quarantined=audit_counters.rows_quarantined,
+                rows_routed_success=audit_counters.rows_routed_success,
+                rows_routed_failure=audit_counters.rows_routed_failure,
+                routed_destinations=dict(audit_counters.routed_destinations),
+            )
         factory.run_lifecycle.finalize_run(terminal_status, coordination_token=coordination_token)
         result = audit_counters.to_run_result(run_id, terminal_status)
 
@@ -1092,6 +1104,7 @@ class ResumeCoordinator:
                     coordination_token=coordination_token,
                     heartbeat=_heartbeat,
                     duration_seconds=0.0,
+                    shutdown_event=shutdown_event,
                 )
 
             with shutdown_ctx as active_event:
@@ -1170,6 +1183,7 @@ class ResumeCoordinator:
                 coordination_token=coordination_token,
                 heartbeat=_heartbeat,
                 duration_seconds=time.perf_counter() - resume_start_time,
+                shutdown_event=active_event,
             )
         except GracefulShutdownError as shutdown_exc:
             # ADR-030 §A.3: stop the heartbeat thread before the seat is released.
