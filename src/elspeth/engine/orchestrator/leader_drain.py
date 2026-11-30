@@ -467,7 +467,7 @@ def drain_late_work_to_sinks(
     if not late_results and not work_prevented:
         return False
     accumulate_row_outcomes(late_results, counters, pending_tokens)
-    flush_sinks(not late_results and not work_prevented)
+    flush_sinks(work_prevented)
     return True
 
 
