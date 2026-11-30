@@ -580,7 +580,7 @@ class CollectorExecutor:
             raise OrchestrationInvariantError(
                 f"Member {member_key!r} already arrived at collector '{collector_name}' but was reported lost — processor bug."
             )
-        if member_key in pending.lost and opened_here is not None:
+        if member_key in pending.lost and not opened_here:
             raise OrchestrationInvariantError(
                 f"Member {member_key!r} already marked lost at collector '{collector_name}' — "
                 f"duplicate loss notification (the replay must dedup with has_replayed_member_loss first)."
