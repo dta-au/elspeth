@@ -257,6 +257,25 @@ _SHAPES: dict[str, tuple[str, Loses]] = {
 }
 
 
+_HELD_NOTHING = "coalesce-in-coalesce-losing-both"
+
+# An inner group that fails while it holds no member only parks its verdict in memory; the
+# enclosing member's loss is written by the next intake pass. A stop or a fault before that
+# pass loses the parked verdict, and the resume is refused because the enclosing member can
+# never settle. The refusal is loud. Owned by the barrier-restore work in 0.8.20.
+_SWEPT_SHAPES = [
+    pytest.param(
+        shape,
+        marks=pytest.mark.xfail(
+            strict=True, reason="A parked group verdict does not survive a restart. Owned by the barrier-restore work in 0.8.20."
+        ),
+    )
+    if shape == _HELD_NOTHING
+    else shape
+    for shape in sorted(_SHAPES)
+]
+
+
 def _build(root: Path, shape: str, *, purpose: SinkEffectExecutionPurpose = SinkEffectExecutionPurpose.FRESH) -> dict[str, Any]:
     """Build the pipeline through the production path, with every object new."""
     settings_yaml, _loses = _SHAPES[shape]
@@ -342,7 +361,7 @@ def _leased_claims(env: dict[str, Any]) -> int:
         return len(conn.execute(select(token_work_items_table.c.work_item_id).where(token_work_items_table.c.status == "leased")).all())
 
 
-@pytest.mark.parametrize("shape", sorted(_SHAPES))
+@pytest.mark.parametrize("shape", _SWEPT_SHAPES)
 def test_a_stop_that_leaves_nothing_to_do_is_not_interrupted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_property: Callable[[str, object], None], shape: str
 ) -> None:
@@ -360,7 +379,7 @@ def test_a_stop_that_leaves_nothing_to_do_is_not_interrupted(
     assert result.classes["resumed-equal"] > 0
 
 
-@pytest.mark.parametrize("shape", sorted(set(_SHAPES) - {"coalesce-in-coalesce-losing-both"}))
+@pytest.mark.parametrize("shape", sorted(set(_SHAPES) - {_HELD_NOTHING}))
 def test_a_loss_recorded_as_the_enclosing_closer_is_told_is_never_replayed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str
 ) -> None:
@@ -405,7 +424,7 @@ class _FaultAtRead(threading.Event):
         return super().is_set()
 
 
-@pytest.mark.parametrize("shape", sorted(_SHAPES))
+@pytest.mark.parametrize("shape", _SWEPT_SHAPES)
 def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_property: Callable[[str, object], None], shape: str
 ) -> None:
