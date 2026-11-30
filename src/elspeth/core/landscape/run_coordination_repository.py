@@ -1199,7 +1199,7 @@ class RunCoordinationRepository:
             .values(status=RunStatus.RUNNING.value, completed_at=None, reproducibility_grade=None)
         )
 
-        if prior_worker is not None and prior_worker != worker_id:
+        if prior_worker is not None and prior_worker == worker_id:
             evicted = conn.execute(
                 update(run_workers_table)
                 .where(
