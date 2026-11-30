@@ -1070,7 +1070,7 @@ class ResumeCoordinator:
                 # closes it.
                 collector_groups_awaiting_verdict = factory.barrier_restore.collector_groups_awaiting_verdict(
                     run_id=run_id,
-                    closers=(),
+                    closers=graph.get_group_bindings().collector_closers(),
                 )
                 # A loss no leader has adopted is replayed by the first intake
                 # pass, whatever its closer and whatever the group's policy.
