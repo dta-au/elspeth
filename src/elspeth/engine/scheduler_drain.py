@@ -935,7 +935,7 @@ class SchedulerDrainCoordinator:
     def _record_work_left_behind(self, pending_items: dict[str, WorkItem]) -> None:
         """Record that a stop ended this drain with claimable work still waiting."""
         if pending_items or self._scheduler.count_unquiesced_work(run_id=self._run_id) > 0:
-            self._work_prevented.record()
+            return
 
     def _preserve_unstarted_claim(self, claimed: TokenWorkItem) -> None:
         """Keep an unstarted claim undecided for ordinary immediate resume.
