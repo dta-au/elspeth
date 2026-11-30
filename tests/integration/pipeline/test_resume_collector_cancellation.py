@@ -375,6 +375,27 @@ def test_stop_at_the_last_end_of_input_intake_leaves_an_empty_group_for_the_resu
     monkeypatch.setattr(JSONExplode, "passes_through_input", True)
     monkeypatch.setattr(JSONExplode, "can_drop_rows", True)
     monkeypatch.setattr(JSONExplode, "process", emit_empty)
+    # A leader closes an empty group inside the opener's own claim. A group
+    # minted by another worker has no such close, and is found by the leader's
+    # intake instead; withholding the in-claim close gives the same durable state.
+    original_pass = RowProcessor._run_barrier_intake_pass
+    original_close = CollectorExecutor.notify_empty_group
+    inside_intake: list[bool] = []
+
+    def flagged_pass(self: RowProcessor, ctx: PluginContext):
+        inside_intake.append(True)
+        try:
+            return original_pass(self, ctx)
+        finally:
+            inside_intake.pop()
+
+    def close_from_intake_only(self: CollectorExecutor, collector_name: str, group_id: str, ctx: PluginContext):
+        if not inside_intake:
+            return None
+        return original_close(self, collector_name, group_id, ctx)
+
+    monkeypatch.setattr(RowProcessor, "_run_barrier_intake_pass", flagged_pass)
+    monkeypatch.setattr(CollectorExecutor, "notify_empty_group", close_from_intake_only)
     original_intake = RowProcessor.run_barrier_intake
     intakes: list[str] = []
 
@@ -431,7 +452,7 @@ def test_stop_at_the_last_end_of_input_intake_leaves_an_empty_group_for_the_resu
     actual.pop("run_id")
     assert actual == expected
     with env["db"].connection() as conn:
-        assert conn.execute(select(collector_group_failures_table.c.failure_reason)).scalars().all() == ["collector_missing_members"]
+        assert conn.execute(select(collector_group_failures_table.c.failure_reason)).scalars().all() == ["empty_expansion"]
 
 
 def _group_verdicts(env: dict[str, Any]) -> list[str]:
