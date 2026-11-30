@@ -305,7 +305,7 @@ def run_resume_processing_loop(
     # end-of-input flush would have resolved is read here. A stop that
     # prevented nothing does not interrupt.
     if shutdown_requested(shutdown_event) and processor.owed_barrier_work().any:
-        pass
+        processor.work_prevented.record()
     interrupted_by_shutdown = work_was_prevented(processor.work_prevented)
     if not interrupted_by_shutdown and flush_end_of_input:
         # CRITICAL: Flush remaining barriers only at true end-of-source.
