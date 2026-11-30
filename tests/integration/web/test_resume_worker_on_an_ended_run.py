@@ -188,7 +188,7 @@ async def _scenario(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: _Case
             output_when_ended = _output(run)
             finalisations_when_ended = list(run.output_finalisations)
 
-            await _submit_resume_worker(run)
+            transferred = await _submit_resume_worker(run)
             # The worker's lease is handed back when its submission completes, whatever it returned.
             await run.until(lambda: _fence_released(run))
             await run.until(run.thread_has_left_the_run)
@@ -213,7 +213,16 @@ async def _scenario(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: _Case
         assert before["checkpoints"] == 0 and sum(purged) > 0, before
     # The worker writes nothing: the run stays a recovery candidate.
     assert after_worker["sessions"] == before["sessions"], after_worker
-    assert len(deferrals) == 1, deferrals
+    # A resume worker took the lease, and the one deferral is the worker's own
+    # precheck refusal, not one of recover_run's sites (which log the same event).
+    assert transferred is True
+    expected_cause = {
+        "completed": "missing_baseline",
+        "empty": "missing_baseline",
+        "completed_with_failures": "missing_baseline",
+        "failed": "incomplete_source",
+    }[case]
+    assert deferrals == [expected_cause], deferrals
     # The recovery pass reconciles the run to its own recorded outcome.
     assert final["status"] == expected_audit, final.get("error")
     # Output disposition: what the run published when it ended is left as it was.
