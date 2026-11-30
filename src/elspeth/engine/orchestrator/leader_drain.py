@@ -261,6 +261,9 @@ class LeaderDrainCoordinator:
                 the same resumable GracefulShutdownError the source loop and sink
                 flush raise (counter-bearing, run_id-scoped), not a bare message.
                 """
+                # Peers still hold claims, or decided rows still await a
+                # sink: the stop keeps this leader from finishing them.
+                loop_ctx.processor.work_prevented.record()
                 _c = loop_ctx.counters
                 return GracefulShutdownError(
                     rows_processed=_c.rows_processed,

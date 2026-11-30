@@ -259,20 +259,17 @@ def run_resume_processing_loop(
     coalesce_node_map = dict(loop_ctx.coalesce_node_map)
     row_union_executor = processor.row_union_executor
 
-    # A buffered-only resume carries restored aggregation/coalesce state. If
-    # shutdown is already requested, honor it before any end-of-source flush
-    # work so buffered state is checkpointed again instead of being flushed to
-    # sinks.
-    interrupted_by_shutdown = shutdown_requested(shutdown_event)
+    # A stop already requested is honoured before any sweep or end-of-input
+    # flush, so restored barrier state stays pending for the next checkpoint
+    # instead of being failed or flushed to sinks.
+    stop_at_entry = shutdown_requested(shutdown_event)
 
     # elspeth-0bffbd1af1 / elspeth-321f335ff2: restored pending groups carry
     # backdated arrival anchors, so a group whose timeout expired during
     # downtime is already stale HERE — sweep it closed before the scheduler
-    # drain can supply its missing branch and complete it. Skipped on an
-    # already-requested shutdown so restored barrier state stays pending for
-    # the next checkpoint instead of being failed by the sweep. Coalesce
-    # before row_union: the same order as every other sweep boundary.
-    if not interrupted_by_shutdown and coalesce_executor is not None:
+    # drain can supply its missing branch and complete it. Coalesce before
+    # row_union: the same order as every other sweep boundary.
+    if not stop_at_entry and coalesce_executor is not None:
         handle_coalesce_timeouts(
             coalesce_executor=coalesce_executor,
             coalesce_node_map=coalesce_node_map,
@@ -282,7 +279,7 @@ def run_resume_processing_loop(
             pending_tokens=pending_tokens,
         )
 
-    if not interrupted_by_shutdown and not shutdown_requested(shutdown_event) and row_union_executor is not None:
+    if not stop_at_entry and not shutdown_requested(shutdown_event) and row_union_executor is not None:
         handle_row_union_timeouts(
             row_union_executor=row_union_executor,
             processor=processor,
@@ -290,27 +287,26 @@ def run_resume_processing_loop(
             counters=counters,
         )
 
-    if not interrupted_by_shutdown and processor.has_scheduled_work():
-        if shutdown_requested(shutdown_event):
-            # The stop arrived during the sweeps above; the waiting work is
-            # not drained.
-            processor.work_prevented.record()
-        else:
-            # Tokens already queued for a sink in this pass: freshly ingested
-            # snapshot rows, and rows a timeout sweep above released. The
-            # durable PENDING_SINK rehydration sees those same tokens; retain
-            # only results not accumulated this pass.
-            already_pending = {token.token_id for bucket in pending_tokens.values() for token, _ in bucket}
-            results = processor.drain_scheduled_work(ctx)
-            newly_recovered = tuple(result for result in results if result.token.token_id not in already_pending)
-            counters.rows_processed += len({result.token.row_id for result in newly_recovered})
-            accumulate_row_outcomes(newly_recovered, counters, pending_tokens)
+    if processor.has_scheduled_work():
+        # Under a stop the drain starts no claim: it hands decided rows that
+        # await a sink back to this pass and records any work it leaves
+        # waiting. Tokens already queued for a sink in this pass (freshly
+        # ingested snapshot rows, rows a timeout sweep above released) come
+        # back from the same rehydration; retain only results not
+        # accumulated this pass.
+        already_pending = {token.token_id for bucket in pending_tokens.values() for token, _ in bucket}
+        results = processor.drain_scheduled_work(ctx)
+        newly_recovered = tuple(result for result in results if result.token.token_id not in already_pending)
+        counters.rows_processed += len({result.token.row_id for result in newly_recovered})
+        accumulate_row_outcomes(newly_recovered, counters, pending_tokens)
 
-    # A stop can arrive while a recovered claim is running. Where it kept
-    # work from running, the drain or a sweep recorded that; carry the record
-    # to the sink/checkpoint path before EOF can resolve buffered groups or
-    # finalize the run. A stop that prevented nothing does not interrupt.
-    interrupted_by_shutdown = interrupted_by_shutdown or work_was_prevented(processor.work_prevented)
+    # The stop prevents work only where the run still owes some: the drain
+    # recorded rows it left waiting, and barrier state the skipped sweeps and
+    # end-of-input flush would have resolved is read here. A stop that
+    # prevented nothing does not interrupt.
+    if shutdown_requested(shutdown_event) and processor.owed_barrier_work().any:
+        processor.work_prevented.record()
+    interrupted_by_shutdown = work_was_prevented(processor.work_prevented)
     if not interrupted_by_shutdown and flush_end_of_input:
         # CRITICAL: Flush remaining barriers only at true end-of-source.
         # ADR-030 §D steps 2-3 (slice 3): journal-quiescence gate, then the

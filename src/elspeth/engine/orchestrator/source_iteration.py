@@ -674,8 +674,16 @@ class SourceIterationDriver:
                     RunSourceLifecycleState.INTERRUPTED,
                     coordination_token=coordination_token,
                 )
+                # The source was not read to its end: its remaining rows are
+                # work the stop prevented.
+                processor.work_prevented.record()
                 stopped_at = time.perf_counter()
-                return LoopResult(interrupted=True, start_time=stopped_at, phase_start=stopped_at, last_progress_time=stopped_at)
+                return LoopResult(
+                    interrupted=work_was_prevented(processor.work_prevented),
+                    start_time=stopped_at,
+                    phase_start=stopped_at,
+                    last_progress_time=stopped_at,
+                )
             # The operation's metadata commits before the large blob is
             # published. A crash at either side leaves no unreferenced source
             # copy; lifecycle stays LOADING until both writes are complete.
@@ -779,9 +787,16 @@ class SourceIterationDriver:
                     else:
                         pending_source_item = advance_source(admit_source_advance(), source_iterator)
                 except (WorkAdmissionRefused, SourceShutdownRequested):
+                    # The source was not advanced: its unread rows are work
+                    # the stop prevented.
                     interrupted_by_shutdown = True
+                    processor.work_prevented.record()
                 except StopIteration:
-                    interrupted_by_shutdown = source_shutdown_requested()
+                    # A source may end its iteration early on a stop, so an
+                    # end reported under a stop is not proof of exhaustion.
+                    if source_shutdown_requested():
+                        interrupted_by_shutdown = True
+                        processor.work_prevented.record()
                     source_exhausted = not interrupted_by_shutdown
 
                 # Deferred recording flags — field resolution after first iteration,
@@ -829,9 +844,12 @@ class SourceIterationDriver:
                                     source_item = advance_source(admit_source_advance(), source_iterator)
                             except (WorkAdmissionRefused, SourceShutdownRequested):
                                 interrupted_by_shutdown = True
+                                processor.work_prevented.record()
                                 break
                             except StopIteration:
-                                interrupted_by_shutdown = source_shutdown_requested()
+                                if source_shutdown_requested():
+                                    interrupted_by_shutdown = True
+                                    processor.work_prevented.record()
                                 source_exhausted = not interrupted_by_shutdown
                                 break
 
@@ -922,7 +940,10 @@ class SourceIterationDriver:
                             if check_coordination_latch is not None:
                                 check_coordination_latch()
                             if shutdown_requested(shutdown_event):
+                                # The source is not advanced again; its unread
+                                # rows are work the stop prevented.
                                 interrupted_by_shutdown = True
+                                processor.work_prevented.record()
                                 break
                             continue
 
@@ -1007,6 +1028,7 @@ class SourceIterationDriver:
                         # an exhausted source, resume requeues it.
                         if shutdown_requested(shutdown_event):
                             interrupted_by_shutdown = True
+                            processor.work_prevented.record()
                             break
 
                         # Restore operation_id for next iteration (generators execute on next())
@@ -1062,7 +1084,7 @@ class SourceIterationDriver:
                     idle_pump.stop()
 
         return LoopResult(
-            interrupted=interrupted_by_shutdown or work_was_prevented(processor.work_prevented),
+            interrupted=work_was_prevented(processor.work_prevented),
             start_time=start_time,
             phase_start=phase_start,
             last_progress_time=last_progress_time,
