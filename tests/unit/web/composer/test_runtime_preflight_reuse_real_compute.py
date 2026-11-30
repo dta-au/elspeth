@@ -56,7 +56,6 @@ from .test_runtime_preflight_blob_reuse import _BlobRows
 
 pytestmark = pytest.mark.anyio
 
-
 _USER = "user-1"
 
 

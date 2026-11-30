@@ -52,7 +52,7 @@ For these, ``litellm.get_model_info`` can ask a server about the model:
 Lemonade's server for every model, Ollama's server for a model outside the
 catalogue, and the Hugging Face hub for a model's configuration. LiteLLM
 declares no such set, so it is named here. The offline gate in the
-post-call pricing tests drive every catalogue key and every LiteLLM provider
+post-call pricing tests drives every catalogue key and every LiteLLM provider
 with connections refused, so a LiteLLM upgrade that adds another such
 provider fails that gate.
 """

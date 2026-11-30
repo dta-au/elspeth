@@ -272,6 +272,7 @@ async def test_validate_route_reuses_the_memo_for_the_same_explicit_state(
 
     assert first.status_code == 200
     assert second.status_code == 200
+    assert first.json()["is_valid"] is True
     assert second.json() == first.json()
     assert spy.call_count == expected_inner_runs
 
