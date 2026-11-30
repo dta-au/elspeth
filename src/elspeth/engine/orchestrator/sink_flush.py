@@ -388,7 +388,7 @@ class SinkFlushCoordinator:
         # If shutdown interrupted the loop, raise after all pending work is flushed.
         # At this point: sink writes are done, and any buffered aggregation/coalesce
         # state that we intentionally preserved can be checkpointed for resume.
-        if interrupted_by_shutdown or (loop_ctx.ctx.shutdown_event is not None and loop_ctx.ctx.shutdown_event.is_set()):
+        if interrupted_by_shutdown:
             self._checkpoints.checkpoint_interrupted_progress(loop_ctx, coordination_token=coordination_token)
             raise GracefulShutdownError(
                 rows_processed=counters.rows_processed,
