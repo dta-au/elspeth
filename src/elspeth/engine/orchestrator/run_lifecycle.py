@@ -648,7 +648,7 @@ class RunLifecycleCoordinator:
 
             # Complete run with reproducibility grade computation
             _check_combined_coordination_latch()
-            if shutdown_requested(active_event):
+            if shutdown_requested(None):
                 raise GracefulShutdownError(
                     rows_processed=audit_counters.rows_processed,
                     run_id=run.run_id,
