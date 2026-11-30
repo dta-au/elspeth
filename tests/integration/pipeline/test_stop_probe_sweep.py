@@ -87,14 +87,19 @@ def _run(env: dict[str, Any], event: threading.Event) -> None:
     )
 
 
-def _resume(env: dict[str, Any]) -> bool:
-    """Resume the run. False when the resume is refused because the source was not read to its end."""
+# Refusals the resume check states with a typed cause: rows were left unread, or a group
+# member can never settle.
+_DECLARED_REFUSALS = (ResumeRefusalCause.SOURCE_NOT_EXHAUSTED, ResumeRefusalCause.GROUP_UNSATISFIABLE)
+
+
+def _resume(env: dict[str, Any]) -> ResumeRefusalCause | None:
+    """Resume the run. Returns the cause when the resume check refuses with a declared cause."""
     with env["db"].connection() as conn:
         run_id = conn.execute(select(runs_table.c.run_id)).scalar_one()
     recovery = RecoveryManager(env["db"], env["checkpoints"])
     check = recovery.can_resume(run_id, env["graph"])
-    if not check.can_resume and check.cause is ResumeRefusalCause.SOURCE_NOT_EXHAUSTED:
-        return False
+    if not check.can_resume and check.cause in _DECLARED_REFUSALS:
+        return check.cause
     assert check.can_resume, check.reason
     env["orchestrator"].resume(
         resume_point=recovery.get_resume_point(run_id, env["graph"]),
@@ -103,7 +108,7 @@ def _resume(env: dict[str, Any]) -> bool:
         settings=env["settings"],
         payload_store=env["payload_store"],
     )
-    return True
+    return None
 
 
 def _status(env: dict[str, Any]) -> str:
@@ -131,15 +136,16 @@ def _signature(env: dict[str, Any], root: Path) -> tuple[Any, ...]:
     return _status(env), tuple(outcomes), tuple(verdicts), tuple(sorted(sinks.items()))
 
 
-def _declares_a_cancelled_row(env: dict[str, Any]) -> bool:
+def _cancellation_reasons(env: dict[str, Any]) -> Counter[str]:
+    """The cancellation reasons the run recorded against rows a stop cut."""
     with env["db"].connection() as conn:
         texts = [text for (text,) in conn.execute(select(node_states_table.c.error_json)).all() if text]
         texts += [text for (text,) in conn.execute(select(token_outcomes_table.c.context_json)).all() if text]
         # A row cut between two operations of one claim fails through the transform's error route.
         routed = [json.loads(details)["reason"] for (details,) in conn.execute(select(transform_errors_table.c.error_details_json)).all()]
-    return any(reason in text for text in texts for reason in _CANCELLATION_REASONS) or any(
-        reason in _CANCELLATION_REASONS for reason in routed
-    )
+    found = Counter(reason for reason in routed if reason in _CANCELLATION_REASONS)
+    found.update(reason for text in texts for reason in _CANCELLATION_REASONS if reason in text)
+    return found
 
 
 def _undecided_tokens(env: dict[str, Any]) -> list[str]:
@@ -235,6 +241,8 @@ class Sweep:
     nothing_left: list[tuple[int, str]] = field(default_factory=list)
     # Refused resumes that left a token undecided or a sink row the control lacks.
     refused_unsettled: list[tuple[int, str]] = field(default_factory=list)
+    # Per stop that differs from the control with a declared cancellation: the reasons recorded.
+    declared_reasons: list[tuple[int, tuple[str, ...]]] = field(default_factory=list)
 
 
 def _sweep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fixture: str) -> Sweep:
@@ -270,7 +278,8 @@ def sweep_stops(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, build: Callable
         resumed = first_status in {"interrupted", "failed"}
         if resumed:
             try:
-                if not _resume(env):
+                refused = _resume(env)
+                if refused is ResumeRefusalCause.SOURCE_NOT_EXHAUSTED:
                     # Declared: the run is recorded interrupted and the resume
                     # says a fresh run is needed, because rows were left unread.
                     assert first_status == "interrupted"
@@ -279,6 +288,10 @@ def sweep_stops(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, build: Callable
                     if undecided or not _wrote_only_control_rows(before, control):
                         result.refused_unsettled.append((stop_at, f"undecided tokens {undecided}; sinks {before[3]}"))
                     continue
+                if refused is not None:
+                    # Declared and loud: the resume check names a member that can never settle.
+                    classes["refused-member-cannot-settle"] += 1
+                    continue
             except Exception as exc:
                 silent.append((stop_at, f"{first_status} after {raised}; the resume raised {type(exc).__name__}: {exc}"))
                 classes["resume-raised"] += 1
@@ -286,8 +299,9 @@ def sweep_stops(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, build: Callable
         seen = _signature(env, root)
         if seen == control:
             classes["resumed-equal" if resumed else "equal"] += 1
-        elif _declares_a_cancelled_row(env):
+        elif reasons := _cancellation_reasons(env):
             classes["declared-cancelled-row"] += 1
+            result.declared_reasons.append((stop_at, tuple(sorted(reasons))))
         else:
             classes["silent"] += 1
             silent.append((stop_at, f"first status {first_status} after {raised}; saw {seen}; control {control}"))
@@ -298,7 +312,7 @@ def tally(name: str, result: Sweep) -> str:
     return (
         f"stop-read sweep [{name}]: reads={result.reads} classes={dict(sorted(result.classes.items()))} "
         f"control_group_losses={len(result.control_loss_reasons)} interrupted_with_nothing_left={len(result.nothing_left)} "
-        f"refused_unsettled={len(result.refused_unsettled)}"
+        f"refused_unsettled={len(result.refused_unsettled)} declared={result.declared_reasons}"
     )
 
 

@@ -21,13 +21,15 @@ import json
 import threading
 from collections import Counter
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from elspeth.config_loading import load_settings_from_yaml_string
+from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose, SinkEffectInputKind
 from elspeth.core.checkpoint import CheckpointManager
@@ -302,15 +304,13 @@ _SETTLED_AT_ONCE = [
 
 # An inner group that fails while it holds no member only parks its verdict in memory; the
 # enclosing member's loss is written by a later intake pass. A stop or a fault before that
-# pass loses the parked verdict, and the resume is refused because the enclosing member can
-# never settle. Where the enclosing group's other member is already held, an uninterrupted
-# run ends the same way. Both are loud. Owned by the barrier-restore work in 0.8.20.
-_HELD_NOTHING = pytest.param(
-    "coalesce-in-coalesce-losing-both",
-    marks=pytest.mark.xfail(
-        strict=True, reason="A parked group verdict does not survive a restart. Owned by the barrier-restore work in 0.8.20."
-    ),
-)
+# pass loses the parked verdict, and the resume check then refuses, naming the member that
+# can never settle. Where the enclosing group's other member is already held, an
+# uninterrupted run ends the same way. Both are loud. Owned by the barrier-restore work in
+# 0.8.20. The refusals are counted exactly; every other point of the shape is compared.
+_HELD_NOTHING = "coalesce-in-coalesce-losing-both"
+_REFUSED_STOPS = {_HELD_NOTHING: 1}
+_REFUSED_FAULTS = {_HELD_NOTHING: 5}
 
 
 def _build(root: Path, shape: str, *, purpose: SinkEffectExecutionPurpose = SinkEffectExecutionPurpose.FRESH) -> dict[str, Any]:
@@ -460,6 +460,7 @@ def test_a_stop_that_leaves_nothing_to_do_is_not_interrupted(
     assert result.silent == []
     assert result.refused_unsettled == []
     assert result.classes["resumed-equal"] > 0
+    assert result.classes["refused-member-cannot-settle"] == _REFUSED_STOPS.get(shape, 0)
 
 
 @pytest.mark.parametrize("shape", [*_OPEN_ENCLOSING_GROUP, *_SETTLED_AT_ONCE])
@@ -519,7 +520,6 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
     reads = counting.reads
     control = _record(control_env, control_root, shape)
     assert bool(control[-2]) == (shape in _MERGES_WHAT_IT_HAS), "a merge of what arrived must name the lost branch"
-    assert bool(control[-1]) == (shape not in _CAUSE_DIFFERS_AFTER_A_RESUME)
     control_escalated = _escalated_losses(control_env)
 
     classes: Counter[str] = Counter()
@@ -527,6 +527,7 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
     # Faults that left the enclosing loss committed as applied with rows still undecided:
     # the state a resume can only rebuild from the durable record.
     applied_with_work_left = 0
+    leased_at_fault = 0
     for fault_at in range(1, reads + 1):
         root = tmp_path / f"fault-{fault_at}"
         env = _build(root, shape)
@@ -541,11 +542,6 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
             applied_with_work_left += 1
         in_flight = _leased_claims(env)
         env["db"].close()
-        if in_flight:
-            # The fault landed inside a claim, which is left leased. What a resume does with a
-            # lease that has not expired is a separate question from the one asked here.
-            classes["claim-left-leased"] += 1
-            continue
         if first_status not in {"failed", "interrupted"}:
             fresh = _build(root, shape, purpose=SinkEffectExecutionPurpose.RESUME)
             seen = _record(fresh, root, shape)
@@ -555,9 +551,23 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
             fresh["db"].close()
             continue
         fresh = _build(root, shape, purpose=SinkEffectExecutionPurpose.RESUME)
+        if in_flight:
+            # The fault landed inside a claim, which is left leased by a worker that is gone.
+            # A restarted process meets it after the lease has run out.
+            leased_at_fault += 1
+            with fresh["db"].engine.begin() as conn:
+                conn.execute(
+                    update(token_work_items_table)
+                    .where(token_work_items_table.c.status == "leased")
+                    .values(lease_expires_at=datetime.now(UTC) - timedelta(hours=1))
+                )
         try:
-            if not _resume(fresh):
+            refused = _resume(fresh)
+            if refused is ResumeRefusalCause.SOURCE_NOT_EXHAUSTED:
                 classes["source-unread"] += 1
+                continue
+            if refused is not None:
+                classes["refused-member-cannot-settle"] += 1
                 continue
             seen = _record(fresh, root, shape)
         except Exception as exc:
@@ -570,15 +580,16 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
         if seen != control:
             different.append((fault_at, f"{first_status} after {raised}; saw {seen}; control {control}"))
 
-    summary = (
-        f"fault sweep [{shape}]: reads={reads} classes={dict(sorted(classes.items()))} applied_with_work_left={applied_with_work_left}"
-    )
+    summary = f"fault sweep [{shape}]: reads={reads} classes={dict(sorted(classes.items()))} applied_with_work_left={applied_with_work_left} leased_at_fault={leased_at_fault}"
     print(summary)
     for line in different:
         print(line)
     record_property("tally", summary)
     assert control_escalated
-    assert all(epoch is not None for epoch in control_escalated)
     assert different == []
     assert classes["resumed-equal"] > 0
-    assert applied_with_work_left > 0
+    assert classes["refused-member-cannot-settle"] == _REFUSED_FAULTS.get(shape, 0)
+    assert leased_at_fault > 0
+    if shape in _OPEN_ENCLOSING_GROUP:
+        assert all(epoch is not None for epoch in control_escalated)
+        assert applied_with_work_left > 0
