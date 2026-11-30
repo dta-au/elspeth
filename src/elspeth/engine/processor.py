@@ -5515,11 +5515,3 @@ class RowProcessor:
             child_items,
             ctx=ctx,
         )
-
-
-def planted_branch_cursor(processor: RowProcessor, token: TokenInfo) -> object:
-    return processor._branch_to_coalesce.get(BranchName(token.branch_name or ""))
-
-
-def planted_reverse_walk(token: TokenInfo) -> object:
-    return next((frame for frame in reversed(token.lineage_path) if frame.kind is FrameKind.FORK), None)
