@@ -1,0 +1,290 @@
+"""A terminal coalesce's merged row reaches the coalesce's own sink on every fire path.
+
+A coalesce whose ``on_success`` names a sink can fire three ways: on a branch's
+arrival, on a branch's loss, and out of a claim (a timeout sweep or the
+end-of-input flush). The merged row must land in the coalesce's sink whichever
+way the merge fired, and whether or not the coalesce sits inside a branch of an
+outer fork that has no closer of its own.
+
+The out-of-claim fire is driven the way a deployment meets it: a stop request
+lands after one branch has arrived at the coalesce, the other branch's claim is
+handed back, and the run is resumed after the coalesce's timeout has passed.
+The resume's timeout sweep then merges the branch that did arrive.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from pathlib import Path
+from typing import Any
+
+import pytest
+from sqlalchemy import select
+
+from elspeth.config_loading import load_settings_from_yaml_string
+from elspeth.contracts import PipelineRow
+from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
+from elspeth.contracts.errors import GracefulShutdownError
+from elspeth.contracts.plugin_context import PluginContext
+from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose, SinkEffectInputKind
+from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
+from elspeth.core.config import CheckpointSettings
+from elspeth.core.dag import ExecutionGraph
+from elspeth.core.landscape import LandscapeDB
+from elspeth.core.landscape.schema import runs_table, token_work_items_table
+from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.engine.clock import MockClock
+from elspeth.engine.orchestrator import Orchestrator
+from elspeth.engine.orchestrator.preflight import (
+    assemble_and_validate_pipeline_config,
+    execution_sink_bindings_for_runtime,
+    execution_sinks_for_runtime,
+    sink_effect_modes_from_runtime_bindings,
+    validate_pipeline_sink_effect_capabilities,
+)
+from elspeth.plugins.infrastructure.results import TransformResult
+from elspeth.plugins.infrastructure.runtime_factory import instantiate_plugins_from_config
+from elspeth.plugins.transforms.llm.model_catalog import read_openrouter_catalog_snapshot_id
+from elspeth.plugins.transforms.value_transform import ValueTransform
+
+_TIMEOUT_SECONDS = 30
+
+_HEAD = """
+sources:
+  docs:
+    plugin: json
+    on_success: SOURCE_TARGET
+    options:
+      path: {input_path}
+      format: jsonl
+      on_validation_failure: discard
+      schema: {{mode: observed}}
+concurrency:
+  max_workers: 1
+sinks:
+  out:
+    plugin: json
+    on_write_failure: discard
+    options:
+      path: {out_path}
+      format: jsonl
+      schema: {{mode: observed}}
+  merged:
+    plugin: json
+    on_write_failure: discard
+    options:
+      path: {merged_path}
+      format: jsonl
+      schema: {{mode: observed}}
+"""
+
+_INNER = """
+  - name: inner_fork
+    input: INNER_INPUT
+    condition: "True"
+    routes: {{"true": fork, "false": discard}}
+    fork_to: [inner_a1, inner_a2]
+transforms:
+  - name: mark_a1
+    plugin: value_transform
+    input: inner_a1
+    on_success: in_a1
+    on_error: discard
+    options:
+      schema: {{mode: observed}}
+      operations: [{{target: marker, expression: "'a1'"}}]
+  - name: mark_a2
+    plugin: value_transform
+    input: inner_a2
+    on_success: in_a2
+    on_error: discard
+    options:
+      schema: {{mode: observed}}
+      operations: [{{target: marker, expression: "'a2'"}}]
+OUTER_TAIL
+coalesce:
+  - name: merge_inner
+    branches: {{inner_a1: in_a1, inner_a2: in_a2}}
+    policy: best_effort
+    timeout_seconds: 30
+    merge: nested
+    on_success: merged
+"""
+
+_OUTER_FORK = """
+gates:
+  - name: outer_fork
+    input: fork_input
+    condition: "True"
+    routes: {{"true": fork, "false": discard}}
+    fork_to: [outer_a, outer_b]
+"""
+
+_OUTER_TAIL = """
+  - name: tail_b
+    plugin: value_transform
+    input: outer_b
+    on_success: out
+    on_error: discard
+    options:
+      schema: {{mode: observed}}
+      operations: [{{target: marker, expression: "'b'"}}]
+"""
+
+_SHAPES = {
+    # The coalesce's fork is the only fork: no frame remains after the merge.
+    "flat": (
+        _HEAD.replace("SOURCE_TARGET", "inner_input") + "gates:" + _INNER.replace("INNER_INPUT", "inner_input").replace("OUTER_TAIL", "")
+    ),
+    # The coalesce sits in one branch of an outer fork that has no closer.
+    "inside-open-fork": (
+        _HEAD.replace("SOURCE_TARGET", "fork_input")
+        + _OUTER_FORK.rstrip("\n")
+        + _INNER.replace("INNER_INPUT", "outer_a").replace("OUTER_TAIL", _OUTER_TAIL.strip("\n"))
+    ),
+}
+
+
+def _build(tmp_path: Path, shape: str, clock: MockClock) -> dict[str, Any]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    input_path = tmp_path / "docs.jsonl"
+    input_path.write_text(json.dumps({"id": 1, "value": 10}) + "\n")
+    out_path = tmp_path / "out.jsonl"
+    merged_path = tmp_path / "merged.jsonl"
+    settings = load_settings_from_yaml_string(_SHAPES[shape].format(input_path=input_path, out_path=out_path, merged_path=merged_path))
+    bundle = instantiate_plugins_from_config(settings, preflight_mode=True, sink_effect_purpose=SinkEffectExecutionPurpose.FRESH)
+    sinks = execution_sinks_for_runtime(settings, bundle.sinks)
+    modes = sink_effect_modes_from_runtime_bindings(
+        sinks,
+        execution_sink_bindings_for_runtime(settings, bundle.sink_effect_bindings),
+        purpose=SinkEffectExecutionPurpose.FRESH,
+        configured_options={name: settings.sinks[name].options for name in sinks},
+    )
+    admission = validate_pipeline_sink_effect_capabilities(
+        sinks, configured_modes=modes, required_input_kind=SinkEffectInputKind.PIPELINE_MEMBERS
+    )
+    graph = ExecutionGraph.from_plugin_instances(
+        sources=bundle.sources,
+        source_settings_map=bundle.source_settings_map,
+        transforms=bundle.transforms,
+        sinks=sinks,
+        aggregations=bundle.aggregations,
+        gates=list(settings.gates),
+        coalesce_settings=list(settings.coalesce),
+        max_bound_region_depth=settings.max_bound_region_depth,
+    )
+    graph.validate()
+    graph.validate_edge_compatibility()
+    config = assemble_and_validate_pipeline_config(
+        sources=bundle.sources,
+        transforms=bundle.transforms,
+        sinks=bundle.sinks,
+        aggregations=bundle.aggregations,
+        settings=settings,
+        graph=graph,
+        sink_effect_modes=modes,
+        sink_effect_admission=admission,
+    )
+    db = LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}")
+    checkpoints = CheckpointManager(db)
+    return {
+        "db": db,
+        "config": config,
+        "graph": graph,
+        "settings": settings,
+        "checkpoints": checkpoints,
+        "orchestrator": Orchestrator(
+            db,
+            checkpoint_manager=checkpoints,
+            checkpoint_config=RuntimeCheckpointConfig.from_settings(CheckpointSettings(enabled=True, frequency="every_row")),
+            clock=clock,
+        ),
+        "payload_store": FilesystemPayloadStore(tmp_path / "payloads"),
+        "out_path": out_path,
+        "merged_path": merged_path,
+    }
+
+
+def _run(env: dict[str, Any], event: threading.Event | None = None) -> Any:
+    catalog_sha256, catalog_source = read_openrouter_catalog_snapshot_id()
+    return env["orchestrator"].run(
+        env["config"],
+        graph=env["graph"],
+        settings=env["settings"],
+        payload_store=env["payload_store"],
+        shutdown_event=event,
+        openrouter_catalog_sha256=catalog_sha256,
+        openrouter_catalog_source=catalog_source,
+    )
+
+
+def _resume(env: dict[str, Any]) -> Any:
+    with env["db"].connection() as conn:
+        run_id = conn.execute(select(runs_table.c.run_id)).scalar_one()
+    recovery = RecoveryManager(env["db"], env["checkpoints"])
+    check = recovery.can_resume(run_id, env["graph"])
+    assert check.can_resume, check.reason
+    return env["orchestrator"].resume(
+        resume_point=recovery.get_resume_point(run_id, env["graph"]),
+        config=env["config"],
+        graph=env["graph"],
+        settings=env["settings"],
+        payload_store=env["payload_store"],
+    )
+
+
+def _rows(path: Path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+@pytest.mark.parametrize("shape", sorted(_SHAPES))
+def test_arrival_fired_merge_reaches_the_coalesce_sink(tmp_path: Path, shape: str) -> None:
+    env = _build(tmp_path, shape, MockClock(start=1_750_000_000.0))
+
+    _run(env)
+
+    merged = _rows(env["merged_path"])
+    assert len(merged) == 1
+    assert set(merged[0]) >= {"inner_a1", "inner_a2"}
+    assert [row["marker"] for row in _rows(env["out_path"])] == (["b"] if shape == "inside-open-fork" else [])
+
+
+@pytest.mark.parametrize("shape", sorted(_SHAPES))
+def test_timeout_fired_merge_reaches_the_coalesce_sink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str) -> None:
+    clock = MockClock(start=1_750_000_000.0)
+    env = _build(tmp_path, shape, clock)
+    event = threading.Event()
+    original = ValueTransform.process
+    seen: list[str] = []
+
+    def stop_after_first_inner_branch(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+        result = original(self, row, ctx)
+        marker = result.row["marker"] if result.row is not None else None
+        seen.append(marker)
+        if marker in {"a1", "a2"}:
+            event.set()
+        return result
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(ValueTransform, "process", stop_after_first_inner_branch)
+        with pytest.raises(GracefulShutdownError):
+            _run(env, event)
+
+    # One inner branch arrived and is held at the coalesce; the other was
+    # handed back without running.
+    assert len([marker for marker in seen if marker in {"a1", "a2"}]) == 1
+    with env["db"].connection() as conn:
+        statuses = sorted(conn.execute(select(token_work_items_table.c.status)).scalars().all())
+    assert "blocked" in statuses
+    assert "ready" in statuses
+    assert _rows(env["merged_path"]) == []
+
+    clock.advance(_TIMEOUT_SECONDS * 2)
+    _resume(env)
+
+    merged = _rows(env["merged_path"])
+    out = _rows(env["out_path"])
+    assert [row for row in out if "inner_a1" in row or "inner_a2" in row] == []
+    assert len(merged) == 1
+    assert len(set(merged[0]) & {"inner_a1", "inner_a2"}) == 1
