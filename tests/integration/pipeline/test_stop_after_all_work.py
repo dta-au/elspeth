@@ -28,6 +28,7 @@ from elspeth.engine.orchestrator.sink_flush import SinkFlushCoordinator
 from elspeth.engine.orchestrator.source_iteration import SourceIterationDriver
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.value_transform import ValueTransform
+from tests.integration.pipeline import test_barrier_hold_payload as barrier_hold_payload
 from tests.integration.pipeline.test_barrier_hold_payload import build_pipeline, run_pipeline
 from tests.integration.pipeline.test_resume_cancellation_backlog import _BODY, _EXPANSION, _BacklogFault
 
@@ -394,3 +395,61 @@ def test_stop_inside_the_last_transform_fails_that_row_and_stamps_the_derived_st
     assert _recorded_status(env) == RunStatus.COMPLETED_WITH_FAILURES.value
     assert _undecided_claims(env) == []
     assert len(env["output_path"].read_text().splitlines()) == len(_ROWS[-1]["items"]) - 1
+
+
+_UNREAD_ROWS_PIPELINE = """
+transforms:
+  - name: lift
+    plugin: value_transform
+    input: buffered
+    on_success: out
+    on_error: discard
+    options:
+      schema: {{mode: observed}}
+      operations:
+        - target: n
+          expression: "row['item'] * 10"
+"""
+
+
+def test_stop_inside_the_last_unread_source_row_on_a_resume_stamps_the_derived_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A resume replays the source rows the first run never read. A stop that lands while the last of
+    them is running leaves nothing behind, so the resume ends with the status its audit record derives."""
+    monkeypatch.setattr(
+        barrier_hold_payload,
+        "_SOURCE_AND_SINK",
+        barrier_hold_payload._SOURCE_AND_SINK.replace("      format: jsonl\n", "      format: jsonl\n      snapshot_for_resume: true\n", 1),
+    )
+    rows = [{"id": item, "item": item} for item in (1, 2, 3)]
+    original_process = ValueTransform.process
+
+    def finished(root: Path, stop_inside_the_last_row: bool) -> tuple[dict[str, Any], Any, list[int]]:
+        env = build_pipeline(root, _UNREAD_ROWS_PIPELINE, rows)
+        _fail_first_run(env, monkeypatch)
+        event = threading.Event()
+        seen: list[int] = []
+
+        def process(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+            result = original_process(self, row, ctx)
+            seen.append(row["item"])
+            if stop_inside_the_last_row and len(seen) == len(rows):
+                event.set()
+            return result
+
+        with monkeypatch.context() as patcher:
+            patcher.setattr(ValueTransform, "process", process)
+            result = _resume_with(env, event)
+        return env, result, seen
+
+    control_env, control, control_seen = finished(tmp_path / "control", False)
+    assert sorted(control_seen) == [1, 2, 3]
+    assert control.status is RunStatus.COMPLETED
+
+    env, stopped, seen = finished(tmp_path / "stopped", True)
+
+    assert sorted(seen) == [1, 2, 3]
+    assert stopped.status is RunStatus.COMPLETED
+    assert _recorded_status(env) == _recorded_status(control_env)
+    assert len(env["output_path"].read_text().splitlines()) == 3
