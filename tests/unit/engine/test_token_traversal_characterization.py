@@ -229,7 +229,7 @@ class TestProcessSingleTokenOrchestration:
         dispatched: list[object] = []
         success = TransformResult.success(make_row({"value": 2}), success_reason={"action": "mapped"})
 
-        def _exec(transform, token, ctx, attempt_offset=0, allow_unstarted_shutdown=False):
+        def _exec(transform, token, ctx, attempt_offset=0, claim_progress=None):
             dispatched.append(transform)
             return success, token, None
 
@@ -554,7 +554,7 @@ class TestHandleTransformNode:
         token = make_token_info(row_id="row-1", token_id="tok-1", data={"value": 1})
         success = TransformResult.success(make_row({"value": 2}), success_reason={"action": "mapped"})
 
-        def _exec(transform, token, ctx, attempt_offset=0, allow_unstarted_shutdown=False):
+        def _exec(transform, token, ctx, attempt_offset=0, claim_progress=None):
             return success, token, None
 
         processor._execute_transform_with_retry = _exec  # type: ignore[method-assign]
@@ -585,7 +585,7 @@ class TestHandleTransformNode:
             success_reason={"action": "split"},
         )
 
-        def _exec(transform, token, ctx, attempt_offset=0, allow_unstarted_shutdown=False):
+        def _exec(transform, token, ctx, attempt_offset=0, claim_progress=None):
             return multi, token, None
 
         processor._execute_transform_with_retry = _exec  # type: ignore[method-assign]
@@ -611,7 +611,7 @@ class TestHandleTransformNode:
         empty = TransformResult.success_empty(success_reason={"action": "filtered"})
         recorded: list[dict[str, object]] = []
 
-        def _exec(transform, token, ctx, attempt_offset=0, allow_unstarted_shutdown=False):
+        def _exec(transform, token, ctx, attempt_offset=0, claim_progress=None):
             return empty, token, None
 
         processor._execute_transform_with_retry = _exec  # type: ignore[method-assign]
@@ -657,7 +657,7 @@ class TestHandleTransformNode:
         token = make_token_info(row_id="row-1", token_id="tok-1", data={"value": 1})
         empty = TransformResult.success_empty(success_reason={"action": "filtered"})
 
-        def _exec(transform, token, ctx, attempt_offset=0, allow_unstarted_shutdown=False):
+        def _exec(transform, token, ctx, attempt_offset=0, claim_progress=None):
             return empty, token, None
 
         processor._execute_transform_with_retry = _exec  # type: ignore[method-assign]
@@ -697,7 +697,7 @@ class TestHandleTransformNode:
         token = make_token_info(row_id="row-1", token_id="tok-1", data={"value": 1})
         recorded: list[dict[str, object]] = []
 
-        def _exec(transform, token, ctx, attempt_offset=0, allow_unstarted_shutdown=False):
+        def _exec(transform, token, ctx, attempt_offset=0, claim_progress=None):
             raise MaxRetriesExceeded(3, ValueError("boom"))
 
         processor._execute_transform_with_retry = _exec  # type: ignore[method-assign]
@@ -745,7 +745,7 @@ class TestHandleTransformNode:
         _persist_token_for_scheduler(factory, token)
         raw_secret = "https://blob.example/path?sig=ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
 
-        def _exec(transform, token, ctx, attempt_offset=0, allow_unstarted_shutdown=False):
+        def _exec(transform, token, ctx, attempt_offset=0, claim_progress=None):
             raise MaxRetriesExceeded(3, ConnectionError(f"provider failed: {raw_secret}"))
 
         processor._execute_transform_with_retry = _exec  # type: ignore[method-assign]

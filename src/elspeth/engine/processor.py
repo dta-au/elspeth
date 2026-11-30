@@ -61,6 +61,7 @@ from elspeth.engine.scheduler_drain import (
     SCHEDULER_MAINTENANCE_INTERVAL as SCHEDULER_MAINTENANCE_INTERVAL,  # re-export: tests import from here
 )
 from elspeth.engine.scheduler_drain import (
+    ClaimProgress,
     ProcessorMode,
     SchedulerDrainCoordinator,
     UnstartedWorkInterrupted,
@@ -2442,7 +2443,7 @@ class RowProcessor:
         ctx: PluginContext,
         *,
         attempt_offset: int,
-        allow_unstarted_shutdown: bool = False,
+        claim_progress: ClaimProgress = ClaimProgress.UNCLAIMED,
     ) -> tuple[TransformResult, TokenInfo, str | None]:
         """Execute transform with optional retry for transient failures.
 
@@ -2468,6 +2469,11 @@ class RowProcessor:
         Returns:
             Tuple of (TransformResult, updated TokenInfo, error_sink)
         """
+        # One claim state decides both shutdown outcomes: an unstarted claim
+        # is handed back undecided; once a gate or transform has run in this
+        # traversal the row fails as cancelled after partial work.
+        allow_unstarted_shutdown = claim_progress is ClaimProgress.UNSTARTED
+        earlier_operation_ran = claim_progress is ClaimProgress.STARTED
         if allow_unstarted_shutdown and shutdown_requested(ctx.shutdown_event):
             raise UnstartedWorkInterrupted
         if self._retry_manager is None:
@@ -2492,7 +2498,7 @@ class RowProcessor:
                     transform,
                     token,
                     ctx,
-                    reason="shutdown_requested",
+                    reason="cancelled_after_partial_work" if earlier_operation_ran else "shutdown_requested",
                     state_id=state_id,
                     retryable=False,
                 )
@@ -2581,6 +2587,12 @@ class RowProcessor:
                 and state_tracker["last_failed_state_id"] is None
             ):
                 raise UnstartedWorkInterrupted from e
+            # An earlier attempt of this transform is partial work too: the
+            # stop arrived in its backoff wait (unstamped, citing the failed
+            # attempt) or at or inside a later attempt.
+            earlier_attempt_ran = attempt_tracker["current"] > attempt_offset + 1 or (
+                stamped_node_state_id(e) is None and state_tracker["last_failed_state_id"] is not None
+            )
             state_id = stamped_node_state_id(e) or state_tracker["last_failed_state_id"]
             if state_id is None:
                 state_id = self._record_pre_attempt_shutdown_state(
@@ -2594,7 +2606,7 @@ class RowProcessor:
                 transform,
                 token,
                 ctx,
-                reason="shutdown_requested",
+                reason="cancelled_after_partial_work" if earlier_operation_ran or earlier_attempt_ran else "shutdown_requested",
                 # Stamped when the shutdown fired inside execute_transform
                 # (batch waiter); otherwise the RetryManager raised it and the
                 # last failed attempt's state is the divert attribution point.

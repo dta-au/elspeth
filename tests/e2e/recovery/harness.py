@@ -9,8 +9,8 @@ changes in the move; ``test_concurrent_resume.py`` imports everything back.
 
 Construction note (kept honest, same technique as
 test_eof_resume_proof.py): the crashed-mid-claim state cannot be reached
-by a graceful shutdown — the engine always finishes the in-flight row before
-honoring the shutdown event. So each test first runs the REAL pipeline (real
+by a graceful shutdown — the engine finishes an operation already started and
+hands back, undecided, a claim that has started none. So each test first runs the REAL pipeline (real
 Orchestrator, real checkpoint writer, real scheduler journal) to an interrupted-but-
 checkpointed state, then crafts the kill instant through the production
 Tier-1 writers themselves: ``RecorderFactory.data_flow.create_row_with_token`` /
@@ -688,8 +688,8 @@ def _resume_point(crashed: _CrashedRun) -> Any:
 def _run_to_interrupted_checkpoint(tmp_path: Path, clock: MockClock) -> _CrashedRun:
     """Run the REAL pipeline to an interrupted, checkpointed state.
 
-    The graceful shutdown fires while the final source row is being yielded,
-    so all three rows are fully processed (terminal outcomes + sink writes +
+    The source requests the graceful shutdown once its final row has been
+    processed, so all three rows are fully processed (terminal outcomes + sink writes +
     post-sink checkpoints) and the run lands FAILED-with-checkpoint — the
     production precondition for resume. The crash instant is then crafted on
     top via :func:`_craft_crashed_lease`.
@@ -712,7 +712,7 @@ def _run_to_interrupted_checkpoint(tmp_path: Path, clock: MockClock) -> _Crashed
     assert run_id is not None
 
     # The engine recorded 'interrupted' for the source because the shutdown
-    # event was honored before the iterator's StopIteration. At the simulated
+    # was requested before the iterator reported StopIteration. At the simulated
     # kill instant the source HAD fully completed iteration, so flip the one
     # column to the engine's own completed-iteration value ('loaded' — the
     # same value finalize_source_iteration records, and the value resume.py's

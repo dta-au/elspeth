@@ -38,6 +38,7 @@ from elspeth.engine.orchestrator.ports import TelemetryManagerProtocol
 from elspeth.engine.processor import RowProcessor, _TransformTerminal
 from elspeth.engine.retry import RetryManager
 from elspeth.engine.row_union_executor import RowUnionExecutor, RowUnionOutcome
+from elspeth.engine.scheduler_drain import ClaimProgress
 from elspeth.plugins.infrastructure.clients.llm import LLMClientError
 from elspeth.testing import make_row, make_token_info
 from tests.fixtures.factories import make_context
@@ -1445,13 +1446,18 @@ class TestExecuteTransformWithRetry:
 
         assert result.status == "error"
         assert result.reason is not None
-        assert result.reason["reason"] == "shutdown_requested"
+        assert result.reason["reason"] == "cancelled_after_partial_work"
         assert error_sink == "error-sink"
         record_event.assert_called_once()
         assert record_event.call_args.kwargs["state_id"] == "state-attempt-0"
 
     def test_pre_attempt_shutdown_records_state_backed_divert_without_partial_audit(self) -> None:
-        """A pre-set shutdown must not write transform_error without its DIVERT."""
+        """A pre-set shutdown must not write transform_error without its DIVERT.
+
+        The claim has already run an earlier operation, which is the only
+        state in which a claimed transform is refused before its attempt
+        rather than handed back.
+        """
         from elspeth.contracts.config import RuntimeRetryConfig
 
         _, factory = _make_factory()
@@ -1500,11 +1506,12 @@ class TestExecuteTransformWithRetry:
                 token=token,
                 ctx=ctx,
                 attempt_offset=0,
+                claim_progress=ClaimProgress.STARTED,
             )
 
         execute_transform.assert_not_called()
         assert result.status == "error"
-        assert result.reason == {"reason": "shutdown_requested", "error": "shutdown requested before retry attempt"}
+        assert result.reason == {"reason": "cancelled_after_partial_work", "error": "shutdown requested before retry attempt"}
         assert result.retryable is False
         assert error_sink == "error-sink"
 

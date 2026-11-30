@@ -109,6 +109,20 @@ class UnstartedWorkInterrupted(Exception):
     """Cooperative shutdown before this claim entered an executable operation."""
 
 
+class ClaimProgress(enum.Enum):
+    """How far one traversal has run when a transform is about to be attempted.
+
+    One value decides both shutdown outcomes for that transform: an
+    ``UNSTARTED`` claim is handed back undecided, and a ``STARTED`` traversal
+    fails the row as cancelled after partial work, because resume would
+    repeat the gate or transform that already ran.
+    """
+
+    UNCLAIMED = "unclaimed"  # no scheduler claim, nothing run yet
+    UNSTARTED = "unstarted"  # scheduler claim, nothing run yet
+    STARTED = "started"  # a gate or transform has already run
+
+
 class ProcessorMode(enum.Enum):
     """Explicit processor role for the mode-gated drain policy (elspeth-577179bba1).
 
