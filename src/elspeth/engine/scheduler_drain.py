@@ -668,7 +668,7 @@ class SchedulerDrainCoordinator:
             # No claim starts after the stop, whatever its route: a source
             # emission claimed at ingest is handed back undecided here too,
             # before it can reach a hold or a sink.
-            if shutdown_requested(ctx.shutdown_event) and not preclaimed_items:
+            if shutdown_requested(ctx.shutdown_event):
                 self._preserve_unstarted_claim(claimed)
                 break
 
