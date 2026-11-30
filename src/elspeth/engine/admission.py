@@ -28,10 +28,11 @@ class WorkPrevented:
     """Run-scoped record that a cooperative stop prevented work that was in hand.
 
     Recorded where a unit of work exists and the stop kept it from running: a
-    claim handed back undecided, claimable work a drain left behind, a row
-    failed because the stop cut its transform, an end-of-input pass cut with
-    work remaining. A stop that finds nothing left to do records nothing, and
-    the run then ends with the status its audit record derives.
+    claim handed back undecided, claimable work a drain left behind, a
+    snapshot row left uningested, an end-of-input pass cut with work
+    remaining. A stop that finds nothing left to do records nothing, and the
+    run then ends with the status its audit record derives. A row the stop
+    failed mid-transform is already decided and records nothing here.
     """
 
     __slots__ = ("_recorded",)
