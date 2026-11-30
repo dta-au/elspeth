@@ -358,3 +358,61 @@ def test_loss_only_public_resume_finishes_collector_verdict_without_active_sched
         assert conn.execute(select(collector_group_failures_table.c.failure_reason)).scalars().all() == (
             ["collector_missing_members"] if policy == "require_all" else []
         )
+
+
+def test_stop_at_the_last_end_of_input_intake_leaves_an_empty_group_for_the_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The end-of-input flush emits a scope with no members. Its verdict is written by the pass's last
+    intake; a stop arriving as that intake starts leaves the verdict owed, so the run is interrupted and
+    the resume writes it."""
+    docs = [{"id": 1, "items": []}]
+    original_intake = RowProcessor.run_barrier_intake
+    intakes: list[str] = []
+
+    def counted(self: RowProcessor, ctx: PluginContext):
+        intakes.append("control")
+        return original_intake(self, ctx)
+
+    with monkeypatch.context() as count_patch:
+        count_patch.setattr(RowProcessor, "run_barrier_intake", counted)
+        control = run_pipeline(build_pipeline(tmp_path / "control", _COLLECTOR_ARM, docs))
+    assert control.collector_groups_failed == 1
+    last_intake = len(intakes)
+    assert last_intake >= 2
+
+    env = build_pipeline(tmp_path / "cancelled", _COLLECTOR_ARM, docs)
+    event = threading.Event()
+    seen: list[str] = []
+
+    def stop_at_the_last_intake(self: RowProcessor, ctx: PluginContext):
+        seen.append("cancelled")
+        if len(seen) == last_intake:
+            event.set()
+        return original_intake(self, ctx)
+
+    catalog_sha256, catalog_source = env["catalog"]
+    with monkeypatch.context() as stop_patch:
+        stop_patch.setattr(RowProcessor, "run_barrier_intake", stop_at_the_last_intake)
+        with pytest.raises(GracefulShutdownError):
+            env["orchestrator"].run(
+                env["config"],
+                graph=env["graph"],
+                settings=env["settings"],
+                payload_store=env["payload_store"],
+                openrouter_catalog_sha256=catalog_sha256,
+                openrouter_catalog_source=catalog_source,
+                shutdown_event=event,
+            )
+    assert len(seen) == last_intake
+    with env["db"].connection() as conn:
+        assert conn.execute(select(runs_table.c.status)).scalar_one() == "interrupted"
+        assert conn.execute(select(collector_group_failures_table.c.failure_reason)).scalars().all() == []
+
+    resumed = resume_pipeline(env)
+
+    expected = control.to_dict()
+    actual = resumed.to_dict()
+    expected.pop("run_id")
+    actual.pop("run_id")
+    assert actual == expected
+    with env["db"].connection() as conn:
+        assert conn.execute(select(collector_group_failures_table.c.failure_reason)).scalars().all() == ["collector_missing_members"]
