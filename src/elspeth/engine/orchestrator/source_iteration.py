@@ -844,7 +844,6 @@ class SourceIterationDriver:
                                     source_item = advance_source(admit_source_advance(), source_iterator)
                             except (WorkAdmissionRefused, SourceShutdownRequested):
                                 interrupted_by_shutdown = True
-                                processor.work_prevented.record()
                                 break
                             except StopIteration:
                                 if source_shutdown_requested():
