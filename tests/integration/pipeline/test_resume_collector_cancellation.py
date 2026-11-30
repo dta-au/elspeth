@@ -9,10 +9,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import insert, select, update
 
 from elspeth.contracts import PipelineRow, RunStatus
-from elspeth.contracts.errors import GracefulShutdownError
+from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.core.checkpoint import RecoveryManager
 from elspeth.core.landscape.factory import RecorderFactory
@@ -606,3 +606,43 @@ def test_loss_adopted_before_a_fault_still_gets_its_group_verdict_on_the_resume(
     assert _group_verdicts(env) == verdicts
     assert _groups_awaiting_verdict(env) == []
     assert resumed == control
+
+
+@pytest.mark.parametrize("policy", ["require_all", "best_effort"])
+@pytest.mark.parametrize("damage", ["loss-names-no-recorded-group", "more-losses-than-members"])
+def test_a_loss_that_contradicts_the_group_records_refuses_the_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str, damage: str
+) -> None:
+    """The loss ledger and the group records are written by the engine alone. A loss whose group has
+    no record, or a group with more lost members than members, cannot be answered as "nothing owed":
+    the read that decides what a resume still owes must refuse it, and so must the resume."""
+    docs = [{"id": 1, "items": [1]}]
+    body = _COLLECTOR_ARM.replace("policy: require_all", f"policy: {policy}")
+
+    def lose_member(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+        return TransformResult.error({"reason": "deliberate_failure"}, retryable=False)
+
+    def fault_before_the_verdict(self: CollectorExecutor, name: str, group_id: str, member_key: str, reason: str, ctx: PluginContext):
+        raise _BacklogFault("fault after the loss is adopted")
+
+    monkeypatch.setattr(ValueTransform, "process", lose_member)
+    env = build_pipeline(tmp_path, body, docs)
+    with monkeypatch.context() as fault_patch:
+        fault_patch.setattr(CollectorExecutor, "notify_member_lost", fault_before_the_verdict)
+        with pytest.raises(_BacklogFault):
+            run_pipeline(env)
+    with env["db"].engine.begin() as conn:
+        loss = conn.execute(select(group_losses_table)).mappings().one()
+        assert loss["adopted_epoch"] is not None
+        if damage == "loss-names-no-recorded-group":
+            conn.execute(update(group_losses_table).values(group_id="no-such-group"))
+        else:
+            conn.execute(insert(group_losses_table).values({**loss, "loss_id": "loss_planted", "member_key": "no-such-member"}))
+
+    with pytest.raises(AuditIntegrityError, match="group"):
+        _groups_awaiting_verdict(env)
+    with pytest.raises(AuditIntegrityError, match="group"):
+        resume_pipeline(env)
+    assert _group_verdicts(env) == []
+    with env["db"].connection() as conn:
+        assert conn.execute(select(runs_table.c.status)).scalar_one() == "failed"
