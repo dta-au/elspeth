@@ -36,7 +36,7 @@ from elspeth.contracts.errors import (
 )
 from elspeth.contracts.events import PhaseCompleted, PipelinePhase
 from elspeth.contracts.types import NodeID
-from elspeth.engine.admission import shutdown_requested, work_was_prevented
+from elspeth.engine.admission import record_work_prevented, shutdown_requested, work_was_prevented
 from elspeth.engine.executors.replay_sink_effect import verify_virtual_sink_members
 from elspeth.engine.orchestrator.aggregation import flush_remaining_aggregation_buffers
 from elspeth.engine.orchestrator.cleanup import cleanup_plugins
@@ -263,7 +263,7 @@ class LeaderDrainCoordinator:
                 """
                 # Peers still hold claims, or decided rows still await a
                 # sink: the stop keeps this leader from finishing them.
-                loop_ctx.processor.work_prevented.record()
+                record_work_prevented(loop_ctx.processor.work_prevented)
                 _c = loop_ctx.counters
                 return GracefulShutdownError(
                     rows_processed=_c.rows_processed,
@@ -483,7 +483,7 @@ def _record_cut_end_of_input_pass(processor: EndOfInputBarrierProcessorPort) -> 
     nothing by that fact alone.
     """
     if processor.owed_barrier_work().any:
-        processor.work_prevented.record()
+        record_work_prevented(processor.work_prevented)
 
 
 def run_end_of_input_barrier_flush(

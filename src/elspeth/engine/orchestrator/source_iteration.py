@@ -51,6 +51,7 @@ from elspeth.engine.admission import (
     WorkAdmissionRefused,
     admit_work,
     advance_source,
+    record_work_prevented,
     shutdown_requested,
     work_was_prevented,
 )
@@ -676,7 +677,7 @@ class SourceIterationDriver:
                 )
                 # The source was not read to its end: its remaining rows are
                 # work the stop prevented.
-                processor.work_prevented.record()
+                record_work_prevented(processor.work_prevented)
                 stopped_at = time.perf_counter()
                 return LoopResult(
                     interrupted=work_was_prevented(processor.work_prevented),
@@ -790,13 +791,13 @@ class SourceIterationDriver:
                     # The source was not advanced: its unread rows are work
                     # the stop prevented.
                     interrupted_by_shutdown = True
-                    processor.work_prevented.record()
+                    record_work_prevented(processor.work_prevented)
                 except StopIteration:
                     # A source may end its iteration early on a stop, so an
                     # end reported under a stop is not proof of exhaustion.
                     if source_shutdown_requested():
                         interrupted_by_shutdown = True
-                        processor.work_prevented.record()
+                        record_work_prevented(processor.work_prevented)
                     source_exhausted = not interrupted_by_shutdown
 
                 # Deferred recording flags — field resolution after first iteration,
@@ -844,12 +845,12 @@ class SourceIterationDriver:
                                     source_item = advance_source(admit_source_advance(), source_iterator)
                             except (WorkAdmissionRefused, SourceShutdownRequested):
                                 interrupted_by_shutdown = True
-                                processor.work_prevented.record()
+                                record_work_prevented(processor.work_prevented)
                                 break
                             except StopIteration:
                                 if source_shutdown_requested():
                                     interrupted_by_shutdown = True
-                                    processor.work_prevented.record()
+                                    record_work_prevented(processor.work_prevented)
                                 source_exhausted = not interrupted_by_shutdown
                                 break
 
@@ -943,7 +944,7 @@ class SourceIterationDriver:
                                 # The source is not advanced again; its unread
                                 # rows are work the stop prevented.
                                 interrupted_by_shutdown = True
-                                processor.work_prevented.record()
+                                record_work_prevented(processor.work_prevented)
                                 break
                             continue
 
@@ -1028,7 +1029,7 @@ class SourceIterationDriver:
                         # an exhausted source, resume requeues it.
                         if shutdown_requested(shutdown_event):
                             interrupted_by_shutdown = True
-                            processor.work_prevented.record()
+                            record_work_prevented(processor.work_prevented)
                             break
 
                         # Restore operation_id for next iteration (generators execute on next())

@@ -85,6 +85,11 @@ def work_was_prevented(record: object) -> bool:
     return record.recorded
 
 
+def record_work_prevented(prevented: WorkPrevented) -> None:
+    """Record prevented work for a caller that reaches the run's record through another object."""
+    prevented.record()
+
+
 def shutdown_requested(shutdown_event: Event | None) -> bool:
     """Read the cooperative shutdown signal for an admission or stop decision.
 
