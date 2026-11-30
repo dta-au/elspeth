@@ -29,7 +29,7 @@ from sqlalchemy import select, update
 from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts import PipelineRow
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
-from elspeth.contracts.errors import GracefulShutdownError, OrchestrationInvariantError
+from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError, OrchestrationInvariantError
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose, SinkEffectInputKind
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
@@ -332,6 +332,36 @@ def test_merge_fired_by_a_lost_branch_reaches_the_coalesce_sink(
     merged = _rows(env["merged_path"])
     assert len(merged) == 1
     assert set(merged[0]) & {"inner_a1", "inner_a2"} == {"inner_a2" if lost == "a1" else "inner_a1"}
+
+
+@pytest.mark.parametrize("shape", ["flat", "inside-open-fork"])
+def test_merge_fired_by_a_lost_branch_into_a_sink_is_refused_loudly_and_stays_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str
+) -> None:
+    """Until that merge has a durable sink handoff, the run must not end as if it had written the row."""
+    original_process = ValueTransform.process
+
+    def process(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+        result = original_process(self, row, ctx)
+        if result.row is not None and "marker" in result.row and result.row["marker"] == "a2":
+            return TransformResult.error({"reason": "deliberate_failure"}, retryable=False)
+        return result
+
+    monkeypatch.setattr(ValueTransform, "process", process)
+    env = _build(tmp_path, shape)
+
+    def status() -> str:
+        with env["db"].connection() as conn:
+            return str(conn.execute(select(runs_table.c.status)).scalar_one())
+
+    with pytest.raises(OrchestrationInvariantError, match="no durable PENDING_SINK"):
+        _run(env)
+    assert status() == "failed"
+    for _attempt in range(2):
+        with pytest.raises(AuditIntegrityError, match="no completed outcome, no durable scheduler work item"):
+            _resume(env)
+        assert status() == "failed"
+    assert _rows(env["merged_path"]) == []
 
 
 class _SecondBranchFault(RuntimeError):

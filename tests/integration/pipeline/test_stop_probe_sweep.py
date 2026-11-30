@@ -228,7 +228,7 @@ _FIXTURES: dict[str, tuple[Callable[[Path], dict[str, Any]], Loses | None]] = {
     "collector-losing-its-only-member": (_one_group, _item(1)),
     # an aggregation buffer feeding a fork and a coalesce
     "fork-and-coalesce": (_fork, None),
-    # the same with one branch lost: a group loss outside any collector
+    # a fork losing one branch into a coalesce that continues: a group loss outside any collector
     "fork-losing-a-branch": (_fork_continuing, _writes("a2")),
 }
 
