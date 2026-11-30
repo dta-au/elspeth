@@ -284,6 +284,28 @@ class TestGroupLossHandOff:
             barrier_restore=barrier_restore,
         )
 
+    def test_loss_staged_for_an_enclosing_closer_is_left_for_the_replay(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """An inner group's failure stages the enclosing member's loss. Even where the enclosing
+        coalesce is told inside the claim, that loss is committed unadopted."""
+        coalesce = Mock(spec=CoalesceExecutor)
+        coalesce.notify_branch_lost.return_value = None
+        _db, factory = _make_factory()
+        processor = self._forked_processor(factory, coalesce)
+        remaining = TokenInfo(
+            row_id="row-1",
+            token_id="tok-inner",
+            row_data=make_row({}),
+            lineage_path=(LineageFrame(kind=FrameKind.FORK, group_id="fg-adr030-test", member_key="path_b"),),
+        )
+        monkeypatch.setattr(processor, "_resolve_member_token_id", lambda frame: "tok-lost")
+
+        assert processor._settle_member_losses(remaining, "inner_failure", [], escalated=True) == []
+
+        coalesce.notify_branch_lost.assert_called_once()
+        (spec,) = processor._pending_group_losses
+        assert spec.reason == "group_failed"
+        assert spec.applied_in_claim_epoch is None
+
     def test_loss_record_rides_the_failing_branch_disposition(self) -> None:
         """A failing branch's durable loss commits with its mark_failed, and the
         require_all must-fail consequence surfaces in the SAME drain step."""
