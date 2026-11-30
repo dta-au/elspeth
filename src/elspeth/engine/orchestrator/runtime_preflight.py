@@ -87,8 +87,6 @@ def run_transform_runtime_preflights(
         permit = admit_work(shutdown_event, check_coordination_latch=check_coordination_latch)
         if permit is None:
             raise GracefulShutdownError(rows_processed=0, run_id=run_id)
-        if run_id is None:
-            raise GracefulShutdownError(rows_processed=0, run_id=run_id)
         return permit
 
     check_admission()
