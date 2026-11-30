@@ -63,7 +63,7 @@ def test_innermost_bound_scope_wins(branch: str, entry: str) -> None:
             )
             inner = LineageFrame(kind=FrameKind.FORK, group_id="inner-fork-group", member_key="right")
             with patch.object(processor, "_coalesce_executor", executor), patch.object(processor, "_complete_coalesce_fire"):
-                processor._notify_coalesce_closer_of_loss(binding, inner, merged, "failed", captured)
+                processor._notify_coalesce_closer_of_loss(binding, inner, merged, "failed", captured, commit_as_applied=False)
         assert len(captured) == 1
         item = captured[0]
         assert (item.coalesce_name, item.row_union_name, item.collector_name) == (None, None, CollectorName("outer_stitch"))

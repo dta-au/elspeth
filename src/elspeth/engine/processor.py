@@ -3505,7 +3505,19 @@ class RowProcessor:
         )
         if not notify_in_memory:
             return []
-        return self._notify_closer_of_loss(binding, frame, current_token, effective_reason, child_items)
+        # A loss staged for an enclosing closer by an inner group's failure is
+        # always left for the intake replay.
+        return self._notify_closer_of_loss(binding, frame, current_token, effective_reason, child_items, commit_as_applied=not escalated)
+
+    def _mark_staged_loss_applied_in_claim(self, frame: LineageFrame, epoch: int) -> None:
+        """Record on the staged loss that its closer was told of it inside this claim."""
+        for index, staged in enumerate(self._pending_group_losses):
+            if (staged.group_id, staged.member_key) == (frame.group_id, frame.member_key):
+                self._pending_group_losses[index] = replace(staged, applied_in_claim_epoch=epoch)
+                return
+        raise OrchestrationInvariantError(
+            f"No staged loss for group {frame.group_id!r} member {frame.member_key!r} to mark as applied in its claim."
+        )
 
     def _stage_group_loss(self, spec: GroupLossSpec) -> None:
         for staged in self._pending_group_losses:
@@ -3823,6 +3835,8 @@ class RowProcessor:
         current_token: TokenInfo,
         reason: str,
         child_items: list[WorkItem],
+        *,
+        commit_as_applied: bool,
     ) -> list[RowResult]:
         """Leader-only in-memory notify, dispatched on the bound frame's closer kind.
 
@@ -3834,9 +3848,11 @@ class RowProcessor:
         replays.
         """
         if binding.closer_kind is CloserKind.COALESCE:
-            return self._notify_coalesce_closer_of_loss(binding, frame, current_token, reason, child_items)
+            return self._notify_coalesce_closer_of_loss(
+                binding, frame, current_token, reason, child_items, commit_as_applied=commit_as_applied
+            )
         if binding.closer_kind is CloserKind.ROW_UNION:
-            return self._notify_row_union_closer_of_loss(binding, frame, current_token, reason)
+            return self._notify_row_union_closer_of_loss(binding, frame, current_token, reason, commit_as_applied=commit_as_applied)
         if binding.closer_kind is CloserKind.COLLECTOR:
             # COLLECTOR arm: stage only. A collector loss can complete the
             # roster and FLUSH (a plugin call needing the PluginContext), and
@@ -3861,6 +3877,8 @@ class RowProcessor:
         frame: LineageFrame,
         current_token: TokenInfo,
         reason: str,
+        *,
+        commit_as_applied: bool,
     ) -> list[RowResult]:
         """ROW_UNION arm of `_notify_closer_of_loss` (spec §6.1).
 
@@ -3876,13 +3894,16 @@ class RowProcessor:
         row_union_name = RowUnionName(binding.closer_name)
         if self._row_union_executor is None:
             return []
+        coordination_token = self._require_coordination_token()
         outcome = self._row_union_executor.notify_branch_lost(
-            coordination_token=self._require_coordination_token(),
+            coordination_token=coordination_token,
             row_union_name=str(row_union_name),
             fork_group_id=frame.group_id,
             lost_branch=frame.member_key,
             reason=reason,
         )
+        if commit_as_applied:
+            self._mark_staged_loss_applied_in_claim(frame, coordination_token.leader_epoch)
         if outcome is None or not outcome.consumed_tokens:
             return []
         # notify_branch_lost only ever fails a v1 row_union group closed
@@ -3920,6 +3941,8 @@ class RowProcessor:
         current_token: TokenInfo,
         reason: str,
         child_items: list[WorkItem],
+        *,
+        commit_as_applied: bool,
     ) -> list[RowResult]:
         """COALESCE arm of `_notify_closer_of_loss` (spec §6.1).
 
@@ -3951,13 +3974,16 @@ class RowProcessor:
         if self._coalesce_executor is None:
             return []
 
+        coordination_token = self._require_coordination_token()
         outcome = self._coalesce_executor.notify_branch_lost(
-            coordination_token=self._require_coordination_token(),
+            coordination_token=coordination_token,
             coalesce_name=coalesce_name,
             fork_group_id=frame.group_id,
             lost_branch=frame.member_key,
             reason=reason,
         )
+        if commit_as_applied:
+            self._mark_staged_loss_applied_in_claim(frame, coordination_token.leader_epoch)
 
         if outcome is None:
             return []
