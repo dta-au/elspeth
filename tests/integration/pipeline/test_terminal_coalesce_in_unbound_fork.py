@@ -264,8 +264,13 @@ def test_arrival_fired_merge_reaches_the_coalesce_sink(tmp_path: Path, shape: st
     assert [row["marker"] for row in _rows(env["out_path"])] == (["b"] if shape == "inside-open-fork" else [])
 
 
+class _SecondBranchFault(RuntimeError):
+    """An ordinary plugin fault in the branch that has not arrived yet."""
+
+
+@pytest.mark.parametrize("cut", ["stop", "fault"])
 @pytest.mark.parametrize("shape", sorted(_SHAPES))
-def test_timeout_fired_merge_reaches_the_coalesce_sink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str) -> None:
+def test_timeout_fired_merge_reaches_the_coalesce_sink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str, cut: str) -> None:
     env = _build(tmp_path, shape)
     event = threading.Event()
     original_process = ValueTransform.process
@@ -274,28 +279,32 @@ def test_timeout_fired_merge_reaches_the_coalesce_sink(tmp_path: Path, monkeypat
 
     def record_branch(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
         result = original_process(self, row, ctx)
-        if result.row is not None:
-            seen.append(result.row["marker"])
+        marker = result.row["marker"] if result.row is not None else None
+        if marker in {"a1", "a2"}:
+            if cut == "fault" and seen:
+                raise _SecondBranchFault("fault in the second inner branch")
+            seen.append(marker)
         return result
 
     def stop_once_the_first_branch_is_held(self: CoalesceExecutor, *args: Any, **kwargs: Any) -> CoalesceOutcome:
         outcome = original_accept(self, *args, **kwargs)
-        event.set()
+        if cut == "stop":
+            event.set()
         return outcome
 
     with monkeypatch.context() as patcher:
         patcher.setattr(ValueTransform, "process", record_branch)
         patcher.setattr(CoalesceExecutor, "accept", stop_once_the_first_branch_is_held)
-        with pytest.raises(GracefulShutdownError):
+        with pytest.raises(GracefulShutdownError if cut == "stop" else _SecondBranchFault):
             _run(env, event)
 
-    # One inner branch arrived and the coalesce holds it; the other was handed
-    # back without running.
-    assert len([marker for marker in seen if marker in {"a1", "a2"}]) == 1
+    # One inner branch arrived and the coalesce holds it; the other has not
+    # finished (handed back by the stop, or cut by the fault).
+    assert len(seen) == 1
     with env["db"].connection() as conn:
         statuses = sorted(conn.execute(select(token_work_items_table.c.status)).scalars().all())
     assert "blocked" in statuses
-    assert "ready" in statuses
+    assert {"ready", "leased"} & set(statuses)
     assert _rows(env["merged_path"]) == []
 
     # The downtime outlasts the coalesce's timeout: a restored hold's age is
