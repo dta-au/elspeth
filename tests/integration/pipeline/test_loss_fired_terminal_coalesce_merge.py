@@ -35,6 +35,7 @@ from sqlalchemy import select
 from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts import PipelineRow
 from elspeth.contracts.plugin_context import PluginContext
+from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose, SinkEffectInputKind
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
@@ -326,14 +327,19 @@ def _run_and_observe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str
     }
 
 
+# Every work item a finished run leaves behind is settled: nothing ready, leased, held or waiting for a sink write.
+_SETTLED = {TokenWorkStatus.TERMINAL.value, TokenWorkStatus.FAILED.value}
+
+
 def _assert_same_as_arrival_fired(subject: dict[str, Any], control: dict[str, Any]) -> None:
     # The instrument: each run took the path it is meant to take.
     assert subject["branch_order"] == ["a1", "a2"], subject["branch_order"]
     assert control["branch_order"] == ["a2", "a1"], control["branch_order"]
     assert subject["loss_fired_merge"] is True, "subject: the lost branch's notification did not fire the merge"
     assert control["loss_fired_merge"] is False, "control: the merge was not fired by the surviving branch's arrival"
-    # The control is itself a completed run that wrote the merged row of the surviving branch.
-    assert control["status"] != "failed"
+    # The control is itself a completed run that wrote the merged row of the surviving branch and left no work behind.
+    assert control["status"] == "completed_with_failures"
+    assert set(control["work_statuses"]) <= _SETTLED, control["work_statuses"]
     assert len(control["merged_rows"]) == 1
     assert set(control["merged_rows"][0]) & {"inner_a1", "inner_a2"} == {"inner_a1"}
     # The loss-fired merge writes and records exactly what the arrival-fired merge does.
@@ -381,4 +387,5 @@ def test_require_all_loss_fails_the_group_without_failing_the_run(
 
     assert observed["loss_fired_merge"] is False
     assert observed["status"] == "completed_with_failures"
+    assert set(observed["work_statuses"]) <= _SETTLED, observed["work_statuses"]
     assert observed["merged"] == []
