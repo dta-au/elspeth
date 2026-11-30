@@ -25,21 +25,25 @@ The §H test battery owed by the slice:
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 from unittest.mock import MagicMock, Mock
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from elspeth.contracts import TokenInfo, TransformResult
+from elspeth.contracts.coordination import mint_worker_id
 from elspeth.contracts.enums import FrameKind, TerminalOutcome, TerminalPath, TriggerType
-from elspeth.contracts.errors import OrchestrationInvariantError
+from elspeth.contracts.errors import OrchestrationInvariantError, RunLeadershipLostError, RunMembershipLostError
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.contracts.types import CoalesceName, NodeID
 from elspeth.core.config import AggregationSettings
+from elspeth.core.landscape.database_clock import read_landscape_transaction_time
 from elspeth.core.landscape.schema import (
     group_losses_table,
+    run_coordination_table,
     scheduler_events_table,
     token_work_items_table,
 )
@@ -435,6 +439,109 @@ class TestGroupLossHandOff:
         with db.connection() as conn:
             adopted_epoch = conn.execute(select(group_losses_table.c.adopted_epoch)).scalar_one()
         assert adopted_epoch == 1
+
+    def _take_the_seat_over(self, db: Any, factory: Any) -> None:
+        """Another worker takes the lapsed seat, as a resume does."""
+        with db.engine.begin() as conn:
+            lapsed = read_landscape_transaction_time(conn) - timedelta(seconds=1)
+            conn.execute(update(run_coordination_table).values(leader_heartbeat_expires_at=lapsed))
+        factory.run_coordination.acquire_run_leadership(
+            run_id="test-run", worker_id=mint_worker_id("test-run"), window_seconds=60.0, entry_point="resume"
+        )
+
+    def _claim_that_lost_a_branch(self) -> tuple[Any, Any, Any, Any, Any]:
+        """A leader's claim whose branch was lost, its enclosing coalesce told, the loss staged as applied."""
+        from tests.unit.engine.test_processor import _persist_token_for_scheduler
+
+        coalesce = Mock(spec=CoalesceExecutor)
+        coalesce.notify_branch_lost.return_value = None
+        db, factory = _make_factory()
+        processor = self._forked_processor(factory, coalesce)
+        losing_token = TokenInfo(
+            row_id="row-1",
+            token_id="tok-lost",
+            row_data=make_row({}),
+            lineage_path=(LineageFrame(kind=FrameKind.FORK, group_id="fg-adr030-test", member_key="path_b"),),
+        )
+        assert processor._settle_member_losses(losing_token, "quarantined:boom", []) == []
+        losses = processor._take_claim_group_losses(_make_claimed_work_item(token_id="tok-lost", lineage_path=losing_token.lineage_path))
+        (spec,) = losses
+        assert spec.applied_in_memory_epoch == processor._require_coordination_token().leader_epoch
+        _persist_token_for_scheduler(factory, losing_token, ingest_sequence=0)
+        member_token = processor._require_member_token()
+        item = factory.scheduler.enqueue_ready_claimed(
+            member_token=member_token,
+            token_id="tok-lost",
+            row_id="row-1",
+            node_id="coalesce::merge",
+            step_index=2,
+            ingest_sequence=0,
+            row_payload_json=factory.scheduler.serialize_row_payload(losing_token.row_data),
+            lease_owner=member_token.worker_id,
+            lease_seconds=60,
+        )
+        return db, factory, processor, item, losses
+
+    @pytest.mark.parametrize("deposed", [False, True])
+    def test_a_deposed_leader_commits_no_loss_with_its_claim(self, deposed: bool) -> None:
+        """A loss staged as applied rides the claim's disposition. Once another worker holds the
+        seat, the old leader's disposition is refused and no loss row is written."""
+        db, factory, processor, item, losses = self._claim_that_lost_a_branch()
+        member_token = processor._require_member_token()
+
+        def dispose() -> None:
+            factory.scheduler.mark_failed(
+                work_item_id=item.work_item_id,
+                expected_lease_owner=member_token.worker_id,
+                member_token=member_token,
+                group_losses=losses,
+            )
+
+        if deposed:
+            self._take_the_seat_over(db, factory)
+            with pytest.raises(RunMembershipLostError):
+                dispose()
+        else:
+            dispose()
+
+        with db.connection() as conn:
+            adopted = conn.execute(select(group_losses_table.c.adopted_epoch)).scalars().all()
+        assert adopted == ([] if deposed else [losses[0].applied_in_memory_epoch])
+
+    @pytest.mark.parametrize("deposed", [False, True])
+    def test_a_deposed_leader_commits_no_loss_outside_a_claim(self, deposed: bool) -> None:
+        """A loss staged as applied by a walk outside any claim rides the leader's own barrier
+        completion. Once another worker leads, that completion is refused and no loss row is written."""
+        db, factory, processor, _item, losses = self._claim_that_lost_a_branch()
+        held_token = TokenInfo(
+            row_id="row-1",
+            token_id="tok-held",
+            row_data=make_row({}),
+            lineage_path=(LineageFrame(kind=FrameKind.FORK, group_id="fg-adr030-test", member_key="path_a"),),
+        )
+        _persist_blocked_scheduler_work(
+            factory, processor, held_token, node_id=NodeID("coalesce::merge"), barrier_key="merge", adopted=True
+        )
+        coordination_token = processor._require_coordination_token()
+
+        def complete() -> None:
+            factory.scheduler.mark_blocked_barrier_terminal(
+                barrier_key="merge",
+                token_ids=("tok-held",),
+                coordination_token=coordination_token,
+                group_losses=losses,
+            )
+
+        if deposed:
+            self._take_the_seat_over(db, factory)
+            with pytest.raises(RunLeadershipLostError):
+                complete()
+        else:
+            complete()
+
+        with db.connection() as conn:
+            adopted = conn.execute(select(group_losses_table.c.adopted_epoch)).scalars().all()
+        assert adopted == ([] if deposed else [losses[0].applied_in_memory_epoch])
 
     def test_loss_survives_takeover_via_restore_ledger_seed(self) -> None:
         """§E.4/§E.5: the new leader rebuilds lost_branches from the durable ledger."""
