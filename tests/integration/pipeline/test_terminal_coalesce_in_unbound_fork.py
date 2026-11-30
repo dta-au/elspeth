@@ -123,7 +123,21 @@ coalesce:
     policy: best_effort
     timeout_seconds: 30
     merge: nested
+COALESCE_SUCCESS
+"""
+
+_TERMINAL = "    on_success: merged"
+
+# The merged row continues through an ordinary transform before its sink.
+_AFTER_MERGE = """
+  - name: after_merge
+    plugin: value_transform
+    input: merge_inner
     on_success: merged
+    on_error: discard
+    options:
+      schema: {{mode: observed}}
+      operations: [{{target: after, expression: "'merge'"}}]
 """
 
 _OUTER_FORK = """
@@ -149,13 +163,21 @@ _OUTER_TAIL = """
 _SHAPES = {
     # The coalesce's fork is the only fork: no frame remains after the merge.
     "flat": (
-        _HEAD.replace("SOURCE_TARGET", "inner_input") + "gates:" + _INNER.replace("INNER_INPUT", "inner_input").replace("OUTER_TAIL", "")
+        _HEAD.replace("SOURCE_TARGET", "inner_input")
+        + "gates:"
+        + _INNER.replace("INNER_INPUT", "inner_input").replace("OUTER_TAIL", "").replace("COALESCE_SUCCESS", _TERMINAL)
+    ),
+    # The same fork, with a transform between the coalesce and its sink.
+    "flat-continuing": (
+        _HEAD.replace("SOURCE_TARGET", "inner_input")
+        + "gates:"
+        + _INNER.replace("INNER_INPUT", "inner_input").replace("OUTER_TAIL", _AFTER_MERGE.strip("\n")).replace("COALESCE_SUCCESS", "")
     ),
     # The coalesce sits in one branch of an outer fork that has no closer.
     "inside-open-fork": (
         _HEAD.replace("SOURCE_TARGET", "fork_input")
         + _OUTER_FORK.rstrip("\n")
-        + _INNER.replace("INNER_INPUT", "outer_a").replace("OUTER_TAIL", _OUTER_TAIL.strip("\n"))
+        + _INNER.replace("INNER_INPUT", "outer_a").replace("OUTER_TAIL", _OUTER_TAIL.strip("\n")).replace("COALESCE_SUCCESS", _TERMINAL)
     ),
 }
 
