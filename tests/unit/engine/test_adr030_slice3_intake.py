@@ -359,7 +359,10 @@ class TestGroupLossHandOff:
             loss_rows = conn.execute(select(group_losses_table)).mappings().all()
         assert len(loss_rows) == 1
         assert loss_rows[0]["member_key"] == "path_b"
-        assert loss_rows[0]["adopted_epoch"] is None  # intake-pending replay cursor
+        # The coalesce was told inside the claim, so the row is committed
+        # already adopted: nothing is left for a replay.
+        assert spec.applied_in_claim_epoch == processor._require_coordination_token().leader_epoch
+        assert loss_rows[0]["adopted_epoch"] == spec.applied_in_claim_epoch
         # GroupLossSpec carries no recorded_by (unlike the retired
         # BranchLossSpec): the disposition layer stamps the lease owner it
         # already holds — the attribution invariant moves to this durable
