@@ -562,11 +562,12 @@ class _InterruptibleSource(_TestSourceBase):
     def load(self, ctx: Any) -> Iterator[SourceRow]:
         self.load_invocations += 1
         for source_row_index, row in enumerate(self._rows):
-            if self._event is not None and self._interrupt_after is not None and source_row_index + 1 >= self._interrupt_after:
-                self._event.set()
             contract = _observed_contract(row)
             self._schema_contract = contract
             yield SourceRow.valid(row, contract=contract, source_row_index=source_row_index)
+            if self._event is not None and self._interrupt_after is not None and source_row_index + 1 >= self._interrupt_after:
+                self._event.set()
+                return
 
 
 class _PassthroughTransform(BaseTransform):
