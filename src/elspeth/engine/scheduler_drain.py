@@ -953,7 +953,6 @@ class SchedulerDrainCoordinator:
             group_losses=(),
             member_token=self._member_token,
         )
-        self._work_prevented.record()
 
     def _drain_preexisting_pending_sinks(self, results: list[RowResult]) -> None:
         """Re-emit PENDING_SINK rows left durable by a prior crashed worker.
