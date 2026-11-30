@@ -110,3 +110,78 @@ def test_admission_gate_accepts_an_additional_typed_caller() -> None:
 def test_only_the_gate_constructs_permits(expression: str) -> None:
     tree = ast.parse(f"from elspeth.engine.admission import AdmissionPermit as Permit\ndef added():\n    return {expression}\n")
     assert _violations(tree, "added.py") == ["added: permit construction"]
+
+
+# Wait loops that raise when the signal is set. They never skip work on it, so
+# a wrong answer there is loud; they predate the shared reader. Keys are
+# (engine-relative path, enclosing function), never line numbers.
+_RAISING_WAIT_LOOPS = frozenset(
+    {
+        ("batch_adapter.py", "_wait_for"),
+        ("orchestrator/leader_follower_drain.py", "wait_for_peer_leases"),
+        ("orchestrator/leader_follower_drain.py", "drain_pending_sink_work"),
+        ("executors/sink_effects.py", "_check_wait_interruptions"),
+    }
+)
+
+
+def _raw_shutdown_reads(tree: ast.Module, path: str) -> list[str]:
+    """Direct ``is_set()`` reads of a shutdown signal outside the shared reader."""
+    found: list[str] = []
+
+    class Visitor(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.functions: list[str] = []
+
+        def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+            self.functions.append(node.name)
+            self.generic_visit(node)
+            self.functions.pop()
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_Call(self, node: ast.Call) -> None:
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "is_set":
+                receiver = node.func.value
+                name = receiver.attr if isinstance(receiver, ast.Attribute) else receiver.id if isinstance(receiver, ast.Name) else ""
+                function = self.functions[-1] if self.functions else "<module>"
+                if (name.endswith("shutdown_event") or name == "active_event") and (path, function) not in _RAISING_WAIT_LOOPS:
+                    found.append(f"{function}: raw shutdown read")
+            self.generic_visit(node)
+
+    Visitor().visit(tree)
+    return found
+
+
+def test_engine_reads_the_shutdown_signal_through_the_shared_reader() -> None:
+    """A stop decision goes through ``shutdown_requested``, which refuses a non-boolean answer."""
+    findings = {}
+    reader_seen = False
+    for parsed in iter_gate_sources(ENGINE):
+        relative = parsed.path.relative_to(ENGINE).as_posix()
+        if relative == "admission.py":
+            reader_seen = any(isinstance(node, ast.FunctionDef) and node.name == "shutdown_requested" for node in parsed.tree.body)
+            continue
+        found = _raw_shutdown_reads(parsed.tree, relative)
+        if found:
+            findings[relative] = found
+    assert reader_seen, "the shared reader must exist in the admission module"
+    assert findings == {}
+
+
+@pytest.mark.parametrize(
+    "read",
+    ["ctx.shutdown_event.is_set()", "shutdown_event.is_set()", "self._shutdown_event.is_set()", "active_event.is_set()"],
+)
+def test_shutdown_read_gate_rejects_a_raw_read(read: str) -> None:
+    tree = ast.parse(f"def added(self, ctx, shutdown_event, active_event):\n    return {read}\n")
+    assert _raw_shutdown_reads(tree, "added.py") == ["added: raw shutdown read"]
+
+
+def test_shutdown_read_gate_accepts_the_shared_reader_and_other_events() -> None:
+    tree = ast.parse(
+        "from elspeth.engine.admission import shutdown_requested\n"
+        "def added(self, ctx):\n"
+        "    return shutdown_requested(ctx.shutdown_event) or self._fatal_event.is_set()\n"
+    )
+    assert _raw_shutdown_reads(tree, "added.py") == []

@@ -10,8 +10,8 @@ prose. The two coordinators own that ordering behind one boundary:
 - ``BarrierIntakeCoordinator`` — the ADR-030 §E.2/§E.3/§E.3a/§E.5
   journal-first intake pass: adopt intake-pending BLOCKED arrivals, feed
   executor memory with backdated accept timing, replay durable branch
-  losses, and evaluate aggregation readiness before intake and after each
-  adoption. Each adopted row resolves to a typed
+  losses, and evaluate aggregation triggers from the same intake step as
+  the triggering arrival's adoption. Each adopted row resolves to a typed
   ``BarrierIntakeDisposition`` (held / terminal / pending-sink /
   ready-continuation / flush-fired).
 - ``BarrierRecoveryCoordinator`` — the F1 resume restore: rebuild
@@ -50,6 +50,7 @@ from elspeth.core.dag.group_bindings import CloserKind, GroupBinding, GroupBindi
 from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.core.landscape.scheduler_repository import GroupLoss, token_from_journal_item
+from elspeth.engine.admission import shutdown_requested
 from elspeth.engine.work_items import WorkItem, WorkItemFactory
 
 if TYPE_CHECKING:
@@ -249,8 +250,9 @@ class BarrierIntakeCoordinator:
     Owns the ordered adoption sequence the executors' docstrings used to
     delegate to caller convention: batch membership opens BEFORE the fenced
     adoption verb, executor memory is fed ONLY on the adopted=True arm with
-    backdated accept timing. Aggregation readiness is observed before intake
-    and after each adopted arrival.
+    backdated accept timing, and aggregation triggers are evaluated from the
+    SAME intake step as the triggering arrival's adoption. A fire that a
+    restore or a cooperative stop left owed runs before the next adoption.
     """
 
     def __init__(
@@ -336,6 +338,14 @@ class BarrierIntakeCoordinator:
         # over by the executor remain held below until disposition succeeds,
         # independently of the restore flag (22ce94253 review I-1).
         self._collector_restore_sweep_owed: bool = resume_checkpoint_id is not None and collector_executor is not None
+        # Aggregation nodes whose trigger must be observed again before
+        # another arrival is adopted: every node after a restore (a restored
+        # batch may already satisfy its trigger), and a node whose fire a
+        # cooperative stop deferred. Empty for an uninterrupted fresh run,
+        # where the post-adoption check is the only evaluation point.
+        self._aggregation_fire_owed: set[NodeID] = (
+            {NodeID(node_id) for node_id in aggregation_settings} if resume_checkpoint_id is not None else set()
+        )
         self._undisposed_sweep_outcomes: list[CollectorOutcome] = []
         # spec §6.3 (Task 8): parked closer FAIL verdicts awaiting settlement,
         # keyed on (closer_name, group_id). In-memory only — re-derivable at
@@ -414,15 +424,17 @@ class BarrierIntakeCoordinator:
         EOF loop via ``RowProcessor.run_barrier_intake``). Steps, in design
         order:
 
-        1. pre-intake readiness — close accepted aggregation batches whose
-           triggers are already ready before adopting another arrival;
+        1. owed aggregation fires — after a restore or a cooperative stop,
+           a batch whose trigger is already satisfied closes before another
+           arrival is adopted (nothing is owed in an uninterrupted fresh run);
         2. arrival intake — every intake-pending BLOCKED barrier row
            (``barrier_adopted_epoch IS NULL``) is adopted via the fenced
            backdated adoption verb and fed into executor memory; coalesce
            adoption runs the executor accept, surfacing merge fires, group
            failures and late-arrival releases (§E.3a) here;
-           aggregation readiness is evaluated after each adoption, so its
-           accepted result is settled before the next arrival;
+           count/condition triggers fire from the SAME intake step as the
+           triggering arrival's adoption (batch composition is preserved
+           because the check runs after EACH adoption: accept-then-check);
         3. branch-loss replay (§E.5) — unadopted durable losses are marked
            (journal-first) and replayed through ``notify_branch_lost``
            before the next trigger evaluation; at N=1 this is a structural
@@ -432,7 +444,7 @@ class BarrierIntakeCoordinator:
         results/child_items reproduces the pre-extraction append ordering.
         """
         dispositions: list[BarrierIntakeDisposition] = []
-        if ctx.shutdown_event is not None and ctx.shutdown_event.is_set():
+        if shutdown_requested(ctx.shutdown_event):
             return self._finish_intake_pass(dispositions)
         if (
             not self._aggregation_settings
@@ -442,16 +454,19 @@ class BarrierIntakeCoordinator:
         ):
             return self._finish_intake_pass(dispositions)
 
-        # Close an accepted batch whose trigger is already ready before
-        # adopting another arrival. This includes restored/cancelled batches
-        # and TIMEOUT/CONDITION readiness observed between intake passes:
-        # a delayed pending arrival belongs to the next batch.
-        for configured_node_id in self._aggregation_settings:
-            if ctx.shutdown_event is not None and ctx.shutdown_event.is_set():
-                return self._finish_intake_pass(dispositions)
-            ready_disposition = self._fire_ready_aggregation(NodeID(configured_node_id), ctx)
-            if ready_disposition is not None:
-                dispositions.append(ready_disposition)
+        # Close a batch whose fire is owed before adopting another arrival:
+        # the next arrival belongs to the following batch. Configuration
+        # order keeps the pass deterministic.
+        if self._aggregation_fire_owed:
+            for configured_node_id in self._aggregation_settings:
+                owed_node_id = NodeID(configured_node_id)
+                if owed_node_id not in self._aggregation_fire_owed:
+                    continue
+                if shutdown_requested(ctx.shutdown_event):
+                    return self._finish_intake_pass(dispositions)
+                ready_disposition = self._fire_ready_aggregation(owed_node_id, ctx)
+                if ready_disposition is not None:
+                    dispositions.append(ready_disposition)
 
         # ADR-030 §E.2 intake scan shape: only intake-pending rows
         # (barrier_adopted_epoch IS NULL).  The SQL predicate avoids
@@ -464,7 +479,7 @@ class BarrierIntakeCoordinator:
             aggregation_keys = {str(node_id) for node_id in self._aggregation_settings}
             collector_names = {str(name) for name in self._collector_node_ids}
             for row in pending_rows:
-                if ctx.shutdown_event is not None and ctx.shutdown_event.is_set():
+                if shutdown_requested(ctx.shutdown_event):
                     return self._finish_intake_pass(dispositions)
                 if row.barrier_key in aggregation_keys:
                     disposition = self._adopt_aggregation_row(row, ctx)
@@ -488,13 +503,13 @@ class BarrierIntakeCoordinator:
                 if disposition is not None:
                     dispositions.append(disposition)
 
-        if ctx.shutdown_event is not None and ctx.shutdown_event.is_set():
+        if shutdown_requested(ctx.shutdown_event):
             return self._finish_intake_pass(dispositions)
         dispositions.extend(self._replay_group_losses(ctx))
-        if ctx.shutdown_event is not None and ctx.shutdown_event.is_set():
+        if shutdown_requested(ctx.shutdown_event):
             return self._finish_intake_pass(dispositions)
         dispositions.extend(self._flush_restored_collector_groups(ctx))
-        if ctx.shutdown_event is not None and ctx.shutdown_event.is_set():
+        if shutdown_requested(ctx.shutdown_event):
             return self._finish_intake_pass(dispositions)
         self._close_pending_empty_collector_groups(ctx)
         return self._finish_intake_pass(dispositions)
@@ -524,7 +539,7 @@ class BarrierIntakeCoordinator:
             opener_node_ids=tuple(self._require_all_collector_openers),
         )
         for group_id, opener_node_id in pending:
-            if ctx.shutdown_event is not None and ctx.shutdown_event.is_set():
+            if shutdown_requested(ctx.shutdown_event):
                 return
             self._collector_executor.notify_empty_group(self._require_all_collector_openers[opener_node_id], group_id, ctx)
 
@@ -562,15 +577,16 @@ class BarrierIntakeCoordinator:
         return disposition if disposition is not None else BarrierIntakeDisposition(kind=BarrierIntakeDispositionKind.HELD)
 
     def _fire_ready_aggregation(self, node_id: NodeID, ctx: PluginContext) -> BarrierIntakeDisposition | None:
-        """Run one admitted trigger, including a restored adoption awaiting fire."""
-        if ctx.shutdown_event is not None and ctx.shutdown_event.is_set():
+        """Run one admitted trigger; a fire stopped by shutdown stays owed."""
+        if shutdown_requested(ctx.shutdown_event):
+            self._aggregation_fire_owed.add(node_id)
             return None
 
-        # Shared readiness evaluation for the pre-pass and post-adoption
-        # check. Time-based conditions latch when observed; the pre-pass
-        # observes them before another durable arrival is adopted.
+        # Shared trigger evaluation for the owed pass and the post-adoption
+        # check (accept-then-check).
         should_flush, trigger_type = self._aggregation_executor.check_flush_status(node_id)
         if not should_flush:
+            self._aggregation_fire_owed.discard(node_id)
             return None
         transform = self._nav.resolve_plugin_for_node(node_id)
         # Nominal (negative) dispatch — elspeth-8783933d99: reject the closed
@@ -593,7 +609,8 @@ class BarrierIntakeCoordinator:
                 f"Aggregation node {node_id!r} fired a {trigger_type} trigger at intake but transform "
                 f"{transform.name!r} is not batch-aware. DAG/config inconsistency."
             )
-        if ctx.shutdown_event is not None and ctx.shutdown_event.is_set():
+        if shutdown_requested(ctx.shutdown_event):
+            self._aggregation_fire_owed.add(node_id)
             return None
         flush_results, flush_child_items = self._flush_batch(
             node_id,
@@ -601,6 +618,12 @@ class BarrierIntakeCoordinator:
             ctx,
             trigger_type if trigger_type is not None else TriggerType.COUNT,
         )
+        # The flush refuses its own admission when a stop arrives first, so
+        # the trigger is observed again on the next pass in that case.
+        if shutdown_requested(ctx.shutdown_event):
+            self._aggregation_fire_owed.add(node_id)
+        else:
+            self._aggregation_fire_owed.discard(node_id)
         return BarrierIntakeDisposition(
             kind=BarrierIntakeDispositionKind.FLUSH_FIRED,
             results=tuple(flush_results),
@@ -972,7 +995,7 @@ class BarrierIntakeCoordinator:
             del self._undisposed_sweep_outcomes[0]
             if disposition is not None:
                 dispositions.append(disposition)
-        if ctx.shutdown_event is None or not ctx.shutdown_event.is_set():
+        if not shutdown_requested(ctx.shutdown_event):
             self._collector_restore_sweep_owed = False
         return dispositions
 
@@ -1254,12 +1277,12 @@ class BarrierIntakeCoordinator:
         losses = self._scheduler.list_unadopted_group_losses(run_id=self._run_id)
         if not losses:
             return dispositions
-        if ctx is not None and ctx.shutdown_event is not None and ctx.shutdown_event.is_set():
+        if ctx is not None and shutdown_requested(ctx.shutdown_event):
             return dispositions
         coordination_token = self._require_coordination_token()
         collector_names = {str(name) for name in self._collector_node_ids}
         for loss in losses:
-            if ctx is not None and ctx.shutdown_event is not None and ctx.shutdown_event.is_set():
+            if ctx is not None and shutdown_requested(ctx.shutdown_event):
                 return dispositions
             # Mark only the loss this iteration will notify. Once the mark
             # commits, finish that notification even if shutdown arrived in

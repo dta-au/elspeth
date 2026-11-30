@@ -54,7 +54,7 @@ from elspeth.contracts.scheduler import GroupLossSpec, TokenWorkItem, TokenWorkS
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine._tier_1_chain import raise_keeping_own_links, tier_1_error_in_chain
-from elspeth.engine.admission import AdmissionPermit, admit_work
+from elspeth.engine.admission import AdmissionPermit, admit_work, shutdown_requested
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -508,7 +508,7 @@ class SchedulerDrainCoordinator:
             # claims and barrier intake stop here after shutdown.
             # Accepted results and durable READY/BLOCKED work survive together;
             # the caller flushes results and checkpoints the remaining work.
-            if not preclaimed_queue and ctx.shutdown_event is not None and ctx.shutdown_event.is_set():
+            if not preclaimed_queue and shutdown_requested(ctx.shutdown_event):
                 break
 
             # Ruling 44 (R2): the intake pass's arms drain staged escalations
@@ -538,8 +538,8 @@ class SchedulerDrainCoordinator:
             # ADR-030 §E.2 (slice 3): per-iteration journal-first intake —
             # adopt intake-pending BLOCKED barrier rows into executor memory,
             # replay durable branch losses (§E.5), release late arrivals
-            # (§E.3a) and evaluate aggregation readiness before intake and
-            # after adoption, ALL before this iteration's claim. Flush/merge outputs
+            # (§E.3a) and evaluate count/condition triggers over post-intake
+            # memory, ALL before this iteration's claim. Flush/merge outputs
             # append to the drain's results; continuation items enqueue into
             # the current loop (their READY rows were inserted atomically by
             # complete_barrier; the enqueue reconciles idempotently).
@@ -560,7 +560,7 @@ class SchedulerDrainCoordinator:
             # outputs above still belong in results; its READY continuations
             # must wait for the next resume rather than enter RetryManager's
             # pre-attempt interruption conversion.
-            if not preclaimed_queue and ctx.shutdown_event is not None and ctx.shutdown_event.is_set():
+            if not preclaimed_queue and shutdown_requested(ctx.shutdown_event):
                 break
 
             claimed: TokenWorkItem | None
@@ -651,7 +651,7 @@ class SchedulerDrainCoordinator:
                     )
                 break
 
-            if ctx.shutdown_event is not None and ctx.shutdown_event.is_set():
+            if shutdown_requested(ctx.shutdown_event):
                 self._preserve_unstarted_claim(claimed)
                 break
 

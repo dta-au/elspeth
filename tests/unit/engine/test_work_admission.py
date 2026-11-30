@@ -1,11 +1,12 @@
 """Work admission is one-use and preserves authority refusal precedence."""
 
 from threading import Event
+from unittest.mock import Mock
 
 import pytest
 
 from elspeth.contracts.errors import OrchestrationInvariantError
-from elspeth.engine.admission import admit_work, advance_source
+from elspeth.engine.admission import admit_work, advance_source, shutdown_requested
 
 
 def test_permit_admits_only_one_source_advance() -> None:
@@ -32,3 +33,20 @@ def test_authority_refusal_precedes_shutdown() -> None:
 
     with pytest.raises(OrchestrationInvariantError, match="authority refused"):
         admit_work(event, check_coordination_latch=refuse)
+
+
+def test_shutdown_signal_reads_absent_clear_and_set() -> None:
+    event = Event()
+    assert shutdown_requested(None) is False
+    assert shutdown_requested(event) is False
+    event.set()
+    assert shutdown_requested(event) is True
+
+
+@pytest.mark.parametrize("stand_in", [Mock(), Mock(is_set=Mock(return_value=1)), Mock(is_set=Mock(return_value=None))])
+def test_shutdown_signal_that_does_not_answer_a_boolean_is_refused(stand_in: Mock) -> None:
+    """A stand-in must not read as a stop request, nor as a clear signal."""
+    with pytest.raises(OrchestrationInvariantError, match="not bool"):
+        shutdown_requested(stand_in)
+    with pytest.raises(OrchestrationInvariantError, match="not bool"):
+        admit_work(stand_in)

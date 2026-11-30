@@ -21,6 +21,7 @@ from elspeth.contracts.errors import OrchestrationInvariantError, RuntimePreflig
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.core.config import ElspethSettings, RetrySettings, SinkSettings, SourceSettings
 from elspeth.core.landscape.schema import rows_table, run_sources_table
+from elspeth.engine.admission import AdmissionPermit, admit_work
 from elspeth.engine.orchestrator import PipelineConfig
 from elspeth.engine.orchestrator.core import Orchestrator
 from elspeth.engine.orchestrator.run_state import LoopContext
@@ -36,6 +37,12 @@ from tests.fixtures.plugins import CollectSink, ListSource, PassTransform
 if TYPE_CHECKING:
     from elspeth.contracts.results import TransformResult
     from elspeth.core.landscape import LandscapeDB
+
+
+def _admitted() -> AdmissionPermit:
+    permit = admit_work(None)
+    assert permit is not None
+    return permit
 
 
 # ---------------------------------------------------------------------------
@@ -315,6 +322,7 @@ def test_idle_timeout_polling_does_not_mutate_source_context_during_next(monkeyp
         coalesce_node_map={},
         source_id=NodeID("source-orders"),
         source_operation_id="op-source-orders",
+        permit=_admitted(),
     )
 
     assert row.row == {"value": 1}
@@ -381,6 +389,7 @@ def test_initial_source_pull_uses_idle_timeout_polling(monkeypatch: pytest.Monke
         coalesce_node_map={},
         source_id=NodeID("source-orders"),
         source_operation_id="op-source-orders",
+        permit=_admitted(),
     )
 
     assert row.row == {"value": 1}

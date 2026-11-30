@@ -29,6 +29,7 @@ from elspeth.contracts.types import (
 )
 from elspeth.core.clock import Clock
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.engine.admission import shutdown_requested
 from elspeth.engine.clock import DEFAULT_CLOCK
 from elspeth.engine.executors.sink import DiversionCounts
 from elspeth.engine.orchestrator.outcomes import (
@@ -388,7 +389,7 @@ class SinkFlushCoordinator:
         # If shutdown interrupted the loop, raise after all pending work is flushed.
         # At this point: sink writes are done, and any buffered aggregation/coalesce
         # state that we intentionally preserved can be checkpointed for resume.
-        if interrupted_by_shutdown or (loop_ctx.ctx.shutdown_event is not None and loop_ctx.ctx.shutdown_event.is_set()):
+        if interrupted_by_shutdown or shutdown_requested(loop_ctx.ctx.shutdown_event):
             self._checkpoints.checkpoint_interrupted_progress(loop_ctx, coordination_token=coordination_token)
             raise GracefulShutdownError(
                 rows_processed=counters.rows_processed,

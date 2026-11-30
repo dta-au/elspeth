@@ -58,6 +58,7 @@ from elspeth.core.ids import generate_id
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository, RunStartAdmissionState
 from elspeth.engine._best_effort import best_effort
+from elspeth.engine.admission import shutdown_requested
 from elspeth.engine.orchestrator.authority_guard import CallerAuthorityGuard
 from elspeth.engine.orchestrator.bootstrap import prepare_for_run
 from elspeth.engine.orchestrator.export import (
@@ -647,7 +648,7 @@ class RunLifecycleCoordinator:
 
             # Complete run with reproducibility grade computation
             _check_combined_coordination_latch()
-            if active_event is not None and active_event.is_set():
+            if shutdown_requested(active_event):
                 raise GracefulShutdownError(
                     rows_processed=audit_counters.rows_processed,
                     run_id=run.run_id,

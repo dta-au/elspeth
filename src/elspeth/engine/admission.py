@@ -24,6 +24,25 @@ class AdmissionPermit:
         self._consumed = True
 
 
+def shutdown_requested(shutdown_event: Event | None) -> bool:
+    """Read the cooperative shutdown signal for an admission or stop decision.
+
+    The answer must be a real boolean. A stand-in whose ``is_set`` returns
+    some other truthy object would otherwise read as a stop request and skip
+    work silently, so it is refused instead.
+    """
+    if shutdown_event is None:
+        return False
+    requested: object = shutdown_event.is_set()
+    if requested is True:
+        return True
+    if requested is False:
+        return False
+    raise OrchestrationInvariantError(
+        f"shutdown signal answered {type(requested).__name__}, not bool; it must be a threading.Event or None"
+    )
+
+
 def admit_work(shutdown_event: Event | None, *, check_coordination_latch: Callable[[], None] | None = None) -> AdmissionPermit | None:
     """Check authority before shutdown and admit one operation if still running.
 
@@ -32,7 +51,7 @@ def admit_work(shutdown_event: Event | None, *, check_coordination_latch: Callab
     """
     if check_coordination_latch is not None:
         check_coordination_latch()
-    if shutdown_event is not None and shutdown_event.is_set():
+    if shutdown_requested(shutdown_event):
         return None
     return AdmissionPermit()
 

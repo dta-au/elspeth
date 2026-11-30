@@ -174,7 +174,7 @@ from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.core.landscape.scheduler_repository import (
     TokenSchedulerRepository,
 )
-from elspeth.engine.admission import WorkAdmissionRefused
+from elspeth.engine.admission import WorkAdmissionRefused, shutdown_requested
 from elspeth.engine.clock import DEFAULT_CLOCK
 from elspeth.engine.executors import (
     AggregationExecutor,
@@ -2468,7 +2468,7 @@ class RowProcessor:
         Returns:
             Tuple of (TransformResult, updated TokenInfo, error_sink)
         """
-        if allow_unstarted_shutdown and ctx.shutdown_event is not None and ctx.shutdown_event.is_set():
+        if allow_unstarted_shutdown and shutdown_requested(ctx.shutdown_event):
             raise UnstartedWorkInterrupted
         if self._retry_manager is None:
             # No retry configured - single attempt

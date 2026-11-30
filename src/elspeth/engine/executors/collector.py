@@ -49,7 +49,7 @@ from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.execution.node_states import serialize_completion_metadata
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.engine._error_hash import compute_error_hash
-from elspeth.engine.admission import AdmissionPermit, admit_work
+from elspeth.engine.admission import AdmissionPermit, admit_work, shutdown_requested
 from elspeth.engine.aggregation_result import validated_quarantined_indices
 from elspeth.engine.clock import DEFAULT_CLOCK
 from elspeth.engine.executors.batch_contract_validation import (
@@ -885,7 +885,7 @@ class CollectorExecutor:
         outcomes, self._undelivered_sweep_outcomes = self._undelivered_sweep_outcomes, []
         try:
             while self._restored_complete_keys:
-                if ctx.shutdown_event is not None and ctx.shutdown_event.is_set():
+                if shutdown_requested(ctx.shutdown_event):
                     break
                 key = self._restored_complete_keys[0]
                 outcome = self._close_group(key[0], key, self._pending[key], ctx)

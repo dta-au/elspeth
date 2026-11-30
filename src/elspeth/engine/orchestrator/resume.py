@@ -76,6 +76,7 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_lifecycle_repository import _IMMUTABLE_SUCCESS_RUN_STATUSES
 from elspeth.core.landscape.schema import SOURCE_COMPLETE_LIFECYCLE_STATES, rows_table
 from elspeth.engine._best_effort import best_effort
+from elspeth.engine.admission import shutdown_requested
 from elspeth.engine.barrier_coordination import BarrierJournalRestoreContext
 from elspeth.engine.executors.replay_sink_effect import verify_virtual_sink_members
 from elspeth.engine.orchestrator.aggregation import check_aggregation_timeouts
@@ -262,7 +263,7 @@ def run_resume_processing_loop(
     # shutdown is already requested, honor it before any end-of-source flush
     # work so buffered state is checkpointed again instead of being flushed to
     # sinks.
-    interrupted_by_shutdown = shutdown_event is not None and shutdown_event.is_set()
+    interrupted_by_shutdown = shutdown_requested(shutdown_event)
 
     # elspeth-0bffbd1af1 / elspeth-321f335ff2: restored pending groups carry
     # backdated arrival anchors, so a group whose timeout expired during
@@ -281,7 +282,7 @@ def run_resume_processing_loop(
             pending_tokens=pending_tokens,
         )
 
-    interrupted_by_shutdown = interrupted_by_shutdown or (shutdown_event is not None and shutdown_event.is_set())
+    interrupted_by_shutdown = interrupted_by_shutdown or shutdown_requested(shutdown_event)
     if not interrupted_by_shutdown and row_union_executor is not None:
         handle_row_union_timeouts(
             row_union_executor=row_union_executor,
@@ -290,7 +291,7 @@ def run_resume_processing_loop(
             counters=counters,
         )
 
-    interrupted_by_shutdown = interrupted_by_shutdown or (shutdown_event is not None and shutdown_event.is_set())
+    interrupted_by_shutdown = interrupted_by_shutdown or shutdown_requested(shutdown_event)
     if not interrupted_by_shutdown and processor.has_scheduled_work():
         # Freshly ingested snapshot rows already contributed their terminal
         # results to pending_tokens. The durable PENDING_SINK rehydration sees
@@ -306,7 +307,7 @@ def run_resume_processing_loop(
     # Shutdown can change while a recovered claim is running. The drain has
     # preserved unstarted work; carry that decision to the sink/checkpoint
     # path before EOF can resolve its buffered groups or finalize the run.
-    interrupted_by_shutdown = interrupted_by_shutdown or (shutdown_event is not None and shutdown_event.is_set())
+    interrupted_by_shutdown = interrupted_by_shutdown or shutdown_requested(shutdown_event)
     if not interrupted_by_shutdown and flush_end_of_input:
         # CRITICAL: Flush remaining barriers only at true end-of-source.
         # ADR-030 §D steps 2-3 (slice 3): journal-quiescence gate, then the
@@ -322,7 +323,7 @@ def run_resume_processing_loop(
             coalesce_node_map=coalesce_node_map,
         )
 
-        if shutdown_event is not None and shutdown_event.is_set():
+        if shutdown_requested(shutdown_event):
             return True
         if processor.has_unresolved_scheduler_work():
             active_work = "; ".join(processor.summarize_unresolved_scheduler_work()) or "<unknown>"
@@ -761,7 +762,7 @@ class ResumeCoordinator:
         assert_bound_groups_settled_from_audit(self._db, run_id, graph)
         terminal_status, audit_counters = derive_resume_terminal_status_from_audit(factory, run_id)
         heartbeat.check_and_raise()
-        if shutdown_event is not None and shutdown_event.is_set():
+        if shutdown_requested(shutdown_event):
             raise GracefulShutdownError(
                 rows_processed=audit_counters.rows_processed,
                 run_id=run_id,
@@ -1366,7 +1367,7 @@ class ResumeCoordinator:
                     )
                 quarantine_router = QuarantineRouter(ceremony=self._ceremony)
                 for source_name, source_id, row_index, source_row in source_snapshot_rows:
-                    if shutdown_event is not None and shutdown_event.is_set():
+                    if shutdown_requested(shutdown_event):
                         break
                     if check_coordination_latch is not None:
                         check_coordination_latch()

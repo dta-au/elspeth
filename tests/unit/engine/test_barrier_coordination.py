@@ -27,6 +27,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -182,8 +183,7 @@ class RecordingAggregationExecutor:
 
     def check_flush_status(self, node_id: NodeID) -> tuple[bool, TriggerType | None]:
         self.calls.append("check_flush")
-        ready = self.should_flush and bool(self.accepted)
-        return (ready, TriggerType.COUNT if ready else None)
+        return (self.should_flush, TriggerType.COUNT if self.should_flush else None)
 
 
 class RecordingCoalesceExecutor:
@@ -278,6 +278,7 @@ def _make_coordinator(
     settle_failed_coalesce_group_calls: list[dict[str, object]] | None = None,
     take_pending_group_losses_result: tuple[GroupLossSpec, ...] = (),
     take_pending_group_losses_calls: list[int] | None = None,
+    resume_checkpoint_id: str | None = None,
 ) -> BarrierIntakeCoordinator:
     from elspeth.contracts.types import CollectorName
 
@@ -378,7 +379,7 @@ def _make_coordinator(
         coordination_token=_INTAKE_LEADER,
         scheduler_lease_owner="leader-1",
         live_barrier_holds=live_holds if live_holds is not None else {},
-        resume_checkpoint_id=None,
+        resume_checkpoint_id=resume_checkpoint_id,
         flush_batch=_flush_batch,
         complete_coalesce_fire=_complete_coalesce_fire,
         merged_continuation_cursor=lambda token, name: (name if token.branch_name is None else None, None, None),
@@ -419,9 +420,9 @@ class TestAggregationIntakeOrdering:
         assert [d.kind for d in outcome.dispositions] == [BarrierIntakeDispositionKind.HELD]
         assert outcome.results == []
         assert outcome.child_items == []
-        # Observe any accepted ready batch before intake; an arrival then
-        # opens membership, adopts, feeds memory, and evaluates its trigger.
-        assert combined == ["check_flush", "list_pending", "open_batch", "adopt", "accept", "check_flush"]
+        # Ordering by construction: open batch -> fenced adopt -> feed memory
+        # -> trigger evaluation, all within one intake step.
+        assert combined.index("open_batch") < combined.index("adopt") < combined.index("accept") < combined.index("check_flush")
 
     def test_idempotent_skip_arm_does_not_feed_memory(self) -> None:
         row = _blocked_row(barrier_key=str(_AGG_NODE))
@@ -433,7 +434,7 @@ class TestAggregationIntakeOrdering:
 
         assert outcome.dispositions == ()
         assert "accept" not in agg.calls
-        assert agg.calls == ["check_flush", "open_batch"]
+        assert "check_flush" not in agg.calls
 
     def test_count_trigger_fires_flush_in_same_intake_step(self) -> None:
         row = _blocked_row(barrier_key=str(_AGG_NODE))
@@ -454,6 +455,72 @@ class TestAggregationIntakeOrdering:
         assert flush_calls == [(_AGG_NODE, TriggerType.COUNT)]
         assert len(outcome.results) == 1
         assert len(outcome.child_items) == 1
+
+    def _shared_log(self, *, should_flush: bool) -> tuple[RecordingScheduler, RecordingAggregationExecutor, list[str], dict]:
+        row = _blocked_row(barrier_key=str(_AGG_NODE))
+        combined: list[str] = []
+        scheduler = RecordingScheduler(pending=[row])
+        scheduler.calls = combined
+        agg = RecordingAggregationExecutor(should_flush=should_flush)
+        agg.calls = combined
+        holds = {row.token_id: _LiveBarrierHold(token=_token(), barrier_key=str(_AGG_NODE), arrived_monotonic=_LIVE_ARRIVAL_MONOTONIC)}
+        return scheduler, agg, combined, holds
+
+    def test_fresh_pass_evaluates_a_satisfied_trigger_only_after_adopting_the_arrival(self) -> None:
+        """Uninterrupted batch composition: the pending arrival joins the batch its trigger closes."""
+        scheduler, agg, combined, holds = self._shared_log(should_flush=True)
+        flush_calls: list[tuple[NodeID, TriggerType]] = []
+        coordinator = _make_coordinator(scheduler=scheduler, aggregation_executor=agg, live_holds=holds, flush_calls=flush_calls)
+
+        coordinator.run_intake_pass(_ctx())
+
+        assert combined.count("check_flush") == 1
+        assert combined.index("accept") < combined.index("check_flush")
+        assert len(flush_calls) == 1
+
+    def test_restored_pass_fires_a_satisfied_trigger_before_adopting_another_arrival(self) -> None:
+        """A restored batch that already satisfies its trigger closes without the next arrival."""
+        scheduler, agg, combined, holds = self._shared_log(should_flush=True)
+        flush_calls: list[tuple[NodeID, TriggerType]] = []
+        coordinator = _make_coordinator(
+            scheduler=scheduler, aggregation_executor=agg, live_holds=holds, flush_calls=flush_calls, resume_checkpoint_id="ckpt-1"
+        )
+
+        coordinator.run_intake_pass(_ctx())
+
+        assert combined.index("check_flush") < combined.index("open_batch")
+        assert len(flush_calls) == 2
+        evaluations = combined.count("check_flush")
+        scheduler.pending = []
+        coordinator.run_intake_pass(_ctx())
+        assert combined.count("check_flush") == evaluations, "the restore observation is owed once, not on every pass"
+
+    def test_fire_deferred_by_shutdown_runs_before_the_next_adoption(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A stop between adoption and fire leaves the fire owed; it then precedes the next arrival."""
+        scheduler, agg, combined, holds = self._shared_log(should_flush=True)
+        flush_calls: list[tuple[NodeID, TriggerType]] = []
+        coordinator = _make_coordinator(scheduler=scheduler, aggregation_executor=agg, live_holds=holds, flush_calls=flush_calls)
+        event = Event()
+        ctx = SimpleNamespace(shutdown_event=event)
+        accept = agg.accept_adopted_row
+
+        def stop_after_accept(node_id: NodeID, token: TokenInfo, *, accept_time: float) -> None:
+            accept(node_id, token, accept_time=accept_time)
+            event.set()
+
+        with monkeypatch.context() as stop_patch:
+            stop_patch.setattr(agg, "accept_adopted_row", stop_after_accept)
+            outcome = coordinator.run_intake_pass(ctx)
+        assert [d.kind for d in outcome.dispositions] == [BarrierIntakeDispositionKind.HELD]
+        assert flush_calls == []
+
+        event.clear()
+        del combined[:]
+        outcome = coordinator.run_intake_pass(ctx)
+
+        assert combined.index("check_flush") < combined.index("open_batch")
+        assert outcome.dispositions[0].kind is BarrierIntakeDispositionKind.FLUSH_FIRED
+        assert len(flush_calls) == 2
 
 
 class TestIntakeArrivalInstant:

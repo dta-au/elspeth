@@ -79,6 +79,9 @@ class _BacklogFault(RuntimeError):
     """Stop after expansion has published the child continuations."""
 
 
+# The "before-backlog" cases are regression controls: a stop requested before
+# the resume starts was already honoured at loop entry, and must stay so. The
+# "during-backlog" cases cover a stop that arrives while the backlog drains.
 @pytest.mark.parametrize("buffer_result", [False, True], ids=["pending-sink", "blocked-hold"])
 @pytest.mark.parametrize("preset", [False, True], ids=["during-backlog", "before-backlog"])
 @pytest.mark.parametrize("expansion", [False, True], ids=["source-rows", "expansion-children"])
