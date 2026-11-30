@@ -637,10 +637,12 @@ class TestMultiSourceCrashResume:
         with pytest.raises(IncompleteSourceResumeError, match=r"source.*refunds.*interrupted"):
             _resume_multi_source_run(ctx)
 
+        # The refund was emitted as the stop arrived: its transform was not
+        # admitted, so the interrupted run wrote the two orders only and the
+        # refused resume adds nothing.
         assert [row["business_id"] for row in _jsonl_rows(ctx.output_path)] == [
             "order:1",
             "order:2",
-            "refund:R-1",
         ]
         ctx.db.close()
 
