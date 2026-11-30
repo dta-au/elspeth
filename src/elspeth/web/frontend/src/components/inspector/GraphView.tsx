@@ -40,7 +40,7 @@ import {
 import dagre from "@dagrejs/dagre";
 import "@xyflow/react/dist/style.css";
 import { useSessionStore } from "@/stores/sessionStore";
-import { knownCostsForState, useExecutionStore } from "@/stores/executionStore";
+import { useExecutionStore } from "@/stores/executionStore";
 import { useTheme } from "@/hooks/useTheme";
 import {
   hasCompositionContent,
@@ -58,7 +58,6 @@ import { BADGE_COLORS, BADGE_BACKGROUNDS, EDGE_COLORS, EDGE_LABEL_COLOR, NODE_BO
 import { Button, Icon, Input, TypeBadge } from "@/components/ui";
 import { pluginDisplayName } from "@/components/catalog/pluginDisplayName";
 import { llmBindingLabel } from "@/lib/llmBindingLabel";
-import { KNOWN_COST_COPY, knownCostDetail, knownCostFigure } from "@/lib/knownCostCopy";
 import type { CompositionState } from "@/types/index";
 
 import { ConfigRows } from "./ConfigRows";
@@ -72,9 +71,6 @@ import { ErrorBoundary } from "@/components/common/ErrorBoundary";
 
 const NODE_WIDTH = 260;
 const NODE_HEIGHT = 80;
-const COST_NODE_HEIGHT = 154;
-// One line of cost state ("No cost data", "Price unavailable").
-const COST_STATE_NODE_HEIGHT = 100;
 // ARGOnite: selection is a solid 2px ring set off from the card by a 2px gap
 // in the graph well's colour, the same gap-ring shape as the focus ring
 // (final review I5). Selected and valid greens are close in tone, so the gap
@@ -927,13 +923,6 @@ export function GraphView({ onFullscreen, inModal = false }: GraphViewProps = {}
   const { resolvedTheme } = useTheme();
 
   const validationResult = useExecutionStore((s) => s.validationResult);
-  const activeSessionId = useSessionStore((s) => s.activeSessionId);
-  const storedKnownCosts = useExecutionStore((s) => s.knownCosts);
-  // Costs show only for the exact session state the validate call described.
-  const knownCosts = useMemo(
-    () => knownCostsForState(storedKnownCosts, activeSessionId, compositionState),
-    [storedKnownCosts, activeSessionId, compositionState],
-  );
   const selectedConfig = useMemo(
     () => selectedComponentConfig(compositionState, selectedNodeId),
     [compositionState, selectedNodeId],
@@ -1161,8 +1150,6 @@ export function GraphView({ onFullscreen, inModal = false }: GraphViewProps = {}
       isSelected?: boolean,
       modelLabel?: string,
     ): PipelineGraphNodeModel {
-      const costEntry = knownCosts?.status === "computed" ? knownCosts.nodes[id] : undefined;
-      const cost = costEntry?.state === "known" ? costEntry.cost : undefined;
       const validationMarker = validationStatus
         ? VALIDATION_STATUS_MARKERS[validationStatus]
         : null;
@@ -1259,29 +1246,6 @@ export function GraphView({ onFullscreen, inModal = false }: GraphViewProps = {}
                   {subtitle}{modelLabel && <> · {modelLabel}</>}
                 </div>
               )}
-              {cost && (
-                <div className="graph-known-cost">
-                  <div className="graph-known-cost-figure">{knownCostFigure(cost)}</div>
-                  <div className="graph-known-cost-reply">{KNOWN_COST_COPY.reply}</div>
-                  <div className="graph-known-cost-note">{KNOWN_COST_COPY.note}</div>
-                  <span className="graph-known-cost-tip-wrap">
-                    <span className={`graph-known-cost-chip graph-known-cost-chip--${cost.certainty}`}>
-                      {KNOWN_COST_COPY.chips[cost.certainty]}
-                    </span>
-                    <span className="graph-known-cost-tip" role="tooltip">
-                      {knownCostDetail(cost)}
-                    </span>
-                  </span>
-                </div>
-              )}
-              {costEntry?.state === "no_cost_data" && (
-                <div className="graph-known-cost graph-known-cost-state">{KNOWN_COST_COPY.noCostData}</div>
-              )}
-              {costEntry?.state === "price_unavailable" && (
-                <div className="graph-known-cost graph-known-cost-state graph-known-cost-state--price-unavailable">
-                  {KNOWN_COST_COPY.priceUnavailable}
-                </div>
-              )}
             </div>
           ),
         },
@@ -1301,7 +1265,7 @@ export function GraphView({ onFullscreen, inModal = false }: GraphViewProps = {}
           // inspectorPanelContracts.test.ts.
           borderRadius: "var(--radius-node)",
           width: NODE_WIDTH,
-          height: cost ? COST_NODE_HEIGHT : costEntry ? COST_STATE_NODE_HEIGHT : NODE_HEIGHT,
+          height: NODE_HEIGHT,
           padding: 0,
           // The selection / validation emphasis (see ringShadow above) over
           // the ARGOnite raised-card shadow.
@@ -2137,7 +2101,7 @@ export function GraphView({ onFullscreen, inModal = false }: GraphViewProps = {}
     // independent lanes.
     const semanticallyDistinctEdges = deduplicateSemanticEdges(rfEdges);
     return { nodes: rfNodes, edges: withDirectionMarkers(semanticallyDistinctEdges) };
-  }, [compositionState, nodeValidationMap, nodeMessageMap, selectedNodeId, knownCosts]);
+  }, [compositionState, nodeValidationMap, nodeMessageMap, selectedNodeId]);
 
   const visibleGraph = useMemo(() => {
     const visible = visibleGraphRoutes(
@@ -2337,8 +2301,6 @@ export function GraphView({ onFullscreen, inModal = false }: GraphViewProps = {}
           aria-label={`Pipeline components in source-to-sink order (${accessibleNodes.length})`}
         >
           {accessibleNodes.map((node) => {
-            const costEntry = knownCosts?.status === "computed" ? knownCosts.nodes[node.id] : undefined;
-            const cost = costEntry?.state === "known" ? costEntry.cost : undefined;
             return <li key={node.id}>
               {/* variant="bare" with no className: emits no class attribute,
                   exactly like the raw <button> it replaces — the control is
@@ -2346,7 +2308,6 @@ export function GraphView({ onFullscreen, inModal = false }: GraphViewProps = {}
               <Button
                 variant="bare"
                 aria-pressed={selectedNodeId === node.id}
-                aria-describedby={cost ? `a11y-known-cost-tip-${node.id}` : undefined}
                 onClick={() => {
                   const nextNodeId =
                     selectedNodeId === node.id ? null : node.id;
@@ -2357,15 +2318,7 @@ export function GraphView({ onFullscreen, inModal = false }: GraphViewProps = {}
                 }}
               >
                 {node.label}. Activate to inspect.
-                {cost && <> {knownCostFigure(cost)}. {KNOWN_COST_COPY.chips[cost.certainty]}.</>}
-                {costEntry?.state === "no_cost_data" && <> {KNOWN_COST_COPY.noCostData}.</>}
-                {costEntry?.state === "price_unavailable" && <> {KNOWN_COST_COPY.priceUnavailable}.</>}
               </Button>
-              {cost && (
-                <span id={`a11y-known-cost-tip-${node.id}`} className="graph-known-cost-tip graph-a11y-known-cost-tip" role="tooltip">
-                  {knownCostDetail(cost)} {KNOWN_COST_COPY.reply} {KNOWN_COST_COPY.note}
-                </span>
-              )}
             </li>
           })}
         </ol>
