@@ -614,7 +614,7 @@ class BarrierRestoreReadModel:
                 .order_by(group_losses_table.c.group_id)
             )
             for row in self._ops.execute_fetchall(query):
-                if policy == "never" and int(row.lost) >= int(row.member_count):
+                if policy == "best_effort" and int(row.lost) >= int(row.member_count):
                     continue
                 awaiting.append(
                     CollectorGroupAwaitingVerdict(
