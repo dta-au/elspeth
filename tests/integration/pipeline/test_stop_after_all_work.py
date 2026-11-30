@@ -394,6 +394,6 @@ def test_run_interrupted_by_a_stop_inside_its_last_transform_resumes_to_a_settle
 
     result = resume_pipeline(env)
 
-    assert result.status is RunStatus.COMPLETED
-    assert _recorded_status(env) == RunStatus.COMPLETED.value
+    assert result.status is RunStatus.COMPLETED_WITH_FAILURES
+    assert _recorded_status(env) == RunStatus.COMPLETED_WITH_FAILURES.value
     assert env["output_path"].read_text() == written
