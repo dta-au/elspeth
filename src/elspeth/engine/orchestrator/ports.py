@@ -149,6 +149,10 @@ class WorkPreventedSource(Protocol):
     def work_prevented(self) -> WorkPrevented: ...
 
 
+class LateWorkDrainPort(SchedulerDrainPort, WorkPreventedSource, Protocol):
+    """Surface needed to drain work that arrived after the final source flush."""
+
+
 class BarrierIntakePort(RunIdentityPort, Protocol):
     """Processor surface for journal-first barrier intake and quiescence."""
 

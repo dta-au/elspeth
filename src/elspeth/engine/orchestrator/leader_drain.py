@@ -63,7 +63,7 @@ if TYPE_CHECKING:
     from elspeth.core.landscape.factory import RecorderFactory
     from elspeth.engine.coalesce_executor import CoalesceExecutor
     from elspeth.engine.orchestrator.checkpointing import CheckpointCoordinator
-    from elspeth.engine.orchestrator.ports import EndOfInputBarrierProcessorPort
+    from elspeth.engine.orchestrator.ports import EndOfInputBarrierProcessorPort, LateWorkDrainPort
     from elspeth.engine.orchestrator.run_context_factory import RunContextFactory
     from elspeth.engine.orchestrator.run_state import (
         GraphArtifacts,
@@ -339,28 +339,29 @@ class LeaderDrainCoordinator:
                     # leader's already-written tokens. Returns True when this
                     # pass drained+flushed follower work so the coordinator
                     # re-checks immediately without sleeping.
-                    follower_results = loop_ctx.processor.drain_scheduled_work(loop_ctx.ctx)
-                    # A stop that made this drain leave work behind ends the
-                    # run interrupted even when the drain returned nothing.
-                    work_prevented = work_was_prevented(loop_ctx.processor.work_prevented)
-                    if not follower_results and not work_prevented:
-                        return False
-                    accumulate_row_outcomes(follower_results, loop_ctx.counters, loop_ctx.pending_tokens)
-                    self._sink_flush.flush_and_write_sinks(
-                        factory,
-                        run_id,
-                        loop_ctx,
-                        artifacts.sink_id_map,
-                        artifacts.edge_map,
-                        interrupted_by_shutdown=work_prevented,
-                        on_token_written_factory=self._checkpoints.make_checkpoint_after_sink_factory(
-                            run_ctx.processor, coordination_token=coordination_token
-                        ),
-                        scheduler_terminalizer=run_ctx.processor,
-                        check_coordination_latch=check_coordination_latch,
-                        coordination_token=coordination_token,
+                    def _flush(interrupted_by_shutdown: bool) -> None:
+                        self._sink_flush.flush_and_write_sinks(
+                            factory,
+                            run_id,
+                            loop_ctx,
+                            artifacts.sink_id_map,
+                            artifacts.edge_map,
+                            interrupted_by_shutdown=interrupted_by_shutdown,
+                            on_token_written_factory=self._checkpoints.make_checkpoint_after_sink_factory(
+                                run_ctx.processor, coordination_token=coordination_token
+                            ),
+                            scheduler_terminalizer=run_ctx.processor,
+                            check_coordination_latch=check_coordination_latch,
+                            coordination_token=coordination_token,
+                        )
+
+                    return drain_late_work_to_sinks(
+                        processor=loop_ctx.processor,
+                        ctx=loop_ctx.ctx,
+                        counters=loop_ctx.counters,
+                        pending_tokens=loop_ctx.pending_tokens,
+                        flush_sinks=_flush,
                     )
-                    return True
 
                 _leader_follower_drain.drain_pending_sink_work(_drain_and_flush)
 
@@ -445,6 +446,29 @@ class LeaderDrainCoordinator:
 # §6.3; that docstring also carries the superseded-constant history) — no
 # bare constant lives here, since one would collide with an override-deep
 # unwind.
+
+
+def drain_late_work_to_sinks(
+    *,
+    processor: LateWorkDrainPort,
+    ctx: PluginContext,
+    counters: ExecutionCounters,
+    pending_tokens: PendingTokenMap,
+    flush_sinks: Callable[[bool], None],
+) -> bool:
+    """Drain work that arrived after the final source flush and hand it to the sinks.
+
+    Returns whether the pass did anything. ``flush_sinks`` receives whether a
+    stop kept work from running: a drain that handed a claim back returns no
+    results, and the sink handoff must still run so the run ends interrupted.
+    """
+    late_results = processor.drain_scheduled_work(ctx)
+    work_prevented = work_was_prevented(processor.work_prevented)
+    if not late_results and not work_prevented:
+        return False
+    accumulate_row_outcomes(late_results, counters, pending_tokens)
+    flush_sinks(work_prevented)
+    return True
 
 
 def _record_cut_end_of_input_pass(config: PipelineConfig, processor: EndOfInputBarrierProcessorPort) -> None:

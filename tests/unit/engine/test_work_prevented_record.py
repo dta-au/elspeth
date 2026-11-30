@@ -10,6 +10,8 @@ import pytest
 
 from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.engine.admission import WorkPrevented, work_was_prevented
+from elspeth.engine.orchestrator.leader_drain import drain_late_work_to_sinks
+from elspeth.engine.orchestrator.types import ExecutionCounters
 from tests.unit.engine.test_scheduler_drain_characterization import (
     LEADER_OWNER,
     _build,
@@ -17,6 +19,52 @@ from tests.unit.engine.test_scheduler_drain_characterization import (
     _dropped_result,
     _enqueue_ready,
 )
+
+
+def _late_work_drain(boundary: str, *, ready_rows: int) -> tuple[bool, list[bool]]:
+    """Run the late-work drain with the stop arriving at ``boundary``; return its result and each sink handoff's flag."""
+    processor, scheduler, setup, clock = _build(lease_owner=LEADER_OWNER, bind_leader_token=True)
+    for sequence in range(ready_rows):
+        _enqueue_ready(setup, scheduler, clock, sequence=sequence)
+    ctx = _ctx(setup)
+    ctx.shutdown_event = event = threading.Event()
+    claim_ready = scheduler.claim_ready
+    handoffs: list[bool] = []
+
+    def claim_then_stop(**kwargs: Any) -> Any:
+        claimed = claim_ready(**kwargs)
+        if claimed is not None:
+            event.set()
+        return claimed
+
+    def process(**kwargs: Any) -> Any:
+        return _dropped_result(kwargs["token"]), []
+
+    with (
+        patch.object(processor, "_process_single_token", new=process),
+        patch.object(scheduler, "claim_ready", new=claim_then_stop if boundary == "as-a-claim-is-handed-out" else claim_ready),
+    ):
+        did_something = drain_late_work_to_sinks(
+            processor=processor,
+            ctx=ctx,
+            counters=ExecutionCounters(),
+            pending_tokens={},
+            flush_sinks=handoffs.append,
+        )
+    return did_something, handoffs
+
+
+def test_late_work_drain_that_hands_a_claim_back_reaches_the_sink_handoff_as_interrupted() -> None:
+    """The drain returns no results, yet the handoff runs and is told the stop prevented work."""
+    assert _late_work_drain("as-a-claim-is-handed-out", ready_rows=1) == (True, [True])
+
+
+def test_late_work_drain_that_finishes_its_rows_reaches_the_sink_handoff_uninterrupted() -> None:
+    assert _late_work_drain("never", ready_rows=1) == (True, [False])
+
+
+def test_late_work_drain_with_nothing_to_do_skips_the_sink_handoff() -> None:
+    assert _late_work_drain("never", ready_rows=0) == (False, [])
 
 
 def _drain(boundary: str, *, ready_rows: int) -> tuple[Any, list[Any]]:
