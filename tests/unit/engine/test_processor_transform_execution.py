@@ -32,6 +32,7 @@ from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.types import BranchName, CoalesceName, NodeID, RowUnionName
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.engine.admission import work_was_prevented
 from elspeth.engine.coalesce_executor import CoalesceExecutor
 from elspeth.engine.executors.state_guard import stamp_node_state_id
 from elspeth.engine.orchestrator.ports import TelemetryManagerProtocol
@@ -326,6 +327,32 @@ class TestExecuteTransformNoRetry:
         assert result.reason["reason"] == "cancelled_after_partial_work"
         assert result.retryable is False
         assert error_sink == "discard"
+
+    @pytest.mark.parametrize("stop_requested", [True, False])
+    def test_interrupted_transform_is_recorded_as_prevented_work_only_under_a_requested_stop(self, stop_requested: bool) -> None:
+        _, _factory, processor = self._setup()
+        transform = _make_mock_transform(node_id="t1", on_error="discard")
+        token = make_token_info(data={"value": 42})
+        ctx = make_context()
+        ctx.shutdown_event = threading.Event()
+        if stop_requested:
+            ctx.shutdown_event.set()
+
+        with patch.object(
+            processor._transform_executor,
+            "execute_transform",
+            side_effect=InterruptedError("Shutdown requested while waiting for token tok-1 (state st-1)"),
+        ):
+            result, _out_token, _error_sink = processor._execute_transform_with_retry(
+                transform=transform,
+                token=token,
+                ctx=ctx,
+                attempt_offset=0,
+                claim_progress=ClaimProgress.STARTED,
+            )
+
+        assert result.status == "error"
+        assert work_was_prevented(processor.work_prevented) is stop_requested
 
     def test_transient_connection_error_with_on_error(self) -> None:
         """ConnectionError with on_error returns error result (no re-raise)."""
