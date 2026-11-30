@@ -214,9 +214,3 @@ class WorkItemFactory:
             on_success_sink=on_success_sink,
             join_group_id=join_group_id,
         )
-
-
-def planted_guarded_owner(token: TokenInfo) -> object:
-    from elspeth.contracts.identity import innermost_own_frame
-
-    return innermost_own_frame(token.lineage_path, is_release_group=lambda group_id: False)
