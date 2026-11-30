@@ -29,6 +29,7 @@ from elspeth.web.composer.provider_quota import ProviderInvocationOwner
 from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tools import execute_tool
 from elspeth.web.coordination.contracts import SessionOperationContext, SessionOperationKind
+from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.required_work import RequiredWorkBinding
@@ -235,18 +236,23 @@ def _record_operation_path(
 ) -> None:
     """Mark the inline driver's steps, each worker-pool call where it runs, and the turn's session reads and writes.
 
-    A pool call's "running in the worker pool" mark comes from the pool thread, so the gap before it is
-    queueing. In the job, a session-lock wait shows as queued-outcome checks repeating every 0.25 s before
-    the durable start runs.
+    A pool call's "running in the worker pool" mark comes from the pool thread. The gap before it holds
+    event-loop scheduling, pool admission and queueing together; SQL and SQLite lock waits sit inside
+    its span. Session-lock contention is not timed directly: while the lock is held elsewhere, the
+    queued-outcome check repeats every 0.25 s before the durable start runs. A session-service mark spans
+    the whole async call (its pool work, SQL and projection) and is made on the event loop.
     """
 
     def timed(label: str, method: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
         async def run(*args: Any, **kwargs: Any) -> Any:
             timeline.mark(f"{label} entered")
             try:
-                return await method(*args, **kwargs)
-            finally:
-                timeline.mark(f"{label} returned")
+                result = await method(*args, **kwargs)
+            except BaseException as error:
+                timeline.mark(f"{label} raised {type(error).__name__}")
+                raise
+            timeline.mark(f"{label} returned")
+            return result
 
         return run
 
@@ -254,9 +260,12 @@ def _record_operation_path(
         def run(*args: Any, **kwargs: Any) -> Any:
             timeline.mark(f"{label} running in the worker pool")
             try:
-                return method(*args, **kwargs)
-            finally:
-                timeline.mark(f"{label} finished")
+                result = method(*args, **kwargs)
+            except BaseException as error:
+                timeline.mark(f"{label} raised {type(error).__name__}")
+                raise
+            timeline.mark(f"{label} finished")
+            return result
 
         return run
 
@@ -271,7 +280,12 @@ def _record_operation_path(
     monkeypatch.setattr(authority, "list_expired_running", pooled("list_expired_running", authority.list_expired_running))
     monkeypatch.setattr(authority, "claim_next", pooled("claim_next", authority.claim_next))
     monkeypatch.setattr(authority, "get_for_turn", pooled("get_for_turn", authority.get_for_turn))
+    monkeypatch.setattr(authority, "get_with_database_now", pooled("get_with_database_now", authority.get_with_database_now))
     monkeypatch.setattr(authority, "renew_claim", pooled("renew_claim", authority.renew_claim))
+    monkeypatch.setattr(
+        authority, "list_failure_outcomes", pooled("retained history list_failure_outcomes", authority.list_failure_outcomes)
+    )
+    monkeypatch.setattr(SessionOperationLease, "adopt", staticmethod(timed("lease adoption", SessionOperationLease.adopt)))
     monkeypatch.setattr(
         operations,
         "start_composer_async_operation",

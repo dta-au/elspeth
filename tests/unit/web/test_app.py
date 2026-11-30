@@ -630,37 +630,49 @@ class TestCreateApp:
 
 
 def _record_readiness_path(timeline: Timeline, app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Mark the readiness request's steps: cache admission, report entry and exit, each probe's submission and run."""
+    """Mark the readiness request's steps: the route reaching the cache, the report, each probe's call and its worker.
+
+    Each mark is when the step was seen; a step that raises is marked as raising, not as returning.
+    """
     cache: ReadinessCache = app.state.readiness_cache
     real_admit = cache.get_or_compute
     real_report = readiness_report  # the object app.py imported; the wrapper is patched over app.py's name
     real_run = ReadinessProbeRunner.run
 
     async def timed_admit(compute: Callable[[], Awaitable[ReadinessReport]]) -> ReadinessReport:
-        timeline.mark("readiness route reached the cache admission")
+        timeline.mark("readiness route reached the cache")
         try:
-            return await real_admit(compute)
-        finally:
-            timeline.mark("readiness cache admission returned")
+            report = await real_admit(compute)
+        except BaseException as error:
+            timeline.mark(f"readiness cache raised {type(error).__name__}")
+            raise
+        timeline.mark("readiness cache returned a report")
+        return report
 
     async def timed_report(*args: Any, **kwargs: Any) -> ReadinessReport:
         timeline.mark("readiness_report entered")
         try:
-            return await real_report(*args, **kwargs)
-        finally:
-            timeline.mark("readiness_report returned")
+            report = await real_report(*args, **kwargs)
+        except BaseException as error:
+            timeline.mark(f"readiness_report raised {type(error).__name__}")
+            raise
+        timeline.mark("readiness_report returned")
+        return report
 
     async def timed_run(
         runner: ReadinessProbeRunner, label: Any, check_names: tuple[str, ...], fn: Callable[..., Any], *args: object
     ) -> Any:
-        timeline.mark(f"probe {label}: submitting to the readiness executor")
+        timeline.mark(f"probe {label}: runner called (before its lock and executor submission)")
 
         def timed_fn(*fn_args: object) -> Any:
             timeline.mark(f"probe {label}: worker started")
             try:
-                return fn(*fn_args)
-            finally:
-                timeline.mark(f"probe {label}: worker finished")
+                result = fn(*fn_args)
+            except BaseException as error:
+                timeline.mark(f"probe {label}: worker raised {type(error).__name__}")
+                raise
+            timeline.mark(f"probe {label}: worker finished")
+            return result
 
         return await real_run(runner, label, check_names, timed_fn, *args)
 
