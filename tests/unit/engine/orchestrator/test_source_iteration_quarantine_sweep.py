@@ -30,6 +30,7 @@ from elspeth.contracts.types import CoalesceName, NodeID
 from elspeth.core.events import EventBusProtocol
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import RunSourceLifecycleState
+from elspeth.engine.admission import WorkPrevented
 from elspeth.engine.coalesce_executor import CoalesceExecutor
 from elspeth.engine.orchestrator import PipelineConfig
 from elspeth.engine.orchestrator.ceremony import RunCeremony
@@ -87,6 +88,7 @@ def _drive_quarantined_stream(
     processor = MagicMock(spec=RowProcessor)
     processor.process_row.return_value = []
     processor.row_union_executor = row_union_executor
+    processor.work_prevented = WorkPrevented()
 
     source = MagicMock(spec=SourceProtocol)
     source.name = "fake"
@@ -197,6 +199,7 @@ def test_shutdown_set_during_empty_first_fetch_records_interrupted_without_eof_f
     processor = MagicMock(spec=RowProcessor)
     processor.row_union_executor = None
     processor.collector_executor = None
+    processor.work_prevented = WorkPrevented()
     source = MagicMock(spec=SourceProtocol)
     source.name = "llm"
     source.config = {}

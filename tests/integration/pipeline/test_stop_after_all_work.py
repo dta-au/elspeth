@@ -362,9 +362,11 @@ def test_run_interrupted_by_a_stop_inside_its_last_transform_resumes_to_a_settle
     env = build_pipeline(tmp_path, _PIPELINE, _ROWS)
     event = threading.Event()
     original = ValueTransform.process
+    calls: list[int] = []
 
     def stop_inside_the_last_row(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
-        if row["item"] == _ROWS[-1]["items"][-1]:
+        calls.append(row["item"])
+        if len(calls) == len(_ROWS[-1]["items"]):
             event.set()
             raise InterruptedError("stop requested inside the transform")
         return original(self, row, ctx)
