@@ -29,11 +29,12 @@ import httpx
 import pytest
 from httpx import ASGITransport
 from psycopg import sql
-from sqlalchemy import ColumnElement, Table, create_engine, func, select
+from sqlalchemy import create_engine, func, select
 from tests.fixtures.identities import grant_test_pipeline_user
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
 from tests.helpers.composer_pg_http import pg_http_settings
 from tests.helpers.progress_wait import wait_while_progressing
+from tests.helpers.run_progress import landscape_work_counts
 from tests.testcontainer.web.test_external_deployment_postgres import _DatabasePair, _identifier
 from tests.unit.web.execution.test_recovery_close_projected_run import CLOSE_CASES, run_close_case
 
@@ -42,15 +43,10 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository
 from elspeth.core.landscape.schema import (
     SOURCE_COMPLETE_LIFECYCLE_STATES,
-    artifacts_table,
-    node_states_table,
     rows_table,
     run_coordination_events_table,
     run_coordination_table,
     run_sources_table,
-    sink_effect_attempts_table,
-    sink_effect_members_table,
-    sink_effects_table,
     token_outcomes_table,
     token_work_items_table,
 )
@@ -388,46 +384,14 @@ class _Harness:
         )
 
     def work_progress(self, run_id: str) -> tuple[object, ...]:
-        """The run's recorded work, as a comparable snapshot: the run row and the per-state work counts.
+        """The run's recorded work, as a comparable snapshot: the run row and its Landscape work counts.
 
-        The leader's seat heartbeat is deliberately left out. It shows the leader is alive, not that the
-        run is advancing, and a live but stuck leader must still count as a stall.
+        No liveness clock is included (see ``landscape_work_counts``): a live but stuck leader must still
+        count as a stall.
         """
         row = self.run(run_id)
         with self.landscape.connect() as conn:
-
-            def by_state(column: ColumnElement[str], *where: ColumnElement[bool]) -> tuple[tuple[str, int], ...]:
-                rows = conn.execute(select(column, func.count()).where(*where).group_by(column)).all()
-                return tuple(sorted((state, count) for state, count in rows))
-
-            def count(table: Table, *where: ColumnElement[bool]) -> int:
-                return conn.execute(select(func.count()).select_from(table).where(*where)).scalar_one()
-
-            return (
-                (row.status, row.saga_state, row.owner_instance_id),
-                count(rows_table, rows_table.c.run_id == run_id),
-                by_state(token_work_items_table.c.status, token_work_items_table.c.run_id == run_id),
-                count(token_outcomes_table, token_outcomes_table.c.run_id == run_id),
-                by_state(node_states_table.c.status, node_states_table.c.run_id == run_id),
-                by_state(sink_effects_table.c.state, sink_effects_table.c.run_id == run_id),
-                count(sink_effect_members_table, sink_effect_members_table.c.run_id == run_id),
-                tuple(
-                    sorted(
-                        (state, attempts)
-                        for state, attempts in conn.execute(
-                            select(sink_effect_attempts_table.c.state, func.count())
-                            .select_from(
-                                sink_effect_attempts_table.join(
-                                    sink_effects_table, sink_effect_attempts_table.c.effect_id == sink_effects_table.c.effect_id
-                                )
-                            )
-                            .where(sink_effects_table.c.run_id == run_id)
-                            .group_by(sink_effect_attempts_table.c.state)
-                        ).all()
-                    )
-                ),
-                count(artifacts_table, artifacts_table.c.run_id == run_id),
-            )
+            return ((row.status, row.saga_state, row.owner_instance_id), *landscape_work_counts(conn, run_id))
 
     def landscape_view(self, run_id: str) -> dict[str, Any]:
         with self.landscape.connect() as conn:
