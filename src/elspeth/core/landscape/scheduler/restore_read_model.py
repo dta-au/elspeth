@@ -595,7 +595,7 @@ class BarrierRestoreReadModel:
                 select(group_losses_table.c.group_id, group_records_table.c.member_count, lost, adopted)
                 # Outer: a loss whose group has no record must reach the check
                 # below, not vanish from the answer.
-                .join(
+                .outerjoin(
                     group_records_table,
                     and_(
                         group_records_table.c.run_id == group_losses_table.c.run_id,
