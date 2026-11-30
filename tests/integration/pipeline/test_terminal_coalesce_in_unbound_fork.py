@@ -300,14 +300,25 @@ def test_merge_fired_by_a_lost_branch_reaches_the_coalesce_sink(
 
     def process(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
         result = original_process(self, row, ctx)
-        if result.row is not None and result.row["marker"] == lost:
+        if result.row is not None and "marker" in result.row and result.row["marker"] == lost:
             return TransformResult.error({"reason": "deliberate_failure"}, retryable=False)
         return result
 
     monkeypatch.setattr(ValueTransform, "process", process)
     env = _build(tmp_path, shape)
 
-    _run(env)
+    try:
+        _run(env)
+    except Exception as exc:
+        with env["db"].connection() as conn:
+            status = conn.execute(select(runs_table.c.status)).scalar_one()
+        print(f"first run raised {type(exc).__name__}; status {status}; merged rows {_rows(env['merged_path'])}")
+        try:
+            resumed = _resume(env)
+            print(f"resume ended {resumed.status}; merged rows {_rows(env['merged_path'])}")
+        except Exception as again:
+            print(f"resume raised {type(again).__name__}: {again}")
+        raise
 
     merged = _rows(env["merged_path"])
     assert len(merged) == 1
