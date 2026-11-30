@@ -79,6 +79,7 @@ def _processor() -> RowProcessor:
         branch_to_coalesce={BranchName("path_a"): _MERGE},
         branch_to_row_union={BranchName("path_u"): _UNION},
         coalesce_node_ids={_MERGE: NodeID("coalesce::merge")},
+        row_union_node_ids={_UNION: NodeID("row_union::union")},
         collector_node_ids={CollectorName("inner_stitch"): inner},
         node_step_map={NodeID("source-0"): 0, inner: 1, after_inner: 2},
         node_to_next={NodeID("source-0"): inner, inner: after_inner, after_inner: None},
