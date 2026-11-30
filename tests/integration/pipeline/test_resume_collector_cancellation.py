@@ -26,6 +26,7 @@ from elspeth.engine.executors.collector import CollectorExecutor
 from elspeth.engine.processor import RowProcessor
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.batch_stats import BatchStats
+from elspeth.plugins.transforms.json_explode import JSONExplode
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from tests.integration.pipeline.test_barrier_hold_payload import _COLLECTOR_ARM, build_pipeline, resume_pipeline, run_pipeline
 from tests.integration.pipeline.test_resume_cancellation_backlog import _BacklogFault
@@ -365,6 +366,15 @@ def test_stop_at_the_last_end_of_input_intake_leaves_an_empty_group_for_the_resu
     intake; a stop arriving as that intake starts leaves the verdict owed, so the run is interrupted and
     the resume writes it."""
     docs = [{"id": 1, "items": []}]
+
+    def emit_empty(self: JSONExplode, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+        return TransformResult.success_empty(success_reason={"action": "transformed"})
+
+    # Model an opener that declares filter semantics for its zero-row result;
+    # the shipped expanders route empty input as a row error instead.
+    monkeypatch.setattr(JSONExplode, "passes_through_input", True)
+    monkeypatch.setattr(JSONExplode, "can_drop_rows", True)
+    monkeypatch.setattr(JSONExplode, "process", emit_empty)
     original_intake = RowProcessor.run_barrier_intake
     intakes: list[str] = []
 
