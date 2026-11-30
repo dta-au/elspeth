@@ -1079,13 +1079,13 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # contract and field resolution only for a row every check accepted, so both
 # source files changed. Seventeen registry leaves moved and nothing else:
 # fifteen audit_records material strings carry the CSVSource provenance token
-# (9ce7cf9e1d01b40a -> 996f821f6d839de3), one carries the JSONSource token
-# (7a8425cae4ef21bd -> 8d9ef38c08ac9dc2, json-explode-parent-child), and
+# (9ce7cf9e1d01b40a -> 371b7d169533bae2), one carries the JSONSource token
+# (7a8425cae4ef21bd -> 881e89e539c6847b, json-explode-parent-child), and
 # reopen-resume (csv source) moved its resumed_full_projection_sha256
-# c26a3149... -> 18ac3b11..., measured by the production harness. Putting those
+# c26a3149... -> 863c15c9..., measured by the production harness. Putting those
 # three values back reproduces the previous manifest byte for byte. Captured
 # from this file's parity failure (previous pin 92ac778a...).
-EXPECTED_CASE_REGISTRY_SHA256 = "4375eb3755433990352e49fa214ad0e93c33116169690bbe6a12b4e7405260d2"
+EXPECTED_CASE_REGISTRY_SHA256 = "ec0dd128406df5e9cbfc3b8ed87bce91ec2e56c64acfcc496f24ea96a19266cc"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",
