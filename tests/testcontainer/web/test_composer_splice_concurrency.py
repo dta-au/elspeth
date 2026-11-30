@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +15,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import Engine
 from tests.helpers.composer_operations import SettledComposerOperation, message_body, running_operation_async, submit_and_settle
 from tests.helpers.postgres_target import postgres_test_target
+from tests.helpers.timeline import Timeline
 from tests.integration.web.conftest import _ensure_released_session_operation_fence, _make_session
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 from tests.unit.web.sessions.test_routes import _make_app
@@ -28,10 +29,12 @@ from elspeth.web.composer.provider_quota import ProviderInvocationOwner
 from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tools import execute_tool
 from elspeth.web.coordination.contracts import SessionOperationContext, SessionOperationKind
+from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.required_work import RequiredWorkBinding
 from elspeth.web.sessions._persist_payload import RedactedToolRow, StatePayload
+from elspeth.web.sessions.composer_async_worker import ComposerAsyncWorker
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.protocol import CompositionStateData, CompositionStateRecord
@@ -154,7 +157,8 @@ async def _save_seed_state(
 class _BlockingSpliceComposer:
     """Execute the real splice handler while exposing route-lock ordering."""
 
-    def __init__(self) -> None:
+    def __init__(self, timeline: Timeline) -> None:
+        self._timeline = timeline
         self._catalog, self._snapshot = _policy_context()
         self.input_versions: list[int] = []
         self.already_applied: list[bool] = []
@@ -201,6 +205,8 @@ class _BlockingSpliceComposer:
             advisor_history,
             context_budget_history,
         )
+        call = len(self.input_versions) + 1
+        self._timeline.mark(f"compose call {call} entered")
         result = execute_tool(
             "splice_transform",
             _splice_arguments(),
@@ -208,12 +214,14 @@ class _BlockingSpliceComposer:
             self._catalog,
             plugin_snapshot=self._snapshot,
         )
+        self._timeline.mark(f"compose call {call}: splice executed")
         assert result.success, result.data
         self.input_versions.append(state.version)
         replayed = bool(result.data["already_applied"])
         self.already_applied.append(replayed)
         if len(self.input_versions) == 1:
             self.first_call_started.set()
+            self._timeline.mark("compose call 1: first_call_started set")
             await self.release_first_call.wait()
         else:
             self.second_call_started.set()
@@ -223,13 +231,94 @@ class _BlockingSpliceComposer:
         )
 
 
-@pytest.mark.asyncio
-async def test_concurrent_http_splices_serialize_reload_and_apply_once(tmp_path: Path) -> None:
-    app, service = _make_app(tmp_path)
-    composer = _BlockingSpliceComposer()
-    app.state.composer_service = composer
+def _record_operation_path(
+    timeline: Timeline, worker: ComposerAsyncWorker, service: SessionServiceImpl, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mark the inline driver's steps, each worker-pool call where it runs, and the turn's session reads and writes.
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    A pool call's "running in the worker pool" mark comes from the pool thread. The gap before it holds
+    event-loop scheduling, pool admission and queueing together; SQL and SQLite lock waits sit inside
+    its span. Session-lock contention is not timed directly: while the lock is held elsewhere, the
+    queued-outcome check repeats every 0.25 s before the durable start runs. A session-service mark spans
+    the whole async call (its pool work, SQL and projection) and is made on the event loop.
+    """
+
+    def timed(label: str, method: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+        async def run(*args: Any, **kwargs: Any) -> Any:
+            timeline.mark(f"{label} entered")
+            try:
+                result = await method(*args, **kwargs)
+            except BaseException as error:
+                timeline.mark(f"{label} raised {type(error).__name__}")
+                raise
+            timeline.mark(f"{label} returned")
+            return result
+
+        return run
+
+    def pooled(label: str, method: Callable[..., Any]) -> Callable[..., Any]:
+        def run(*args: Any, **kwargs: Any) -> Any:
+            timeline.mark(f"{label} running in the worker pool")
+            try:
+                result = method(*args, **kwargs)
+            except BaseException as error:
+                timeline.mark(f"{label} raised {type(error).__name__}")
+                raise
+            timeline.mark(f"{label} finished")
+            return result
+
+        return run
+
+    authority = worker._authority
+    operations = service.session_operation_authority
+    monkeypatch.setattr(worker, "reap_once", timed("reaper pass", worker.reap_once))
+    monkeypatch.setattr(worker, "_claim_once", timed("claim pass", worker._claim_once))
+    monkeypatch.setattr(worker, "_job", timed("operation job", worker._job))
+    monkeypatch.setattr(worker, "_queued_outcome", timed("queued-outcome check", worker._queued_outcome))
+    monkeypatch.setattr(worker, "_run_started", timed("operation running under its lease", worker._run_started))
+    monkeypatch.setattr(authority, "list_expired_queued", pooled("list_expired_queued", authority.list_expired_queued))
+    monkeypatch.setattr(authority, "list_expired_running", pooled("list_expired_running", authority.list_expired_running))
+    monkeypatch.setattr(authority, "claim_next", pooled("claim_next", authority.claim_next))
+    monkeypatch.setattr(authority, "get_for_turn", pooled("get_for_turn", authority.get_for_turn))
+    monkeypatch.setattr(authority, "get_with_database_now", pooled("get_with_database_now", authority.get_with_database_now))
+    monkeypatch.setattr(authority, "renew_claim", pooled("renew_claim", authority.renew_claim))
+    monkeypatch.setattr(
+        authority, "list_failure_outcomes", pooled("retained history list_failure_outcomes", authority.list_failure_outcomes)
+    )
+    monkeypatch.setattr(SessionOperationLease, "adopt", staticmethod(timed("lease adoption", SessionOperationLease.adopt)))
+    monkeypatch.setattr(
+        operations,
+        "start_composer_async_operation",
+        pooled("durable start", operations.start_composer_async_operation),
+    )
+    monkeypatch.setattr(service, "get_session", timed("session read get_session", service.get_session))
+    monkeypatch.setattr(
+        service,
+        "load_graph_recovery_context",
+        timed("session read load_graph_recovery_context", service.load_graph_recovery_context),
+    )
+    monkeypatch.setattr(
+        service,
+        "add_message_with_transcript",
+        timed("session write add_message_with_transcript", service.add_message_with_transcript),
+    )
+    monkeypatch.setattr(service, "get_messages", timed("session read get_messages", service.get_messages))
+    monkeypatch.setattr(
+        service,
+        "list_composition_proposals",
+        timed("session read list_composition_proposals", service.list_composition_proposals),
+    )
+
+
+@pytest.mark.asyncio
+async def test_concurrent_http_splices_serialize_reload_and_apply_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    timeline = Timeline()
+    app, service = _make_app(tmp_path)
+    composer = _BlockingSpliceComposer(timeline)
+    app.state.composer_service = composer
+    _record_operation_path(timeline, app.state.composer_async_worker, service, monkeypatch)
+
+    async with timeline.capture(), AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         created = await client.post("/api/sessions", json={"title": "Splice concurrency proof"})
         assert created.status_code == 201
         session_id = uuid.UUID(created.json()["id"])
@@ -237,8 +326,15 @@ async def test_concurrent_http_splices_serialize_reload_and_apply_once(tmp_path:
         path = f"/api/sessions/{session_id}/messages"
         first_body = message_body("Insert the transform", state_id=initial_record.id)
         async with running_operation_async(client, app, path=path, body=first_body) as operation:
+            timeline.mark("first message accepted (202); inline driver task created")
             try:
-                await asyncio.wait_for(composer.first_call_started.wait(), timeout=2.0)
+                timeline.mark("2 s wait for the first compose call started")
+                try:
+                    await asyncio.wait_for(composer.first_call_started.wait(), timeout=2.0)
+                except TimeoutError:
+                    timeline.mark("2 s wait for the first compose call timed out")
+                    raise
+                timeline.mark("2 s wait for the first compose call ended: started")
                 refused = await client.post(path, json=message_body("Insert the same transform", state_id=initial_record.id))
                 assert refused.status_code == 409, refused.text
                 assert refused.json()["detail"]["error_type"] == "composer_operation_active"
