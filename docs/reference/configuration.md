@@ -242,7 +242,9 @@ setting does not apply to LLM sources or transforms with
 pooled profile requires a literal `query_input_mode` of `upstream` or `ordered`
 when that option is present; an environment placeholder is refused before
 expansion. Authors and the Composer cannot set `pool_size` on a profile-bound
-LLM transform.
+LLM transform. On the web, a profile-bound multi-query transform with a pool
+above 1 keeps the runtime capacity-retry budget of one hour; the web adds
+the 30-second bound only to sequential multi-query transforms.
 
 For profiled LLM sources and transforms, `temperature` belongs to the
 operator's LLM profile. An omitted profile setting adds no temperature option;

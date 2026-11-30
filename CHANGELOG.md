@@ -36,6 +36,9 @@ entry does not establish qualification, a published tag or an image.
   run is refused, and so is a CLI run with an LLM step (this release changes
   the LLM transform's source again) or with a config gate, coalesce, queue or
   row union (these record the ELSPETH version).
+- **Run `elspeth join` followers on the same release as their leader.** A
+  CLI settings file with `llm_profiles` now resolves to a different settings
+  hash, so a follower on an earlier release is refused with `join_refused`.
 - **Breaking: the `/validate` response no longer carries `known_costs`.** A
   client that reads the field must stop. There is no compatibility response.
 - **`tiktoken` is no longer a direct requirement.** The `llm`, `webui` and
@@ -68,6 +71,9 @@ entry does not establish qualification, a published tag or an image.
 
 - An operator LLM profile can set `pool_size` to bound concurrent provider
   calls for each profile-bound LLM transform; ordered queries remain sequential.
+  Concurrency applies to the queries within one row. On the web, a pooled
+  multi-query transform keeps the one-hour capacity-retry budget instead of
+  the 30-second bound for sequential ones.
 - Web server recovery honours a user's cancel. When recovery resumes a web
   run that is pending or running and already carries a cancel, the run ends
   cancelled by the user instead of being held for recovery. This includes a

@@ -211,6 +211,23 @@ class TestBatchProfileNodeLowering:
         with pytest.raises(ValueError, match=r"pool_size.*query_input_mode"):
             load_settings(config_file)
 
+    def test_env_mode_is_accepted_for_a_sequential_profile(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("LLM_GATEWAY_BEARER_TOKEN", "sk-test-value")
+        monkeypatch.setenv("MODE", "ordered")
+        config_file = tmp_path / "settings.yaml"
+        config_file.write_text(
+            yaml.safe_dump(
+                _config(
+                    transforms=[_llm_node({"profile": "gw-primary", "query_input_mode": "${MODE}", "queries": []})],
+                    llm_profiles={"gw-primary": {**_GATEWAY_PROFILE, "pool_size": 1}},
+                )
+            )
+        )
+
+        settings = load_settings(config_file)
+
+        assert settings.transforms[0].options["query_input_mode"] == "ordered"
+
     def test_profile_pool_size_is_injected_except_for_ordered_nodes(self) -> None:
         profile = LLMProfileSettings(**{**_GATEWAY_PROFILE, "pool_size": 3})
         upstream, _ = _lower_llm_profile_node_options("gw-primary", profile, {"profile": "gw-primary", "queries": []})
