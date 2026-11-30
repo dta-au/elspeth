@@ -252,8 +252,8 @@ run as well as SQLite: PostgreSQL reflects a one-element `IN` as `=`.
     escapes after the HTTP row exists: a failure while recording the `LLM`
     row, a fence refusal of either row, cancellation or shutdown
     (`gateway.py:693-695`, `providers/openrouter.py:510`).
-  - A `CHARGED_ON_PAIRED_ROW` row, recorded or refused, is **paired** when an
-    `LLM` row or a refusal record points at it. A paired one stays out of
+  - A `CHARGED_ON_PAIRED_ROW` row, recorded or refused, is **paired** when
+    any row or refusal record points at it. A paired one stays out of
     "k of n billable calls", so no call is counted twice. An unpaired one
     counts as a billable `UNKNOWN` / `FAILED_CALL_BILLING_UNKNOWN` call,
     so a sent request never drops out of the count.
@@ -263,11 +263,34 @@ run as well as SQLite: PostgreSQL reflects a one-element `IN` as `=`.
   attempt's stored call kind through that declaration when it writes the
   row. A response-lost row records `UNKNOWN` / `FAILED_CALL_BILLING_UNKNOWN`,
   unless its effect kind is declared `NOT_BILLABLE`, which it keeps.
-  SUSPECTED, to confirm when building: the Power Automate client may write an
-  audited-client row for the same request
-  (`plugins/infrastructure/clients/power_automate.py:128`, `:313`). If so, it
-  is paired the same way: that row is `CHARGED_ON_PAIRED_ROW`, and the
+  The Power Automate client also writes an audited-client row for the same
+  request (`plugins/infrastructure/clients/power_automate.py:313`, `:327`).
+  It is paired the same way: that row is `CHARGED_ON_PAIRED_ROW`, and the
   effect row carries the verdict and its `transport_call_id`.
+  - **Invariant: a request sent by a sink effect counts at most once in
+    n**, on the returned path and on the response-lost path alike. (Today
+    the audited row's `call_id` reaches only the returned path,
+    `clients/power_automate.py:337-345`.)
+  - **Invariant: a sink-effect attempt that provably sent nothing is never
+    billable.** Its response-lost row records `NOT_INCURRED` when the
+    adapter's error carries the not-sent fact (a limiter refusal,
+    `plugins/infrastructure/clients/dataverse.py:742-750`; a request refused
+    as too large before sending, `plugins/sinks/power_automate.py:313-314`).
+    Every other loss stays `UNKNOWN`.
+  - **Invariant: an INTENT sink-effect attempt with no call row counts in
+    the run figures as its response-lost row would.** A write that returned
+    just as the leader was lost leaves only that attempt until the effect is
+    executed again (`engine/executors/sink_effects.py:1117`,
+    `core/landscape/execution/sink_effect_lifecycle.py:707-711`); the attempt
+    is that call's one durable trace.
+  - Required tests:
+    1. a Power Automate member commit (a) applied with a 200, (b) answered
+       with an HTTP 500 and (c) answered with a 200 of the wrong media type
+       each counts exactly one billable call;
+    2. a Dataverse member commit refused by its limiter, and a Power Automate
+       member refused as too large, each count zero billable calls;
+    3. when leadership is lost after a sink commit returns, and before the
+       effect is executed again, the run summary's n includes that call.
 - **Currency.** No response parser reads a currency today (`llm_pricing.py`,
   `gateway.py`, `openrouter.py` and `plugins/llm/pricing.py` were searched).
   The currency is therefore a fixed declaration per pricing route, held in
@@ -534,10 +557,11 @@ the refusal records below.
     `NOT_BILLABLE` call (a real poll, say) is not billable. A refused
     `CHARGED_ON_PAIRED_ROW` row with nothing pointing at it is a billable
     `UNKNOWN` call (section 4.2), so a sent request is never left out.
-  - The refusal write is best effort (section 2). A refusal lost to a
-    database fault is the one way a sent call can be missing, and section 7
-    says so. Whether that write can be made more durable is left to the
-    builder (section 12).
+  - The refusal write is best effort (section 2). A sent call can still be
+    missing in two ways, both stated in section 7: a refusal lost to a
+    database fault, and a call in flight when its process died before any
+    record was written. Whether the refusal write can be made more durable
+    is left to the builder (section 12).
 - **Run total.** Summed from calls and refusal records, never from rows. The
   identity to test is: row-owned + shared + overhead + refused after dispatch
   = run total.
@@ -568,6 +592,8 @@ the refusal records below.
 - whether a timed-out or failed call was billed;
 - a call refused by a fence whose refusal record was itself lost to a
   database fault (section 6);
+- a call in flight when its process died or lost authority before any
+  record of it was written, until a resume reconciles it;
 - storage, egress, tracing ingestion, or host compute;
 - price changes after the run.
 
@@ -810,7 +836,6 @@ build.
   in `contracts/audit_protocols.py:51`, `:73`, `:112`, `:134`; and
   `contracts/contexts.py`. Also `pdf_rasterize.py:953`, which records through
   `record_row_call`.
-- Whether the Power Automate sink writes two rows per request (section 4.2).
 - Whether the fence-refusal write can be made more durable than best
   effort. The fault that loses it is usually the same fault that refused the
   call, so this needs analysis, not a promise.
@@ -819,3 +844,19 @@ build.
   (`core/landscape/execution/sink_effect_lifecycle.py:707`).
 - Query shapes and indexes for the roll-ups. The batch rules in section 6
   are required.
+
+**Builder notes from the final review, verbatim.** These are below the bar
+of a wrong figure or a ruling conflict, and are left to the builder:
+
+- The Power Automate double row is READ, not SUSPECTED: `_PowerAutomateHTTPPost.post_json` writes an audited HTTP row (`plugins/infrastructure/clients/power_automate.py:313`, `:327`), and the lifecycle writes its own (`core/landscape/execution/sink_effect_lifecycle.py:753`, `:999`). Doc :266 can drop "SUSPECTED" and the section 12 bullet at doc :813.
+- Returned-path pairing for Power Automate needs the lifecycle to take the audited `call_id` from the adapter's evidence (`plugins/sinks/power_automate.py:341`), because `record_attempt_result` gets only the encoded result (`engine/executors/sink_effects.py:1105-1117`).
+- A pre-attempt shutdown writes a zero-call FAILED node state before the first attempt (`engine/processor.py:2401-2433`, called at `:2564`), so under "earliest `started_at`" (doc :453-458) the token's first real spend at that node after a resume is labelled a repeated attempt.
+- INFERRED (only the validator was read, not how regions are built): "nearest batch" (doc :499-502) looks unique, because ruling 25 bans aggregations inside every bound region (`core/dag/bound_regions.py:581-621`), so a coalesce, row-union or collector should never join descendants of two batches; confirm when building and state it in one sentence.
+- `transport_call_id` is defined as pointing at a `CHARGED_ON_PAIRED_ROW` row (doc :215), but after a limiter refusal the HTTP row is `NOT_INCURRED` (doc :289-294, `plugins/infrastructure/clients/http.py:250-257`), while the `LLM` row "must" still record `transport_call_id` (doc :244-246); the CHECK and the definition must admit a `NOT_INCURRED` target.
+- The run-total identity (doc :541-543) should say "per currency" to match the adopted ruling (doc :771-776).
+- On the sink-effect path the Dataverse client is built without `on_throttle` (`plugins/sinks/dataverse.py:476-483`), so each 429 re-send in `_send_with_throttle_retry` (`plugins/infrastructure/clients/dataverse.py:643-690`) has no call row of its own; section 7's "retries hidden inside an SDK" should name it.
+- A refused call rejected at index allocation has no `call_id` (`core/landscape/run_coordination_repository.py:309-312`), so nothing can point at it; a refused transport row of that kind is always unpaired, which counts it once, correctly. The builder should not try to pair it.
+
+The "doc :NNN" line numbers in these notes refer to the doc at commit
+`7c5ad31906`. The first note's two suggested edits were made in the
+following commit.
