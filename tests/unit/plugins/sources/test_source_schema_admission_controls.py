@@ -11,6 +11,7 @@ import pytest
 import elspeth.contracts.contract_builder as contract_builder
 from elspeth.plugins.sources.json_source import JSONSource
 from tests.unit.plugins.sources import test_azure_blob_source as azure
+from tests.unit.plugins.sources import test_dataverse_source as dataverse
 from tests.unit.plugins.sources.test_sparse_commit_order import _LAYOUTS, _loaded_source
 
 
@@ -146,3 +147,29 @@ def test_contract_rejection_text_carries_no_row_value(tmp_path: Path, layout: tu
         assert error is not None
         assert value not in error
         assert "'id'" in error and "'int'" in error and "'str'" in error
+
+
+@pytest.mark.parametrize("policy", ("quarantine", "discard"))
+@pytest.mark.parametrize("adapter", ("json", "dataverse"))
+def test_contract_rejected_row_is_recorded_once(tmp_path: Path, adapter: str, policy: str) -> None:
+    value = "row-value-7f3a9c"
+    rows = [{"known": 0, "id": 1}, {"known": 0, "id": value}]
+    options = {"schema": {"mode": "observed"}, "on_validation_failure": policy}
+    if adapter == "json":
+        path = tmp_path / "rows.json"
+        path.write_text(json.dumps(rows))
+        source: Any = JSONSource({"path": str(path), "format": "json", **options})
+        ctx: Any = azure._SourceContextFake()
+    else:
+        source = dataverse._make_source_for_load([dataverse._make_page([row]) for row in rows], dataverse._base_config(**options))
+        ctx = dataverse._mock_source_context()
+    emitted = list(source.load(ctx))
+    # Whatever the routing policy, the rejected row leaves exactly one
+    # validation record, holding the row and input-free text.
+    assert [row.is_quarantined for row in emitted] == ([False, True] if policy == "quarantine" else [False])
+    assert ctx.record_validation_error.call_count == 1
+    recorded = ctx.record_validation_error.call_args.kwargs
+    assert recorded["row"] == {"known": 0, "id": value}
+    assert recorded["destination"] == policy
+    assert value not in recorded["error"]
+    assert "'id'" in recorded["error"]

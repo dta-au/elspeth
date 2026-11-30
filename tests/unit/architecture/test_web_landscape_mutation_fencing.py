@@ -1007,7 +1007,17 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
 # mark now sits in SinkEffectCoordinator._record_result_refused#1, so
 # _build_returned_record keeps only the unrecorded mark (as #1). Measured the
 # same way against a git archive of 3eccd59dc.
-_EXPECTED_CALL_COUNT = 277
+# Source admission (2026-11-30): 277 -> 275. Arrived 1, departed 3, moved 0.
+# Departed: DataverseSource._load_rows -> ctx.record_validation_error#5 and #6
+# (the first-row and sparse field-cap handlers and the contract handler are now
+# one handler, #4, after the shared admission step) and
+# JSONSource._validate_and_yield -> ctx.record_validation_error#1 (the contract
+# handler now records through JSONSource._record_validation_failure, as the
+# other handlers in that method do). Arrived:
+# BlobRowsSource._validate_and_yield -> ctx.record_validation_error#2 (the
+# contract handler this source did not have). Measured with this file's own
+# scanner against a git archive of faf7b8bad, which reproduces 277.
+_EXPECTED_CALL_COUNT = 275
 # Release integration retains the ACA callers and the Dataverse lifecycle
 # wrapper: six validation writes move from load() to _load_rows().
 # AGG-ERROR-EDGE: 0b7a9382… -> d82c45a5…, the one caller added above.
@@ -1038,7 +1048,9 @@ _EXPECTED_CALL_COUNT = 277
 # _EXPECTED_CALL_COUNT.
 # Refusal clauses split: a63b9285… -> the value below, the arrival and
 # departure named at _EXPECTED_CALL_COUNT.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "b7256fe4af895408f407bf4d9328fb5602d1ed168dc17a3ec994a625cadf8bd7"
+# Source admission (2026-11-30): b7256fe4… -> the value below, the one arrival
+# and three departures named at _EXPECTED_CALL_COUNT.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "1f6ef3490e2e8d837c906711ab8113f188e0d896ef5a97e204082378ed7da6c6"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
