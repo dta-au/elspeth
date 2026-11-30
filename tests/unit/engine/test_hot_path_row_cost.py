@@ -9,11 +9,12 @@ reservation/finalisation, checkpointing, and filesystem payload store. These are
 main-thread call and SQL counts for fresh, uncontended, non-heartbeat runs under
 a fixed clock: work on background threads (run heartbeat, sink heartbeat) is not
 counted, so per-row work moved off the main thread would be invisible to these
-pins and to the linearity oracle; in the measured shapes every thread other than
-the main one does a constant amount of work per run. Finalizers the cyclic
-collector would run are not counted either: the profile window collects first
-and keeps the collector off. Test fixtures supply sink admission and catalog defaults, so the fixed
-term is not the CLI's bootstrap cost. Excludes real source decoding and concrete
+pins and to the linearity oracle. In the measured runs every other thread did a
+constant amount of work per run; the heartbeats beat on wall-clock time, so a
+slower run does more of it. Finalizers the cyclic collector would run are not
+counted either: the profile window collects first and keeps the collector off.
+Test fixtures supply sink admission and catalog defaults, so the fixed term is
+not the CLI's bootstrap cost. Excludes real source decoding and concrete
 sink I/O, configured telemetry exporters and event subscribers, retries,
 error/quarantine rows, aggregation, resume, follower workers, external calls,
 thresholds above six rows (64-drain maintenance and 500/900 chunk sizes), and
@@ -36,7 +37,7 @@ import weakref
 from collections import Counter
 from collections.abc import Iterator, Mapping
 from pathlib import Path
-from types import CodeType, FrameType
+from types import CodeType, FrameType, FunctionType
 from typing import Any
 
 import pytest
@@ -559,12 +560,15 @@ def _profiled_run(shape: str, rows: int, db: LandscapeDB, root: Path) -> tuple[C
     # A profile hook set with sys.setprofile sees only the thread that set it. cProfile
     # would count every thread, and the heartbeat threads beat on wall-clock time, so a
     # slow run would gain a beat at one size only. "call" fires on each entry to a frame,
-    # a generator's resumptions included, which is how cProfile counts calls too.
-    calls_by_code: Counter[CodeType] = Counter()
+    # a generator's resumptions included, which is how cProfile counts calls too. Count by
+    # file, first line and name, not by code object: code objects compare equal across files
+    # when their bodies match, so a code-object key would merge two files' functions.
+    calls_by_site: Counter[tuple[str, int, str]] = Counter()
 
     def count_call(frame: FrameType, event_name: str, _arg: object) -> None:
         if event_name == "call":
-            calls_by_code[frame.f_code] += 1
+            code = frame.f_code
+            calls_by_site[(code.co_filename, code.co_firstlineno, code.co_name)] += 1
 
     engine = db.engine
     event.listen(engine, "before_cursor_execute", before_cursor_execute)
@@ -583,20 +587,21 @@ def _profiled_run(shape: str, rows: int, db: LandscapeDB, root: Path) -> tuple[C
             sys.setprofile(count_call)
             try:
                 _pipeline(shape, rows, db, root)
+                assert sys.getprofile() is count_call, "the pipeline replaced the row-cost profile hook"
             finally:
                 sys.setprofile(previous_profile)
         finally:
             if collector_was_enabled:
                 gc.enable()
         package_dir = Path(elspeth.__file__).resolve().parent
-        for code, calls_total in calls_by_code.items():
-            path = Path(code.co_filename).resolve()
+        for (filename, line, name), calls_total in calls_by_site.items():
+            path = Path(filename).resolve()
             if not path.is_relative_to(package_dir):
                 continue
             # Distinct code objects can share a key (two generator expressions on one line).
-            key = f"{path.relative_to(package_dir).as_posix()}:{code.co_firstlineno}:{code.co_name}"
+            key = f"{path.relative_to(package_dir).as_posix()}:{line}:{name}"
             calls[key] = calls.get(key, 0) + calls_total
-            counter = _HASH_FUNCTIONS.get((str(path), code.co_firstlineno, code.co_name))
+            counter = _HASH_FUNCTIONS.get((str(path), line, name))
             if counter is not None:
                 counts[counter] += calls_total
     finally:
@@ -745,6 +750,13 @@ class _CycleNode:
     partner: _CycleNode
 
 
+def _assert_counted_the_run(calls: Mapping[str, int]) -> None:
+    # The run stores each row's payload on the main thread. (Orchestrator.run itself is
+    # wrapped by a conftest fixture, so its code object is not elspeth's.)
+    key = f"core/payload_store.py:{FilesystemPayloadStore.store.__code__.co_firstlineno}:store"
+    assert calls.get(key, 0) >= 1, f"the profile window did not count {key}; the test proves nothing"
+
+
 def _counted_readiness_close(calls: Mapping[str, int]) -> list[str]:
     from elspeth.web.readiness import ReadinessProbeRunner
 
@@ -786,6 +798,7 @@ def test_profile_window_excludes_finalizers_of_earlier_garbage(tmp_path: Path, m
         db.close()
 
     assert not finalizer.alive, "the planted garbage was never collected; the test proves nothing"
+    _assert_counted_the_run(calls)
     assert _counted_readiness_close(calls) == []
 
 
@@ -830,7 +843,41 @@ def test_profile_window_runs_no_automatic_collection(tmp_path: Path) -> None:
         runner.close()
 
     assert control_collections > 0, "the pipeline triggered no collection at threshold one; the test proves nothing"
+    _assert_counted_the_run(calls)
     assert _counted_readiness_close(calls) == []
+
+
+def test_profile_window_keeps_equal_code_from_different_files_apart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Code objects with equal bodies compare equal across files, so counting by code object
+    # would merge two files' functions into one key. Plant two such functions under the
+    # package directory (the paths need not exist) and call each once inside the window.
+    package_dir = Path(elspeth.__file__).resolve().parent
+    source = "def planted():\n    return 1\n"
+    planted: list[FunctionType] = []
+    for name in ("_planted_equal_code_a.py", "_planted_equal_code_b.py"):
+        module_code = compile(source, str(package_dir / name), "exec")
+        (function_code,) = (constant for constant in module_code.co_consts if isinstance(constant, CodeType))
+        planted.append(FunctionType(function_code, {}))
+    assert planted[0].__code__ == planted[1].__code__, "the planted functions no longer share an equal code object"
+    real_pipeline = _pipeline
+
+    def pipeline_calling_planted(shape: str, rows: int, db: LandscapeDB, root: Path) -> None:
+        real_pipeline(shape, rows, db, root)
+        for function in planted:
+            function()
+
+    monkeypatch.setitem(globals(), "_pipeline", pipeline_calling_planted)
+    db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}")
+    try:
+        _counts, calls = _profiled_run("linear", 1, db, tmp_path / "payload")
+    finally:
+        db.close()
+
+    _assert_counted_the_run(calls)
+    assert {key: calls.get(key) for key in ("_planted_equal_code_a.py:1:planted", "_planted_equal_code_b.py:1:planted")} == {
+        "_planted_equal_code_a.py:1:planted": 1,
+        "_planted_equal_code_b.py:1:planted": 1,
+    }
 
 
 def test_profile_window_counts_only_the_main_thread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -863,6 +910,7 @@ def test_profile_window_counts_only_the_main_thread(tmp_path: Path, monkeypatch:
         runner.close()
 
     assert background_calls == [0, 1], "the planted thread did not run its per-row work; the test proves nothing"
+    _assert_counted_the_run(calls)
     assert _counted_readiness_close(calls) == []
 
 
