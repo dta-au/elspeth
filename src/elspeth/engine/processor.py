@@ -2590,9 +2590,7 @@ class RowProcessor:
             # An earlier attempt of this transform is partial work too: the
             # stop arrived in its backoff wait (unstamped, citing the failed
             # attempt) or at or inside a later attempt.
-            earlier_attempt_ran = attempt_tracker["current"] > attempt_offset + 1 or (
-                stamped_node_state_id(e) is None and state_tracker["last_failed_state_id"] is not None
-            )
+            earlier_attempt_ran = attempt_tracker["current"] > attempt_offset + 1
             state_id = stamped_node_state_id(e) or state_tracker["last_failed_state_id"]
             if state_id is None:
                 state_id = self._record_pre_attempt_shutdown_state(
