@@ -258,14 +258,27 @@ def _both_inner_branches(transform: ValueTransform, _row: object) -> bool:
 _FINALIZE = _mark("finalize", "union_release", "out", "done")
 _OUTER_COALESCE_OVER_SCOPE = "\ncoalesce:" + _OUTER_COALESCE.replace("INNER", "stitched")
 
+
+def _best_effort(settings: str) -> str:
+    """The enclosing coalesce, declared last, merges the branches it has once every branch is accounted for."""
+    before, policy, after = settings.rpartition("policy: require_all")
+    return before + policy.replace("require_all", "best_effort") + "\n    timeout_seconds: 30" + after
+
+
 # name -> (settings, the transform call that fails). In the first three the enclosing group
 # is still open when the inner group fails; in the "-settled-at-once" three it settles in
 # the same step, so nothing is left to do afterwards.
 _SHAPES: dict[str, tuple[str, Loses]] = {
     # a failed inner coalesce loses a member of an enclosing coalesce
     "coalesce-in-coalesce": (_nested_fork(late_sibling=True), _writes("a2")),
+    # the same under an enclosing coalesce that merges what it has: the merge records the lost branch
+    "coalesce-in-best-effort-coalesce": (_best_effort(_nested_fork(late_sibling=True)), _writes("a2")),
     # a failed collector group loses a member of an enclosing coalesce
     "collector-in-coalesce": (_nested_scope(late_sibling=True) + _OUTER_COALESCE_OVER_SCOPE, _loses_item(2)),
+    "collector-in-best-effort-coalesce": (
+        _best_effort(_nested_scope(late_sibling=True) + _OUTER_COALESCE_OVER_SCOPE),
+        _loses_item(2),
+    ),
     # a failed collector group loses a member of an enclosing row union
     "collector-in-row-union": (_nested_scope(late_sibling=True, more_transforms=_FINALIZE) + _OUTER_ROW_UNION, _loses_item(2)),
     "coalesce-in-coalesce-settled-at-once": (_nested_fork(late_sibling=False), _writes("a2")),
@@ -279,8 +292,13 @@ _SHAPES: dict[str, tuple[str, Loses]] = {
     "coalesce-in-coalesce-losing-both-settled-at-once": (_nested_fork(late_sibling=False), _both_inner_branches),
 }
 
-_OPEN_ENCLOSING_GROUP = ["coalesce-in-coalesce", "collector-in-coalesce", "collector-in-row-union"]
-_SETTLED_AT_ONCE = [f"{shape}-settled-at-once" for shape in _OPEN_ENCLOSING_GROUP]
+_MERGES_WHAT_IT_HAS = ["coalesce-in-best-effort-coalesce", "collector-in-best-effort-coalesce"]
+_OPEN_ENCLOSING_GROUP = ["coalesce-in-coalesce", "collector-in-coalesce", "collector-in-row-union", *_MERGES_WHAT_IT_HAS]
+_SETTLED_AT_ONCE = [
+    "coalesce-in-coalesce-settled-at-once",
+    "collector-in-coalesce-settled-at-once",
+    "collector-in-row-union-settled-at-once",
+]
 
 # An inner group that fails while it holds no member only parks its verdict in memory; the
 # enclosing member's loss is written by a later intake pass. A stop or a fault before that
@@ -375,12 +393,28 @@ def _escalated_losses(env: dict[str, Any]) -> list[int | None]:
         ]
 
 
+def _lost_branches_in(value: object) -> list[tuple[tuple[str, str], ...]]:
+    """Every ``branches_lost`` record inside one decoded audit context."""
+    if isinstance(value, dict):
+        found = [tuple(sorted(value["branches_lost"].items()))] if isinstance(value.get("branches_lost"), dict) else []
+        return found + [inner for child in value.values() for inner in _lost_branches_in(child)]
+    if isinstance(value, list):
+        return [inner for child in value for inner in _lost_branches_in(child)]
+    return []
+
+
 def _record(env: dict[str, Any], root: Path) -> tuple[Any, ...]:
-    """The run as a reader sees it, with the recorded cause of every group failure."""
+    """The run as a reader sees it, with the lost branches each merge recorded.
+
+    A merge that knew of a lost branch names it; one that did not know merges later and names
+    none. The cause recorded on a failed group is left out: a branch that arrives after its
+    group failed is recorded with a different cause after a resume, which
+    ``test_branch_arriving_after_its_group_failed_is_decided_the_same_after_a_resume`` tracks.
+    """
     with env["db"].connection() as conn:
-        errors = [json.loads(text) for (text,) in conn.execute(select(node_states_table.c.error_json)).all() if text]
-    causes = Counter(str(error["failure_reason"]) for error in errors if isinstance(error, dict) and "failure_reason" in error)
-    return (*_signature(env, root), tuple(sorted(causes.items())))
+        contexts = [json.loads(text) for (text,) in conn.execute(select(node_states_table.c.context_after_json)).all() if text]
+    lost = Counter(record for context in contexts for record in _lost_branches_in(context))
+    return (*_signature(env, root), tuple(sorted(lost.items())))
 
 
 def _leased_claims(env: dict[str, Any]) -> int:
@@ -476,7 +510,7 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
     _run(control_env, counting)
     reads = counting.reads
     control = _record(control_env, control_root)
-    assert control[-1], "the control must record why its groups failed"
+    assert bool(control[-1]) == (shape in _MERGES_WHAT_IT_HAS), "a merge of what arrived must name the lost branch"
     control_escalated = _escalated_losses(control_env)
 
     classes: Counter[str] = Counter()
