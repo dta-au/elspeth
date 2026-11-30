@@ -254,6 +254,7 @@ def test_resume_started_under_a_stop_writes_only_rows_decided_before_it(tmp_path
         with pytest.raises(GracefulShutdownError):
             resume(stop)
 
+    print("after the stopped resume:", written(), statuses())
     assert started == []
     assert written() == [decided_before_the_stop]
     assert statuses() == [TokenWorkStatus.READY.value, TokenWorkStatus.READY.value]
