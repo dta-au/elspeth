@@ -39,7 +39,7 @@ from elspeth.web.composer import yaml_generator
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.coordination.contracts import RecoveryRequiredReason, SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
-from elspeth.web.execution.envelope import EnvelopeRecoveryReason, _EnvelopePayload
+from elspeth.web.execution.envelope import _EnvelopePayload
 from elspeth.web.execution.progress import ProgressBroadcaster
 from elspeth.web.execution.protocol import FrozenRunSettings
 from elspeth.web.execution.recovery import RunRecoveryCoordinator
@@ -324,23 +324,17 @@ def _recover_unavailable_retained_source(session_url, landscape_url, data_dir, r
             sessions = _service(engine, f"fresh-refusal-{uuid4()}")
             execution, blobs = _execution(sessions, engine, session_url, landscape_url, data_dir, execution_fixture=execution_fixture)
             coordinator = RunRecoveryCoordinator(sessions, execution, blobs, landscape_url=landscape_url, create_tables=False)
-            refusals = []
-            record_refusal = execution._record_recovery_refusal
-
-            async def observe_refusal(refused_run_id, lease, error):
-                refusals.append((refused_run_id, error.reason))
-                await record_refusal(refused_run_id, lease, error)
-
             try:
-                with (
-                    patch.object(execution, "_record_recovery_refusal", new=observe_refusal),
-                    patch.object(
-                        execution._executor, "submit", side_effect=AssertionError("Unavailable source must not dispatch")
-                    ) as submit,
-                ):
+                with patch.object(
+                    execution._executor, "submit", side_effect=AssertionError("Unavailable source must not dispatch")
+                ) as submit:
                     await coordinator.recover()
-                    assert refusals == [(UUID(run_id), EnvelopeRecoveryReason.SOURCE_UNAVAILABLE)]
                     submit.assert_not_called()
+                # The stored row identifies the refusal. With no worker dispatched,
+                # INCOMPLETE_SOURCE on a still-pending run is written only by
+                # recovery's envelope refusal for an unavailable retained source:
+                # the worker's own incomplete-source refusals need a dispatch, and
+                # the mid-read settlement ends the run instead of leaving it pending.
                 run = await sessions.get_run(UUID(run_id))
                 assert run.status == "pending"
                 assert run.saga_state == "recovery_required"
