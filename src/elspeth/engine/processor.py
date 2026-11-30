@@ -4973,7 +4973,7 @@ class RowProcessor:
                     return self._branch_to_coalesce[branch_key], None, None
                 if branch_key in self._branch_to_row_union:
                     return None, self._branch_to_row_union[branch_key], None
-                continue
+                return None, None, None
             if frame.kind is FrameKind.EXPAND:
                 binding = self._group_bindings.binding_for(frame)
                 if binding is None:
