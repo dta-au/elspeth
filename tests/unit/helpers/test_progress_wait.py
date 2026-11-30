@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pytest
 from tests.helpers.progress_wait import wait_while_progressing
 
@@ -12,7 +14,7 @@ _CLOCK_READ_LIMIT = 1_000_000
 class _FakeTime:
     """A clock that only moves when the wait sleeps.
 
-    Past a virtual day, or a million clock reads, the wait has evidently lost its exit
+    Past 100,000 virtual seconds, or a million clock reads, the wait has evidently lost its exit
     (or stopped sleeping), so the clock fails the test instead of letting a broken wait
     spin forever.
     """
@@ -142,23 +144,38 @@ def test_takes_the_first_snapshot_before_checking_the_condition() -> None:
     assert calls == ["progress", "reached"]
 
 
-@pytest.mark.parametrize("failing", ["reached", "progress"])
-def test_a_callback_error_propagates_unchanged(failing: str) -> None:
+@pytest.mark.parametrize(
+    ("failing", "succeeds_first"),
+    [("reached", 0), ("progress", 0), ("progress", 1)],
+    ids=["reached", "baseline progress", "in-loop progress"],
+)
+def test_a_callback_error_propagates_unchanged(failing: str, succeeds_first: int) -> None:
     fake = _FakeTime()
+    calls = {"reached": 0, "progress": 0}
 
     class _Broken(Exception):
         pass
 
-    def broken() -> None:
-        raise _Broken("database went away")
+    def callback(name: str, value: object) -> Callable[[], object]:
+        def call() -> object:
+            calls[name] += 1
+            if name == failing and calls[name] > succeeds_first:
+                raise _Broken("database went away")
+            return value
 
-    callbacks = {"reached": lambda: None, "progress": lambda: "same"}
-    callbacks[failing] = broken
+        return call
 
     with pytest.raises(_Broken, match="database went away"):
         wait_while_progressing(
-            callbacks["reached"], callbacks["progress"], stall_seconds=60.0, describe=lambda: "", clock=fake.clock, sleep=fake.sleep
+            callback("reached", None),
+            callback("progress", "same"),
+            stall_seconds=60.0,
+            describe=lambda: "",
+            clock=fake.clock,
+            sleep=fake.sleep,
         )
+
+    assert calls[failing] == succeeds_first + 1, "the error must come from the call the case names"
 
 
 def test_describe_is_called_only_on_failure() -> None:

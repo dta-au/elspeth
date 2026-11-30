@@ -79,8 +79,8 @@ _DEADLINE = 240.0
 # stretch without a change in the recorded work, across every phase and under load, is about 45 s.
 _STALL_SECONDS = 120.0
 _SAGA_CEILING_SECONDS = 900.0
-# Each poll reads the run row and eight work counts; a 120 s stall limit needs no finer sampling, and the
-# polls must not add load to the host whose speed they measure.
+# Each poll reads the run row twice (for the condition and for the snapshot) and eight work counts; a 120 s
+# stall limit needs no finer sampling, and the polls must not add load to the host whose speed they measure.
 _SAGA_POLL_SECONDS = 1.0
 # The engine's default scheduler item lease (300 s) plus slack.
 _ITEM_LEASE_DEADLINE = 360.0
