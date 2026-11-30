@@ -731,7 +731,10 @@ class _CycleNode:
 
 
 def _counted_readiness_close(calls: Mapping[str, int]) -> list[str]:
-    return sorted(key for key in calls if key.endswith((":_close_readiness_runner", "readiness.py:640:close")))
+    from elspeth.web.readiness import ReadinessProbeRunner
+
+    runner_close = f"web/readiness.py:{ReadinessProbeRunner.close.__code__.co_firstlineno}:close"
+    return sorted(key for key in calls if key.endswith(":_close_readiness_runner") or key == runner_close)
 
 
 def test_profile_window_excludes_finalizers_of_earlier_garbage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -739,12 +742,6 @@ def test_profile_window_excludes_finalizers_of_earlier_garbage(tmp_path: Path, m
     # closes its readiness runner. A collection inside the window would count that call.
     from elspeth.web.app import _close_readiness_runner
     from elspeth.web.readiness import ReadinessProbeRunner
-
-    first = _CycleNode()
-    second = _CycleNode()
-    first.partner, second.partner = second, first
-    finalizer = weakref.finalize(first, _close_readiness_runner, ReadinessProbeRunner())
-    del first, second
 
     # An explicit collection runs even while the collector is disabled, so it reaches the
     # planted garbage inside the window unless the window collected it beforehand.
@@ -756,9 +753,21 @@ def test_profile_window_excludes_finalizers_of_earlier_garbage(tmp_path: Path, m
 
     monkeypatch.setitem(globals(), "_pipeline", pipeline_that_collects)
     db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}")
+    collector_was_enabled = gc.isenabled()
+    # Keep automatic collections off from the plant to the window, so only the window's
+    # own collection beforehand can reach the plant.
+    gc.disable()
     try:
+        first = _CycleNode()
+        second = _CycleNode()
+        first.partner, second.partner = second, first
+        finalizer = weakref.finalize(first, _close_readiness_runner, ReadinessProbeRunner())
+        del first, second
         _counts, calls = _profiled_run("linear", 1, db, tmp_path / "payload")
+        assert not gc.isenabled(), "the profile window re-enabled a collector its caller had disabled"
     finally:
+        if collector_was_enabled:
+            gc.enable()
         db.close()
 
     assert not finalizer.alive, "the planted garbage was never collected; the test proves nothing"
@@ -766,12 +775,12 @@ def test_profile_window_excludes_finalizers_of_earlier_garbage(tmp_path: Path, m
 
 
 def test_profile_window_runs_no_automatic_collection(tmp_path: Path) -> None:
-    # Every automatic collection calls the real finalizer target. At a threshold of one,
-    # the pipeline's own allocations would trigger many inside the window if the
-    # collector were left on.
+    # Every collection calls the real finalizer target. At a threshold of one, the
+    # pipeline's own allocations trigger many collections unless the collector is off.
     from elspeth.web.app import _close_readiness_runner
     from elspeth.web.readiness import ReadinessProbeRunner
 
+    assert gc.isenabled(), "the test needs the collector on to prove the window turns it off"
     runner = ReadinessProbeRunner()
     collections: list[int] = []
 
@@ -782,17 +791,26 @@ def test_profile_window_runs_no_automatic_collection(tmp_path: Path) -> None:
 
     threshold = gc.get_threshold()
     gc.callbacks.append(on_collection)
-    gc.set_threshold(1)
-    db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}")
     try:
-        _counts, calls = _profiled_run("linear", 1, db, tmp_path / "payload")
+        gc.set_threshold(1)
+        db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}")
+        control_db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'control.db'}")
+        try:
+            _counts, calls = _profiled_run("linear", 1, db, tmp_path / "payload")
+            assert gc.isenabled(), "the profile window left the collector off"
+            # Control: outside the window, the same pipeline does trigger collections.
+            before_control = len(collections)
+            _pipeline("linear", 1, control_db, tmp_path / "control")
+            control_collections = len(collections) - before_control
+        finally:
+            control_db.close()
+            db.close()
     finally:
-        db.close()
         gc.set_threshold(*threshold)
         gc.callbacks.remove(on_collection)
         runner.close()
 
-    assert collections, "no collection ran at all; the test proves nothing"
+    assert control_collections > 0, "the pipeline triggered no collection at threshold one; the test proves nothing"
     assert _counted_readiness_close(calls) == []
 
 
