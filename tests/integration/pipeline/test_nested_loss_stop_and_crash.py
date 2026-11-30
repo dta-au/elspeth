@@ -226,54 +226,73 @@ def _loses_item(lost: int) -> Loses:
 
 _DOCS = [{"id": 1, "value": 10, "items": [1, 2], "more": [7, 8]}]
 
-_NESTED_FORK = (
-    _HEAD.rstrip("\n")
-    + _INNER_FORK
-    + _mark("mark_a1", "inner_a1", "in_a1", "a1")
-    + _mark("mark_a2", "inner_a2", "in_a2", "a2")
-    + _LATE_BRANCH
-    + "\ncollectors:"
-    + _LATE_CLOSER
-    + "\nscopes:"
-    + _LATE_SCOPE
-    + _INNER_COALESCE
-    + _OUTER_COALESCE.replace("INNER", "merge_inner")
-)
-_NESTED_SCOPE = _HEAD.rstrip("\n") + _INNER_SCOPE + _LATE_BRANCH + _SCOPE_CLOSER + _LATE_CLOSER + _INNER_SCOPE_DECLARED + _LATE_SCOPE
+# The other outer branch as two plain transforms: it reaches the enclosing closer early, so
+# the enclosing group settles in the very step that records the first branch's loss.
+_PROMPT_BRANCH = _mark("tail_b", "outer_b", "b_1", "b") + _mark("tail_b2", "b_1", "b_out", "b2")
 
-# name -> (settings, the transform call that fails)
+
+def _nested_fork(*, late_sibling: bool) -> str:
+    sibling = _LATE_BRANCH + "\ncollectors:" + _LATE_CLOSER + "\nscopes:" + _LATE_SCOPE if late_sibling else _PROMPT_BRANCH
+    return (
+        _HEAD.rstrip("\n")
+        + _INNER_FORK
+        + _mark("mark_a1", "inner_a1", "in_a1", "a1")
+        + _mark("mark_a2", "inner_a2", "in_a2", "a2")
+        + sibling
+        + _INNER_COALESCE
+        + _OUTER_COALESCE.replace("INNER", "merge_inner")
+    )
+
+
+def _nested_scope(*, late_sibling: bool, more_transforms: str = "") -> str:
+    head = _HEAD.rstrip("\n") + _INNER_SCOPE
+    if late_sibling:
+        return head + _LATE_BRANCH + more_transforms + _SCOPE_CLOSER + _LATE_CLOSER + _INNER_SCOPE_DECLARED + _LATE_SCOPE
+    return head + _PROMPT_BRANCH + more_transforms + _SCOPE_CLOSER + _INNER_SCOPE_DECLARED
+
+
+def _both_inner_branches(transform: ValueTransform, _row: object) -> bool:
+    return transform._operations[0].expression in {"'a1'", "'a2'"}
+
+
+_FINALIZE = _mark("finalize", "union_release", "out", "done")
+_OUTER_COALESCE_OVER_SCOPE = "\ncoalesce:" + _OUTER_COALESCE.replace("INNER", "stitched")
+
+# name -> (settings, the transform call that fails). In the first three the enclosing group
+# is still open when the inner group fails; in the "-settled-at-once" three it settles in
+# the same step, so nothing is left to do afterwards.
 _SHAPES: dict[str, tuple[str, Loses]] = {
     # a failed inner coalesce loses a member of an enclosing coalesce
-    "coalesce-in-coalesce": (_NESTED_FORK, _writes("a2")),
-    # the same, with every inner branch lost: the inner group fails holding no member
-    "coalesce-in-coalesce-losing-both": (_NESTED_FORK, lambda transform, _row: transform._operations[0].expression in {"'a1'", "'a2'"}),
+    "coalesce-in-coalesce": (_nested_fork(late_sibling=True), _writes("a2")),
     # a failed collector group loses a member of an enclosing coalesce
-    "collector-in-coalesce": (_NESTED_SCOPE + "\ncoalesce:" + _OUTER_COALESCE.replace("INNER", "stitched"), _loses_item(2)),
+    "collector-in-coalesce": (_nested_scope(late_sibling=True) + _OUTER_COALESCE_OVER_SCOPE, _loses_item(2)),
     # a failed collector group loses a member of an enclosing row union
-    "collector-in-row-union": (
-        _NESTED_SCOPE.replace("\ncollectors:", _mark("finalize", "union_release", "out", "done") + "\ncollectors:") + _OUTER_ROW_UNION,
+    "collector-in-row-union": (_nested_scope(late_sibling=True, more_transforms=_FINALIZE) + _OUTER_ROW_UNION, _loses_item(2)),
+    "coalesce-in-coalesce-settled-at-once": (_nested_fork(late_sibling=False), _writes("a2")),
+    "collector-in-coalesce-settled-at-once": (_nested_scope(late_sibling=False) + _OUTER_COALESCE_OVER_SCOPE, _loses_item(2)),
+    "collector-in-row-union-settled-at-once": (
+        _nested_scope(late_sibling=False, more_transforms=_FINALIZE) + _OUTER_ROW_UNION,
         _loses_item(2),
     ),
+    # every inner branch lost: the inner group fails holding no member
+    "coalesce-in-coalesce-losing-both": (_nested_fork(late_sibling=True), _both_inner_branches),
+    "coalesce-in-coalesce-losing-both-settled-at-once": (_nested_fork(late_sibling=False), _both_inner_branches),
 }
 
-
-_HELD_NOTHING = "coalesce-in-coalesce-losing-both"
+_OPEN_ENCLOSING_GROUP = ["coalesce-in-coalesce", "collector-in-coalesce", "collector-in-row-union"]
+_SETTLED_AT_ONCE = [f"{shape}-settled-at-once" for shape in _OPEN_ENCLOSING_GROUP]
 
 # An inner group that fails while it holds no member only parks its verdict in memory; the
-# enclosing member's loss is written by the next intake pass. A stop or a fault before that
+# enclosing member's loss is written by a later intake pass. A stop or a fault before that
 # pass loses the parked verdict, and the resume is refused because the enclosing member can
-# never settle. The refusal is loud. Owned by the barrier-restore work in 0.8.20.
-_SWEPT_SHAPES = [
-    pytest.param(
-        shape,
-        marks=pytest.mark.xfail(
-            strict=True, reason="A parked group verdict does not survive a restart. Owned by the barrier-restore work in 0.8.20."
-        ),
-    )
-    if shape == _HELD_NOTHING
-    else shape
-    for shape in sorted(_SHAPES)
-]
+# never settle. Where the enclosing group's other member is already held, an uninterrupted
+# run ends the same way. Both are loud. Owned by the barrier-restore work in 0.8.20.
+_HELD_NOTHING = pytest.param(
+    "coalesce-in-coalesce-losing-both",
+    marks=pytest.mark.xfail(
+        strict=True, reason="A parked group verdict does not survive a restart. Owned by the barrier-restore work in 0.8.20."
+    ),
+)
 
 
 def _build(root: Path, shape: str, *, purpose: SinkEffectExecutionPurpose = SinkEffectExecutionPurpose.FRESH) -> dict[str, Any]:
@@ -361,7 +380,21 @@ def _leased_claims(env: dict[str, Any]) -> int:
         return len(conn.execute(select(token_work_items_table.c.work_item_id).where(token_work_items_table.c.status == "leased")).all())
 
 
-@pytest.mark.parametrize("shape", _SWEPT_SHAPES)
+@pytest.mark.xfail(
+    strict=True, reason="A group verdict parked with no member held is never escalated. Owned by the barrier-restore work in 0.8.20."
+)
+def test_an_inner_group_that_loses_every_branch_settles_its_enclosing_member(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shape = "coalesce-in-coalesce-losing-both-settled-at-once"
+    monkeypatch.setattr(ValueTransform, "process", _lose(_SHAPES[shape][1], ValueTransform.process))
+    env = _build(tmp_path, shape)
+
+    _run(env, threading.Event())
+
+    assert _status(env) == "completed_with_failures"
+    assert _undecided_tokens(env) == []
+
+
+@pytest.mark.parametrize("shape", [*_SETTLED_AT_ONCE, _HELD_NOTHING])
 def test_a_stop_that_leaves_nothing_to_do_is_not_interrupted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_property: Callable[[str, object], None], shape: str
 ) -> None:
@@ -379,7 +412,7 @@ def test_a_stop_that_leaves_nothing_to_do_is_not_interrupted(
     assert result.classes["resumed-equal"] > 0
 
 
-@pytest.mark.parametrize("shape", sorted(set(_SHAPES) - {_HELD_NOTHING}))
+@pytest.mark.parametrize("shape", [*_OPEN_ENCLOSING_GROUP, *_SETTLED_AT_ONCE])
 def test_a_loss_recorded_as_the_enclosing_closer_is_told_is_never_replayed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str
 ) -> None:
@@ -424,7 +457,7 @@ class _FaultAtRead(threading.Event):
         return super().is_set()
 
 
-@pytest.mark.parametrize("shape", _SWEPT_SHAPES)
+@pytest.mark.parametrize("shape", [*_OPEN_ENCLOSING_GROUP, _HELD_NOTHING])
 def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_property: Callable[[str, object], None], shape: str
 ) -> None:
