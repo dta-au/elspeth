@@ -210,6 +210,12 @@ class _RecordingScheduler:
     def count_unquiesced_work(self, *args: Any, **kwargs: Any) -> Any:
         return self._inner.count_unquiesced_work(*args, **kwargs)
 
+    def list_blocked_barrier_items(self, *args: Any, **kwargs: Any) -> Any:
+        return self._inner.list_blocked_barrier_items(*args, **kwargs)
+
+    def list_unadopted_group_losses(self, *args: Any, **kwargs: Any) -> Any:
+        return self._inner.list_unadopted_group_losses(*args, **kwargs)
+
     @staticmethod
     def serialize_row_payload(row: Any) -> str:
         return TokenSchedulerRepository.serialize_row_payload(row)
