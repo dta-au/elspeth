@@ -24,9 +24,10 @@ from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import runs_table, token_outcomes_table, token_work_items_table
 from elspeth.engine.orchestrator import resume as resume_module
 from elspeth.engine.orchestrator import run_lifecycle
+from elspeth.engine.orchestrator.sink_flush import SinkFlushCoordinator
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.value_transform import ValueTransform
-from tests.integration.pipeline.test_barrier_hold_payload import build_pipeline
+from tests.integration.pipeline.test_barrier_hold_payload import build_pipeline, resume_pipeline, run_pipeline
 from tests.integration.pipeline.test_resume_cancellation_backlog import _BODY, _EXPANSION, _BacklogFault
 
 _PIPELINE = _BODY.replace("EXPANSION", _EXPANSION).replace("DESTINATION", "out")
@@ -202,3 +203,78 @@ def test_stop_that_leaves_a_claim_undecided_on_a_resume_ends_interrupted(tmp_pat
 
     assert len(_undecided_claims(env)) == 1
     assert _recorded_status(env) == RunStatus.INTERRUPTED.value
+
+
+def _stop_as_the_sink_handoff_begins(monkeypatch: pytest.MonkeyPatch, event: threading.Event) -> None:
+    """Request the stop after the last drain, as the decided rows are handed to the sinks."""
+    original = SinkFlushCoordinator.flush_and_write_sinks
+
+    def stop_then_write(self: SinkFlushCoordinator, *args: Any, **kwargs: Any) -> None:
+        event.set()
+        original(self, *args, **kwargs)
+
+    monkeypatch.setattr(SinkFlushCoordinator, "flush_and_write_sinks", stop_then_write)
+
+
+def _fail_first_run(env: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    def fault(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+        raise _BacklogFault("fault after expansion")
+
+    with monkeypatch.context() as fault_patch:
+        fault_patch.setattr(ValueTransform, "process", fault)
+        with pytest.raises(_BacklogFault):
+            run_pipeline(env)
+
+
+def _resume_with(env: dict[str, Any], event: threading.Event) -> Any:
+    with env["db"].connection() as conn:
+        run_id = conn.execute(select(runs_table.c.run_id)).scalar_one()
+    recovery = RecoveryManager(env["db"], env["checkpoints"])
+    return env["orchestrator"].resume(
+        resume_point=recovery.get_resume_point(run_id, env["graph"]),
+        config=env["config"],
+        graph=env["graph"],
+        settings=env["settings"],
+        payload_store=env["payload_store"],
+        shutdown_event=event,
+    )
+
+
+@pytest.mark.parametrize("path", ["fresh", "resume"])
+def test_run_interrupted_at_the_sink_handoff_with_nothing_undecided_resumes_to_completed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """The stop finds every row decided; the interrupted run's next resume has no row work and stamps it."""
+    control = build_pipeline(tmp_path / "control", _PIPELINE, _ROWS)
+    assert run_pipeline(control).status is RunStatus.COMPLETED
+    env = build_pipeline(tmp_path, _PIPELINE, _ROWS)
+    event = threading.Event()
+    with monkeypatch.context() as stop_patch:
+        if path == "fresh":
+            _stop_as_the_sink_handoff_begins(stop_patch, event)
+            catalog_sha256, catalog_source = env["catalog"]
+            with pytest.raises(GracefulShutdownError):
+                env["orchestrator"].run(
+                    env["config"],
+                    graph=env["graph"],
+                    settings=env["settings"],
+                    payload_store=env["payload_store"],
+                    openrouter_catalog_sha256=catalog_sha256,
+                    openrouter_catalog_source=catalog_source,
+                    shutdown_event=event,
+                )
+        else:
+            _fail_first_run(env, monkeypatch)
+            _stop_as_the_sink_handoff_begins(stop_patch, event)
+            with pytest.raises(GracefulShutdownError):
+                _resume_with(env, event)
+
+    assert _recorded_status(env) == RunStatus.INTERRUPTED.value
+    assert _undecided_claims(env) == []
+    assert env["output_path"].read_text() == control["output_path"].read_text()
+
+    result = resume_pipeline(env)
+
+    assert result.status is RunStatus.COMPLETED
+    assert _recorded_status(env) == RunStatus.COMPLETED.value
+    assert env["output_path"].read_text() == control["output_path"].read_text()
