@@ -17,23 +17,29 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
+import structlog
 from httpx import ASGITransport
 from psycopg import sql
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import Connection as DatabaseConnection
+from sqlalchemy import create_engine, event, func, select, text, update
 from tests.fixtures.identities import grant_test_pipeline_user
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
 from tests.helpers.composer_pg_http import pg_http_settings
+from tests.helpers.session_fences import seed_live_operation_context
 from tests.testcontainer.web.test_external_deployment_postgres import _DatabasePair, _identifier
+from tests.unit.web.blobs.test_service import _seed_active_run
+from tests.unit.web.blobs.test_service_fencing import _insert_session
 from tests.unit.web.execution.test_recovery_close_projected_run import CLOSE_CASES, run_close_case
 
 import elspeth
@@ -53,8 +59,9 @@ from elspeth.engine.orchestrator.abandon import abandon_leaderless_run
 from elspeth.web.app import create_app
 from elspeth.web.auth.local import LocalAuthProvider
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
-from elspeth.web.coordination.contracts import SessionOperationKind
+from elspeth.web.coordination.contracts import RecoveryRequiredReason, SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
+from elspeth.web.coordination.run_cancellation_authority import RepositoryRunCancellationAuthority
 from elspeth.web.schema_probe import SchemaState, init_landscape_schema, init_session_schema, probe_landscape_schema, probe_session_schema
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
@@ -64,6 +71,8 @@ from elspeth.web.sessions.models import (
     web_instances_table,
 )
 from elspeth.web.sessions.protocol import CompositionStateData
+from elspeth.web.sessions.service import SessionServiceImpl
+from elspeth.web.sessions.telemetry import build_sessions_telemetry
 
 pytestmark = pytest.mark.testcontainer
 
@@ -715,4 +724,128 @@ async def test_close_retry_age_bound_on_postgres(
             log_event,
         )
     finally:
+        engine.dispose()
+
+
+class _CancelRolledBack(Exception):
+    """Raised at the parked cancel's commit so its transaction rolls back."""
+
+
+@pytest.mark.parametrize("cancel_commits", [False, True], ids=["cancel-rolls-back", "cancel-commits"])
+def test_recovery_required_write_yields_to_a_cancel_committed_while_it_waits(databases: _DatabasePair, cancel_commits: bool) -> None:
+    # The real cancel writer holds the session lock at its commit; the guarded
+    # recovery-required write queues behind it on PostgreSQL. A cancel that
+    # commits wins: the write returns False and changes nothing. The control
+    # parks the same cancel and rolls it back, so the same queued write lands.
+    engine = create_session_engine(databases.session_owner_url)
+    cancel_engine = create_session_engine(databases.session_owner_url)
+    parked = threading.Event()
+    release = threading.Event()
+    holder_pid: list[int] = []
+
+    def park_at_commit(conn: DatabaseConnection) -> None:
+        holder_pid.append(int(conn.connection.dbapi_connection.info.backend_pid))
+        parked.set()
+        if not release.wait(_DEADLINE):
+            raise AssertionError("the parked cancel was never released")
+        if not cancel_commits:
+            raise _CancelRolledBack
+
+    event.listen(cancel_engine, "commit", park_at_commit)
+    try:
+        sessions = SessionServiceImpl(engine, telemetry=build_sessions_telemetry(), log=structlog.get_logger("test"))
+        session_id = _insert_session(engine)
+        compose = seed_live_operation_context(engine, session_id, operation_kind=SessionOperationKind.COMPOSE)
+        run_id = UUID(
+            asyncio.run(
+                _seed_active_run(
+                    engine,
+                    session_id,
+                    session_operation_context=compose,
+                    status="running",
+                    source={"plugin": "csv", "on_success": "rows", "options": {"path": "input.csv"}, "on_validation_failure": "discard"},
+                )
+            )
+        )
+        # A resumed run: running, with no start-permit row, so the cancel takes
+        # its cancel_pending branch exactly as it does after an issued permit.
+        with engine.begin() as conn:
+            conn.execute(update(runs_table).where(runs_table.c.id == str(run_id)).values(saga_state="running"))
+        execute = seed_live_operation_context(engine, session_id, operation_kind=SessionOperationKind.EXECUTE)
+
+        def guarded_write() -> bool:
+            return sessions.session_operation_authority.mutate(
+                execute,
+                lambda tx: tx.runs.mark_recovery_required_unless_cancelled(run_id=run_id, reason=RecoveryRequiredReason.INCOMPLETE_SOURCE),
+            )
+
+        def run_row() -> Any:
+            with engine.connect() as conn:
+                return conn.execute(
+                    select(
+                        runs_table.c.status,
+                        runs_table.c.saga_state,
+                        runs_table.c.recovery_required_reason,
+                        runs_table.c.cancellation_source,
+                        runs_table.c.cancel_requested_at,
+                    ).where(runs_table.c.id == str(run_id))
+                ).one()
+
+        seeded = run_row()
+        assert (seeded.status, seeded.saga_state, seeded.cancel_requested_at) == ("running", "running", None)
+        waiting_on_holder = text(
+            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND CAST(:blocker AS integer) = ANY(pg_blocking_pids(pid))"
+        )
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            try:
+                cancel = pool.submit(
+                    RepositoryRunCancellationAuthority(cancel_engine).request,
+                    run_id,
+                    session_id=session_id,
+                    user_id="test-user",
+                    auth_provider_type="local",
+                )
+                assert parked.wait(_DEADLINE), "the cancel never reached its commit"
+                write = pool.submit(guarded_write)
+                deadline = time.monotonic() + _DEADLINE
+                while True:
+                    assert not write.done(), f"the write finished while the cancel held the session lock: {write.exception()!r}"
+                    with engine.connect() as observer:
+                        if observer.execute(waiting_on_holder, {"blocker": holder_pid[0]}).scalar_one() >= 1:
+                            break
+                    assert time.monotonic() < deadline, "the write never queued behind the parked cancel"
+                    time.sleep(0.05)
+                # Both are in flight and nothing is durable yet.
+                assert run_row().cancel_requested_at is None
+            finally:
+                release.set()
+            if cancel_commits:
+                assert cancel.result(timeout=_DEADLINE).cancellation_source == "user"
+            else:
+                with pytest.raises(_CancelRolledBack):
+                    cancel.result(timeout=_DEADLINE)
+            written = write.result(timeout=_DEADLINE)
+
+        row = run_row()
+        if cancel_commits:
+            assert written is False
+            assert (row.status, row.saga_state, row.recovery_required_reason, row.cancellation_source) == (
+                "running",
+                "cancel_pending",
+                None,
+                "user",
+            )
+            assert row.cancel_requested_at is not None
+        else:
+            assert written is True
+            assert (row.status, row.saga_state, row.recovery_required_reason, row.cancellation_source, row.cancel_requested_at) == (
+                "running",
+                "recovery_required",
+                "incomplete_source",
+                None,
+                None,
+            )
+    finally:
+        event.remove(cancel_engine, "commit", park_at_commit)
+        cancel_engine.dispose()
         engine.dispose()

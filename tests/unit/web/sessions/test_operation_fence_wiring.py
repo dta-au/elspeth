@@ -955,6 +955,13 @@ def test_fenced_unit_of_work_exposes_only_exact_composed_capabilities() -> None:
                     ),
                     type(None),
                 ),
+                "mark_recovery_required_unless_cancelled": (
+                    (
+                        ("run_id", inspect.Parameter.KEYWORD_ONLY, UUID),
+                        ("reason", inspect.Parameter.KEYWORD_ONLY, sessions_protocol.RecoveryRequiredReason),
+                    ),
+                    bool,
+                ),
                 "mark_recovery_settlement": (
                     (
                         ("run_id", inspect.Parameter.KEYWORD_ONLY, UUID),

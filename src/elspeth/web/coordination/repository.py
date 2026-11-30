@@ -2008,6 +2008,37 @@ class _RepositoryRunMutations:
         if result.rowcount != 1:
             raise SessionDerivedCustodyError
 
+    def mark_recovery_required_unless_cancelled(self, *, run_id: UUID, reason: RecoveryRequiredReason) -> bool:
+        """Mark the run recovery-required unless the user's cancel is durable; return whether it wrote.
+
+        Cancel requests take the same session lock as this transaction, so the
+        predicate is current: a cancel committed after the caller decided wins,
+        and the caller decides again. Any other row it cannot write raises, as
+        ``mark_recovery_required`` does.
+        """
+        state = self.__state
+        state._require_active()
+        self._require_execute()
+        state._validate_uuid(run_id, field_name="run_id")
+        if type(reason) is not RecoveryRequiredReason:
+            raise TypeError("reason must be an exact RecoveryRequiredReason")
+        result = _resolve_mutation_connection(state._connection_token).execute(
+            update(runs_table)
+            .where(
+                runs_table.c.id == str(run_id),
+                runs_table.c.session_id == state._session_id,
+                runs_table.c.status.in_(("pending", "running")),
+                runs_table.c.cancel_requested_at.is_(None),
+            )
+            .values(saga_state="recovery_required", recovery_required_reason=reason.value)
+        )
+        if result.rowcount == 1:
+            return True
+        run = state._require_run(run_id)
+        if run.status in ("pending", "running") and run.cancel_requested_at is not None:
+            return False
+        raise SessionDerivedCustodyError
+
     def mark_recovery_settlement(self, *, run_id: UUID, reason: RecoveryRequiredReason, message: str) -> None:
         """Attach the audited recovery cause to a reconciler-cancelled run."""
         state = self.__state
