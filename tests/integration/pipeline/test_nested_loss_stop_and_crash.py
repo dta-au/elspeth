@@ -309,6 +309,8 @@ def test_a_stop_that_leaves_nothing_to_do_is_not_interrupted(
     result = sweep_stops(tmp_path, monkeypatch, _builder(shape), _SHAPES[shape][2])
 
     print(tally(shape, result))
+    for line in (*result.nothing_left, *result.silent, *result.refused_unsettled):
+        print(line)
     record_property("tally", tally(shape, result))
     # The inner group failed and that failure was recorded against the enclosing member.
     assert "group_failed" in result.control_loss_reasons
@@ -348,8 +350,7 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
     _run(control_env, counting)
     reads = counting.reads
     control = _signature(control_env, control_root)
-    assert all(epoch is not None for epoch in _escalated_losses(control_env))
-    assert _escalated_losses(control_env)
+    control_escalated = _escalated_losses(control_env)
 
     classes: Counter[str] = Counter()
     different: list[tuple[int, str]] = []
@@ -397,7 +398,11 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
         f"fault sweep [{shape}]: reads={reads} classes={dict(sorted(classes.items()))} applied_with_work_left={applied_with_work_left}"
     )
     print(summary)
+    for line in different:
+        print(line)
     record_property("tally", summary)
+    assert control_escalated
+    assert all(epoch is not None for epoch in control_escalated)
     assert different == []
     assert classes["resumed-equal"] > 0
     assert applied_with_work_left > 0
