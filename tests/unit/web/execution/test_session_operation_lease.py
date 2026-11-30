@@ -3666,6 +3666,8 @@ def _caller_lease_escapes(member: _FunctionNode) -> bool:
         "self._materialize_durable_cancellation": 1,
         "self._settle_worker_recovery_refusal": 1,
         "self._mark_recovery_required_unless_settled": 1,
+        "self._mark_recovery_required_unless_cancelled": 1,
+        "self._decide_again_after_a_late_cancel": 1,
         "self._record_recovery_refusal": 1,
         "self._record_run_token_usage": 1,
         "self._admit_run_llm_call": 1,

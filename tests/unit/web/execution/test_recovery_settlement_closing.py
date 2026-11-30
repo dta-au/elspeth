@@ -1267,6 +1267,21 @@ async def test_engine_refusal_on_an_ended_run_defers_and_on_a_missing_run_declin
 
     execution._settle_worker_recovery_refusal = decide
 
+    async def write(run_id: UUID, lease: SessionOperationLease, reason: RecoveryRequiredReason) -> bool:
+        return await ExecutionServiceImpl._mark_recovery_required_unless_cancelled(execution, run_id, lease, reason)
+
+    async def decide_again(
+        run_id: UUID,
+        lease: SessionOperationLease,
+        cause: ResumeRefusalCause | None,
+        refusal: ResumeRefusalCause | RecoveryRequiredReason,
+    ) -> WorkerRecoveryRefusalResult:
+        return await ExecutionServiceImpl._decide_again_after_a_late_cancel(execution, run_id, lease, cause, refusal)
+
+    # The write and the retake are the real ones, so a write lands in the real session store.
+    execution._mark_recovery_required_unless_cancelled = write
+    execution._decide_again_after_a_late_cancel = decide_again
+
     with capture_logs() as logs:
         if refusal == "helper":
             settled = await ExecutionServiceImpl._mark_recovery_required_unless_settled(
@@ -1424,6 +1439,21 @@ async def test_engine_refusal_cancel_arm_finalizes_only_a_running_run(
         return await ExecutionServiceImpl._settle_worker_recovery_refusal(execution, run_id, lease, cause)
 
     execution._settle_worker_recovery_refusal = decide
+
+    async def write(run_id: UUID, lease: SessionOperationLease, reason: RecoveryRequiredReason) -> bool:
+        return await ExecutionServiceImpl._mark_recovery_required_unless_cancelled(execution, run_id, lease, reason)
+
+    async def decide_again(
+        run_id: UUID,
+        lease: SessionOperationLease,
+        cause: ResumeRefusalCause | None,
+        refusal: ResumeRefusalCause | RecoveryRequiredReason,
+    ) -> WorkerRecoveryRefusalResult:
+        return await ExecutionServiceImpl._decide_again_after_a_late_cancel(execution, run_id, lease, cause, refusal)
+
+    # The write and the retake are the real ones, so a write lands in the real session store.
+    execution._mark_recovery_required_unless_cancelled = write
+    execution._decide_again_after_a_late_cancel = decide_again
 
     if refusal == "helper":
         settled = await ExecutionServiceImpl._mark_recovery_required_unless_settled(
@@ -1693,3 +1723,159 @@ async def test_each_worker_refusal_arm_takes_the_refusal_decision(
         assert deferred == ["incomplete_source"]
     # The worker's own abandon (engine arm) keeps the run's outputs; the deferrals touch none.
     world.blobs.finalize_run_output_blobs.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["no-cancel", "cancel-after-the-decision", "cancel-then-envelope-refused"])
+async def test_the_worker_recovery_required_write_yields_to_a_user_cancel_after_the_decision(
+    world_factory,
+    execution_fixture: ExecutionTestCustody,
+    tmp_path: Path,
+    case: str,
+) -> None:
+    """The worker's own recovery-required write never overwrites a user cancel that lands after its decision.
+
+    The seam: the precheck refusal (missing baseline) is raised at the
+    worker's first Landscape read, on a run still running in Landscape with no
+    live leader. The decision and the cancel are the real ones; the cancel is
+    committed through the real session store after the decision returns and
+    before the write.
+
+    - no-cancel: base's recovery-required write lands (the control).
+    - cancel-after-the-decision: the write yields, the decision is taken once
+      more, sees the cancel and settles it; nothing is marked recovery-required.
+    - cancel-then-envelope-refused: the write yields, and the retake's cancel
+      arm meets a refused envelope; that refusal is recorded as damage
+      (recovery-required beside the recorded cancel), as at the decision's
+      other callers.
+
+    The cancel arm's Landscape materialization is recorded, not driven: this
+    world's stored envelope is a fixture stub that the cancelled-envelope
+    reader refuses. The PostgreSQL handoff test drives it for the helper's
+    write.
+    """
+    from elspeth.core.landscape.database import LandscapeDB
+    from elspeth.web.coordination.contracts import RecoveryRequiredReason
+    from elspeth.web.execution.service import _RunRecoveryRequired
+    from tests.fixtures.landscape import leader_token_for, make_factory
+
+    world = await _admitted_world(world_factory)
+    with LandscapeDB.from_url(world.landscape_url, create_tables=True) as db:
+        factory = make_factory(db)
+        factory.run_lifecycle.begin_run({}, "v1", run_id=str(world.run_id))
+        factory.run_coordination.release_seat(token=leader_token_for(db, str(world.run_id)))
+    execution = _resume_worker(world, execution_fixture, tmp_path)
+    decide = execution._settle_worker_recovery_refusal
+    decisions: list[str] = []
+
+    async def decide_then_cancel(
+        run_id: UUID, lease: SessionOperationLease, cause: ResumeRefusalCause | None
+    ) -> WorkerRecoveryRefusalResult:
+        decided = await decide(run_id, lease, cause)
+        decisions.append(decided.name)
+        if case != "no-cancel" and len(decisions) == 1:
+            await world.sessions.request_run_cancellation(
+                run_id, session_id=UUID(world.row().session_id), user_id="alice", auth_provider_type="local"
+            )
+        return decided
+
+    materialized: list[tuple[UUID, bool]] = []
+
+    async def record_materialization(run: RunRecord, lease: SessionOperationLease, *, effects_may_have_begun: bool) -> None:
+        materialized.append((run.id, effects_may_have_begun))
+        if case == "cancel-then-envelope-refused":
+            raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.INVALID_ENVELOPE)
+
+    execution._settle_worker_recovery_refusal = decide_then_cancel
+    execution._materialize_durable_cancellation = record_materialization
+    assert await _run_refused_resume(execution, world, _RunRecoveryRequired(RecoveryRequiredReason.MISSING_BASELINE)) is None
+
+    row = world.row()
+    if case == "no-cancel":
+        assert decisions == ["DECLINED"], decisions
+        assert materialized == []
+        assert (row.status, row.saga_state, row.recovery_required_reason) == ("running", "recovery_required", "missing_baseline")
+        return
+    assert row.cancel_requested_at is not None
+    assert materialized == [(world.run_id, True)]
+    if case == "cancel-after-the-decision":
+        # Retaken exactly once; the retake took the cancel arm.
+        assert decisions == ["DECLINED", "SETTLED"], decisions
+        assert (row.status, row.saga_state, row.recovery_required_reason, row.cancellation_source) == (
+            "running",
+            "cancel_pending",
+            None,
+            "user",
+        )
+    else:
+        # The retake's decision raised the envelope refusal instead of returning.
+        assert decisions == ["DECLINED"], decisions
+        assert (row.status, row.saga_state, row.recovery_required_reason, row.cancellation_source) == (
+            "running",
+            "recovery_required",
+            "compatibility_mismatch",
+            "user",
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_yielded_recovery_required_write_is_retaken_at_most_once() -> None:
+    """The helper's retake after a yielded write is bounded by construction, not by what the retake decides.
+
+    Adverse case: every decision declines and every guarded write yields. The
+    helper decides, writes once, retakes once and returns the retake's
+    DECLINED; it never writes or decides a third time.
+    """
+    from elspeth.web.coordination.contracts import RecoveryRequiredReason
+
+    execution = Mock(spec=ExecutionServiceImpl)
+    run_id = uuid4()
+    lease = Mock(spec=SessionOperationLease)
+    calls: list[str] = []
+
+    async def decide(_run_id: UUID, _lease: SessionOperationLease, cause: ResumeRefusalCause | None) -> WorkerRecoveryRefusalResult:
+        calls.append("decide")
+        if len(calls) > 6:
+            raise AssertionError(f"unbounded retake: {calls}")
+        return WorkerRecoveryRefusalResult.DECLINED
+
+    async def guarded_write(_run_id: UUID, _lease: SessionOperationLease, reason: RecoveryRequiredReason) -> bool:
+        calls.append("write")
+        return False
+
+    async def decide_again(
+        _run_id: UUID, _lease: SessionOperationLease, cause: ResumeRefusalCause | None, refusal: object
+    ) -> WorkerRecoveryRefusalResult:
+        return await ExecutionServiceImpl._decide_again_after_a_late_cancel(execution, _run_id, _lease, cause, refusal)
+
+    async def helper(_run_id: UUID, _lease: SessionOperationLease, reason: RecoveryRequiredReason) -> WorkerRecoveryRefusalResult:
+        return await ExecutionServiceImpl._mark_recovery_required_unless_settled(execution, _run_id, _lease, reason)
+
+    execution._settle_worker_recovery_refusal = decide
+    execution._mark_recovery_required_unless_cancelled = guarded_write
+    execution._decide_again_after_a_late_cancel = decide_again
+    execution._mark_recovery_required_unless_settled = helper
+
+    result = await helper(run_id, lease, RecoveryRequiredReason.MISSING_BASELINE)
+
+    assert result is WorkerRecoveryRefusalResult.DECLINED
+    assert calls == ["decide", "write", "decide"]
+
+
+@pytest.mark.asyncio
+async def test_the_guarded_recovery_required_write_refuses_a_terminal_cancelled_run(world_factory) -> None:
+    """Only an active run with a durable cancel makes the guarded write yield; a terminal row still raises."""
+    from elspeth.web.coordination.contracts import RecoveryRequiredReason
+    from elspeth.web.coordination.repository import SessionDerivedCustodyError
+
+    world = await _admitted_world(world_factory)
+    ended = datetime.now(UTC)
+    world.set_row(status="cancelled", saga_state="terminal", cancel_requested_at=ended, cancellation_source="user", finished_at=ended)
+
+    with pytest.raises(SessionDerivedCustodyError):
+        world.sessions.session_operation_authority.mutate(
+            world.lease.context,
+            lambda tx: tx.runs.mark_recovery_required_unless_cancelled(run_id=world.run_id, reason=RecoveryRequiredReason.MISSING_BASELINE),
+        )
+    row = world.row()
+    assert (row.status, row.saga_state, row.recovery_required_reason) == ("cancelled", "terminal", None)

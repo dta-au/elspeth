@@ -3320,7 +3320,9 @@ class ExecutionServiceImpl:
         """A resume's non-engine refusal: decided by ``_settle_worker_recovery_refusal``, else recovery-required.
 
         An envelope refusal raised by the decision's own cancel arm is recorded
-        exactly as the worker's envelope refusals are.
+        exactly as the worker's envelope refusals are. A user cancel committed
+        after the decision is never overwritten: the write yields to it and the
+        decision is taken once more.
         """
         try:
             decided = await self._settle_worker_recovery_refusal(run_id, lease, None)
@@ -3329,12 +3331,43 @@ class ExecutionServiceImpl:
             return WorkerRecoveryRefusalResult.DECLINED
         if decided is WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY:
             _log_refusal_deferred(run_id, engine_refusal=False, refusal=reason)
-        elif decided is WorkerRecoveryRefusalResult.DECLINED:
-            await run_sync_in_worker(
-                self._session_service.session_operation_authority.mutate,
-                lease.context,
-                lambda tx: tx.runs.mark_recovery_required(run_id=run_id, reason=reason),
-            )
+        elif decided is WorkerRecoveryRefusalResult.DECLINED and not await self._mark_recovery_required_unless_cancelled(
+            run_id, lease, reason
+        ):
+            return await self._decide_again_after_a_late_cancel(run_id, lease, None, reason)
+        return decided
+
+    async def _mark_recovery_required_unless_cancelled(
+        self, run_id: UUID, lease: SessionOperationLease, reason: RecoveryRequiredReason
+    ) -> bool:
+        """The resume's recovery-required write; False when a user cancel committed first, and nothing was written."""
+        return await run_sync_in_worker(
+            self._session_service.session_operation_authority.mutate,
+            lease.context,
+            lambda tx: tx.runs.mark_recovery_required_unless_cancelled(run_id=run_id, reason=reason),
+        )
+
+    async def _decide_again_after_a_late_cancel(
+        self,
+        run_id: UUID,
+        lease: SessionOperationLease,
+        cause: ResumeRefusalCause | None,
+        refusal: ResumeRefusalCause | RecoveryRequiredReason,
+    ) -> WorkerRecoveryRefusalResult:
+        """The one retake after a recovery-required write yielded to a user cancel.
+
+        The cancel is durable now, so the decision takes its cancel arm (or the
+        run's terminal row). The retake never makes the yielding write again and
+        never retakes. Its only write is the damage record when the cancel
+        arm's envelope is refused, as at the decision's other callers.
+        """
+        try:
+            decided = await self._settle_worker_recovery_refusal(run_id, lease, cause)
+        except ExecutionEnvelopeRefused as refused:
+            await self._record_recovery_refusal(run_id, lease, refused)
+            return WorkerRecoveryRefusalResult.DECLINED
+        if decided is WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY:
+            _log_refusal_deferred(run_id, engine_refusal=cause is not None, refusal=refusal)
         return decided
 
     async def recover_run(
@@ -5335,6 +5368,12 @@ class ExecutionServiceImpl:
                 repositories = RecorderFactory(landscape_db)
                 if repositories.run_coordination.live_leader(run_id=run_id) is not None:
                     return None
+            if resume_existing:
+                # A user cancel committed after the decision is never
+                # overwritten: the write yields and the decision is taken once more.
+                if not self._call_async(self._mark_recovery_required_unless_cancelled(run_uuid, session_operation_lease, refusal_reason)):
+                    self._call_async(self._decide_again_after_a_late_cancel(run_uuid, session_operation_lease, engine_cause, refusal))
+                return None
             self._call_async(
                 run_sync_in_worker(
                     self._session_service.session_operation_authority.mutate,

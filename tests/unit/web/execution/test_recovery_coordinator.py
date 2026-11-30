@@ -599,13 +599,17 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
         writes = execution_sessions.session_operation_authority.mutate.call_args_list
         if route == "admitted-no-settlement":
             # No Landscape record, so the refusal decision declines and the
-            # refusal is recorded as recovery-required under the caller's lease.
+            # refusal is recorded as recovery-required under the caller's lease,
+            # by the write that yields to a user cancel.
             assert len(writes) == 1
             context, write = writes[0].args
             assert context == lease.context
             tx = Mock()
             write(tx)
-            tx.runs.mark_recovery_required.assert_called_once_with(run_id=run.id, reason=RecoveryRequiredReason.INCOMPLETE_SOURCE)
+            tx.runs.mark_recovery_required_unless_cancelled.assert_called_once_with(
+                run_id=run.id, reason=RecoveryRequiredReason.INCOMPLETE_SOURCE
+            )
+            tx.runs.mark_recovery_required.assert_not_called()
         else:
             assert writes == []
         if route in {"admitted-drift", "governance-on-drift"}:
