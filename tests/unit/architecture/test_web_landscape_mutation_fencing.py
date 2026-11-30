@@ -1007,7 +1007,15 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
 # mark now sits in SinkEffectCoordinator._record_result_refused#1, so
 # _build_returned_record keeps only the unrecorded mark (as #1). Measured the
 # same way against a git archive of 3eccd59dc.
-_EXPECTED_CALL_COUNT = 277
+# Work admission (2026-11-30): 277 -> 278. Moved 1: the drain's
+# self._scheduler.claim_ready#1 left SchedulerDrainCoordinator.drain_claims
+# for the typed verb SchedulerDrainCoordinator._claim_ready. Arrived 1:
+# SchedulerDrainCoordinator._preserve_unstarted_claim ->
+# self._scheduler.mark_failed#1, the fenced disposition that returns a claim
+# nothing ran under (same verb and lease-owner arguments as the drain's
+# existing failure arm). Measured by listing the scanner's callers on this
+# tree and on a git archive of faf7b8bad; no other caller differs.
+_EXPECTED_CALL_COUNT = 278
 # Release integration retains the ACA callers and the Dataverse lifecycle
 # wrapper: six validation writes move from load() to _load_rows().
 # AGG-ERROR-EDGE: 0b7a9382… -> d82c45a5…, the one caller added above.
@@ -1038,7 +1046,9 @@ _EXPECTED_CALL_COUNT = 277
 # _EXPECTED_CALL_COUNT.
 # Refusal clauses split: a63b9285… -> the value below, the arrival and
 # departure named at _EXPECTED_CALL_COUNT.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "b7256fe4af895408f407bf4d9328fb5602d1ed168dc17a3ec994a625cadf8bd7"
+# Work admission: b7256fe4… -> the value below, the move and the arrival
+# named at _EXPECTED_CALL_COUNT.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "df81ab44ecf1dacbfcaa7e560ff94cb725d7c0f5849927391e68cec3aa291428"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
