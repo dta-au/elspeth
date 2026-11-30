@@ -9,7 +9,7 @@ Task 6/7 suite seeds ``collector_name`` through fixtures; these do not).
 from __future__ import annotations
 
 from typing import Any, cast
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import pytest
 
@@ -409,7 +409,7 @@ class TestReleaseCursorDerivation:
         )
         # Dispatch-only frames model ordinary groups; durable release fixtures
         # below keep the real predicate and mint their groups through the writer.
-        processor._token_manager.is_release_group = Mock(return_value=False)
+        processor._token_manager.is_release_group = lambda run_id, group_id: False
         return processor
 
     def test_no_remaining_frame_carries_no_cursor(self) -> None:
@@ -658,7 +658,7 @@ class TestNestedReleaseCursor:
             },
             group_bindings=registry,
         )
-        processor._token_manager.is_release_group = Mock(return_value=False)
+        processor._token_manager.is_release_group = lambda run_id, group_id: False
         return processor
 
     def test_merged_continuation_cursor_three_shapes(self) -> None:

@@ -1,6 +1,7 @@
 """Work admission is one-use and preserves authority refusal precedence."""
 
 from threading import Event
+from typing import Any
 from unittest.mock import Mock
 
 import pytest
@@ -43,8 +44,19 @@ def test_shutdown_signal_reads_absent_clear_and_set() -> None:
     assert shutdown_requested(event) is True
 
 
-@pytest.mark.parametrize("stand_in", [Mock(), Mock(is_set=Mock(return_value=1)), Mock(is_set=Mock(return_value=None))])
-def test_shutdown_signal_that_does_not_answer_a_boolean_is_refused(stand_in: Mock) -> None:
+class _Answers(Event):
+    """A signal whose reader answers a fixed value instead of a boolean."""
+
+    def __init__(self, answer: object) -> None:
+        super().__init__()
+        self._answer = answer
+
+    def is_set(self) -> Any:
+        return self._answer
+
+
+@pytest.mark.parametrize("stand_in", [Mock(spec=Event), _Answers(1), _Answers(None)], ids=["specced-mock", "answers-1", "answers-none"])
+def test_shutdown_signal_that_does_not_answer_a_boolean_is_refused(stand_in: Event) -> None:
     """A stand-in must not read as a stop request, nor as a clear signal."""
     with pytest.raises(OrchestrationInvariantError, match="not bool"):
         shutdown_requested(stand_in)

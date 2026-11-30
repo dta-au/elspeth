@@ -9,8 +9,6 @@ fork frame past a nearer scope, fails a named row.
 
 from __future__ import annotations
 
-from unittest.mock import Mock
-
 import pytest
 
 from elspeth.contracts.enums import FrameKind
@@ -86,7 +84,7 @@ def _processor() -> RowProcessor:
         group_bindings=registry,
     )
     # The frames model ordinary groups that no test mints; none is a release group.
-    processor._token_manager.is_release_group = Mock(return_value=False)
+    processor._token_manager.is_release_group = lambda run_id, group_id: False
     return processor
 
 
