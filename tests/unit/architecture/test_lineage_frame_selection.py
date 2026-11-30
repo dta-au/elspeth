@@ -8,6 +8,9 @@ groups). This gate refuses the other ways engine code has answered it:
 - selecting by frame kind alone (the fork-only and expand-only selectors, a
   reversed walk, a kind-filtered comprehension);
 - deriving a fork group id from the innermost fork frame;
+- reading the kind-only accessors (``.branch_name``, ``.fork_group_id``,
+  ``.expand_group_id``), which answer from the innermost frame of one kind
+  whatever scope sits nearer;
 - reading the branch-to-closer maps, which turn a branch name into the
   barrier a token must reach next.
 
@@ -33,6 +36,10 @@ _REVERSE_WALK = "reverse-lineage-walk"
 _KIND_FILTER = "kind-filtered-lineage"
 _FORK_GROUP_ID = "fork-group-id"
 _BRANCH_CLOSER_MAP = "branch-closer-map"
+_KIND_ACCESSOR = "kind-only-accessor"
+
+_AT_ITS_BARRIER = "The token is already at the barrier its cursor named; reads the member key and group of the fork that barrier closes."
+_NOT_A_TOKEN = "Reads a column of a stored record, not a token's lineage."
 
 # (module, qualified function, form) -> why that form is correct at that site.
 _EXCEPTIONS: dict[tuple[str, str, str], str] = {
@@ -96,9 +103,86 @@ _EXCEPTIONS: dict[tuple[str, str, str], str] = {
         "TokenTraversalEngine.handle_gate_fork",
         _BRANCH_CLOSER_MAP,
     ): "Routes a just-forked child, whose innermost frame is its own fork.",
+    ("engine/coalesce_executor.py", "CoalesceExecutor.accept", _KIND_ACCESSOR): _AT_ITS_BARRIER,
+    ("engine/row_union_executor.py", "RowUnionExecutor.accept", _KIND_ACCESSOR): _AT_ITS_BARRIER,
+    ("engine/row_union_executor.py", "RowUnionExecutor.reconcile_released_group", _KIND_ACCESSOR): _AT_ITS_BARRIER,
+    ("engine/row_union_executor.py", "RowUnionExecutor.restore_from_journal", _KIND_ACCESSOR): _AT_ITS_BARRIER,
+    ("engine/coalesce_executor.py", "CoalesceExecutor.restore_from_journal", _KIND_ACCESSOR): _NOT_A_TOKEN,
+    ("engine/journal_restore.py", "CoalesceJournalRestorer.restore", _KIND_ACCESSOR): _NOT_A_TOKEN,
+    (
+        "core/landscape/run_status_projection.py",
+        "AuditRunStatusProjection.count_failed_coalesce_barrier_rows",
+        _KIND_ACCESSOR,
+    ): _NOT_A_TOKEN,
+    (
+        "engine/processor.py",
+        "RowProcessor._maybe_coalesce_token",
+        _KIND_ACCESSOR,
+    ): "Asks only whether the token is on a branch, after the cursor and the current node already named this coalesce.",
+    (
+        "engine/processor.py",
+        "RowProcessor._maybe_row_union_token",
+        _KIND_ACCESSOR,
+    ): "Asks only whether the token is on a branch, after the cursor and the current node already named this row union.",
+    (
+        "engine/processor.py",
+        "RowProcessor._merged_continuation_cursor",
+        _KIND_ACCESSOR,
+    ): "Runs after the guarded walk found no bound frame; asks only whether any fork frame remains.",
+    (
+        "engine/processor.py",
+        "RowProcessor._get_gate_destinations",
+        _KIND_ACCESSOR,
+    ): "Reports the branch names of children a gate just forked; selects no continuation.",
+    (
+        "engine/processor.py",
+        "RowProcessor._derive_coalesce_from_tokens",
+        _KIND_ACCESSOR,
+    ): "Aggregation flush output; an aggregation is refused inside every bound region, so no open scope sits above the fork.",
+    (
+        "engine/processor.py",
+        "RowProcessor._route_passthrough_results",
+        _KIND_ACCESSOR,
+    ): "Aggregation flush output: asks whether the buffered tokens are on a branch; the barrier comes from the flush context.",
+    (
+        "engine/processor.py",
+        "RowProcessor._route_transform_results",
+        _KIND_ACCESSOR,
+    ): "Aggregation flush output: asks whether the expanded tokens are on a branch; the barrier comes from the flush context.",
+    (
+        "engine/processor.py",
+        "RowProcessor._complete_committed_aggregation_residual",
+        _KIND_ACCESSOR,
+    ): "Rebuilds the expansion frame a committed child was minted with; reads a stored child record.",
+    (
+        "engine/token_traversal.py",
+        "TokenTraversalEngine.handle_gate_fork",
+        _KIND_ACCESSOR,
+    ): "Routes a just-forked child, whose innermost frame is its own fork.",
+    (
+        "engine/token_traversal.py",
+        "TokenTraversalEngine.handle_transform_node",
+        _KIND_ACCESSOR,
+    ): "Keeps the parent's own cursor on the children of an expansion; asks only whether they are on a branch.",
+    (
+        "engine/token_traversal.py",
+        "TokenTraversalEngine.handle_terminal_token",
+        _KIND_ACCESSOR,
+    ): "Chooses a sink for a token that has reached the end of its path, from the branch-to-sink map; no barrier is selected.",
+    (
+        "engine/token_traversal.py",
+        "TokenTraversalEngine.process_single_token",
+        _KIND_ACCESSOR,
+    ): "Checks that a token with no node left has a sink, from the branch-to-sink map; no barrier is selected.",
+    (
+        "engine/work_items.py",
+        "WorkItemFactory.create_continuation",
+        _KIND_ACCESSOR,
+    ): "Finds the first node of a branch for a child standing at its fork gate, whose innermost frame is its own fork.",
 }
 
 _BRANCH_CLOSER_MAPS = frozenset({"_branch_to_coalesce", "_branch_to_row_union"})
+_KIND_ACCESSORS = frozenset({"branch_name", "fork_group_id", "expand_group_id"})
 
 
 def _selection_sites(tree: ast.Module) -> set[tuple[str, str]]:
@@ -179,6 +263,8 @@ def _selection_sites(tree: ast.Module) -> set[tuple[str, str]]:
             hits.add((owner(node), _KIND_FILTER))
         if isinstance(node, ast.Attribute) and node.attr in _BRANCH_CLOSER_MAPS and isinstance(node.ctx, ast.Load):
             hits.add((owner(node), _BRANCH_CLOSER_MAP))
+        if isinstance(node, ast.Attribute) and node.attr in _KIND_ACCESSORS and isinstance(node.ctx, ast.Load):
+            hits.add((owner(node), _KIND_ACCESSOR))
     return hits
 
 
@@ -213,6 +299,9 @@ def test_every_exception_still_matches_a_site() -> None:
         ("return next(f for f in reversed(token.lineage_path) if f.kind is FrameKind.FORK)", _REVERSE_WALK),
         ("return [f for f in token.lineage_path if f.kind is FrameKind.FORK][-1]", _KIND_FILTER),
         ("return self._branch_to_coalesce[token.branch_name]", _BRANCH_CLOSER_MAP),
+        ("return token.branch_name", _KIND_ACCESSOR),
+        ("return sinks[token.fork_group_id]", _KIND_ACCESSOR),
+        ("return child.expand_group_id is not None", _KIND_ACCESSOR),
         ("return lookup(token.branch_name, branch_to_row_union=self._branch_to_row_union)", _BRANCH_CLOSER_MAP),
     ],
 )
