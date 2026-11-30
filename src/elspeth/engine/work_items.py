@@ -214,3 +214,9 @@ class WorkItemFactory:
             on_success_sink=on_success_sink,
             join_group_id=join_group_id,
         )
+
+
+def planted_fork_owner(token: TokenInfo) -> object:
+    from elspeth.contracts.identity import innermost_fork_frame
+
+    return innermost_fork_frame(token.lineage_path)
