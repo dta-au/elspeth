@@ -1028,6 +1028,7 @@ class SourceIterationDriver:
                         # an exhausted source, resume requeues it.
                         if shutdown_requested(shutdown_event):
                             interrupted_by_shutdown = True
+                            processor.work_prevented.record()
                             break
 
                         # Restore operation_id for next iteration (generators execute on next())
