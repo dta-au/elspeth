@@ -194,9 +194,27 @@ async def test_a_recorder_broken_before_the_block_starts_never_fails_a_passing_b
     clock.broken = True
 
     async with timeline.capture():
-        await asyncio.sleep(0.03)  # timer callbacks fire against the broken clock
+        await asyncio.sleep(0.03)  # start() could not read the clock, so the lag timer was never armed
 
     assert timeline.labels() == []
+
+
+@pytest.mark.asyncio
+async def test_a_lag_timer_that_cannot_read_the_clock_stops_and_keeps_one_error() -> None:
+    """A failing tick must stop the timer: re-arming would add an error every 10 ms for as long as the block runs."""
+    clock = _BreakableClock()
+    timeline = Timeline(clock=clock)
+
+    async with timeline.loop_lag():
+        clock.broken = True
+        await asyncio.sleep(0.2)  # about 20 timer periods against the broken clock
+        clock.broken = False
+    failure = TimeoutError("budget missed")
+    timeline.attach_to(failure)
+
+    recorder_errors = [note for note in failure.__notes__ if "timeline recorder error" in note]
+    assert len(recorder_errors) == 1, recorder_errors
+    assert "event-loop lag sensor failed; later lag unrecorded" in timeline.labels()
 
 
 @pytest.mark.asyncio
