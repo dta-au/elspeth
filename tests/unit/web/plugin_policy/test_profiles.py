@@ -37,6 +37,7 @@ from elspeth.web.plugin_policy.profiles import (
     ProfileUnavailableReason,
     RuntimeWebPluginConfig,
 )
+from elspeth.web.provider_config_policy import web_llm_retry_budget_policy_error
 
 
 def _settings(**overrides: object) -> WebSettings:
@@ -2013,6 +2014,65 @@ def test_profile_lowering_splits_executable_and_audit_safe_options() -> None:
         "response_field": "summary",
     }
     assert "OPENROUTER_API_KEY" not in repr(lowered)
+
+
+def test_profile_pool_size_avoids_sequential_retry_budget_only_for_pooled_nodes() -> None:
+    runtime = RuntimeWebPluginConfig.from_settings(
+        _settings(
+            llm_profiles={
+                "tutorial": {
+                    "provider": "openrouter",
+                    "model": "openai/gpt-5-mini",
+                    "credential_scope": "server",
+                    "credential_ref": "OPENROUTER_API_KEY",
+                    "pool_size": 3,
+                }
+            },
+            default_llm_profile="tutorial",
+        )
+    )
+    policy = compile_web_plugin_policy(registry=_isolated_manager_with_llm_source(), settings=runtime)
+    registry = OperatorProfileRegistry(policy=policy, settings=runtime)
+    safe_options: dict[str, object] = {"queries": []}
+
+    pooled = registry.lower_options(PluginId("transform", "llm"), alias="tutorial", safe_options=safe_options)
+    assert pooled.executable_options["pool_size"] == 3
+    assert "max_capacity_retry_seconds" not in pooled.executable_options
+    assert web_llm_retry_budget_policy_error(pooled.executable_options) is None
+
+    ordered = registry.lower_options(
+        PluginId("transform", "llm"), alias="tutorial", safe_options={**safe_options, "query_input_mode": "ordered"}
+    )
+    assert "pool_size" not in ordered.executable_options
+    assert ordered.executable_options["max_capacity_retry_seconds"] == 30
+    assert web_llm_retry_budget_policy_error(ordered.executable_options) is None
+
+    with pytest.raises(ValueError, match="private_profile_option"):
+        registry.lower_options(PluginId("transform", "llm"), alias="tutorial", safe_options={"pool_size": 2})
+
+
+def test_explicit_sequential_profile_pool_size_gets_web_retry_budget() -> None:
+    runtime = RuntimeWebPluginConfig.from_settings(
+        _settings(
+            llm_profiles={
+                "tutorial": {
+                    "provider": "openrouter",
+                    "model": "openai/gpt-5-mini",
+                    "credential_scope": "server",
+                    "credential_ref": "OPENROUTER_API_KEY",
+                    "pool_size": 1,
+                }
+            },
+            default_llm_profile="tutorial",
+        )
+    )
+    policy = compile_web_plugin_policy(registry=_isolated_manager_with_llm_source(), settings=runtime)
+    registry = OperatorProfileRegistry(policy=policy, settings=runtime)
+    lowered = registry.lower_options(PluginId("transform", "llm"), alias="tutorial", safe_options={"queries": []})
+
+    assert lowered.executable_options["pool_size"] == 1
+    assert lowered.executable_options["max_capacity_retry_seconds"] == 30
+    assert web_llm_retry_budget_policy_error(lowered.executable_options) is None
 
 
 def test_llm_source_uses_internal_profile_resolver_without_public_discovery() -> None:

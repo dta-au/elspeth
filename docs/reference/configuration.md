@@ -234,6 +234,12 @@ the server store; a user-scoped profile resolves only through that principal's
 store. Web-authored pipeline state stores the opaque profile alias, not the
 provider, model, endpoint, or credential binding.
 
+An operator may set `pool_size` to an integer of at least 1 in an `llm_profiles`
+entry. It bounds concurrent provider calls within each node using that profile;
+omitting it leaves the node's sequential default. The profile setting does not
+apply to `query_input_mode: ordered` nodes, which always run sequentially.
+Authors and the Composer cannot set `pool_size` on a profile-bound node.
+
 For profiled LLM sources and transforms, `temperature` belongs to the
 operator's LLM profile. An omitted profile setting adds no temperature option;
 an explicit number from `0.0` to `2.0` is forwarded, and explicit `null` omits

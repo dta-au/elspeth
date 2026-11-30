@@ -400,7 +400,8 @@ contract independently. This option does not produce an unavailable assessment.
 `query_input_mode: upstream` is the default: every query reads the original row.
 `query_input_mode: ordered` runs list-form named queries in their authored order,
 with effective `pool_size: 1`. A profile-bound Composer node omits `pool_size`;
-profile lowering and the runtime default supply sequential execution.
+profile lowering ignores any profile pool size for ordered mode, and the
+runtime default supplies sequential execution.
 Its `input_fields` may bind an exact generated name from an earlier successful,
 validated query. Before authoring each binding, obtain the selected plugin's
 exact configuration and generated structured/raw/usage/model output names from

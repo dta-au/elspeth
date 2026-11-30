@@ -50,6 +50,7 @@ import yaml
 from pydantic import ValidationError
 
 from elspeth.config_loading import load_settings_from_config_dict, load_settings_from_yaml_string
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.core.config import (
     ElspethSettings,
     _lower_llm_component,
@@ -106,6 +107,20 @@ def _config(
 
 
 class TestLLMProfileCatalogParsing:
+    def test_pool_size_is_optional_and_bounded(self) -> None:
+        omitted = LLMProfileSettings(**_GATEWAY_PROFILE)
+        assert omitted.pool_size is None
+        assert "pool_size" not in dict(RuntimeLLMProfile.from_settings("gw-primary", omitted).provider_options)
+
+        for pool_size in (1, 3):
+            profile = LLMProfileSettings(**{**_GATEWAY_PROFILE, "pool_size": pool_size})
+            assert profile.pool_size == pool_size
+            assert dict(RuntimeLLMProfile.from_settings("gw-primary", profile).provider_options)["pool_size"] == pool_size
+
+        for pool_size in (0, -1, True, "3"):
+            with pytest.raises(ValidationError):
+                LLMProfileSettings(**{**_GATEWAY_PROFILE, "pool_size": pool_size})
+
     def test_empty_catalog_is_the_default(self) -> None:
         settings = ElspethSettings(
             sources={"primary": {"plugin": "csv", "on_success": "output"}},
@@ -179,6 +194,18 @@ class TestLLMProfileCatalogParsing:
 
 
 class TestBatchProfileNodeLowering:
+    def test_profile_pool_size_is_injected_except_for_ordered_nodes(self) -> None:
+        profile = LLMProfileSettings(**{**_GATEWAY_PROFILE, "pool_size": 3})
+        upstream, _ = _lower_llm_profile_node_options("gw-primary", profile, {"profile": "gw-primary", "queries": []})
+        ordered, _ = _lower_llm_profile_node_options(
+            "gw-primary", profile, {"profile": "gw-primary", "query_input_mode": "ordered", "queries": []}
+        )
+        assert upstream["pool_size"] == 3
+        assert "pool_size" not in ordered
+
+        with pytest.raises(ValueError, match="private_profile_option"):
+            _lower_llm_profile_node_options("gw-primary", profile, {"profile": "gw-primary", "pool_size": 2})
+
     def test_lowering_rejects_malformed_raw_config_shapes(self) -> None:
         """``_lower_llm_profile_nodes`` is the YAML trust boundary for the catalog.
 
@@ -439,6 +466,17 @@ class TestWebBatchLoweringEquality:
         assert dict(web_lowered.audit_safe_options) == batch_audit_safe
         # The secret is a REFERENCE at this stage on both sides, never a value.
         assert batch_executable["api_key"] == {"secret_ref": "LLM_GATEWAY_BEARER_TOKEN", "secret_scope": "server"}
+
+    def test_pooled_profile_multi_query_lowers_identically(self) -> None:
+        profile_settings = LLMProfileSettings(**{**_GATEWAY_PROFILE, "pool_size": 3})
+        profile = RuntimeLLMProfile.from_settings("gw-primary", profile_settings)
+        safe_options = {**self._SAFE_OPTIONS, "queries": []}
+        web = _LLMProfileResolver((("gw-primary", profile),), preferred_alias=None).lower_options("gw-primary", safe_options)
+        batch, batch_audit = _lower_llm_profile_node_options("gw-primary", profile_settings, {"profile": "gw-primary", **safe_options})
+
+        assert deep_thaw(web.executable_options) == deep_thaw(batch)
+        assert batch["pool_size"] == 3
+        assert deep_thaw(web.audit_safe_options) == deep_thaw(batch_audit)
 
     def test_materialized_batch_api_key_matches_the_shared_secret_reference(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """After each surface's OWN (pre-existing, unchanged) credential

@@ -129,6 +129,7 @@ class LLMProfileSettings(BaseModel):
     timeout_seconds: float = Field(default=60.0, gt=0, le=300, repr=False)
     max_tokens: int | None = Field(default=None, gt=0, le=131072, repr=False)
     temperature: float | None = Field(default=None, ge=0.0, le=2.0, strict=True, allow_inf_nan=False, repr=False)
+    pool_size: int | None = Field(default=None, ge=1, strict=True, repr=False)
 
     @model_validator(mode="after")
     def _validate_provider_binding(self) -> LLMProfileSettings:
@@ -225,6 +226,7 @@ class RuntimeLLMProfile:
                 *provider_fields[settings.provider],
                 ("max_tokens", settings.max_tokens),
                 ("pricing_model", settings.pricing_model),
+                ("pool_size", settings.pool_size),
             )
             if value is not None
         )
@@ -280,6 +282,10 @@ def lower_llm_profile_options(
     if profile.provider != "azure":
         executable["model"] = profile.model
     executable.update(profile.provider_options)
+    # Ordered queries consume earlier query results, so they always run
+    # sequentially even when the operator profile enables pooling elsewhere.
+    if safe_options.get("query_input_mode") == "ordered":
+        executable.pop("pool_size", None)
     if profile.credential_ref is not None:
         assert profile.credential_scope is not None
         executable["api_key"] = {

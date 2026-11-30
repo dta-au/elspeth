@@ -607,7 +607,7 @@ class _LLMProfileResolver:
         if (
             "queries" in executable
             and executable["queries"] is not None
-            and "pool_size" not in executable
+            and executable.get("pool_size", 1) == 1
             and "max_capacity_retry_seconds" not in executable
         ):
             from elspeth.web.provider_config_policy import WEB_LLM_SEQUENTIAL_MULTI_QUERY_MAX_RETRY_SECONDS
