@@ -22,6 +22,7 @@ from pydantic import SecretBytes
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.engine import Connection
 
+import elspeth.web.app as web_app
 import elspeth.web.readiness as readiness
 from elspeth.web.app import create_app
 from elspeth.web.config import WebSettings
@@ -88,19 +89,54 @@ def _get_ready(client: TestClient, app: FastAPI) -> Any:
     return client.get("/api/ready")
 
 
+def _raise_ready_path_deadlines(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Move every fixed deadline between GET /api/ready and a schema reflection out of play.
+
+    Outermost first, keeping their nesting: the route's own compute timeout,
+    the whole-report timeout, then the per-probe deadline. A CPU-starved
+    runner can take a first reflection past any one of them, and each turns
+    the response into a 503, which makes a reflection count a timing result.
+    The deadlines themselves are covered in test_readiness.py and test_app.py.
+    """
+    monkeypatch.setattr(web_app, "_READINESS_ROUTE_COMPUTE_TIMEOUT_SECONDS", 180.0)
+    monkeypatch.setattr(readiness, "READINESS_REQUEST_TIMEOUT_SECONDS", 120.0)
+    monkeypatch.setattr(readiness, "PROBE_DEADLINE_SECONDS", 60.0)
+
+
 class TestRouteReusesShapeVerdict:
     @pytest.fixture(autouse=True)
     def _deadlines_out_of_play(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # These tests count schema reflections through the real route. A
-        # CPU-starved runner can take a first reflection past the 2 s probe
-        # deadline, which would turn a reflection count into a timing result.
-        # The deadlines themselves are covered in test_readiness.py.
-        monkeypatch.setattr(readiness, "PROBE_DEADLINE_SECONDS", 60.0)
-        monkeypatch.setattr(readiness, "READINESS_REQUEST_TIMEOUT_SECONDS", 120.0)
+        # These tests count schema reflections through the real route.
+        _raise_ready_path_deadlines(monkeypatch)
 
-    def test_probes_within_the_interval_do_not_reflect_again(self, tmp_path: Path, spies: dict[str, _ProbeSpy]) -> None:
+    def test_slow_first_reflection_still_counts_as_ready(
+        self, tmp_path: Path, spies: dict[str, _ProbeSpy], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Model a starved runner at a small scale: every deadline in the path
+        # starts far shorter than the first reflection, then the class helper
+        # runs. Any deadline it leaves in play fires and the route answers 503.
+        monkeypatch.setattr(web_app, "_READINESS_ROUTE_COMPUTE_TIMEOUT_SECONDS", 0.2)
+        monkeypatch.setattr(readiness, "READINESS_REQUEST_TIMEOUT_SECONDS", 0.2)
+        monkeypatch.setattr(readiness, "PROBE_DEADLINE_SECONDS", 0.2)
+        _raise_ready_path_deadlines(monkeypatch)
         app = create_app(_settings(tmp_path))
         client = TestClient(app)
+        # The slow work itself: the first session reflection outlasts every
+        # shortened deadline three times over.
+        spies["session"].before_call = lambda call: time.sleep(0.6) if call == 1 else None
+
+        response = _get_ready(client, app)
+
+        assert response.status_code == 200, response.json()
+        assert _counts(spies) == {"session": 1, "landscape": 1}
+
+    def test_probes_within_the_interval_do_not_reflect_again(
+        self, tmp_path: Path, spies: dict[str, _ProbeSpy], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app = create_app(_settings(tmp_path))
+        client = TestClient(app)
+        # One instant, so a slow runner cannot carry the requests past the refresh interval.
+        monkeypatch.setattr(app.state.readiness_probe_runner.schema_verdicts, "_now", lambda: 1000.0)
 
         responses = [_get_ready(client, app) for _ in range(4)]
 
