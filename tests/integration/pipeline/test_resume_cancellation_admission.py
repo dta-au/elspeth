@@ -194,8 +194,13 @@ def test_source_row_emitted_as_shutdown_arrives_is_left_undecided_not_failed(
             conn.execute(select(node_states_table.c.state_id).where(node_states_table.c.error_json.like("%shutdown_requested%"))).all()
             == []
         )
-        # Only the first row was evaluated by any node, the gate included.
-        assert len(conn.execute(select(node_states_table.c.token_id).distinct()).all()) == 1
+        # The second row holds its source state alone: no gate or transform evaluated it.
+        visited: dict[str, set[str]] = {}
+        for token_id, node_id in conn.execute(select(node_states_table.c.token_id, node_states_table.c.node_id)):
+            visited.setdefault(token_id, set()).add(node_id)
+        first_row, second_row = sorted(visited.values(), key=len, reverse=True)
+        assert len(second_row) == 1
+        assert second_row < first_row
         undecided = conn.execute(
             select(token_work_items_table.c.status, token_work_items_table.c.row_payload_json).where(
                 token_work_items_table.c.status != TokenWorkStatus.TERMINAL.value
