@@ -4,7 +4,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.14+](https://img.shields.io/badge/python-3.14+-blue.svg)](https://www.python.org/downloads/)
-![Status: 0.8.19](https://img.shields.io/badge/status-0.8.19-green.svg)
+![Status: 0.8.20](https://img.shields.io/badge/status-0.8.20-green.svg)
 
 ELSPETH builds, validates, runs, and audits data and LLM workflows whose
 outputs need to be reviewed and explained. You can author a pipeline in
@@ -89,23 +89,24 @@ ELSPETH supports audit export and optional signing. The
 [export settings and limits](docs/reference/configuration.md#export-settings)
 describe what is exported and how to configure it.
 
-## What changed in 0.8.19
+## What changed in 0.8.20
 
-0.8.19 settles stuck web runs with a reason and fixes prompt-guard,
-audit-record, collector and recovery paths. See the [release notes](CHANGELOG.md)
-for the specific behaviour and upgrade actions.
+0.8.20 removes the per-row input cost estimate on LLM nodes and fixes web
+run recovery and coalesce paths. The `/validate` response no
+longer carries `known_costs`. See the [release notes](CHANGELOG.md) for the
+specific behaviour and upgrade actions.
 
-Session epoch 79 and Landscape epoch 51 are unchanged from 0.8.18; this release
-adds no schema-epoch cutover, and existing 0.8.18 session and Landscape stores
+Session epoch 79 and Landscape epoch 51 are unchanged from 0.8.19; this release
+adds no schema-epoch cutover, and existing 0.8.19 session and Landscape stores
 open unchanged. Resuming a run across a release is not supported: finish or
 abandon interrupted runs before upgrading. After this upgrade every interrupted
 web run is refused, and so is a CLI run with an LLM step, a config gate, a
-coalesce, a queue or a row union. Upgrading from 0.8.17 or earlier means
-applying the 0.8.18 and 0.8.17 upgrade notes first; the upgrading section below
+coalesce, a queue or a row union. Upgrading from 0.8.18 or earlier means
+applying the 0.8.19 and 0.8.18 upgrade notes first; the upgrading section below
 lists what each earlier release requires. There is no backwards compatibility
 before 1.0; 1.0 will carry full backwards compatibility.
 This release authorizes no in-place migration, reset or downgrade. Package
-metadata is 0.8.19; the package version alone does not establish qualification
+metadata is 0.8.20; the package version alone does not establish qualification
 or image publication. Automatic image publication from main is held; verify
 the release tag and image digest before installing a published image.
 
@@ -118,6 +119,21 @@ carry each release's full upgrade notes, and the
 no backwards compatibility before 1.0; 1.0 will carry full backwards
 compatibility. None of these releases authorizes an in-place migration,
 reset or downgrade.
+
+### 0.8.19
+
+0.8.19 changed no schema epoch; 0.8.18 session and Landscape stores open
+unchanged. Finish or abandon interrupted runs before upgrading: every
+interrupted web run is refused on resume, and so is a CLI run with an LLM
+step, a config gate, a coalesce, a queue or a row union. Upgrading from
+0.8.17 or earlier means applying the 0.8.18 and 0.8.17 upgrade notes first.
+
+- A run that web server recovery settles ends `cancelled` with cancellation
+  source `reconciler` and `settlement: stopped_by_system`; anything that reads
+  `cancelled` as a user's decision should check `cancellation_source` or
+  `settlement`.
+- Prompt-guard audit records are version 3, and a custom `PromptGuardClient`
+  subclass must implement `plan_calls`, `inspect_call` and `request_context`.
 
 ### 0.8.18
 
