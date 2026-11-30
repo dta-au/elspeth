@@ -849,6 +849,7 @@ class SourceIterationDriver:
                             except StopIteration:
                                 if source_shutdown_requested():
                                     interrupted_by_shutdown = True
+                                    processor.work_prevented.record()
                                 source_exhausted = not interrupted_by_shutdown
                                 break
 
