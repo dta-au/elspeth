@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import threading
+from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -35,7 +36,7 @@ from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.config import CheckpointSettings
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
-from elspeth.core.landscape.schema import runs_table, token_work_items_table
+from elspeth.core.landscape.schema import runs_table, token_outcomes_table, token_work_items_table
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.coalesce_executor import CoalesceExecutor, CoalesceOutcome
 from elspeth.engine.orchestrator import Orchestrator
@@ -182,13 +183,15 @@ _SHAPES = {
 }
 
 
-def _build(tmp_path: Path, shape: str) -> dict[str, Any]:
+def _build(tmp_path: Path, shape: str, settings_edit: Callable[[str], str] = str) -> dict[str, Any]:
     tmp_path.mkdir(parents=True, exist_ok=True)
     input_path = tmp_path / "docs.jsonl"
     input_path.write_text(json.dumps({"id": 1, "value": 10}) + "\n")
     out_path = tmp_path / "out.jsonl"
     merged_path = tmp_path / "merged.jsonl"
-    settings = load_settings_from_yaml_string(_SHAPES[shape].format(input_path=input_path, out_path=out_path, merged_path=merged_path))
+    settings = load_settings_from_yaml_string(
+        settings_edit(_SHAPES[shape]).format(input_path=input_path, out_path=out_path, merged_path=merged_path)
+    )
     with passthrough_batch_plugins():
         bundle = instantiate_plugins_from_config(settings, preflight_mode=True, sink_effect_purpose=SinkEffectExecutionPurpose.FRESH)
     sinks = execution_sinks_for_runtime(settings, bundle.sinks)
@@ -347,3 +350,56 @@ def test_timeout_fired_merge_reaches_the_coalesce_sink(tmp_path: Path, monkeypat
     assert [row for row in out if "inner_a1" in row or "inner_a2" in row] == []
     assert len(merged) == 1
     assert len(set(merged[0]) & {"inner_a1", "inner_a2"}) == 1
+
+
+def _outcomes(env: dict[str, Any]) -> list[tuple[Any, ...]]:
+    with env["db"].connection() as conn:
+        rows = conn.execute(select(token_outcomes_table.c.outcome, token_outcomes_table.c.path, token_outcomes_table.c.context_json)).all()
+    reasons = []
+    for outcome, path, context_json in rows:
+        context = json.loads(context_json) if context_json else {}
+        reasons.append((outcome, path, context.get("failure_reason") or context.get("reason")))
+    return sorted(reasons, key=repr)
+
+
+def test_branch_arriving_after_its_group_failed_is_decided_the_same_after_a_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A require_all group fails closed when its first branch is lost. The other branch then arrives at a
+    group that has already failed; a resume between the two must decide that branch as an uncut run does."""
+    original_process = ValueTransform.process
+
+    def lose_first_then(second: str) -> Any:
+        calls: list[str] = []
+
+        def process(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+            result = original_process(self, row, ctx)
+            marker = result.row["marker"] if result.row is not None else None
+            if marker not in {"a1", "a2"}:
+                return result
+            calls.append(marker)
+            if len(calls) == 1:
+                return TransformResult.error({"reason": "deliberate_failure"}, retryable=False)
+            if second == "fault" and len(calls) == 2:
+                raise _SecondBranchFault("fault in the second inner branch")
+            return result
+
+        return process
+
+    def build(root: Path) -> dict[str, Any]:
+        return _build(root, "flat", settings_edit=lambda text: text.replace("policy: best_effort", "policy: require_all"))
+
+    control_env = build(tmp_path / "control")
+    with monkeypatch.context() as patcher:
+        patcher.setattr(ValueTransform, "process", lose_first_then("arrive"))
+        control = _run(control_env).to_dict()
+
+    env = build(tmp_path / "cut")
+    with monkeypatch.context() as patcher:
+        patcher.setattr(ValueTransform, "process", lose_first_then("fault"))
+        with pytest.raises(_SecondBranchFault):
+            _run(env)
+    resumed = _resume(env).to_dict()
+
+    control.pop("run_id")
+    resumed.pop("run_id")
+    assert _outcomes(env) == _outcomes(control_env)
+    assert resumed == control
