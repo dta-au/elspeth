@@ -45,7 +45,7 @@ import type {
   AdminGeneratedPassword,
   AdminUserSummary,
   UserProfile,
-  SessionValidationResponse,
+  ValidationResult,
   SystemStatus,
   MessageWithStateResponse,
 } from "@/types/index";
@@ -1395,7 +1395,7 @@ export async function getPluginSchema(
 export async function validatePipeline(
   sessionId: string,
   stateId?: string,
-): Promise<SessionValidationResponse> {
+): Promise<ValidationResult> {
   const params = new URLSearchParams();
   if (stateId) {
     params.set("state_id", stateId);
@@ -1407,7 +1407,7 @@ export async function validatePipeline(
       headers: authHeaders("application/json"),
       signal,
     });
-    const result = await parseResponse<SessionValidationResponse>(response);
+    const result = await parseResponse<ValidationResult>(response);
     return { result, status: response.status };
   });
   if (typeof result !== "object" || result === null || !isValidationReadiness(result.readiness)) {

@@ -162,7 +162,6 @@ from elspeth.web.execution.errors import (
     CompletionGateIntegrityError,
     ExecutionApprovalRequired,
     ExecutionReadinessError,
-    KnownCostsRouteInvariantError,
     MalformedBlobRefError,
     PathAllowlistViolationError,
     PipelineValidationError,
@@ -193,7 +192,6 @@ from elspeth.web.execution.schemas import (
     CancelledData,
     CompletedData,
     FailedData,
-    KnownCostsReport,
     ProgressData,
     RunAccounting,
     RunEvent,
@@ -1894,14 +1892,13 @@ class ExecutionServiceImpl:
         session_id: UUID | None,
         session_operation_context: SessionOperationContext,
         blob_reads: BlobReadLog | None = None,
-        known_costs_sink: list[KnownCostsReport] | None = None,
     ) -> ValidationResult:
         """Run the canonical 23 checks and bounded source proof in one worker.
 
         ``blob_reads`` is supplied only by the advisory validate_state memo.
         """
         from elspeth.web.composer.tools.generation import compute_proof_diagnostics
-        from elspeth.web.execution.validation import validate_pipeline, validate_pipeline_with_known_costs
+        from elspeth.web.execution.validation import validate_pipeline
 
         def _blob_get_metadata(blob_id: UUID) -> BlobRecord | None:
             if self._blob_service is None:
@@ -1944,40 +1941,20 @@ class ExecutionServiceImpl:
                 raise BlobNotFoundError(str(blob_id))
             return record, content
 
-        # Two typed calls, not one call through a union: the base entry point
-        # returns only the verdict, and only the route-only sink asks for the
-        # separate display-only report.
-        if known_costs_sink is None:
-            result = validate_pipeline(
-                state,
-                self._settings,
-                self._yaml_generator,
-                secret_service=self._secret_service,
-                secret_wiring_policy=self._secret_wiring_policy,
-                user_id=user_id,
-                blob_get_metadata=_observed_blob_metadata,
-                blob_get_content=_blob_get_content,
-                session_id=str(session_id) if session_id is not None else None,
-                plugin_snapshot=plugin_snapshot,
-                profile_registry=self._operator_profile_registry,
-                catalog=self._catalog,
-            )
-        else:
-            result, known_costs = validate_pipeline_with_known_costs(
-                state,
-                self._settings,
-                self._yaml_generator,
-                secret_service=self._secret_service,
-                secret_wiring_policy=self._secret_wiring_policy,
-                user_id=user_id,
-                blob_get_metadata=_observed_blob_metadata,
-                blob_get_content=_blob_get_content,
-                session_id=str(session_id) if session_id is not None else None,
-                plugin_snapshot=plugin_snapshot,
-                profile_registry=self._operator_profile_registry,
-                catalog=self._catalog,
-            )
-            known_costs_sink.append(known_costs)
+        result = validate_pipeline(
+            state,
+            self._settings,
+            self._yaml_generator,
+            secret_service=self._secret_service,
+            secret_wiring_policy=self._secret_wiring_policy,
+            user_id=user_id,
+            blob_get_metadata=_observed_blob_metadata,
+            blob_get_content=_blob_get_content,
+            session_id=str(session_id) if session_id is not None else None,
+            plugin_snapshot=plugin_snapshot,
+            profile_registry=self._operator_profile_registry,
+            catalog=self._catalog,
+        )
         if not result.is_valid:
             return result
 
@@ -4013,38 +3990,6 @@ class ExecutionServiceImpl:
                 blob_reads_current=_blob_reads_current,
             )
         return merge_completion_gates(result, completion_gates, state)
-
-    async def validate_state_with_known_costs(
-        self,
-        state: CompositionState,
-        *,
-        session_operation_context: SessionOperationContext,
-        user_id: str | None = None,
-        session_id: UUID | None = None,
-        completion_gates: CompletionGateFacts | None = None,
-    ) -> tuple[ValidationResult, KnownCostsReport]:
-        """Route-only validation; bypass the shared advisory result memo.
-
-        The memo stores only the base result. Recomputing here ties plugin facts
-        to this exact state and leaves all other validate_state callers alone.
-        """
-        plugin_snapshot = self._plugin_snapshot_for_user(user_id, operation="validation")
-        reports: list[KnownCostsReport] = []
-
-        def _preflight() -> ValidationResult:
-            return self._authoritative_state_preflight_sync(
-                state,
-                plugin_snapshot=plugin_snapshot,
-                user_id=user_id,
-                session_id=session_id,
-                session_operation_context=session_operation_context,
-                known_costs_sink=reports,
-            )
-
-        result = await run_sync_in_worker(_preflight)
-        if len(reports) != 1:
-            raise KnownCostsRouteInvariantError(report_count=len(reports))
-        return merge_completion_gates(result, completion_gates, state), reports[0]
 
     async def _blob_reads_still_current(
         self,
