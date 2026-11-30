@@ -1062,7 +1062,7 @@ class SourceIterationDriver:
                     idle_pump.stop()
 
         return LoopResult(
-            interrupted=interrupted_by_shutdown or work_was_prevented(processor.work_prevented),
+            interrupted=interrupted_by_shutdown or (work_was_prevented(processor.work_prevented) and source_exhausted is None),
             start_time=start_time,
             phase_start=phase_start,
             last_progress_time=last_progress_time,
