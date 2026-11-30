@@ -29,20 +29,23 @@ _PIPELINE = _BODY.replace("EXPANSION", _EXPANSION).replace("DESTINATION", "out")
 _ROWS = [{"id": 1, "items": [1, 2, 3]}]
 
 
-def _stop_once_status_is_derived(
-    monkeypatch: pytest.MonkeyPatch, module: Any, name: str, original: Callable[..., Any], event: threading.Event
-) -> list[RunStatus]:
-    """Request the stop at the moment the terminal status has been derived from the audit."""
-    derived: list[RunStatus] = []
+def _stop_as_the_success_ceremony_begins(
+    monkeypatch: pytest.MonkeyPatch, module: Any, original: Callable[..., None], event: threading.Event
+) -> list[str]:
+    """Request the stop at the settled-groups check that opens the success ceremony.
 
-    def derive_then_stop(*args: Any, **kwargs: Any) -> Any:
-        status, counters = original(*args, **kwargs)
-        derived.append(status)
+    That check runs once per run, after the last row is decided and written
+    and before the terminal status is derived and stamped.
+    """
+    calls: list[str] = []
+
+    def check_then_stop(*args: Any, **kwargs: Any) -> None:
+        original(*args, **kwargs)
+        calls.append("settled")
         event.set()
-        return status, counters
 
-    monkeypatch.setattr(module, name, derive_then_stop)
-    return derived
+    monkeypatch.setattr(module, "assert_bound_groups_settled_from_audit", check_then_stop)
+    return calls
 
 
 def _recorded_status(env: dict[str, Any]) -> str:
@@ -53,9 +56,7 @@ def _recorded_status(env: dict[str, Any]) -> str:
 def test_stop_after_all_work_on_a_fresh_run_stamps_the_derived_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env = build_pipeline(tmp_path, _PIPELINE, _ROWS)
     event = threading.Event()
-    derived = _stop_once_status_is_derived(
-        monkeypatch, run_lifecycle, "derive_terminal_status_from_audit", run_lifecycle.derive_terminal_status_from_audit, event
-    )
+    calls = _stop_as_the_success_ceremony_begins(monkeypatch, run_lifecycle, run_lifecycle.assert_bound_groups_settled_from_audit, event)
     catalog_sha256, catalog_source = env["catalog"]
 
     result = env["orchestrator"].run(
@@ -69,7 +70,7 @@ def test_stop_after_all_work_on_a_fresh_run_stamps_the_derived_status(tmp_path: 
     )
 
     assert event.is_set()
-    assert derived == [RunStatus.COMPLETED]
+    assert calls == ["settled"]
     assert result.status is RunStatus.COMPLETED
     assert _recorded_status(env) == RunStatus.COMPLETED.value
 
@@ -96,13 +97,7 @@ def test_stop_after_all_work_on_a_resume_stamps_the_derived_status(tmp_path: Pat
         run_id = conn.execute(select(runs_table.c.run_id)).scalar_one()
     recovery = RecoveryManager(env["db"], env["checkpoints"])
     event = threading.Event()
-    derived = _stop_once_status_is_derived(
-        monkeypatch,
-        resume_module,
-        "derive_resume_terminal_status_from_audit",
-        resume_module.derive_resume_terminal_status_from_audit,
-        event,
-    )
+    calls = _stop_as_the_success_ceremony_begins(monkeypatch, resume_module, resume_module.assert_bound_groups_settled_from_audit, event)
 
     result = env["orchestrator"].resume(
         resume_point=recovery.get_resume_point(run_id, env["graph"]),
@@ -114,6 +109,6 @@ def test_stop_after_all_work_on_a_resume_stamps_the_derived_status(tmp_path: Pat
     )
 
     assert event.is_set()
-    assert derived == [RunStatus.COMPLETED]
+    assert calls == ["settled"]
     assert result.status is RunStatus.COMPLETED
     assert _recorded_status(env) == RunStatus.COMPLETED.value
