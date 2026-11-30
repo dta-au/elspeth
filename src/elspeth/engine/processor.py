@@ -2473,7 +2473,7 @@ class RowProcessor:
         # is handed back undecided; once a gate or transform has run in this
         # traversal the row fails as cancelled after partial work.
         allow_unstarted_shutdown = claim_progress is ClaimProgress.UNSTARTED
-        earlier_operation_ran = claim_progress is ClaimProgress.STARTED
+        earlier_operation_ran = claim_progress is not ClaimProgress.UNSTARTED
         if allow_unstarted_shutdown and shutdown_requested(ctx.shutdown_event):
             raise UnstartedWorkInterrupted
         if self._retry_manager is None:
