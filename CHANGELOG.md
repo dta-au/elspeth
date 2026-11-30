@@ -65,6 +65,9 @@ entry does not establish qualification, a published tag or an image.
 
 - An operator LLM profile can set `pool_size` to bound concurrent provider
   calls for each profile-bound LLM transform; ordered queries remain sequential.
+  Concurrency applies to the queries within one row. On the web, a pooled
+  multi-query transform keeps the one-hour capacity-retry budget instead of
+  the 30-second bound for sequential ones.
 - Web server recovery honours a user's cancel. When recovery resumes a web
   run that is pending or running and already carries a cancel, the run ends
   cancelled by the user instead of being held for recovery. This includes a

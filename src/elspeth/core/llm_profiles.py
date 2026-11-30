@@ -283,12 +283,13 @@ def lower_llm_profile_options(
     if profile.provider != "azure":
         executable["model"] = profile.model
     executable.update(profile.provider_options)
-    mode = safe_options.get("query_input_mode")
+    mode = safe_options["query_input_mode"] if "query_input_mode" in safe_options else None
     # Source configs have no pool_size. Ordered transforms consume earlier
     # query results, so they also run sequentially.
     if component_kind == "source" or mode == "ordered":
-        executable.pop("pool_size", None)
-    elif isinstance(pool_size := executable.get("pool_size", 1), int) and pool_size > 1 and mode not in (None, "upstream"):
+        if "pool_size" in executable:
+            del executable["pool_size"]
+    elif "pool_size" in executable and executable["pool_size"] != 1 and mode not in (None, "upstream"):
         # CLI environment expansion follows this pass. Refuse an unresolved
         # mode rather than allowing it to become ordered with a retained pool.
         raise ValueError("profile pool_size above 1 requires a literal query_input_mode of upstream or ordered")
