@@ -634,10 +634,8 @@ def test_a_loss_that_contradicts_the_group_records_refuses_the_resume(
     with env["db"].engine.begin() as conn:
         loss = conn.execute(select(group_losses_table)).mappings().one()
         assert loss["adopted_epoch"] is not None
-        if damage == "loss-names-no-recorded-group":
-            conn.execute(update(group_losses_table).values(group_id="no-such-group"))
-        else:
-            conn.execute(insert(group_losses_table).values({**loss, "loss_id": "loss_planted", "member_key": "no-such-member"}))
+        planted = {"group_id": "no-such-group"} if damage == "loss-names-no-recorded-group" else {"member_key": "no-such-member"}
+        conn.execute(insert(group_losses_table).values({**loss, "loss_id": "loss_planted", **planted}))
 
     with pytest.raises(AuditIntegrityError, match="group"):
         _groups_awaiting_verdict(env)
