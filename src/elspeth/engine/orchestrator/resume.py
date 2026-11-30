@@ -287,7 +287,7 @@ def run_resume_processing_loop(
             counters=counters,
         )
 
-    if processor.has_scheduled_work():
+    if not shutdown_requested(shutdown_event) and processor.has_scheduled_work():
         # Under a stop the drain starts no claim: it hands decided rows that
         # await a sink back to this pass and records any work it leaves
         # waiting. Tokens already queued for a sink in this pass (freshly
