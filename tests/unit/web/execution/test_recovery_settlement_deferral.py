@@ -16,7 +16,7 @@ from elspeth.web.coordination.contracts import FenceLossReason, SessionOperation
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.execution import recovery as recovery_module
 from elspeth.web.execution.recovery import RecoveryObservation, RunRecoveryCoordinator
-from elspeth.web.execution.service import EngineRecoveryRefusalResult, ExecutionServiceImpl
+from elspeth.web.execution.service import ExecutionServiceImpl, WorkerRecoveryRefusalResult
 from elspeth.web.execution.settlement import BUILD_CHANGED_IMPLEMENTATION, ENGINE_CANNOT_CONTINUE, MID_READ, RecoverySettlement
 from elspeth.web.sessions.protocol import RunRecord, SessionOperationAuthority
 from elspeth.web.sessions.service import SessionServiceImpl
@@ -174,11 +174,11 @@ async def test_engine_refusal_never_settles_a_terminal_session_run(monkeypatch: 
     monkeypatch.setattr(recovery_module, "observe_run", observe)
 
     # A non-drift cause: the control declines after observing, without settling.
-    settled = await ExecutionServiceImpl._settle_engine_recovery_refusal(
+    settled = await ExecutionServiceImpl._settle_worker_recovery_refusal(
         execution, run.id, Mock(spec=SessionOperationLease), ResumeRefusalCause.CHECKPOINT_MISSING
     )
 
-    assert settled is EngineRecoveryRefusalResult.DECLINED
+    assert settled is WorkerRecoveryRefusalResult.DECLINED
     assert observe.called is observed
     execution._materialize_durable_cancellation.assert_not_called()
 
@@ -238,13 +238,48 @@ async def test_engine_drift_refusal_settles_an_active_run(monkeypatch: pytest.Mo
     monkeypatch.setattr(RunRecoveryCoordinator, "_settle_recovery", settle)
     lease = Mock(spec=SessionOperationLease)
 
-    settled = await ExecutionServiceImpl._settle_engine_recovery_refusal(
+    settled = await ExecutionServiceImpl._settle_worker_recovery_refusal(
         execution, run.id, lease, ResumeRefusalCause.PLUGIN_IMPLEMENTATION_CHANGED
     )
 
-    assert settled is EngineRecoveryRefusalResult.SETTLED
+    assert settled is WorkerRecoveryRefusalResult.SETTLED
     settle.assert_awaited_once()
     assert settle.await_args.args == (run, observation, lease, ENGINE_CANNOT_CONTINUE)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sources_complete", [True, False], ids=["sources-complete", "mid-read"])
+async def test_a_refusal_without_an_engine_cause_on_a_running_run_keeps_recovery_required(
+    monkeypatch: pytest.MonkeyPatch, sources_complete: bool
+) -> None:
+    """A precheck, envelope or late refusal on a run still running selects no settlement.
+
+    Even a mid-read run (which an engine refusal would settle as interrupted
+    mid-read) is left to the caller's recovery-required handling.
+    """
+    from elspeth.web.config import WebSettings
+
+    run = Mock(spec=RunRecord)
+    run.id = uuid4()
+    run.status = "running"
+    run.cancel_requested_at = None
+    sessions = Mock(spec=SessionServiceImpl)
+    sessions.get_run = AsyncMock(spec=SessionServiceImpl.get_run, return_value=run)
+    execution = Mock(spec=ExecutionServiceImpl)
+    execution._session_service = sessions
+    execution._blob_service = Mock(spec=BlobServiceImpl)
+    execution._settings = Mock(spec=WebSettings)
+    execution._settings.get_landscape_url.return_value = "sqlite://"
+    execution._settings.landscape_passphrase = None
+    observation = RecoveryObservation(RunStatus.RUNNING, False, None, sources_complete=sources_complete)
+    monkeypatch.setattr(recovery_module, "observe_run", Mock(spec=recovery_module.observe_run, return_value=observation))
+    settle = AsyncMock(spec=RunRecoveryCoordinator._settle_recovery)
+    monkeypatch.setattr(RunRecoveryCoordinator, "_settle_recovery", settle)
+
+    settled = await ExecutionServiceImpl._settle_worker_recovery_refusal(execution, run.id, Mock(spec=SessionOperationLease), None)
+
+    assert settled is WorkerRecoveryRefusalResult.DECLINED
+    settle.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -256,12 +291,17 @@ async def test_engine_drift_refusal_settles_an_active_run(monkeypatch: pytest.Mo
         pytest.param(False, False, False, id="interrupted-by-another"),
     ],
 )
+@pytest.mark.parametrize(
+    "cause", [ResumeRefusalCause.PLUGIN_IMPLEMENTATION_CHANGED, None], ids=["engine-refusal", "precheck-or-envelope-refusal"]
+)
 async def test_engine_refusal_on_an_interrupted_run_settles_only_its_owners_interruption(
-    monkeypatch: pytest.MonkeyPatch, by_owner: bool, sources_complete: bool, settles: bool
+    monkeypatch: pytest.MonkeyPatch, by_owner: bool, sources_complete: bool, settles: bool, cause: ResumeRefusalCause | None
 ) -> None:
     """The main route's rule: an interrupted run settles only when its owner interrupted it mid-read.
 
-    Other interruptions defer to the main route's own outcome.
+    Other interruptions defer to the main route's own outcome. A refusal with
+    no engine cause (a precheck, envelope or late refusal) takes the same
+    decision.
     """
     from elspeth.web.config import WebSettings
 
@@ -285,11 +325,9 @@ async def test_engine_refusal_on_an_interrupted_run_settles_only_its_owners_inte
     monkeypatch.setattr(RunRecoveryCoordinator, "_settle_recovery", settle)
     lease = Mock(spec=SessionOperationLease)
 
-    settled = await ExecutionServiceImpl._settle_engine_recovery_refusal(
-        execution, run.id, lease, ResumeRefusalCause.PLUGIN_IMPLEMENTATION_CHANGED
-    )
+    settled = await ExecutionServiceImpl._settle_worker_recovery_refusal(execution, run.id, lease, cause)
 
-    assert settled is (EngineRecoveryRefusalResult.SETTLED if settles else EngineRecoveryRefusalResult.DEFER_TO_RECOVERY)
+    assert settled is (WorkerRecoveryRefusalResult.SETTLED if settles else WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY)
     if settles:
         owner_check.assert_called_once()
         assert owner_check.call_args.args[1] == str(run.id)
