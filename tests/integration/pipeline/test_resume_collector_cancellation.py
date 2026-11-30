@@ -365,7 +365,10 @@ def test_loss_only_public_resume_finishes_collector_verdict_without_active_sched
 def test_stop_at_the_last_end_of_input_intake_leaves_an_empty_group_for_the_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The end-of-input flush emits a scope with no members. Its verdict is written by the pass's last
     intake; a stop arriving as that intake starts leaves the verdict owed, so the run is interrupted and
-    the resume writes it."""
+    the resume writes it.
+
+    Multi-worker shape, simulated by withholding the in-claim close: with one worker the leader
+    closes an empty group inside the opener's claim, so no real one-worker run leaves it for intake."""
     docs = [{"id": 1, "items": []}]
 
     def emit_empty(self: JSONExplode, row: PipelineRow, ctx: PluginContext) -> TransformResult:

@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from elspeth.contracts.plugin_context import PluginContext
     from elspeth.contracts.scheduler import GroupLossSpec
     from elspeth.contracts.types import CoalesceName, NodeID
-    from elspeth.engine.admission import WorkPrevented
+    from elspeth.engine.admission import OwedWork, WorkPrevented
     from elspeth.engine.executors.collector import CollectorExecutor
     from elspeth.engine.row_union_executor import RowUnionExecutor
     from elspeth.engine.work_items import WorkItem
@@ -166,6 +166,10 @@ class BarrierIntakePort(RunIdentityPort, Protocol):
 
     def count_unquiesced_scheduler_work(self) -> int:
         """Count scheduler work that could still deposit barrier arrivals."""
+        ...
+
+    def owed_barrier_work(self) -> OwedWork:
+        """Count everything the run still owes, from durable state."""
         ...
 
     def summarize_unquiesced_scheduler_work(self) -> tuple[str, ...]:

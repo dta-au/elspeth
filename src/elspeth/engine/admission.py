@@ -48,6 +48,32 @@ class WorkPrevented:
         return self._recorded
 
 
+@dataclass(frozen=True, slots=True)
+class OwedWork:
+    """Everything a run still owes at one instant, counted from durable state.
+
+    One stock with five kinds. A row-less kind (a group loss no closer has
+    answered, a group with no members awaiting its verdict) is owed work just
+    as a waiting row is, so every stop-time decision reads all five together.
+    """
+
+    unquiesced_rows: int
+    blocked_holds: int
+    buffered_aggregation_rows: int
+    unsettled_group_losses: int
+    pending_empty_groups: int
+
+    @property
+    def any(self) -> bool:
+        return (
+            self.unquiesced_rows > 0
+            or self.blocked_holds > 0
+            or self.buffered_aggregation_rows > 0
+            or self.unsettled_group_losses > 0
+            or self.pending_empty_groups > 0
+        )
+
+
 def work_was_prevented(record: object) -> bool:
     """Read the run's work-prevented record for an end-of-run decision.
 

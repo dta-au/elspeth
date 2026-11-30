@@ -471,20 +471,15 @@ def drain_late_work_to_sinks(
     return True
 
 
-def _record_cut_end_of_input_pass(config: PipelineConfig, processor: EndOfInputBarrierProcessorPort) -> None:
-    """Record that a stop cut the end-of-input pass while it still had work.
+def _record_cut_end_of_input_pass(processor: EndOfInputBarrierProcessorPort) -> None:
+    """Record that a stop cut the end-of-input pass while the run still owed work.
 
-    Work remains when the journal holds claimable or buffered rows, or an
-    aggregation buffer is not empty. A pipeline with a collector counts as
-    having work whenever the pass is cut: a group with no members is found
-    only by running the pass to its end.
+    The run's own durable state decides: waiting rows, barrier holds,
+    aggregation buffers, group losses no closer has answered, and groups with
+    no members awaiting a verdict. A pipeline that merely has a collector owes
+    nothing by that fact alone.
     """
-    if (
-        processor.count_unquiesced_scheduler_work() > 0
-        or processor.has_blocked_barrier_work()
-        or processor.collector_executor is not None
-        or any(processor.get_aggregation_buffer_count(NodeID(node_id)) > 0 for node_id in config.aggregation_settings)
-    ):
+    if processor.owed_barrier_work().any:
         processor.work_prevented.record()
 
 
@@ -523,7 +518,7 @@ def run_end_of_input_barrier_flush(
     if not config.aggregation_settings and coalesce_executor is None and row_union_executor is None and collector_executor is None:
         return
     if shutdown_requested(ctx.shutdown_event):
-        _record_cut_end_of_input_pass(config, processor)
+        _record_cut_end_of_input_pass(processor)
         return
 
     unquiesced = processor.count_unquiesced_scheduler_work()
@@ -539,7 +534,7 @@ def run_end_of_input_barrier_flush(
     flush_iteration_bound = config.escalation_fixpoint_bound
     for _ in range(flush_iteration_bound):
         if shutdown_requested(ctx.shutdown_event):
-            _record_cut_end_of_input_pass(config, processor)
+            _record_cut_end_of_input_pass(processor)
             return
         # §E.2 intake: adopt anything deposited by the final drains (and, on
         # the takeover path, inherited intake-pending rows), release late
@@ -548,7 +543,7 @@ def run_end_of_input_barrier_flush(
         intake_results = processor.run_barrier_intake(ctx)
         accumulate_row_outcomes(intake_results, counters, pending_tokens)
         if shutdown_requested(ctx.shutdown_event):
-            _record_cut_end_of_input_pass(config, processor)
+            _record_cut_end_of_input_pass(processor)
             return
 
         if config.aggregation_settings:
@@ -560,7 +555,7 @@ def run_end_of_input_barrier_flush(
             )
             counters.accumulate_flush_result(flush_result)
             if shutdown_requested(ctx.shutdown_event):
-                _record_cut_end_of_input_pass(config, processor)
+                _record_cut_end_of_input_pass(processor)
                 return
 
             # TERMINAL GUARANTEE: After end-of-source flush, all aggregation
@@ -585,7 +580,7 @@ def run_end_of_input_barrier_flush(
                 pending_tokens=pending_tokens,
             )
             if shutdown_requested(ctx.shutdown_event):
-                _record_cut_end_of_input_pass(config, processor)
+                _record_cut_end_of_input_pass(processor)
                 return
 
         if row_union_executor is not None:
@@ -596,7 +591,7 @@ def run_end_of_input_barrier_flush(
                 counters=counters,
             )
             if shutdown_requested(ctx.shutdown_event):
-                _record_cut_end_of_input_pass(config, processor)
+                _record_cut_end_of_input_pass(processor)
                 return
 
         # No collector flush arm, by design (spec §5): a collector closes on

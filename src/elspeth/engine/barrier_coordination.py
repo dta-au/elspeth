@@ -234,6 +234,10 @@ class BarrierIntakePassOutcome:
     """All dispositions produced by one §E.2 intake pass, in intake order."""
 
     dispositions: tuple[BarrierIntakeDisposition, ...]
+    # Whether a cooperative stop was in force when the pass ended. A cut pass
+    # may have left steps unrun; its caller records prevented work when the
+    # run still owes any.
+    cut: bool
 
     @property
     def results(self) -> list[RowResult]:
@@ -444,15 +448,18 @@ class BarrierIntakeCoordinator:
         results/child_items reproduces the pre-extraction append ordering.
         """
         dispositions: list[BarrierIntakeDisposition] = []
-        if shutdown_requested(ctx.shutdown_event):
-            return self._finish_intake_pass(dispositions)
+        # A processor with no barrier executor (every follower) has no intake
+        # work, so a stop cannot cut its pass.
         if (
             not self._aggregation_settings
             and self._coalesce_executor is None
             and self._row_union_executor is None
             and self._collector_executor is None
         ):
-            return self._finish_intake_pass(dispositions)
+            self._stage_pending_escalations()
+            return BarrierIntakePassOutcome(dispositions=(), cut=False)
+        if shutdown_requested(ctx.shutdown_event):
+            return self._finish_intake_pass(dispositions, ctx)
 
         # Close a batch whose fire is owed before adopting another arrival:
         # the next arrival belongs to the following batch. Configuration
@@ -463,7 +470,7 @@ class BarrierIntakeCoordinator:
                 if owed_node_id not in self._aggregation_fire_owed:
                     continue
                 if shutdown_requested(ctx.shutdown_event):
-                    return self._finish_intake_pass(dispositions)
+                    return self._finish_intake_pass(dispositions, ctx)
                 ready_disposition = self._fire_ready_aggregation(owed_node_id, ctx)
                 if ready_disposition is not None:
                     dispositions.append(ready_disposition)
@@ -480,7 +487,7 @@ class BarrierIntakeCoordinator:
             collector_names = {str(name) for name in self._collector_node_ids}
             for row in pending_rows:
                 if shutdown_requested(ctx.shutdown_event):
-                    return self._finish_intake_pass(dispositions)
+                    return self._finish_intake_pass(dispositions, ctx)
                 if row.barrier_key in aggregation_keys:
                     disposition = self._adopt_aggregation_row(row, ctx)
                 elif row.barrier_key in coalesce_keys:
@@ -504,23 +511,50 @@ class BarrierIntakeCoordinator:
                     dispositions.append(disposition)
 
         if shutdown_requested(ctx.shutdown_event):
-            return self._finish_intake_pass(dispositions)
+            return self._finish_intake_pass(dispositions, ctx)
         dispositions.extend(self._replay_group_losses(ctx))
         if shutdown_requested(ctx.shutdown_event):
-            return self._finish_intake_pass(dispositions)
+            return self._finish_intake_pass(dispositions, ctx)
         dispositions.extend(self._flush_restored_collector_groups(ctx))
         if shutdown_requested(ctx.shutdown_event):
-            return self._finish_intake_pass(dispositions)
+            return self._finish_intake_pass(dispositions, ctx)
         self._close_pending_empty_collector_groups(ctx)
-        return self._finish_intake_pass(dispositions)
+        return self._finish_intake_pass(dispositions, ctx)
 
-    def _finish_intake_pass(self, dispositions: Sequence[BarrierIntakeDisposition]) -> BarrierIntakePassOutcome:
+    def _finish_intake_pass(self, dispositions: Sequence[BarrierIntakeDisposition], ctx: PluginContext) -> BarrierIntakePassOutcome:
         # spec §6.3 (Task 8) — escalation runs AFTER durable-loss replay, in
         # the SAME intake step: a note staged into the ledger THIS pass is
         # picked up by the NEXT pass's replay above (one-pass-per-drain-cycle
         # latency, spec-accepted).
         self._stage_pending_escalations()
-        return BarrierIntakePassOutcome(dispositions=tuple(dispositions))
+        return BarrierIntakePassOutcome(dispositions=tuple(dispositions), cut=shutdown_requested(ctx.shutdown_event))
+
+    def count_owed_group_work(self) -> tuple[int, int]:
+        """``(unsettled group losses, pending empty groups)`` from durable state.
+
+        A loss is unsettled while no leader has adopted it, or while its
+        collector group has no verdict. A pending empty group is a
+        ``require_all`` collector group with no members and no verdict.
+        """
+        unsettled = len(self._scheduler.list_unadopted_group_losses(run_id=self._run_id))
+        pending_empty = 0
+        if self._collector_executor is not None:
+            if not isinstance(self._barrier_restore_reads, BarrierRestoreReadModel):
+                raise OrchestrationInvariantError("Collector owed-work accounting requires the barrier restore read model")
+            unsettled += len(
+                self._barrier_restore_reads.collector_groups_awaiting_verdict(
+                    run_id=self._run_id,
+                    closers=self._group_bindings.collector_closers(),
+                )
+            )
+            if self._require_all_collector_openers:
+                pending_empty = len(
+                    self._barrier_restore_reads.pending_empty_expansion_groups(
+                        run_id=self._run_id,
+                        opener_node_ids=tuple(self._require_all_collector_openers),
+                    )
+                )
+        return unsettled, pending_empty
 
     def _close_pending_empty_collector_groups(self, ctx: PluginContext) -> None:
         """Leader-close zero-member groups minted by followers or interrupted openers.

@@ -276,7 +276,7 @@ def test_rm13_barrier_intake_adopts_the_exact_pending_listing_in_order() -> None
     coordinator._adopt_aggregation_row = _adopt
     coordinator._replay_branch_losses = lambda: []
 
-    assert coordinator.run_intake_pass(context) == BarrierIntakePassOutcome(dispositions=())
+    assert coordinator.run_intake_pass(context) == BarrierIntakePassOutcome(dispositions=(), cut=False)
     assert scheduler.calls == [RUN_ID]
     assert adopted == rows
 

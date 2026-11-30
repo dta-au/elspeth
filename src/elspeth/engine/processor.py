@@ -175,7 +175,7 @@ from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.core.landscape.scheduler_repository import (
     TokenSchedulerRepository,
 )
-from elspeth.engine.admission import WorkAdmissionRefused, WorkPrevented, shutdown_requested
+from elspeth.engine.admission import OwedWork, WorkAdmissionRefused, WorkPrevented, shutdown_requested
 from elspeth.engine.clock import DEFAULT_CLOCK
 from elspeth.engine.executors import (
     AggregationExecutor,
@@ -5262,7 +5262,24 @@ class RowProcessor:
         contract for the drain loop and the orchestrator's EOF loop.
         """
         outcome = self._barrier_intake.run_intake_pass(ctx)
+        # The one place a cut intake pass is reported: whichever step the stop
+        # skipped, the run's durable state says whether anything is still owed.
+        if outcome.cut and self.owed_barrier_work().any:
+            self._work_prevented.record()
         return outcome.results, outcome.child_items
+
+    def owed_barrier_work(self) -> OwedWork:
+        """Everything this run still owes, read from durable state and barrier memory."""
+        unsettled_group_losses, pending_empty_groups = self._barrier_intake.count_owed_group_work()
+        return OwedWork(
+            unquiesced_rows=self._scheduler.count_unquiesced_work(run_id=self._run_id),
+            blocked_holds=len(self._scheduler.list_blocked_barrier_items(run_id=self._run_id)),
+            buffered_aggregation_rows=sum(
+                self._aggregation_executor.get_buffer_count(NodeID(node_id)) for node_id in self._aggregation_settings
+            ),
+            unsettled_group_losses=unsettled_group_losses,
+            pending_empty_groups=pending_empty_groups,
+        )
 
     def run_barrier_intake(self, ctx: PluginContext) -> list[RowResult]:
         """Public §E.2 intake entry for the orchestrator's EOF loop (§D step 3).

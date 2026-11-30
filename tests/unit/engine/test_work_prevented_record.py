@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import threading
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 
 from elspeth.contracts.errors import OrchestrationInvariantError
-from elspeth.engine.admission import WorkPrevented, work_was_prevented
+from elspeth.engine.admission import OwedWork, WorkPrevented, work_was_prevented
 from elspeth.engine.orchestrator.leader_drain import _record_cut_end_of_input_pass, drain_late_work_to_sinks
 from elspeth.engine.orchestrator.types import ExecutionCounters
 from tests.unit.engine.test_scheduler_drain_characterization import (
@@ -147,40 +146,40 @@ def test_a_stand_in_record_is_refused_rather_than_read_as_an_interruption() -> N
 
 
 class _CutPassProcessor:
-    """The processor surface a cut end-of-input pass reads, with each kind of remaining work settable."""
+    """The processor surface a cut end-of-input pass reads, with each kind of owed work settable."""
 
-    def __init__(self, *, unquiesced: int = 0, blocked: bool = False, collector: object | None = None, buffered: int = 0) -> None:
+    def __init__(self, *, collector: object | None = None, **owed: int) -> None:
         self.work_prevented = WorkPrevented()
         self.collector_executor = collector
-        self._unquiesced = unquiesced
-        self._blocked = blocked
-        self._buffered = buffered
+        self._owed = OwedWork(
+            unquiesced_rows=owed.get("unquiesced_rows", 0),
+            blocked_holds=owed.get("blocked_holds", 0),
+            buffered_aggregation_rows=owed.get("buffered_aggregation_rows", 0),
+            unsettled_group_losses=owed.get("unsettled_group_losses", 0),
+            pending_empty_groups=owed.get("pending_empty_groups", 0),
+        )
 
-    def count_unquiesced_scheduler_work(self) -> int:
-        return self._unquiesced
-
-    def has_blocked_barrier_work(self) -> bool:
-        return self._blocked
-
-    def get_aggregation_buffer_count(self, node_id: str) -> int:
-        return self._buffered
+    def owed_barrier_work(self) -> OwedWork:
+        return self._owed
 
 
 @pytest.mark.parametrize(
     ("remaining", "expected"),
     [
         ({}, False),
-        ({"unquiesced": 1}, True),
-        ({"blocked": True}, True),
-        ({"buffered": 2}, True),
-        ({"collector": object()}, True),
+        ({"unquiesced_rows": 1}, True),
+        ({"blocked_holds": 1}, True),
+        ({"buffered_aggregation_rows": 2}, True),
+        ({"unsettled_group_losses": 1}, True),
+        ({"pending_empty_groups": 1}, True),
+        # A collector in the pipeline is not owed work by itself.
+        ({"collector": object()}, False),
     ],
-    ids=["nothing-left", "claimable-rows", "blocked-holds", "buffered-rows", "collector-present"],
+    ids=["nothing-left", "claimable-rows", "blocked-holds", "buffered-rows", "group-loss", "empty-group", "collector-present"],
 )
 def test_a_cut_end_of_input_pass_is_recorded_only_when_it_still_had_work(remaining: dict[str, Any], expected: bool) -> None:
     processor = _CutPassProcessor(**remaining)
-    config = SimpleNamespace(aggregation_settings={"agg-node": object()})
 
-    _record_cut_end_of_input_pass(config, processor)
+    _record_cut_end_of_input_pass(processor)
 
     assert work_was_prevented(processor.work_prevented) is expected
