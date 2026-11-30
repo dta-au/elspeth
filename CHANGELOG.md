@@ -66,6 +66,8 @@ entry does not establish qualification, a published tag or an image.
 
 ### Fixed
 
+- An operator LLM profile can set `pool_size` to bound concurrent provider
+  calls for each profile-bound LLM transform; ordered queries remain sequential.
 - Web server recovery honours a user's cancel. When recovery resumes a web
   run that is pending or running and already carries a cancel, the run ends
   cancelled by the user instead of being held for recovery. This includes a

@@ -452,7 +452,7 @@ def load_settings(
     _reject_sensitive_plugin_env_placeholders_before_expansion(raw_config)
     _reject_web_scrape_auth_literal(raw_config)
 
-    # Lower `llm` transform nodes that select an operator profile alias into
+    # Lower `llm` source and transform nodes that select an operator profile alias into
     # their private executable provider config, mirroring the web
     # plugin-policy lowering seam (see _lower_llm_profile_nodes docstring).
     raw_config = _lower_llm_profile_nodes(raw_config, materialize=True)
