@@ -224,11 +224,13 @@ run as well as SQLite: PostgreSQL reflects a one-element `IN` as `=`.
     writes no `LLM` row when anything other than a client error escapes
     after the HTTP row exists: a failure while recording the `LLM` row, a
     fence refusal, cancellation or shutdown
-    (`gateway.py:693-695`, `providers/openrouter.py:510`). The roll-up
-    therefore counts a transport row that no `LLM` row points at as a
-    billable `UNKNOWN` / `FAILED_CALL_BILLING_UNKNOWN` call.
-  - A paired transport row stays out of "k of n billable calls", so no call
-    is counted twice.
+    (`gateway.py:693-695`, `providers/openrouter.py:510`).
+  - When the `LLM` row is refused by a fence, its refusal record carries the
+    same `transport_call_id` (section 6), so the pair still exists.
+  - A transport row is **paired** when an `LLM` row or a refusal record
+    points at it. The roll-up counts an unpaired transport row as a billable
+    `UNKNOWN` / `FAILED_CALL_BILLING_UNKNOWN` call. A paired one stays out of
+    "k of n billable calls", so no call is counted twice.
 - **Sink effects.** The sink-effect lifecycle writes its own call rows
   (section 2). Each sink's effect adapter declares a fixed verdict per effect
   kind, carried on the attempt request, and the lifecycle writes it. A
@@ -267,10 +269,11 @@ in `contracts/`; the composer type is left alone.
   `CLIENT_LIBRARY`. The code says the library stores a calculated cost there
   (`core/llm_pricing.py:256-259`).
 - `litellm.cost_per_token` becomes `COMPUTED` with source `PRICE_TABLE`.
-- `not_available` becomes `UNKNOWN`, with a reason. Today
-  `calculate_missing_provider_cost` (`core/llm_pricing.py:631-770`) returns
-  the same `not_available` tag from about fifteen exits, so the build changes
-  its return to carry a reason per exit:
+- `not_available` becomes `UNKNOWN`, with a reason. Today the pricing code
+  (`calculate_missing_provider_cost` at `core/llm_pricing.py:631` and the
+  functions around it, `:286-312` and `:748-770`) returns the same
+  `not_available` tag from about fifteen exits, so the build changes the
+  return to carry a reason per exit:
 
 | exit (READ, `core/llm_pricing.py`) | reason |
 |---|---|
@@ -390,12 +393,17 @@ the refusal records below.
   n billable calls priced", and the unknown reasons.
 - **Retries count.** The money was spent, so every attempt is in the total.
   Failed LLM calls already carry a cost (`contracts/call_data.py:284-286`).
-  Two sub-figures are shown, defined so they do not overlap:
-  - "of which retries": node states retried within one process run (the
-    attempt above the run segment's resume offset), plus batches that retry
-    an earlier batch (`retry_of_batch_id`);
-  - "of which re-driven after a resume": node states whose attempt is the
-    first one after a resume offset.
+  Two sub-figures are shown, defined so they do not overlap. Both come from
+  stored columns: `attempt` is the resume offset plus the retry index within
+  one generation (`engine/executors/transform.py:911-913`,
+  `engine/processor.py:2420`), and a re-driven state carries
+  `resume_checkpoint_id` (`schema.py:1618`; null in the first run). Group the
+  states of one token at one node by `resume_checkpoint_id`:
+  - "of which re-driven after a resume": the lowest-attempt state of each
+    group whose `resume_checkpoint_id` is set;
+  - "of which retries": every other state above its group's lowest attempt,
+    plus batches that retry an earlier batch (`retry_of_batch_id`,
+    `schema.py:2573`).
 - **Fork, expand and coalesce.** Children share the source row's `row_id`, so
   all branches sum to that row. A per-token view underneath shows the branch
   for anyone who wants it.
@@ -436,9 +444,12 @@ the refusal records below.
   `engine/orchestrator/resume.py:1300`, `engine/orchestrator/leader_drain.py:168`).
   An LLM source lands here.
 - **Calls refused after dispatch.** A fence-refused call has no `calls` row.
-  Its refusal record carries its `billing` (section 5), and the run summary
-  shows these calls in their own bucket: "N calls refused after dispatch",
-  with their known amount and coverage. They are never silently absent.
+  Its refusal record carries its `billing` (section 5) and, for a logical
+  `LLM` call, its `transport_call_id`. The run summary shows these calls in
+  their own bucket: "N calls refused after dispatch", with their known amount
+  and coverage. They are never silently absent. A refused call whose verdict
+  is `NOT_BILLABLE` (a refused transport row, for example) is not a billable
+  call, exactly as for a recorded one.
 - **Run total.** Summed from calls and refusal records, never from rows. The
   identity to test is: row-owned + shared + overhead + refused after dispatch
   = run total.
@@ -446,7 +457,8 @@ the refusal records below.
   - Node level, for example: "money known for 3 of 12 spending nodes; usage
     only for 6; nothing reported for 3".
   - Call level, for example: "412 of 430 billable calls priced". Billable
-    calls include unpaired transport rows and refused calls.
+    calls include unpaired transport rows and refused calls, but never a
+    `NOT_BILLABLE` verdict.
 
 ## 7. Honesty: what the record can and cannot know
 
@@ -479,7 +491,8 @@ system sees only part of the real cost, and the display must say so.
 - `calls`: the cost columns and `transport_call_id` in section 4.2, plus the
   consistency CHECKs.
 - `nodes`: one `cost_reporting` column (the declaration).
-- The fence-refusal record gains the `billing` fields.
+- The fence-refusal record gains the `billing` fields and
+  `transport_call_id`.
 - Exporter: new cost fields on call records and a `call_usage` record type.
 
 **Old stores.** This change rides the next schema step and follows the
