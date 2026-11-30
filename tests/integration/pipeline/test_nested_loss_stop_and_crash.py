@@ -35,7 +35,7 @@ from elspeth.core.config import CheckpointSettings
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
-from elspeth.core.landscape.schema import group_losses_table, token_work_items_table
+from elspeth.core.landscape.schema import group_losses_table, node_states_table, token_work_items_table
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator
 from elspeth.engine.orchestrator.preflight import (
@@ -375,6 +375,14 @@ def _escalated_losses(env: dict[str, Any]) -> list[int | None]:
         ]
 
 
+def _record(env: dict[str, Any], root: Path) -> tuple[Any, ...]:
+    """The run as a reader sees it, with the recorded cause of every group failure."""
+    with env["db"].connection() as conn:
+        errors = [json.loads(text) for (text,) in conn.execute(select(node_states_table.c.error_json)).all() if text]
+    causes = Counter(str(error["failure_reason"]) for error in errors if isinstance(error, dict) and "failure_reason" in error)
+    return (*_signature(env, root), tuple(sorted(causes.items())))
+
+
 def _leased_claims(env: dict[str, Any]) -> int:
     with env["db"].connection() as conn:
         return len(conn.execute(select(token_work_items_table.c.work_item_id).where(token_work_items_table.c.status == "leased")).all())
@@ -467,7 +475,8 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
     counting = _FaultAtRead()
     _run(control_env, counting)
     reads = counting.reads
-    control = _signature(control_env, control_root)
+    control = _record(control_env, control_root)
+    assert control[-1], "the control must record why its groups failed"
     control_escalated = _escalated_losses(control_env)
 
     classes: Counter[str] = Counter()
@@ -496,7 +505,7 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
             continue
         if first_status not in {"failed", "interrupted"}:
             fresh = _build(root, shape, purpose=SinkEffectExecutionPurpose.RESUME)
-            seen = _signature(fresh, root)
+            seen = _record(fresh, root)
             classes["not-cut"] += 1
             if seen != control:
                 different.append((fault_at, f"status {first_status} after {raised}; saw {seen}; control {control}"))
@@ -507,7 +516,7 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
             if not _resume(fresh):
                 classes["source-unread"] += 1
                 continue
-            seen = _signature(fresh, root)
+            seen = _record(fresh, root)
         except Exception as exc:
             classes["resume-raised"] += 1
             different.append((fault_at, f"{first_status} after {raised}; the resume raised {type(exc).__name__}: {exc}"))
