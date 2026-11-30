@@ -28,7 +28,7 @@ from elspeth.engine.orchestrator.sink_flush import SinkFlushCoordinator
 from elspeth.engine.orchestrator.source_iteration import SourceIterationDriver
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.value_transform import ValueTransform
-from tests.integration.pipeline.test_barrier_hold_payload import build_pipeline, run_pipeline
+from tests.integration.pipeline.test_barrier_hold_payload import build_pipeline, resume_pipeline, run_pipeline
 from tests.integration.pipeline.test_resume_cancellation_backlog import _BODY, _EXPANSION, _BacklogFault
 
 _PIPELINE = _BODY.replace("EXPANSION", _EXPANSION).replace("DESTINATION", "out")
@@ -351,3 +351,49 @@ def test_stop_as_the_end_of_input_pass_begins_with_rows_buffered_ends_interrupte
 
     assert _blocked_rows(env) == 1
     assert _recorded_status(env) == RunStatus.INTERRUPTED.value
+
+
+@pytest.mark.parametrize("path", ["fresh", "resume"])
+def test_run_interrupted_by_a_stop_inside_its_last_transform_resumes_to_a_settled_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """The stop cuts the last row's transform and fails that row, so the run is interrupted with nothing
+    undecided; an ordinary resume of that run then settles it."""
+    env = build_pipeline(tmp_path, _PIPELINE, _ROWS)
+    event = threading.Event()
+    original = ValueTransform.process
+
+    def stop_inside_the_last_row(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+        if row["item"] == _ROWS[-1]["items"][-1]:
+            event.set()
+            raise InterruptedError("stop requested inside the transform")
+        return original(self, row, ctx)
+
+    if path == "resume":
+        _fail_first_run(env, monkeypatch)
+    with monkeypatch.context() as stop_patch:
+        stop_patch.setattr(ValueTransform, "process", stop_inside_the_last_row)
+        with pytest.raises(GracefulShutdownError):
+            if path == "fresh":
+                catalog_sha256, catalog_source = env["catalog"]
+                env["orchestrator"].run(
+                    env["config"],
+                    graph=env["graph"],
+                    settings=env["settings"],
+                    payload_store=env["payload_store"],
+                    openrouter_catalog_sha256=catalog_sha256,
+                    openrouter_catalog_source=catalog_source,
+                    shutdown_event=event,
+                )
+            else:
+                _resume_with(env, event)
+
+    assert _recorded_status(env) == RunStatus.INTERRUPTED.value
+    assert _undecided_claims(env) == []
+    written = env["output_path"].read_text()
+
+    result = resume_pipeline(env)
+
+    assert result.status is RunStatus.COMPLETED
+    assert _recorded_status(env) == RunStatus.COMPLETED.value
+    assert env["output_path"].read_text() == written
