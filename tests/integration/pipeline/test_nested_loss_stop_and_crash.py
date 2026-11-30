@@ -403,18 +403,26 @@ def _lost_branches_in(value: object) -> list[tuple[tuple[str, str], ...]]:
     return []
 
 
-def _record(env: dict[str, Any], root: Path) -> tuple[Any, ...]:
-    """The run as a reader sees it, with the lost branches each merge recorded.
+# Shapes whose enclosing coalesce needs every branch. A branch that arrives after such a
+# group failed is recorded with a different cause after a resume, which
+# ``test_branch_arriving_after_its_group_failed_is_decided_the_same_after_a_resume`` tracks,
+# so the recorded causes are not compared for these.
+_CAUSE_DIFFERS_AFTER_A_RESUME = frozenset({"coalesce-in-coalesce", "collector-in-coalesce", "coalesce-in-coalesce-losing-both"})
 
-    A merge that knew of a lost branch names it; one that did not know merges later and names
-    none. The cause recorded on a failed group is left out: a branch that arrives after its
-    group failed is recorded with a different cause after a resume, which
-    ``test_branch_arriving_after_its_group_failed_is_decided_the_same_after_a_resume`` tracks.
+
+def _record(env: dict[str, Any], root: Path, shape: str) -> tuple[Any, ...]:
+    """The run as a reader sees it, with the lost branches each merge recorded and why each group failed.
+
+    A merge that knew of a lost branch names it; one that did not know merges later and names none.
     """
     with env["db"].connection() as conn:
         contexts = [json.loads(text) for (text,) in conn.execute(select(node_states_table.c.context_after_json)).all() if text]
+        errors = [json.loads(text) for (text,) in conn.execute(select(node_states_table.c.error_json)).all() if text]
     lost = Counter(record for context in contexts for record in _lost_branches_in(context))
-    return (*_signature(env, root), tuple(sorted(lost.items())))
+    causes = Counter(str(error["failure_reason"]) for error in errors if isinstance(error, dict) and "failure_reason" in error)
+    if shape in _CAUSE_DIFFERS_AFTER_A_RESUME:
+        causes = Counter()
+    return (*_signature(env, root), tuple(sorted(lost.items())), tuple(sorted(causes.items())))
 
 
 def _leased_claims(env: dict[str, Any]) -> int:
@@ -509,8 +517,9 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
     counting = _FaultAtRead()
     _run(control_env, counting)
     reads = counting.reads
-    control = _record(control_env, control_root)
-    assert bool(control[-1]) == (shape in _MERGES_WHAT_IT_HAS), "a merge of what arrived must name the lost branch"
+    control = _record(control_env, control_root, shape)
+    assert bool(control[-2]) == (shape in _MERGES_WHAT_IT_HAS), "a merge of what arrived must name the lost branch"
+    assert bool(control[-1]) == (shape not in _CAUSE_DIFFERS_AFTER_A_RESUME)
     control_escalated = _escalated_losses(control_env)
 
     classes: Counter[str] = Counter()
@@ -539,7 +548,7 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
             continue
         if first_status not in {"failed", "interrupted"}:
             fresh = _build(root, shape, purpose=SinkEffectExecutionPurpose.RESUME)
-            seen = _record(fresh, root)
+            seen = _record(fresh, root, shape)
             classes["not-cut"] += 1
             if seen != control:
                 different.append((fault_at, f"status {first_status} after {raised}; saw {seen}; control {control}"))
@@ -550,7 +559,7 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
             if not _resume(fresh):
                 classes["source-unread"] += 1
                 continue
-            seen = _record(fresh, root)
+            seen = _record(fresh, root, shape)
         except Exception as exc:
             classes["resume-raised"] += 1
             different.append((fault_at, f"{first_status} after {raised}; the resume raised {type(exc).__name__}: {exc}"))
