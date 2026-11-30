@@ -43,13 +43,14 @@ projections — both surfaces call the single shared
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
 import yaml
 from pydantic import ValidationError
 
-from elspeth.config_loading import load_settings_from_config_dict, load_settings_from_yaml_string
+from elspeth.config_loading import load_settings, load_settings_from_config_dict, load_settings_from_yaml_string
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.core.config import (
     ElspethSettings,
@@ -194,6 +195,22 @@ class TestLLMProfileCatalogParsing:
 
 
 class TestBatchProfileNodeLowering:
+    def test_env_mode_cannot_keep_profile_pool(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("LLM_GATEWAY_BEARER_TOKEN", "sk-test-value")
+        monkeypatch.setenv("MODE", "ordered")
+        config_file = tmp_path / "settings.yaml"
+        config_file.write_text(
+            yaml.safe_dump(
+                _config(
+                    transforms=[_llm_node({"profile": "gw-primary", "query_input_mode": "${MODE}", "queries": []})],
+                    llm_profiles={"gw-primary": {**_GATEWAY_PROFILE, "pool_size": 5}},
+                )
+            )
+        )
+
+        with pytest.raises(ValueError, match=r"pool_size.*query_input_mode"):
+            load_settings(config_file)
+
     def test_profile_pool_size_is_injected_except_for_ordered_nodes(self) -> None:
         profile = LLMProfileSettings(**{**_GATEWAY_PROFILE, "pool_size": 3})
         upstream, _ = _lower_llm_profile_node_options("gw-primary", profile, {"profile": "gw-primary", "queries": []})
@@ -751,6 +768,16 @@ class TestBatchProfileSourceLowering:
         assert source.provider_config.model == "standard"
         assert resolved["sources"]["source"]["options"]["profile_alias"] == "gw-primary"
         assert "LLM_GATEWAY_BEARER_TOKEN" not in resolved["sources"]["source"]["options"]["profile_alias"]
+
+    @pytest.mark.parametrize("pool_size", [1, 5])
+    def test_pooled_profile_source_constructs_without_pool_option(self, monkeypatch: pytest.MonkeyPatch, pool_size: int) -> None:
+        monkeypatch.setenv("LLM_GATEWAY_BEARER_TOKEN", "sk-source-test")
+        config = self._source_config(profile={**_GATEWAY_PROFILE, "pool_size": pool_size})
+        settings = load_settings_from_config_dict(config, expand_env_vars=True)
+
+        options = dict(settings.sources["source"].options)
+        assert "pool_size" not in options
+        assert LLMSource(options).provider_config.provider == "gateway"
 
     def test_source_rejects_plain_forged_profile_alias(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("LLM_GATEWAY_BEARER_TOKEN", "sk-source-test")

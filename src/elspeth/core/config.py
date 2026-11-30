@@ -2581,6 +2581,8 @@ def _lower_llm_profile_node_options(
     alias: str,
     profile_settings: LLMProfileSettings,
     options: Mapping[str, object],
+    *,
+    component_kind: Literal["source", "transform"] = "transform",
 ) -> tuple[dict[str, object], dict[str, object]]:
     """Return ``(executable_options, audit_safe_options)`` for one ``llm``
     component's profile selection, BEFORE batch's credential-materialization
@@ -2599,6 +2601,7 @@ def _lower_llm_profile_node_options(
         alias,
         runtime_profile,
         safe_options,
+        component_kind=component_kind,
         private_fields=LLM_PROFILE_PRIVATE_FIELDS,
     )
 
@@ -2626,6 +2629,7 @@ def _lower_llm_component(
     location: str,
     profiles: dict[str, LLMProfileSettings],
     materialize: bool,
+    component_kind: Literal["source", "transform"] = "transform",
 ) -> None:
     if not isinstance(component, dict) or component.get("plugin") != "llm":
         return
@@ -2658,7 +2662,7 @@ def _lower_llm_component(
         )
     if not materialize:
         return
-    executable, _audit_safe = _lower_llm_profile_node_options(alias, profile_settings, options)
+    executable, _audit_safe = _lower_llm_profile_node_options(alias, profile_settings, options, component_kind=component_kind)
     if "api_key" in executable:
         # ``lower_llm_profile_options`` is the only writer of this key and
         # always writes the ``{"secret_ref", "secret_scope"}`` marker:
@@ -2781,12 +2785,16 @@ def _lower_llm_profile_nodes(raw_config: dict[str, Any], *, materialize: bool) -
     sources = raw_config.get("sources")
     if isinstance(sources, dict):
         for source_name, source in sources.items():
-            _lower_llm_component(source, location=f"sources[{source_name!r}]", profiles=profiles, materialize=materialize)
+            _lower_llm_component(
+                source, location=f"sources[{source_name!r}]", profiles=profiles, materialize=materialize, component_kind="source"
+            )
 
     transforms = raw_config.get("transforms")
     if isinstance(transforms, list):
         for index, node in enumerate(transforms):
-            _lower_llm_component(node, location=f"transforms[{index}]", profiles=profiles, materialize=materialize)
+            _lower_llm_component(
+                node, location=f"transforms[{index}]", profiles=profiles, materialize=materialize, component_kind="transform"
+            )
     return raw_config
 
 

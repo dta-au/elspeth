@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import FrozenInstanceError
 from typing import Any, cast
 
@@ -25,9 +26,10 @@ from elspeth.plugins.sources.llm import LLMSource
 from elspeth.plugins.transforms.aws.textract_document_analysis import AWSTextractDocumentAnalysis
 from elspeth.plugins.transforms.llm.providers.azure import AzureOpenAIConfig
 from elspeth.plugins.transforms.llm.providers.gateway import GatewayConfig
+from elspeth.plugins.transforms.llm.transform import LLMTransform
 from elspeth.web.catalog.schemas import PluginSchemaInfo
 from elspeth.web.catalog.service import CatalogServiceImpl
-from elspeth.web.config import WebSettings
+from elspeth.web.config import WebSettings, settings_from_env
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
 from elspeth.web.plugin_policy.models import PluginId
@@ -2049,6 +2051,87 @@ def test_profile_pool_size_avoids_sequential_retry_budget_only_for_pooled_nodes(
 
     with pytest.raises(ValueError, match="private_profile_option"):
         registry.lower_options(PluginId("transform", "llm"), alias="tutorial", safe_options={"pool_size": 2})
+
+
+def test_env_profile_pool_reaches_transform_and_ordered_stays_sequential(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ELSPETH_WEB__COMPOSER_CONTEXT_MAX_PROMPT_TOKENS", "200000")
+    monkeypatch.setenv(
+        "ELSPETH_WEB__LLM_PROFILES",
+        json.dumps(
+            {
+                "operator": {
+                    "provider": "bedrock",
+                    "model": "bedrock/anthropic.claude-3-haiku-20240307-v1:0",
+                    "region_name": "us-east-1",
+                    "pool_size": 5,
+                }
+            }
+        ),
+    )
+    settings = settings_from_env()
+    runtime = RuntimeWebPluginConfig.from_settings(settings)
+    policy = compile_web_plugin_policy(registry=_isolated_manager_with_llm_source(), settings=runtime)
+    registry = OperatorProfileRegistry(policy=policy, settings=runtime)
+    options: dict[str, object] = {
+        "queries": [{"name": "first", "input_fields": {"text": "text"}}],
+        "prompt_template": "Summarise {{ row.text }}.",
+        "schema": {"mode": "observed"},
+        "required_input_fields": [],
+    }
+
+    pooled = registry.lower_options(PluginId("transform", "llm"), alias="operator", safe_options=options)
+    assert LLMTransform(cast(dict[str, Any], deep_thaw(pooled.executable_options)))._pool_size == 5
+
+    ordered = registry.lower_options(
+        PluginId("transform", "llm"), alias="operator", safe_options={**options, "query_input_mode": "ordered"}
+    )
+    assert LLMTransform(cast(dict[str, Any], deep_thaw(ordered.executable_options)))._pool_size == 1
+
+
+@pytest.mark.parametrize("pool_size", [1, 5])
+def test_env_pooled_profile_source_constructs(monkeypatch: pytest.MonkeyPatch, pool_size: int) -> None:
+    monkeypatch.setenv("ELSPETH_WEB__COMPOSER_CONTEXT_MAX_PROMPT_TOKENS", "200000")
+    monkeypatch.setenv(
+        "ELSPETH_WEB__LLM_PROFILES",
+        json.dumps(
+            {
+                "operator": {
+                    "provider": "bedrock",
+                    "model": "bedrock/anthropic.claude-3-haiku-20240307-v1:0",
+                    "region_name": "us-east-1",
+                    "pool_size": pool_size,
+                }
+            }
+        ),
+    )
+    runtime = RuntimeWebPluginConfig.from_settings(settings_from_env())
+    policy = compile_web_plugin_policy(registry=_isolated_manager_with_llm_source(), settings=runtime)
+    registry = OperatorProfileRegistry(policy=policy, settings=runtime)
+
+    lowered = registry.lower_options(
+        PluginId("source", "llm"),
+        alias="operator",
+        safe_options={
+            "prompt_template": "Write one briefing.",
+            "response_field": "briefing",
+            "schema": {"mode": "observed"},
+            "on_validation_failure": "discard",
+        },
+    )
+    assert "pool_size" not in lowered.executable_options
+    assert LLMSource(cast(dict[str, Any], deep_thaw(lowered.executable_options))).provider_config.provider == "bedrock"
+    detached = registry.detach_validation_lowering(PluginId("source", "llm"), alias="operator")
+    detached_options = detached.lower_options(
+        alias="operator",
+        safe_options={
+            "prompt_template": "Write one briefing.",
+            "response_field": "briefing",
+            "schema": {"mode": "observed"},
+            "on_validation_failure": "discard",
+        },
+    ).executable_options
+    assert "pool_size" not in detached_options
+    assert LLMSource(cast(dict[str, Any], deep_thaw(detached_options))).provider_config.provider == "bedrock"
 
 
 def test_explicit_sequential_profile_pool_size_gets_web_retry_budget() -> None:

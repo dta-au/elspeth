@@ -249,6 +249,7 @@ def lower_llm_profile_options(
     profile: RuntimeLLMProfile,
     safe_options: Mapping[str, object],
     *,
+    component_kind: Literal["source", "transform"] = "transform",
     private_fields: frozenset[str] = LLM_PROFILE_PRIVATE_FIELDS,
 ) -> tuple[dict[str, object], dict[str, object]]:
     """Return ``(executable_options, audit_safe_options)`` for a resolved profile.
@@ -282,10 +283,15 @@ def lower_llm_profile_options(
     if profile.provider != "azure":
         executable["model"] = profile.model
     executable.update(profile.provider_options)
-    # Ordered queries consume earlier query results, so they always run
-    # sequentially even when the operator profile enables pooling elsewhere.
-    if safe_options.get("query_input_mode") == "ordered":
+    mode = safe_options.get("query_input_mode")
+    # Source configs have no pool_size. Ordered transforms consume earlier
+    # query results, so they also run sequentially.
+    if component_kind == "source" or mode == "ordered":
         executable.pop("pool_size", None)
+    elif isinstance(pool_size := executable.get("pool_size", 1), int) and pool_size > 1 and mode not in (None, "upstream"):
+        # CLI environment expansion follows this pass. Refuse an unresolved
+        # mode rather than allowing it to become ordered with a retained pool.
+        raise ValueError("profile pool_size above 1 requires a literal query_input_mode of upstream or ordered")
     if profile.credential_ref is not None:
         assert profile.credential_scope is not None
         executable["api_key"] = {
