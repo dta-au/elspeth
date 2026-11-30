@@ -21,7 +21,6 @@ from elspeth.contracts.composer_llm_audit import (
     PROVIDER_COST_SOURCE_RESPONSE_USAGE_COST,
     ComposerLLMProviderCostSource,
 )
-from elspeth.contracts.known_cost_pricing import KnownCostPricingIdentity
 from elspeth.contracts.token_usage import TokenUsage
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.core.canonical import stable_hash
@@ -30,15 +29,6 @@ from elspeth.core.litellm_policy import configure_litellm_pricing
 configure_litellm_pricing()
 
 _log = structlog.get_logger()
-
-
-class KnownInputPricingError(Exception):
-    """A catalogue entry LiteLLM resolved a pricing identity to could not be read or priced.
-
-    A deliberate refusal is never this error: a price that is not looked up,
-    because LiteLLM would contact the provider or sign in to it, is an
-    unpriced identity whose token counts are still shown.
-    """
 
 
 def resolution_signs_in(model: str, provider: str | None) -> bool:
@@ -62,7 +52,7 @@ For these, ``litellm.get_model_info`` can ask a server about the model:
 Lemonade's server for every model, Ollama's server for a model outside the
 catalogue, and the Hugging Face hub for a model's configuration. LiteLLM
 declares no such set, so it is named here. The offline gate in the
-known-row-cost tests drives every catalogue key and every LiteLLM provider
+post-call pricing tests drive every catalogue key and every LiteLLM provider
 with connections refused, so a LiteLLM upgrade that adds another such
 provider fails that gate.
 """
@@ -99,153 +89,6 @@ def _checked_provider(resolved_provider: object) -> str:
     if type(resolved_provider) is not str:
         raise TypeError(f"LiteLLM resolved a provider of type {type(resolved_provider).__name__}, not str")
     return resolved_provider
-
-
-def _litellm_model_name(model: str) -> str:
-    """The model name LiteLLM's provider resolution leaves, or ``model`` when it names no provider.
-
-    A model whose resolution would sign in is returned unchanged.
-    """
-    import litellm
-    from litellm.exceptions import BadRequestError
-
-    if resolution_signs_in(model, None):
-        return model
-    try:
-        resolved_model: str
-        resolved_model, _, _, _ = litellm.get_llm_provider(model=model)
-    except BadRequestError:
-        return model
-    return resolved_model
-
-
-def resolve_known_cost_identity(*, model: str, provider: str | None) -> KnownCostPricingIdentity:
-    """Resolve an identity through LiteLLM's provider resolution, never by editing the string.
-
-    A candidate catalogue key counts only when LiteLLM's own provider match
-    admits its entry for the resolved provider, as LiteLLM's model-info
-    lookup does. A bare key belonging to another provider (``gpt-4o`` is an
-    OpenAI entry) is not this route's entry.
-
-    A price LiteLLM would find only by signing in to the provider (the
-    identity is then not resolved) or by asking the provider's server is not
-    looked up: the identity is unpriced, so the node still shows its token
-    counts.
-    """
-    import litellm
-    from litellm.exceptions import BadRequestError
-
-    if resolution_signs_in(model, provider):
-        return KnownCostPricingIdentity(model=model, provider=provider, resolved_model=model, catalogued=False, looked_up=False)
-    try:
-        resolved_model, raw_provider, _, _ = litellm.get_llm_provider(model=model, custom_llm_provider=provider)
-    except BadRequestError:
-        # LiteLLM names no provider for this identity, so only the identity
-        # itself can be a catalogue key.
-        return KnownCostPricingIdentity(
-            model=model,
-            provider=provider,
-            resolved_model=model,
-            catalogued=model in litellm.model_cost,
-            looked_up=True,
-        )
-    resolved_provider = _checked_provider(raw_provider)
-    if model_info_queries_provider(resolved_provider):
-        return KnownCostPricingIdentity(model=model, provider=provider, resolved_model=resolved_model, catalogued=False, looked_up=False)
-    candidates = (model, resolved_model, f"{resolved_provider}/{resolved_model}")
-    return KnownCostPricingIdentity(
-        model=model,
-        provider=provider,
-        resolved_model=resolved_model,
-        catalogued=any(_catalogue_admits(candidate, resolved_provider) for candidate in candidates),
-        looked_up=True,
-    )
-
-
-def _catalogue_admits(candidate: str, resolved_provider: str) -> bool:
-    """Whether the catalogue lists ``candidate`` as an entry for ``resolved_provider``.
-
-    A listed entry that cannot be read is a pricing failure (the node's
-    price-unavailable state), not an unlisted model.
-    """
-    import litellm
-    from litellm.utils import _check_provider_match
-
-    if candidate not in litellm.model_cost:
-        return False
-    entry = litellm.model_cost[candidate]
-    if not _catalog_entry_readable(entry):
-        raise KnownInputPricingError("LiteLLM lists a catalogue entry for this identity that cannot be read")
-    return _check_provider_match(model_info=entry, custom_llm_provider=resolved_provider)
-
-
-@observation_boundary(
-    tier=3,
-    source="one entry of LiteLLM's raw model pricing catalog, before LiteLLM's own provider match reads it",
-    source_param="entry",
-    suppresses=("R1", "R5"),
-    invariant="True only when the entry is a dict whose litellm_provider is a string or absent; never raises",
-)
-def _catalog_entry_readable(entry: Any) -> bool:
-    """Whether LiteLLM's provider match can read the entry."""
-    if type(entry) is not dict:
-        return False
-    entry_provider = entry.get("litellm_provider")
-    return entry_provider is None or type(entry_provider) is str
-
-
-def resolve_tokenizer_model(*, model: str, provider: str | None) -> str:
-    """The model name a routed model is tokenized as, by LiteLLM's resolution alone.
-
-    The route provider is removed first, then any vendor prefix LiteLLM
-    itself recognises, so OpenRouter's ``openai/gpt-4o`` is tokenized as
-    ``gpt-4o``. A name LiteLLM does not resolve, or whose resolution would
-    sign in to the provider, is returned unchanged.
-    """
-    import litellm
-    from litellm.exceptions import BadRequestError
-
-    if resolution_signs_in(model, provider):
-        return model
-    try:
-        resolved_model: str
-        resolved_model, _, _, _ = litellm.get_llm_provider(model=model, custom_llm_provider=provider)
-    except BadRequestError:
-        return model
-    return _litellm_model_name(resolved_model)
-
-
-def known_uncached_input_cost(identity: KnownCostPricingIdentity, *, prompt_tokens: int) -> float | None:
-    """Price one display-only request, preserving catalogue admission rules.
-
-    ``None`` means this identity has no admitted price: LiteLLM's resolution
-    reaches no catalogue entry, or the entry lacks real token rates.
-    ``KnownInputPricingError`` means an identity that does reach a catalogue
-    entry could not be priced, which is a failure, not an absent price.
-    """
-    import litellm
-
-    if not identity.catalogued:
-        return None
-    try:
-        model_info = litellm.get_model_info(model=identity.model, custom_llm_provider=identity.provider)
-    except Exception as exc:
-        raise KnownInputPricingError("LiteLLM could not read the catalogue entry it resolved") from exc
-    if not _catalog_token_prices_available(litellm.model_cost, model_info=model_info):
-        return None
-    try:
-        costs = litellm.cost_per_token(
-            model=identity.model,
-            custom_llm_provider=identity.provider,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=0,
-        )
-    except Exception as exc:
-        raise KnownInputPricingError("LiteLLM could not price an admitted catalogue entry") from exc
-    admitted, _ = _validated_calculated_cost(costs)
-    if admitted is None:
-        raise KnownInputPricingError("Malformed provider price for known input cost")
-    return admitted
 
 
 def provider_cost_from_response(

@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from functools import reduce
 from operator import or_
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Any, Final, Protocol, cast
+from typing import TYPE_CHECKING, Annotated, Any, Protocol, cast
 
 import structlog
 from pydantic import BaseModel, TypeAdapter
@@ -37,32 +37,13 @@ from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.errors import FrameworkBugError, RuntimePreflightFailedError
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.freeze import freeze_fields
-from elspeth.contracts.known_cost_pricing import KnownCostCounter, KnownCostPricingIdentity
 from elspeth.contracts.plugin_assistance import PluginAssistance, PluginAssistanceExample
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, ContentTrust, PluginCapability, WebConfigAuthority
-from elspeth.contracts.plugin_cost import (
-    EXACT_COUNT_BASES,
-    CostCertainty,
-    CostNote,
-    CostPricedField,
-    CostPriceSource,
-    CostScope,
-    CostUnit,
-    CostUnpricedReason,
-    KnownCostCall,
-    KnownRowCost,
-)
 from elspeth.contracts.schema import FieldDefinition
 from elspeth.contracts.schema_contract import FieldContract, PipelineRow, SchemaContract
 from elspeth.contracts.token_usage import TokenUsage
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.contracts.value_source import register_value_source_plugin
-from elspeth.core.known_cost_tokenizer import known_cost_counter
-from elspeth.core.llm_pricing import (
-    known_uncached_input_cost,
-    resolve_known_cost_identity,
-    resolve_tokenizer_model,
-)
 from elspeth.core.llm_profiles import require_lowered_llm_profile_alias
 from elspeth.core.llm_provider_validation import LLM_PROVIDER_NAMES
 from elspeth.plugins.infrastructure.base import BaseTransform
@@ -87,7 +68,6 @@ from elspeth.plugins.transforms.llm import (
 )
 from elspeth.plugins.transforms.llm.base import LLMConfig
 from elspeth.plugins.transforms.llm.image_inputs import ImageInputConfig, resolve_image_parts
-from elspeth.plugins.transforms.llm.known_cost import static_prompt_parts
 from elspeth.plugins.transforms.llm.langfuse import LangfuseTracer, create_langfuse_tracer
 from elspeth.plugins.transforms.llm.multi_query import OrderedQueryPlan, OutputFieldConfig, QueryInputMode, QuerySpec, ResponseFormat
 from elspeth.plugins.transforms.llm.provider import (
@@ -1265,24 +1245,6 @@ class MultiQueryStrategy:
         )
 
 
-# Routes whose model setting names a model, for display figures. An Azure
-# deployment name or a gateway alias is not a model identity: it is neither
-# priced nor used to choose the model's own tokenizer, so those routes count
-# with the proxy encoding unless a future route is added here deliberately.
-_MODEL_IDENTITY_ROUTES: Final[frozenset[str]] = frozenset({"openrouter", "bedrock"})
-
-
-def _call_input_cost(identity: KnownCostPricingIdentity | None, quantity: int) -> float | None:
-    """Uncached input price of one call, or ``None`` when no price is admitted.
-
-    A ``KnownInputPricingError`` is not caught: it becomes the node's
-    price-unavailable state, which keeps the other nodes' figures.
-    """
-    if identity is None:
-        return None
-    return known_uncached_input_cost(identity, prompt_tokens=quantity)
-
-
 # ---------------------------------------------------------------------------
 # LLMTransform — the unified plugin class
 # ---------------------------------------------------------------------------
@@ -1313,7 +1275,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     requires_runtime_preflight = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:2affa06478d56c7f"
+    source_file_hash: str | None = "sha256:a6d5802b42ad44f0"
     determinism: Determinism = Determinism.NON_DETERMINISTIC
     config_model = LLMConfig  # Base; get_config_model dispatches to provider-specific
     passes_through_input = True
@@ -1514,144 +1476,6 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
         finally:
             self._provider = original_provider
             probe_provider.close()
-
-    def _known_cost_identity(self) -> tuple[KnownCostPricingIdentity, CostPricedField] | None:
-        """The pricing identity for display figures, resolved by LiteLLM, and the field it came from.
-
-        An operator ``pricing_model`` wins. Otherwise the OpenRouter and Bedrock
-        routes pass their model with the route as LiteLLM's provider hint.
-        Azure deployment names and gateway aliases are not pricing models.
-        """
-        config = self._config
-        if config.pricing_model is not None:
-            return resolve_known_cost_identity(model=config.pricing_model, provider=None), CostPricedField.PRICING_MODEL_OVERRIDE
-        if config.provider in _MODEL_IDENTITY_ROUTES:
-            return resolve_known_cost_identity(model=config.model, provider=config.provider), CostPricedField.MODEL_SETTING
-        return None
-
-    def _known_cost_encoding(self) -> KnownCostCounter:
-        """The counter the routed model is counted with, by LiteLLM's resolution.
-
-        The tokenizer follows the model the route sends to, never an operator
-        ``pricing_model``: a price identity says what a call costs, not which
-        tokenizer the routed model uses. A route whose model setting is not a
-        model identity (an Azure deployment name, a gateway alias) is always
-        counted with the proxy encoding, and its model setting is not read.
-        """
-        config = self._config
-        if config.provider not in _MODEL_IDENTITY_ROUTES:
-            return known_cost_counter(None)
-        return known_cost_counter(resolve_tokenizer_model(model=config.model, provider=config.provider))
-
-    def known_row_cost(self) -> KnownRowCost:
-        """Account for the fixed input text in each configured LLM call.
-
-        Each call counts its highest fixed text, unless any call (or an image
-        input) has no maximum: then every call counts only its floor, so the
-        row figure is a floor too and never a maximum summed with a floor.
-        """
-        config = self._config
-        resolved_identity = self._known_cost_identity()
-        identity, priced_field = (None, CostPricedField.NONE) if resolved_identity is None else resolved_identity
-        # One counter for every count in the row: branch choice and call quantities.
-        counter = self._known_cost_encoding()
-        surfaces: tuple[tuple[str, str, tuple[OutputFieldConfig, ...], ResponseFormat, str], ...]
-        if config.queries is None:
-            surfaces = (
-                ("single prompt", config.effective_template(), tuple(config.output_fields or ()), config.response_format, "single_output"),
-            )
-        else:
-            surfaces = tuple(
-                (
-                    spec.name,
-                    config.effective_template(spec.template),
-                    tuple(spec.output_fields or ()),
-                    spec.response_format,
-                    f"{spec.name}_output",
-                )
-                for spec in config.resolved_queries()
-            )
-
-        # Branches are chosen with the counter the call is counted with.
-        parts = tuple(static_prompt_parts(template, count_tokens=counter.count) for _, template, _, _, _ in surfaces)
-        floor_only = bool(config.image_inputs) or any(part.certainty is CostCertainty.ROUGH for part in parts)
-        calls: list[KnownCostCall] = []
-        caveats: list[CostNote] = [CostNote.QUANTITY_APPROXIMATE]
-        rank = (CostCertainty.EXACT, CostCertainty.PLUS_ROW_DATA, CostCertainty.HIGHEST_FIXED)
-        certainty = CostCertainty.EXACT
-        for (name, _, output_fields, response_format, schema_name), part in zip(surfaces, parts, strict=True):
-            call_caveats = list(part.caveats)
-            # A call with no maximum always counts its floor; ``floor_only``
-            # makes every other call in the row count its floor too.
-            if floor_only or part.highest_text is None:
-                counted = part.floor_text
-                if part.certainty is CostCertainty.HIGHEST_FIXED:
-                    call_caveats.append(CostNote.VARIABLE_TEXT_NOT_COUNTED)
-            else:
-                counted = part.highest_text
-                if rank.index(part.certainty) > rank.index(certainty):
-                    certainty = part.certainty
-            for note in call_caveats:
-                if note not in caveats:
-                    caveats.append(note)
-            # The same builder the runtime applies to the rendered prompt, so
-            # the standard-mode contract suffix is counted exactly as sent.
-            response_constraint, provider_prompt = build_structured_response_directive(
-                schema_name=schema_name,
-                output_fields=output_fields,
-                response_format=response_format,
-                prompt=counted,
-            )
-            if (
-                response_constraint is not None
-                and response_format == ResponseFormat.STRUCTURED
-                and CostNote.SCHEMA_PARAMETER_NOT_COUNTED not in caveats
-            ):
-                caveats.append(CostNote.SCHEMA_PARAMETER_NOT_COUNTED)
-            # The counter counts prompt text as ordinary text: a special-token
-            # string authored in a prompt is not a control token for the count.
-            quantity = counter.count(config.system_prompt or "") + counter.count(provider_prompt)
-            calls.append(
-                KnownCostCall(name=name, quantity=quantity, unit=CostUnit.INPUT_TOKENS, cost_usd=_call_input_cost(identity, quantity))
-            )
-        if floor_only:
-            certainty = CostCertainty.ROUGH
-        if config.image_inputs:
-            caveats.append(CostNote.IMAGES_SENT)
-        basis = counter.basis
-        if certainty is CostCertainty.EXACT and basis not in EXACT_COUNT_BASES:
-            # The text is known exactly but the count is not, so the figure is
-            # never presented as exact.
-            certainty = CostCertainty.FIXED_TEXT
-        priced = all(call.cost_usd is not None for call in calls)
-        unpriced_reason: CostUnpricedReason | None = None
-        if not priced:
-            # A price that is deliberately not looked up says so. Every reason
-            # names which configured field was priced, so the remedy shown never
-            # asks for a field that is already set.
-            if identity is not None and not identity.looked_up:
-                unpriced_reason = (
-                    CostUnpricedReason.OVERRIDE_PRICE_NOT_LOOKED_UP
-                    if config.pricing_model is not None
-                    else CostUnpricedReason.PRICE_NOT_LOOKED_UP
-                )
-            elif config.pricing_model is not None:
-                unpriced_reason = CostUnpricedReason.OVERRIDE_NOT_LISTED
-            else:
-                unpriced_reason = CostUnpricedReason.MODEL_NOT_LISTED
-        return KnownRowCost(
-            certainty=certainty,
-            basis=basis,
-            price_source=CostPriceSource.PRICE_CATALOGUE if priced else CostPriceSource.NONE,
-            priced_field=priced_field if priced else CostPricedField.NONE,
-            scope=CostScope.INPUT_ONLY,
-            calls=tuple(calls),
-            per_row_quantity=sum(call.quantity for call in calls),
-            per_row_cost_usd=sum(call.cost_usd for call in calls if call.cost_usd is not None) if priced else None,
-            priced=priced,
-            unpriced_reason=unpriced_reason,
-            caveats=tuple(caveats),
-        )
 
     def __init__(self, config: dict[str, Any]) -> None:
         profile_alias = require_lowered_llm_profile_alias(config)
