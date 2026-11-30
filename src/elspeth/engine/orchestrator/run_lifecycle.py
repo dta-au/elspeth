@@ -58,7 +58,6 @@ from elspeth.core.ids import generate_id
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository, RunStartAdmissionState
 from elspeth.engine._best_effort import best_effort
-from elspeth.engine.admission import shutdown_requested
 from elspeth.engine.orchestrator.authority_guard import CallerAuthorityGuard
 from elspeth.engine.orchestrator.bootstrap import prepare_for_run
 from elspeth.engine.orchestrator.export import (
@@ -648,17 +647,6 @@ class RunLifecycleCoordinator:
 
             # Complete run with reproducibility grade computation
             _check_combined_coordination_latch()
-            if shutdown_requested(active_event):
-                raise GracefulShutdownError(
-                    rows_processed=audit_counters.rows_processed,
-                    run_id=run.run_id,
-                    rows_succeeded=audit_counters.rows_succeeded,
-                    rows_failed=audit_counters.rows_failed,
-                    rows_quarantined=audit_counters.rows_quarantined,
-                    rows_routed_success=audit_counters.rows_routed_success,
-                    rows_routed_failure=audit_counters.rows_routed_failure,
-                    routed_destinations=dict(audit_counters.routed_destinations),
-                )
             self._finalize_led_run(factory, terminal_status, coordination_token=coordination_token)
             result = audit_counters.to_run_result(run.run_id, terminal_status)
             run_completed = True
