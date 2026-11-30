@@ -1075,7 +1075,9 @@ class ResumeCoordinator:
                 # A loss no leader has adopted is replayed by the first intake
                 # pass, whatever its closer and whatever the group's policy.
                 has_unadopted_group_loss = bool(factory.scheduler.list_unadopted_group_losses(run_id=run_id))
-            has_owed_group_work = bool(pending_empty_collector_groups or collector_groups_awaiting_verdict or has_unadopted_group_loss)
+            has_owed_group_work = bool(
+                pending_empty_collector_groups or (collector_groups_awaiting_verdict and has_unadopted_group_loss and not run_id)
+            )
             if has_active_scheduler_work or has_owed_group_work or snapshot_rows:
                 resume_failure_counter_baseline = _derive_resume_failure_counter_baseline(factory, run_id)
             if not state.has_restored_barrier_work and not has_active_scheduler_work and not has_owed_group_work and not snapshot_rows:
