@@ -1209,7 +1209,7 @@ class TokenTraversalEngine:
             # every implementation missing the new member and the dispatch
             # raise fired mid-traversal (ef5e6e593).
             if isinstance(plugin, GateSettings):
-                if claim_progress is ClaimProgress.UNCLAIMED and shutdown_requested(ctx.shutdown_event):
+                if claim_progress is ClaimProgress.UNSTARTED and shutdown_requested(ctx.shutdown_event):
                     # Nothing in this claim has run: leave it undecided
                     # rather than evaluate the gate and then refuse the
                     # transform behind it as an attempted failure.
