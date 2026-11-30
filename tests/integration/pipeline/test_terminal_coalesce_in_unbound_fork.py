@@ -37,7 +37,6 @@ from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.schema import runs_table, token_work_items_table
 from elspeth.core.payload_store import FilesystemPayloadStore
-from elspeth.engine.clock import MockClock
 from elspeth.engine.orchestrator import Orchestrator
 from elspeth.engine.orchestrator.preflight import (
     assemble_and_validate_pipeline_config,
@@ -160,7 +159,7 @@ _SHAPES = {
 }
 
 
-def _build(tmp_path: Path, shape: str, clock: MockClock) -> dict[str, Any]:
+def _build(tmp_path: Path, shape: str) -> dict[str, Any]:
     tmp_path.mkdir(parents=True, exist_ok=True)
     input_path = tmp_path / "docs.jsonl"
     input_path.write_text(json.dumps({"id": 1, "value": 10}) + "\n")
@@ -213,7 +212,6 @@ def _build(tmp_path: Path, shape: str, clock: MockClock) -> dict[str, Any]:
             db,
             checkpoint_manager=checkpoints,
             checkpoint_config=RuntimeCheckpointConfig.from_settings(CheckpointSettings(enabled=True, frequency="every_row")),
-            clock=clock,
         ),
         "payload_store": FilesystemPayloadStore(tmp_path / "payloads"),
         "out_path": out_path,
@@ -255,7 +253,7 @@ def _rows(path: Path) -> list[dict[str, Any]]:
 
 @pytest.mark.parametrize("shape", sorted(_SHAPES))
 def test_arrival_fired_merge_reaches_the_coalesce_sink(tmp_path: Path, shape: str) -> None:
-    env = _build(tmp_path, shape, MockClock(start=1_750_000_000.0))
+    env = _build(tmp_path, shape)
 
     _run(env)
 
@@ -267,7 +265,7 @@ def test_arrival_fired_merge_reaches_the_coalesce_sink(tmp_path: Path, shape: st
 
 @pytest.mark.parametrize("shape", sorted(_SHAPES))
 def test_timeout_fired_merge_reaches_the_coalesce_sink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str) -> None:
-    env = _build(tmp_path, shape, MockClock(start=1_750_000_000.0))
+    env = _build(tmp_path, shape)
     event = threading.Event()
     original = ValueTransform.process
     seen: list[str] = []
