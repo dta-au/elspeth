@@ -294,7 +294,7 @@ def run_resume_processing_loop(
         if shutdown_requested(shutdown_event):
             # The stop arrived during the sweeps above; the waiting work is
             # not drained.
-            processor.work_prevented.record()
+            pass
         else:
             # Freshly ingested snapshot rows already contributed their terminal
             # results to pending_tokens. The durable PENDING_SINK rehydration sees
