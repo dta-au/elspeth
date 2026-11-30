@@ -147,7 +147,7 @@ def _fork(root: Path) -> dict[str, Any]:
 
 
 def _one_group(root: Path) -> dict[str, Any]:
-    return build_pipeline(root, _COLLECTOR_ARM, [{"id": 1, "items": [1, 2, 3]}])
+    return build_pipeline(root, _COLLECTOR_ARM, [{"id": 1, "items": [1]}])
 
 
 _FIXTURES: dict[str, tuple[Callable[[Path], dict[str, Any]], int | None]] = {
@@ -157,9 +157,9 @@ _FIXTURES: dict[str, tuple[Callable[[Path], dict[str, Any]], int | None]] = {
     "collector": (_collector, None),
     # the same with one member lost: a group loss the collector must answer
     "collector-with-a-lost-member": (_collector, 2),
-    # the last member processed is the lost one: a stop right after it leaves
-    # the group's loss as the only thing the run still owes
-    "collector-losing-its-last-member": (_one_group, 3),
+    # the group's only member is lost: a stop right after it leaves the
+    # group's loss as the only thing the run still owes (no held sibling)
+    "collector-losing-its-only-member": (_one_group, 1),
     # an aggregation buffer feeding a fork and a coalesce
     "fork-and-coalesce": (_fork, None),
 }
