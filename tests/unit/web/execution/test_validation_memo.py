@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, patch
 from uuid import UUID, uuid4
 
 import pytest
+from httpx import ASGITransport, AsyncClient
 from pydantic import SecretBytes
 
 from elspeth.contracts.blobs import BlobRecord
@@ -45,6 +46,7 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.session_fences import make_blob_read_context
+from tests.unit.web.execution.test_routes import _composition_state_record, _create_test_app
 
 execution_fixture = execution_custody.execution_fixture
 
@@ -235,6 +237,44 @@ async def _validate_then_readiness(
         session_operation_context=context,
     )
     return posted, snapshot.validation_result
+
+
+# ── Route-level: repeated POST requests ──────────────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("memoized", "expected_inner_runs"), [(True, 1), (False, 2)])
+async def test_validate_route_reuses_the_memo_for_the_same_explicit_state(
+    tmp_path: Path,
+    execution_fixture: ExecutionTestCustody,
+    inner_spy: Callable[[ExecutionServiceImpl], MagicMock],
+    memoized: bool,
+    expected_inner_runs: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two POST requests for one state reach the inner preflight once with the memo."""
+    session_id = uuid4()
+    state_id = uuid4()
+    service = _service(tmp_path, execution_fixture)
+    state = _state(tmp_path, session_id)
+    if not memoized:
+        monkeypatch.setattr(service, "_validation_memo", _NoMemo())
+    spy = inner_spy(service)
+    app = _create_test_app(execution_service=service)
+    app.state.session_service.get_state.return_value = _composition_state_record(session_id=session_id, state_id=state_id)
+    try:
+        with patch("elspeth.web.execution.routes.state_from_record", return_value=state):
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+                first = await client.post(f"/api/sessions/{session_id}/validate", params={"state_id": str(state_id)})
+                second = await client.post(f"/api/sessions/{session_id}/validate", params={"state_id": str(state_id)})
+    finally:
+        await execution_fixture.shutdown_service(service)
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert first.json()["is_valid"] is True
+    assert second.json() == first.json()
+    assert spy.call_count == expected_inner_runs
 
 
 # ── Service-level: the POST + GET pair ────────────────────────────────────────

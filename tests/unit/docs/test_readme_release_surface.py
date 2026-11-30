@@ -60,7 +60,6 @@ def test_readme_operational_cutover_states_the_live_schema_epochs() -> None:
     text = _section(readme, f"\n## What changed in {version}\n")
 
     assert f"{version} settles stuck web runs with a reason" in text
-    assert "shows a known per-row input cost on LLM nodes" in text
     assert f"Session epoch {SESSION_SCHEMA_EPOCH} and Landscape epoch {SQLITE_SCHEMA_EPOCH} are unchanged from 0.8.18" in text
     assert "this release adds no schema-epoch cutover" in text
     assert "existing 0.8.18 session and Landscape stores open unchanged" in text

@@ -2157,10 +2157,9 @@ def _is_exact_progress_callback_edge(call: ast.Call, callback: ast.AST) -> bool:
 # direct call. Nothing else about the shape is admitted — a different keyword,
 # callee, member, or binding is still an escape.
 _VALIDATE_PIPELINE_MODULE = "elspeth.web.execution.validation"
-# The two validator entry points that take the blob callbacks. Each name is
-# admitted only when it is itself bound exactly once by an exact import from
-# _VALIDATE_PIPELINE_MODULE; one bound name never admits a call to the other.
-_VALIDATOR_ENTRY_NAMES = ("validate_pipeline", "validate_pipeline_with_known_costs")
+# The validator entry point that takes the blob callbacks is admitted only
+# when bound exactly once by an exact import from _VALIDATE_PIPELINE_MODULE.
+_VALIDATOR_ENTRY_NAMES = ("validate_pipeline",)
 _PROOF_DIAGNOSTICS_MODULE = "elspeth.web.composer.tools.generation"
 _PROOF_RESOLVER_MEMBER = "_authoritative_proof_blob_resolver"
 
@@ -4374,8 +4373,6 @@ _BLOB_METADATA_EDGE = """
         return {validator}(state, session_id=session_id, {keyword}=_blob_get_metadata)
 """
 
-_COST_VALIDATOR = "validate_pipeline_with_known_costs"
-
 
 def _blob_metadata_case(
     *,
@@ -4408,48 +4405,6 @@ def _blob_metadata_case(
         ("other-module-binding-escapes", _blob_metadata_case(module="elspeth.web.execution.staging", admitted=False)),
         ("admitted-wrong-context-flagged", _blob_metadata_case(admitted=True, context="other_context", context_offenders=("get_blob",))),
         ("admitted-wrong-receiver-flagged", _blob_metadata_case(admitted=True, receiver="self._staging", unresolved_receiver_count=1)),
-        ("cost-entry-exact-admitted", _blob_metadata_case(validator=_COST_VALIDATOR, admitted=True)),
-        (
-            "cost-entry-shared-import-admitted",
-            _blob_metadata_case(
-                validator=_COST_VALIDATOR,
-                imports=f"from {_VALIDATE_PIPELINE_MODULE} import validate_pipeline, {_COST_VALIDATOR}",
-                admitted=True,
-            ),
-        ),
-        (
-            "cost-entry-other-module-escapes",
-            _blob_metadata_case(validator=_COST_VALIDATOR, module="elspeth.web.execution.staging", admitted=False),
-        ),
-        (
-            "cost-entry-not-admitted-by-the-sibling-binding",
-            _blob_metadata_case(
-                validator=_COST_VALIDATOR,
-                imports=(
-                    f"from {_VALIDATE_PIPELINE_MODULE} import validate_pipeline\n"
-                    f"        from elspeth.web.execution.staging import {_COST_VALIDATOR}"
-                ),
-                admitted=False,
-            ),
-        ),
-        (
-            "cost-entry-wrong-context-flagged",
-            _blob_metadata_case(validator=_COST_VALIDATOR, admitted=True, context="other_context", context_offenders=("get_blob",)),
-        ),
-        (
-            "cost-entry-wrong-receiver-flagged",
-            _blob_metadata_case(validator=_COST_VALIDATOR, admitted=True, receiver="self._staging", unresolved_receiver_count=1),
-        ),
-        (
-            "validate-pipeline-not-admitted-by-the-cost-entry-binding",
-            _blob_metadata_case(
-                imports=(
-                    "from elspeth.web.execution.staging import validate_pipeline\n"
-                    f"        from {_VALIDATE_PIPELINE_MODULE} import {_COST_VALIDATOR}"
-                ),
-                admitted=False,
-            ),
-        ),
         (
             "exact-import-plus-local-rebinding-escapes",
             _blob_metadata_case(
@@ -4493,7 +4448,7 @@ _BLOB_CONTENT_EDGE = """
 """
 
 
-@pytest.mark.parametrize("validator", ["validate_pipeline", _COST_VALIDATOR])
+@pytest.mark.parametrize("validator", ["validate_pipeline"])
 @pytest.mark.parametrize(("keyword", "admitted"), [("blob_get_content", True), ("blob_content", False)])
 def test_blob_content_callback_edge_requires_exact_validator_keyword(keyword: str, admitted: bool, validator: str) -> None:
     """A renamed content callback is again an unreachable effect, not an accepted shortcut."""
