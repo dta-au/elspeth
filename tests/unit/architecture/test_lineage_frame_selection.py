@@ -103,6 +103,11 @@ _EXCEPTIONS: dict[tuple[str, str, str], str] = {
         "TokenTraversalEngine.handle_gate_fork",
         _BRANCH_CLOSER_MAP,
     ): "Routes a just-forked child, whose innermost frame is its own fork.",
+    (
+        "core/landscape/lineage_text.py",
+        "LineageTextFormatter.format",
+        _KIND_ACCESSOR,
+    ): "Prints a token's branch in the lineage text; selects nothing.",
     ("engine/coalesce_executor.py", "CoalesceExecutor.accept", _KIND_ACCESSOR): _AT_ITS_BARRIER,
     ("engine/row_union_executor.py", "RowUnionExecutor.accept", _KIND_ACCESSOR): _AT_ITS_BARRIER,
     ("engine/row_union_executor.py", "RowUnionExecutor.reconcile_released_group", _KIND_ACCESSOR): _AT_ITS_BARRIER,
@@ -183,6 +188,7 @@ _EXCEPTIONS: dict[tuple[str, str, str], str] = {
 
 _BRANCH_CLOSER_MAPS = frozenset({"_branch_to_coalesce", "_branch_to_row_union"})
 _KIND_ACCESSORS = frozenset({"branch_name", "fork_group_id", "expand_group_id"})
+_KIND_ACCESSOR_FUNCTIONS = frozenset({"path_branch_name", "path_expand_group_id"})
 
 
 def _selection_sites(tree: ast.Module) -> set[tuple[str, str]]:
@@ -253,6 +259,8 @@ def _selection_sites(tree: ast.Module) -> set[tuple[str, str]]:
                 hits.add((owner(node), _KIND_ONLY_SELECTOR))
             if name in group_selectors:
                 hits.add((owner(node), _FORK_GROUP_ID))
+            if name in _KIND_ACCESSOR_FUNCTIONS:
+                hits.add((owner(node), _KIND_ACCESSOR))
             if name == "reversed" and node.args and is_path(node.args[0]):
                 hits.add((owner(node), _REVERSE_WALK))
         if (
@@ -300,6 +308,8 @@ def test_every_exception_still_matches_a_site() -> None:
         ("return [f for f in token.lineage_path if f.kind is FrameKind.FORK][-1]", _KIND_FILTER),
         ("return self._branch_to_coalesce[token.branch_name]", _BRANCH_CLOSER_MAP),
         ("return token.branch_name", _KIND_ACCESSOR),
+        ("return path_branch_name(token.lineage_path)", _KIND_ACCESSOR),
+        ("return path_expand_group_id(frames)", _KIND_ACCESSOR),
         ("return sinks[token.fork_group_id]", _KIND_ACCESSOR),
         ("return child.expand_group_id is not None", _KIND_ACCESSOR),
         ("return lookup(token.branch_name, branch_to_row_union=self._branch_to_row_union)", _BRANCH_CLOSER_MAP),

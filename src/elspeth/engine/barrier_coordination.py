@@ -352,10 +352,11 @@ class BarrierIntakeCoordinator:
         )
         self._undisposed_sweep_outcomes: list[CollectorOutcome] = []
         # spec §6.3 (Task 8): parked closer FAIL verdicts awaiting settlement,
-        # keyed on (closer_name, group_id). In-memory only — re-derivable at
-        # takeover because replaying the durable losses re-fires the closer's
-        # FAIL verdict, which re-parks the note (note_group_failed's own
-        # docstring), and escalation staging is idempotent on the ledger's
+        # keyed on (closer_name, group_id). In-memory only, and not re-derived
+        # at takeover: a loss committed as already adopted is not replayed, so
+        # a verdict parked here that no intake pass has staged is lost with
+        # the process. The enclosing member then cannot settle and the resume
+        # refuses, naming it. Escalation staging is idempotent on the ledger's
         # natural key.
         self._failed_group_notes: dict[tuple[str, str], str] = {}
 
@@ -1463,10 +1464,11 @@ class BarrierIntakeCoordinator:
     def note_group_failed(self, *, closer_name: str, group_id: str, reason: str) -> None:
         """Park a closer FAIL verdict for intake-time escalation (spec §6.3).
 
-        Idempotent in-memory park; re-derivable at takeover because replaying
-        the durable losses re-fires the closer's FAIL verdict, which re-parks
-        the note, and escalation staging is idempotent on the ledger's
-        natural key."""
+        Idempotent in-memory park. It is not re-derived at takeover: a loss
+        committed as already adopted is not replayed, so a verdict that no
+        intake pass has staged is lost with the process, and the resume then
+        refuses over the enclosing member that cannot settle. Escalation
+        staging is idempotent on the ledger's natural key."""
         self._failed_group_notes[(closer_name, group_id)] = reason
 
     def _note_coalesce_group_failed_from_token(self, *, closer_name: str, token: TokenInfo, reason: str) -> None:
