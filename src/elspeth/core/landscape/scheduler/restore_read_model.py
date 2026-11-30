@@ -566,6 +566,9 @@ class BarrierRestoreReadModel:
         the resume's work check, the stop-time owed-work check and the
         restore that rebuilds ledger-only groups all read it, so they cannot
         disagree about a group.
+
+        Raises ``AuditIntegrityError`` for an open group whose loss names no
+        recorded group, or that has more lost members than members.
         """
         awaiting: list[CollectorGroupAwaitingVerdict] = []
         for closer_name, collector_node_id, policy in closers:
@@ -590,7 +593,9 @@ class BarrierRestoreReadModel:
             )
             query = (
                 select(group_losses_table.c.group_id, group_records_table.c.member_count, lost, adopted)
-                .join(
+                # Outer: a loss whose group has no record must reach the check
+                # below, not vanish from the answer.
+                .outerjoin(
                     group_records_table,
                     and_(
                         group_records_table.c.run_id == group_losses_table.c.run_id,
@@ -614,7 +619,20 @@ class BarrierRestoreReadModel:
                 .order_by(group_losses_table.c.group_id)
             )
             for row in self._ops.execute_fetchall(query):
-                if policy == "best_effort" and int(row.lost) >= int(row.member_count):
+                # Both tables are written by the engine alone. A loss without
+                # its group's record, or more lost members than the group has,
+                # is damaged audit data; answering "nothing owed" from it would
+                # let a run finish without the group's verdict.
+                if row.member_count is None:
+                    raise AuditIntegrityError(
+                        f"group_losses names group {row.group_id!r} at closer {closer_name!r} (run {run_id!r}) but no group record exists for it"
+                    )
+                if int(row.lost) > int(row.member_count):
+                    raise AuditIntegrityError(
+                        f"group {row.group_id!r} at closer {closer_name!r} (run {run_id!r}) has {int(row.lost)} lost members "
+                        f"recorded but only {int(row.member_count)} members"
+                    )
+                if policy == "best_effort" and int(row.lost) == int(row.member_count):
                     continue
                 awaiting.append(
                     CollectorGroupAwaitingVerdict(
