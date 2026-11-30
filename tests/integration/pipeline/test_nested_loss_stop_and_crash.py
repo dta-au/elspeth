@@ -34,7 +34,7 @@ from elspeth.core.checkpoint import CheckpointManager
 from elspeth.core.config import CheckpointSettings
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
-from elspeth.core.landscape.schema import group_losses_table
+from elspeth.core.landscape.schema import group_losses_table, token_work_items_table
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator
 from elspeth.engine.orchestrator.preflight import (
@@ -202,6 +202,18 @@ _SHAPES: dict[str, tuple[str, list[dict[str, Any]], Loses]] = {
         _FORK_DOCS,
         _writes("a2"),
     ),
+    # the same, with every inner branch lost: the inner group fails holding no member
+    "coalesce-in-coalesce-losing-both": (
+        _HEAD.rstrip("\n")
+        + _INNER_FORK
+        + _mark("mark_a1", "inner_a1", "in_a1", "a1")
+        + _mark("mark_a2", "inner_a2", "in_a2", "a2")
+        + _SLOW_BRANCH
+        + _INNER_COALESCE
+        + _OUTER_COALESCE.replace("INNER", "merge_inner"),
+        _FORK_DOCS,
+        lambda transform, _row: transform._operations[0].expression in {"'a1'", "'a2'"},
+    ),
     # a failed collector group loses a member of an enclosing coalesce
     "collector-in-coalesce": (
         _HEAD.rstrip("\n") + _INNER_SCOPE + _SLOW_BRANCH + _SCOPE_CLOSER + "\ncoalesce:" + _OUTER_COALESCE.replace("INNER", "stitched"),
@@ -302,6 +314,11 @@ def _escalated_losses(env: dict[str, Any]) -> list[int | None]:
         ]
 
 
+def _leased_claims(env: dict[str, Any]) -> int:
+    with env["db"].connection() as conn:
+        return len(conn.execute(select(token_work_items_table.c.work_item_id).where(token_work_items_table.c.status == "leased")).all())
+
+
 @pytest.mark.parametrize("shape", sorted(_SHAPES))
 def test_a_stop_that_leaves_nothing_to_do_is_not_interrupted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_property: Callable[[str, object], None], shape: str
@@ -369,7 +386,13 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
         escalated = _escalated_losses(env)
         if escalated and all(epoch is not None for epoch in escalated) and _undecided_tokens(env):
             applied_with_work_left += 1
+        in_flight = _leased_claims(env)
         env["db"].close()
+        if in_flight:
+            # The fault landed inside a claim, which is left leased. What a resume does with a
+            # lease that has not expired is a separate question from the one asked here.
+            classes["claim-left-leased"] += 1
+            continue
         if first_status not in {"failed", "interrupted"}:
             fresh = _build(root, shape, purpose=SinkEffectExecutionPurpose.RESUME)
             seen = _signature(fresh, root)

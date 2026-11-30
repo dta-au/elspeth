@@ -24,6 +24,7 @@ Every run here has one worker.
 
 from __future__ import annotations
 
+import json
 import threading
 from collections import Counter
 from collections.abc import Callable
@@ -45,6 +46,7 @@ from elspeth.core.landscape.schema import (
     runs_table,
     token_outcomes_table,
     tokens_table,
+    transform_errors_table,
 )
 from elspeth.engine.admission import WorkPrevented
 from elspeth.plugins.infrastructure.results import TransformResult
@@ -133,7 +135,11 @@ def _declares_a_cancelled_row(env: dict[str, Any]) -> bool:
     with env["db"].connection() as conn:
         texts = [text for (text,) in conn.execute(select(node_states_table.c.error_json)).all() if text]
         texts += [text for (text,) in conn.execute(select(token_outcomes_table.c.context_json)).all() if text]
-    return any(reason in text for text in texts for reason in _CANCELLATION_REASONS)
+        # A row cut between two operations of one claim fails through the transform's error route.
+        routed = [json.loads(details)["reason"] for (details,) in conn.execute(select(transform_errors_table.c.error_details_json)).all()]
+    return any(reason in text for text in texts for reason in _CANCELLATION_REASONS) or any(
+        reason in _CANCELLATION_REASONS for reason in routed
+    )
 
 
 def _undecided_tokens(env: dict[str, Any]) -> list[str]:
