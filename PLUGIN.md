@@ -616,6 +616,7 @@ class MySource(BaseSource):
                         contract=self.get_schema_contract(),
                         resolution=None,  # this source has no header normalization
                         infer_sparse=False,  # every row has the same fields
+                        source_row_index=index,
                     )
                 except ContractRowRejected as e:
                     validated_row = validated.to_row()
@@ -637,7 +638,7 @@ class MySource(BaseSource):
                 self.set_schema_contract(admitted.contract)
                 self._first_valid_row_processed = True
 
-                yield SourceRow.valid(admitted.row, contract=admitted.contract, source_row_index=index)
+                yield admitted.source_row
 
             except ValidationError as e:
                 ctx.record_validation_error(

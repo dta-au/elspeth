@@ -11,10 +11,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from types import MappingProxyType
 from typing import Any
 
 from elspeth.contracts.errors import ContractViolation
+from elspeth.contracts.freeze import deep_freeze
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
 
 _MAX_INFERRED_CONTRACT_FIELDS = 1024
@@ -46,6 +46,11 @@ class ValidatedRow:
     contract: SchemaContract
     field_resolution: Mapping[str, str]
     first: bool
+
+    def __post_init__(self) -> None:
+        # A detached read-only copy: the permit keeps the names it was issued
+        # for even if the caller's mapping changes afterwards.
+        object.__setattr__(self, "field_resolution", deep_freeze(self.field_resolution))
 
 
 class ContractBuilder:
@@ -166,7 +171,7 @@ class ContractBuilder:
             violations = candidate.validate(row)
             if violations:
                 raise ContractRowRejected(violations)
-        return ValidatedRow(self, previous, candidate, MappingProxyType(dict(field_resolution)), first)
+        return ValidatedRow(self, previous, candidate, field_resolution, first)
 
     def _commit(self, row: ValidatedRow, *, first: bool) -> SchemaContract:
         if row.owner is not self or row.previous is not self._contract or row.first != first:

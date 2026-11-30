@@ -4,14 +4,11 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
 import elspeth.contracts.contract_builder as contract_builder
-from elspeth.contracts import PluginSchema
-from elspeth.contracts.schema import SchemaConfig
-from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.json_source import JSONSource
 from tests.unit.plugins.sources import test_azure_blob_source as azure
 from tests.unit.plugins.sources.test_sparse_commit_order import _LAYOUTS, _loaded_source
@@ -149,15 +146,3 @@ def test_contract_rejection_text_carries_no_row_value(tmp_path: Path, layout: tu
         assert error is not None
         assert value not in error
         assert "'id'" in error and "'int'" in error and "'str'" in error
-
-
-def test_admission_refuses_a_row_that_is_not_a_validated_schema_instance() -> None:
-    with pytest.raises(TypeError, match="validated PluginSchema"):
-        admit_source_row(
-            cast(PluginSchema, {"id": 1}),
-            schema_config=SchemaConfig.from_dict({"mode": "observed"}),
-            builder=None,
-            contract=None,
-            resolution=None,
-            infer_sparse=True,
-        )

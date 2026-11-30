@@ -133,7 +133,7 @@ class BlobRowsSource(BaseSource):
     name = "blob_rows"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:e5b8871bfc965885"
+    source_file_hash: str | None = "sha256:af6f9fa778f105d3"
     config_model = BlobRowsSourceConfig
     # DESIGN DEVIATION (recorded for adjudication): the approved design lists
     # ``creates_tokens = True``, but that attribute exists only on the
@@ -256,40 +256,53 @@ class BlobRowsSource(BaseSource):
         except ValidationError as exc:
             # Input-free text: str(exc) echoes the offending value (here a
             # custody filename) into audit surfaces (elspeth-a300402c58).
-            rejected_row, detail = row, safe_validation_error_text(exc, self._schema_class)
-        else:
-            try:
-                admitted = admit_source_row(
-                    validated,
-                    schema_config=self._schema_config,
-                    builder=self._contract_builder,
-                    contract=self.get_schema_contract(),
-                    resolution=None,
-                    infer_sparse=False,
-                )
-            except ContractRowRejected as exc:
-                # A contract rejection names fields and types, never a value.
-                rejected_row, detail = validated.to_row(), str(exc)
-            else:
-                self._contract_builder = admitted.builder
-                self.set_schema_contract(admitted.contract)
-                self._first_valid_row_processed = True
-                yield SourceRow.valid(admitted.row, contract=admitted.contract, source_row_index=source_row_index)
-                return
-        error_msg = f"blob_rows row failed schema validation: {detail}"
-        ctx.record_validation_error(
-            row=rejected_row,
-            error=error_msg,
-            schema_mode=self._schema_config.mode,
-            destination=self._on_validation_failure,
-        )
-        if self._on_validation_failure != "discard":
-            yield SourceRow.quarantined(
-                row=rejected_row,
+            error_msg = f"blob_rows row failed schema validation: {safe_validation_error_text(exc, self._schema_class)}"
+            ctx.record_validation_error(
+                row=row,
                 error=error_msg,
+                schema_mode=self._schema_config.mode,
                 destination=self._on_validation_failure,
+            )
+            if self._on_validation_failure != "discard":
+                yield SourceRow.quarantined(
+                    row=row,
+                    error=error_msg,
+                    destination=self._on_validation_failure,
+                    source_row_index=source_row_index,
+                )
+            return
+        try:
+            admitted = admit_source_row(
+                validated,
+                schema_config=self._schema_config,
+                builder=self._contract_builder,
+                contract=self.get_schema_contract(),
+                resolution=None,
+                infer_sparse=False,
                 source_row_index=source_row_index,
             )
+        except ContractRowRejected as exc:
+            # A contract rejection names fields and types, never a value.
+            validated_row = validated.to_row()
+            error_msg = f"blob_rows row failed schema validation: {exc}"
+            ctx.record_validation_error(
+                row=validated_row,
+                error=error_msg,
+                schema_mode=self._schema_config.mode,
+                destination=self._on_validation_failure,
+            )
+            if self._on_validation_failure != "discard":
+                yield SourceRow.quarantined(
+                    row=validated_row,
+                    error=error_msg,
+                    destination=self._on_validation_failure,
+                    source_row_index=source_row_index,
+                )
+            return
+        self._contract_builder = admitted.builder
+        self.set_schema_contract(admitted.contract)
+        self._first_valid_row_processed = True
+        yield admitted.source_row
 
     def close(self) -> None:
         """No resources to close."""

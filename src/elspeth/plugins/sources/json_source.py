@@ -149,7 +149,7 @@ class JSONSource(BaseSource):
     name = "json"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:8d9ef38c08ac9dc2"
+    source_file_hash: str | None = "sha256:881e89e539c6847b"
     config_model = JSONSourceConfig
     # Override parent type - SourceDataConfig requires this to be set
     _on_validation_failure: str
@@ -554,40 +554,55 @@ class JSONSource(BaseSource):
         except ValidationError as e:
             # Input-free text: str(e) echoes the offending Tier-3 value
             # into audit surfaces (elspeth-a300402c58).
-            rejected_row, error_msg = normalized_row, safe_validation_error_text(e, self._schema_class)
-        else:
-            # Schema growth, the contract and the raw-name resolution are
-            # published together, and only for a row every check accepted.
-            try:
-                admitted = admit_source_row(
-                    validated,
-                    schema_config=self._schema_config,
-                    builder=self._contract_builder,
-                    contract=self.get_schema_contract(),
-                    resolution=prospective_resolution,
-                    infer_sparse=True,
-                )
-            except ContractRowRejected as e:
-                # Type drift on an established field. The text names fields
-                # and types, never a value.
-                rejected_row, error_msg = validated.to_row(), str(e)
-            except ContractFieldLimitExceeded as e:
-                rejected_row, error_msg = normalized_row, str(e)
-            else:
-                self._contract_builder = admitted.builder
-                self.set_schema_contract(admitted.contract)
-                self._field_resolution = admitted.resolution
-                self._first_valid_row_processed = True
-                yield SourceRow.valid(admitted.row, contract=admitted.contract, source_row_index=source_row_index)
-                return
-        quarantined = self._record_validation_failure(
-            ctx=ctx,
-            row=rejected_row,
-            error_msg=error_msg,
-            source_row_index=source_row_index,
-        )
-        if quarantined is not None:
-            yield quarantined
+            quarantined = self._record_validation_failure(
+                ctx=ctx,
+                row=normalized_row,
+                error_msg=safe_validation_error_text(e, self._schema_class),
+                source_row_index=source_row_index,
+            )
+            if quarantined is not None:
+                yield quarantined
+            return
+
+        # Schema growth, the contract and the raw-name resolution are published
+        # together below, and only for a row every check accepted.
+        try:
+            admitted = admit_source_row(
+                validated,
+                schema_config=self._schema_config,
+                builder=self._contract_builder,
+                contract=self.get_schema_contract(),
+                resolution=prospective_resolution,
+                infer_sparse=True,
+                source_row_index=source_row_index,
+            )
+        except ContractRowRejected as e:
+            # Type drift on an established field. The text names fields and
+            # types, never a value.
+            quarantined = self._record_validation_failure(
+                ctx=ctx,
+                row=validated.to_row(),
+                error_msg=str(e),
+                source_row_index=source_row_index,
+            )
+            if quarantined is not None:
+                yield quarantined
+            return
+        except ContractFieldLimitExceeded as e:
+            quarantined = self._record_validation_failure(
+                ctx=ctx,
+                row=normalized_row,
+                error_msg=str(e),
+                source_row_index=source_row_index,
+            )
+            if quarantined is not None:
+                yield quarantined
+            return
+        self._contract_builder = admitted.builder
+        self.set_schema_contract(admitted.contract)
+        self._field_resolution = admitted.resolution
+        self._first_valid_row_processed = True
+        yield admitted.source_row
 
     def _record_parse_error(
         self,

@@ -63,7 +63,7 @@ class TextSource(BaseSource):
     name = "text"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:4d607b68926d24d6"
+    source_file_hash: str | None = "sha256:402e57cc0f580824"
     config_model = TextSourceConfig
     _on_validation_failure: str
 
@@ -245,39 +245,52 @@ class TextSource(BaseSource):
         except ValidationError as exc:
             # Input-free text: str(exc) echoes the offending Tier-3 value
             # into audit surfaces (elspeth-a300402c58).
-            rejected_row, error_text = row, safe_validation_error_text(exc, self._schema_class)
-        else:
-            try:
-                admitted = admit_source_row(
-                    validated,
-                    schema_config=self._schema_config,
-                    builder=self._contract_builder,
-                    contract=self.get_schema_contract(),
-                    resolution=None,
-                    infer_sparse=False,
-                )
-            except ContractRowRejected as exc:
-                # A contract rejection names fields and types, never a value.
-                rejected_row, error_text = validated.to_row(), str(exc)
-            else:
-                self._contract_builder = admitted.builder
-                self.set_schema_contract(admitted.contract)
-                self._first_valid_row_processed = True
-                yield SourceRow.valid(admitted.row, contract=admitted.contract, source_row_index=source_row_index)
-                return
-        ctx.record_validation_error(
-            row=rejected_row,
-            error=error_text,
-            schema_mode=self._schema_config.mode,
-            destination=self._on_validation_failure,
-        )
-        if self._on_validation_failure != "discard":
-            yield SourceRow.quarantined(
-                row=rejected_row,
+            error_text = safe_validation_error_text(exc, self._schema_class)
+            ctx.record_validation_error(
+                row=row,
                 error=error_text,
+                schema_mode=self._schema_config.mode,
                 destination=self._on_validation_failure,
+            )
+            if self._on_validation_failure != "discard":
+                yield SourceRow.quarantined(
+                    row=row,
+                    error=error_text,
+                    destination=self._on_validation_failure,
+                    source_row_index=source_row_index,
+                )
+            return
+        try:
+            admitted = admit_source_row(
+                validated,
+                schema_config=self._schema_config,
+                builder=self._contract_builder,
+                contract=self.get_schema_contract(),
+                resolution=None,
+                infer_sparse=False,
                 source_row_index=source_row_index,
             )
+        except ContractRowRejected as exc:
+            # A contract rejection names fields and types, never a value.
+            validated_row = validated.to_row()
+            ctx.record_validation_error(
+                row=validated_row,
+                error=str(exc),
+                schema_mode=self._schema_config.mode,
+                destination=self._on_validation_failure,
+            )
+            if self._on_validation_failure != "discard":
+                yield SourceRow.quarantined(
+                    row=validated_row,
+                    error=str(exc),
+                    destination=self._on_validation_failure,
+                    source_row_index=source_row_index,
+                )
+            return
+        self._contract_builder = admitted.builder
+        self.set_schema_contract(admitted.contract)
+        self._first_valid_row_processed = True
+        yield admitted.source_row
 
     def _record_parse_error(
         self,

@@ -163,7 +163,7 @@ class CSVSource(BaseSource):
     name = "csv"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:996f821f6d839de3"
+    source_file_hash: str | None = "sha256:371b7d169533bae2"
     # Structural observed-cell fact (elspeth-e6e552ce34): csv.reader yields
     # strings, and observed schemas preserve parsed cells untouched (module
     # docstring), so under mode: observed EVERY emitted cell is str by
@@ -639,6 +639,7 @@ class CSVSource(BaseSource):
                         contract=self.get_schema_contract(),
                         resolution=self._field_resolution,
                         infer_sparse=False,
+                        source_row_index=row_num - 1,
                     )
                 except ContractRowRejected as exc:
                     validated_row = validated.to_row()
@@ -660,11 +661,7 @@ class CSVSource(BaseSource):
                 self.set_schema_contract(admitted.contract)
                 first_valid_row_processed = True
 
-                yield SourceRow.valid(
-                    admitted.row,
-                    contract=admitted.contract,
-                    source_row_index=row_num - 1,
-                )
+                yield admitted.source_row
             except ValidationError as e:
                 # Input-free text: str(e) echoes the offending Tier-3 value
                 # into audit surfaces (elspeth-a300402c58).

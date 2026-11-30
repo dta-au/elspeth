@@ -407,7 +407,7 @@ class AzureBlobSource(BaseSource):
     name = "azure_blob"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:96909b150373db18"
+    source_file_hash: str | None = "sha256:c5397464adb029ea"
     config_model = AzureBlobSourceConfig
 
     usage_when_to_use: str = (
@@ -1276,51 +1276,77 @@ class AzureBlobSource(BaseSource):
             # Validate and potentially coerce row data
             validated = self._schema_class.model_validate(row_to_validate)
         except ValidationError as e:
-            # This is a trust boundary: external data may be invalid.
+            # This is a trust boundary: external data may be invalid. Record the
+            # failure, then yield the quarantined row for routing; under
+            # "discard" the row is intentionally dropped.
             # Input-free text: str(e) echoes the offending Tier-3 value
             # into audit surfaces (elspeth-a300402c58).
-            rejected_row, error_text = row_to_validate, safe_validation_error_text(e, self._schema_class)
-        else:
-            # Schema growth, the contract and the raw-name resolution are
-            # published together, and only for a row every check accepted.
-            try:
-                admitted = admit_source_row(
-                    validated,
-                    schema_config=self._schema_config,
-                    builder=self._contract_builder,
-                    contract=self.get_schema_contract(),
-                    resolution=prospective_resolution,
-                    infer_sparse=self._format in ("json", "jsonl"),
-                )
-            except ContractRowRejected as e:
-                # Type drift on an established field. The text names fields
-                # and types, never a value.
-                rejected_row, error_text = validated.to_row(), str(e)
-            except ContractFieldLimitExceeded as e:
-                rejected_row, error_text = row_to_validate, str(e)
-            else:
-                self._contract_builder = admitted.builder
-                self.set_schema_contract(admitted.contract)
-                self._field_resolution = admitted.resolution
-                self._first_valid_row_processed = True
-                yield SourceRow.valid(admitted.row, contract=admitted.contract, source_row_index=source_row_index)
-                return
-
-        # Record the failure in the audit trail, then yield the quarantined
-        # row for routing. Under "discard" the row is intentionally dropped.
-        ctx.record_validation_error(
-            row=rejected_row,
-            error=error_text,
-            schema_mode=self._schema_config.mode,
-            destination=self._on_validation_failure,
-        )
-        if self._on_validation_failure != "discard":
-            yield SourceRow.quarantined(
-                row=rejected_row,
+            error_text = safe_validation_error_text(e, self._schema_class)
+            ctx.record_validation_error(
+                row=row_to_validate,
                 error=error_text,
+                schema_mode=self._schema_config.mode,
                 destination=self._on_validation_failure,
+            )
+            if self._on_validation_failure != "discard":
+                yield SourceRow.quarantined(
+                    row=row_to_validate,
+                    error=error_text,
+                    destination=self._on_validation_failure,
+                    source_row_index=source_row_index,
+                )
+            return
+
+        # Schema growth, the contract and the raw-name resolution are published
+        # together below, and only for a row every check accepted.
+        try:
+            admitted = admit_source_row(
+                validated,
+                schema_config=self._schema_config,
+                builder=self._contract_builder,
+                contract=self.get_schema_contract(),
+                resolution=prospective_resolution,
+                infer_sparse=self._format in ("json", "jsonl"),
                 source_row_index=source_row_index,
             )
+        except ContractRowRejected as e:
+            # Type drift on an established field. The text names fields and
+            # types, never a value.
+            validated_row = validated.to_row()
+            ctx.record_validation_error(
+                row=validated_row,
+                error=str(e),
+                schema_mode=self._schema_config.mode,
+                destination=self._on_validation_failure,
+            )
+            if self._on_validation_failure != "discard":
+                yield SourceRow.quarantined(
+                    row=validated_row,
+                    error=str(e),
+                    destination=self._on_validation_failure,
+                    source_row_index=source_row_index,
+                )
+            return
+        except ContractFieldLimitExceeded as e:
+            ctx.record_validation_error(
+                row=row_to_validate,
+                error=str(e),
+                schema_mode=self._schema_config.mode,
+                destination=self._on_validation_failure,
+            )
+            if self._on_validation_failure != "discard":
+                yield SourceRow.quarantined(
+                    row=row_to_validate,
+                    error=str(e),
+                    destination=self._on_validation_failure,
+                    source_row_index=source_row_index,
+                )
+            return
+        self._contract_builder = admitted.builder
+        self.set_schema_contract(admitted.contract)
+        self._field_resolution = admitted.resolution
+        self._first_valid_row_processed = True
+        yield admitted.source_row
 
     def close(self) -> None:
         """Release the owned Azure clients, transport and credential exactly once."""

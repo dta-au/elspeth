@@ -435,8 +435,6 @@ files:
   src/elspeth/plugins/sinks/text_sink.py:
     Mapping[str, object]: 1
     dict[str, Any]: 3
-  src/elspeth/plugins/sources/_schema_admission.py:
-    dict[str, Any]: 1
   src/elspeth/plugins/sources/aws_s3_source.py:
     Mapping[str, Any]: 1
     Mapping[str, object]: 3
@@ -1116,6 +1114,6 @@ totals:
   Mapping[str, object]: 319
   MutableMapping[str, Any]: 9
   boundary: 70
-  dict[str, Any]: 1112
+  dict[str, Any]: 1111
   dict[str, object]: 398
-  soft: 2656
+  soft: 2655

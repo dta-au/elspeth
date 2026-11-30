@@ -304,7 +304,7 @@ class DataverseSource(BaseSource):
     _normalizes_external_names = True
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:7e1e7e18e723d1d3"
+    source_file_hash: str | None = "sha256:b121d0bc15ac2db4"
     determinism = Determinism.EXTERNAL_CALL  # Live REST API, not static file read
     config_model = DataverseSourceConfig
 
@@ -1068,6 +1068,7 @@ class DataverseSource(BaseSource):
                             contract=self.get_schema_contract(),
                             resolution=prospective_resolution,
                             infer_sparse=True,
+                            source_row_index=current_source_row_index,
                         )
                     except (ContractFieldLimitExceeded, ContractRowRejected) as e:
                         validated_row = validated.to_row()
@@ -1091,7 +1092,7 @@ class DataverseSource(BaseSource):
                     self._field_resolution = admitted.resolution
                     self._first_valid_row_processed = True
                     self._rows_yielded += 1
-                    yield SourceRow.valid(admitted.row, contract=admitted.contract, source_row_index=current_source_row_index)
+                    yield admitted.source_row
 
         except DataverseClientError as e:
             self._record_page_call(

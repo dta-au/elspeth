@@ -63,7 +63,7 @@ class PowerAutomateSource(BaseSource, CanonicalJSONSourceReadCapability):
     name = "power_automate"
     plugin_version = "1.0.0"
     determinism = Determinism.EXTERNAL_CALL
-    source_file_hash: str | None = "sha256:e7b87b7c52c48cc0"
+    source_file_hash: str | None = "sha256:a7db3084332a6628"
     config_model = PowerAutomateSourceConfig
     _normalizes_external_names = True
     observed_value_type: ClassVar[str | None] = None
@@ -262,6 +262,7 @@ class PowerAutomateSource(BaseSource, CanonicalJSONSourceReadCapability):
                 contract=self.get_schema_contract(),
                 resolution=prospective_resolution,
                 infer_sparse=True,
+                source_row_index=source_row_index,
             )
         except ContractRowRejected:
             return self._reject_candidate(candidate, ctx, source_row_index=source_row_index, code="row_contract_invalid")
@@ -270,7 +271,7 @@ class PowerAutomateSource(BaseSource, CanonicalJSONSourceReadCapability):
         self._contract_builder = admitted.builder
         self._field_resolution = admitted.resolution
         self.set_schema_contract(admitted.contract)
-        return SourceRow.valid(admitted.row, contract=admitted.contract, source_row_index=source_row_index)
+        return admitted.source_row
 
     def get_field_resolution(self) -> tuple[Mapping[str, str], str | None] | None:
         if self._field_resolution is None:
