@@ -45,7 +45,7 @@ from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.enums import BatchStatus, FrameKind, OutputMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identity import LineageFrame
-from elspeth.contracts.scheduler import TokenWorkItem
+from elspeth.contracts.scheduler import CollectorGroupAwaitingVerdict, TokenWorkItem
 from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape.batch_lineage import batch_retry_lineage_ids, recorded_failure_verdict_condition
@@ -544,11 +544,13 @@ class BarrierRestoreReadModel:
         )
         return tuple((str(row.group_id), str(row.node_id)) for row in self._ops.execute_fetchall(query))
 
-    def collector_groups_awaiting_verdict(self, *, run_id: str, closers: Sequence[tuple[str, str, str]]) -> tuple[tuple[str, str], ...]:
+    def collector_groups_awaiting_verdict(
+        self, *, run_id: str, closers: Sequence[tuple[str, str, str]]
+    ) -> tuple[CollectorGroupAwaitingVerdict, ...]:
         """Collector groups the loss ledger names that no closer has closed yet.
 
         ``closers`` is ``(closer_name, collector_node_id, policy)`` per
-        configured collector. Returns ``(closer_name, group_id)`` rows.
+        configured collector.
 
         A group is closed when any of these durable facts holds:
 
@@ -565,9 +567,10 @@ class BarrierRestoreReadModel:
         restore that rebuilds ledger-only groups all read it, so they cannot
         disagree about a group.
         """
-        awaiting: list[tuple[str, str]] = []
+        awaiting: list[CollectorGroupAwaitingVerdict] = []
         for closer_name, collector_node_id, policy in closers:
             lost = func.count(func.distinct(group_losses_table.c.member_key)).label("lost")
+            adopted = func.count(group_losses_table.c.adopted_epoch).label("adopted")
             completed_here = (
                 select(node_states_table.c.state_id)
                 .select_from(
@@ -586,7 +589,7 @@ class BarrierRestoreReadModel:
                 .exists()
             )
             query = (
-                select(group_losses_table.c.group_id, group_records_table.c.member_count, lost)
+                select(group_losses_table.c.group_id, group_records_table.c.member_count, lost, adopted)
                 .join(
                     group_records_table,
                     and_(
@@ -613,7 +616,13 @@ class BarrierRestoreReadModel:
             for row in self._ops.execute_fetchall(query):
                 if policy == "best_effort" and int(row.lost) >= int(row.member_count):
                     continue
-                awaiting.append((closer_name, str(row.group_id)))
+                awaiting.append(
+                    CollectorGroupAwaitingVerdict(
+                        closer_name=closer_name,
+                        group_id=str(row.group_id),
+                        has_adopted_loss=int(row.adopted) > 0,
+                    )
+                )
         return tuple(awaiting)
 
     def get_token_mint_step(self, *, run_id: str, token_id: str) -> int | None:

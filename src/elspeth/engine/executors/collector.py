@@ -64,6 +64,7 @@ from elspeth.engine.journal_restore import CollectorJournalRestorer
 from elspeth.engine.spans import SpanFactory
 
 if TYPE_CHECKING:
+    from elspeth.contracts.scheduler import CollectorGroupAwaitingVerdict
     from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
     from elspeth.engine.clock import Clock
     from elspeth.engine.tokens import TokenManager
@@ -839,10 +840,12 @@ class CollectorExecutor:
         # A group can be known to the loss ledger alone: every member so far
         # was lost, so no BLOCKED row exists to rebuild it from, and an
         # adopted loss is never replayed. Rebuild each such group that still
-        # owes a verdict; a settled one is parked for the same sweep.
+        # owes a verdict; a settled one is parked for the same sweep. A group
+        # whose losses are all unadopted is left to the intake replay.
         built_keys = {key for key, _pending in built_groups}
-        for key in self.groups_awaiting_verdict():
-            if key in built_keys or key in self._completed_keys:
+        for awaiting in self.groups_awaiting_verdict():
+            key = (awaiting.closer_name, awaiting.group_id)
+            if not awaiting.has_adopted_loss or key in built_keys or key in self._completed_keys:
                 continue
             collector_name, group_id = key
             pending = self._open_group(collector_name, group_id, first_arrival=restore_now, resume_checkpoint_id=resume_checkpoint_id)
@@ -929,8 +932,8 @@ class CollectorExecutor:
             raise
         return tuple(outcomes)
 
-    def groups_awaiting_verdict(self) -> tuple[tuple[str, str], ...]:
-        """``(collector_name, group_id)`` for every ledger group no closer has closed (the shared durable read)."""
+    def groups_awaiting_verdict(self) -> tuple[CollectorGroupAwaitingVerdict, ...]:
+        """Every ledger group no closer has closed (the shared durable read)."""
         return self._barrier_restore_reads.collector_groups_awaiting_verdict(
             run_id=self._run_id,
             closers=tuple((name, str(node_id), self._scopes[name].policy) for name, node_id in self._node_ids.items()),

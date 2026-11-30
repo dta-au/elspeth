@@ -1786,6 +1786,7 @@ class TestResumeFinalizesAsFailed:
         mock_factory = _covered_factory()
         mock_factory.scheduler.count_active_work.return_value = 0
         mock_factory.barrier_restore.pending_empty_expansion_groups.return_value = ()
+        mock_factory.barrier_restore.collector_groups_awaiting_verdict.return_value = ()
         mock_factory.data_flow.sweep_deferred_invariants_or_crash = MagicMock(spec=object)
         mock_factory.run_lifecycle.finalize_run = MagicMock(spec=object)
         # ADR-030 §A.3 (slice 4): resume() always starts a RunHeartbeatThread.
@@ -1944,6 +1945,7 @@ class TestResumeFinalizesAsFailed:
         mock_factory = _covered_factory()
         mock_factory.scheduler.count_active_work.return_value = 0
         mock_factory.barrier_restore.pending_empty_expansion_groups.return_value = ()
+        mock_factory.barrier_restore.collector_groups_awaiting_verdict.return_value = ()
         mock_factory.data_flow.sweep_deferred_invariants_or_crash = MagicMock(spec=DataFlowRepository.sweep_deferred_invariants_or_crash)
         mock_factory.run_lifecycle.finalize_run = MagicMock(spec=RunLifecycleRepository.finalize_run)
         # F2 (resume-fork-reemit): rows_processed is now sourced from a dedicated

@@ -15,6 +15,7 @@ from elspeth.contracts import PipelineRow, RunStatus
 from elspeth.contracts.errors import GracefulShutdownError
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.core.checkpoint import RecoveryManager
+from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
     collector_group_failures_table,
@@ -540,10 +541,30 @@ def test_group_reopened_by_a_loss_settles_on_the_resume(tmp_path: Path, monkeypa
         assert None not in conn.execute(select(group_losses_table.c.adopted_epoch)).scalars().all()
 
 
-def test_loss_adopted_before_a_fault_still_gets_its_group_verdict_on_the_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The only member's loss is adopted, and the run faults before the group's verdict is written. The
-    resume cannot rely on the loss being replayed: an adopted loss is not replayed again."""
+def _groups_awaiting_verdict(env: dict[str, Any]) -> list[bool]:
+    """Whether each ledger group no closer has closed carries an adopted loss."""
+    with env["db"].connection() as conn:
+        run_id = conn.execute(select(runs_table.c.run_id)).scalar_one()
+    awaiting = RecorderFactory(env["db"]).barrier_restore.collector_groups_awaiting_verdict(
+        run_id=run_id,
+        closers=env["graph"].get_group_bindings().collector_closers(),
+    )
+    return [group.has_adopted_loss for group in awaiting]
+
+
+@pytest.mark.parametrize("policy", ["require_all", "best_effort"])
+def test_loss_adopted_before_a_fault_still_gets_its_group_verdict_on_the_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str
+) -> None:
+    """The only member's loss is adopted, and the run faults before the group is closed. The resume
+    cannot rely on the loss being replayed: an adopted loss is not replayed again.
+
+    A require_all group still owes its failure verdict. A best_effort group with its whole roster lost
+    is closed by policy and writes nothing, so it must not count as owed.
+    """
     docs = [{"id": 1, "items": [1]}]
+    body = _COLLECTOR_ARM.replace("policy: require_all", f"policy: {policy}")
+    verdicts = ["collector_missing_members"] if policy == "require_all" else []
 
     def lose_member(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
         return TransformResult.error({"reason": "deliberate_failure"}, retryable=False)
@@ -552,11 +573,12 @@ def test_loss_adopted_before_a_fault_still_gets_its_group_verdict_on_the_resume(
         raise _BacklogFault("fault after the loss is adopted")
 
     monkeypatch.setattr(ValueTransform, "process", lose_member)
-    control_env = build_pipeline(tmp_path / "control", _COLLECTOR_ARM, docs)
+    control_env = build_pipeline(tmp_path / "control", body, docs)
     control = run_pipeline(control_env).to_dict()
-    assert _group_verdicts(control_env) == ["collector_missing_members"]
+    assert _group_verdicts(control_env) == verdicts
+    assert _groups_awaiting_verdict(control_env) == []
 
-    env = build_pipeline(tmp_path / "cut", _COLLECTOR_ARM, docs)
+    env = build_pipeline(tmp_path / "cut", body, docs)
     with monkeypatch.context() as fault_patch:
         fault_patch.setattr(CollectorExecutor, "notify_member_lost", fault_before_the_verdict)
         with pytest.raises(_BacklogFault):
@@ -572,10 +594,12 @@ def test_loss_adopted_before_a_fault_still_gets_its_group_verdict_on_the_resume(
             )
         ).scalars().all() == ["failed"]
     assert _group_verdicts(env) == []
+    assert _groups_awaiting_verdict(env) == ([True] if policy == "require_all" else [])
 
     resumed = resume_pipeline(env).to_dict()
 
     control.pop("run_id")
     resumed.pop("run_id")
-    assert _group_verdicts(env) == ["collector_missing_members"]
+    assert _group_verdicts(env) == verdicts
+    assert _groups_awaiting_verdict(env) == []
     assert resumed == control

@@ -91,6 +91,20 @@ class BufferedOutcomeSpec:
         freeze_fields(self, "context")
 
 
+@dataclass(frozen=True, slots=True)
+class CollectorGroupAwaitingVerdict:
+    """One collector group the loss ledger names that no closer has closed.
+
+    ``has_adopted_loss`` separates the two ways the group reaches a verdict:
+    an unadopted loss is replayed by the next intake pass, which reopens the
+    group; an adopted loss is never replayed, so only a restore can rebuild it.
+    """
+
+    closer_name: str
+    group_id: str
+    has_adopted_loss: bool
+
+
 @dataclass(frozen=True)
 class GroupLossSpec:
     """Durable group-loss record riding a lossy disposition (spec §6.2, rev 3.2).

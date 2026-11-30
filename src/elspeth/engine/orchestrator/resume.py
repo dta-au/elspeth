@@ -117,6 +117,7 @@ from elspeth.engine.retry import RetryManager
 
 if TYPE_CHECKING:
     from elspeth.contracts.payload_store import PayloadStore
+    from elspeth.contracts.scheduler import CollectorGroupAwaitingVerdict
     from elspeth.core.checkpoint import CheckpointManager
     from elspeth.core.checkpoint.recovery import RecoveryManager
     from elspeth.core.config import ElspethSettings
@@ -1056,7 +1057,7 @@ class ResumeCoordinator:
             # additional database query cannot change the branch decision.
             has_active_scheduler_work = not state.has_restored_barrier_work and factory.scheduler.count_active_work(run_id=run_id) > 0
             pending_empty_collector_groups: tuple[tuple[str, str], ...] = ()
-            collector_groups_awaiting_verdict: tuple[tuple[str, str], ...] = ()
+            collector_groups_awaiting_verdict: tuple[CollectorGroupAwaitingVerdict, ...] = ()
             if not state.has_restored_barrier_work and not has_active_scheduler_work:
                 require_all_opener_node_ids = tuple(
                     str(node_id)
