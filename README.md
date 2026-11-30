@@ -91,10 +91,9 @@ describe what is exported and how to configure it.
 
 ## What changed in 0.8.19
 
-0.8.19 settles stuck web runs with a reason, shows a known per-row input cost
-on LLM nodes, and fixes prompt-guard, audit-record, collector and recovery
-paths. See the [release notes](CHANGELOG.md) for the specific behaviour and
-upgrade actions.
+0.8.19 settles stuck web runs with a reason and fixes prompt-guard,
+audit-record, collector and recovery paths. See the [release notes](CHANGELOG.md)
+for the specific behaviour and upgrade actions.
 
 Session epoch 79 and Landscape epoch 51 are unchanged from 0.8.18; this release
 adds no schema-epoch cutover, and existing 0.8.18 session and Landscape stores
