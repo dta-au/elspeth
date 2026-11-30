@@ -14,7 +14,7 @@ from collections.abc import Iterator
 import pytest
 from tests.fixtures.landscape import make_recorder_with_run
 from tests.helpers.postgres_target import postgres_test_target
-from tests.unit.engine.test_adr030_slice3_intake import TestGroupLossHandOff
+from tests.unit.engine import test_adr030_slice3_intake as intake
 from tests.unit.engine.test_processor import _TEST_LEADER_WORKER_ID
 
 from elspeth.core.landscape.database import LandscapeDB
@@ -44,9 +44,9 @@ def made() -> Iterator[tuple[LandscapeDB, RecorderFactory]]:
 
 @pytest.mark.parametrize("deposed", [False, True])
 def test_a_deposed_leader_commits_no_loss_with_its_claim(made: tuple[LandscapeDB, RecorderFactory], deposed: bool) -> None:
-    TestGroupLossHandOff().check_no_loss_with_the_claim(deposed, made)
+    intake.TestGroupLossHandOff().check_no_loss_with_the_claim(deposed, made)
 
 
 @pytest.mark.parametrize("deposed", [False, True])
 def test_a_deposed_leader_commits_no_loss_outside_a_claim(made: tuple[LandscapeDB, RecorderFactory], deposed: bool) -> None:
-    TestGroupLossHandOff().check_no_loss_outside_a_claim(deposed, made)
+    intake.TestGroupLossHandOff().check_no_loss_outside_a_claim(deposed, made)
