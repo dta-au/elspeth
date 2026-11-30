@@ -2498,7 +2498,7 @@ class RowProcessor:
                     transform,
                     token,
                     ctx,
-                    reason="cancelled_after_partial_work" if earlier_operation_ran else "shutdown_requested",
+                    reason="shutdown_requested",
                     state_id=state_id,
                     retryable=False,
                 )
