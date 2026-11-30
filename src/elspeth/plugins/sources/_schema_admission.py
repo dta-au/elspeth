@@ -48,8 +48,6 @@ def admit_source_row(
     mapping = resolution.resolution_mapping if resolution is not None else {name: name for name in row}
     if builder is None:
         builder = ContractBuilder(contract if contract is not None else create_contract_from_config(schema_config, mapping))
-    elif not builder.contract.locked:
-        builder = ContractBuilder(create_contract_from_config(schema_config, mapping))
     first = not builder.contract.locked or not infer_sparse
     permit = builder.validate_row(row, mapping, first=first)
     accepted_resolution = resolution.for_validated_row(permit) if resolution is not None else None
