@@ -410,3 +410,49 @@ def test_branch_arriving_after_its_group_failed_is_decided_the_same_after_a_resu
     assert "deliberate_failure" in _failure_reasons(control_env)
     assert _failure_reasons(env) == _failure_reasons(control_env)
     assert resumed == control
+
+
+def test_stop_inside_the_last_claim_that_loses_a_branch_stamps_the_derived_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """One branch is held at a require_all coalesce; the other branch's claim is the run's last work and is
+    error-routed. The loss is applied inside that claim, so a stop that lands during it prevents nothing."""
+    original_process = ValueTransform.process
+
+    def lose_the_second_branch(event: threading.Event | None) -> Any:
+        calls: list[str] = []
+
+        def process(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+            result = original_process(self, row, ctx)
+            marker = result.row["marker"] if result.row is not None else None
+            if marker not in {"a1", "a2"}:
+                return result
+            calls.append(marker)
+            if len(calls) == 2:
+                if event is not None:
+                    event.set()
+                return TransformResult.error({"reason": "deliberate_failure"}, retryable=False)
+            return result
+
+        return process
+
+    def build(root: Path) -> dict[str, Any]:
+        return _build(root, "flat", settings_edit=lambda text: text.replace("policy: best_effort", "policy: require_all"))
+
+    control_env = build(tmp_path / "control")
+    with monkeypatch.context() as patcher:
+        patcher.setattr(ValueTransform, "process", lose_the_second_branch(None))
+        control = _run(control_env).to_dict()
+
+    env = build(tmp_path / "stopped")
+    event = threading.Event()
+    with monkeypatch.context() as patcher:
+        patcher.setattr(ValueTransform, "process", lose_the_second_branch(event))
+        stopped = _run(env, event).to_dict()
+
+    assert event.is_set()
+    control.pop("run_id")
+    stopped.pop("run_id")
+    assert stopped == control
+    assert control["status"] == "completed_with_failures"
+    assert _failure_reasons(env) == _failure_reasons(control_env)
+    with env["db"].connection() as conn:
+        assert conn.execute(select(runs_table.c.status)).scalar_one() == "completed_with_failures"
