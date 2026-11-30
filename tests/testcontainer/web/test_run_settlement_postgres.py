@@ -83,6 +83,9 @@ _DEADLINE = 240.0
 # stretch without a change in the recorded work, across every phase and under load, is about 45 s.
 _STALL_SECONDS = 120.0
 _SAGA_CEILING_SECONDS = 900.0
+# Each poll reads the run row and eight work counts; a 120 s stall limit needs no finer sampling, and the
+# polls must not add load to the host whose speed they measure.
+_SAGA_POLL_SECONDS = 1.0
 # The engine's default scheduler item lease (300 s) plus slack.
 _ITEM_LEASE_DEADLINE = 360.0
 _MID_READ_MESSAGE = "This run was interrupted while reading its input; run it again."
@@ -380,6 +383,7 @@ class _Harness:
             lambda: self.work_progress(run_id),
             stall_seconds=_STALL_SECONDS,
             ceiling_seconds=_SAGA_CEILING_SECONDS,
+            poll_seconds=_SAGA_POLL_SECONDS,
             describe=describe,
         )
 
@@ -401,6 +405,7 @@ class _Harness:
 
             return (
                 (row.status, row.saga_state, row.owner_instance_id),
+                count(rows_table, rows_table.c.run_id == run_id),
                 by_state(token_work_items_table.c.status, token_work_items_table.c.run_id == run_id),
                 count(token_outcomes_table, token_outcomes_table.c.run_id == run_id),
                 by_state(node_states_table.c.status, node_states_table.c.run_id == run_id),
@@ -408,7 +413,8 @@ class _Harness:
                 count(sink_effect_members_table, sink_effect_members_table.c.run_id == run_id),
                 tuple(
                     sorted(
-                        conn.execute(
+                        (state, attempts)
+                        for state, attempts in conn.execute(
                             select(sink_effect_attempts_table.c.state, func.count())
                             .select_from(
                                 sink_effect_attempts_table.join(

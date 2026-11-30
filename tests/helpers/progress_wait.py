@@ -10,14 +10,14 @@ bounds work which progresses without ever finishing.
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Hashable
+from collections.abc import Callable
 
 import pytest
 
 
 def wait_while_progressing[T](
     reached: Callable[[], T | None],
-    progress: Callable[[], Hashable],
+    progress: Callable[[], object],
     *,
     stall_seconds: float,
     describe: Callable[[], str],
@@ -28,9 +28,14 @@ def wait_while_progressing[T](
 ) -> T:
     """Return ``reached()``'s first truthy value.
 
-    ``progress()`` returns a comparable snapshot of the work, for example per-state
-    counts; any change counts as progress. ``describe()`` is called only on failure,
-    to say what state the work was left in.
+    ``progress()`` returns a snapshot of the work compared with ``!=``, for example
+    per-state counts; any change counts as progress. The first snapshot is taken
+    before the first ``reached()``. ``describe()`` is called only on failure, to say
+    what state the work was left in. An exception from any callback propagates.
+
+    Both limits are checked between polls, so a slow ``reached()`` or ``progress()``
+    can overrun them, and a callback that blocks is never interrupted. A change seen
+    after a long gap counts as progress even if the gap exceeded ``stall_seconds``.
     """
     start = clock()
     snapshot = progress()

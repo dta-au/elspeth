@@ -6,22 +6,30 @@ import pytest
 from tests.helpers.progress_wait import wait_while_progressing
 
 _VIRTUAL_LIMIT_SECONDS = 100_000.0
+_CLOCK_READ_LIMIT = 1_000_000
 
 
 class _FakeTime:
     """A clock that only moves when the wait sleeps.
 
-    Past a virtual day the wait has evidently lost its exit, so the clock fails the
-    test instead of letting a broken wait spin forever.
+    Past a virtual day, or a million clock reads, the wait has evidently lost its exit
+    (or stopped sleeping), so the clock fails the test instead of letting a broken wait
+    spin forever.
     """
 
     def __init__(self) -> None:
         self.now = 0.0
+        self.reads = 0
+        self.sleeps: list[float] = []
 
     def clock(self) -> float:
+        self.reads += 1
+        if self.reads > _CLOCK_READ_LIMIT:
+            raise AssertionError(f"the wait read the clock {_CLOCK_READ_LIMIT} times without returning")
         return self.now
 
     def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
         self.now += seconds
         if self.now > _VIRTUAL_LIMIT_SECONDS:
             raise AssertionError(f"the wait never returned within {_VIRTUAL_LIMIT_SECONDS} virtual seconds")
@@ -91,3 +99,95 @@ def test_the_ceiling_bounds_endless_progress() -> None:
         )
 
     assert 600.0 <= fake.now <= 600.0 + 0.25
+
+
+def test_sleeps_the_requested_poll_interval() -> None:
+    fake = _FakeTime()
+
+    with pytest.raises(pytest.fail.Exception, match="no progress"):
+        wait_while_progressing(
+            lambda: None, lambda: "same", stall_seconds=10.0, describe=lambda: "", clock=fake.clock, sleep=fake.sleep, poll_seconds=1.0
+        )
+
+    assert fake.sleeps and set(fake.sleeps) == {1.0}
+    assert 10.0 <= fake.now <= 11.0
+
+
+def test_a_falsy_value_is_not_reached() -> None:
+    fake = _FakeTime()
+    answers = iter([0, "", None, "row"])
+
+    value = wait_while_progressing(
+        lambda: next(answers), lambda: "same", stall_seconds=60.0, describe=lambda: "", clock=fake.clock, sleep=fake.sleep
+    )
+
+    assert value == "row"
+    assert len(fake.sleeps) == 3
+
+
+def test_takes_the_first_snapshot_before_checking_the_condition() -> None:
+    fake = _FakeTime()
+    calls: list[str] = []
+
+    def reached() -> str:
+        calls.append("reached")
+        return "done"
+
+    def progress() -> int:
+        calls.append("progress")
+        return 0
+
+    wait_while_progressing(reached, progress, stall_seconds=60.0, describe=lambda: "", clock=fake.clock, sleep=fake.sleep)
+
+    assert calls == ["progress", "reached"]
+
+
+@pytest.mark.parametrize("failing", ["reached", "progress"])
+def test_a_callback_error_propagates_unchanged(failing: str) -> None:
+    fake = _FakeTime()
+
+    class _Broken(Exception):
+        pass
+
+    def broken() -> None:
+        raise _Broken("database went away")
+
+    callbacks = {"reached": lambda: None, "progress": lambda: "same"}
+    callbacks[failing] = broken
+
+    with pytest.raises(_Broken, match="database went away"):
+        wait_while_progressing(
+            callbacks["reached"], callbacks["progress"], stall_seconds=60.0, describe=lambda: "", clock=fake.clock, sleep=fake.sleep
+        )
+
+
+def test_describe_is_called_only_on_failure() -> None:
+    fake = _FakeTime()
+    described: list[int] = []
+
+    def describe() -> str:
+        described.append(1)
+        return "state"
+
+    answers = iter([None, None, "done"])
+    wait_while_progressing(lambda: next(answers), lambda: "same", stall_seconds=60.0, describe=describe, clock=fake.clock, sleep=fake.sleep)
+    assert described == []
+
+    with pytest.raises(pytest.fail.Exception, match=r"no progress.*state"):
+        wait_while_progressing(lambda: None, lambda: "same", stall_seconds=60.0, describe=describe, clock=fake.clock, sleep=fake.sleep)
+    assert described == [1]
+
+
+def test_the_ceiling_failure_says_what_state_the_work_reached() -> None:
+    fake = _FakeTime()
+
+    with pytest.raises(pytest.fail.Exception, match=r"still progressing after 600\.0 s.*left at step 2400"):
+        wait_while_progressing(
+            lambda: None,
+            fake.clock,
+            stall_seconds=60.0,
+            describe=lambda: f"left at step {int(fake.now / 0.25)}",
+            clock=fake.clock,
+            sleep=fake.sleep,
+            ceiling_seconds=600.0,
+        )
