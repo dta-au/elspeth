@@ -2080,12 +2080,17 @@ def test_env_profile_pool_reaches_transform_and_ordered_stays_sequential(monkeyp
     }
 
     pooled = registry.lower_options(PluginId("transform", "llm"), alias="operator", safe_options=options)
-    assert LLMTransform(cast(dict[str, Any], deep_thaw(pooled.executable_options)))._pool_size == 5
+    pooled_transform = LLMTransform(cast(dict[str, Any], deep_thaw(pooled.executable_options)))
+    assert pooled_transform._pool_size == 5
+    assert pooled_transform._query_executor is not None
+    assert pooled_transform._query_executor.pool_size == 5
 
     ordered = registry.lower_options(
         PluginId("transform", "llm"), alias="operator", safe_options={**options, "query_input_mode": "ordered"}
     )
-    assert LLMTransform(cast(dict[str, Any], deep_thaw(ordered.executable_options)))._pool_size == 1
+    ordered_transform = LLMTransform(cast(dict[str, Any], deep_thaw(ordered.executable_options)))
+    assert ordered_transform._pool_size == 1
+    assert ordered_transform._query_executor is None
 
 
 @pytest.mark.parametrize("pool_size", [1, 5])
