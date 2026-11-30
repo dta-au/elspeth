@@ -23,7 +23,7 @@ from elspeth.core.checkpoint import RecoveryManager
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import runs_table, token_outcomes_table, token_work_items_table
 from elspeth.engine.orchestrator import resume as resume_module
-from elspeth.engine.orchestrator import run_lifecycle
+from elspeth.engine.orchestrator import run_lifecycle, source_iteration
 from elspeth.engine.orchestrator.sink_flush import SinkFlushCoordinator
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.value_transform import ValueTransform
@@ -271,3 +271,52 @@ def test_stop_as_the_sink_handoff_begins_with_nothing_undecided_stamps_the_deriv
     assert _recorded_status(env) == RunStatus.COMPLETED.value
     assert _undecided_claims(env) == []
     assert env["output_path"].read_text() == control["output_path"].read_text()
+
+
+def _blocked_rows(env: dict[str, Any]) -> int:
+    with env["db"].connection() as conn:
+        return len(conn.execute(select(token_work_items_table.c.token_id).where(token_work_items_table.c.status == "blocked")).all())
+
+
+@pytest.mark.parametrize("path", ["fresh", "resume"])
+def test_stop_as_the_end_of_input_pass_begins_with_rows_buffered_ends_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    """The buffered batch is owed its end-of-input flush; the stop cuts the pass, so the run is interrupted."""
+    env = build_pipeline(tmp_path, _PIPELINE, _ROWS)
+    event = threading.Event()
+
+    def fault_before_the_pass(**kwargs: Any) -> None:
+        raise _BacklogFault("fault before the end-of-input pass")
+
+    def stop_then_pass(module: Any, original: Callable[..., None]) -> None:
+        def stop_first(**kwargs: Any) -> None:
+            event.set()
+            original(**kwargs)
+
+        monkeypatch.setattr(module, "run_end_of_input_barrier_flush", stop_first)
+
+    if path == "fresh":
+        stop_then_pass(source_iteration, source_iteration.run_end_of_input_barrier_flush)
+        catalog_sha256, catalog_source = env["catalog"]
+        with pytest.raises(GracefulShutdownError):
+            env["orchestrator"].run(
+                env["config"],
+                graph=env["graph"],
+                settings=env["settings"],
+                payload_store=env["payload_store"],
+                openrouter_catalog_sha256=catalog_sha256,
+                openrouter_catalog_source=catalog_source,
+                shutdown_event=event,
+            )
+    else:
+        with monkeypatch.context() as fault_patch:
+            fault_patch.setattr(source_iteration, "run_end_of_input_barrier_flush", fault_before_the_pass)
+            with pytest.raises(_BacklogFault):
+                run_pipeline(env)
+        stop_then_pass(resume_module, resume_module.run_end_of_input_barrier_flush)
+        with pytest.raises(GracefulShutdownError):
+            _resume_with(env, event)
+
+    assert _blocked_rows(env) == 1
+    assert _recorded_status(env) == RunStatus.INTERRUPTED.value
