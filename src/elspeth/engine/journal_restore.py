@@ -110,6 +110,7 @@ class CoalesceJournalRestorer:
         barrier_restore_reads: "BarrierRestoreReadModel",
         run_id: str,
         clock: "Clock",
+        is_release_group: Callable[[str], bool],
     ) -> None:
         """Initialize restorer.
 
@@ -121,12 +122,15 @@ class CoalesceJournalRestorer:
             run_id: Run identifier for error context and audit queries.
             clock: Clock supplying the monotonic scale restored arrival
                 anchors are expressed on.
+            is_release_group: Predicate reading the durable collector release
+                fact for each group considered by the own-frame selector.
         """
         self._settings = settings
         self._node_ids = node_ids
         self._barrier_restore_reads = barrier_restore_reads
         self._run_id = run_id
         self._clock = clock
+        self._is_release_group = is_release_group
 
     def restore(
         self,
@@ -175,7 +179,8 @@ class CoalesceJournalRestorer:
                     f"{resume_checkpoint_id!r}) has NULL barrier_blocked_at — journal "
                     "corruption (every BLOCKED row is stamped at mark_blocked time)."
                 )
-            innermost = item.lineage_path[-1] if item.lineage_path else None
+            own = innermost_own_frame(item.lineage_path, is_release_group=self._is_release_group)
+            innermost = None if own is None else own[1]
             if innermost is None or innermost.kind is not FrameKind.FORK:
                 raise AuditIntegrityError(
                     f"BLOCKED journal row for token {item.token_id!r} at coalesce "

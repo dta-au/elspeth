@@ -44,13 +44,13 @@ from elspeth.contracts.freeze import deep_freeze
 from elspeth.contracts.identity import LineageFrame, innermost_own_frame, path_fork_group_id
 from elspeth.contracts.results import FailureInfo, failed_barrier_group_results
 from elspeth.contracts.scheduler import BatchMembershipSpec, BufferedOutcomeSpec, GroupLossSpec, TokenWorkItem
-from elspeth.contracts.types import BranchName, CoalesceName, CollectorName, NodeID, RowUnionName
+from elspeth.contracts.types import CoalesceName, CollectorName, NodeID, RowUnionName
 from elspeth.core.config import GateSettings
 from elspeth.core.dag.group_bindings import CloserKind, GroupBinding, GroupBindingRegistry
 from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.core.landscape.scheduler_repository import GroupLoss, token_from_journal_item
-from elspeth.engine.work_items import WorkItem, WorkItemFactory, resolve_merged_branch_barrier
+from elspeth.engine.work_items import WorkItem, WorkItemFactory
 
 if TYPE_CHECKING:
     from elspeth.contracts import (
@@ -268,7 +268,6 @@ class BarrierIntakeCoordinator:
         clock: Clock,
         aggregation_settings: Mapping[NodeID, AggregationSettings],
         coalesce_node_ids: Mapping[CoalesceName, NodeID],
-        branch_to_coalesce: Mapping[BranchName, CoalesceName],
         coordination_token: CoordinationToken | None,
         scheduler_lease_owner: str,
         live_barrier_holds: dict[str, _LiveBarrierHold],
@@ -282,7 +281,6 @@ class BarrierIntakeCoordinator:
         take_pending_group_losses: Callable[[], tuple[GroupLossSpec, ...]],
         row_union_executor: RowUnionExecutor | None = None,
         row_union_node_ids: Mapping[RowUnionName, NodeID] | None = None,
-        branch_to_row_union: Mapping[BranchName, RowUnionName] | None = None,
         complete_row_union_fire: Callable[..., None] | None = None,
         released_row_union_items: Callable[..., tuple[WorkItem, ...]] | None = None,
         group_bindings: GroupBindingRegistry | None = None,
@@ -292,8 +290,7 @@ class BarrierIntakeCoordinator:
         route_collector_release: Callable[..., CollectorRelease] | None = None,
         merged_continuation_cursor: Callable[
             [TokenInfo, CoalesceName], tuple[CoalesceName | None, RowUnionName | None, CollectorName | None]
-        ]
-        | None = None,
+        ],
     ) -> None:
         self._run_id = run_id
         self._scheduler = scheduler
@@ -307,7 +304,6 @@ class BarrierIntakeCoordinator:
         self._clock = clock
         self._aggregation_settings = aggregation_settings
         self._coalesce_node_ids = coalesce_node_ids
-        self._branch_to_coalesce = branch_to_coalesce
         self._coordination_token = coordination_token
         self._scheduler_lease_owner = scheduler_lease_owner
         self._live_barrier_holds = live_barrier_holds
@@ -321,7 +317,6 @@ class BarrierIntakeCoordinator:
         self._take_pending_group_losses = take_pending_group_losses
         self._row_union_executor = row_union_executor
         self._row_union_node_ids: Mapping[RowUnionName, NodeID] = row_union_node_ids or {}
-        self._branch_to_row_union: Mapping[BranchName, RowUnionName] = branch_to_row_union or {}
         self._complete_row_union_fire = complete_row_union_fire
         self._released_row_union_items = released_row_union_items
         self._group_bindings: GroupBindingRegistry = group_bindings if group_bindings is not None else GroupBindingRegistry(bindings=())
@@ -1175,28 +1170,10 @@ class BarrierIntakeCoordinator:
                 kind=BarrierIntakeDispositionKind.PENDING_SINK,
                 results=(replace(terminal_result, scheduler_pending_sink=True),),
             )
-        # A nested branch's release still carries an OUTER fork frame (this
-        # coalesce's own frame is popped) — resolve the continuation's
-        # barrier context FRESH from that branch identity, never reuse
-        # coalesce_name (the barrier it was just released from): see
-        # resolve_merged_branch_barrier's docstring (elspeth-0bd2cde19a / E1b).
-        continuation_collector_name: CollectorName | None = None
-        if self._merged_continuation_cursor is not None:
-            # The processor's cursor derivation covers the scope case too: a
-            # coalesce INSIDE a scope releases the scope's member, whose
-            # continuation must hold at the collector (the collector cursor
-            # replaces the coalesce cursor; see
-            # RowProcessor._merged_continuation_cursor).
-            continuation_coalesce_name, continuation_row_union_name, continuation_collector_name = self._merged_continuation_cursor(
-                outcome.merged_token, coalesce_name
-            )
-        else:
-            continuation_coalesce_name, continuation_row_union_name = resolve_merged_branch_barrier(
-                outcome.merged_token.branch_name,
-                completed_coalesce_name=coalesce_name,
-                branch_to_coalesce=self._branch_to_coalesce,
-                branch_to_row_union=self._branch_to_row_union,
-            )
+        # Every merge entry point uses the processor's nearest-barrier resolver.
+        continuation_coalesce_name, continuation_row_union_name, continuation_collector_name = self._merged_continuation_cursor(
+            outcome.merged_token, coalesce_name
+        )
         merged_item = self._work_items.create(
             token=outcome.merged_token,
             current_node_id=coalesce_node_id,
@@ -1833,7 +1810,13 @@ class BarrierRecoveryCoordinator:
             # frame — the same two-authority check the live intake applies.
             is_collector_row = item.collector_name is not None and item.collector_name in collector_names
             if is_collector_row:
-                frame = item.lineage_path[-1] if item.lineage_path else None
+                if self._collector_executor is None:
+                    raise OrchestrationInvariantError(
+                        f"BLOCKED collector journal row for token {item.token_id!r} (run {self._run_id!r}) names collector "
+                        f"{item.collector_name!r} but no CollectorExecutor is configured."
+                    )
+                own = innermost_own_frame(item.lineage_path, is_release_group=self._collector_executor.is_release_group)
+                frame = None if own is None else own[1]
                 expected_key = (
                     collector_barrier_key(str(item.collector_name), frame.group_id)
                     if frame is not None and frame.kind is FrameKind.EXPAND
