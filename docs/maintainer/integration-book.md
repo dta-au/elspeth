@@ -593,9 +593,16 @@ Never use the question dialog tool.
   - Hygiene: [M] clean up worktrees and branches, make sure any Dependabot
     updates land, and do general hygiene. Use `scripts/worktree-cleanup.sh`.
     Land Dependabot through CI. Merged and read-only worktrees and branches
-    go to the lead integrator for verification (section 8). List anything
-    dirty, unmerged or holding unlanded work for the maintainer; do not
-    remove it.
+    go to the lead integrator for verification (section 8).
+  - What is kept: [M 2026-11-30] unlanded product code is surfaced to the
+    maintainer, not deleted. The default presumption for everything else is
+    that once the code has merged to main it needs no further keeping, unless
+    someone brings back a concrete reason. So old plans and old test results
+    for code that has merged to main are deleted, not kept or surfaced. The
+    same goes for proofs, probes, mutants and trial merges for that code.
+  - A tree whose only uncommitted content is byte-identical to files
+    committed in main loses nothing on restore. Restore it, then remove it
+    through `scripts/worktree-cleanup.sh`; never with a raw `--force`.
 
 ## 6. Testing
 
@@ -956,7 +963,8 @@ the integrator's order rules [I] unless marked [M].
     branch's upstream, not the branch that holds the work, so it refuses a
     lane branch whose tip is in the integration branch.
 - **Hard to reverse stays with the maintainer:** deleting data or volumes,
-  deleting unmerged or dirty work, deleting an unmerged published remote
+  deleting unlanded product code (section 5 says what is deleted without
+  asking), deleting an unmerged published remote
   branch, wiping shared state, and anything the lead integrator, or for its
   own close-outs the agent reviewing them, is unsure of.
 - Why: a parent-PID walk once sent SIGTERM to every session on the box. Single
