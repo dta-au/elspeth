@@ -187,7 +187,8 @@ today they live only in the payload (`schema.py:2421-2422`).
   - the bundled catalogue prices in US dollars (INFERRED from the library);
   - a provider-reported figure takes the unit that the route declares.
     Whether the gateway's and OpenRouter's reported figure is dollars or
-    credits is open question 2.
+    credits is settled by the build lane when it fills the route-to-currency
+    table (section 11, question 2).
 - **`NOT_INCURRED`** is for replayed calls, where no live call was made. They
   link to their original through `source_call_id` (`schema.py:2402`). The
   repository sets this status whatever the plugin passed, so a replay never
@@ -433,9 +434,20 @@ Row 1042: recorded external-service spend (a floor)
   retries               $0.00090     1 call            included above
 ```
 
-## 11. Open questions for the maintainer
+## 11. Questions for the maintainer (answered)
 
-Each has a recommendation. Answers change what gets built.
+**Answered 2026-12-01: the recommendations below are adopted.** The
+maintainer's ruling, 2026-12-01: "go with E's recommendations on all the cost
+questions". Question 7 had already been answered on 2026-11-30: "stored cost
+as well, we should bea ble to get that from the gateway or report what we did
+get and what we didn't".
+
+The route-to-currency table (question 2) is owned by the build lane. It
+declares the currency of every pricing route in code, establishes whether the
+gateway's and OpenRouter's reported figure is dollars or credits, and keeps
+that declaration current when a route is added or changed.
+
+Each question is kept below with its recommendation, now the decision.
 
 1. **Money representation.** Today's figures are floats
    (`contracts/call_data.py:237`). Recommend an integer count of a small
@@ -467,7 +479,6 @@ Each has a recommendation. Answers change what gets built.
    release. The recording is the part that cannot be added later without
    another schema break.
 
-Until the maintainer answers, a builder plans on the recommendations above.
 Question 1 fixes the column types, and question 6 sets the size of the
 build.
 
