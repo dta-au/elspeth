@@ -845,7 +845,7 @@ class CollectorExecutor:
         built_keys = {key for key, _pending in built_groups}
         for awaiting in self.groups_awaiting_verdict():
             key = (awaiting.closer_name, awaiting.group_id)
-            if awaiting.has_adopted_loss or key in built_keys or key in self._completed_keys:
+            if not awaiting.has_adopted_loss or key in built_keys or key in self._completed_keys:
                 continue
             collector_name, group_id = key
             pending = self._open_group(collector_name, group_id, first_arrival=restore_now, resume_checkpoint_id=resume_checkpoint_id)
