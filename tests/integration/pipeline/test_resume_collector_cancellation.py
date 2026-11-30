@@ -566,7 +566,7 @@ def test_loss_adopted_before_a_fault_still_gets_its_group_verdict_on_the_resume(
         assert None not in epochs
         assert (
             conn.execute(
-                select(token_work_items_table.c.work_item_id).where(
+                select(token_work_items_table.c.status, token_work_items_table.c.node_id).where(
                     token_work_items_table.c.status.in_(["ready", "leased", "blocked", "pending_sink", "failed"])
                 )
             ).all()
