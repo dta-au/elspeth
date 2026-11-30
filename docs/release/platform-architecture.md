@@ -1,7 +1,7 @@
 # ELSPETH Platform Architecture
 
 **Document date:** 29 November 2026
-**Release covered:** 0.8.19 candidate
+**Release covered:** 0.8.20 candidate
 **Audience:** Evaluators, technical leaders, architects, and assurance reviewers
 **Register:** Public-facing / technical
 **Status:** Current architecture overview

@@ -1,7 +1,7 @@
 # ELSPETH Composer Guide
 
 **Document date:** 29 November 2026
-**Release covered:** 0.8.19 unreleased candidate
+**Release covered:** 0.8.20 unreleased candidate
 **Audience:** Evaluators, program teams, operators, and technical reviewers
 **Register:** Public-facing / lightly technical
 **Status:** Current capability guide
