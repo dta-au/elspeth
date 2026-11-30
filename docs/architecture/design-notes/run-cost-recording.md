@@ -564,7 +564,7 @@ the refusal records below.
     is left to the builder (section 12).
 - **Run total.** Summed from calls and refusal records, never from rows. The
   identity to test is: row-owned + shared + overhead + refused after dispatch
-  = run total.
+  = run total, per currency.
 - **Coverage.** The denominator is the nodes that declared external spend.
   - Node level, for example: "money known for 3 of 12 spending nodes; usage
     only for 6; nothing reported for 3".
