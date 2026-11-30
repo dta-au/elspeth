@@ -3525,9 +3525,7 @@ class RowProcessor:
         """
         for index, staged in enumerate(self._pending_group_losses):
             if (staged.group_id, staged.member_key) == (frame.group_id, frame.member_key):
-                self._pending_group_losses[index] = replace(
-                    staged, applied_in_memory_epoch=None if staged.reason == GROUP_FAILED_REASON else epoch
-                )
+                self._pending_group_losses[index] = replace(staged, applied_in_memory_epoch=epoch)
                 return
         raise OrchestrationInvariantError(f"No staged loss for group {frame.group_id!r} member {frame.member_key!r} to mark as applied.")
 
