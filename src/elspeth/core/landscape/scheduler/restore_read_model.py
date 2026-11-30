@@ -632,7 +632,7 @@ class BarrierRestoreReadModel:
                         f"group {row.group_id!r} at closer {closer_name!r} (run {run_id!r}) has {int(row.lost)} lost members "
                         f"recorded but only {int(row.member_count)} members"
                     )
-                if policy == "best_effort" and int(row.lost) == int(row.member_count):
+                if policy == "never" and int(row.lost) == int(row.member_count):
                     continue
                 awaiting.append(
                     CollectorGroupAwaitingVerdict(
