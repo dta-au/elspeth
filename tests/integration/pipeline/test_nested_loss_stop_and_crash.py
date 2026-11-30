@@ -403,11 +403,23 @@ def _lost_branches_in(value: object) -> list[tuple[tuple[str, str], ...]]:
     return []
 
 
-# Shapes whose enclosing coalesce needs every branch. A branch that arrives after such a
-# group failed is recorded with a different cause after a resume, which
-# ``test_branch_arriving_after_its_group_failed_is_decided_the_same_after_a_resume`` tracks,
-# so the recorded causes are not compared for these.
-_CAUSE_DIFFERS_AFTER_A_RESUME = frozenset({"coalesce-in-coalesce", "collector-in-coalesce", "coalesce-in-coalesce-losing-both"})
+# Shapes whose enclosing coalesce needs every branch. Once the lost branch has failed such
+# a group, the branch that arrives afterwards is recorded as failed by its group. After a
+# resume the restored group does not carry that failure, and the late branch is decided at
+# end of input with another cause. The flat form of the same difference is tracked by
+# ``test_branch_arriving_after_its_group_failed_is_decided_the_same_after_a_resume``. Here
+# it is allowed only as this exact exchange of one recorded cause, only at a fault that
+# found the loss already recorded with rows still undecided, and it is counted.
+_RESTORED_GROUP_RECORDS_ANOTHER_CAUSE = frozenset({"coalesce-in-coalesce", "collector-in-coalesce", "coalesce-in-coalesce-losing-both"})
+_KNOWN_CAUSE_EXCHANGE = ((("scope_group_failed", 1),), (("incomplete_branches", 1),))
+
+
+def _cause_exchange(control: tuple[Any, ...], seen: tuple[Any, ...]) -> tuple[Any, Any] | None:
+    """The causes only the control recorded and the causes only this run recorded, when nothing else differs."""
+    if seen[:-1] != control[:-1] or seen[-1] == control[-1]:
+        return None
+    expected, found = Counter(dict(control[-1])), Counter(dict(seen[-1]))
+    return tuple(sorted((expected - found).items())), tuple(sorted((found - expected).items()))
 
 
 def _record(env: dict[str, Any], root: Path, shape: str) -> tuple[Any, ...]:
@@ -420,8 +432,6 @@ def _record(env: dict[str, Any], root: Path, shape: str) -> tuple[Any, ...]:
         errors = [json.loads(text) for (text,) in conn.execute(select(node_states_table.c.error_json)).all() if text]
     lost = Counter(record for context in contexts for record in _lost_branches_in(context))
     causes = Counter(str(error["failure_reason"]) for error in errors if isinstance(error, dict) and "failure_reason" in error)
-    if shape in _CAUSE_DIFFERS_AFTER_A_RESUME:
-        causes = Counter()
     return (*_signature(env, root), tuple(sorted(lost.items())), tuple(sorted(causes.items())))
 
 
@@ -528,6 +538,7 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
     # the state a resume can only rebuild from the durable record.
     applied_with_work_left = 0
     leased_at_fault = 0
+    known_cause_points: list[int] = []
     for fault_at in range(1, reads + 1):
         root = tmp_path / f"fault-{fault_at}"
         env = _build(root, shape)
@@ -538,7 +549,8 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
             raised = type(exc).__name__
         first_status = _status(env)
         escalated = _escalated_losses(env)
-        if escalated and all(epoch is not None for epoch in escalated) and _undecided_tokens(env):
+        loss_recorded_with_work_left = bool(escalated) and bool(_undecided_tokens(env))
+        if loss_recorded_with_work_left and all(epoch is not None for epoch in escalated):
             applied_with_work_left += 1
         in_flight = _leased_claims(env)
         env["db"].close()
@@ -576,11 +588,16 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
             continue
         finally:
             fresh["db"].close()
+        exchange = _cause_exchange(control, seen)
+        if exchange == _KNOWN_CAUSE_EXCHANGE and shape in _RESTORED_GROUP_RECORDS_ANOTHER_CAUSE and loss_recorded_with_work_left:
+            classes["resumed-equal-but-for-the-known-cause"] += 1
+            known_cause_points.append(fault_at)
+            continue
         classes["resumed-equal" if seen == control else "resumed-different"] += 1
         if seen != control:
             different.append((fault_at, f"{first_status} after {raised}; saw {seen}; control {control}"))
 
-    summary = f"fault sweep [{shape}]: reads={reads} classes={dict(sorted(classes.items()))} applied_with_work_left={applied_with_work_left} leased_at_fault={leased_at_fault}"
+    summary = f"fault sweep [{shape}]: reads={reads} classes={dict(sorted(classes.items()))} applied_with_work_left={applied_with_work_left} leased_at_fault={leased_at_fault} known_cause_points={known_cause_points}"
     print(summary)
     for line in different:
         print(line)
