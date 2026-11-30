@@ -2438,15 +2438,6 @@ class RowProcessor:
             )
             return guard.state_id
 
-    def _record_transform_cut_by_stop(self, exc: InterruptedError, ctx: PluginContext) -> None:
-        """Record that a requested stop cut a row's transform, which fails the row.
-
-        An interruption raised with no stop requested is an ordinary row
-        failure and leaves the run's status alone.
-        """
-        if isinstance(exc, WorkAdmissionRefused) or shutdown_requested(ctx.shutdown_event):
-            self._work_prevented.record()
-
     def _execute_transform_with_retry(
         self,
         transform: Any,
@@ -2504,7 +2495,6 @@ class RowProcessor:
                     if allow_unstarted_shutdown:
                         raise UnstartedWorkInterrupted from e
                     state_id = self._record_pre_attempt_shutdown_state(exc=e, transform=transform, token=token, attempt=attempt_offset)
-                self._record_transform_cut_by_stop(e, ctx)
                 return self._convert_retryable_to_error_result(
                     e,
                     transform,
@@ -2613,7 +2603,6 @@ class RowProcessor:
                     token=token,
                     attempt=attempt_tracker["current"],
                 )
-            self._record_transform_cut_by_stop(e, ctx)
             return self._convert_retryable_to_error_result(
                 e,
                 transform,

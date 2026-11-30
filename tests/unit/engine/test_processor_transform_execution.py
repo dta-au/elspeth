@@ -329,7 +329,8 @@ class TestExecuteTransformNoRetry:
         assert error_sink == "discard"
 
     @pytest.mark.parametrize("stop_requested", [True, False])
-    def test_interrupted_transform_is_recorded_as_prevented_work_only_under_a_requested_stop(self, stop_requested: bool) -> None:
+    def test_interrupted_transform_fails_its_row_and_is_not_recorded_as_prevented_work(self, stop_requested: bool) -> None:
+        """The failed row and its reason are the record of what the stop cost; the run's status is left alone."""
         _, _factory, processor = self._setup()
         transform = _make_mock_transform(node_id="t1", on_error="discard")
         token = make_token_info(data={"value": 42})
@@ -352,7 +353,7 @@ class TestExecuteTransformNoRetry:
             )
 
         assert result.status == "error"
-        assert work_was_prevented(processor.work_prevented) is stop_requested
+        assert work_was_prevented(processor.work_prevented) is False
 
     def test_transient_connection_error_with_on_error(self) -> None:
         """ConnectionError with on_error returns error result (no re-raise)."""

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -10,7 +11,7 @@ import pytest
 
 from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.engine.admission import WorkPrevented, work_was_prevented
-from elspeth.engine.orchestrator.leader_drain import drain_late_work_to_sinks
+from elspeth.engine.orchestrator.leader_drain import _record_cut_end_of_input_pass, drain_late_work_to_sinks
 from elspeth.engine.orchestrator.types import ExecutionCounters
 from tests.unit.engine.test_scheduler_drain_characterization import (
     LEADER_OWNER,
@@ -143,3 +144,43 @@ def test_the_record_starts_clear_and_stays_set() -> None:
 def test_a_stand_in_record_is_refused_rather_than_read_as_an_interruption() -> None:
     with pytest.raises(OrchestrationInvariantError, match="WorkPrevented"):
         work_was_prevented(object())
+
+
+class _CutPassProcessor:
+    """The processor surface a cut end-of-input pass reads, with each kind of remaining work settable."""
+
+    def __init__(self, *, unquiesced: int = 0, blocked: bool = False, collector: object | None = None, buffered: int = 0) -> None:
+        self.work_prevented = WorkPrevented()
+        self.collector_executor = collector
+        self._unquiesced = unquiesced
+        self._blocked = blocked
+        self._buffered = buffered
+
+    def count_unquiesced_scheduler_work(self) -> int:
+        return self._unquiesced
+
+    def has_blocked_barrier_work(self) -> bool:
+        return self._blocked
+
+    def get_aggregation_buffer_count(self, node_id: str) -> int:
+        return self._buffered
+
+
+@pytest.mark.parametrize(
+    ("remaining", "expected"),
+    [
+        ({}, False),
+        ({"unquiesced": 1}, True),
+        ({"blocked": True}, True),
+        ({"buffered": 2}, True),
+        ({"collector": object()}, True),
+    ],
+    ids=["nothing-left", "claimable-rows", "blocked-holds", "buffered-rows", "collector-present"],
+)
+def test_a_cut_end_of_input_pass_is_recorded_only_when_it_still_had_work(remaining: dict[str, Any], expected: bool) -> None:
+    processor = _CutPassProcessor(**remaining)
+    config = SimpleNamespace(aggregation_settings={"agg-node": object()})
+
+    _record_cut_end_of_input_pass(config, processor)
+
+    assert work_was_prevented(processor.work_prevented) is expected

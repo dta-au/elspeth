@@ -27,11 +27,8 @@ from elspeth.engine.orchestrator import run_lifecycle, source_iteration
 from elspeth.engine.orchestrator.sink_flush import SinkFlushCoordinator
 from elspeth.engine.orchestrator.source_iteration import SourceIterationDriver
 from elspeth.plugins.infrastructure.results import TransformResult
-from elspeth.plugins.sinks.json_sink import JSONSink
-from elspeth.plugins.transforms.json_explode import JSONExplode
 from elspeth.plugins.transforms.value_transform import ValueTransform
-from tests.fixtures.passthrough_batch_plugins import PassthroughIdentityBatch
-from tests.integration.pipeline.test_barrier_hold_payload import build_pipeline, resume_pipeline, run_pipeline
+from tests.integration.pipeline.test_barrier_hold_payload import build_pipeline, run_pipeline
 from tests.integration.pipeline.test_resume_cancellation_backlog import _BODY, _EXPANSION, _BacklogFault
 
 _PIPELINE = _BODY.replace("EXPANSION", _EXPANSION).replace("DESTINATION", "out")
@@ -357,11 +354,11 @@ def test_stop_as_the_end_of_input_pass_begins_with_rows_buffered_ends_interrupte
 
 
 @pytest.mark.parametrize("path", ["fresh", "resume"])
-def test_run_interrupted_by_a_stop_inside_its_last_transform_resumes_to_a_settled_status(
+def test_stop_inside_the_last_transform_fails_that_row_and_stamps_the_derived_status(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
 ) -> None:
-    """The stop cuts the last row's transform and fails that row, so the run is interrupted with nothing
-    undecided; an ordinary resume of that run then settles it."""
+    """The stop cuts the last row's transform. That row fails with the stop as its reason and nothing is
+    left to run, so the run ends with its derived status and needs no resume."""
     env = build_pipeline(tmp_path, _PIPELINE, _ROWS)
     event = threading.Event()
     original = ValueTransform.process
@@ -376,44 +373,24 @@ def test_run_interrupted_by_a_stop_inside_its_last_transform_resumes_to_a_settle
 
     if path == "resume":
         _fail_first_run(env, monkeypatch)
-    with monkeypatch.context() as stop_patch:
-        stop_patch.setattr(ValueTransform, "process", stop_inside_the_last_row)
-        with pytest.raises(GracefulShutdownError):
-            if path == "fresh":
-                catalog_sha256, catalog_source = env["catalog"]
-                env["orchestrator"].run(
-                    env["config"],
-                    graph=env["graph"],
-                    settings=env["settings"],
-                    payload_store=env["payload_store"],
-                    openrouter_catalog_sha256=catalog_sha256,
-                    openrouter_catalog_source=catalog_source,
-                    shutdown_event=event,
-                )
-            else:
-                _resume_with(env, event)
+    monkeypatch.setattr(ValueTransform, "process", stop_inside_the_last_row)
+    if path == "fresh":
+        catalog_sha256, catalog_source = env["catalog"]
+        result = env["orchestrator"].run(
+            env["config"],
+            graph=env["graph"],
+            settings=env["settings"],
+            payload_store=env["payload_store"],
+            openrouter_catalog_sha256=catalog_sha256,
+            openrouter_catalog_source=catalog_source,
+            shutdown_event=event,
+        )
+    else:
+        result = _resume_with(env, event)
 
-    assert _recorded_status(env) == RunStatus.INTERRUPTED.value
-    assert _undecided_claims(env) == []
-    written = env["output_path"].read_text()
-    resume_calls: list[str] = []
-
-    def counted(name: str, original_call: Callable[..., Any]) -> Callable[..., Any]:
-        def call(*args: Any, **kwargs: Any) -> Any:
-            resume_calls.append(name)
-            return original_call(*args, **kwargs)
-
-        return call
-
-    with monkeypatch.context() as count_patch:
-        count_patch.setattr(ValueTransform, "process", counted("value_transform", ValueTransform.process))
-        count_patch.setattr(JSONExplode, "process", counted("json_explode", JSONExplode.process))
-        count_patch.setattr(PassthroughIdentityBatch, "process", counted("batch", PassthroughIdentityBatch.process))
-        count_patch.setattr(JSONSink, "write", counted("sink_write", JSONSink.write))
-        result = resume_pipeline(env)
-
-    # The resume has nothing to run or write: it only settles the run's status.
-    assert resume_calls == []
+    assert event.is_set()
+    assert len(calls) == len(_ROWS[-1]["items"])
     assert result.status is RunStatus.COMPLETED_WITH_FAILURES
     assert _recorded_status(env) == RunStatus.COMPLETED_WITH_FAILURES.value
-    assert env["output_path"].read_text() == written
+    assert _undecided_claims(env) == []
+    assert len(env["output_path"].read_text().splitlines()) == len(_ROWS[-1]["items"]) - 1
