@@ -76,7 +76,7 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_lifecycle_repository import _IMMUTABLE_SUCCESS_RUN_STATUSES
 from elspeth.core.landscape.schema import SOURCE_COMPLETE_LIFECYCLE_STATES, rows_table
 from elspeth.engine._best_effort import best_effort
-from elspeth.engine.admission import shutdown_requested, work_was_prevented
+from elspeth.engine.admission import record_work_prevented, shutdown_requested, work_was_prevented
 from elspeth.engine.barrier_coordination import BarrierJournalRestoreContext
 from elspeth.engine.executors.replay_sink_effect import verify_virtual_sink_members
 from elspeth.engine.orchestrator.aggregation import check_aggregation_timeouts
@@ -305,7 +305,7 @@ def run_resume_processing_loop(
     # end-of-input flush would have resolved is read here. A stop that
     # prevented nothing does not interrupt.
     if shutdown_requested(shutdown_event) and processor.owed_barrier_work().any:
-        processor.work_prevented.record()
+        record_work_prevented(processor.work_prevented)
     interrupted_by_shutdown = work_was_prevented(processor.work_prevented)
     if not interrupted_by_shutdown and flush_end_of_input:
         # CRITICAL: Flush remaining barriers only at true end-of-source.
@@ -1362,7 +1362,7 @@ class ResumeCoordinator:
                 for source_name, source_id, row_index, source_row in source_snapshot_rows:
                     if shutdown_requested(shutdown_event):
                         # This snapshot row and any after it are not ingested.
-                        run_ctx.processor.work_prevented.record()
+                        record_work_prevented(run_ctx.processor.work_prevented)
                         break
                     if check_coordination_latch is not None:
                         check_coordination_latch()

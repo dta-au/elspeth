@@ -209,7 +209,9 @@ def test_shutdown_read_gate_accepts_the_shared_reader_and_other_events() -> None
 # is listed here with the reason it need not. Keys are (engine-relative path,
 # enclosing function, kind) with an exact count, never line numbers.
 
-_REPORTERS = frozenset({"record", "_record_work_left_behind", "_record_cut_end_of_input_pass", "_preserve_unstarted_claim"})
+_REPORTERS = frozenset(
+    {"record", "record_work_prevented", "_record_work_left_behind", "_record_cut_end_of_input_pass", "_preserve_unstarted_claim"}
+)
 _STOP_READERS = frozenset({"shutdown_requested", "source_shutdown_requested"})
 _SHUTDOWN_SIGNALS = frozenset({"GracefulShutdownError"})
 _SHUTDOWN_FACTORIES = frozenset({"_make_shutdown_error", "make_shutdown_error"})
@@ -409,6 +411,7 @@ def test_stop_site_gate_finds_a_site_that_does_not_report(body: str, kind: str) 
         "    permit = admit_work(ctx.shutdown_event)\n    if permit is None:\n        self._preserve_unstarted_claim(claimed)\n        return []\n",
         "    try:\n        work()\n    except WorkAdmissionRefused:\n        processor.work_prevented.record()\n",
         "    processor.work_prevented.record()\n    raise GracefulShutdownError(rows_processed=0, run_id=run_id)\n",
+        "    if shutdown_requested(ctx.shutdown_event):\n        record_work_prevented(processor.work_prevented)\n        return []\n",
         "    if self._fatal_event.is_set():\n        return []\n",
         "    if permit is not None:\n        work()\n",
     ],
@@ -421,9 +424,9 @@ def test_stop_site_gate_accepts_a_reporting_site_and_other_checks(body: str) -> 
 @pytest.mark.parametrize(
     ("relative", "reporting_line"),
     [
-        ("orchestrator/source_iteration.py", "processor.work_prevented.record()"),
-        ("orchestrator/resume.py", "processor.work_prevented.record()"),
-        ("orchestrator/leader_drain.py", "loop_ctx.processor.work_prevented.record()"),
+        ("orchestrator/source_iteration.py", "record_work_prevented(processor.work_prevented)"),
+        ("orchestrator/resume.py", "record_work_prevented(processor.work_prevented)"),
+        ("orchestrator/leader_drain.py", "record_work_prevented(loop_ctx.processor.work_prevented)"),
         ("scheduler_drain.py", "self._record_work_left_behind(pending_items)"),
     ],
 )

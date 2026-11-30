@@ -9,7 +9,9 @@ from elspeth.contracts.scheduler import GroupLossSpec
 from tests.fixtures.landscape import make_landscape_db
 
 
-def test_group_loss_spec_is_frozen_and_five_fields():
+def test_group_loss_spec_is_frozen_with_its_six_fields():
+    """Five identity fields, plus the epoch of the leader that applied the loss in memory before
+    the commit (None when no leader did), which the writer stores as the row's adopted epoch."""
     spec = GroupLossSpec(
         closer_name="merge_paths",
         group_id="fg_001",
@@ -23,7 +25,9 @@ def test_group_loss_spec_is_frozen_and_five_fields():
         "member_key",
         "token_id",
         "reason",
+        "applied_in_memory_epoch",
     ]
+    assert spec.applied_in_memory_epoch is None
     with pytest.raises(dataclasses.FrozenInstanceError):
         spec.reason = "other"  # type: ignore[misc]
 
