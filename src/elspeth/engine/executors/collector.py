@@ -496,7 +496,7 @@ class CollectorExecutor:
             roster=roster,
             opener_token_id=record.opener_token_id,
             ordinals=ordinals,
-            lost={},
+            lost=dict(losses),
             first_arrival=first_arrival,
             flush_attempt=flush_attempt,
             # A resume_checkpoint_id is genuine PROVENANCE for a re-attempt —
