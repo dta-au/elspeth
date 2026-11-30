@@ -17,7 +17,7 @@ from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.execution.completion_gates import CompletionGateFacts
-from elspeth.web.execution.schemas import RunAccounting, RunStatusResponse, ValidationResult
+from elspeth.web.execution.schemas import KnownCostsReport, RunAccounting, RunStatusResponse, ValidationResult
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.protocol import RunRecord
 
@@ -139,6 +139,18 @@ class ExecutionService(Protocol):
         result memo; callers writing the verdict into a durable audit-bearing
         record must pass it.
         """
+        ...
+
+    async def validate_state_with_known_costs(
+        self,
+        state: CompositionState,
+        *,
+        session_operation_context: SessionOperationContext,
+        user_id: str | None = None,
+        session_id: UUID | None = None,
+        completion_gates: CompletionGateFacts | None = None,
+    ) -> tuple[ValidationResult, KnownCostsReport]:
+        """Return route-only display facts beside the base verdict."""
         ...
 
     async def execute(

@@ -111,6 +111,7 @@ def _takeover_image(tmp_path: Path) -> tuple[_CrashedRun, CoordinationToken]:
         run_id=crashed.run_id,
         worker_id=WORKER_OLD,
         window_seconds=80.0,
+        entry_point="resume",
     )
     return crashed, token_old
 
@@ -666,6 +667,7 @@ class TestSuspendedWinnerFences:
             run_id=crashed.run_id,
             worker_id=WORKER_OLD,
             window_seconds=80.0,
+            entry_point="resume",
         )
         current = _usurp(crashed)
         seat_before = _coordination_row(crashed.db, crashed.run_id)
@@ -815,6 +817,7 @@ class TestSuspendedWinnerFences:
             run_id=crashed.run_id,
             worker_id="worker-new",
             window_seconds=80.0,
+            entry_point="resume",
         )
         assert token_new.leader_epoch == token_old.leader_epoch + 1, "epoch monotonic bump E -> E+1"
 
@@ -947,6 +950,7 @@ class TestSuspendedWinnerFences:
             run_id=crashed2.run_id,
             worker_id=USURPER,
             window_seconds=80.0,
+            entry_point="resume",
         )
         workers = {w["worker_id"]: w for w in _run_workers(crashed2.db, crashed2.run_id)}
         assert workers[WORKER_OLD]["status"] == "evicted", "precondition: production takeover evicted worker-old"

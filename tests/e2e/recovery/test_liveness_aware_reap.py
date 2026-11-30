@@ -163,6 +163,7 @@ class TestLivenessAwareReap:
             run_id=crashed.run_id,
             worker_id="sweep-leader",
             window_seconds=_GRACE,
+            entry_point="resume",
         )
 
         # Pre-condition: item is LEASED.
@@ -216,6 +217,7 @@ class TestLivenessAwareReap:
             run_id=crashed.run_id,
             worker_id="sweep-leader-2",
             window_seconds=_GRACE,
+            entry_point="resume",
         )
 
         # Explicitly evict the crashed worker so its row is status='evicted'.
@@ -288,6 +290,7 @@ class TestLivenessAwareReap:
             run_id=crashed.run_id,
             worker_id="sweep-leader-3",
             window_seconds=_GRACE,
+            entry_point="resume",
         )
 
         # Pre-condition: item is LEASED with expired lease.
@@ -378,6 +381,7 @@ class TestLivenessAwareReap:
             run_id=crashed.run_id,
             worker_id="sweep-leader-4",
             window_seconds=_GRACE,
+            entry_point="resume",
         )
 
         reaped = crashed.repo.recover_expired_leases(

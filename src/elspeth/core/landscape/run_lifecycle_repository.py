@@ -29,6 +29,7 @@ from elspeth.contracts import (
 )
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.auth import AuthProviderType
+from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.coordination import (
     DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
     CoordinationToken,
@@ -38,6 +39,7 @@ from elspeth.contracts.coordination import (
 from elspeth.contracts.enums import RunMode, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError, RunLeadershipLostError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence, decode_admission_decision
 from elspeth.contracts.preflight import PreflightResult
 from elspeth.contracts.run_prompt_input import RunPromptInputEvidence
@@ -699,12 +701,28 @@ class RunLifecycleRepository:
             # token can reach this arm, including an exact duplicate retry.
             token = CoordinationToken(binding.run_id, worker_id, leader.leader_epoch)
         else:
-            token = self._coordination_repo.acquire_run_leadership(
-                run_id=binding.run_id,
-                worker_id=worker_id,
-                window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
-                entry_point="cancel-prepared",
-            )
+            from elspeth.core.checkpoint.recovery import NonResumableRunError
+
+            try:
+                token = self._coordination_repo.acquire_run_leadership(
+                    run_id=binding.run_id,
+                    worker_id=worker_id,
+                    window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+                    entry_point="cancel-prepared",
+                )
+            except NonResumableRunError as exc:
+                if exc.cause is not ResumeRefusalCause.RUN_NOT_RUNNING:
+                    raise
+                # The run ended on its own after the advisory read above. It
+                # keeps its own outcome; the cancellation has nothing to write.
+                ended = self.get_run(binding.run_id)
+                if ended is None:
+                    raise AuditIntegrityError("Prepared cancellation lost its run record") from exc
+                if ended.status not in _TERMINAL_RUN_STATUSES:
+                    # A resume or prepared restart revived the run in the gap.
+                    # That is a race, not corruption: the caller defers.
+                    raise
+                return ended
         try:
             if pre_effect_guard is not None:
                 pre_effect_guard()
@@ -761,14 +779,14 @@ class RunLifecycleRepository:
                 schema_version=row.schema_version,
                 policy_hash=row.policy_hash,
                 snapshot_hash=row.snapshot_hash,
-                authorized_plugin_ids=tuple(json.loads(row.authorized_plugin_ids_json)),
-                available_plugin_ids=tuple(json.loads(row.available_plugin_ids_json)),
-                control_modes=tuple(tuple(item) for item in json.loads(row.control_modes_json)),
-                selected_implementations=tuple(tuple(item) for item in json.loads(row.selected_implementations_json)),
-                selected_profile_aliases=tuple(tuple(item) for item in json.loads(row.selected_profile_aliases_json)),
-                plugin_code_identities=tuple(tuple(item) for item in json.loads(row.plugin_code_identities_json)),
+                authorized_plugin_ids=tuple(canonical_json_loads(row.authorized_plugin_ids_json)),
+                available_plugin_ids=tuple(canonical_json_loads(row.available_plugin_ids_json)),
+                control_modes=tuple(tuple(item) for item in canonical_json_loads(row.control_modes_json)),
+                selected_implementations=tuple(tuple(item) for item in canonical_json_loads(row.selected_implementations_json)),
+                selected_profile_aliases=tuple(tuple(item) for item in canonical_json_loads(row.selected_profile_aliases_json)),
+                plugin_code_identities=tuple(tuple(item) for item in canonical_json_loads(row.plugin_code_identities_json)),
                 binding_generation_fingerprint=row.binding_generation_fingerprint,
-                decision_codes=tuple(json.loads(row.decision_codes_json)),
+                decision_codes=tuple(canonical_json_loads(row.decision_codes_json)),
                 admission_decision=decode_admission_decision(row.admission_decision_json, row.admission_decision_hash),
             )
         except (TypeError, ValueError, json.JSONDecodeError) as exc:
@@ -1584,7 +1602,9 @@ class RunLifecycleRepository:
                 lifecycle_state=row.lifecycle_state,
                 source_schema_json=row.schema_json,
                 normalization_version=(
-                    json.loads(row.field_resolution_json)["normalization_version"] if row.field_resolution_json is not None else None
+                    canonical_json_loads(row.field_resolution_json)["normalization_version"]
+                    if row.field_resolution_json is not None
+                    else None
                 ),
             )
             for row in rows
@@ -1719,7 +1739,7 @@ class RunLifecycleRepository:
     ) -> dict[str, str]:
         # Parse the stored JSON structure. This is Tier 1 (our data) — crash on any anomaly.
         try:
-            resolution_data = json.loads(resolution_json)
+            resolution_data = canonical_json_loads(resolution_json)
         except json.JSONDecodeError as exc:
             raise AuditIntegrityError(
                 f"Corrupt field resolution JSON for run {run_id} in {location}: "

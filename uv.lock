@@ -711,11 +711,12 @@ wheels = [
 
 [[package]]
 name = "elspeth"
-version = "0.8.18"
+version = "0.8.19"
 source = { editable = "." }
 dependencies = [
     { name = "beautifulsoup4" },
     { name = "certifi" },
+    { name = "click" },
     { name = "deepdiff" },
     { name = "dynaconf" },
     { name = "fsspec" },
@@ -736,6 +737,8 @@ dependencies = [
     { name = "python-dotenv" },
     { name = "pyyaml" },
     { name = "rfc8785" },
+    { name = "rich" },
+    { name = "soupsieve" },
     { name = "sqlalchemy" },
     { name = "structlog" },
     { name = "tenacity" },
@@ -791,6 +794,7 @@ all = [
     { name = "sqlcipher3" },
     { name = "starlette" },
     { name = "testcontainers" },
+    { name = "tiktoken" },
     { name = "types-jsonschema" },
     { name = "types-networkx" },
     { name = "types-pyyaml" },
@@ -847,6 +851,7 @@ llm = [
     { name = "litellm" },
     { name = "multidict" },
     { name = "openai" },
+    { name = "tiktoken" },
 ]
 mcp = [
     { name = "mcp" },
@@ -882,6 +887,8 @@ webui = [
     { name = "prometheus-client" },
     { name = "pyjwt", extra = ["crypto"] },
     { name = "python-multipart" },
+    { name = "starlette" },
+    { name = "tiktoken" },
     { name = "uvicorn", extra = ["standard"] },
     { name = "websockets" },
 ]
@@ -917,6 +924,7 @@ requires-dist = [
     { name = "botocore", extras = ["crt"], marker = "extra == 'all'", specifier = ">=1.40,<2" },
     { name = "botocore", extras = ["crt"], marker = "extra == 'aws'", specifier = ">=1.40,<2" },
     { name = "certifi", specifier = ">=2026.10.19" },
+    { name = "click", specifier = ">=8.2.1,<9" },
     { name = "cryptography", marker = "extra == 'all'", specifier = ">=50,<51" },
     { name = "cryptography", marker = "extra == 'aws'", specifier = ">=50,<51" },
     { name = "deepdiff", specifier = ">=8.6.2,<9" },
@@ -1011,18 +1019,24 @@ requires-dist = [
     { name = "respx", marker = "extra == 'all'", specifier = ">=0.23,<1" },
     { name = "respx", marker = "extra == 'dev'", specifier = ">=0.23,<1" },
     { name = "rfc8785", specifier = ">=0.1.4,<0.2" },
+    { name = "rich", specifier = ">=14.2,<15" },
     { name = "ruff", marker = "extra == 'all'", specifier = "==0.15.4" },
     { name = "ruff", marker = "extra == 'dev'", specifier = "==0.15.4" },
+    { name = "soupsieve", specifier = ">=2.5,<5" },
     { name = "sqlalchemy", specifier = ">=2.0,<3" },
     { name = "sqlcipher3", marker = "extra == 'all'", specifier = ">=0.6.2,<1" },
     { name = "sqlcipher3", marker = "extra == 'security'", specifier = ">=0.6.2,<1" },
     { name = "starlette", marker = "extra == 'all'", specifier = ">=1,<2" },
     { name = "starlette", marker = "extra == 'dev'", specifier = ">=1,<2" },
+    { name = "starlette", marker = "extra == 'webui'", specifier = ">=1,<2" },
     { name = "structlog", specifier = ">=25.5,<26" },
     { name = "tenacity", specifier = ">=9.1,<10" },
     { name = "testcontainers", extras = ["postgres"], marker = "extra == 'all'", specifier = ">=4.0,<5" },
     { name = "testcontainers", extras = ["postgres"], marker = "extra == 'dev'", specifier = ">=4.0,<5" },
     { name = "textual", specifier = ">=7.5,<8" },
+    { name = "tiktoken", marker = "extra == 'all'", specifier = ">=0.12,<1" },
+    { name = "tiktoken", marker = "extra == 'llm'", specifier = ">=0.12,<1" },
+    { name = "tiktoken", marker = "extra == 'webui'", specifier = ">=0.12,<1" },
     { name = "typer", specifier = ">=0.25,<1" },
     { name = "types-jsonschema", marker = "extra == 'all'", specifier = ">=4.26,<5" },
     { name = "types-jsonschema", marker = "extra == 'dev'", specifier = ">=4.26,<5" },

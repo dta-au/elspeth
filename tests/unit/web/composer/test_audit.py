@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
 import pytest
@@ -27,6 +27,7 @@ from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerInformationClass,
 )
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.hashing import canonical_json, canonical_json_loads
 from elspeth.web.composer.audit import (
     BufferingRecorder,
     audit_envelope,
@@ -37,6 +38,7 @@ from elspeth.web.composer.audit import (
     planner_attempt_audit_envelope,
     planner_attempt_audit_summary,
 )
+from elspeth.web.composer.pipeline_commit import _bind_executor_content_hash
 
 
 def _make_invocation(seq: int) -> ComposerToolInvocation:
@@ -61,6 +63,21 @@ def _make_invocation(seq: int) -> ComposerToolInvocation:
         latency_ms=1,
         actor="test",
     )
+
+
+def test_dispatch_binding_rehashes_large_canonical_double() -> None:
+    value = float(2**60)
+    payload = canonical_json({"threshold": value})
+    invocation = replace(_make_invocation(1), result_canonical=payload, result_hash=hashlib.sha256(payload.encode()).hexdigest())
+
+    bound = _bind_executor_content_hash(invocation, executor_content_hash="f" * 64)
+
+    assert bound.result_canonical is not None
+    decoded = canonical_json_loads(bound.result_canonical)
+    assert decoded["threshold"] == value
+    assert hashlib.sha256(bound.result_canonical.encode()).hexdigest() == bound.result_hash
+    assert decoded["pipeline_content_hash"] == "f" * 64
+    assert decoded["pipeline_content_hash_schema"] == "composer.pipeline-dispatch-result.v1"
 
 
 def _make_planner_attempt(ordinal: int, planner_call_ordinal: int) -> ComposerPlannerAttempt:

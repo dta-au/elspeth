@@ -26,7 +26,7 @@ from elspeth.contracts.errors import (
 )
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.schema_contract import SchemaContract
-from elspeth.core.canonical import stable_hash
+from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.checkpoint.serialization import checkpoint_dumps
 from elspeth.core.landscape.data_flow.serialization import canonical_or_recorded_hash, canonical_or_recorded_json
 from elspeth.core.landscape.factory import RecorderFactory
@@ -103,6 +103,20 @@ def test_replay_reconstructs_ordered_row_without_loading_source() -> None:
     assert isinstance(plan["primary"].rows[0], SourceRow)
     assert plan["primary"].rows[0].row == {"value": 7}
     assert plan["primary"].rows[0].source_row_index == 5
+    source.load.assert_not_called()
+
+
+def test_replay_accepts_canonical_double_in_audited_source_config() -> None:
+    factory, source, _row = _source_audit()
+    source.config["threshold"] = float(2**60)
+    audited = {**source.config, "source_name": "primary"}
+    node = factory.data_flow.get_nodes.return_value[0]
+    node.config_json = canonical_json(audited)
+    node.config_hash = stable_hash(audited)
+
+    plan = prepare_audited_sources(factory, "previous-run", {"primary": source})
+
+    assert plan["primary"].rows[0].row == {"value": 7}
     source.load.assert_not_called()
 
 

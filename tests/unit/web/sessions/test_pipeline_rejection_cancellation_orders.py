@@ -10,9 +10,10 @@ from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.required_work import RequiredAuthorityKind, RequiredWorkAuthority, RequiredWorkCoordinator
 from elspeth.web.sessions.pipeline_rejection_custody import await_retained_originals, close_required_proposal_lease
+from tests.fixtures import composer_operation_store
 from tests.unit.web.sessions.test_pipeline_rejection_required import prepared_rejection
 
-pytest_plugins = ("tests.unit.web.coordination.test_composer_operation_authority",)
+operation_store = composer_operation_store.operation_store
 
 
 def leaves(root):

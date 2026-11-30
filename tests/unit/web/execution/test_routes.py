@@ -26,6 +26,16 @@ from httpx import ASGITransport, AsyncClient
 from starlette.requests import Request
 from starlette.routing import Route
 
+from elspeth.contracts.plugin_cost import (
+    CostBasis,
+    CostCertainty,
+    CostPricedField,
+    CostPriceSource,
+    CostScope,
+    CostUnit,
+    KnownCostCall,
+    KnownRowCost,
+)
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer.advisor_decision import AdvisorBlockCause, AdvisorSignoffGateFact
@@ -37,6 +47,8 @@ from elspeth.web.execution.progress import ProgressBroadcaster
 from elspeth.web.execution.protocol import ExecutionService
 from elspeth.web.execution.schemas import (
     DiscardSummary,
+    KnownCostNode,
+    KnownCostsReport,
     RunAccounting,
     RunAccountingIntegrity,
     RunAccountingRouting,
@@ -475,11 +487,13 @@ class TestValidateEndpoint:
         svc = _execution_service()
         call_order: list[str] = []
 
-        async def _record_validate(*args: Any, **kwargs: Any) -> ValidationResult:
+        async def _record_validate(*args: Any, **kwargs: Any) -> tuple[ValidationResult, KnownCostsReport]:
             call_order.append("validate")
-            return ValidationResult(is_valid=True, checks=[], errors=[], readiness=_ready_readiness())
+            return ValidationResult(is_valid=True, checks=[], errors=[], readiness=_ready_readiness()), KnownCostsReport(
+                status="computed", reason=None, nodes={}
+            )
 
-        svc.validate = AsyncMock(spec=ExecutionService.validate, side_effect=_record_validate)
+        svc.validate_state_with_known_costs = AsyncMock(spec=ExecutionService.validate_state_with_known_costs, side_effect=_record_validate)
         app = _create_test_app(execution_service=svc)
         app.state.session_service.get_current_state.return_value = _composition_state_record(session_id=session_id, state_id=state_id)
 
@@ -526,9 +540,12 @@ class TestValidateEndpoint:
         session_id = uuid4()
         state_id = uuid4()
         svc = _execution_service()
-        svc.validate_state = AsyncMock(
-            spec=ExecutionService.validate_state,
-            return_value=ValidationResult(is_valid=True, checks=[], errors=[], readiness=_ready_readiness()),
+        svc.validate_state_with_known_costs = AsyncMock(
+            spec=ExecutionService.validate_state_with_known_costs,
+            return_value=(
+                ValidationResult(is_valid=True, checks=[], errors=[], readiness=_ready_readiness()),
+                KnownCostsReport(status="computed", reason=None, nodes={}),
+            ),
         )
         app = _create_test_app(execution_service=svc)
         app.state.session_service.get_state = AsyncMock(
@@ -547,10 +564,30 @@ class TestValidateEndpoint:
         assert kwargs["session_id"] == str(session_id)
         assert kwargs["current_state_id"] == str(state_id)
         assert kwargs["only_missing_evidence"] is True
-        svc.validate_state.assert_awaited_once()
+        svc.validate_state_with_known_costs.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_validate_state_id_delegates_to_validate_state(self) -> None:
+    async def test_a_plugin_contract_break_in_the_cost_path_is_a_server_error(self) -> None:
+        """An ELSPETH bug raised while collecting known costs is a 500 that names nothing from the fault."""
+        session_id = uuid4()
+        state_id = uuid4()
+        svc = _execution_service()
+        svc.validate_state_with_known_costs = AsyncMock(
+            spec=ExecutionService.validate_state_with_known_costs,
+            side_effect=TypeError("LLMTransform.known_row_cost() returned dict cost-bug-sentinel"),
+        )
+        app = _create_test_app(execution_service=svc)
+        app.state.session_service.get_state = AsyncMock(
+            spec=SessionServiceProtocol.get_state, return_value=_composition_state_record(session_id=session_id, state_id=state_id)
+        )
+        async with AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test") as client:
+            resp = await client.post(f"/api/sessions/{session_id}/validate", params={"state_id": str(state_id)})
+        assert resp.status_code == 500
+        assert "cost-bug-sentinel" not in resp.text
+        svc.validate_state_with_known_costs.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_validate_state_id_delegates_to_cost_route(self) -> None:
         """An explicit state_id validates that reviewed snapshot, not latest."""
         session_id = uuid4()
         state_id = uuid4()
@@ -558,9 +595,29 @@ class TestValidateEndpoint:
         svc.validate = AsyncMock(
             spec=ExecutionService.validate,
         )
-        svc.validate_state = AsyncMock(
-            spec=ExecutionService.validate_state,
-            return_value=ValidationResult(is_valid=True, checks=[], errors=[], readiness=_ready_readiness()),
+        known_cost = KnownRowCost(
+            certainty=CostCertainty.PLUS_ROW_DATA,
+            basis=CostBasis.STATIC_TEXT_PROXY_ENCODING,
+            price_source=CostPriceSource.PRICE_CATALOGUE,
+            priced_field=CostPricedField.MODEL_SETTING,
+            scope=CostScope.INPUT_ONLY,
+            calls=(KnownCostCall("single prompt", 12, CostUnit.INPUT_TOKENS, 0.0001),),
+            per_row_quantity=12,
+            per_row_cost_usd=0.0001,
+            priced=True,
+            unpriced_reason=None,
+            caveats=(),
+        )
+        svc.validate_state_with_known_costs = AsyncMock(
+            spec=ExecutionService.validate_state_with_known_costs,
+            return_value=(
+                ValidationResult(is_valid=True, checks=[], errors=[], readiness=_ready_readiness()),
+                KnownCostsReport(
+                    status="computed",
+                    reason=None,
+                    nodes={"classify": KnownCostNode.known(known_cost), "mapper": KnownCostNode.no_cost_data()},
+                ),
+            ),
         )
         app = _create_test_app(execution_service=svc)
         app.state.session_service.get_state = AsyncMock(
@@ -574,8 +631,13 @@ class TestValidateEndpoint:
             assert resp.status_code == 200
 
         svc.validate.assert_not_awaited()
-        svc.validate_state.assert_awaited_once()
-        validated_state = svc.validate_state.await_args.args[0]
+        svc.validate_state_with_known_costs.assert_awaited_once()
+        assert resp.json()["known_costs"]["status"] == "computed"
+        assert resp.json()["known_costs"]["nodes"]["classify"]["state"] == "known"
+        assert resp.json()["known_costs"]["nodes"]["classify"]["cost"]["per_row_quantity"] == 12
+        assert resp.json()["known_costs"]["nodes"]["classify"]["cost"]["basis"] == "static_text_proxy_encoding"
+        assert resp.json()["known_costs"]["nodes"]["mapper"] == {"state": "no_cost_data", "cost": None}
+        validated_state = svc.validate_state_with_known_costs.await_args.args[0]
         assert validated_state.version == 7
 
     @pytest.mark.asyncio
@@ -586,9 +648,12 @@ class TestValidateEndpoint:
         session_id = uuid4()
         state_id = uuid4()
         svc = _execution_service()
-        svc.validate_state = AsyncMock(
-            spec=ExecutionService.validate_state,
-            return_value=ValidationResult(is_valid=True, checks=[], errors=[], readiness=_ready_readiness()),
+        svc.validate_state_with_known_costs = AsyncMock(
+            spec=ExecutionService.validate_state_with_known_costs,
+            return_value=(
+                ValidationResult(is_valid=True, checks=[], errors=[], readiness=_ready_readiness()),
+                KnownCostsReport(status="computed", reason=None, nodes={}),
+            ),
         )
         app = _create_test_app(execution_service=svc)
         app.state.session_service.get_state = AsyncMock(
@@ -621,8 +686,8 @@ class TestValidateEndpoint:
             )
             assert resp.status_code == 200
 
-        svc.validate_state.assert_awaited_once()
-        assert svc.validate_state.await_args.kwargs["completion_gates"] == CompletionGateFacts(
+        svc.validate_state_with_known_costs.assert_awaited_once()
+        assert svc.validate_state_with_known_costs.await_args.kwargs["completion_gates"] == CompletionGateFacts(
             advisor_signoff=AdvisorSignoffGateFact(
                 cause=AdvisorBlockCause.GRAPH_REJECTED,
                 suggestion=None,
@@ -641,8 +706,8 @@ class TestValidateEndpoint:
         svc.validate = AsyncMock(
             spec=ExecutionService.validate,
         )
-        svc.validate_state = AsyncMock(
-            spec=ExecutionService.validate_state,
+        svc.validate_state_with_known_costs = AsyncMock(
+            spec=ExecutionService.validate_state_with_known_costs,
         )
         app = _create_test_app(execution_service=svc)
         app.state.session_service.get_state = AsyncMock(spec=SessionServiceProtocol.get_state, side_effect=ValueError("missing"))
@@ -656,7 +721,7 @@ class TestValidateEndpoint:
         assert resp.status_code == 404
         assert resp.json() == {"detail": "State not found"}
         svc.validate.assert_not_awaited()
-        svc.validate_state.assert_not_awaited()
+        svc.validate_state_with_known_costs.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_validate_state_id_hides_cross_session_state(self) -> None:
@@ -667,8 +732,8 @@ class TestValidateEndpoint:
         svc.validate = AsyncMock(
             spec=ExecutionService.validate,
         )
-        svc.validate_state = AsyncMock(
-            spec=ExecutionService.validate_state,
+        svc.validate_state_with_known_costs = AsyncMock(
+            spec=ExecutionService.validate_state_with_known_costs,
         )
         app = _create_test_app(execution_service=svc)
         app.state.session_service.get_state = AsyncMock(
@@ -684,7 +749,7 @@ class TestValidateEndpoint:
         assert resp.status_code == 404
         assert resp.json() == {"detail": "State not found"}
         svc.validate.assert_not_awaited()
-        svc.validate_state.assert_not_awaited()
+        svc.validate_state_with_known_costs.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_invalid_pipeline_returns_200_with_errors(self) -> None:

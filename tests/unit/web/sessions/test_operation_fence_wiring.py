@@ -942,7 +942,10 @@ def test_fenced_unit_of_work_exposes_only_exact_composed_capabilities() -> None:
                     sessions_protocol.RunSagaState,
                 ),
                 "mark_recovery_outputs_finalized": (
-                    (("run_id", inspect.Parameter.KEYWORD_ONLY, UUID),),
+                    (
+                        ("run_id", inspect.Parameter.KEYWORD_ONLY, UUID),
+                        ("finalize_failure", inspect.Parameter.KEYWORD_ONLY, str | None),
+                    ),
                     type(None),
                 ),
                 "mark_recovery_required": (
@@ -950,6 +953,22 @@ def test_fenced_unit_of_work_exposes_only_exact_composed_capabilities() -> None:
                         ("run_id", inspect.Parameter.KEYWORD_ONLY, UUID),
                         ("reason", inspect.Parameter.KEYWORD_ONLY, sessions_protocol.RecoveryRequiredReason),
                     ),
+                    type(None),
+                ),
+                "mark_recovery_settlement": (
+                    (
+                        ("run_id", inspect.Parameter.KEYWORD_ONLY, UUID),
+                        ("reason", inspect.Parameter.KEYWORD_ONLY, sessions_protocol.RecoveryRequiredReason),
+                        ("message", inspect.Parameter.KEYWORD_ONLY, str),
+                    ),
+                    type(None),
+                ),
+                "require_recovery_settlement_open": (
+                    (("run_id", inspect.Parameter.KEYWORD_ONLY, UUID),),
+                    type(None),
+                ),
+                "mark_unclosable_success_recovery_required": (
+                    (("run_id", inspect.Parameter.KEYWORD_ONLY, UUID),),
                     type(None),
                 ),
                 "append_terminal_run_event_once": (

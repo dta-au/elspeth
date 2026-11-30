@@ -30,6 +30,7 @@ from elspeth.contracts.sink_effects import (
     RestrictedAuditExportSnapshotReader,
     RestrictedSinkEffectContext,
     SinkEffectAttemptAction,
+    SinkEffectAttemptResult,
     SinkEffectAttemptState,
     SinkEffectAuditExportSnapshotInput,
     SinkEffectCommitResult,
@@ -573,6 +574,116 @@ def test_freeze_bounded_evidence_scans_complete_large_ordinal_lists() -> None:
     assert deep_thaw(frozen) == {"accepted_ordinals": accepted_ordinals}
 
 
+def test_effect_level_attempt_still_bounds_provider_evidence() -> None:
+    with pytest.raises(ValueError, match="effect-level evidence excluding top-level ordinals canonical JSON exceeds the 64 KiB limit"):
+        SinkEffectAttemptResult(
+            attempt_id="a" * 64,
+            evidence={"accepted_ordinals": list(range(13_000)), "diverted_ordinals": [], "evidence": {"blob": "x" * 65_536}},
+            latency_ms=1.0,
+            member_scoped=False,
+            effect_member_ordinals=frozenset(range(13_000)),
+        )
+
+
+def test_effect_level_attempt_refuses_ordinals_outside_the_effect_members() -> None:
+    with pytest.raises(ValueError, match="accepted_ordinals names an ordinal outside the effect's members"):
+        SinkEffectAttemptResult(
+            attempt_id="a" * 64,
+            evidence={"accepted_ordinals": list(range(20_000)), "diverted_ordinals": [], "evidence": {}},
+            latency_ms=1.0,
+            member_scoped=False,
+            effect_member_ordinals=frozenset({0}),
+        )
+
+
+def test_effect_level_attempt_refuses_an_ordinal_claimed_twice() -> None:
+    with pytest.raises(ValueError, match="must name distinct members"):
+        SinkEffectAttemptResult(
+            attempt_id="a" * 64,
+            evidence={"accepted_ordinals": [0], "diverted_ordinals": [0], "evidence": {}},
+            latency_ms=1.0,
+            member_scoped=False,
+            effect_member_ordinals=frozenset({0}),
+        )
+
+
+def test_effect_level_attempt_refuses_a_member_set_that_is_not_a_frozenset() -> None:
+    with pytest.raises(TypeError, match="effect_member_ordinals must be a frozenset or None"):
+        SinkEffectAttemptResult(
+            attempt_id="a" * 64,
+            evidence={"accepted_ordinals": [0], "diverted_ordinals": [], "evidence": {}},
+            latency_ms=1.0,
+            member_scoped=False,
+            effect_member_ordinals=cast(frozenset[int], {0}),
+        )
+
+
+def test_effect_level_attempt_refuses_ordinals_that_are_not_a_sequence() -> None:
+    with pytest.raises(TypeError, match="accepted_ordinals must be a sequence of ordinals"):
+        SinkEffectAttemptResult(
+            attempt_id="a" * 64,
+            evidence={"accepted_ordinals": "0", "diverted_ordinals": [], "evidence": {}},
+            latency_ms=1.0,
+            member_scoped=False,
+            effect_member_ordinals=frozenset({0}),
+        )
+
+
+def test_effect_level_attempt_refuses_a_bool_ordinal_even_when_it_equals_a_member() -> None:
+    with pytest.raises(ValueError, match="accepted_ordinals names an ordinal outside the effect's members"):
+        SinkEffectAttemptResult(
+            attempt_id="a" * 64,
+            evidence={"accepted_ordinals": [True], "diverted_ordinals": [], "evidence": {}},
+            latency_ms=1.0,
+            member_scoped=False,
+            effect_member_ordinals=frozenset({0, 1}),
+        )
+
+
+def test_effect_level_attempt_with_ordinals_must_state_the_effect_members() -> None:
+    with pytest.raises(ValueError, match="requires effect_member_ordinals"):
+        SinkEffectAttemptResult(
+            attempt_id="a" * 64,
+            evidence={"accepted_ordinals": [0], "diverted_ordinals": [], "evidence": {}},
+            latency_ms=1.0,
+            member_scoped=False,
+        )
+
+
+def test_member_scoped_attempt_refuses_effect_member_ordinals() -> None:
+    with pytest.raises(ValueError, match="must not carry effect_member_ordinals"):
+        SinkEffectAttemptResult(
+            attempt_id="a" * 64,
+            evidence={"accepted_ordinals": [0], "diverted_ordinals": [], "evidence": {}},
+            latency_ms=1.0,
+            member_scoped=True,
+            effect_member_ordinals=frozenset({0}),
+        )
+
+
+def test_member_scoped_attempt_bounds_its_ordinal_lists() -> None:
+    # Only an effect-level record exempts its top-level ordinals from the bound.
+    envelope = {"accepted_ordinals": list(range(13_000)), "diverted_ordinals": [], "evidence": {}}
+    without_ordinals = {key: value for key, value in envelope.items() if key not in {"accepted_ordinals", "diverted_ordinals"}}
+    assert len(canonical_json(without_ordinals).encode("utf-8")) < 64 * 1024 < len(canonical_json(envelope).encode("utf-8"))
+
+    with pytest.raises(ValueError, match="member-scoped evidence canonical JSON exceeds"):
+        SinkEffectAttemptResult(attempt_id="a" * 64, evidence=envelope, latency_ms=1.0, member_scoped=True)
+
+
+def test_effect_level_attempt_encodes_the_full_envelope_at_construction() -> None:
+    # The stated members admit 2**53, so only the full-envelope canonical
+    # encoding can refuse it; the filtered byte bound never sees the ordinals.
+    with pytest.raises(ValueError, match="exceeds safe integer domain"):
+        SinkEffectAttemptResult(
+            attempt_id="a" * 64,
+            evidence={"accepted_ordinals": [2**53], "diverted_ordinals": [], "evidence": {}},
+            latency_ms=1.0,
+            member_scoped=False,
+            effect_member_ordinals=frozenset({2**53}),
+        )
+
+
 def test_freeze_bounded_evidence_detects_a_credential_after_legacy_scrub_width() -> None:
     candidate = "sk-" + "a" * 24
     evidence = {"items": ["ordinary"] * 999 + [candidate]}
@@ -587,8 +698,7 @@ def test_verify_content_bytes_rejects_non_bytes_content() -> None:
         _verify_content_bytes("not-bytes", _sha256(b"x"), 1, "chunk")
 
 
-def test_verify_signed_manifest_bytes_rejects_non_dict_json() -> None:
-    """Direct trust-boundary characterization for ``_verify_signed_manifest_bytes``."""
+def _unsigned_manifest_binding_and_descriptor() -> tuple[_AuditExportReaderBinding, AuditExportSignedManifestInput]:
     binding = _AuditExportReaderBinding(
         snapshot_id="1" * 64,
         source_run_id="source-run-1",
@@ -619,9 +729,36 @@ def test_verify_signed_manifest_bytes_rejects_non_dict_json() -> None:
         final_hash="6" * 64,
         signature=None,
     )
+    return binding, descriptor
+
+
+def test_verify_signed_manifest_bytes_rejects_non_dict_json() -> None:
+    """Direct trust-boundary characterization for ``_verify_signed_manifest_bytes``."""
+    binding, descriptor = _unsigned_manifest_binding_and_descriptor()
 
     with pytest.raises(ValueError, match="exact canonical JSON bytes"):
         _verify_signed_manifest_bytes(b"[]", binding, descriptor, 1)
+
+
+def test_verify_signed_manifest_bytes_refuses_a_count_written_from_a_double_beyond_the_safe_integer_range() -> None:
+    # Read back exactly, the literal is a float, and every count must be an exact int.
+    binding, descriptor = _unsigned_manifest_binding_and_descriptor()
+    manifest: dict[str, object] = dict.fromkeys(_V2_MANIFEST_FIELDS, "x")
+    manifest.update(chunk_count=float(2**60), record_count=1, total_bytes=1)
+    content = canonical_json(manifest).encode("utf-8")
+    assert b'"chunk_count":1152921504606847000' in content
+
+    with pytest.raises(TypeError, match="chunk_count must be exact int"):
+        _verify_signed_manifest_bytes(content, binding, descriptor, 1)
+
+
+def test_a_member_whose_lineage_holds_a_double_beyond_the_safe_integer_range_constructs() -> None:
+    # The member reads its lineage back and requires it to re-encode to the
+    # same text; constructing without raising is the check.
+    lineage_json = canonical_json([{"weight": float(2**60)}])
+    assert "1152921504606847000" in lineage_json
+
+    replace(_member(), lineage_json=lineage_json, lineage_hash=sha256(lineage_json.encode("utf-8")).hexdigest())
 
 
 def test_all_evidence_fields_enforce_the_64_kib_canonical_json_bound() -> None:

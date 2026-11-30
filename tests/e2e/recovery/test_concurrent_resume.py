@@ -137,6 +137,7 @@ class TestMidClaimCrashResume:
             run_id=crashed.run_id,
             worker_id=old_leader,
             window_seconds=_DEFAULT_LEASE_SECONDS,
+            entry_point="resume",
         )
 
         data = {"id": 3, "value": 30}
@@ -479,6 +480,7 @@ class TestExpiredLeaseReclaimUnderContention:
             run_id=crashed.run_id,
             worker_id="row-processor:prior-attempt-sweeper",
             window_seconds=300,
+            entry_point="resume",
         )
         assert crashed.repo.recover_expired_leases(coordination_token=sweep_authority) == 1
         crashed.factory.run_coordination.release_seat(token=sweep_authority)
@@ -643,6 +645,7 @@ class TestTwoResumesSameRunId:
             run_id=crashed.run_id,
             worker_id=winner_id,
             window_seconds=80.0,
+            entry_point="resume",
         )
         assert winner_token.leader_epoch == prior_epoch + 1, "takeover advances the fixture's real seat exactly once"
 
@@ -660,6 +663,7 @@ class TestTwoResumesSameRunId:
                 run_id=crashed.run_id,
                 worker_id=loser_id,
                 window_seconds=80.0,
+                entry_point="resume",
             )
         assert winner_id in str(exc_info.value), "the refusal names the incumbent"
 
@@ -842,6 +846,7 @@ class TestTwoResumesSameRunId:
             run_id=crashed.run_id,
             worker_id=winner_id,
             window_seconds=_GUARD_LIVE_SEAT_WINDOW_SECONDS,
+            entry_point="resume",
         )
 
         # Advisory surface refuses, naming all three components: the live
@@ -947,6 +952,7 @@ class TestTwoResumesSameRunId:
             run_id=crashed.run_id,
             worker_id=winner_id,
             window_seconds=80.0,
+            entry_point="resume",
         )
 
         # Step 3: force-expire the seat — the wedged-leader image.
@@ -1121,6 +1127,7 @@ class TestTwoResumesSameRunId:
             run_id=crashed.run_id,
             worker_id=leader_id,
             window_seconds=_GUARD_LIVE_SEAT_WINDOW_SECONDS,
+            entry_point="resume",
         )
         assert leader_token.leader_epoch == fixture_epoch + 1, "takeover advances the real seat exactly once"
 

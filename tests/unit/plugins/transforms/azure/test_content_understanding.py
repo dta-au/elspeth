@@ -438,8 +438,17 @@ def test_malformed_poll_bodies(body: Any, error_type: str) -> None:
     "result_body",
     [
         {"analyzerId": "a"},  # contents is required
+        {"contents": None},
         {"contents": "x"},
         {"contents": ["x"]},
+        pytest.param({"contents": [{k: v for k, v in _DOC.items() if k != "kind"}]}, id="kind-missing"),
+        pytest.param({"contents": [{**_DOC, "kind": None}]}, id="kind-null"),
+        pytest.param({"contents": [{**_DOC, "kind": 42}]}, id="kind-non-str"),
+        pytest.param({"contents": [{**_DOC, "kind": []}]}, id="kind-list"),
+        pytest.param({"contents": [{**_DOC, "kind": {}}]}, id="kind-dict"),
+        pytest.param({"contents": [{**_DOC, "kind": "image"}]}, id="kind-unknown"),
+        pytest.param({"contents": [{**_DOC, "kind": "Document"}]}, id="kind-case-document"),
+        pytest.param({"contents": [{**_DOC, "kind": "audiovisual"}]}, id="kind-case-audiovisual"),
         {"contents": [{"kind": "document", "markdown": 5, "startPageNumber": 1, "endPageNumber": 1}]},
         {"contents": [{"kind": "document", "markdown": "m", "startPageNumber": 3, "endPageNumber": 1}]},
         {"contents": [{"kind": "document", "markdown": "m", "startPageNumber": True, "endPageNumber": 1}]},
@@ -460,8 +469,17 @@ def test_malformed_results_fail_the_row_closed(result_body: dict[str, Any]) -> N
     "result",
     [
         {"analyzerId": "a"},
+        {"contents": None},
         {"contents": "x"},
         {"contents": ["x"]},
+        pytest.param({"contents": [{k: v for k, v in _DOC.items() if k != "kind"}]}, id="kind-missing"),
+        pytest.param({"contents": [{**_DOC, "kind": None}]}, id="kind-null"),
+        pytest.param({"contents": [{**_DOC, "kind": 42}]}, id="kind-non-str"),
+        pytest.param({"contents": [{**_DOC, "kind": []}]}, id="kind-list"),
+        pytest.param({"contents": [{**_DOC, "kind": {}}]}, id="kind-dict"),
+        pytest.param({"contents": [{**_DOC, "kind": "image"}]}, id="kind-unknown"),
+        pytest.param({"contents": [{**_DOC, "kind": "Document"}]}, id="kind-case-document"),
+        pytest.param({"contents": [{**_DOC, "kind": "audiovisual"}]}, id="kind-case-audiovisual"),
         {"contents": [{"kind": "document", "markdown": 5, "startPageNumber": 1, "endPageNumber": 1}]},
         {"contents": [{"kind": "document", "startPageNumber": 2, "endPageNumber": 1}]},
         {"contents": [{"kind": "document", "startPageNumber": 1.0, "endPageNumber": 1}]},
@@ -474,9 +492,93 @@ def test_parse_result_contents_rejects_malformed_results(result: dict[str, Any])
         parse_result_contents(result)
 
 
+# A value only the provider could have supplied. The boundary reports a type
+# name or a fixed reason; an echo of the value would put unbounded provider
+# content into the audit error record.
+_PROVIDER_VALUE = "PROVIDERSENTINEL7f3a9c"
+
+
+@pytest.mark.parametrize(
+    ("result_body", "message"),
+    [
+        pytest.param(
+            {"contents": [{**_DOC, "kind": _PROVIDER_VALUE}]},
+            "contents[].kind must be document or audioVisual, got an unknown kind",
+            id="kind-unknown-str",
+        ),
+        pytest.param(
+            {"contents": [{**_DOC, "kind": [_PROVIDER_VALUE]}]},
+            "contents[].kind must be str, got list",
+            id="kind-list",
+        ),
+        pytest.param(
+            {"contents": [{**_DOC, "kind": {_PROVIDER_VALUE: _PROVIDER_VALUE}}]},
+            "contents[].kind must be str, got dict",
+            id="kind-dict",
+        ),
+        pytest.param({"contents": _PROVIDER_VALUE}, "result.contents must be list, got str", id="contents-str"),
+        pytest.param(
+            {"contents": {_PROVIDER_VALUE: _PROVIDER_VALUE}},
+            "result.contents must be list, got dict",
+            id="contents-dict",
+        ),
+    ],
+)
+def test_boundary_errors_never_echo_provider_content(result_body: dict[str, Any], message: str) -> None:
+    with pytest.raises(MalformedResponseError) as raised:
+        parse_result_contents(result_body)
+    assert _PROVIDER_VALUE not in str(raised.value)
+    assert str(raised.value) == message
+
+    result = _run(
+        _transform(page_count_field="p"),
+        _FakeClient(_post_202(), [_Resp(200, body={"id": "op", "status": "Succeeded", "result": result_body})]),
+    )
+    assert result.status == "error"
+    # The reason is what the caller records: the whole of it, not only the message.
+    assert result.reason == {"reason": "malformed_response", "message": message}
+    assert _PROVIDER_VALUE not in json.dumps(result.reason)
+
+
+@pytest.mark.parametrize(
+    ("result_body", "message"),
+    [
+        pytest.param({"contents": None}, "result.contents must be list, got NoneType", id="contents-null"),
+        pytest.param(
+            {"contents": [{k: v for k, v in _DOC.items() if k != "kind"}]},
+            "contents[].kind must be document or audioVisual, got missing",
+            id="kind-missing",
+        ),
+        pytest.param({"contents": [{**_DOC, "kind": None}]}, "contents[].kind must be str, got NoneType", id="kind-null"),
+        pytest.param({"contents": [{**_DOC, "kind": 42}]}, "contents[].kind must be str, got int", id="kind-int"),
+    ],
+)
+def test_null_contents_and_invalid_kinds_fail_the_row_with_a_fixed_message(result_body: dict[str, Any], message: str) -> None:
+    with pytest.raises(MalformedResponseError) as raised:
+        parse_result_contents(result_body)
+    assert str(raised.value) == message
+
+    result = _run(
+        _transform(page_count_field="p"),
+        _FakeClient(_post_202(), [_Resp(200, body={"id": "op", "status": "Succeeded", "result": result_body})]),
+    )
+    assert result.status == "error"
+    assert result.reason == {"reason": "malformed_response", "message": message}
+    assert result.retryable is False
+
+
 def test_parse_result_contents_audio_contents_carry_no_pages() -> None:
     parsed = parse_result_contents({"contents": [{"kind": "audioVisual", "markdown": "speech", "startTimeMs": 0, "endTimeMs": 5}]})
     assert (len(parsed), parsed.page_count, parsed.markdown()) == (1, 0, "speech")
+
+
+def test_null_markdown_is_accepted_as_empty() -> None:
+    content = {**_DOC, "markdown": None}
+    parsed = parse_result_contents({"contents": [content]})
+    assert parsed.markdown() == ""
+    result = _run(_transform(), _FakeClient(_post_202(), [_Resp(200, body=_succeeded(content))]))
+    assert result.status == "success"
+    assert result.row["cu_markdown"] == ""
 
 
 def test_malformed_fields_fail_closed_only_when_fields_are_requested() -> None:

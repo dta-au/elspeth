@@ -25,6 +25,10 @@ def _validate_css_selector(value: str) -> str:
         soupsieve.compile(value)
     except soupsieve.SelectorSyntaxError as exc:
         raise ValueError("invalid CSS selector") from exc
+    except NotImplementedError as exc:
+        # soupsieve parses pseudo-elements (p::before) and at-rules but cannot
+        # match them; pydantic only reports ValueError, so convert it here.
+        raise ValueError("unsupported CSS selector") from exc
     return value
 
 

@@ -23,7 +23,7 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from hypothesis import assume, given, settings
+from hypothesis import assume, example, given, settings
 from hypothesis import strategies as st
 
 from elspeth.core.config import _expand_env_vars
@@ -78,12 +78,28 @@ plain_strings = st.text(
     alphabet=st.characters(whitelist_categories=("L", "N", "P"), blacklist_characters="${}"),
 )
 
-# Field names that should NOT be detected as secrets
-non_secret_field_names = st.text(
+
+def _compact(name: str) -> str:
+    """The exact-name rule's spelling: case, ``_`` and ``-`` do not count."""
+    return name.lower().replace("_", "").replace("-", "")
+
+
+_COMPACT_SECRET_FIELD_NAMES = frozenset(_compact(name) for name in SECRET_FIELD_NAMES)
+
+
+def _matches_no_secret_rule(name: str) -> bool:
+    """Whether a name matches neither an exact secret name nor a secret suffix."""
+    return _compact(name) not in _COMPACT_SECRET_FIELD_NAMES and not name.lower().endswith(SECRET_FIELD_SUFFIXES)
+
+
+field_name_text = st.text(
     min_size=1,
     max_size=30,
     alphabet="abcdefghijklmnopqrstuvwxyz_0123456789",
-).filter(lambda s: s.lower() not in SECRET_FIELD_NAMES and not s.lower().endswith(SECRET_FIELD_SUFFIXES))
+)
+
+# Field names that should NOT be detected as secrets
+non_secret_field_names = field_name_text.filter(_matches_no_secret_rule)
 
 
 # =============================================================================
@@ -316,6 +332,14 @@ class TestIsSecretFieldNoFalsePositives:
         """Property: Fields that don't match exact names or suffixes return False."""
         assert is_secret_field(name) is False
 
+    @given(name=field_name_text)
+    @example(name="accesstoken")
+    @settings(max_examples=300)
+    def test_non_secret_filter_admits_no_secret_field(self, name: str) -> None:
+        """Property: The strategy's filter never admits a name the function calls secret."""
+        if _matches_no_secret_rule(name):
+            assert is_secret_field(name) is False
+
     def test_partial_suffix_not_detected(self) -> None:
         """Edge case: Partial suffix matches don't trigger detection.
 
@@ -374,7 +398,7 @@ class TestStructuralFieldExemptions:
         """
         assert name == name.lower()
         assert name.endswith(SECRET_FIELD_SUFFIXES)
-        assert name not in SECRET_FIELD_NAMES
+        assert _compact(name) not in _COMPACT_SECRET_FIELD_NAMES
 
     def test_known_structural_fields_exempt(self) -> None:
         """The two shipped structural fields that motivated the exemption."""

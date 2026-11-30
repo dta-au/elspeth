@@ -235,7 +235,10 @@ def test_adopt_group_losses_does_not_remark_an_already_adopted_row_under_a_new_e
     expire_leader_seat(db, run_id)
     datetime.now(UTC)
     new_epoch_token = RunCoordinationRepository(db.engine).acquire_run_leadership(
-        run_id=run_id, worker_id=f"{WORKER}-takeover", window_seconds=80.0
+        run_id=run_id,
+        worker_id=f"{WORKER}-takeover",
+        window_seconds=80.0,
+        entry_point="resume",
     )
     assert new_epoch_token.leader_epoch != seat_token.leader_epoch
     marked_second = repo.adopt_group_losses(loss_ids=[loss_id], coordination_token=new_epoch_token)

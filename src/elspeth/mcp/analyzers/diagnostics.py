@@ -7,12 +7,12 @@ All functions accept (db, factory) as their first two parameters.
 
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from elspeth.contracts.enums import TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import LandscapeReadRepositories, RecorderFactory
 from elspeth.mcp.types import (
@@ -345,7 +345,7 @@ def get_failure_context(db: LandscapeDB, factory: AnalyzerRepositories, run_id: 
         {
             "token_id": e.token_id,
             "plugin": e.plugin_name,
-            "details": json.loads(e.error_details_json) if e.error_details_json else None,
+            "details": canonical_json_loads(e.error_details_json) if e.error_details_json else None,
         }
         for e in transform_errors
     ]
@@ -364,7 +364,7 @@ def get_failure_context(db: LandscapeDB, factory: AnalyzerRepositories, run_id: 
             {
                 "plugin": plugin,
                 "row_hash": e.row_hash[:12] + "..." if e.row_hash else None,
-                "sample_data": json.loads(e.row_data_json) if e.row_data_json else None,
+                "sample_data": canonical_json_loads(e.row_data_json) if e.row_data_json else None,
             }
         )
 

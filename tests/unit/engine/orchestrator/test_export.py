@@ -12,6 +12,8 @@ The schema reconstruction functions are pure logic — no mocks needed.
 from __future__ import annotations
 
 import ast
+import hashlib
+import hmac
 import json
 from contextlib import contextmanager
 from dataclasses import replace
@@ -27,14 +29,28 @@ import pytest
 from pydantic import ValidationError
 
 from elspeth.contracts import CallType, Determinism, NodeType
-from elspeth.contracts.audit_export import AuditExportContentStoreResolver
+from elspeth.contracts.audit_export import (
+    AUDIT_EXPORT_DERIVATION_VERSION,
+    AUDIT_EXPORT_MANIFEST_SCHEMA,
+    AuditExportContentStoreResolver,
+    C,
+    ClosedAuditExportJSON,
+)
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.schema import SchemaConfig
-from elspeth.contracts.sink_effects import SINK_EFFECT_PROTOCOL_VERSION, AuditExportFormat, SinkEffectContract, SinkEffectInputKind
+from elspeth.contracts.sink_effects import (
+    SINK_EFFECT_PROTOCOL_VERSION,
+    AuditExportFormat,
+    AuditExportSignedManifestInput,
+    AuditExportSigningMode,
+    SinkEffectContract,
+    SinkEffectInputKind,
+)
 from elspeth.core.landscape.factory import RecorderFactory as _RealRecorderFactory
+from elspeth.engine.orchestrator.audit_export_effects import _manifest_verifier
 from elspeth.engine.orchestrator.export import (
     export_landscape as _production_export_landscape,
 )
@@ -1585,3 +1601,97 @@ class TestExportNodeRegistrationIdempotence:
             retry_sink.close.assert_called_once()
         finally:
             db.close()
+
+
+_FINAL_MANIFEST_KEY = b"k" * 32
+_FINAL_MANIFEST_TIMESTAMP = "2026-07-16T01:02:03.456789Z"
+
+
+def _final_manifest(signing_mode: AuditExportSigningMode) -> tuple[bytes, AuditExportSignedManifestInput]:
+    """Return one exact canonical final manifest and its descriptor, signed as the writer signs it."""
+    hmac_mode = signing_mode is AuditExportSigningMode.HMAC_SHA256
+    record_chain = "sha256_concat_hmac_sha256_signatures_v1" if hmac_mode else "sha256_concat_record_sha256_v1"
+    signer_key_id = "key-1" if hmac_mode else "UNSIGNED"
+    core: dict[str, ClosedAuditExportJSON] = {
+        "chunk_count": 1,
+        "derivation_version": AUDIT_EXPORT_DERIVATION_VERSION,
+        "export_format": "json",
+        "exported_at": _FINAL_MANIFEST_TIMESTAMP,
+        "final_hash": "1" * 64,
+        "hash_algorithm": "sha256",
+        "last_chunk_seal_hash": "2" * 64,
+        "manifest_hash": "3" * 64,
+        "record_chain_algorithm": record_chain,
+        "record_count": 1,
+        "record_type": "manifest",
+        "registry_key_hash": "4" * 64,
+        "run_id": "run-1",
+        "schema": AUDIT_EXPORT_MANIFEST_SCHEMA,
+        "signature_algorithm": signing_mode.value,
+        "signature_key_id": signer_key_id,
+        "snapshot_hash": "5" * 64,
+        "snapshot_id": "6" * 64,
+        "snapshot_seal_hash": "7" * 64,
+        "source_completed_at": _FINAL_MANIFEST_TIMESTAMP,
+        "source_status": "completed",
+        "total_bytes": 1,
+    }
+    signing_body = C("audit-export-final-manifest-signing-body-v2", core)
+    signature = hmac.new(_FINAL_MANIFEST_KEY, signing_body, hashlib.sha256).hexdigest() if hmac_mode else None
+    content = canonical_json({**core, "signature": signature}).encode("utf-8")
+    descriptor = AuditExportSignedManifestInput(
+        content_ref=f"sha256:{hashlib.sha256(content).hexdigest()}",
+        content_hash=hashlib.sha256(content).hexdigest(),
+        size_bytes=len(content),
+        manifest_schema=AUDIT_EXPORT_MANIFEST_SCHEMA,
+        derivation_version=AUDIT_EXPORT_DERIVATION_VERSION,
+        signature_algorithm=signing_mode,
+        signature_key_id=signer_key_id,
+        record_chain_algorithm=record_chain,
+        final_hash="1" * 64,
+        signature=signature,
+    )
+    return content, descriptor
+
+
+def _final_manifest_key(signing_mode: AuditExportSigningMode) -> bytes | None:
+    return _FINAL_MANIFEST_KEY if signing_mode is AuditExportSigningMode.HMAC_SHA256 else None
+
+
+@pytest.mark.parametrize("signing_mode", list(AuditExportSigningMode), ids=lambda mode: mode.value)
+def test_final_manifest_verifier_accepts_the_exact_signed_bytes(signing_mode: AuditExportSigningMode) -> None:
+    content, descriptor = _final_manifest(signing_mode)
+
+    _manifest_verifier(signing_mode, _final_manifest_key(signing_mode))(content, descriptor)
+
+
+@pytest.mark.parametrize("signing_mode", list(AuditExportSigningMode), ids=lambda mode: mode.value)
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        (b'{"chunk_count"', b'{ "chunk_count"'),
+        (b'"run-1"', b'"\\u0072un-1"'),
+        (b'"chunk_count":1,', b'"chunk_count":1.0,'),
+    ],
+    ids=["leading-space", "escaped-string", "integral-float"],
+)
+def test_final_manifest_verifier_alone_refuses_bytes_that_only_parse_to_the_signed_value(
+    signing_mode: AuditExportSigningMode, old: bytes, new: bytes
+) -> None:
+    """Same value, different bytes: the verifier itself, not its caller, refuses them."""
+    content, descriptor = _final_manifest(signing_mode)
+    assert content.count(old) == 1
+    twin = content.replace(old, new)
+    assert twin != content and json.loads(twin) == json.loads(content)
+
+    with pytest.raises(ValueError, match="not exact canonical JSON"):
+        _manifest_verifier(signing_mode, _final_manifest_key(signing_mode))(twin, descriptor)
+
+
+def test_final_manifest_verifier_still_refuses_altered_content_by_its_signature() -> None:
+    content, descriptor = _final_manifest(AuditExportSigningMode.HMAC_SHA256)
+    altered = content.replace(b'"run-1"', b'"run-2"')
+    assert altered != content
+
+    with pytest.raises(ValueError, match="HMAC verification failed"):
+        _manifest_verifier(AuditExportSigningMode.HMAC_SHA256, _FINAL_MANIFEST_KEY)(altered, descriptor)

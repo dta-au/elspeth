@@ -64,6 +64,7 @@ if TYPE_CHECKING:
     from elspeth.contracts.contexts import LifecycleContext, SinkContext, SourceContext, TransformContext
     from elspeth.contracts.header_modes import HeaderMode
     from elspeth.contracts.plugin_assistance import PluginAssistance
+    from elspeth.contracts.plugin_cost import KnownRowCost, NoKnownCost
     from elspeth.contracts.plugin_semantics import (
         InputSemanticRequirements,
         OutputSemanticDeclaration,
@@ -1982,6 +1983,12 @@ class BaseTransform(ABC):
         from elspeth.contracts.plugin_semantics import OutputSemanticDeclaration
 
         return OutputSemanticDeclaration()
+
+    def known_row_cost(self) -> KnownRowCost | NoKnownCost:
+        """Return optional display-only cost facts for one input row."""
+        from elspeth.contracts.plugin_cost import NO_KNOWN_COST
+
+        return NO_KNOWN_COST
 
     def input_semantic_requirements(self) -> InputSemanticRequirements:
         """Return semantic requirements for fields this transform consumes.

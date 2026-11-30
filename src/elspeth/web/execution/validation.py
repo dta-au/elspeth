@@ -86,6 +86,7 @@ from elspeth.web.execution._validation_materialization import (
 )
 from elspeth.web.execution._validation_model import (
     AuthoredValidatedState,
+    InstantiatedRuntime,
     InterpretationValidatedState,
     PhaseFailure,
     PhaseReport,
@@ -104,6 +105,7 @@ from elspeth.web.execution._validation_runtime import (
     validate_schema_compatibility,
     validate_value_source_compliance,
 )
+from elspeth.web.execution.known_costs import collect_known_costs
 from elspeth.web.execution.preflight import (
     RUNTIME_CHECK_GRAPH_STRUCTURE,
     RUNTIME_CHECK_PLUGIN_INSTANTIATION,
@@ -122,6 +124,8 @@ from elspeth.web.execution.schemas import (
     CHECK_SETTINGS,
     CHECK_VALUE_SOURCE_COMPLIANCE,
     VALIDATION_BLOCKING_CHECK_NAMES,
+    KnownCostsReport,
+    KnownCostsUnavailableReason,
     SemanticEdgeContractResponse,
     ValidationCheck,
     ValidationError,
@@ -499,6 +503,57 @@ def validate_pipeline(
     )
 
 
+def validate_pipeline_with_known_costs(
+    state: CompositionState,
+    settings: ValidationSettings,
+    yaml_generator: YamlGenerator,
+    *,
+    plugin_snapshot: PluginAvailabilitySnapshot,
+    profile_registry: OperatorProfileRegistry | None,
+    catalog: CatalogService,
+    secret_service: WebSecretResolver | None = None,
+    secret_wiring_policy: SecretWiringPolicy | None = None,
+    user_id: str | None = None,
+    blob_get_metadata: Callable[[UUID], BlobRecord | None] | None = None,
+    blob_get_content: Callable[[UUID], tuple[BlobRecord, bytes]] | None = None,
+    allow_pending_interpretation_placeholders: bool = False,
+    session_id: str | None = None,
+    mcp_root_authority: McpConfiguredRootAuthority | None = None,
+) -> tuple[ValidationResult, KnownCostsReport]:
+    """Run the identical validation phases with a separate display-only value."""
+    report = KnownCostsReport.unavailable(KnownCostsUnavailableReason.BEFORE_PLUGIN_INSTANTIATION)
+
+    def _collect(instantiated: InstantiatedRuntime) -> None:
+        nonlocal report
+        report = collect_known_costs(instantiated)
+
+    dependencies = ValidationDependencies(
+        load_yaml=load_bounded_pipeline_yaml,
+        load_settings_dict=load_settings_from_config_dict,
+        instantiate_plugins=instantiate_runtime_plugins,
+        build_graph=build_runtime_graph,
+        validate_routes=assemble_and_validate_pipeline_config,
+    )
+    result = ValidationPipeline(dependencies, run_impl=_validate_pipeline_impl).run(
+        state,
+        settings,
+        yaml_generator,
+        plugin_snapshot=plugin_snapshot,
+        profile_registry=profile_registry,
+        catalog=catalog,
+        secret_service=secret_service,
+        secret_wiring_policy=secret_wiring_policy,
+        user_id=user_id,
+        blob_get_metadata=blob_get_metadata,
+        blob_get_content=blob_get_content,
+        allow_pending_interpretation_placeholders=allow_pending_interpretation_placeholders,
+        session_id=session_id,
+        mcp_root_authority=mcp_root_authority,
+        on_instantiated=_collect,
+    )
+    return result, report
+
+
 def _validate_pipeline_impl(
     state: CompositionState,
     settings: ValidationSettings,
@@ -516,6 +571,7 @@ def _validate_pipeline_impl(
     session_id: str | None = None,
     mcp_root_authority: McpConfiguredRootAuthority | None = None,
     dependencies: ValidationDependencies,
+    on_instantiated: Callable[[InstantiatedRuntime], None] | None = None,
 ) -> ValidationResult:
     """Dry-run validation through the real engine code path.
 
@@ -708,6 +764,8 @@ def _validate_pipeline_impl(
             instantiate_plugins=dependencies.instantiate_plugins,
         ),
     )
+    if on_instantiated is not None:
+        on_instantiated(instantiated)
     value_source_validated = _apply_phase(ledger, validate_value_source_compliance(instantiated))
     # Compiled node identity must match what the run path will mint
     # (elspeth-ba01834a57): the execution service builds its graph under

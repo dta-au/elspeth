@@ -23,6 +23,7 @@ import type {
   RunEventCancelled,
   RunEventFailed,
   RunStatus,
+  KnownCostsReport,
   ValidationResult,
   ApiError,
   ExecutionFanoutAck,
@@ -31,7 +32,7 @@ import type {
   ExecutionSecretGuard,
 } from "@/types/index";
 import type { InterpretationEvent } from "@/types/interpretation";
-import { isTerminalRunStatus } from "@/types/index";
+import { isLiveRunStatus, isTerminalRunStatus } from "@/types/index";
 import * as api from "@/api/client";
 import { connectToRun, type WebSocketConnection } from "@/api/websocket";
 import { useAuthStore } from "./authStore";
@@ -88,6 +89,13 @@ interface ExecutionState {
   diagnosticsExplanationByRunId: Record<string, string>;
   diagnosticsWorkingViewByRunId: Record<string, RunDiagnosticsWorkingView>;
   validationResult: ValidationResult | null;
+  /**
+   * Display-only known costs from the last POST /validate, kept apart from
+   * the verdict and keyed to the exact state they describe. Never written by
+   * an audit-readiness projection; readers must match the key to the state
+   * on screen.
+   */
+  knownCosts: KnownCostsForState | null;
   pendingFanoutGuard: ExecutionFanoutGuard | null;
   pendingFanoutSessionId: string | null;
   /**
@@ -251,6 +259,26 @@ function stopRunRecoveryPoll(): void {
     clearInterval(runRecoveryPollTimer);
     runRecoveryPollTimer = null;
   }
+}
+
+export interface KnownCostsForState {
+  sessionId: string;
+  stateId: string | null;
+  version: number | null;
+  report: KnownCostsReport;
+}
+
+/** The stored costs only when they describe this exact session state. */
+export function knownCostsForState(
+  knownCosts: KnownCostsForState | null,
+  sessionId: string | null,
+  compositionState: { id: string; version: number } | null,
+): KnownCostsReport | null {
+  if (knownCosts === null || sessionId === null || compositionState === null) return null;
+  if (knownCosts.sessionId !== sessionId) return null;
+  if (knownCosts.version !== compositionState.version) return null;
+  if (knownCosts.stateId !== compositionState.id) return null;
+  return knownCosts.report;
 }
 
 function shouldApplyValidationResult(
@@ -565,6 +593,9 @@ function projectRunList(
   const activeRow = state.activeRunId !== null
     ? runs.find((run) => run.id === state.activeRunId)
     : undefined;
+  if (activeRow?.status === "running" && state.progress?.status === "pending") {
+    return { runs, progress: { ...state.progress, status: "running" } };
+  }
   if (!activeRow || !isTerminalRunStatus(activeRow.status) || state.progress === null) {
     return { runs };
   }
@@ -712,6 +743,7 @@ const initialExecutionState = {
   diagnosticsExplanationByRunId: {} as Record<string, string>,
   diagnosticsWorkingViewByRunId: {} as Record<string, RunDiagnosticsWorkingView>,
   validationResult: null as ValidationResult | null,
+  knownCosts: null as KnownCostsForState | null,
   pendingFanoutGuard: null as ExecutionFanoutGuard | null,
   pendingFanoutSessionId: null as string | null,
   pendingFanoutSecretAck: null as ExecutionSecretAck | null,
@@ -740,12 +772,13 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
     set({
       isValidating: true,
       validationResult: null,
+      knownCosts: null,
       validationError: null,
       error: null,
       pendingApproval: null,
     });
     try {
-      const result =
+      const response =
         stateId === undefined
           ? await api.validatePipeline(sessionId)
           : await api.validatePipeline(sessionId, stateId);
@@ -754,8 +787,15 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         set({ isValidating: false });
         return false;
       }
+      // The verdict is stored without the display-only report, so nothing
+      // that reads or projects a ValidationResult ever carries costs.
+      const { known_costs: report, ...result } = response;
       set({
         validationResult: result,
+        knownCosts:
+          report === undefined
+            ? null
+            : { sessionId, stateId: stateId ?? null, version: expectedVersion, report },
         isValidating: false,
         validationError: null,
       });
@@ -839,7 +879,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
           cancel_requested: false,
           accounting: null,
           recent_errors: [],
-          status: "running",
+          status: "pending",
         },
       });
 
@@ -1324,7 +1364,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
    */
   attachLiveRunIfUnattached(sessionId: string, runs: Run[]) {
     const liveRun = runs.find(
-      (run) => run.status === "running" || run.status === "pending",
+      (run) => isLiveRunStatus(run.status),
     );
     if (!liveRun) return;
     const { activeRunId, progress } = get();
@@ -1442,7 +1482,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
   },
 
   clearValidation() {
-    set({ validationResult: null, validationError: null, pendingApproval: null });
+    set({ validationResult: null, knownCosts: null, validationError: null, pendingApproval: null });
   },
 
   reset() {

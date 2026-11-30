@@ -95,6 +95,7 @@ def test_join_graph_build_failure_writes_no_follower_row(tmp_path: Path) -> None
             run_id=run_id,
             worker_id=f"worker:{run_id}:leader",
             window_seconds=10**9,
+            entry_point="resume",
         )
         with patch("elspeth.cli._build_resume_graph", side_effect=ValueError("graph unavailable")):
             result = CliRunner().invoke(app, ["join", run_id, "-s", str(settings), "--format", "json"])
@@ -124,7 +125,10 @@ def test_join_pipeline_config_error_keeps_structured_event_without_follower(tmp_
             run_id = connection.execute(select(runs_table.c.run_id)).scalar_one()
             connection.execute(update(runs_table).where(runs_table.c.run_id == run_id).values(status="running", completed_at=None))
         RunCoordinationRepository(db.engine).acquire_run_leadership(
-            run_id=run_id, worker_id=f"worker:{run_id}:leader", window_seconds=10**9
+            run_id=run_id,
+            worker_id=f"worker:{run_id}:leader",
+            window_seconds=10**9,
+            entry_point="resume",
         )
         with patch("elspeth.engine.orchestrator.types.PipelineConfig", side_effect=failure):
             result = CliRunner().invoke(app, ["join", run_id, "-s", str(settings), "--format", "json"])

@@ -25,6 +25,7 @@ is the coordinator-level contract net.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -114,6 +115,16 @@ def _blocked_row(
         lineage_path=lineage_path,
         coalesce_name=barrier_key if barrier_key == str(_COALESCE) else None,
         row_union_name=barrier_key if barrier_key == "variant_union" else None,
+    )
+
+
+def _collector_blocked_row(token_id: str, group_id: str, *, adopted_epoch: int = 1) -> TokenWorkItem:
+    from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
+
+    return replace(
+        _blocked_row(barrier_key=collector_barrier_key("stitch", group_id), token_id=token_id, adopted_epoch=adopted_epoch),
+        collector_name="stitch",
+        lineage_path=(LineageFrame(kind=FrameKind.EXPAND, group_id=group_id, member_key=token_id),),
     )
 
 
@@ -257,6 +268,7 @@ def _make_coordinator(
     aggregation_executor: RecordingAggregationExecutor | None = None,
     coalesce_executor: RecordingCoalesceExecutor | None = None,
     row_union_executor: RecordingRowUnionExecutor | None = None,
+    collector_executor: object | None = None,
     nav: FakeNav | None = None,
     live_holds: dict[str, _LiveBarrierHold] | None = None,
     flush_calls: list[tuple[NodeID, TriggerType]] | None = None,
@@ -266,6 +278,8 @@ def _make_coordinator(
     take_pending_group_losses_result: tuple[GroupLossSpec, ...] = (),
     take_pending_group_losses_calls: list[int] | None = None,
 ) -> BarrierIntakeCoordinator:
+    from elspeth.contracts.types import CollectorName
+
     def _flush_batch(node_id: NodeID, transform: object, ctx: object, trigger_type: TriggerType):
         if flush_calls is not None:
             flush_calls.append((node_id, trigger_type))
@@ -376,6 +390,8 @@ def _make_coordinator(
         row_union_node_ids=({RowUnionName("variant_union"): NodeID("row_union::variant_union")} if row_union_executor is not None else {}),
         complete_row_union_fire=lambda **kwargs: None,
         released_row_union_items=lambda **kwargs: (),
+        collector_executor=collector_executor,
+        collector_node_ids=({CollectorName("stitch"): NodeID("collector::stitch")} if collector_executor is not None else {}),
     )
 
 
@@ -1099,6 +1115,210 @@ class TestLineageJournalConsistencyWiring:
             )
 
         row_union.restore_from_journal.assert_not_called()
+
+
+class TestCollectorAdoptionRecovery:
+    @staticmethod
+    def _restore(
+        rows: list[TokenWorkItem],
+        *,
+        open_ids: dict[str, str],
+        state_tokens: frozenset[str] = frozenset(),
+        settled_groups: frozenset[tuple[str, str]] = frozenset(),
+        released_groups: frozenset[str] = frozenset(),
+        failed_groups: frozenset[tuple[str, str]] = frozenset(),
+        terminal_tokens: frozenset[str] = frozenset(),
+        adopted_loss_groups: frozenset[tuple[str, str]] = frozenset(),
+        reset_count: int = 0,
+        reset_error: AuditIntegrityError | None = None,
+    ) -> tuple[Mock, Mock, Mock]:
+        from elspeth.contracts.types import CollectorName
+        from elspeth.core.landscape.scheduler.restore_read_model import CollectorAdoptionHistory
+        from elspeth.engine.executors.collector import CollectorExecutor
+
+        scheduler = Mock(spec=TokenSchedulerRepository)
+        scheduler.database_now.return_value = _NOW
+        scheduler.list_blocked_barrier_items.return_value = rows
+        scheduler.list_group_losses.return_value = []
+        scheduler.reset_adoption_marker_to_pending.return_value = reset_count
+        scheduler.reset_adoption_marker_to_pending.side_effect = reset_error
+        reads = Mock(spec=BarrierRestoreReadModel)
+        reads.find_duplicate_live_buffered_acceptances.return_value = []
+        reads.get_max_node_state_attempts.return_value = {row.token_id: 0 for row in rows}
+        reads.get_open_node_state_ids.return_value = open_ids
+        reads.get_collector_adoption_history.return_value = CollectorAdoptionHistory(
+            state_token_ids=state_tokens,
+            settled_groups=settled_groups,
+            released_group_ids=released_groups,
+            failed_groups=failed_groups,
+            terminal_token_ids=terminal_tokens,
+            adopted_loss_groups=adopted_loss_groups,
+        )
+        collector = Mock(spec=CollectorExecutor)
+        coordinator = BarrierRecoveryCoordinator(
+            run_id="run-1",
+            scheduler=scheduler,
+            barrier_restore_reads=reads,
+            execution=Mock(spec=ExecutionRepository),
+            aggregation_executor=RecordingAggregationExecutor(),
+            coalesce_executor=None,
+            clock=MockClock(start=100.0),
+            aggregation_settings={},
+            coalesce_node_ids={},
+            coordination_token=CoordinationToken(run_id="run-1", worker_id="worker-1", leader_epoch=1),
+            scheduler_lease_owner="worker-1",
+            collector_executor=collector,
+            collector_node_ids={CollectorName("stitch"): NodeID("collector::stitch")},
+        )
+        try:
+            coordinator.restore_from_journal(
+                BarrierJournalRestoreContext(resume_checkpoint_id="ckpt-1", barrier_scalars=None, batch_id_remap={})
+            )
+        except AuditIntegrityError as exc:
+            if reset_error is None:
+                raise
+            assert exc is reset_error
+        return scheduler, reads, collector
+
+    @pytest.mark.parametrize("shape", ("one", "mixed", "zero_holds", "two_groups"))
+    def test_pre_hold_arrivals_reset_and_leave_restore_input(self, shape: str) -> None:
+        first = _collector_blocked_row("tok-first", "group-a")
+        second = _collector_blocked_row("tok-second", "group-a")
+        third = _collector_blocked_row("tok-third", "group-b")
+        cases = {
+            "one": ([first], {}, [first]),
+            "mixed": ([first, second], {first.token_id: "hold-first"}, [second]),
+            "zero_holds": ([first, second], {}, [first, second]),
+            "two_groups": ([first, second, third], {first.token_id: "hold-first"}, [second, third]),
+        }
+        rows, open_ids, reset = cases[shape]
+        scheduler, _, collector = self._restore(rows, open_ids=open_ids, state_tokens=frozenset(open_ids), reset_count=len(reset))
+        scheduler.reset_adoption_marker_to_pending.assert_called_once_with(
+            work_item_ids=[row.work_item_id for row in reset],
+            coordination_token=CoordinationToken(run_id="run-1", worker_id="worker-1", leader_epoch=1),
+            expected_count=len(reset),
+        )
+        collector.restore_from_journal.assert_called_once()
+        assert collector.restore_from_journal.call_args.kwargs["items"] == [row for row in rows if row not in reset]
+        assert set(collector.restore_from_journal.call_args.kwargs["state_ids"]) == set(open_ids)
+
+    def test_open_hold_is_restored_without_reset(self) -> None:
+        row = _collector_blocked_row("tok-first", "group-a")
+        scheduler, _, collector = self._restore([row], open_ids={row.token_id: "hold-first"}, state_tokens=frozenset({row.token_id}))
+        scheduler.reset_adoption_marker_to_pending.assert_not_called()
+        assert collector.restore_from_journal.call_args.kwargs["items"] == [row]
+
+    def test_open_hold_alone_prevents_reset(self) -> None:
+        """The OPEN-hold read on its own keeps a row out of the reset.
+
+        Durably an OPEN hold is also a state in the history read, so the
+        other cases cannot tell the two facts apart; this one withholds the
+        history so only the OPEN-hold read can keep the row restored.
+        """
+        row = _collector_blocked_row("tok-first", "group-a")
+        scheduler, _, collector = self._restore([row], open_ids={row.token_id: "hold-first"})
+        scheduler.reset_adoption_marker_to_pending.assert_not_called()
+        assert collector.restore_from_journal.call_args.kwargs["items"] == [row]
+
+    def test_reset_arrival_is_adopted_and_accepted_on_next_intake(self) -> None:
+        from elspeth.engine.executors.collector import CollectorExecutor, CollectorOutcome
+
+        pending = _collector_blocked_row("tok-first", "group-a", adopted_epoch=1)
+        scheduler = RecordingScheduler(pending=[replace(pending, barrier_adopted_epoch=None)])
+        collector = Mock(spec=CollectorExecutor)
+        collector.is_release_group.return_value = False
+        collector.accept.return_value = CollectorOutcome(held=True)
+        collector.flush_restored_complete_groups.return_value = []
+        coordinator = _make_coordinator(scheduler=scheduler, collector_executor=collector)
+
+        coordinator.run_intake_pass(_ctx())
+
+        assert scheduler.calls == ["list_pending", "adopt"]
+        collector.accept.assert_called_once()
+        assert collector.accept.call_args.args[0].token_id == pending.token_id
+        assert collector.accept.call_args.args[1] == "stitch"
+
+    @pytest.mark.parametrize("evidence", ("state", "settled", "release", "failure", "terminal", "adopted_loss"))
+    def test_holdless_history_is_not_reset(self, evidence: str) -> None:
+        row = _collector_blocked_row("tok-first", "group-a")
+        scheduler, _, collector = self._restore(
+            [row],
+            open_ids={},
+            state_tokens=frozenset({row.token_id}) if evidence == "state" else frozenset(),
+            settled_groups=frozenset({("collector::stitch", "group-a")}) if evidence == "settled" else frozenset(),
+            released_groups=frozenset({"group-a"}) if evidence == "release" else frozenset(),
+            failed_groups=frozenset({("collector::stitch", "group-a")}) if evidence == "failure" else frozenset(),
+            terminal_tokens=frozenset({row.token_id}) if evidence == "terminal" else frozenset(),
+            adopted_loss_groups=frozenset({("stitch", "group-a")}) if evidence == "adopted_loss" else frozenset(),
+        )
+        scheduler.reset_adoption_marker_to_pending.assert_not_called()
+        assert collector.restore_from_journal.call_args.kwargs["items"] == [row]
+
+    @pytest.mark.parametrize("shape", ("open_hold_in_group", "loss_in_another_group", "loss_at_another_collector"))
+    def test_adopted_loss_blocks_reset_only_for_its_own_holdless_group(self, shape: str) -> None:
+        """An adopted loss keeps a pre-hold row adopted only when its own group has no OPEN hold.
+
+        With another member's OPEN hold, the executor restores the group and
+        rebuilds its losses from the full ledger, so the reset row rejoins a
+        group that already holds the loss. A loss in another group, or the
+        same group id at another collector, is not this group's loss.
+        """
+        held = _collector_blocked_row("tok-held", "group-a")
+        pre_hold = _collector_blocked_row("tok-pre-hold", "group-a")
+        rows, open_ids, losses = {
+            "open_hold_in_group": ([held, pre_hold], {held.token_id: "hold-held"}, frozenset({("stitch", "group-a")})),
+            "loss_in_another_group": ([pre_hold], {}, frozenset({("stitch", "group-b")})),
+            "loss_at_another_collector": ([pre_hold], {}, frozenset({("inner", "group-a")})),
+        }[shape]
+        scheduler, _, collector = self._restore(
+            rows, open_ids=open_ids, state_tokens=frozenset(open_ids), adopted_loss_groups=losses, reset_count=1
+        )
+        scheduler.reset_adoption_marker_to_pending.assert_called_once_with(
+            work_item_ids=[pre_hold.work_item_id],
+            coordination_token=CoordinationToken(run_id="run-1", worker_id="worker-1", leader_epoch=1),
+            expected_count=1,
+        )
+        assert collector.restore_from_journal.call_args.kwargs["items"] == [row for row in rows if row is not pre_hold]
+
+    def test_open_hold_in_another_group_does_not_lift_the_adopted_loss(self) -> None:
+        """Only an OPEN hold in the row's own group puts that group on the restore path."""
+        held_elsewhere = _collector_blocked_row("tok-held", "group-b")
+        pre_hold = _collector_blocked_row("tok-pre-hold", "group-a")
+        scheduler, _, collector = self._restore(
+            [held_elsewhere, pre_hold],
+            open_ids={held_elsewhere.token_id: "hold-held"},
+            state_tokens=frozenset({held_elsewhere.token_id}),
+            adopted_loss_groups=frozenset({("stitch", "group-a")}),
+        )
+        scheduler.reset_adoption_marker_to_pending.assert_not_called()
+        assert collector.restore_from_journal.call_args.kwargs["items"] == [held_elsewhere, pre_hold]
+
+    @pytest.mark.parametrize("evidence", ("settled", "failure"))
+    def test_group_evidence_at_another_collector_does_not_block_reset(self, evidence: str) -> None:
+        """An inner collector's completion or verdict carries the enclosing group's id but is not that group's own."""
+        row = _collector_blocked_row("tok-first", "group-a")
+        elsewhere = frozenset({("collector::inner", "group-a")})
+        scheduler, _, collector = self._restore(
+            [row],
+            open_ids={},
+            settled_groups=elsewhere if evidence == "settled" else frozenset(),
+            failed_groups=elsewhere if evidence == "failure" else frozenset(),
+            reset_count=1,
+        )
+        scheduler.reset_adoption_marker_to_pending.assert_called_once_with(
+            work_item_ids=[row.work_item_id],
+            coordination_token=CoordinationToken(run_id="run-1", worker_id="worker-1", leader_epoch=1),
+            expected_count=1,
+        )
+        assert collector.restore_from_journal.call_args.kwargs["items"] == []
+
+    def test_refused_reset_stops_before_collector_hydration(self) -> None:
+        """The reset verb's own exact-count refusal propagates; nothing is restored into the executor."""
+        row = _collector_blocked_row("tok-first", "group-a")
+        refusal = AuditIntegrityError("reset_adoption_marker_to_pending reset 0 BLOCKED rows; expected exactly 1.")
+        scheduler, _, collector = self._restore([row], open_ids={}, reset_error=refusal)
+        scheduler.reset_adoption_marker_to_pending.assert_called_once()
+        collector.restore_from_journal.assert_not_called()
 
 
 class TestRowUnionRecovery:
