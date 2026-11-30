@@ -550,6 +550,27 @@ class TestGroupLossHandOff:
         completion. Once another worker leads, that completion is refused and no loss row is written."""
         self.check_no_loss_outside_a_claim(deposed)
 
+    @pytest.mark.parametrize("check", ["with_the_claim", "outside_a_claim"])
+    def test_the_deposed_leader_checks_run_on_a_database_built_by_the_caller(self, check: str) -> None:
+        """The PostgreSQL variant hands these checks its own database and run; the same hand-over on SQLite."""
+        from elspeth.core.landscape.database import LandscapeDB
+        from tests.fixtures.landscape import make_recorder_with_run
+        from tests.unit.engine.test_processor import _TEST_LEADER_WORKER_ID
+
+        for deposed in (False, True):
+            db = LandscapeDB.in_memory()
+            setup = make_recorder_with_run(
+                run_id="test-run",
+                source_node_id="source-0",
+                source_plugin_name="test-source",
+                leader_worker_id=_TEST_LEADER_WORKER_ID,
+                db=db,
+            )
+            if check == "with_the_claim":
+                self.check_no_loss_with_the_claim(deposed, (db, setup.factory))
+            else:
+                self.check_no_loss_outside_a_claim(deposed, (db, setup.factory))
+
     def check_no_loss_outside_a_claim(self, deposed: bool, made: tuple[Any, Any] | None = None) -> None:
         db, factory, processor, _item, losses = self._claim_that_lost_a_branch(made)
         held_token = TokenInfo(
