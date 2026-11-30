@@ -288,9 +288,12 @@ class _TypedResumeSource(_TestSourceBase):
         contract = self._schema_contract
         assert contract is not None
         for source_row_index, row in enumerate(self._rows):
+            yield SourceRow.valid(row, contract=contract, source_row_index=source_row_index)
+            # Request the stop once the row has been processed. A stop
+            # requested before the yield would hand the row back undecided.
             if self._shutdown_event is not None and self._interrupt_after is not None and source_row_index + 1 >= self._interrupt_after:
                 self._shutdown_event.set()
-            yield SourceRow.valid(row, contract=contract, source_row_index=source_row_index)
+                return
 
 
 class _FailingBeforeRowsSource(_TypedResumeSource):
@@ -637,12 +640,10 @@ class TestMultiSourceCrashResume:
         with pytest.raises(IncompleteSourceResumeError, match=r"source.*refunds.*interrupted"):
             _resume_multi_source_run(ctx)
 
-        # The refund was emitted as the stop arrived: its transform was not
-        # admitted, so the interrupted run wrote the two orders only and the
-        # refused resume adds nothing.
         assert [row["business_id"] for row in _jsonl_rows(ctx.output_path)] == [
             "order:1",
             "order:2",
+            "refund:R-1",
         ]
         ctx.db.close()
 
