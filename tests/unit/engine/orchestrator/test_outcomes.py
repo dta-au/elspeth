@@ -144,6 +144,7 @@ class _FakeProcessor:
         coalesce_name: CoalesceName,
         consumed_tokens: tuple[TokenInfo, ...],
         merged_token: TokenInfo,
+        join_group_id: str,
         coalesce_node_id: NodeID,
         ctx: _FakeContext,
     ) -> list[_FakeRowResult]:

@@ -5104,6 +5104,7 @@ class RowProcessor:
         coalesce_name: CoalesceName,
         consumed_tokens: tuple[TokenInfo, ...],
         merged_token: TokenInfo,
+        join_group_id: str,
         coalesce_node_id: NodeID,
         ctx: PluginContext,
     ) -> list[RowResult]:
@@ -5115,7 +5116,27 @@ class RowProcessor:
         processed from the coalesce node. The drain's initial enqueue
         reconciles idempotently against the READY row inserted here (same
         deterministic work_item_id and field derivation).
+
+        A terminal coalesce (``on_success`` names a sink) has no node to
+        continue at: its sink-bound result is emitted in the same completion,
+        exactly as the intake-time fire and the loss-triggered fire do. The
+        sink is the coalesce's own on every fire path, whatever frames the
+        merged token still carries.
         """
+        if self._nav.resolve_next_node(coalesce_node_id) is None:
+            terminal_result = self._terminal_coalesce_row_result(
+                merged_token,
+                coalesce_name,
+                join_group_id=join_group_id,
+                context=f"out-of-claim coalesce fire for token '{merged_token.token_id}'",
+            )
+            self._complete_coalesce_fire(
+                coalesce_name=coalesce_name,
+                consumed_tokens=consumed_tokens,
+                scope_row_id=merged_token.row_id,
+                merged_sink_result=terminal_result,
+            )
+            return [replace(terminal_result, scheduler_pending_sink=True)]
         # A nested release still carries its enclosing frames (this coalesce's
         # own frame is popped) — resolve the continuation's barrier context
         # FRESH from the nearest remaining bound frame, never reuse

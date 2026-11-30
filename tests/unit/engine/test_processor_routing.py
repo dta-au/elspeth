@@ -1198,6 +1198,7 @@ class TestCompleteCoalesceMerge:
             coalesce_name=CoalesceName("merge"),
             consumed_tokens=(held_token,),
             merged_token=merged_token,
+            join_group_id="join-1",
             coalesce_node_id=coalesce_node,
             ctx=ctx,
         )

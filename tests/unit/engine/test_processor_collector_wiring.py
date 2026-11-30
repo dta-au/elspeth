@@ -711,6 +711,7 @@ class TestNestedReleaseCursor:
                 coalesce_name=CoalesceName("merge"),
                 consumed_tokens=(),
                 merged_token=merged,
+                join_group_id="join-1",
                 coalesce_node_id=NodeID("coalesce::merge"),
                 ctx=make_context(
                     run_id="test-run", landscape=factory.data_flow, coordination_token=leader_coordination_token(factory, "test-run")

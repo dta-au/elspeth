@@ -39,6 +39,7 @@ def test_innermost_bound_scope_wins(branch: str, entry: str) -> None:
                     coalesce_name=CoalesceName("merge"),
                     consumed_tokens=(),
                     merged_token=merged,
+                    join_group_id="join-1",
                     coalesce_node_id=NodeID("coalesce::merge"),
                     ctx=make_context(),
                 )
