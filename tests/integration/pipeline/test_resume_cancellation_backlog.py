@@ -185,6 +185,93 @@ def test_cancelled_resume_preserves_unstarted_backlog_and_later_completes_once(
         assert set(conn.execute(select(token_work_items_table.c.status)).scalars()) == {TokenWorkStatus.TERMINAL.value}
 
 
+def test_resume_started_under_a_stop_writes_only_rows_decided_before_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A row that was decided and waiting for its sink write when the run was cut is owed output, not
+    new work: a resume that starts under a stop writes it, exactly once. It starts no claim, so no row
+    decided after the stop reaches a sink, and the rows it leaves are handed back undecided."""
+    body = _BODY.replace("DESTINATION", "out").replace("EXPANSION", "").replace("on_success: rows", "on_success: values")
+    env = build_pipeline(tmp_path, body, [{"id": i, "item": i} for i in (1, 2, 3)])
+    original_process = ValueTransform.process
+    calls: list[int] = []
+
+    def fault_on_the_second_row(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+        calls.append(row["item"])
+        if len(calls) == 2:
+            raise _BacklogFault("fault after the first row was decided")
+        return original_process(self, row, ctx)
+
+    with monkeypatch.context() as fault_patch:
+        fault_patch.setattr(ValueTransform, "process", fault_on_the_second_row)
+        with pytest.raises(_BacklogFault):
+            run_pipeline(env)
+
+    db = env["db"]
+
+    def statuses() -> list[str]:
+        with db.connection() as conn:
+            return sorted(
+                conn.execute(
+                    select(token_work_items_table.c.status).where(token_work_items_table.c.status != TokenWorkStatus.TERMINAL.value)
+                )
+                .scalars()
+                .all()
+            )
+
+    def written() -> list[int]:
+        return [json.loads(line)["n"] for line in env["output_path"].read_text().splitlines()] if env["output_path"].exists() else []
+
+    # One row is decided and waiting for its sink write; nothing has been written.
+    assert statuses() == [TokenWorkStatus.FAILED.value, TokenWorkStatus.PENDING_SINK.value, TokenWorkStatus.READY.value]
+    assert written() == []
+    (decided_before_the_stop,) = [10 * item for item in calls[:1]]
+
+    with db.connection() as conn:
+        run_id = conn.execute(select(runs_table.c.run_id)).scalar_one()
+    recovery = RecoveryManager(db, env["checkpoints"])
+
+    def resume(shutdown_event: threading.Event | None = None):
+        check = recovery.can_resume(run_id, env["graph"])
+        assert check.can_resume, check.reason
+        return env["orchestrator"].resume(
+            resume_point=recovery.get_resume_point(run_id, env["graph"]),
+            config=env["config"],
+            graph=env["graph"],
+            settings=env["settings"],
+            payload_store=env["payload_store"],
+            shutdown_event=shutdown_event,
+        )
+
+    started: list[int] = []
+
+    def record(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+        started.append(row["item"])
+        return original_process(self, row, ctx)
+
+    stop = threading.Event()
+    stop.set()
+    with monkeypatch.context() as record_patch:
+        record_patch.setattr(ValueTransform, "process", record)
+        with pytest.raises(GracefulShutdownError):
+            resume(stop)
+
+    assert started == []
+    assert written() == [decided_before_the_stop]
+    assert statuses() == [TokenWorkStatus.READY.value, TokenWorkStatus.READY.value]
+    with db.connection() as conn:
+        assert conn.execute(select(runs_table.c.status)).scalar_one() == RunStatus.INTERRUPTED.value
+        assert conn.execute(select(token_outcomes_table.c.token_id).where(token_outcomes_table.c.outcome == "failure")).all() == []
+
+    with monkeypatch.context() as record_patch:
+        record_patch.setattr(ValueTransform, "process", record)
+        result = resume()
+
+    assert result.status is RunStatus.COMPLETED
+    assert sorted(written()) == [10, 20, 30]
+    assert written()[0] == decided_before_the_stop
+    assert len(started) == 2
+    assert statuses() == []
+
+
 @pytest.mark.parametrize("resuming", [False, True], ids=["fresh-run", "resumed-run"])
 def test_cancellation_during_eof_release_preserves_downstream_hold(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resuming: bool) -> None:
     body = _BODY.replace("EXPANSION", "").replace("on_success: rows", "on_success: values")
