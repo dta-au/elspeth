@@ -305,7 +305,7 @@ class LeaderDrainCoordinator:
                 loop_ctx,
                 artifacts.sink_id_map,
                 artifacts.edge_map,
-                loop_result.interrupted or shutdown_requested(shutdown_event),
+                loop_result.interrupted,
                 on_token_written_factory=self._checkpoints.make_checkpoint_after_sink_factory(
                     run_ctx.processor, coordination_token=coordination_token
                 ),
