@@ -207,6 +207,9 @@ class _RecordingScheduler:
     def peer_active_leases(self, *args: Any, **kwargs: Any) -> Any:
         return self._inner.peer_active_leases(*args, **kwargs)
 
+    def count_unquiesced_work(self, *args: Any, **kwargs: Any) -> Any:
+        return self._inner.count_unquiesced_work(*args, **kwargs)
+
     @staticmethod
     def serialize_row_payload(row: Any) -> str:
         return TokenSchedulerRepository.serialize_row_payload(row)
