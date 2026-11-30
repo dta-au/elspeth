@@ -3874,6 +3874,7 @@ class RowProcessor:
             # on has_recorded_member_loss, whose durable ledger fallback
             # would report every just-committed loss as already recorded
             # and make the replay a permanent no-op.
+            self._mark_staged_loss_applied(frame, self._require_coordination_token().leader_epoch)
             return []
         raise OrchestrationInvariantError(
             f"Unhandled closer kind {binding.closer_kind!r} for closer {binding.closer_name!r}"
