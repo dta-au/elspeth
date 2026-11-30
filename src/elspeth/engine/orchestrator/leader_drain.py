@@ -25,7 +25,6 @@ unchanged. Tests that previously patched
 from __future__ import annotations
 
 import time
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from elspeth.contracts import RunMode, RunStatus
@@ -37,7 +36,7 @@ from elspeth.contracts.errors import (
 )
 from elspeth.contracts.events import PhaseCompleted, PipelinePhase
 from elspeth.contracts.types import NodeID
-from elspeth.engine.admission import shutdown_requested
+from elspeth.engine.admission import shutdown_requested, work_was_prevented
 from elspeth.engine.executors.replay_sink_effect import verify_virtual_sink_members
 from elspeth.engine.orchestrator.aggregation import flush_remaining_aggregation_buffers
 from elspeth.engine.orchestrator.cleanup import cleanup_plugins
@@ -229,8 +228,6 @@ class LeaderDrainCoordinator:
                     check_coordination_latch=check_coordination_latch,
                     coordination_token=coordination_token,
                 )
-                if shutdown_requested(shutdown_event):
-                    loop_result = replace(loop_result, interrupted=True)
                 if loop_result.interrupted:
                     break
 
@@ -343,7 +340,10 @@ class LeaderDrainCoordinator:
                     # pass drained+flushed follower work so the coordinator
                     # re-checks immediately without sleeping.
                     follower_results = loop_ctx.processor.drain_scheduled_work(loop_ctx.ctx)
-                    if not follower_results:
+                    # A stop that made this drain leave work behind ends the
+                    # run interrupted even when the drain returned nothing.
+                    work_prevented = work_was_prevented(loop_ctx.processor.work_prevented)
+                    if not follower_results and not work_prevented:
                         return False
                     accumulate_row_outcomes(follower_results, loop_ctx.counters, loop_ctx.pending_tokens)
                     self._sink_flush.flush_and_write_sinks(
@@ -352,7 +352,7 @@ class LeaderDrainCoordinator:
                         loop_ctx,
                         artifacts.sink_id_map,
                         artifacts.edge_map,
-                        interrupted_by_shutdown=shutdown_requested(shutdown_event),
+                        interrupted_by_shutdown=work_prevented,
                         on_token_written_factory=self._checkpoints.make_checkpoint_after_sink_factory(
                             run_ctx.processor, coordination_token=coordination_token
                         ),
@@ -447,6 +447,23 @@ class LeaderDrainCoordinator:
 # unwind.
 
 
+def _record_cut_end_of_input_pass(config: PipelineConfig, processor: EndOfInputBarrierProcessorPort) -> None:
+    """Record that a stop cut the end-of-input pass while it still had work.
+
+    Work remains when the journal holds claimable or buffered rows, or an
+    aggregation buffer is not empty. A pipeline with a collector counts as
+    having work whenever the pass is cut: a group with no members is found
+    only by running the pass to its end.
+    """
+    if (
+        processor.count_unquiesced_scheduler_work() > 0
+        or processor.has_blocked_barrier_work()
+        or processor.collector_executor is not None
+        or any(processor.get_aggregation_buffer_count(NodeID(node_id)) > 0 for node_id in config.aggregation_settings)
+    ):
+        processor.work_prevented.record()
+
+
 def run_end_of_input_barrier_flush(
     *,
     config: PipelineConfig,
@@ -479,9 +496,10 @@ def run_end_of_input_barrier_flush(
     """
     row_union_executor = processor.row_union_executor
     collector_executor = processor.collector_executor
-    if shutdown_requested(ctx.shutdown_event):
-        return
     if not config.aggregation_settings and coalesce_executor is None and row_union_executor is None and collector_executor is None:
+        return
+    if shutdown_requested(ctx.shutdown_event):
+        _record_cut_end_of_input_pass(config, processor)
         return
 
     unquiesced = processor.count_unquiesced_scheduler_work()
@@ -497,6 +515,7 @@ def run_end_of_input_barrier_flush(
     flush_iteration_bound = config.escalation_fixpoint_bound
     for _ in range(flush_iteration_bound):
         if shutdown_requested(ctx.shutdown_event):
+            _record_cut_end_of_input_pass(config, processor)
             return
         # §E.2 intake: adopt anything deposited by the final drains (and, on
         # the takeover path, inherited intake-pending rows), release late
@@ -505,6 +524,7 @@ def run_end_of_input_barrier_flush(
         intake_results = processor.run_barrier_intake(ctx)
         accumulate_row_outcomes(intake_results, counters, pending_tokens)
         if shutdown_requested(ctx.shutdown_event):
+            _record_cut_end_of_input_pass(config, processor)
             return
 
         if config.aggregation_settings:
@@ -516,6 +536,7 @@ def run_end_of_input_barrier_flush(
             )
             counters.accumulate_flush_result(flush_result)
             if shutdown_requested(ctx.shutdown_event):
+                _record_cut_end_of_input_pass(config, processor)
                 return
 
             # TERMINAL GUARANTEE: After end-of-source flush, all aggregation
@@ -540,6 +561,7 @@ def run_end_of_input_barrier_flush(
                 pending_tokens=pending_tokens,
             )
             if shutdown_requested(ctx.shutdown_event):
+                _record_cut_end_of_input_pass(config, processor)
                 return
 
         if row_union_executor is not None:
@@ -550,6 +572,7 @@ def run_end_of_input_barrier_flush(
                 counters=counters,
             )
             if shutdown_requested(ctx.shutdown_event):
+                _record_cut_end_of_input_pass(config, processor)
                 return
 
         # No collector flush arm, by design (spec §5): a collector closes on

@@ -76,7 +76,7 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_lifecycle_repository import _IMMUTABLE_SUCCESS_RUN_STATUSES
 from elspeth.core.landscape.schema import SOURCE_COMPLETE_LIFECYCLE_STATES, rows_table
 from elspeth.engine._best_effort import best_effort
-from elspeth.engine.admission import shutdown_requested
+from elspeth.engine.admission import shutdown_requested, work_was_prevented
 from elspeth.engine.barrier_coordination import BarrierJournalRestoreContext
 from elspeth.engine.executors.replay_sink_effect import verify_virtual_sink_members
 from elspeth.engine.orchestrator.aggregation import check_aggregation_timeouts
@@ -282,8 +282,7 @@ def run_resume_processing_loop(
             pending_tokens=pending_tokens,
         )
 
-    interrupted_by_shutdown = interrupted_by_shutdown or shutdown_requested(shutdown_event)
-    if not interrupted_by_shutdown and row_union_executor is not None:
+    if not interrupted_by_shutdown and not shutdown_requested(shutdown_event) and row_union_executor is not None:
         handle_row_union_timeouts(
             row_union_executor=row_union_executor,
             processor=processor,
@@ -291,23 +290,28 @@ def run_resume_processing_loop(
             counters=counters,
         )
 
-    interrupted_by_shutdown = interrupted_by_shutdown or shutdown_requested(shutdown_event)
     if not interrupted_by_shutdown and processor.has_scheduled_work():
-        # Freshly ingested snapshot rows already contributed their terminal
-        # results to pending_tokens. The durable PENDING_SINK rehydration sees
-        # those same tokens; retain only results not accumulated this pass.
-        already_pending = (
-            {token.token_id for bucket in pending_tokens.values() for token, _ in bucket} if source_snapshot_rows_processed else set()
-        )
-        results = processor.drain_scheduled_work(ctx)
-        newly_recovered = tuple(result for result in results if result.token.token_id not in already_pending)
-        counters.rows_processed += len({result.token.row_id for result in newly_recovered})
-        accumulate_row_outcomes(newly_recovered, counters, pending_tokens)
+        if shutdown_requested(shutdown_event):
+            # The stop arrived during the sweeps above; the waiting work is
+            # not drained.
+            processor.work_prevented.record()
+        else:
+            # Freshly ingested snapshot rows already contributed their terminal
+            # results to pending_tokens. The durable PENDING_SINK rehydration sees
+            # those same tokens; retain only results not accumulated this pass.
+            already_pending = (
+                {token.token_id for bucket in pending_tokens.values() for token, _ in bucket} if source_snapshot_rows_processed else set()
+            )
+            results = processor.drain_scheduled_work(ctx)
+            newly_recovered = tuple(result for result in results if result.token.token_id not in already_pending)
+            counters.rows_processed += len({result.token.row_id for result in newly_recovered})
+            accumulate_row_outcomes(newly_recovered, counters, pending_tokens)
 
-    # Shutdown can change while a recovered claim is running. The drain has
-    # preserved unstarted work; carry that decision to the sink/checkpoint
-    # path before EOF can resolve its buffered groups or finalize the run.
-    interrupted_by_shutdown = interrupted_by_shutdown or shutdown_requested(shutdown_event)
+    # A stop can arrive while a recovered claim is running. Where it kept
+    # work from running, the drain or a sweep recorded that; carry the record
+    # to the sink/checkpoint path before EOF can resolve buffered groups or
+    # finalize the run. A stop that prevented nothing does not interrupt.
+    interrupted_by_shutdown = interrupted_by_shutdown or work_was_prevented(processor.work_prevented)
     if not interrupted_by_shutdown and flush_end_of_input:
         # CRITICAL: Flush remaining barriers only at true end-of-source.
         # ADR-030 §D steps 2-3 (slice 3): journal-quiescence gate, then the
@@ -323,7 +327,7 @@ def run_resume_processing_loop(
             coalesce_node_map=coalesce_node_map,
         )
 
-        if shutdown_requested(shutdown_event):
+        if work_was_prevented(processor.work_prevented):
             return True
         if processor.has_unresolved_scheduler_work():
             active_work = "; ".join(processor.summarize_unresolved_scheduler_work()) or "<unknown>"

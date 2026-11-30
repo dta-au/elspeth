@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from elspeth.contracts.plugin_context import PluginContext
     from elspeth.contracts.scheduler import GroupLossSpec
     from elspeth.contracts.types import CoalesceName, NodeID
+    from elspeth.engine.admission import WorkPrevented
     from elspeth.engine.executors.collector import CollectorExecutor
     from elspeth.engine.row_union_executor import RowUnionExecutor
     from elspeth.engine.work_items import WorkItem
@@ -139,6 +140,13 @@ class SchedulerQuiescencePort(RunIdentityPort, Protocol):
 
 class SchedulerJournalPort(SchedulerDrainPort, SchedulerQuiescencePort, Protocol):
     """Processor surface for scheduler journal drains and quiescence checks."""
+
+
+class WorkPreventedSource(Protocol):
+    """Access to the run's record of work a cooperative stop kept from running."""
+
+    @property
+    def work_prevented(self) -> WorkPrevented: ...
 
 
 class BarrierIntakePort(RunIdentityPort, Protocol):
@@ -268,6 +276,7 @@ class CollectorExecutorSource(Protocol):
 
 class EndOfInputBarrierProcessorPort(
     AggregationProcessorPort,
+    WorkPreventedSource,
     BarrierIntakePort,
     CoalesceCompletionPort,
     RowUnionExecutorSource,
@@ -289,6 +298,7 @@ class RowProcessorHandle(
     SinkTerminalizationPort,
     BarrierScalarsSource,
     SinkStepResolver,
+    WorkPreventedSource,
     Protocol,
 ):
     """Composed full processor contract stored in run/loop contexts."""

@@ -24,6 +24,40 @@ class AdmissionPermit:
         self._consumed = True
 
 
+class WorkPrevented:
+    """Run-scoped record that a cooperative stop prevented work that was in hand.
+
+    Recorded where a unit of work exists and the stop kept it from running: a
+    claim handed back undecided, claimable work a drain left behind, a row
+    failed because the stop cut its transform, an end-of-input pass cut with
+    work remaining. A stop that finds nothing left to do records nothing, and
+    the run then ends with the status its audit record derives.
+    """
+
+    __slots__ = ("_recorded",)
+
+    def __init__(self) -> None:
+        self._recorded = False
+
+    def record(self) -> None:
+        self._recorded = True
+
+    @property
+    def recorded(self) -> bool:
+        return self._recorded
+
+
+def work_was_prevented(record: object) -> bool:
+    """Read the run's work-prevented record for an end-of-run decision.
+
+    Only the engine's own record type is accepted, so a stand-in object
+    cannot read as an interruption.
+    """
+    if not isinstance(record, WorkPrevented):
+        raise OrchestrationInvariantError(f"work-prevented record is {type(record).__name__}, not WorkPrevented")
+    return record.recorded
+
+
 def shutdown_requested(shutdown_event: Event | None) -> bool:
     """Read the cooperative shutdown signal for an admission or stop decision.
 

@@ -46,7 +46,14 @@ from elspeth.contracts.types import CoalesceName, NodeID
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import RunSourceLifecycleState
 from elspeth.core.operations import track_operation
-from elspeth.engine.admission import AdmissionPermit, WorkAdmissionRefused, admit_work, advance_source, shutdown_requested
+from elspeth.engine.admission import (
+    AdmissionPermit,
+    WorkAdmissionRefused,
+    admit_work,
+    advance_source,
+    shutdown_requested,
+    work_was_prevented,
+)
 from elspeth.engine.orchestrator.aggregation import check_aggregation_timeouts
 from elspeth.engine.orchestrator.ceremony import RunCeremony
 from elspeth.engine.orchestrator.idle_timeout_pump import IdleTimeoutPump
@@ -1055,7 +1062,7 @@ class SourceIterationDriver:
                     idle_pump.stop()
 
         return LoopResult(
-            interrupted=interrupted_by_shutdown or source_shutdown_requested(),
+            interrupted=interrupted_by_shutdown or work_was_prevented(processor.work_prevented),
             start_time=start_time,
             phase_start=phase_start,
             last_progress_time=last_progress_time,

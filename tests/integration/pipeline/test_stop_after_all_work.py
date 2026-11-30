@@ -2,8 +2,8 @@
 
 Nothing is left to cancel at that point, so the run is stamped with the
 status its audit record derives, on a fresh run and on a resume alike. A stop
-that leaves a claim undecided still ends the run INTERRUPTED: the sink
-handoff raises once its writes are durable.
+that leaves a claim undecided still ends the run INTERRUPTED: the drain
+records the work it left, and the sink handoff raises on that record.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ from elspeth.engine.orchestrator import run_lifecycle
 from elspeth.engine.orchestrator.sink_flush import SinkFlushCoordinator
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.value_transform import ValueTransform
-from tests.integration.pipeline.test_barrier_hold_payload import build_pipeline, resume_pipeline, run_pipeline
+from tests.integration.pipeline.test_barrier_hold_payload import build_pipeline, run_pipeline
 from tests.integration.pipeline.test_resume_cancellation_backlog import _BODY, _EXPANSION, _BacklogFault
 
 _PIPELINE = _BODY.replace("EXPANSION", _EXPANSION).replace("DESTINATION", "out")
@@ -241,40 +241,33 @@ def _resume_with(env: dict[str, Any], event: threading.Event) -> Any:
 
 
 @pytest.mark.parametrize("path", ["fresh", "resume"])
-def test_run_interrupted_at_the_sink_handoff_with_nothing_undecided_resumes_to_completed(
+def test_stop_as_the_sink_handoff_begins_with_nothing_undecided_stamps_the_derived_status(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
 ) -> None:
-    """The stop finds every row decided; the interrupted run's next resume has no row work and stamps it."""
+    """The stop lands after the last drain and before the sink handoff's own check; it prevented nothing."""
     control = build_pipeline(tmp_path / "control", _PIPELINE, _ROWS)
     assert run_pipeline(control).status is RunStatus.COMPLETED
     env = build_pipeline(tmp_path, _PIPELINE, _ROWS)
     event = threading.Event()
-    with monkeypatch.context() as stop_patch:
-        if path == "fresh":
-            _stop_as_the_sink_handoff_begins(stop_patch, event)
-            catalog_sha256, catalog_source = env["catalog"]
-            with pytest.raises(GracefulShutdownError):
-                env["orchestrator"].run(
-                    env["config"],
-                    graph=env["graph"],
-                    settings=env["settings"],
-                    payload_store=env["payload_store"],
-                    openrouter_catalog_sha256=catalog_sha256,
-                    openrouter_catalog_source=catalog_source,
-                    shutdown_event=event,
-                )
-        else:
-            _fail_first_run(env, monkeypatch)
-            _stop_as_the_sink_handoff_begins(stop_patch, event)
-            with pytest.raises(GracefulShutdownError):
-                _resume_with(env, event)
+    if path == "fresh":
+        _stop_as_the_sink_handoff_begins(monkeypatch, event)
+        catalog_sha256, catalog_source = env["catalog"]
+        result = env["orchestrator"].run(
+            env["config"],
+            graph=env["graph"],
+            settings=env["settings"],
+            payload_store=env["payload_store"],
+            openrouter_catalog_sha256=catalog_sha256,
+            openrouter_catalog_source=catalog_source,
+            shutdown_event=event,
+        )
+    else:
+        _fail_first_run(env, monkeypatch)
+        _stop_as_the_sink_handoff_begins(monkeypatch, event)
+        result = _resume_with(env, event)
 
-    assert _recorded_status(env) == RunStatus.INTERRUPTED.value
-    assert _undecided_claims(env) == []
-    assert env["output_path"].read_text() == control["output_path"].read_text()
-
-    result = resume_pipeline(env)
-
+    assert event.is_set()
     assert result.status is RunStatus.COMPLETED
     assert _recorded_status(env) == RunStatus.COMPLETED.value
+    assert _undecided_claims(env) == []
     assert env["output_path"].read_text() == control["output_path"].read_text()

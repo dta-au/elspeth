@@ -54,7 +54,7 @@ from elspeth.contracts.scheduler import GroupLossSpec, TokenWorkItem, TokenWorkS
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine._tier_1_chain import raise_keeping_own_links, tier_1_error_in_chain
-from elspeth.engine.admission import AdmissionPermit, admit_work, shutdown_requested
+from elspeth.engine.admission import AdmissionPermit, WorkPrevented, admit_work, shutdown_requested
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -332,8 +332,10 @@ class SchedulerDrainCoordinator:
         resume_checkpoint_id: str | None,
         live_barrier_holds: dict[str, _LiveBarrierHold],
         pending_group_losses: list[GroupLossSpec],
+        work_prevented: WorkPrevented,
     ) -> None:
         self._processor = processor
+        self._work_prevented = work_prevented
         # Explicit role decided at construction (elspeth-577179bba1): the
         # maintenance skip below keys on THIS, never on re-deriving
         # follower-ness from the coordination sentinels.
@@ -523,6 +525,7 @@ class SchedulerDrainCoordinator:
             # Accepted results and durable READY/BLOCKED work survive together;
             # the caller flushes results and checkpoints the remaining work.
             if not preclaimed_queue and shutdown_requested(ctx.shutdown_event):
+                self._record_work_left_behind(pending_items)
                 break
 
             # Ruling 44 (R2): the intake pass's arms drain staged escalations
@@ -575,6 +578,7 @@ class SchedulerDrainCoordinator:
             # must wait for the next resume rather than enter RetryManager's
             # pre-attempt interruption conversion.
             if not preclaimed_queue and shutdown_requested(ctx.shutdown_event):
+                self._record_work_left_behind(pending_items)
                 break
 
             claimed: TokenWorkItem | None
@@ -583,6 +587,7 @@ class SchedulerDrainCoordinator:
             else:
                 permit = admit_work(ctx.shutdown_event)
                 if permit is None:
+                    self._record_work_left_behind(pending_items)
                     break
                 claimed = self._claim_ready(permit)
             if claimed is None:
@@ -927,6 +932,11 @@ class SchedulerDrainCoordinator:
             lease_seconds=self._scheduler_lease_seconds,
         )
 
+    def _record_work_left_behind(self, pending_items: dict[str, WorkItem]) -> None:
+        """Record that a stop ended this drain with claimable work still waiting."""
+        if pending_items or self._scheduler.count_unquiesced_work(run_id=self._run_id) > 0:
+            self._work_prevented.record()
+
     def _preserve_unstarted_claim(self, claimed: TokenWorkItem) -> None:
         """Keep an unstarted claim undecided for ordinary immediate resume.
 
@@ -943,6 +953,7 @@ class SchedulerDrainCoordinator:
             group_losses=(),
             member_token=self._member_token,
         )
+        self._work_prevented.record()
 
     def _drain_preexisting_pending_sinks(self, results: list[RowResult]) -> None:
         """Re-emit PENDING_SINK rows left durable by a prior crashed worker.

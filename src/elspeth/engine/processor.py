@@ -175,7 +175,7 @@ from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.core.landscape.scheduler_repository import (
     TokenSchedulerRepository,
 )
-from elspeth.engine.admission import WorkAdmissionRefused, shutdown_requested
+from elspeth.engine.admission import WorkAdmissionRefused, WorkPrevented, shutdown_requested
 from elspeth.engine.clock import DEFAULT_CLOCK
 from elspeth.engine.executors import (
     AggregationExecutor,
@@ -903,6 +903,7 @@ class RowProcessor:
         # processor-side producers, and drives token processing through this
         # processor at call time (the traversal engine is component 4 of the
         # same split).
+        self._work_prevented = WorkPrevented()
         self._scheduler_drain = SchedulerDrainCoordinator(
             processor=self,
             mode=mode,
@@ -922,6 +923,7 @@ class RowProcessor:
             resume_checkpoint_id=self._resume_checkpoint_id,
             live_barrier_holds=self._live_barrier_holds,
             pending_group_losses=self._pending_group_losses,
+            work_prevented=self._work_prevented,
         )
         # Component 4 (c49): the DAG token-traversal state machine. Holds only a
         # back-reference and resolves processor seams at call time, so tests that
@@ -2493,6 +2495,9 @@ class RowProcessor:
                     if allow_unstarted_shutdown:
                         raise UnstartedWorkInterrupted from e
                     state_id = self._record_pre_attempt_shutdown_state(exc=e, transform=transform, token=token, attempt=attempt_offset)
+                # The stop cut this row's transform: the row fails, and the
+                # run did not do all of its work.
+                self._work_prevented.record()
                 return self._convert_retryable_to_error_result(
                     e,
                     transform,
@@ -2601,6 +2606,7 @@ class RowProcessor:
                     token=token,
                     attempt=attempt_tracker["current"],
                 )
+            self._work_prevented.record()
             return self._convert_retryable_to_error_result(
                 e,
                 transform,
@@ -4161,6 +4167,11 @@ class RowProcessor:
     def summarize_scheduled_work(self) -> tuple[str, ...]:
         """Return grouped active scheduler work for invariant diagnostics."""
         return self._scheduler.summarize_active_work(run_id=self._run_id)
+
+    @property
+    def work_prevented(self) -> WorkPrevented:
+        """This run's record of work a cooperative stop kept from running."""
+        return self._work_prevented
 
     def has_unresolved_scheduler_work(self) -> bool:
         """Return whether scheduler work remains short of a durable sink handoff.
