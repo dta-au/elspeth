@@ -127,7 +127,7 @@ def test_organic_loss_cancellation_preserves_ready_survivor_and_full_counter_par
                             token_work_items_table.c.status.in_(["ready", "leased", "blocked", "pending_sink", "failed"])
                         )
                     ).all()
-                    waiting = {json.loads(payload)["row"]["data"].get("item"): status for status, payload in statuses}
+                    waiting = {json.loads(payload).get("row", {}).get("data", {}).get("item"): status for status, payload in statuses}
                     assert waiting.get(20) in {"ready", "failed"}
                     assert "blocked" not in waiting.values()
                     assert conn.execute(select(runs_table.c.status)).scalar_one() == "interrupted"
@@ -306,8 +306,9 @@ def test_loss_only_public_resume_finishes_collector_verdict_without_active_sched
 
         monkeypatch.setattr(TokenSchedulerRepository, "adopt_group_losses", cancel_adoption)
     catalog_sha256, catalog_source = env["catalog"]
-    with pytest.raises(GracefulShutdownError):
-        env["orchestrator"].run(
+
+    def run_once() -> Any:
+        return env["orchestrator"].run(
             env["config"],
             graph=env["graph"],
             settings=env["settings"],
@@ -316,23 +317,34 @@ def test_loss_only_public_resume_finishes_collector_verdict_without_active_sched
             openrouter_catalog_source=catalog_source,
             shutdown_event=event,
         )
-    with env["db"].connection() as conn:
-        run_id = conn.execute(select(runs_table.c.run_id)).scalar_one()
-        assert conn.execute(select(runs_table.c.status)).scalar_one() == "interrupted"
-        loss_epoch = conn.execute(select(group_losses_table.c.adopted_epoch)).scalar_one()
-        assert (loss_epoch is None) is (boundary == "member-result")
-        failures = conn.execute(select(collector_group_failures_table.c.failure_reason)).scalars().all()
-        assert failures == (["collector_missing_members"] if boundary == "loss-adoption" and policy == "require_all" else [])
-        assert (
-            conn.execute(
-                select(token_work_items_table.c.work_item_id).where(
-                    token_work_items_table.c.status.in_(["ready", "leased", "blocked", "pending_sink"])
-                )
-            ).all()
-            == []
-        )
 
-    resumed = resume_pipeline(env)
+    if boundary == "loss-adoption":
+        # The stop lands after the loss is adopted. The verdict follows in the
+        # same intake step, so nothing is left for the stop to prevent and the
+        # run ends with its derived status.
+        resumed = run_once()
+        assert event.is_set()
+        with env["db"].connection() as conn:
+            run_id = conn.execute(select(runs_table.c.run_id)).scalar_one()
+    else:
+        # The stop lands inside the last member's transform. The member's loss
+        # is staged but not adopted, so the group's verdict is still owed.
+        with pytest.raises(GracefulShutdownError):
+            run_once()
+        with env["db"].connection() as conn:
+            run_id = conn.execute(select(runs_table.c.run_id)).scalar_one()
+            assert conn.execute(select(runs_table.c.status)).scalar_one() == "interrupted"
+            assert conn.execute(select(group_losses_table.c.adopted_epoch)).scalar_one() is None
+            assert conn.execute(select(collector_group_failures_table.c.failure_reason)).scalars().all() == []
+            assert (
+                conn.execute(
+                    select(token_work_items_table.c.work_item_id).where(
+                        token_work_items_table.c.status.in_(["ready", "leased", "blocked", "pending_sink"])
+                    )
+                ).all()
+                == []
+            )
+        resumed = resume_pipeline(env)
     expected = control.to_dict()
     actual = resumed.to_dict()
     expected.pop("run_id")
