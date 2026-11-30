@@ -15,7 +15,6 @@ import type { CompositionProposal, CompositionState, NodeSpec, EdgeSpec, BlobMet
 import type { InterpretationEvent } from "@/types/interpretation";
 import { compositionStateAuthorityFields } from "@/test/composerFixtures";
 import { projectValidationWorkspaceStatus } from "@/components/workspace/workspaceStatus";
-import { useAuditReadinessStore } from "@/stores/auditReadinessStore";
 
 // React Flow's measurement seam: the onNodesChange the graph hands the library,
 // and the updateNodeInternals spy its custom node calls when handles change.
@@ -451,8 +450,7 @@ describe("GraphView", () => {
     // the NodeConfigPanel leaks its selection into every later test in file
     // order unless it is reset here.
     useSessionStore.setState({ selectedNodeId: null } as never);
-    useExecutionStore.setState({ validationResult: null });
-    resetStore(useAuditReadinessStore);
+    useExecutionStore.setState({ validationResult: null } as never);
     resetStore(usePreferencesStore);
     resetStore(useInterpretationEventsStore);
     // OptionRows (rendered inside the node config panel) now reads the

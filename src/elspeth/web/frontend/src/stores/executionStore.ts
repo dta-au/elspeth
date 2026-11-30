@@ -748,7 +748,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
       pendingApproval: null,
     });
     try {
-      const response =
+      const result =
         stateId === undefined
           ? await api.validatePipeline(sessionId)
           : await api.validatePipeline(sessionId, stateId);
@@ -758,7 +758,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         return false;
       }
       set({
-        validationResult: response,
+        validationResult: result,
         isValidating: false,
         validationError: null,
       });

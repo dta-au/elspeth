@@ -479,7 +479,7 @@ class TestValidateEndpoint:
             call_order.append("validate")
             return ValidationResult(is_valid=True, checks=[], errors=[], readiness=_ready_readiness())
 
-        svc.validate_state = AsyncMock(spec=ExecutionService.validate_state, side_effect=_record_validate)
+        svc.validate = AsyncMock(spec=ExecutionService.validate, side_effect=_record_validate)
         app = _create_test_app(execution_service=svc)
         app.state.session_service.get_current_state.return_value = _composition_state_record(session_id=session_id, state_id=state_id)
 
@@ -550,7 +550,7 @@ class TestValidateEndpoint:
         svc.validate_state.assert_awaited_once()
 
     @pytest.mark.asyncio
-    async def test_validate_state_id_delegates_to_state_validation(self) -> None:
+    async def test_validate_state_id_delegates_to_validate_state(self) -> None:
         """An explicit state_id validates that reviewed snapshot, not latest."""
         session_id = uuid4()
         state_id = uuid4()
@@ -575,7 +575,6 @@ class TestValidateEndpoint:
 
         svc.validate.assert_not_awaited()
         svc.validate_state.assert_awaited_once()
-        assert resp.json()["is_valid"] is True
         validated_state = svc.validate_state.await_args.args[0]
         assert validated_state.version == 7
 

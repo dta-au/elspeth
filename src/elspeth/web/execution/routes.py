@@ -956,20 +956,11 @@ def create_execution_router() -> APIRouter:
                         only_missing_evidence=True,
                         session_operation_context=lease.context,
                     )
-                if current_record is None:
-                    return await service.validate(
-                        session_id,
-                        session_operation_context=lease.context,
-                        user_id=user.user_id,
-                    )
-                else:
-                    return await service.validate_state(
-                        state_from_record(current_record),
-                        session_operation_context=lease.context,
-                        user_id=user.user_id,
-                        session_id=session_id,
-                        completion_gates=parse_completion_gates(current_record.composer_meta),
-                    )
+                return await service.validate(
+                    session_id,
+                    session_operation_context=lease.context,
+                    user_id=user.user_id,
+                )
             try:
                 state_record = await session_service.get_state(state_id)
             except ValueError as exc:

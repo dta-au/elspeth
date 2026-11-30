@@ -874,7 +874,7 @@ function layoutGraph(
   g.setGraph({ rankdir: "TB", nodesep: 60, ranksep: 100 });
 
   for (const node of rfNodes) {
-    g.setNode(node.id, { width: NODE_WIDTH, height: typeof node.style?.height === "number" ? node.style.height : NODE_HEIGHT });
+    g.setNode(node.id, { width: NODE_WIDTH, height: NODE_HEIGHT });
   }
   for (const edge of rfEdges) {
     g.setEdge(edge.source, edge.target);
@@ -888,7 +888,7 @@ function layoutGraph(
       ...node,
       position: {
         x: pos.x - NODE_WIDTH / 2,
-        y: pos.y - (typeof node.style?.height === "number" ? node.style.height : NODE_HEIGHT) / 2,
+        y: pos.y - NODE_HEIGHT / 2,
       },
     };
   });
@@ -2300,8 +2300,8 @@ export function GraphView({ onFullscreen, inModal = false }: GraphViewProps = {}
           className="graph-a11y-list"
           aria-label={`Pipeline components in source-to-sink order (${accessibleNodes.length})`}
         >
-          {accessibleNodes.map((node) => {
-            return <li key={node.id}>
+          {accessibleNodes.map((node) => (
+            <li key={node.id}>
               {/* variant="bare" with no className: emits no class attribute,
                   exactly like the raw <button> it replaces — the control is
                   styled by the .graph-a11y-list descendant rules. */}
@@ -2320,7 +2320,7 @@ export function GraphView({ onFullscreen, inModal = false }: GraphViewProps = {}
                 {node.label}. Activate to inspect.
               </Button>
             </li>
-          })}
+          ))}
         </ol>
         <ul
           className="visually-hidden"
