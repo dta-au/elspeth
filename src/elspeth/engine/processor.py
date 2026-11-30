@@ -2606,7 +2606,7 @@ class RowProcessor:
                 transform,
                 token,
                 ctx,
-                reason="shutdown_requested" if earlier_operation_ran or earlier_attempt_ran else "cancelled_after_partial_work",
+                reason="cancelled_after_partial_work" if earlier_operation_ran or earlier_attempt_ran else "shutdown_requested",
                 # Stamped when the shutdown fired inside execute_transform
                 # (batch waiter); otherwise the RetryManager raised it and the
                 # last failed attempt's state is the divert attribution point.
