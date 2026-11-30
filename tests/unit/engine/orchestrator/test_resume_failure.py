@@ -46,7 +46,7 @@ from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_lifecycle_repository import RunLifecycleRepository
-from elspeth.engine.admission import WorkPrevented, work_was_prevented
+from elspeth.engine.admission import OwedWork, WorkPrevented, work_was_prevented
 from elspeth.engine.coalesce_executor import CoalesceExecutor
 from elspeth.engine.orchestrator import PipelineConfig, prepare_for_run
 from elspeth.engine.orchestrator.cleanup import cleanup_plugins
@@ -114,7 +114,19 @@ def _mock_processor() -> MagicMock:
     processor.row_union_executor = None
     processor.collector_executor = None
     processor.work_prevented = WorkPrevented()
+    processor.owed_barrier_work.return_value = _owed()
     return processor
+
+
+def _owed(**counts: int) -> OwedWork:
+    """Owed work with every kind at zero unless named."""
+    return OwedWork(
+        unquiesced_rows=counts.get("unquiesced_rows", 0),
+        blocked_holds=counts.get("blocked_holds", 0),
+        buffered_aggregation_rows=counts.get("buffered_aggregation_rows", 0),
+        unsettled_group_losses=counts.get("unsettled_group_losses", 0),
+        pending_empty_groups=counts.get("pending_empty_groups", 0),
+    )
 
 
 def _insert_failed_run(db: LandscapeDB, run_id: str) -> None:
@@ -883,6 +895,10 @@ class TestResumeFinalizesAsFailed:
         processor.has_unresolved_scheduler_work.return_value = True
         processor.count_unquiesced_scheduler_work.return_value = 0
         processor.has_blocked_barrier_work.return_value = False
+        # The stop arrives during the sweeps. The drain still runs, but under
+        # a stop it starts no claim; the row left waiting is what interrupts.
+        processor.drain_scheduled_work.return_value = []
+        processor.owed_barrier_work.return_value = _owed(unquiesced_rows=1)
         row_union_executor = MagicMock(spec=RowUnionExecutor)
         row_union_executor.get_registered_names.return_value = ["variant_union"]
         row_union_executor.flush_pending.return_value = []
@@ -907,9 +923,31 @@ class TestResumeFinalizesAsFailed:
 
         interrupted = run_resume_processing_loop(loop_ctx, shutdown_event=event)
 
-        processor.drain_scheduled_work.assert_not_called()
+        processor.drain_scheduled_work.assert_called_once()
         assert interrupted is True
         assert work_was_prevented(processor.work_prevented) is True
+
+    def test_resume_loop_stopped_with_nothing_owed_is_not_interrupted(self) -> None:
+        """A stop in force when the loop starts interrupts only when the run still owes work."""
+        processor = _mock_processor()
+        processor.has_scheduled_work.return_value = False
+        event = threading.Event()
+        event.set()
+        loop_ctx = LoopContext(
+            counters=ExecutionCounters(),
+            pending_tokens={"default": []},
+            processor=processor,
+            ctx=_registered_context("run-stop-nothing-owed"),
+            config=PipelineConfig(sources={"primary": _specced_source()}, transforms=(), sinks={"default": _specced_sink()}),
+            agg_transform_lookup={},
+            coalesce_executor=None,
+            coalesce_node_map={},
+        )
+
+        interrupted = run_resume_processing_loop(loop_ctx, shutdown_event=event, flush_end_of_input=False)
+
+        assert interrupted is False
+        assert work_was_prevented(processor.work_prevented) is False
 
     @pytest.mark.parametrize("flush_end_of_input", [True, False])
     def test_resume_loop_sweeps_restored_coalesce_timeouts_before_scheduler_drain(self, flush_end_of_input: bool) -> None:
