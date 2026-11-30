@@ -544,6 +544,78 @@ class BarrierRestoreReadModel:
         )
         return tuple((str(row.group_id), str(row.node_id)) for row in self._ops.execute_fetchall(query))
 
+    def collector_groups_awaiting_verdict(self, *, run_id: str, closers: Sequence[tuple[str, str, str]]) -> tuple[tuple[str, str], ...]:
+        """Collector groups the loss ledger names that no closer has closed yet.
+
+        ``closers`` is ``(closer_name, collector_node_id, policy)`` per
+        configured collector. Returns ``(closer_name, group_id)`` rows.
+
+        A group is closed when any of these durable facts holds:
+
+        - a group-failure marker exists (every ``require_all`` failure writes
+          one);
+        - a token carrying the group's frame completed a node state at the
+          collector node (a flush that ran);
+        - the policy is ``best_effort`` and every roster member is in the
+          ledger. That close writes nothing at all, so the ledger and the
+          roster size are its only durable trace.
+
+        This is the ONE answer to "which ledger groups still owe a verdict":
+        the resume's work check, the stop-time owed-work check and the
+        restore that rebuilds ledger-only groups all read it, so they cannot
+        disagree about a group.
+        """
+        awaiting: list[tuple[str, str]] = []
+        for closer_name, collector_node_id, policy in closers:
+            lost = func.count(func.distinct(group_losses_table.c.member_key)).label("lost")
+            completed_here = (
+                select(node_states_table.c.state_id)
+                .select_from(
+                    node_states_table.join(
+                        token_lineage_frames_table,
+                        (node_states_table.c.token_id == token_lineage_frames_table.c.token_id)
+                        & (node_states_table.c.run_id == token_lineage_frames_table.c.run_id),
+                    )
+                )
+                .where(
+                    node_states_table.c.run_id == run_id,
+                    node_states_table.c.node_id == collector_node_id,
+                    token_lineage_frames_table.c.group_id == group_losses_table.c.group_id,
+                    node_states_table.c.completed_at.isnot(None),
+                )
+                .exists()
+            )
+            query = (
+                select(group_losses_table.c.group_id, group_records_table.c.member_count, lost)
+                .join(
+                    group_records_table,
+                    and_(
+                        group_records_table.c.run_id == group_losses_table.c.run_id,
+                        group_records_table.c.group_id == group_losses_table.c.group_id,
+                    ),
+                )
+                .outerjoin(
+                    collector_group_failures_table,
+                    and_(
+                        collector_group_failures_table.c.run_id == group_losses_table.c.run_id,
+                        collector_group_failures_table.c.group_id == group_losses_table.c.group_id,
+                    ),
+                )
+                .where(
+                    group_losses_table.c.run_id == run_id,
+                    group_losses_table.c.closer_name == closer_name,
+                    collector_group_failures_table.c.group_id.is_(None),
+                    ~completed_here,
+                )
+                .group_by(group_losses_table.c.group_id, group_records_table.c.member_count)
+                .order_by(group_losses_table.c.group_id)
+            )
+            for row in self._ops.execute_fetchall(query):
+                if policy == "best_effort" and int(row.lost) >= int(row.member_count):
+                    continue
+                awaiting.append((closer_name, str(row.group_id)))
+        return tuple(awaiting)
+
     def get_token_mint_step(self, *, run_id: str, token_id: str) -> int | None:
         """``tokens.step_in_pipeline`` of one token: the step of the node that minted it.
 

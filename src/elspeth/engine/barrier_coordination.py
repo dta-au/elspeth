@@ -2736,6 +2736,15 @@ class BarrierRecoveryCoordinator:
                 attempt_offsets=attempt_offsets,
                 resume_checkpoint_id=restore.resume_checkpoint_id,
             )
+        elif self._collector_executor is not None:
+            # No journal row names a collector group, but the loss ledger can:
+            # the executor rebuilds a group it alone knows.
+            self._collector_executor.restore_from_journal(
+                items=(),
+                state_ids={},
+                attempt_offsets=attempt_offsets,
+                resume_checkpoint_id=restore.resume_checkpoint_id,
+            )
 
         for plan in agg_plans:
             self._aggregation_executor.restore_from_journal(

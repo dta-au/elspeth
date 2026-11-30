@@ -1056,6 +1056,7 @@ class ResumeCoordinator:
             # additional database query cannot change the branch decision.
             has_active_scheduler_work = not state.has_restored_barrier_work and factory.scheduler.count_active_work(run_id=run_id) > 0
             pending_empty_collector_groups: tuple[tuple[str, str], ...] = ()
+            collector_groups_awaiting_verdict: tuple[tuple[str, str], ...] = ()
             if not state.has_restored_barrier_work and not has_active_scheduler_work:
                 require_all_opener_node_ids = tuple(
                     str(node_id)
@@ -1066,12 +1067,20 @@ class ResumeCoordinator:
                     run_id=run_id,
                     opener_node_ids=require_all_opener_node_ids,
                 )
-            if has_active_scheduler_work or pending_empty_collector_groups or snapshot_rows:
+                # A group known only to the loss ledger has no journal row
+                # either; the restore rebuilds it and the first intake pass
+                # closes it.
+                collector_groups_awaiting_verdict = factory.barrier_restore.collector_groups_awaiting_verdict(
+                    run_id=run_id,
+                    closers=graph.get_group_bindings().collector_closers(),
+                )
+            if has_active_scheduler_work or pending_empty_collector_groups or collector_groups_awaiting_verdict or snapshot_rows:
                 resume_failure_counter_baseline = _derive_resume_failure_counter_baseline(factory, run_id)
             if (
                 not state.has_restored_barrier_work
                 and not has_active_scheduler_work
                 and not pending_empty_collector_groups
+                and not collector_groups_awaiting_verdict
                 and not snapshot_rows
             ):
                 check_combined_coordination_latch()

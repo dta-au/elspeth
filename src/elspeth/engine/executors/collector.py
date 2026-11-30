@@ -836,6 +836,20 @@ class CollectorExecutor:
                 complete_keys.append(group.key)
             built_groups.append((group.key, pending))
 
+        # A group can be known to the loss ledger alone: every member so far
+        # was lost, so no BLOCKED row exists to rebuild it from, and an
+        # adopted loss is never replayed. Rebuild each such group that still
+        # owes a verdict; a settled one is parked for the same sweep.
+        built_keys = {key for key, _pending in built_groups}
+        for key in self.groups_awaiting_verdict():
+            if key in built_keys or key in self._completed_keys:
+                continue
+            collector_name, group_id = key
+            pending = self._open_group(collector_name, group_id, first_arrival=restore_now, resume_checkpoint_id=resume_checkpoint_id)
+            if self._roster_settled(pending):
+                complete_keys.append(key)
+            built_groups.append((key, pending))
+
         # Install only after every group in this restore call validated
         # cleanly (validate-before-mutate, matching CoalesceJournalRestorer's
         # discipline) — a failed restore must leave self._pending exactly as
@@ -914,6 +928,13 @@ class CollectorExecutor:
             self._undelivered_sweep_outcomes = outcomes
             raise
         return tuple(outcomes)
+
+    def groups_awaiting_verdict(self) -> tuple[tuple[str, str], ...]:
+        """``(collector_name, group_id)`` for every ledger group no closer has closed (the shared durable read)."""
+        return self._barrier_restore_reads.collector_groups_awaiting_verdict(
+            run_id=self._run_id,
+            closers=tuple((name, str(node_id), self._scopes[name].policy) for name, node_id in self._node_ids.items()),
+        )
 
     def _check_landscape_for_completion(self, collector_name: str, group_id: str) -> bool:
         # M-3 (fix round 2): the `collector_name not in self._node_ids` guard
