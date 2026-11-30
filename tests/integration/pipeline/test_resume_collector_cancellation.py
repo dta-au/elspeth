@@ -537,3 +537,46 @@ def test_group_reopened_by_a_loss_settles_on_the_resume(tmp_path: Path, monkeypa
     assert resumed == control
     with env["db"].connection() as conn:
         assert None not in conn.execute(select(group_losses_table.c.adopted_epoch)).scalars().all()
+
+
+def test_loss_adopted_before_a_fault_still_gets_its_group_verdict_on_the_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The only member's loss is adopted, and the run faults before the group's verdict is written. Nothing
+    is scheduled and nothing is held, so the verdict is owed by the loss ledger alone."""
+    docs = [{"id": 1, "items": [1]}]
+
+    def lose_member(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+        return TransformResult.error({"reason": "deliberate_failure"}, retryable=False)
+
+    def fault_before_the_verdict(self: CollectorExecutor, name: str, group_id: str, member_key: str, reason: str, ctx: PluginContext):
+        raise _BacklogFault("fault after the loss is adopted")
+
+    monkeypatch.setattr(ValueTransform, "process", lose_member)
+    control_env = build_pipeline(tmp_path / "control", _COLLECTOR_ARM, docs)
+    control = run_pipeline(control_env).to_dict()
+    assert _group_verdicts(control_env) == ["collector_missing_members"]
+
+    env = build_pipeline(tmp_path / "cut", _COLLECTOR_ARM, docs)
+    with monkeypatch.context() as fault_patch:
+        fault_patch.setattr(CollectorExecutor, "notify_member_lost", fault_before_the_verdict)
+        with pytest.raises(_BacklogFault):
+            run_pipeline(env)
+    with env["db"].connection() as conn:
+        epochs = conn.execute(select(group_losses_table.c.adopted_epoch)).scalars().all()
+        assert len(epochs) == 1
+        assert None not in epochs
+        assert (
+            conn.execute(
+                select(token_work_items_table.c.work_item_id).where(
+                    token_work_items_table.c.status.in_(["ready", "leased", "blocked", "pending_sink", "failed"])
+                )
+            ).all()
+            == []
+        )
+    assert _group_verdicts(env) == []
+
+    resumed = resume_pipeline(env).to_dict()
+
+    control.pop("run_id")
+    resumed.pop("run_id")
+    assert _group_verdicts(env) == ["collector_missing_members"]
+    assert resumed == control
