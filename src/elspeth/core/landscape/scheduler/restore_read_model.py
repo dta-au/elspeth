@@ -953,6 +953,7 @@ class BarrierRestoreReadModel:
                 group_losses_table.c.run_id == run_id,
                 group_losses_table.c.closer_name == closer_name,
                 group_losses_table.c.group_id == group_id,
+                group_losses_table.c.adopted_epoch.is_(None),
             )
             .limit(1)
         )
