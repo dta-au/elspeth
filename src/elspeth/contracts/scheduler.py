@@ -125,11 +125,13 @@ class GroupLossSpec:
     member_key: str
     token_id: str
     reason: str
-    # The leader epoch under which this loss's own closer was told of it
-    # inside the claim that commits it. Set only where that in-memory
-    # notification ran; the row is then written already adopted, because no
-    # replay is owed. None leaves the loss for the intake replay.
-    applied_in_claim_epoch: int | None = None
+    # The leader epoch under which this loss's closer was told of it in memory
+    # before the transaction that commits it: inside a claim, or in a
+    # leader-side walk outside one (a late arrival, a timeout, a flush). Set
+    # only where that notification ran; the row is then written already
+    # adopted, because no replay is owed. None leaves the loss for the intake
+    # replay, which is then its only application.
+    applied_in_memory_epoch: int | None = None
 
 
 @dataclass(frozen=True)

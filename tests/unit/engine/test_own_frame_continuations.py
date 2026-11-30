@@ -7,6 +7,7 @@ import pytest
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.identity import LineageFrame
+from elspeth.contracts.scheduler import GroupLossSpec
 from elspeth.contracts.types import CoalesceName, CollectorName, NodeID
 from elspeth.core.dag.group_bindings import CloserKind, GroupBinding
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
@@ -62,8 +63,14 @@ def test_innermost_bound_scope_wins(branch: str, entry: str) -> None:
                 member_roster=("left", "right"),
             )
             inner = LineageFrame(kind=FrameKind.FORK, group_id="inner-fork-group", member_key="right")
+            # The notification is only ever reached with the member's loss already staged.
+            processor._stage_group_loss(
+                GroupLossSpec(
+                    closer_name="merge", group_id=inner.group_id, member_key=inner.member_key, token_id=merged.token_id, reason="failed"
+                )
+            )
             with patch.object(processor, "_coalesce_executor", executor), patch.object(processor, "_complete_coalesce_fire"):
-                processor._notify_coalesce_closer_of_loss(binding, inner, merged, "failed", captured, commit_as_applied=False)
+                processor._notify_coalesce_closer_of_loss(binding, inner, merged, "failed", captured)
         assert len(captured) == 1
         item = captured[0]
         assert (item.coalesce_name, item.row_union_name, item.collector_name) == (None, None, CollectorName("outer_stitch"))

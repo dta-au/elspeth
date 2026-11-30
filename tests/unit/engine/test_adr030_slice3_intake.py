@@ -284,9 +284,9 @@ class TestGroupLossHandOff:
             barrier_restore=barrier_restore,
         )
 
-    def test_loss_staged_for_an_enclosing_closer_is_left_for_the_replay(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """An inner group's failure stages the enclosing member's loss. Even where the enclosing
-        coalesce is told inside the claim, that loss is committed unadopted."""
+    def test_loss_staged_for_an_enclosing_closer_that_was_told_is_committed_as_applied(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """An inner group's failure stages the enclosing member's loss. Where the enclosing
+        coalesce is told in memory at that moment, the loss is committed already adopted."""
         coalesce = Mock(spec=CoalesceExecutor)
         coalesce.notify_branch_lost.return_value = None
         _db, factory = _make_factory()
@@ -304,7 +304,42 @@ class TestGroupLossHandOff:
         coalesce.notify_branch_lost.assert_called_once()
         (spec,) = processor._pending_group_losses
         assert spec.reason == "group_failed"
-        assert spec.applied_in_claim_epoch is None
+        assert spec.applied_in_memory_epoch == processor._require_coordination_token().leader_epoch
+
+    def test_loss_staged_without_an_in_memory_notification_is_left_for_the_replay(self) -> None:
+        """A caller that asks for no in-memory notification leaves the loss unadopted."""
+        coalesce = Mock(spec=CoalesceExecutor)
+        _db, factory = _make_factory()
+        processor = self._forked_processor(factory, coalesce)
+        losing = TokenInfo(
+            row_id="row-1",
+            token_id="tok-lost",
+            row_data=make_row({}),
+            lineage_path=(LineageFrame(kind=FrameKind.FORK, group_id="fg-adr030-test", member_key="path_b"),),
+        )
+
+        assert processor._settle_member_losses(losing, "quarantined", [], notify_in_memory=False) == []
+
+        coalesce.notify_branch_lost.assert_not_called()
+        (spec,) = processor._pending_group_losses
+        assert spec.applied_in_memory_epoch is None
+
+    def test_loss_staged_by_a_worker_with_no_executor_is_left_for_the_replay(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A worker that holds no coalesce executor cannot tell the closer, so its loss stays unadopted."""
+        _db, factory = _make_factory()
+        processor = self._forked_processor(factory, None)
+        remaining = TokenInfo(
+            row_id="row-1",
+            token_id="tok-inner",
+            row_data=make_row({}),
+            lineage_path=(LineageFrame(kind=FrameKind.FORK, group_id="fg-adr030-test", member_key="path_b"),),
+        )
+        monkeypatch.setattr(processor, "_resolve_member_token_id", lambda frame: "tok-lost")
+
+        assert processor._settle_member_losses(remaining, "inner_failure", [], escalated=True) == []
+
+        (spec,) = processor._pending_group_losses
+        assert spec.applied_in_memory_epoch is None
 
     def test_loss_record_rides_the_failing_branch_disposition(self) -> None:
         """A failing branch's durable loss commits with its mark_failed, and the
@@ -383,8 +418,8 @@ class TestGroupLossHandOff:
         assert loss_rows[0]["member_key"] == "path_b"
         # The coalesce was told inside the claim, so the row is committed
         # already adopted: nothing is left for a replay.
-        assert spec.applied_in_claim_epoch == processor._require_coordination_token().leader_epoch
-        assert loss_rows[0]["adopted_epoch"] == spec.applied_in_claim_epoch
+        assert spec.applied_in_memory_epoch == processor._require_coordination_token().leader_epoch
+        assert loss_rows[0]["adopted_epoch"] == spec.applied_in_memory_epoch
         # GroupLossSpec carries no recorded_by (unlike the retired
         # BranchLossSpec): the disposition layer stamps the lease owner it
         # already holds — the attribution invariant moves to this durable
