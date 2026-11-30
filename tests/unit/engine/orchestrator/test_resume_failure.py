@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -45,7 +46,7 @@ from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_lifecycle_repository import RunLifecycleRepository
-from elspeth.engine.admission import WorkPrevented
+from elspeth.engine.admission import WorkPrevented, work_was_prevented
 from elspeth.engine.coalesce_executor import CoalesceExecutor
 from elspeth.engine.orchestrator import PipelineConfig, prepare_for_run
 from elspeth.engine.orchestrator.cleanup import cleanup_plugins
@@ -875,6 +876,40 @@ class TestResumeFinalizesAsFailed:
         assert call_order, "neither the sweep nor the drain ran"
         assert call_order[0] == "sweep", call_order
         assert "drain" in call_order
+
+    def test_resume_loop_stopped_during_the_sweeps_leaves_waiting_work_and_reports_interrupted(self) -> None:
+        processor = _mock_processor()
+        processor.has_scheduled_work.return_value = True
+        processor.has_unresolved_scheduler_work.return_value = True
+        processor.count_unquiesced_scheduler_work.return_value = 0
+        processor.has_blocked_barrier_work.return_value = False
+        row_union_executor = MagicMock(spec=RowUnionExecutor)
+        row_union_executor.get_registered_names.return_value = ["variant_union"]
+        row_union_executor.flush_pending.return_value = []
+        event = threading.Event()
+
+        def _sweep_then_stop(row_union_name: str, *, coordination_token: CoordinationToken) -> list[object]:
+            event.set()
+            return []
+
+        row_union_executor.check_timeouts.side_effect = _sweep_then_stop
+        processor.row_union_executor = row_union_executor
+        loop_ctx = LoopContext(
+            counters=ExecutionCounters(),
+            pending_tokens={"default": []},
+            processor=processor,
+            ctx=_registered_context("run-stop-during-sweeps"),
+            config=PipelineConfig(sources={"primary": _specced_source()}, transforms=(), sinks={"default": _specced_sink()}),
+            agg_transform_lookup={},
+            coalesce_executor=None,
+            coalesce_node_map={},
+        )
+
+        interrupted = run_resume_processing_loop(loop_ctx, shutdown_event=event)
+
+        processor.drain_scheduled_work.assert_not_called()
+        assert interrupted is True
+        assert work_was_prevented(processor.work_prevented) is True
 
     @pytest.mark.parametrize("flush_end_of_input", [True, False])
     def test_resume_loop_sweeps_restored_coalesce_timeouts_before_scheduler_drain(self, flush_end_of_input: bool) -> None:
