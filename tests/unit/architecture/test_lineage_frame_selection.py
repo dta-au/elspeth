@@ -323,3 +323,119 @@ def test_an_exception_covers_only_its_own_form() -> None:
 def test_guard_accepts_an_additional_guarded_caller() -> None:
     tree = ast.parse("def added(token, release):\n    return innermost_own_frame(token.lineage_path, is_release_group=release)\n")
     assert _selection_sites(tree) == set()
+
+
+# ── Where a continuation's barrier cursor comes from ─────────────────────────
+#
+# A work item made with a barrier cursor names the barrier its token must reach
+# next. For a token leaving a barrier that answer is the nearest bound frame, and
+# two resolvers compute it. A function that makes such a work item either calls
+# one of them, or is listed below with the reason its cursor needs no walk.
+
+_CURSOR_KEYWORDS = frozenset({"coalesce_name", "row_union_name", "collector_name"})
+_CURSOR_RESOLVERS = frozenset({"_released_collector_cursor", "_merged_continuation_cursor"})
+_WORK_ITEM_MAKERS = frozenset({"create", "create_continuation"})
+
+# (module, qualified function) -> why its cursor is not a nearest-bound-frame question.
+_CURSOR_EXCEPTIONS: dict[tuple[str, str], str] = {
+    (
+        "engine/processor.py",
+        "RowProcessor._initial_work_item_for_source_token",
+    ): "A source token has no lineage frame; the cursor is the source's own configured coalesce.",
+    (
+        "engine/token_traversal.py",
+        "TokenTraversalEngine.handle_gate_fork",
+    ): "Routes a just-forked child, whose innermost frame is its own fork.",
+    (
+        "engine/token_traversal.py",
+        "TokenTraversalEngine.handle_transform_node",
+    ): "Children of an expansion keep the parent's cursor, or take the collector bound to the scope just opened.",
+    (
+        "engine/processor.py",
+        "RowProcessor._route_passthrough_results",
+    ): "Aggregation flush output keeps the flush context's cursor; an aggregation is refused inside every bound region.",
+    (
+        "engine/processor.py",
+        "RowProcessor._route_transform_results",
+    ): "Aggregation flush output keeps the flush context's cursor; an aggregation is refused inside every bound region.",
+    (
+        "engine/processor.py",
+        "RowProcessor._complete_committed_aggregation_residual",
+    ): "Rebuilds the work items of a committed aggregation flush with the cursor that flush recorded.",
+    (
+        "engine/processor.py",
+        "RowProcessor.released_row_union_items",
+    ): "Reads the released token's own frame only; the builder refuses a row union inside a scope and a fork inside its branch.",
+}
+
+
+def _cursor_sites(tree: ast.Module) -> tuple[set[str], set[str]]:
+    """(functions that make a work item with a barrier cursor, those of them that call a resolver)."""
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+
+    def owner(node: ast.AST) -> str:
+        names: list[str] = []
+        while node in parents:
+            node = parents[node]
+            if isinstance(node, ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef):
+                names.append(node.name)
+        return ".".join(reversed(names)) or "<module>"
+
+    makers: set[str] = set()
+    resolving: set[str] = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+            continue
+        receiver = node.func.value
+        receiver_name = receiver.attr if isinstance(receiver, ast.Attribute) else receiver.id if isinstance(receiver, ast.Name) else ""
+        if (
+            node.func.attr in _WORK_ITEM_MAKERS
+            and receiver_name.endswith("work_items")
+            and any(keyword.arg in _CURSOR_KEYWORDS for keyword in node.keywords)
+        ):
+            makers.add(owner(node))
+        if node.func.attr in _CURSOR_RESOLVERS:
+            resolving.add(owner(node))
+    return makers, makers & resolving
+
+
+def _tree_cursor_sites() -> tuple[set[tuple[str, str]], set[tuple[str, str]]]:
+    makers: set[tuple[str, str]] = set()
+    resolving: set[tuple[str, str]] = set()
+    for source in iter_gate_sources(_ROOT / "engine"):
+        module = source.path.relative_to(_ROOT).as_posix()
+        made, resolved = _cursor_sites(source.tree)
+        makers.update((module, function) for function in made)
+        resolving.update((module, function) for function in resolved)
+    return makers, resolving
+
+
+def test_every_continuation_cursor_comes_from_a_resolver() -> None:
+    makers, resolving = _tree_cursor_sites()
+    assert resolving, "the check found no resolver call at all; it no longer reads the tree"
+    unresolved = sorted(makers - resolving - set(_CURSOR_EXCEPTIONS))
+    assert not unresolved, f"Resolve the barrier cursor with one of {sorted(_CURSOR_RESOLVERS)}: {unresolved}"
+
+
+def test_every_cursor_exception_still_matches_a_site() -> None:
+    makers, resolving = _tree_cursor_sites()
+    stale = sorted(set(_CURSOR_EXCEPTIONS) - (makers - resolving))
+    assert not stale, f"Remove cursor exceptions that no longer match any code: {stale}"
+
+
+def test_cursor_check_detects_a_cursor_made_without_a_resolver() -> None:
+    made_without = ast.parse(
+        "class P:\n    def added(self, token, name):\n"
+        "        return self._work_items.create(token=token, current_node_id=None, coalesce_name=name)\n"
+    )
+    made_with = ast.parse(
+        "class P:\n    def added(self, token):\n        c, u, k = self._released_collector_cursor(token)\n"
+        "        return self._work_items.create(token=token, current_node_id=None, coalesce_name=c, row_union_name=u, collector_name=k)\n"
+    )
+    no_cursor = ast.parse(
+        "class P:\n    def added(self, token):\n        return self._work_items.create(token=token, current_node_id=None)\n"
+    )
+
+    assert _cursor_sites(made_without) == ({"P.added"}, set())
+    assert _cursor_sites(made_with) == ({"P.added"}, {"P.added"})
+    assert _cursor_sites(no_cursor) == (set(), set())
