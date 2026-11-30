@@ -304,7 +304,7 @@ def test_timeout_fired_merge_reaches_the_coalesce_sink(tmp_path: Path, monkeypat
     with env["db"].connection() as conn:
         statuses = sorted(conn.execute(select(token_work_items_table.c.status)).scalars().all())
     assert "blocked" in statuses
-    assert {"ready", "leased"} & set(statuses)
+    assert {"ready", "failed"} & set(statuses)
     assert _rows(env["merged_path"]) == []
 
     # The downtime outlasts the coalesce's timeout: a restored hold's age is
