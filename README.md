@@ -92,7 +92,7 @@ describe what is exported and how to configure it.
 ## What changed in 0.8.20
 
 0.8.20 removes the per-row input cost estimate on LLM nodes and fixes web
-run recovery and coalesce paths. The `/validate` response no
+run recovery, cancellation and coalesce paths. The `/validate` response no
 longer carries `known_costs`. See the [release notes](CHANGELOG.md) for the
 specific behaviour and upgrade actions.
 

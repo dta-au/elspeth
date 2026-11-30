@@ -14,8 +14,10 @@ The Web Composer's per-row input cost estimate on LLM nodes, added in
 0.8.19, is removed, and the `/validate` response no longer carries
 `known_costs`. Validating a pipeline with inline LLM prompts is served from
 the validation cache again, and the first validate in a process no longer
-loads tokenizer files. Web server recovery honours a user's cancel, and a
-merge fired by a lost branch reaches its sink. The session epoch stays at 79
+loads tokenizer files. Web server recovery honours a user's cancel, a stop
+ends a run `interrupted` only when it kept the run from recorded work, a
+stopped resume writes the rows it had already decided, and a merge fired by a
+lost branch reaches its sink. The session epoch stays at 79
 and the Landscape epoch at 51, so 0.8.19 session and Landscape stores open
 unchanged. Resuming a run across a release is not supported, so finish or
 abandon interrupted runs before upgrading; see the upgrade notes. The dated
@@ -39,6 +41,10 @@ entry does not establish qualification, a published tag or an image.
 - **`tiktoken` is no longer a direct requirement.** The `llm`, `webui` and
   `all` extras no longer declare it. It stays installed as a LiteLLM
   dependency, and no locked version changes.
+- **A resume refuses a run whose recorded group losses contradict its group
+  records.** If a recorded loss names a group that has no group record, or a
+  group carries more losses than members, the resume fails the run with
+  `AuditIntegrityError` instead of continuing.
 
 ### Removed
 
@@ -66,26 +72,21 @@ entry does not establish qualification, a published tag or an image.
   run when the merge is fired by the loss of its last branch: the merged row
   reaches the sink, as it does when an arriving branch fires the merge. Such
   a run could not be resumed either.
-
-[PENDING - cancellation and resume fixes: replace with these lines when they
-land (draft wording, from the change's own notes):
-- **Upgrade note: a resume refuses a run whose recorded group losses
-  contradict its group records.** If a recorded loss names a group that has
-  no group record, or a group carries more losses than members, the resume
-  fails the run with `AuditIntegrityError`.
 - A stop ends a run `interrupted` only when the run recorded work the stop
   kept it from doing. A stop that comes after all work is done ends the run
   with the status its work produced. A run whose interrupted status cannot
-  be established fails (resumable); it does not end `completed`.
+  be established ends `failed` and can be resumed; it never ends
+  `completed`.
 - A resume that is stopped after its preflights writes the rows that were
   already decided and waiting for a sink before the stop, and starts no
-  further work. Each such row is written exactly once across the resumes. A
-  stop that is already set when the resume starts still writes nothing.
+  further work. The next resume writes everything else, and each row is
+  written exactly once across the resumes. A stop that is already set when
+  the resume starts writes nothing.
 - A group loss that the run applied in memory is recorded as adopted in the
   same commit as the work that caused it, and a resume reads it from the
   record instead of replaying it. No column or name changes.
 - `rows_coalesced` includes merges fired by a timeout or end of input at a
-  terminal coalesce.]
+  terminal coalesce.
 
 ### Known issues
 
