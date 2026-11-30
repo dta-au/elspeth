@@ -132,9 +132,9 @@ def _stop_at_the_first_claim(monkeypatch: pytest.MonkeyPatch, event: threading.E
 
 
 def _undecided_claims(env: dict[str, Any]) -> list[str]:
-    """Tokens whose work item was handed back (FAILED) with no recorded outcome."""
+    """Tokens whose work item was handed back (FAILED) and that have no completed outcome."""
     with env["db"].connection() as conn:
-        decided = select(token_outcomes_table.c.token_id)
+        decided = select(token_outcomes_table.c.token_id).where(token_outcomes_table.c.completed == 1)
         return [
             str(token_id)
             for (token_id,) in conn.execute(
