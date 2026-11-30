@@ -943,6 +943,7 @@ class SourceIterationDriver:
                                 # The source is not advanced again; its unread
                                 # rows are work the stop prevented.
                                 interrupted_by_shutdown = True
+                                processor.work_prevented.record()
                                 break
                             continue
 
