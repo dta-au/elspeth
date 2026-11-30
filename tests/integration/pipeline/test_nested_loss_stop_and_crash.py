@@ -1,0 +1,403 @@
+"""A group's failure that settles a member of an enclosing group, under a stop and under a fault.
+
+An inner group that fails loses its enclosing group's member. The enclosing
+closer is told of that loss in memory at the moment the inner group fails, and
+the loss is committed as already applied. Two things follow and are measured
+here at every point the engine reads the stop signal:
+
+- a stop that finds nothing left to do must not end the run interrupted;
+- a process that dies after that commit holds nothing in memory, so a resume
+  with freshly built objects must rebuild the enclosing group from the durable
+  record alone and end exactly as an uninterrupted run does.
+
+The fault is an exception raised from the stop-signal read, and the resume uses
+a newly opened database, a rebuilt graph and new plugin instances in the same
+test process. It is not a killed operating-system process.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from collections import Counter
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+from sqlalchemy import select
+
+from elspeth.config_loading import load_settings_from_yaml_string
+from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
+from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose, SinkEffectInputKind
+from elspeth.core.checkpoint import CheckpointManager
+from elspeth.core.config import CheckpointSettings
+from elspeth.core.dag import ExecutionGraph
+from elspeth.core.landscape import LandscapeDB
+from elspeth.core.landscape.schema import group_losses_table
+from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.engine.orchestrator import Orchestrator
+from elspeth.engine.orchestrator.preflight import (
+    assemble_and_validate_pipeline_config,
+    execution_sink_bindings_for_runtime,
+    execution_sinks_for_runtime,
+    sink_effect_modes_from_runtime_bindings,
+    validate_pipeline_sink_effect_capabilities,
+)
+from elspeth.plugins.infrastructure.runtime_factory import instantiate_plugins_from_config
+from elspeth.plugins.transforms.value_transform import ValueTransform
+from tests.fixtures.passthrough_batch_plugins import passthrough_batch_plugins
+from tests.integration.pipeline.test_stop_probe_sweep import (
+    Loses,
+    _lose,
+    _resume,
+    _run,
+    _signature,
+    _status,
+    _undecided_tokens,
+    _writes,
+    sweep_stops,
+    tally,
+)
+
+_HEAD = """
+sources:
+  docs:
+    plugin: json
+    on_success: buffered
+    options:
+      path: {input_path}
+      format: jsonl
+      on_validation_failure: discard
+      schema: {{mode: observed}}
+concurrency:
+  max_workers: 1
+sinks:
+  out:
+    plugin: json
+    on_write_failure: discard
+    options:
+      path: {out_path}
+      format: jsonl
+      schema: {{mode: observed}}
+aggregations:
+  - name: eof_buffer
+    plugin: test_passthrough_identity_batch
+    input: buffered
+    on_success: fork_input
+    on_error: discard
+    trigger: {{count: 100}}
+    output_mode: passthrough
+    options:
+      schema: {{mode: observed}}
+gates:
+  - name: outer_fork
+    input: fork_input
+    condition: "True"
+    routes: {{"true": fork, "false": discard}}
+    fork_to: [outer_a, outer_b]
+"""
+
+
+def _mark(name: str, source: str, target: str, value: str) -> str:
+    return f"""
+  - name: {name}
+    plugin: value_transform
+    input: {source}
+    on_success: {target}
+    on_error: discard
+    options:
+      schema: {{{{mode: observed}}}}
+      operations: [{{{{target: {name}, expression: "'{value}'"}}}}]"""
+
+
+_SLOW_BRANCH = _mark("tail_b", "outer_b", "b_1", "b") + _mark("tail_b2", "b_1", "b_out", "b2")
+
+_INNER_FORK = """
+  - name: inner_fork
+    input: outer_a
+    condition: "True"
+    routes: {{"true": fork, "false": discard}}
+    fork_to: [inner_a1, inner_a2]
+transforms:"""
+
+_INNER_COALESCE = """
+coalesce:
+  - name: merge_inner
+    branches: {{inner_a1: in_a1, inner_a2: in_a2}}
+    policy: require_all
+    merge: nested"""
+
+_INNER_SCOPE = """
+transforms:
+  - name: explode
+    plugin: json_explode
+    input: outer_a
+    on_success: page_in
+    on_error: discard
+    options:
+      array_field: items
+      output_field: item
+      schema: {{mode: observed}}
+  - name: lift
+    plugin: value_transform
+    input: page_in
+    on_success: pages
+    on_error: discard
+    options:
+      schema: {{mode: observed}}
+      operations:
+        - target: n
+          expression: "row['item'] * 10\""""
+
+_SCOPE_CLOSER = """
+collectors:
+  - name: stitch
+    plugin: batch_stats
+    input: pages
+    on_success: stitched
+    options:
+      value_field: n
+      schema: {{mode: observed}}
+scopes:
+  - name: document_pages
+    opener: explode
+    closer: stitch
+    policy: require_all"""
+
+_OUTER_COALESCE = """
+  - name: merge_outer
+    branches: {{outer_a: INNER, outer_b: b_out}}
+    policy: require_all
+    merge: nested
+    on_success: out
+"""
+
+_OUTER_ROW_UNION = """
+row_unions:
+  - name: union_ab
+    branches: {{outer_a: stitched, outer_b: b_out}}
+    on_success: union_release
+"""
+
+
+def _loses_item(lost: int) -> Loses:
+    return lambda transform, row: transform._operations[0].expression == "row['item'] * 10" and row["item"] == lost
+
+
+_FORK_DOCS = [{"id": 1, "value": 10}]
+_SCOPE_DOCS = [{"id": 1, "items": [1, 2]}]
+
+# name -> (settings, source rows, the transform call that fails)
+_SHAPES: dict[str, tuple[str, list[dict[str, Any]], Loses]] = {
+    # a failed inner coalesce loses a member of an enclosing coalesce
+    "coalesce-in-coalesce": (
+        _HEAD.rstrip("\n")
+        + _INNER_FORK
+        + _mark("mark_a1", "inner_a1", "in_a1", "a1")
+        + _mark("mark_a2", "inner_a2", "in_a2", "a2")
+        + _SLOW_BRANCH
+        + _INNER_COALESCE
+        + _OUTER_COALESCE.replace("INNER", "merge_inner"),
+        _FORK_DOCS,
+        _writes("a2"),
+    ),
+    # a failed collector group loses a member of an enclosing coalesce
+    "collector-in-coalesce": (
+        _HEAD.rstrip("\n") + _INNER_SCOPE + _SLOW_BRANCH + _SCOPE_CLOSER + "\ncoalesce:" + _OUTER_COALESCE.replace("INNER", "stitched"),
+        _SCOPE_DOCS,
+        _loses_item(2),
+    ),
+    # a failed collector group loses a member of an enclosing row union
+    "collector-in-row-union": (
+        _HEAD.rstrip("\n")
+        + _INNER_SCOPE
+        + _SLOW_BRANCH
+        + _mark("finalize", "union_release", "out", "done")
+        + _SCOPE_CLOSER
+        + _OUTER_ROW_UNION,
+        _SCOPE_DOCS,
+        _loses_item(2),
+    ),
+}
+
+
+def _build(root: Path, shape: str, *, purpose: SinkEffectExecutionPurpose = SinkEffectExecutionPurpose.FRESH) -> dict[str, Any]:
+    """Build the pipeline through the production path, with every object new."""
+    settings_yaml, docs, _loses = _SHAPES[shape]
+    root.mkdir(parents=True, exist_ok=True)
+    input_path = root / "docs.jsonl"
+    if purpose is SinkEffectExecutionPurpose.FRESH:
+        input_path.write_text("\n".join(json.dumps(doc) for doc in docs) + "\n")
+    settings = load_settings_from_yaml_string(settings_yaml.format(input_path=input_path, out_path=root / "out.jsonl"))
+    with passthrough_batch_plugins():
+        bundle = instantiate_plugins_from_config(settings, preflight_mode=True, sink_effect_purpose=purpose)
+    sinks = execution_sinks_for_runtime(settings, bundle.sinks)
+    if purpose is SinkEffectExecutionPurpose.RESUME:
+        for sink in sinks.values():
+            sink.configure_for_resume()
+    modes = sink_effect_modes_from_runtime_bindings(
+        sinks,
+        execution_sink_bindings_for_runtime(settings, bundle.sink_effect_bindings),
+        purpose=purpose,
+        configured_options={name: settings.sinks[name].options for name in sinks},
+    )
+    admission = validate_pipeline_sink_effect_capabilities(
+        sinks, configured_modes=modes, required_input_kind=SinkEffectInputKind.PIPELINE_MEMBERS
+    )
+    graph = ExecutionGraph.from_plugin_instances(
+        sources=bundle.sources,
+        source_settings_map=bundle.source_settings_map,
+        transforms=bundle.transforms,
+        sinks=sinks,
+        aggregations=bundle.aggregations,
+        gates=list(settings.gates),
+        coalesce_settings=list(settings.coalesce) if settings.coalesce else None,
+        row_union_settings=list(settings.row_unions) if settings.row_unions else None,
+        collectors=bundle.collectors,
+        scope_settings=list(settings.scopes) if settings.scopes else None,
+        max_bound_region_depth=settings.max_bound_region_depth,
+    )
+    graph.validate()
+    graph.validate_edge_compatibility()
+    config = assemble_and_validate_pipeline_config(
+        sources=bundle.sources,
+        transforms=bundle.transforms,
+        sinks=bundle.sinks,
+        aggregations=bundle.aggregations,
+        settings=settings,
+        graph=graph,
+        sink_effect_modes=modes,
+        sink_effect_admission=admission,
+    )
+    db = LandscapeDB(f"sqlite:///{root / 'audit.db'}")
+    checkpoints = CheckpointManager(db)
+    return {
+        "db": db,
+        "config": config,
+        "graph": graph,
+        "settings": settings,
+        "checkpoints": checkpoints,
+        "orchestrator": Orchestrator(
+            db,
+            checkpoint_manager=checkpoints,
+            checkpoint_config=RuntimeCheckpointConfig.from_settings(CheckpointSettings(enabled=True, frequency="every_row")),
+        ),
+        "payload_store": FilesystemPayloadStore(root / "payloads"),
+    }
+
+
+def _builder(shape: str) -> Callable[[Path], dict[str, Any]]:
+    return lambda root: _build(root, shape)
+
+
+def _escalated_losses(env: dict[str, Any]) -> list[int | None]:
+    """The adoption epoch of every loss that an inner group's failure recorded against an enclosing member."""
+    with env["db"].connection() as conn:
+        return [
+            epoch
+            for (epoch,) in conn.execute(
+                select(group_losses_table.c.adopted_epoch).where(group_losses_table.c.reason == "group_failed")
+            ).all()
+        ]
+
+
+@pytest.mark.parametrize("shape", sorted(_SHAPES))
+def test_a_stop_that_leaves_nothing_to_do_is_not_interrupted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_property: Callable[[str, object], None], shape: str
+) -> None:
+    result = sweep_stops(tmp_path, monkeypatch, _builder(shape), _SHAPES[shape][2])
+
+    print(tally(shape, result))
+    record_property("tally", tally(shape, result))
+    # The inner group failed and that failure was recorded against the enclosing member.
+    assert "group_failed" in result.control_loss_reasons
+    assert result.nothing_left == []
+    assert result.silent == []
+    assert result.refused_unsettled == []
+    assert result.classes["resumed-equal"] > 0
+
+
+class _ProcessFault(RuntimeError):
+    """Stands in for the process dying at a point where the engine reads the stop signal."""
+
+
+class _FaultAtRead(threading.Event):
+    """A stop signal that is never set and raises at its n-th read; with no n it only counts."""
+
+    def __init__(self, fault_at: int | None = None) -> None:
+        super().__init__()
+        self.reads = 0
+        self._fault_at = fault_at
+
+    def is_set(self) -> bool:
+        self.reads += 1
+        if self.reads == self._fault_at:
+            raise _ProcessFault(f"fault at stop-signal read {self.reads}")
+        return super().is_set()
+
+
+@pytest.mark.parametrize("shape", sorted(_SHAPES))
+def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_property: Callable[[str, object], None], shape: str
+) -> None:
+    monkeypatch.setattr(ValueTransform, "process", _lose(_SHAPES[shape][2], ValueTransform.process))
+    control_root = tmp_path / "control"
+    control_env = _build(control_root, shape)
+    counting = _FaultAtRead()
+    _run(control_env, counting)
+    reads = counting.reads
+    control = _signature(control_env, control_root)
+    assert all(epoch is not None for epoch in _escalated_losses(control_env))
+    assert _escalated_losses(control_env)
+
+    classes: Counter[str] = Counter()
+    different: list[tuple[int, str]] = []
+    # Faults that left the enclosing loss committed as applied with rows still undecided:
+    # the state a resume can only rebuild from the durable record.
+    applied_with_work_left = 0
+    for fault_at in range(1, reads + 1):
+        root = tmp_path / f"fault-{fault_at}"
+        env = _build(root, shape)
+        raised = "none"
+        try:
+            _run(env, _FaultAtRead(fault_at))
+        except Exception as exc:
+            raised = type(exc).__name__
+        first_status = _status(env)
+        escalated = _escalated_losses(env)
+        if escalated and all(epoch is not None for epoch in escalated) and _undecided_tokens(env):
+            applied_with_work_left += 1
+        env["db"].close()
+        if first_status not in {"failed", "interrupted"}:
+            fresh = _build(root, shape, purpose=SinkEffectExecutionPurpose.RESUME)
+            seen = _signature(fresh, root)
+            classes["not-cut"] += 1
+            if seen != control:
+                different.append((fault_at, f"status {first_status} after {raised}; saw {seen}; control {control}"))
+            fresh["db"].close()
+            continue
+        fresh = _build(root, shape, purpose=SinkEffectExecutionPurpose.RESUME)
+        try:
+            if not _resume(fresh):
+                classes["source-unread"] += 1
+                continue
+            seen = _signature(fresh, root)
+        except Exception as exc:
+            classes["resume-raised"] += 1
+            different.append((fault_at, f"{first_status} after {raised}; the resume raised {type(exc).__name__}: {exc}"))
+            continue
+        finally:
+            fresh["db"].close()
+        classes["resumed-equal" if seen == control else "resumed-different"] += 1
+        if seen != control:
+            different.append((fault_at, f"{first_status} after {raised}; saw {seen}; control {control}"))
+
+    summary = (
+        f"fault sweep [{shape}]: reads={reads} classes={dict(sorted(classes.items()))} applied_with_work_left={applied_with_work_left}"
+    )
+    print(summary)
+    record_property("tally", summary)
+    assert different == []
+    assert classes["resumed-equal"] > 0
+    assert applied_with_work_left > 0
