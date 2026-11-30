@@ -89,8 +89,6 @@ from elspeth.web.execution.schemas import (
     CompletedData,
     ExecuteRequest,
     FailedData,
-    KnownCostsReport,
-    KnownCostsUnavailableReason,
     RunDiagnosticsEvaluationResponse,
     RunDiagnosticsResponse,
     RunDiagnosticsWorkingView,
@@ -101,7 +99,7 @@ from elspeth.web.execution.schemas import (
     RunOutputsResponse,
     RunResultsResponse,
     RunStatusResponse,
-    SessionValidationResponse,
+    ValidationResult,
     WebSocketTicketResponse,
     revalidated_with_discard_summary,
 )
@@ -915,7 +913,7 @@ def create_execution_router() -> APIRouter:
 
     @router.post(
         "/api/sessions/{session_id}/validate",
-        response_model=SessionValidationResponse,
+        response_model=ValidationResult,
     )
     async def validate_session_pipeline(
         session_id: UUID,
@@ -924,7 +922,7 @@ def create_execution_router() -> APIRouter:
         state_id: UUID | None = None,
         service: ExecutionService = Depends(_get_execution_service),  # noqa: B008
         session_service: SessionServiceProtocol = Depends(_get_session_service),  # noqa: B008
-    ) -> SessionValidationResponse:
+    ) -> ValidationResult:
         """Dry-run validation using real engine code paths.
 
         Before delegating, both arms run the backend surfacer in repair mode
@@ -959,21 +957,19 @@ def create_execution_router() -> APIRouter:
                         session_operation_context=lease.context,
                     )
                 if current_record is None:
-                    result = await service.validate(
+                    return await service.validate(
                         session_id,
                         session_operation_context=lease.context,
                         user_id=user.user_id,
                     )
-                    report = KnownCostsReport.unavailable(KnownCostsUnavailableReason.BEFORE_PLUGIN_INSTANTIATION)
                 else:
-                    result, report = await service.validate_state_with_known_costs(
+                    return await service.validate_state(
                         state_from_record(current_record),
                         session_operation_context=lease.context,
                         user_id=user.user_id,
                         session_id=session_id,
                         completion_gates=parse_completion_gates(current_record.composer_meta),
                     )
-                return SessionValidationResponse.model_validate({**result.model_dump(), "known_costs": report})
             try:
                 state_record = await session_service.get_state(state_id)
             except ValueError as exc:
@@ -991,14 +987,13 @@ def create_execution_router() -> APIRouter:
                 only_missing_evidence=True,
                 session_operation_context=lease.context,
             )
-            result, report = await service.validate_state_with_known_costs(
+            return await service.validate_state(
                 composition_state,
                 session_operation_context=lease.context,
                 user_id=user.user_id,
                 session_id=session_id,
                 completion_gates=parse_completion_gates(state_record.composer_meta),
             )
-            return SessionValidationResponse.model_validate({**result.model_dump(), "known_costs": report})
         finally:
             await lease.close()
 
