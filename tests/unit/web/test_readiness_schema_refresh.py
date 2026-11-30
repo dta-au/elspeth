@@ -32,6 +32,7 @@ from elspeth.web.schema_probe import (
     probe_landscape_schema,
     probe_session_schema,
 )
+from tests.helpers.readiness_deadlines import raise_readiness_deadlines
 
 
 class _ProbeSpy:
@@ -89,25 +90,12 @@ def _get_ready(client: TestClient, app: FastAPI) -> Any:
     return client.get("/api/ready")
 
 
-def _raise_ready_path_deadlines(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Move every fixed deadline between GET /api/ready and a schema reflection out of play.
-
-    Outermost first, keeping their nesting: the route's own compute timeout,
-    the whole-report timeout, then the per-probe deadline. A CPU-starved
-    runner can take a first reflection past any one of them, and each turns
-    the response into a 503, which makes a reflection count a timing result.
-    The deadlines themselves are covered in test_readiness.py and test_app.py.
-    """
-    monkeypatch.setattr(web_app, "_READINESS_ROUTE_COMPUTE_TIMEOUT_SECONDS", 180.0)
-    monkeypatch.setattr(readiness, "READINESS_REQUEST_TIMEOUT_SECONDS", 120.0)
-    monkeypatch.setattr(readiness, "PROBE_DEADLINE_SECONDS", 60.0)
-
-
 class TestRouteReusesShapeVerdict:
     @pytest.fixture(autouse=True)
     def _deadlines_out_of_play(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        # These tests count schema reflections through the real route.
-        _raise_ready_path_deadlines(monkeypatch)
+        # These tests count schema reflections through the real route; a slow
+        # first reflection must not turn a count into a timing result.
+        raise_readiness_deadlines(monkeypatch)
 
     def test_slow_first_reflection_still_counts_as_ready(
         self, tmp_path: Path, spies: dict[str, _ProbeSpy], monkeypatch: pytest.MonkeyPatch
@@ -118,7 +106,7 @@ class TestRouteReusesShapeVerdict:
         monkeypatch.setattr(web_app, "_READINESS_ROUTE_COMPUTE_TIMEOUT_SECONDS", 0.2)
         monkeypatch.setattr(readiness, "READINESS_REQUEST_TIMEOUT_SECONDS", 0.2)
         monkeypatch.setattr(readiness, "PROBE_DEADLINE_SECONDS", 0.2)
-        _raise_ready_path_deadlines(monkeypatch)
+        raise_readiness_deadlines(monkeypatch)
         app = create_app(_settings(tmp_path))
         client = TestClient(app)
         # The slow work itself: the first session reflection outlasts every

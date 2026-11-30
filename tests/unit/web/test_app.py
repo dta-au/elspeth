@@ -90,6 +90,7 @@ from elspeth.web.sso_wiring import SsoWiring
 from tests.fixtures.identities import ensure_test_identity
 from tests.fixtures.landscape import expire_leader_seat
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
+from tests.helpers.readiness_deadlines import raise_readiness_deadlines
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 
 
@@ -704,7 +705,9 @@ class TestHealthEndpoint:
 
 
 class TestReadinessEndpoint:
-    def test_open_local_governance_returns_named_http_503(self, tmp_path: Path) -> None:
+    def test_open_local_governance_returns_named_http_503(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Real probes run; a timeout would replace the auth detail asserted below.
+        raise_readiness_deadlines(monkeypatch)
         app = create_app(_settings(tmp_path, workflow_governance="on", compartment_id="compartment-a"))
 
         response = TestClient(app).get("/api/ready")
@@ -807,6 +810,8 @@ class TestReadinessEndpoint:
 
     @pytest.mark.asyncio
     async def test_cancelled_leading_request_keeps_one_shared_batch_for_follower(self, tmp_path, monkeypatch) -> None:
+        # The follower's own route deadline is not under test here.
+        raise_readiness_deadlines(monkeypatch)
         app = create_app(_settings(tmp_path))
         started = asyncio.Event()
         release = asyncio.Event()
