@@ -9,7 +9,9 @@ outer fork that has no closer of its own.
 The out-of-claim fire is driven the way a deployment meets it: a stop request
 lands after one branch has arrived at the coalesce, the other branch's claim is
 handed back, and the run is resumed after the coalesce's timeout has passed.
-The resume's timeout sweep then merges the branch that did arrive.
+The resume's timeout sweep then merges the branch that did arrive. An
+end-of-input buffer ahead of the fork lets the source finish first, which a
+resume requires.
 """
 
 from __future__ import annotations
@@ -47,6 +49,7 @@ from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.infrastructure.runtime_factory import instantiate_plugins_from_config
 from elspeth.plugins.transforms.llm.model_catalog import read_openrouter_catalog_snapshot_id
 from elspeth.plugins.transforms.value_transform import ValueTransform
+from tests.fixtures.passthrough_batch_plugins import passthrough_batch_plugins
 
 _TIMEOUT_SECONDS = 30
 
@@ -54,7 +57,7 @@ _HEAD = """
 sources:
   docs:
     plugin: json
-    on_success: SOURCE_TARGET
+    on_success: buffered
     options:
       path: {input_path}
       format: jsonl
@@ -62,6 +65,16 @@ sources:
       schema: {{mode: observed}}
 concurrency:
   max_workers: 1
+aggregations:
+  - name: eof_buffer
+    plugin: test_passthrough_identity_batch
+    input: buffered
+    on_success: SOURCE_TARGET
+    on_error: discard
+    trigger: {{count: 100}}
+    output_mode: passthrough
+    options:
+      schema: {{mode: observed}}
 sinks:
   out:
     plugin: json
@@ -90,7 +103,7 @@ transforms:
     plugin: value_transform
     input: inner_a1
     on_success: in_a1
-    on_error: discard
+    on_error: out
     options:
       schema: {{mode: observed}}
       operations: [{{target: marker, expression: "'a1'"}}]
@@ -153,7 +166,8 @@ def _build(tmp_path: Path, shape: str, clock: MockClock) -> dict[str, Any]:
     out_path = tmp_path / "out.jsonl"
     merged_path = tmp_path / "merged.jsonl"
     settings = load_settings_from_yaml_string(_SHAPES[shape].format(input_path=input_path, out_path=out_path, merged_path=merged_path))
-    bundle = instantiate_plugins_from_config(settings, preflight_mode=True, sink_effect_purpose=SinkEffectExecutionPurpose.FRESH)
+    with passthrough_batch_plugins():
+        bundle = instantiate_plugins_from_config(settings, preflight_mode=True, sink_effect_purpose=SinkEffectExecutionPurpose.FRESH)
     sinks = execution_sinks_for_runtime(settings, bundle.sinks)
     modes = sink_effect_modes_from_runtime_bindings(
         sinks,
