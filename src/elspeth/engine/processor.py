@@ -3518,10 +3518,12 @@ class RowProcessor:
         caller that asked for no in-memory notification never reach this, so
         their losses stay for the intake replay.
 
-        The row is written inside a transaction that first checks this
-        worker's membership, and every change of leader evicts the previous
-        leader in its own transaction, so a deposed leader cannot commit an
-        adopted row after its successor has read the ledger.
+        Inside a claim the row is written in a transaction that first checks
+        this worker's membership, and every change of leader evicts the
+        previous leader in its own transaction. Outside a claim it is written
+        in a transaction that first checks this worker still leads. Either
+        way a deposed leader cannot commit an adopted row after its successor
+        has read the ledger.
         """
         for index, staged in enumerate(self._pending_group_losses):
             if (staged.group_id, staged.member_key) == (frame.group_id, frame.member_key):
