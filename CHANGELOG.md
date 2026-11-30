@@ -41,10 +41,13 @@ entry does not establish qualification, a published tag or an image.
 - **`tiktoken` is no longer a direct requirement.** The `llm`, `webui` and
   `all` extras no longer declare it. It stays installed as a LiteLLM
   dependency, and no locked version changes.
-- **A resume refuses a run whose recorded group losses contradict its group
-  records.** If a recorded loss names a group that has no group record, or a
-  group carries more losses than members, the resume fails the run with
-  `AuditIntegrityError` instead of continuing.
+- **A run fails with `AuditIntegrityError` when the recorded losses of an
+  aggregation group that has no verdict yet contradict the group's record.**
+  This applies to losses recorded at an aggregation (collector) group: when
+  such a loss names a group that has no group record, or the group has more
+  lost members than members. It is checked when a resume decides what work is
+  left and restores its aggregation groups, and when a stop decides whether a
+  run still owes work.
 
 ### Removed
 
@@ -75,7 +78,7 @@ entry does not establish qualification, a published tag or an image.
 - A stop ends a run `interrupted` only when the run recorded work the stop
   kept it from doing. A stop that comes after all work is done ends the run
   with the status its work produced. A run whose interrupted status cannot
-  be established ends `failed` and can be resumed; it never ends
+  be established ends `failed`, a status a resume accepts; it never ends
   `completed`.
 - A resume that is stopped after its preflights writes the rows that were
   already decided and waiting for a sink before the stop, and starts no
