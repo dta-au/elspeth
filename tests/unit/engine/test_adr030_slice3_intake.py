@@ -478,13 +478,17 @@ class TestGroupLossHandOff:
             run_id="test-run", worker_id=mint_worker_id("test-run"), window_seconds=60.0, entry_point="resume"
         )
 
-    def _claim_that_lost_a_branch(self) -> tuple[Any, Any, Any, Any, Any]:
-        """A leader's claim whose branch was lost, its enclosing coalesce told, the loss staged as applied."""
+    def _claim_that_lost_a_branch(self, made: tuple[Any, Any] | None = None) -> tuple[Any, Any, Any, Any, Any]:
+        """A leader's claim whose branch was lost, its enclosing coalesce told, the loss staged as applied.
+
+        ``made`` is a (database, factory) pair holding run "test-run" led by the test leader; an
+        in-memory one is built when it is not given.
+        """
         from tests.unit.engine.test_processor import _persist_token_for_scheduler
 
         coalesce = Mock(spec=CoalesceExecutor)
         coalesce.notify_branch_lost.return_value = None
-        db, factory = _make_factory()
+        db, factory = made if made is not None else _make_factory()
         processor = self._forked_processor(factory, coalesce)
         losing_token = TokenInfo(
             row_id="row-1",
@@ -515,7 +519,10 @@ class TestGroupLossHandOff:
     def test_a_deposed_leader_commits_no_loss_with_its_claim(self, deposed: bool) -> None:
         """A loss staged as applied rides the claim's disposition. Once another worker holds the
         seat, the old leader's disposition is refused and no loss row is written."""
-        db, factory, processor, item, losses = self._claim_that_lost_a_branch()
+        self.check_no_loss_with_the_claim(deposed)
+
+    def check_no_loss_with_the_claim(self, deposed: bool, made: tuple[Any, Any] | None = None) -> None:
+        db, factory, processor, item, losses = self._claim_that_lost_a_branch(made)
         member_token = processor._require_member_token()
 
         def dispose() -> None:
@@ -541,7 +548,10 @@ class TestGroupLossHandOff:
     def test_a_deposed_leader_commits_no_loss_outside_a_claim(self, deposed: bool) -> None:
         """A loss staged as applied by a walk outside any claim rides the leader's own barrier
         completion. Once another worker leads, that completion is refused and no loss row is written."""
-        db, factory, processor, _item, losses = self._claim_that_lost_a_branch()
+        self.check_no_loss_outside_a_claim(deposed)
+
+    def check_no_loss_outside_a_claim(self, deposed: bool, made: tuple[Any, Any] | None = None) -> None:
+        db, factory, processor, _item, losses = self._claim_that_lost_a_branch(made)
         held_token = TokenInfo(
             row_id="row-1",
             token_id="tok-held",
