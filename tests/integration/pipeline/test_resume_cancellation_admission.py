@@ -132,10 +132,32 @@ transforms:
           expression: "row['id'] * 10"
 """
 
+_GATE_THEN_ROW_TRANSFORM = """
+gates:
+  - name: keep
+    input: buffered
+    condition: "row['id'] > 0"
+    routes: {{"true": kept, "false": discard}}
+transforms:
+  - name: lift
+    plugin: value_transform
+    input: kept
+    on_success: out
+    on_error: discard
+    options:
+      schema: {{mode: observed}}
+      operations:
+        - target: n
+          expression: "row['id'] * 10"
+"""
 
-def test_source_row_emitted_as_shutdown_arrives_is_left_undecided_not_failed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A row already emitted when the stop arrives is not attempted, and not recorded as a failed attempt."""
-    env = build_pipeline(tmp_path, _ROW_TRANSFORM, [{"id": i} for i in (1, 2, 3)])
+
+@pytest.mark.parametrize("body", [_ROW_TRANSFORM, _GATE_THEN_ROW_TRANSFORM], ids=["transform-first", "gate-first"])
+def test_source_row_emitted_as_shutdown_arrives_is_left_undecided_not_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, body: str
+) -> None:
+    """A row already emitted when the stop arrives runs nothing, and is not recorded as a failed attempt."""
+    env = build_pipeline(tmp_path, body, [{"id": i} for i in (1, 2, 3)])
     event = threading.Event()
     original_row = RowProcessor.process_row
     original_process = ValueTransform.process
@@ -172,6 +194,8 @@ def test_source_row_emitted_as_shutdown_arrives_is_left_undecided_not_failed(tmp
             conn.execute(select(node_states_table.c.state_id).where(node_states_table.c.error_json.like("%shutdown_requested%"))).all()
             == []
         )
+        # Only the first row was evaluated by any node, the gate included.
+        assert len(conn.execute(select(node_states_table.c.token_id).distinct()).all()) == 1
         undecided = conn.execute(
             select(token_work_items_table.c.status, token_work_items_table.c.row_payload_json).where(
                 token_work_items_table.c.status != TokenWorkStatus.TERMINAL.value
