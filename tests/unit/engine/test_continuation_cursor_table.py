@@ -13,9 +13,11 @@ import pytest
 
 from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.identity import LineageFrame
-from elspeth.contracts.types import CoalesceName, CollectorName, RowUnionName
+from elspeth.contracts.types import BranchName, CoalesceName, CollectorName, NodeID, RowUnionName
+from elspeth.core.dag.group_bindings import CloserKind, GroupBinding, GroupBindingRegistry
+from elspeth.engine.processor import RowProcessor
 from elspeth.testing import make_token_info
-from tests.unit.engine.test_processor_collector_wiring import TestReleaseCursorDerivation
+from tests.unit.engine.test_processor import _make_factory, _make_processor
 
 _MERGE = CoalesceName("merge")
 _UNION = RowUnionName("union")
@@ -51,8 +53,35 @@ _SHAPES: dict[str, tuple[tuple[LineageFrame, ...], tuple[CoalesceName | None, Ro
 }
 
 
-def _processor():
-    return TestReleaseCursorDerivation()._processor()
+def _processor() -> RowProcessor:
+    """Collector "inner_stitch" releases into a later node; the frames above are what its tokens carry."""
+    _db, factory = _make_factory()
+    registry = GroupBindingRegistry(
+        bindings=(
+            GroupBinding(
+                kind=FrameKind.EXPAND,
+                opener_node_id=NodeID("outer-explode"),
+                opener_name="outer_explode",
+                closer_node_id=NodeID("collector-outer"),
+                closer_name="outer_stitch",
+                closer_kind=CloserKind.COLLECTOR,
+                policy="require_all",
+                member_roster=(),
+            ),
+        )
+    )
+    registry.register_expand_group("g-outer", opener_name="outer_explode")
+    inner, after_inner = NodeID("collector-inner"), NodeID("after-inner")
+    return _make_processor(
+        factory,
+        branch_to_coalesce={BranchName("path_a"): _MERGE},
+        branch_to_row_union={BranchName("path_u"): _UNION},
+        coalesce_node_ids={_MERGE: NodeID("coalesce::merge")},
+        collector_node_ids={CollectorName("inner_stitch"): inner},
+        node_step_map={NodeID("source-0"): 0, inner: 1, after_inner: 2},
+        node_to_next={NodeID("source-0"): inner, inner: after_inner, after_inner: None},
+        group_bindings=registry,
+    )
 
 
 @pytest.mark.parametrize("shape", sorted(_SHAPES))
