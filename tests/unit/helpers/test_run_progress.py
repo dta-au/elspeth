@@ -10,7 +10,7 @@ from tests.fixtures.group_lineage import NOW, RUN_ID, SOURCE_NODE_ID, seed_run
 from tests.fixtures.landscape import make_landscape_db
 from tests.helpers.run_progress import landscape_work_counts
 
-from elspeth.core.landscape.schema import rows_table, run_coordination_table
+from elspeth.core.landscape.schema import rows_table, run_coordination_table, run_workers_table
 
 
 def test_a_heartbeat_alone_is_not_progress_but_recorded_work_is() -> None:
@@ -18,6 +18,7 @@ def test_a_heartbeat_alone_is_not_progress_but_recorded_work_is() -> None:
     seed_run(db)
     with db.engine.connect() as conn:
         seat = conn.execute(select(run_coordination_table).where(run_coordination_table.c.run_id == RUN_ID)).one()
+        worker = conn.execute(select(run_workers_table).where(run_workers_table.c.worker_id == seat.leader_worker_id)).one()
         before = landscape_work_counts(conn, RUN_ID)
     assert seat.leader_worker_id is not None and seat.leader_heartbeat_expires_at is not None, "the seeded run must hold a live seat"
 
@@ -30,11 +31,18 @@ def test_a_heartbeat_alone_is_not_progress_but_recorded_work_is() -> None:
                 updated_at=seat.updated_at + timedelta(seconds=30),
             )
         )
+        conn.execute(
+            update(run_workers_table)
+            .where(run_workers_table.c.worker_id == seat.leader_worker_id)
+            .values(heartbeat_expires_at=worker.heartbeat_expires_at + timedelta(seconds=30))
+        )
     with db.engine.connect() as conn:
         moved = conn.execute(select(run_coordination_table).where(run_coordination_table.c.run_id == RUN_ID)).one()
+        moved_worker = conn.execute(select(run_workers_table).where(run_workers_table.c.worker_id == seat.leader_worker_id)).one()
         after_heartbeat = landscape_work_counts(conn, RUN_ID)
     assert moved.leader_heartbeat_expires_at != seat.leader_heartbeat_expires_at
-    assert after_heartbeat == before, "a renewed leader heartbeat must not count as progress"
+    assert moved_worker.heartbeat_expires_at != worker.heartbeat_expires_at
+    assert after_heartbeat == before, "renewed leader and worker heartbeats must not count as progress"
 
     with db.engine.begin() as conn:
         conn.execute(
