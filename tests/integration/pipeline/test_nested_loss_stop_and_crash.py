@@ -410,8 +410,12 @@ def _lost_branches_in(value: object) -> list[tuple[tuple[str, str], ...]]:
 # ``test_branch_arriving_after_its_group_failed_is_decided_the_same_after_a_resume``. Here
 # it is allowed only as this exact exchange of one recorded cause, only at a fault that
 # found the loss already recorded with rows still undecided, and it is counted.
-_RESTORED_GROUP_RECORDS_ANOTHER_CAUSE = frozenset({"coalesce-in-coalesce", "collector-in-coalesce", "coalesce-in-coalesce-losing-both"})
-_KNOWN_CAUSE_EXCHANGE = ((("scope_group_failed", 1),), (("incomplete_branches", 1),))
+# name -> (the cause the uninterrupted run records, the cause a resumed run records instead)
+_KNOWN_CAUSE_EXCHANGE = {
+    "coalesce-in-coalesce": ((("scope_group_failed", 1),), (("incomplete_branches", 1),)),
+    "collector-in-coalesce": ((("scope_group_failed", 1),), (("incomplete_branches", 1),)),
+    "coalesce-in-coalesce-losing-both": ((("branch_lost:outer_a", 1),), (("incomplete_branches", 1),)),
+}
 
 
 def _cause_exchange(control: tuple[Any, ...], seen: tuple[Any, ...]) -> tuple[Any, Any] | None:
@@ -538,6 +542,7 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
     # the state a resume can only rebuild from the durable record.
     applied_with_work_left = 0
     leased_at_fault = 0
+    recorded_with_work_left = 0
     known_cause_points: list[int] = []
     for fault_at in range(1, reads + 1):
         root = tmp_path / f"fault-{fault_at}"
@@ -550,6 +555,7 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
         first_status = _status(env)
         escalated = _escalated_losses(env)
         loss_recorded_with_work_left = bool(escalated) and bool(_undecided_tokens(env))
+        recorded_with_work_left += loss_recorded_with_work_left
         if loss_recorded_with_work_left and all(epoch is not None for epoch in escalated):
             applied_with_work_left += 1
         in_flight = _leased_claims(env)
@@ -589,7 +595,7 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
         finally:
             fresh["db"].close()
         exchange = _cause_exchange(control, seen)
-        if exchange == _KNOWN_CAUSE_EXCHANGE and shape in _RESTORED_GROUP_RECORDS_ANOTHER_CAUSE and loss_recorded_with_work_left:
+        if exchange is not None and exchange == _KNOWN_CAUSE_EXCHANGE.get(shape) and loss_recorded_with_work_left:
             classes["resumed-equal-but-for-the-known-cause"] += 1
             known_cause_points.append(fault_at)
             continue
@@ -597,7 +603,7 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
         if seen != control:
             different.append((fault_at, f"{first_status} after {raised}; saw {seen}; control {control}"))
 
-    summary = f"fault sweep [{shape}]: reads={reads} classes={dict(sorted(classes.items()))} applied_with_work_left={applied_with_work_left} leased_at_fault={leased_at_fault} known_cause_points={known_cause_points}"
+    summary = f"fault sweep [{shape}]: reads={reads} classes={dict(sorted(classes.items()))} applied_with_work_left={applied_with_work_left} leased_at_fault={leased_at_fault} recorded_with_work_left={recorded_with_work_left} known_cause_points={known_cause_points}"
     print(summary)
     for line in different:
         print(line)
