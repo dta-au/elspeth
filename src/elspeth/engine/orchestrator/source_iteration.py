@@ -676,7 +676,6 @@ class SourceIterationDriver:
                 )
                 # The source was not read to its end: its remaining rows are
                 # work the stop prevented.
-                processor.work_prevented.record()
                 stopped_at = time.perf_counter()
                 return LoopResult(
                     interrupted=work_was_prevented(processor.work_prevented),
