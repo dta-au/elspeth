@@ -540,8 +540,8 @@ def test_group_reopened_by_a_loss_settles_on_the_resume(tmp_path: Path, monkeypa
 
 
 def test_loss_adopted_before_a_fault_still_gets_its_group_verdict_on_the_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The only member's loss is adopted, and the run faults before the group's verdict is written. Nothing
-    is scheduled and nothing is held, so the verdict is owed by the loss ledger alone."""
+    """The only member's loss is adopted, and the run faults before the group's verdict is written. The
+    resume cannot rely on the loss being replayed: an adopted loss is not replayed again."""
     docs = [{"id": 1, "items": [1]}]
 
     def lose_member(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
@@ -564,14 +564,12 @@ def test_loss_adopted_before_a_fault_still_gets_its_group_verdict_on_the_resume(
         epochs = conn.execute(select(group_losses_table.c.adopted_epoch)).scalars().all()
         assert len(epochs) == 1
         assert None not in epochs
-        assert (
-            conn.execute(
-                select(token_work_items_table.c.status, token_work_items_table.c.node_id).where(
-                    token_work_items_table.c.status.in_(["ready", "leased", "blocked", "pending_sink", "failed"])
-                )
-            ).all()
-            == []
-        )
+        # The member's own claim is the only work left; its loss is already adopted.
+        assert conn.execute(
+            select(token_work_items_table.c.status).where(
+                token_work_items_table.c.status.in_(["ready", "leased", "blocked", "pending_sink", "failed"])
+            )
+        ).scalars().all() == ["failed"]
     assert _group_verdicts(env) == []
 
     resumed = resume_pipeline(env).to_dict()
