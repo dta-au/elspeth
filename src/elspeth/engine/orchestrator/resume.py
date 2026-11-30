@@ -1359,7 +1359,6 @@ class ResumeCoordinator:
                 for source_name, source_id, row_index, source_row in source_snapshot_rows:
                     if shutdown_requested(shutdown_event):
                         # This snapshot row and any after it are not ingested.
-                        run_ctx.processor.work_prevented.record()
                         break
                     if check_coordination_latch is not None:
                         check_coordination_latch()
