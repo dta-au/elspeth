@@ -8,7 +8,11 @@ SCOPE: Real orchestrator, scheduler, Landscape repositories, sink-effect
 reservation/finalisation, checkpointing, and filesystem payload store. These are
 main-thread call and SQL counts for fresh, uncontended, non-heartbeat runs under
 a fixed clock: work on background threads (run heartbeat, sink heartbeat) is not
-counted. Test fixtures supply sink admission and catalog defaults, so the fixed
+counted, so per-row work moved off the main thread would be invisible to these
+pins and to the linearity oracle; in the measured shapes every thread other than
+the main one does a constant amount of work per run. Finalizers the cyclic
+collector would run are not counted either: the profile window collects first
+and keeps the collector off. Test fixtures supply sink admission and catalog defaults, so the fixed
 term is not the CLI's bootstrap cost. Excludes real source decoding and concrete
 sink I/O, configured telemetry exporters and event subscribers, retries,
 error/quarantine rows, aggregation, resume, follower workers, external calls,
@@ -23,16 +27,16 @@ not one statement. Moving lines above a _KNOWN_SUPERLINEAR key requires a re-pin
 
 from __future__ import annotations
 
-import cProfile
 import gc
-import pstats
 import re
+import sys
 import threading
 import time
 import weakref
 from collections import Counter
 from collections.abc import Iterator, Mapping
 from pathlib import Path
+from types import CodeType, FrameType
 from typing import Any
 
 import pytest
@@ -552,36 +556,47 @@ def _profiled_run(shape: str, rows: int, db: LandscapeDB, root: Path) -> tuple[C
         if threading.get_ident() == main_thread:
             counts["commits"] += 1
 
+    # A profile hook set with sys.setprofile sees only the thread that set it. cProfile
+    # would count every thread, and the heartbeat threads beat on wall-clock time, so a
+    # slow run would gain a beat at one size only. "call" fires on each entry to a frame,
+    # a generator's resumptions included, which is how cProfile counts calls too.
+    calls_by_code: Counter[CodeType] = Counter()
+
+    def count_call(frame: FrameType, event_name: str, _arg: object) -> None:
+        if event_name == "call":
+            calls_by_code[frame.f_code] += 1
+
     engine = db.engine
     event.listen(engine, "before_cursor_execute", before_cursor_execute)
     event.listen(engine, "commit", on_commit)
     try:
-        # The profiler counts every elspeth call the process makes while it is enabled,
-        # including calls the cyclic collector makes: an earlier test's unreachable app runs
-        # its weakref finalizers (web/app.py _close_readiness_runner) whenever a collection
-        # reaches it, which would read as one call at whichever size it lands in. Collect that
-        # garbage now, and keep the collector off until the profiler stops.
+        # A collection inside the window would run the finalizers of whatever garbage it
+        # reaches on this thread: an earlier test's unreachable app closes its readiness
+        # runner (web/app.py _close_readiness_runner), which would read as one call at
+        # whichever size it lands in. Collect that garbage now, and keep the collector off
+        # until the hook is removed.
         gc.collect()
         collector_was_enabled = gc.isenabled()
         gc.disable()
         try:
-            profiler = cProfile.Profile()
-            profiler.enable()
+            previous_profile = sys.getprofile()
+            sys.setprofile(count_call)
             try:
                 _pipeline(shape, rows, db, root)
             finally:
-                profiler.disable()
+                sys.setprofile(previous_profile)
         finally:
             if collector_was_enabled:
                 gc.enable()
         package_dir = Path(elspeth.__file__).resolve().parent
-        for (filename, line, name), (_primitive, calls_total, _own_time, _cumulative, _callers) in pstats.Stats(profiler).stats.items():
-            path = Path(filename).resolve()
+        for code, calls_total in calls_by_code.items():
+            path = Path(code.co_filename).resolve()
             if not path.is_relative_to(package_dir):
                 continue
-            relative = path.relative_to(package_dir).as_posix()
-            calls[f"{relative}:{line}:{name}"] = calls_total
-            counter = _HASH_FUNCTIONS.get((str(path), line, name))
+            # Distinct code objects can share a key (two generator expressions on one line).
+            key = f"{path.relative_to(package_dir).as_posix()}:{code.co_firstlineno}:{code.co_name}"
+            calls[key] = calls.get(key, 0) + calls_total
+            counter = _HASH_FUNCTIONS.get((str(path), code.co_firstlineno, code.co_name))
             if counter is not None:
                 counts[counter] += calls_total
     finally:
@@ -794,23 +809,60 @@ def test_profile_window_runs_no_automatic_collection(tmp_path: Path) -> None:
     try:
         gc.set_threshold(1)
         db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}")
-        control_db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'control.db'}")
         try:
             _counts, calls = _profiled_run("linear", 1, db, tmp_path / "payload")
             assert gc.isenabled(), "the profile window left the collector off"
-            # Control: outside the window, the same pipeline does trigger collections.
+        finally:
+            db.close()
+        # Control: outside the window, the same pipeline does trigger collections.
+        control_db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'control.db'}")
+        try:
             before_control = len(collections)
             _pipeline("linear", 1, control_db, tmp_path / "control")
             control_collections = len(collections) - before_control
         finally:
             control_db.close()
-            db.close()
     finally:
+        # The collector was on at entry (asserted above); a failed window must not leave it off.
+        gc.enable()
         gc.set_threshold(*threshold)
         gc.callbacks.remove(on_collection)
         runner.close()
 
     assert control_collections > 0, "the pipeline triggered no collection at threshold one; the test proves nothing"
+    assert _counted_readiness_close(calls) == []
+
+
+def test_profile_window_counts_only_the_main_thread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A background thread doing per-row elspeth work inside the window, as a heartbeat
+    # that beats on wall-clock time would, is outside the measured scope.
+    from elspeth.web.app import _close_readiness_runner
+    from elspeth.web.readiness import ReadinessProbeRunner
+
+    runner = ReadinessProbeRunner()
+    background_calls: list[int] = []
+    real_pipeline = _pipeline
+
+    def background_work(rows: int) -> None:
+        for row in range(rows):
+            _close_readiness_runner(runner)
+            background_calls.append(row)
+
+    def pipeline_with_background_thread(shape: str, rows: int, db: LandscapeDB, root: Path) -> None:
+        worker = threading.Thread(target=background_work, args=(rows,), name="planted-background")
+        worker.start()
+        real_pipeline(shape, rows, db, root)
+        worker.join()
+
+    monkeypatch.setitem(globals(), "_pipeline", pipeline_with_background_thread)
+    db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}")
+    try:
+        _counts, calls = _profiled_run("linear", 2, db, tmp_path / "payload")
+    finally:
+        db.close()
+        runner.close()
+
+    assert background_calls == [0, 1], "the planted thread did not run its per-row work; the test proves nothing"
     assert _counted_readiness_close(calls) == []
 
 
