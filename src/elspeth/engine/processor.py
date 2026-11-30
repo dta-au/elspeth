@@ -5264,7 +5264,7 @@ class RowProcessor:
         outcome = self._barrier_intake.run_intake_pass(ctx)
         # The one place a cut intake pass is reported: whichever step the stop
         # skipped, the run's durable state says whether anything is still owed.
-        if outcome.cut and self.owed_barrier_work().any:
+        if outcome.cut and self.owed_barrier_work().unquiesced_rows:
             self._work_prevented.record()
         return outcome.results, outcome.child_items
 
