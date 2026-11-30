@@ -125,9 +125,9 @@ def _declares_a_cancelled_row(env: dict[str, Any]) -> bool:
     return any(reason in text for text in texts for reason in _CANCELLATION_REASONS)
 
 
-def _lose_item_two(original: Callable[..., TransformResult]) -> Callable[..., TransformResult]:
+def _lose_item(lost: int, original: Callable[..., TransformResult]) -> Callable[..., TransformResult]:
     def process(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
-        if row["item"] == 2:
+        if row["item"] == lost:
             return TransformResult.error({"reason": "deliberate_failure"}, retryable=False)
         return original(self, row, ctx)
 
@@ -146,23 +146,30 @@ def _fork(root: Path) -> dict[str, Any]:
     return build_fork_pipeline(root, "flat")
 
 
-_FIXTURES: dict[str, tuple[Callable[[Path], dict[str, Any]], bool]] = {
+def _one_group(root: Path) -> dict[str, Any]:
+    return build_pipeline(root, _COLLECTOR_ARM, [{"id": 1, "items": [1, 2, 3]}])
+
+
+_FIXTURES: dict[str, tuple[Callable[[Path], dict[str, Any]], int | None]] = {
     # claimable rows and expansion children
-    "expansion": (_expansion, False),
+    "expansion": (_expansion, None),
     # an aggregation buffer, barrier holds and a collector verdict
-    "collector": (_collector, False),
+    "collector": (_collector, None),
     # the same with one member lost: a group loss the collector must answer
-    "collector-with-a-lost-member": (_collector, True),
+    "collector-with-a-lost-member": (_collector, 2),
+    # the last member processed is the lost one: a stop right after it leaves
+    # the group's loss as the only thing the run still owes
+    "collector-losing-its-last-member": (_one_group, 3),
     # an aggregation buffer feeding a fork and a coalesce
-    "fork-and-coalesce": (_fork, False),
+    "fork-and-coalesce": (_fork, None),
 }
 
 
 def _sweep(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fixture: str) -> tuple[int, Counter[str], list[tuple[int, str]]]:
     """Stop at each read in turn. Returns (reads in the control, class counts, silent differences)."""
-    build, lose_a_member = _FIXTURES[fixture]
-    if lose_a_member:
-        monkeypatch.setattr(ValueTransform, "process", _lose_item_two(ValueTransform.process))
+    build, lost_item = _FIXTURES[fixture]
+    if lost_item is not None:
+        monkeypatch.setattr(ValueTransform, "process", _lose_item(lost_item, ValueTransform.process))
 
     control_root = tmp_path / "control"
     control_env = build(control_root)
