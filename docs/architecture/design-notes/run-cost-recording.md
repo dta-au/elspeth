@@ -1,7 +1,8 @@
 # Run cost recording: "how much was that run"
 
 Status: design only, for the next schema step. No code, schema or tests change
-with this note. Building it waits until that schema step opens.
+with this note. Building it waits until that schema step opens. Two points
+must be settled before building (section 13).
 
 Citations are `file:line` at the 0.8.20 base this note was written against.
 Labels: **READ** means checked in the source. **INFERRED** means reasoned and not
@@ -258,17 +259,28 @@ run as well as SQLite: PostgreSQL reflects a one-element `IN` as `=`.
     counts as a billable `UNKNOWN` / `FAILED_CALL_BILLING_UNKNOWN` call,
     so a sent request never drops out of the count.
 - **Sink effects.** The sink-effect lifecycle writes its own call rows
-  (section 2). Each sink's effect adapter declares a fixed verdict per effect
-  kind. It is not persisted on the attempt: the lifecycle derives it from the
-  attempt's stored call kind through that declaration when it writes the
-  row. A response-lost row records `UNKNOWN` / `FAILED_CALL_BILLING_UNKNOWN`,
-  unless its effect kind is declared `NOT_BILLABLE`, which it keeps.
+  (section 2). Each sink's effect adapter declares a fixed verdict per
+  attempt action and call kind. It is not persisted as a verdict: the
+  lifecycle derives it from the attempt's stored `action` and `call_kind`
+  (both columns of `sink_effect_attempts`) through that declaration when it
+  writes the row. A response-lost row records `UNKNOWN` /
+  `FAILED_CALL_BILLING_UNKNOWN`, unless its action and kind are declared
+  `NOT_BILLABLE`, which it keeps.
+  Every fresh member is reconciled before it is committed, with the same
+  call kind (`engine/executors/sink_effects.py:913-930`, `:1029-1037`,
+  `:1080-1090`). The reconcile is a real request: a Power Automate `status`
+  POST, which triggers a flow run (`plugins/sinks/power_automate.py:351-355`),
+  or a Dataverse GET (`plugins/sinks/dataverse.py:787`). It counts as its own
+  call. The Power Automate sink declares its reconcile action billable,
+  because the status POST triggers a flow run (this design's call); whether
+  Dataverse's reconcile GET is billable is open (section 13, point 2).
   The Power Automate client also writes an audited-client row for the same
   request (`plugins/infrastructure/clients/power_automate.py:313`, `:327`).
   It is paired the same way: that row is `CHARGED_ON_PAIRED_ROW`, and the
   effect row carries the verdict and its `transport_call_id`.
   - **Invariant: a request sent by a sink effect counts at most once in
-    n**, on the returned path and on the response-lost path alike. (Today
+    n**, on the returned path and on the response-lost path alike. (Not yet
+    met on re-execution: section 13, point 1.) (Today
     the audited row's `call_id` reaches only the returned path,
     `clients/power_automate.py:337-345`.)
   - **Invariant: a sink-effect attempt that provably sent nothing is never
@@ -277,20 +289,34 @@ run as well as SQLite: PostgreSQL reflects a one-element `IN` as `=`.
     `plugins/infrastructure/clients/dataverse.py:742-750`; a request refused
     as too large before sending, `plugins/sinks/power_automate.py:313-314`).
     Every other loss stays `UNKNOWN`.
-  - **Invariant: an INTENT sink-effect attempt with no call row counts in
-    the run figures as its response-lost row would.** A write that returned
-    just as the leader was lost leaves only that attempt until the effect is
-    executed again (`engine/executors/sink_effects.py:1117`,
-    `core/landscape/execution/sink_effect_lifecycle.py:707-711`); the attempt
-    is that call's one durable trace.
-  - Required tests:
-    1. a Power Automate member commit (a) applied with a 200, (b) answered
-       with an HTTP 500 and (c) answered with a 200 of the wrong media type
-       each counts exactly one billable call;
-    2. a Dataverse member commit refused by its limiter, and a Power Automate
-       member refused as too large, each count zero billable calls;
+  - **Invariant: an INTENT sink-effect attempt counts in the run figures as
+    its response-lost row would, only when no call row or refusal record for
+    that request exists.** A write that returned just as the leader was lost
+    leaves only that attempt until the effect is executed again
+    (`engine/executors/sink_effects.py:1117`,
+    `core/landscape/execution/sink_effect_lifecycle.py:707-711`). For a sink
+    whose client writes its own audited row (Power Automate), that audited
+    row or its refusal record is the request's trace, so its INTENT attempt
+    never counts; the unpaired audited trace counts once (above). The
+    adapter's declaration states whether its client writes an audited row.
+    A counted INTENT attempt carries no amount, falls in its node's overhead
+    bucket, and is exported as its own record type (section 8), so the
+    summary's n and the export count agree.
+  - Required tests, counted per member (the reconcile, then the commit):
+    1. a Power Automate member whose commit is (a) applied with a 200,
+       (b) answered with an HTTP 500 or (c) answered with a 200 of the wrong
+       media type counts exactly two billable calls: one reconcile, one
+       commit;
+    2. a Dataverse member whose commit is refused by its limiter, and a
+       Power Automate member whose commit is refused as too large by the
+       sink's own size check (`plugins/sinks/power_automate.py:313-314`),
+       each count exactly one billable call: the reconcile, and zero for the
+       commit (the Dataverse figure depends on section 13, point 2);
     3. when leadership is lost after a sink commit returns, and before the
-       effect is executed again, the run summary's n includes that call.
+       effect is executed again, the run summary's n counts that commit
+       exactly once, for a Dataverse member (through its INTENT attempt) and
+       for a Power Automate member (through its audited row or refusal
+       record, not the attempt).
 - **Currency.** No response parser reads a currency today (`llm_pricing.py`,
   `gateway.py`, `openrouter.py` and `plugins/llm/pricing.py` were searched).
   The currency is therefore a fixed declaration per pricing route, held in
@@ -463,8 +489,8 @@ These are frozen dataclasses over enums and integers, checked with
 
 ## 6. Roll-up
 
-Nothing above the call is stored. Every figure is a query over `calls`, plus
-the refusal records below.
+Nothing above the call is stored. Every figure is a query over `calls`, the
+refusal records and the counted INTENT sink-effect attempts (section 4.2).
 
 - **Row, by node.** Calls join node states, which join tokens, which give
   `row_id` (`schema.py:1589`, `:879`). The result is grouped by
@@ -562,7 +588,8 @@ the refusal records below.
     database fault, and a call in flight when its process died before any
     record was written. Whether the refusal write can be made more durable
     is left to the builder (section 12).
-- **Run total.** Summed from calls and refusal records, never from rows. The
+- **Run total.** Summed from calls, refusal records and counted INTENT
+  sink-effect attempts (section 4.2), never from rows. The
   identity to test is: row-owned + shared + overhead + refused after dispatch
   = run total, per currency.
 - **Coverage.** The denominator is the nodes that declared external spend.
@@ -571,7 +598,9 @@ the refusal records below.
   - Call level, for example: "412 of 430 billable calls priced". Billable
     calls are every recorded or refused call whose verdict is `REPORTED`,
     `COMPUTED` or `UNKNOWN`, plus each unpaired `CHARGED_ON_PAIRED_ROW`
-    row. `NOT_BILLABLE`, `NOT_INCURRED` and paired rows are never billable.
+    row, plus each counted INTENT sink-effect attempt. `NOT_BILLABLE`,
+    `NOT_INCURRED` and paired rows are never billable. The export holds a
+    record for every call counted in n.
 
 ## 7. Honesty: what the record can and cannot know
 
@@ -615,8 +644,9 @@ system sees only part of the real cost, and the display must say so.
   `transport_call_id`.
 - `batches.aggregation_state_id` is written when the flush state opens, not
   only at completion (section 6).
-- Exporter: new cost fields on call records, a `call_usage` record type, and
-  a refused-call record type, so exports hold every billable call.
+- Exporter: new cost fields on call records, a `call_usage` record type, a
+  refused-call record type, and a record type for a counted INTENT
+  sink-effect attempt, so exports hold every call counted in n.
 
 **Old stores.** This change rides the next schema step and follows the
 store's existing epoch rule. The rule is stated at
@@ -757,8 +787,9 @@ enum, not imported from the estimate types.
 - **Graph view:** a per-node badge where the estimate's cost block sits today
   (`web/frontend/src/components/inspector/GraphView.tsx`). It has three
   visibly different states: priced, usage only, and not reported.
-- **Exports:** per-call records are the truth, refused calls included (as
-  their own record type, section 8). A per-row-per-node summary record is
+- **Exports:** per-call records are the truth, refused calls and counted
+  INTENT sink-effect attempts included (each as its own record type,
+  section 8). A per-row-per-node summary record is
   added.
 - Everywhere: a cell with no known amount shows its reason, never 0.
 
@@ -860,3 +891,27 @@ of a wrong figure or a ruling conflict, and are left to the builder:
 The "doc :NNN" line numbers in these notes refer to the doc at commit
 `7c5ad31906`. The first note's two suggested edits were made in the
 following commit.
+
+## 13. Open points to settle before building
+
+Both points are UNRESOLVED. This note does not settle them, and building
+waits until they are settled.
+
+1. **A Power Automate request can be counted twice after re-execution.**
+   Every re-execution of a sink effect first closes its abandoned attempts:
+   `_close_abandoned_attempts` turns each INTENT commit or reconcile attempt
+   into a response-lost attempt (`engine/executors/sink_effects.py:747-752`,
+   `:1780-1790`), which writes a lifecycle call row
+   (`core/landscape/execution/sink_effect_lifecycle.py:999-1003`). An INTENT
+   attempt holds no evidence (`sink_effect_lifecycle.py:667-668`), so that
+   row cannot carry the audited row's `call_id`, and the audited row or its
+   refusal record stays unpaired. The request then counts twice. This
+   contradicts invariant 1 (section 4.2) until it is settled. Required test 3
+   stops before re-execution and does not catch it; once this is settled,
+   that test extends to after re-execution.
+2. **Whether Dataverse's reconcile GET is billable.** The GET reads one
+   record's state (`plugins/sinks/dataverse.py:787`), the same shape as a
+   long-running-operation poll, which this note makes `NOT_BILLABLE`. The
+   note gives no charge basis for the GET. Required test 2's Dataverse figure
+   (one billable call) depends on the answer: if the GET is `NOT_BILLABLE`,
+   that figure is zero.
