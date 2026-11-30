@@ -461,7 +461,7 @@ def _record_cut_end_of_input_pass(config: PipelineConfig, processor: EndOfInputB
         or processor.collector_executor is not None
         or any(processor.get_aggregation_buffer_count(NodeID(node_id)) > 0 for node_id in config.aggregation_settings)
     ):
-        processor.work_prevented.record()
+        return
 
 
 def run_end_of_input_barrier_flush(
