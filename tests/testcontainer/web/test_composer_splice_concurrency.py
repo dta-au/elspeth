@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +15,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import Engine
 from tests.helpers.composer_operations import SettledComposerOperation, message_body, running_operation_async, submit_and_settle
 from tests.helpers.postgres_target import postgres_test_target
+from tests.helpers.timeline import Timeline
 from tests.integration.web.conftest import _ensure_released_session_operation_fence, _make_session
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 from tests.unit.web.sessions.test_routes import _make_app
@@ -32,6 +33,7 @@ from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.required_work import RequiredWorkBinding
 from elspeth.web.sessions._persist_payload import RedactedToolRow, StatePayload
+from elspeth.web.sessions.composer_async_worker import ComposerAsyncWorker
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.protocol import CompositionStateData, CompositionStateRecord
@@ -154,7 +156,8 @@ async def _save_seed_state(
 class _BlockingSpliceComposer:
     """Execute the real splice handler while exposing route-lock ordering."""
 
-    def __init__(self) -> None:
+    def __init__(self, timeline: Timeline) -> None:
+        self._timeline = timeline
         self._catalog, self._snapshot = _policy_context()
         self.input_versions: list[int] = []
         self.already_applied: list[bool] = []
@@ -201,6 +204,8 @@ class _BlockingSpliceComposer:
             advisor_history,
             context_budget_history,
         )
+        call = len(self.input_versions) + 1
+        self._timeline.mark(f"compose call {call} entered")
         result = execute_tool(
             "splice_transform",
             _splice_arguments(),
@@ -208,11 +213,13 @@ class _BlockingSpliceComposer:
             self._catalog,
             plugin_snapshot=self._snapshot,
         )
+        self._timeline.mark(f"compose call {call}: splice executed")
         assert result.success, result.data
         self.input_versions.append(state.version)
         replayed = bool(result.data["already_applied"])
         self.already_applied.append(replayed)
         if len(self.input_versions) == 1:
+            self._timeline.mark("compose call 1: first_call_started set")
             self.first_call_started.set()
             await self.release_first_call.wait()
         else:
@@ -223,13 +230,45 @@ class _BlockingSpliceComposer:
         )
 
 
-@pytest.mark.asyncio
-async def test_concurrent_http_splices_serialize_reload_and_apply_once(tmp_path: Path) -> None:
-    app, service = _make_app(tmp_path)
-    composer = _BlockingSpliceComposer()
-    app.state.composer_service = composer
+def _record_operation_path(timeline: Timeline, worker: ComposerAsyncWorker, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mark the inline driver's steps: reaper and claim passes, the claim in the worker pool, the job and its start."""
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+    def timed(label: str, method: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+        async def run(*args: Any, **kwargs: Any) -> Any:
+            timeline.mark(f"{label} entered")
+            try:
+                return await method(*args, **kwargs)
+            finally:
+                timeline.mark(f"{label} returned")
+
+        return run
+
+    authority = worker._authority
+    real_claim_next = authority.claim_next
+
+    def timed_claim_next(*args: Any, **kwargs: Any) -> Any:
+        timeline.mark("claim_next running in the worker pool")
+        try:
+            return real_claim_next(*args, **kwargs)
+        finally:
+            timeline.mark("claim_next finished")
+
+    monkeypatch.setattr(worker, "reap_once", timed("reaper pass", worker.reap_once))
+    monkeypatch.setattr(worker, "_claim_once", timed("claim pass", worker._claim_once))
+    monkeypatch.setattr(worker, "_job", timed("operation job (then session lock, start, lease)", worker._job))
+    monkeypatch.setattr(worker, "_run_started", timed("operation running under its lease", worker._run_started))
+    monkeypatch.setattr(authority, "claim_next", timed_claim_next)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_http_splices_serialize_reload_and_apply_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    timeline = Timeline()
+    app, service = _make_app(tmp_path)
+    composer = _BlockingSpliceComposer(timeline)
+    app.state.composer_service = composer
+    _record_operation_path(timeline, app.state.composer_async_worker, monkeypatch)
+
+    async with timeline.capture(), AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         created = await client.post("/api/sessions", json={"title": "Splice concurrency proof"})
         assert created.status_code == 201
         session_id = uuid.UUID(created.json()["id"])
@@ -237,8 +276,11 @@ async def test_concurrent_http_splices_serialize_reload_and_apply_once(tmp_path:
         path = f"/api/sessions/{session_id}/messages"
         first_body = message_body("Insert the transform", state_id=initial_record.id)
         async with running_operation_async(client, app, path=path, body=first_body) as operation:
+            timeline.mark("first message accepted (202); inline driver task created")
             try:
+                timeline.mark("2 s wait for the first compose call started")
                 await asyncio.wait_for(composer.first_call_started.wait(), timeout=2.0)
+                timeline.mark("2 s wait for the first compose call ended: started")
                 refused = await client.post(path, json=message_body("Insert the same transform", state_id=initial_record.id))
                 assert refused.status_code == 409, refused.text
                 assert refused.json()["detail"]["error_type"] == "composer_operation_active"

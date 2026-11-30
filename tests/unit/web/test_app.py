@@ -12,7 +12,7 @@ import weakref
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import ClassVar, get_origin
+from typing import Any, ClassVar, get_origin
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
@@ -74,7 +74,14 @@ from elspeth.web.deployment_contract import DeploymentConfigurationError
 from elspeth.web.execution.service import ExecutionServiceImpl
 from elspeth.web.external_state_startup import ExternalStateSchemaNotReadyError
 from elspeth.web.process_watchdog_codec import RecoveryReason
-from elspeth.web.readiness import READINESS_CHECK_NAMES, ReadinessCache, ReadinessCheck, ReadinessProbeRunner, ReadinessReport
+from elspeth.web.readiness import (
+    READINESS_CHECK_NAMES,
+    ReadinessCache,
+    ReadinessCheck,
+    ReadinessProbeRunner,
+    ReadinessReport,
+    readiness_report,
+)
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import identity_roles_table, runs_table
 from elspeth.web.sessions.protocol import (
@@ -91,6 +98,7 @@ from tests.fixtures.identities import ensure_test_identity
 from tests.fixtures.landscape import expire_leader_seat
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
 from tests.helpers.readiness_deadlines import raise_readiness_deadlines
+from tests.helpers.timeline import Timeline
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 
 
@@ -621,6 +629,36 @@ class TestCreateApp:
         assert closed is True
 
 
+def _record_readiness_path(timeline: Timeline, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mark the readiness request's steps: report entry and exit, each probe's submission and its worker's run."""
+    real_report = readiness_report  # the object app.py imported; the wrapper is patched over app.py's name
+    real_run = ReadinessProbeRunner.run
+
+    async def timed_report(*args: Any, **kwargs: Any) -> ReadinessReport:
+        timeline.mark("readiness_report entered")
+        try:
+            return await real_report(*args, **kwargs)
+        finally:
+            timeline.mark("readiness_report returned")
+
+    async def timed_run(
+        runner: ReadinessProbeRunner, label: Any, check_names: tuple[str, ...], fn: Callable[..., Any], *args: object
+    ) -> Any:
+        timeline.mark(f"probe {label}: submitting to the readiness executor")
+
+        def timed_fn(*fn_args: object) -> Any:
+            timeline.mark(f"probe {label}: worker started")
+            try:
+                return fn(*fn_args)
+            finally:
+                timeline.mark(f"probe {label}: worker finished")
+
+        return await real_run(runner, label, check_names, timed_fn, *args)
+
+    monkeypatch.setattr(app_module, "readiness_report", timed_report)
+    monkeypatch.setattr(ReadinessProbeRunner, "run", timed_run)
+
+
 class TestHealthEndpoint:
     """Tests for GET /api/health."""
 
@@ -678,27 +716,42 @@ class TestHealthEndpoint:
     async def test_health_remains_responsive_while_blob_resolution_blocks_in_worker(self, tmp_path, monkeypatch) -> None:
         import elspeth.web.readiness as readiness_module
 
+        timeline = Timeline()
         app = create_app(_settings(tmp_path))
         entered = threading.Event()
         release = threading.Event()
         real_resolver = readiness_module.managed_blob_directory
 
         def blocked_resolver(data_dir: str):
+            timeline.mark("blob resolver entered")
             entered.set()
             release.wait()
             return real_resolver(data_dir)
 
         monkeypatch.setattr("elspeth.web.readiness.managed_blob_directory", blocked_resolver)
+        _record_readiness_path(timeline, monkeypatch)
+
+        def wait_for_resolver() -> bool:
+            timeline.mark("1 s wait for the blob resolver started")
+            reached = entered.wait(1.0)
+            timeline.mark(f"1 s wait for the blob resolver ended: entered={reached}")
+            return reached
+
         transport = httpx.ASGITransport(app=app)
-        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        async with timeline.capture(), httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             ready_task = asyncio.create_task(client.get("/api/ready"))
+            timeline.mark("/api/ready request task created")
             try:
-                assert await asyncio.to_thread(entered.wait, 1.0)
+                assert await asyncio.to_thread(wait_for_resolver)
                 started = asyncio.get_running_loop().time()
                 health = await client.get("/api/health")
                 assert asyncio.get_running_loop().time() - started < 0.5
                 assert health.status_code == 200
                 assert health.json() == {"status": "ok"}
+            except BaseException:
+                release.set()
+                await timeline.record_task_outcome(ready_task, "/api/ready")
+                raise
             finally:
                 release.set()
             await ready_task
