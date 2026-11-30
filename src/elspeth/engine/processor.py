@@ -2445,7 +2445,7 @@ class RowProcessor:
         failure and leaves the run's status alone.
         """
         if isinstance(exc, WorkAdmissionRefused) or shutdown_requested(ctx.shutdown_event):
-            return
+            self._work_prevented.record()
 
     def _execute_transform_with_retry(
         self,
