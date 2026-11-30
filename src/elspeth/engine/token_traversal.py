@@ -34,6 +34,8 @@ from elspeth.core.config import GateSettings
 from elspeth.core.dag.group_bindings import CloserKind
 from elspeth.engine._best_effort import best_effort
 from elspeth.engine._error_hash import compute_error_hash
+from elspeth.engine.admission import shutdown_requested
+from elspeth.engine.scheduler_drain import UnstartedWorkInterrupted
 from elspeth.engine.work_items import WorkItem
 
 if TYPE_CHECKING:
@@ -1146,8 +1148,9 @@ class TokenTraversalEngine:
         inner_iterations = 0
         # A transform-local zero attempts is insufficient: an earlier gate or
         # transform in this claim may already have produced effects. Only the
-        # first executable ordinary transform may preserve the original claim
-        # as unstarted. Structural traversal and lease checks do not revoke it.
+        # first executable node (a gate or an ordinary transform) may preserve
+        # the original claim as unstarted. Structural traversal and lease
+        # checks do not revoke it.
         claim_unstarted = ctx.work_item is not None
         while node_id is not None:
             inner_iterations += 1
@@ -1205,6 +1208,11 @@ class TokenTraversalEngine:
             # every implementation missing the new member and the dispatch
             # raise fired mid-traversal (ef5e6e593).
             if isinstance(plugin, GateSettings):
+                if claim_unstarted and shutdown_requested(ctx.shutdown_event):
+                    # Nothing in this claim has run: leave it undecided
+                    # rather than evaluate the gate and then refuse the
+                    # transform behind it as an attempted failure.
+                    raise UnstartedWorkInterrupted
                 claim_unstarted = False
                 # NOTE: child_items is mutated inside (fork paths, coalesce notifications).
                 gate_outcome = self.handle_gate_node(

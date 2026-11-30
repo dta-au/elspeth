@@ -118,6 +118,70 @@ def test_cancellation_before_first_operation_keeps_claim_undecided_for_resume(
     assert sorted(row["n"] for row in output) == [10, 20, 30]
 
 
+_ROW_TRANSFORM = """
+transforms:
+  - name: lift
+    plugin: value_transform
+    input: buffered
+    on_success: out
+    on_error: discard
+    options:
+      schema: {{mode: observed}}
+      operations:
+        - target: n
+          expression: "row['id'] * 10"
+"""
+
+
+def test_source_row_emitted_as_shutdown_arrives_is_left_undecided_not_failed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A row already emitted when the stop arrives is not attempted, and not recorded as a failed attempt."""
+    env = build_pipeline(tmp_path, _ROW_TRANSFORM, [{"id": i} for i in (1, 2, 3)])
+    event = threading.Event()
+    original_row = RowProcessor.process_row
+    original_process = ValueTransform.process
+    calls: list[int] = []
+
+    def cancel_on_second_row(self: RowProcessor, **kwargs: Any):
+        if kwargs["row_index"] == 1:
+            event.set()
+        return original_row(self, **kwargs)
+
+    def record(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+        calls.append(row["id"])
+        return original_process(self, row, ctx)
+
+    monkeypatch.setattr(RowProcessor, "process_row", cancel_on_second_row)
+    monkeypatch.setattr(ValueTransform, "process", record)
+    catalog_sha256, catalog_source = env["catalog"]
+    with pytest.raises(GracefulShutdownError):
+        env["orchestrator"].run(
+            env["config"],
+            graph=env["graph"],
+            settings=env["settings"],
+            payload_store=env["payload_store"],
+            openrouter_catalog_sha256=catalog_sha256,
+            openrouter_catalog_source=catalog_source,
+            shutdown_event=event,
+        )
+
+    assert calls == [1]
+    with env["db"].connection() as conn:
+        assert conn.execute(select(runs_table.c.status)).scalar_one() == RunStatus.INTERRUPTED.value
+        assert conn.execute(select(token_outcomes_table.c.token_id).where(token_outcomes_table.c.outcome == "failure")).all() == []
+        assert (
+            conn.execute(select(node_states_table.c.state_id).where(node_states_table.c.error_json.like("%shutdown_requested%"))).all()
+            == []
+        )
+        undecided = conn.execute(
+            select(token_work_items_table.c.status, token_work_items_table.c.row_payload_json).where(
+                token_work_items_table.c.status != TokenWorkStatus.TERMINAL.value
+            )
+        ).all()
+    assert [status for status, _ in undecided] == ["failed"]
+    assert json.loads(undecided[0][1])["row"]["data"] == {"id": 2}
+    assert [json.loads(line)["id"] for line in env["output_path"].read_text().splitlines()] == [1]
+
+
 _COUNT_BATCH = """
 aggregations:
   - name: counted

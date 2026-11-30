@@ -264,17 +264,19 @@ def test_rm13_barrier_intake_adopts_the_exact_pending_listing_in_order() -> None
     coordinator._collector_executor = None
     coordinator._collector_node_ids = {}
     coordinator._collector_restore_sweep_owed = False
+    coordinator._aggregation_fire_owed = set()
     coordinator._failed_group_notes = {}
+    context = SimpleNamespace(shutdown_event=None)
 
     def _adopt(row: object, ctx: object) -> None:
-        assert ctx == "context-sentinel"
+        assert ctx is context
         adopted.append(row)
         return None
 
     coordinator._adopt_aggregation_row = _adopt
     coordinator._replay_branch_losses = lambda: []
 
-    assert coordinator.run_intake_pass("context-sentinel") == BarrierIntakePassOutcome(dispositions=())
+    assert coordinator.run_intake_pass(context) == BarrierIntakePassOutcome(dispositions=())
     assert scheduler.calls == [RUN_ID]
     assert adopted == rows
 

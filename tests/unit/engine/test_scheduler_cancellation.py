@@ -111,7 +111,13 @@ def test_restored_collector_sweep_returns_accepted_group_and_preserves_next_grou
     assert fresh.buffered_member_count() == 0
 
 
-def test_preclaimed_source_item_gets_fenced_undecided_disposition_on_shutdown() -> None:
+def test_source_item_claimed_at_ingest_with_no_operation_before_its_disposition_is_accepted() -> None:
+    """Regression control: a row that needs no plugin before its sink or hold keeps its result.
+
+    The claim was made by the row's admitted ingest. Its first executable
+    node refuses its own admission (the public-path cases cover that); a
+    route with no such node is accepted output, as it was before.
+    """
     processor, scheduler, setup, clock = _build(lease_owner=LEADER_OWNER, bind_leader_token=True)
     work_id, token = _enqueue_ready(setup, scheduler, clock, sequence=0)
     ctx = _ctx(setup)
@@ -123,9 +129,9 @@ def test_preclaimed_source_item_gets_fenced_undecided_disposition_on_shutdown() 
         results = processor._scheduler_drain.drain_claims(
             ctx=ctx, pending_items={}, preclaimed_items=[claimed], recover_pending_sinks=False
         )
-    assert results == []
-    process.assert_not_called()
-    assert _row_status(setup, work_id) == (TokenWorkStatus.FAILED.value, None)
+    assert [result.token.token_id for result in results] == [token.token_id]
+    process.assert_called_once()
+    assert _row_status(setup, work_id)[0] == TokenWorkStatus.TERMINAL.value
 
 
 def test_live_collector_deferred_by_shutdown_closes_once_when_same_executor_continues(monkeypatch: pytest.MonkeyPatch) -> None:
