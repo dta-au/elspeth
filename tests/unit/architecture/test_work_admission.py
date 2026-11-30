@@ -60,10 +60,15 @@ def _violations(tree: ast.Module, path: str, *, engine_verbs: bool = True) -> li
                 verb = node.func.attr
             if isinstance(node.func, ast.Attribute) and node.func.attr == "accept" and ast.unparse(node.func.value) == "batch_runtime":
                 verb = "batch accept"
+            # Advancing a held iterator is a source advance wherever it is
+            # written. Taking the first element of a fresh ``iter(...)`` or of
+            # a generator expression is a lookup, not an advance.
             if (
                 isinstance(node.func, ast.Name)
                 and node.func.id == "next"
-                and path in {"admission.py", "orchestrator/source_iteration.py", "orchestrator/source_snapshot.py"}
+                and node.args
+                and not isinstance(node.args[0], ast.GeneratorExp)
+                and not (isinstance(node.args[0], ast.Call) and isinstance(node.args[0].func, ast.Name) and node.args[0].func.id == "iter")
             ):
                 verb = "source advance"
             if engine_verbs and verb is not None:
@@ -94,6 +99,13 @@ def test_engine_admission_verbs_require_permits() -> None:
 def test_admission_gate_rejects_untyped_new_callers(verb: str) -> None:
     tree = ast.parse(f"def added(rows, ctx):\n    return {verb}\n")
     assert _violations(tree, "orchestrator/source_iteration.py")
+    assert _violations(tree, "added.py")
+
+
+@pytest.mark.parametrize("lookup", ["next(iter(mapping.values()))", "next((item for item in items if item.ok), None)"])
+def test_admission_gate_accepts_a_first_element_lookup(lookup: str) -> None:
+    tree = ast.parse(f"def added(mapping, items):\n    return {lookup}\n")
+    assert _violations(tree, "added.py") == []
 
 
 def test_admission_gate_accepts_an_additional_typed_caller() -> None:
