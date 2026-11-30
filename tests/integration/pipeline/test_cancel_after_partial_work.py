@@ -159,4 +159,4 @@ def test_cancel_after_an_earlier_operation_diverts_the_row_with_its_own_reason(
     # Nothing ran again: the earlier operation ran once and the cancelled transform was not started after the stop.
     assert len(calls) == (0 if earlier == "gate" else 1)
     assert [json.loads(line)["id"] for line in env["errors_path"].read_text().splitlines()] == [1]
-    assert env["output_path"].read_text() == ""
+    assert not env["output_path"].exists()
