@@ -5123,7 +5123,7 @@ class RowProcessor:
         sink is the coalesce's own on every fire path, whatever frames the
         merged token still carries.
         """
-        if self._nav.resolve_next_node(coalesce_node_id) is None and merged_token.branch_name is None:
+        if self._nav.resolve_next_node(coalesce_node_id) is None:
             terminal_result = self._terminal_coalesce_row_result(
                 merged_token,
                 coalesce_name,
