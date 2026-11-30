@@ -343,6 +343,11 @@ class CollectorExecutor:
                 f"Token {token.token_id} claims member {member_key!r} of group {group_id!r} "
                 f"at collector '{collector_name}' but the durable roster is {sorted(pending.roster)!r}."
             )
+        if member_key in pending.lost:
+            raise OrchestrationInvariantError(
+                f"Member {member_key!r} of group {group_id!r} arrived at collector '{collector_name}' but is "
+                "recorded lost — a token cannot both arrive and be error-routed."
+            )
         existing = pending.arrived[member_key] if member_key in pending.arrived else None
         if existing is not None:
             if existing.token.token_id == token.token_id:
@@ -474,10 +479,24 @@ class CollectorExecutor:
             self._run_id, [record.opener_token_id], node_id=str(node_id)
         )
         flush_attempt = max_attempts[record.opener_token_id] + 1 if record.opener_token_id in max_attempts else 0
+        # Every open starts from the FULL loss ledger, adopted losses
+        # included. A group can be opened by a live arrival, by a replayed
+        # loss, or by a restore, and an adopted loss is never replayed again:
+        # this read is the only way it reaches a group whose earlier
+        # in-memory entry is gone (a resume with no member held at the
+        # collector). Without it the roster can never settle.
+        losses = self._barrier_restore_reads.get_group_member_losses(run_id=self._run_id, closer_name=collector_name, group_id=group_id)
+        for lost_member_key in losses:
+            if lost_member_key not in roster:
+                raise AuditIntegrityError(
+                    f"Ledger loss for member {lost_member_key!r} of group {group_id!r} at collector "
+                    f"'{collector_name}' names a member outside the durable roster {sorted(roster)!r}."
+                )
         return _PendingGroup(
             roster=roster,
             opener_token_id=record.opener_token_id,
             ordinals=ordinals,
+            lost=dict(losses),
             first_arrival=first_arrival,
             flush_attempt=flush_attempt,
             # A resume_checkpoint_id is genuine PROVENANCE for a re-attempt —
@@ -546,6 +565,7 @@ class CollectorExecutor:
         if key in self._completed_keys or self._check_landscape_for_completion(collector_name, group_id):
             return None
         pending = self._pending[key] if key in self._pending else None
+        opened_here = pending is None
         if pending is None:
             pending = self._open_group(collector_name, group_id, first_arrival=self._clock.monotonic())
         if member_key not in pending.roster:
@@ -560,12 +580,16 @@ class CollectorExecutor:
             raise OrchestrationInvariantError(
                 f"Member {member_key!r} already arrived at collector '{collector_name}' but was reported lost — processor bug."
             )
-        if member_key in pending.lost:
+        if member_key in pending.lost and not opened_here:
             raise OrchestrationInvariantError(
                 f"Member {member_key!r} already marked lost at collector '{collector_name}' — "
                 f"duplicate loss notification (the replay must dedup with has_replayed_member_loss first)."
             )
-        pending.lost[member_key] = reason
+        # A group opened by this very notification read the ledger, which
+        # already records this loss (record-then-notify): that is the same
+        # loss, not a duplicate, and the ledger's reason stands.
+        if member_key not in pending.lost:
+            pending.lost[member_key] = reason
         if self._roster_settled(pending):
             return self._close_group(collector_name, key, pending, ctx)
         return None
@@ -793,25 +817,18 @@ class CollectorExecutor:
                 pending.arrived[member.member_key] = _MemberEntry(
                     token=member.token, arrival_time=restore_now, state_id=member.state_id, ordinal=ordinal
                 )
-            # Fix round 2 (b): rebuild pending.lost from the FULL group_losses
-            # ledger, adopted losses INCLUDED. A loss the crashed leader
+            # pending.lost came from the FULL group_losses ledger at the open
+            # above, adopted losses INCLUDED. A loss the crashed leader
             # already adopted is absent from list_unadopted_group_losses, so
-            # the journal-first replay can never re-stage it — this read is
-            # the only way it reaches the rebuilt roster. Cross-checked
-            # exactly as notify_member_lost checks a live loss.
-            losses = self._barrier_restore_reads.get_group_member_losses(run_id=self._run_id, closer_name=collector_name, group_id=group_id)
-            for member_key, reason in losses.items():
-                if member_key not in pending.roster:
-                    raise AuditIntegrityError(
-                        f"Ledger loss for member {member_key!r} of group {group_id!r} at collector "
-                        f"'{collector_name}' names a member outside the durable roster {sorted(pending.roster)!r}."
-                    )
+            # the journal-first replay can never re-stage it. Cross-checked
+            # against the journaled arrivals exactly as accept() checks a
+            # live one.
+            for member_key in pending.lost:
                 if member_key in pending.arrived:
                     raise OrchestrationInvariantError(
                         f"Member {member_key!r} of group {group_id!r} at collector '{collector_name}' is both a "
                         "journaled arrival and a ledger loss — a token cannot both arrive and be error-routed."
                     )
-                pending.lost[member_key] = reason
             if self._roster_settled(pending):
                 # I-8 (complete-roster restore, journal-before-dispatch):
                 # park for the post-restore flush-trigger sweep — see the
