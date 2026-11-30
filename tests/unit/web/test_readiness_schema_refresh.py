@@ -90,6 +90,14 @@ def _get_ready(client: TestClient, app: FastAPI) -> Any:
     return client.get("/api/ready")
 
 
+# The shipped deadlines, read at import, before any fixture raises them.
+_LONGEST_SHIPPED_READY_DEADLINE = max(
+    web_app._READINESS_ROUTE_COMPUTE_TIMEOUT_SECONDS,
+    readiness.READINESS_REQUEST_TIMEOUT_SECONDS,
+    readiness.PROBE_DEADLINE_SECONDS,
+)
+
+
 class TestRouteReusesShapeVerdict:
     @pytest.fixture(autouse=True)
     def _deadlines_out_of_play(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -112,6 +120,24 @@ class TestRouteReusesShapeVerdict:
         # The slow work itself: the first session reflection outlasts every
         # shortened deadline three times over.
         spies["session"].before_call = lambda call: time.sleep(0.6) if call == 1 else None
+
+        response = _get_ready(client, app)
+
+        assert response.status_code == 200, response.json()
+        assert _counts(spies) == {"session": 1, "landscape": 1}
+
+    def test_class_fixture_outlasts_a_reflection_past_every_shipped_deadline(self, tmp_path: Path, spies: dict[str, _ProbeSpy]) -> None:
+        # Pins this class's own fixture, at the shipped values: the first
+        # reflection runs past the longest shipped deadline, so a fixture that
+        # leaves any of them in play answers 503. The test above pins the
+        # helper; this one pins that the class still applies it. A real sleep
+        # is used because asyncio.timeout reads the event loop's own clock,
+        # which TestClient runs on its own thread; the raised deadlines are an
+        # order of magnitude longer, so there is no race.
+        app = create_app(_settings(tmp_path))
+        client = TestClient(app)
+        delay = _LONGEST_SHIPPED_READY_DEADLINE + 0.3
+        spies["session"].before_call = lambda call: time.sleep(delay) if call == 1 else None
 
         response = _get_ready(client, app)
 
