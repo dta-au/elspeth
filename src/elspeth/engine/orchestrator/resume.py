@@ -311,7 +311,6 @@ def run_resume_processing_loop(
     # work from running, the drain or a sweep recorded that; carry the record
     # to the sink/checkpoint path before EOF can resolve buffered groups or
     # finalize the run. A stop that prevented nothing does not interrupt.
-    interrupted_by_shutdown = interrupted_by_shutdown or work_was_prevented(processor.work_prevented)
     if not interrupted_by_shutdown and flush_end_of_input:
         # CRITICAL: Flush remaining barriers only at true end-of-source.
         # ADR-030 §D steps 2-3 (slice 3): journal-quiescence gate, then the
