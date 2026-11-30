@@ -400,9 +400,10 @@ def test_stop_at_the_last_end_of_input_intake_leaves_an_empty_group_for_the_resu
         return original_intake(self, ctx)
 
     catalog_sha256, catalog_source = env["catalog"]
+    raised: list[str] = []
     with monkeypatch.context() as stop_patch:
         stop_patch.setattr(RowProcessor, "run_barrier_intake", stop_at_the_last_intake)
-        with pytest.raises(GracefulShutdownError):
+        try:
             env["orchestrator"].run(
                 env["config"],
                 graph=env["graph"],
@@ -412,10 +413,15 @@ def test_stop_at_the_last_end_of_input_intake_leaves_an_empty_group_for_the_resu
                 openrouter_catalog_source=catalog_source,
                 shutdown_event=event,
             )
+        except GracefulShutdownError:
+            raised.append("interrupted")
     assert len(seen) == last_intake
     with env["db"].connection() as conn:
-        assert conn.execute(select(runs_table.c.status)).scalar_one() == "interrupted"
-        assert conn.execute(select(collector_group_failures_table.c.failure_reason)).scalars().all() == []
+        status = conn.execute(select(runs_table.c.status)).scalar_one()
+        verdicts = conn.execute(select(collector_group_failures_table.c.failure_reason)).scalars().all()
+    # The stopped intake wrote no verdict, so the run must not have finished.
+    assert verdicts == []
+    assert (raised, status) == (["interrupted"], "interrupted")
 
     resumed = resume_pipeline(env)
 
