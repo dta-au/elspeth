@@ -109,7 +109,103 @@ async def test_loop_lag_marks_a_blocked_event_loop() -> None:
         time.sleep(0.12)  # a planted block on the loop thread
         await asyncio.sleep(0.03)
 
-    lagged = [label for label in timeline.labels() if label.startswith("event loop lagged")]
-    assert lagged, timeline.report()
-    assert int(lagged[0].split()[3]) >= 100, timeline.report()
+    assert max(_lags_ms(timeline), default=0) >= 100, timeline.report()
     assert timeline.labels()[-1].startswith("event loop worst lag")
+
+
+@pytest.mark.asyncio
+async def test_loop_lag_counts_a_block_that_runs_into_the_end_of_the_span() -> None:
+    timeline = Timeline()
+
+    async with timeline.loop_lag():
+        time.sleep(0.12)  # a planted block before the lag watcher ever runs, lasting until the block ends
+
+    assert max(_lags_ms(timeline), default=0) >= 100, timeline.report()
+
+
+def test_a_mark_made_part_way_through_another_mark_on_the_same_thread_completes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A GC callback runs on whichever thread allocated, part-way through whatever it was doing, mark() included."""
+    timeline = Timeline()
+    real_current_thread = threading.current_thread
+    nested: list[str] = []
+
+    def current_thread_with_a_nested_mark() -> threading.Thread:
+        thread = real_current_thread()
+        if thread.name == "probe-marker" and not nested:
+            nested.append("done")
+            timeline.mark("marked from inside another mark")
+        return thread
+
+    monkeypatch.setattr(threading, "current_thread", current_thread_with_a_nested_mark)
+    marker = threading.Thread(target=timeline.mark, args=("outer mark",), name="probe-marker", daemon=True)
+    marker.start()
+    marker.join(10)
+
+    assert not marker.is_alive(), "a mark made inside another mark on the same thread deadlocked"
+    assert sorted(timeline.labels()) == ["marked from inside another mark", "outer mark"]
+
+
+@pytest.mark.asyncio
+async def test_a_failure_leaves_capture_without_the_recorder_yielding_to_the_event_loop() -> None:
+    """Nothing is awaited on the failure path, so no cancellation can arrive there and replace the failure."""
+    timeline = Timeline()
+    ran: list[bool] = []
+
+    with pytest.raises(TimeoutError):
+        async with timeline.capture():
+            asyncio.get_running_loop().call_soon(ran.append, True)
+            raise TimeoutError("budget missed")
+
+    assert ran == [], "the recorder yielded to the event loop after the failure"
+
+
+@pytest.mark.asyncio
+async def test_a_recorder_error_is_noted_on_the_failure_and_never_replaces_it() -> None:
+    broken = False
+
+    def clock() -> float:
+        if broken:
+            raise RuntimeError("clock unavailable")
+        return time.monotonic()
+
+    timeline = Timeline(clock=clock)
+    planted = TimeoutError("budget missed")
+
+    with pytest.raises(TimeoutError) as caught:
+        async with timeline.capture():
+            broken = True
+            raise planted
+
+    assert caught.value is planted
+    assert any("timeline recorder error" in note and "clock unavailable" in note for note in planted.__notes__)
+
+
+@pytest.mark.asyncio
+async def test_a_followed_task_is_marked_when_and_how_it_ended() -> None:
+    timeline = Timeline()
+    task = asyncio.create_task(asyncio.sleep(0, result="done"))
+    timeline.follow(task, "request")
+
+    await task
+    await asyncio.sleep(0)  # a done callback runs on the loop iteration after the task ends
+
+    assert "request: returned 'done'" in timeline.labels()
+
+
+@pytest.mark.asyncio
+async def test_a_followed_task_still_pending_at_the_failure_is_noted_as_pending() -> None:
+    timeline = Timeline()
+    task = asyncio.create_task(asyncio.Event().wait())
+    timeline.follow(task, "request")
+
+    with pytest.raises(TimeoutError) as caught:
+        async with timeline.capture():
+            raise TimeoutError("budget missed")
+
+    assert "request: still pending when the failure left the recorded block" in caught.value.__notes__[0]
+    task.cancel()
+    await asyncio.wait({task})
+
+
+def _lags_ms(timeline: Timeline) -> list[int]:
+    return [int(label.split()[3]) for label in timeline.labels() if label.startswith("event loop lagged")]

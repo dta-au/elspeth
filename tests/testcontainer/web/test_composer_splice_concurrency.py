@@ -219,8 +219,8 @@ class _BlockingSpliceComposer:
         replayed = bool(result.data["already_applied"])
         self.already_applied.append(replayed)
         if len(self.input_versions) == 1:
-            self._timeline.mark("compose call 1: first_call_started set")
             self.first_call_started.set()
+            self._timeline.mark("compose call 1: first_call_started set")
             await self.release_first_call.wait()
         else:
             self.second_call_started.set()
@@ -230,8 +230,15 @@ class _BlockingSpliceComposer:
         )
 
 
-def _record_operation_path(timeline: Timeline, worker: ComposerAsyncWorker, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Mark the inline driver's steps: reaper and claim passes, the claim in the worker pool, the job and its start."""
+def _record_operation_path(
+    timeline: Timeline, worker: ComposerAsyncWorker, service: SessionServiceImpl, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mark the inline driver's steps, each worker-pool call where it runs, and the turn's session reads and writes.
+
+    A pool call's "running in the worker pool" mark comes from the pool thread, so the gap before it is
+    queueing. In the job, a session-lock wait shows as queued-outcome checks repeating every 0.25 s before
+    the durable start runs.
+    """
 
     def timed(label: str, method: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
         async def run(*args: Any, **kwargs: Any) -> Any:
@@ -243,21 +250,50 @@ def _record_operation_path(timeline: Timeline, worker: ComposerAsyncWorker, monk
 
         return run
 
+    def pooled(label: str, method: Callable[..., Any]) -> Callable[..., Any]:
+        def run(*args: Any, **kwargs: Any) -> Any:
+            timeline.mark(f"{label} running in the worker pool")
+            try:
+                return method(*args, **kwargs)
+            finally:
+                timeline.mark(f"{label} finished")
+
+        return run
+
     authority = worker._authority
-    real_claim_next = authority.claim_next
-
-    def timed_claim_next(*args: Any, **kwargs: Any) -> Any:
-        timeline.mark("claim_next running in the worker pool")
-        try:
-            return real_claim_next(*args, **kwargs)
-        finally:
-            timeline.mark("claim_next finished")
-
+    operations = service.session_operation_authority
     monkeypatch.setattr(worker, "reap_once", timed("reaper pass", worker.reap_once))
     monkeypatch.setattr(worker, "_claim_once", timed("claim pass", worker._claim_once))
-    monkeypatch.setattr(worker, "_job", timed("operation job (then session lock, start, lease)", worker._job))
+    monkeypatch.setattr(worker, "_job", timed("operation job", worker._job))
+    monkeypatch.setattr(worker, "_queued_outcome", timed("queued-outcome check", worker._queued_outcome))
     monkeypatch.setattr(worker, "_run_started", timed("operation running under its lease", worker._run_started))
-    monkeypatch.setattr(authority, "claim_next", timed_claim_next)
+    monkeypatch.setattr(authority, "list_expired_queued", pooled("list_expired_queued", authority.list_expired_queued))
+    monkeypatch.setattr(authority, "list_expired_running", pooled("list_expired_running", authority.list_expired_running))
+    monkeypatch.setattr(authority, "claim_next", pooled("claim_next", authority.claim_next))
+    monkeypatch.setattr(authority, "get_for_turn", pooled("get_for_turn", authority.get_for_turn))
+    monkeypatch.setattr(authority, "renew_claim", pooled("renew_claim", authority.renew_claim))
+    monkeypatch.setattr(
+        operations,
+        "start_composer_async_operation",
+        pooled("durable start", operations.start_composer_async_operation),
+    )
+    monkeypatch.setattr(service, "get_session", timed("session read get_session", service.get_session))
+    monkeypatch.setattr(
+        service,
+        "load_graph_recovery_context",
+        timed("session read load_graph_recovery_context", service.load_graph_recovery_context),
+    )
+    monkeypatch.setattr(
+        service,
+        "add_message_with_transcript",
+        timed("session write add_message_with_transcript", service.add_message_with_transcript),
+    )
+    monkeypatch.setattr(service, "get_messages", timed("session read get_messages", service.get_messages))
+    monkeypatch.setattr(
+        service,
+        "list_composition_proposals",
+        timed("session read list_composition_proposals", service.list_composition_proposals),
+    )
 
 
 @pytest.mark.asyncio
@@ -266,7 +302,7 @@ async def test_concurrent_http_splices_serialize_reload_and_apply_once(tmp_path:
     app, service = _make_app(tmp_path)
     composer = _BlockingSpliceComposer(timeline)
     app.state.composer_service = composer
-    _record_operation_path(timeline, app.state.composer_async_worker, monkeypatch)
+    _record_operation_path(timeline, app.state.composer_async_worker, service, monkeypatch)
 
     async with timeline.capture(), AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         created = await client.post("/api/sessions", json={"title": "Splice concurrency proof"})
@@ -279,7 +315,11 @@ async def test_concurrent_http_splices_serialize_reload_and_apply_once(tmp_path:
             timeline.mark("first message accepted (202); inline driver task created")
             try:
                 timeline.mark("2 s wait for the first compose call started")
-                await asyncio.wait_for(composer.first_call_started.wait(), timeout=2.0)
+                try:
+                    await asyncio.wait_for(composer.first_call_started.wait(), timeout=2.0)
+                except TimeoutError:
+                    timeline.mark("2 s wait for the first compose call timed out")
+                    raise
                 timeline.mark("2 s wait for the first compose call ended: started")
                 refused = await client.post(path, json=message_body("Insert the same transform", state_id=initial_record.id))
                 assert refused.status_code == 409, refused.text
