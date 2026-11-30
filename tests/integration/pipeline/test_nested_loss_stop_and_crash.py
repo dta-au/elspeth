@@ -34,6 +34,7 @@ from elspeth.core.checkpoint import CheckpointManager
 from elspeth.core.config import CheckpointSettings
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
+from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import group_losses_table, token_work_items_table
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator
@@ -111,7 +112,43 @@ def _mark(name: str, source: str, target: str, value: str) -> str:
       operations: [{{{{target: {name}, expression: "'{value}'"}}}}]"""
 
 
-_SLOW_BRANCH = _mark("tail_b", "outer_b", "b_1", "b") + _mark("tail_b2", "b_1", "b_out", "b2")
+# The other outer branch runs through a collector group of its own, so it reaches the
+# enclosing closer some passes after the first branch's group has failed.
+_LATE_BRANCH = """
+  - name: explode_b
+    plugin: json_explode
+    input: outer_b
+    on_success: b_page_in
+    on_error: discard
+    options:
+      array_field: more
+      output_field: extra
+      schema: {{mode: observed}}
+  - name: lift_b
+    plugin: value_transform
+    input: b_page_in
+    on_success: b_pages
+    on_error: discard
+    options:
+      schema: {{mode: observed}}
+      operations:
+        - target: m
+          expression: "row['extra'] * 10\""""
+
+_LATE_CLOSER = """
+  - name: stitch_b
+    plugin: batch_stats
+    input: b_pages
+    on_success: b_out
+    options:
+      value_field: m
+      schema: {{mode: observed}}"""
+
+_LATE_SCOPE = """
+  - name: late_pages
+    opener: explode_b
+    closer: stitch_b
+    policy: require_all"""
 
 _INNER_FORK = """
   - name: inner_fork
@@ -158,7 +195,9 @@ collectors:
     on_success: stitched
     options:
       value_field: n
-      schema: {{mode: observed}}
+      schema: {{mode: observed}}"""
+
+_INNER_SCOPE_DECLARED = """
 scopes:
   - name: document_pages
     opener: explode
@@ -185,50 +224,34 @@ def _loses_item(lost: int) -> Loses:
     return lambda transform, row: transform._operations[0].expression == "row['item'] * 10" and row["item"] == lost
 
 
-_FORK_DOCS = [{"id": 1, "value": 10}]
-_SCOPE_DOCS = [{"id": 1, "items": [1, 2]}]
+_DOCS = [{"id": 1, "value": 10, "items": [1, 2], "more": [7, 8]}]
 
-# name -> (settings, source rows, the transform call that fails)
-_SHAPES: dict[str, tuple[str, list[dict[str, Any]], Loses]] = {
+_NESTED_FORK = (
+    _HEAD.rstrip("\n")
+    + _INNER_FORK
+    + _mark("mark_a1", "inner_a1", "in_a1", "a1")
+    + _mark("mark_a2", "inner_a2", "in_a2", "a2")
+    + _LATE_BRANCH
+    + "\ncollectors:"
+    + _LATE_CLOSER
+    + "\nscopes:"
+    + _LATE_SCOPE
+    + _INNER_COALESCE
+    + _OUTER_COALESCE.replace("INNER", "merge_inner")
+)
+_NESTED_SCOPE = _HEAD.rstrip("\n") + _INNER_SCOPE + _LATE_BRANCH + _SCOPE_CLOSER + _LATE_CLOSER + _INNER_SCOPE_DECLARED + _LATE_SCOPE
+
+# name -> (settings, the transform call that fails)
+_SHAPES: dict[str, tuple[str, Loses]] = {
     # a failed inner coalesce loses a member of an enclosing coalesce
-    "coalesce-in-coalesce": (
-        _HEAD.rstrip("\n")
-        + _INNER_FORK
-        + _mark("mark_a1", "inner_a1", "in_a1", "a1")
-        + _mark("mark_a2", "inner_a2", "in_a2", "a2")
-        + _SLOW_BRANCH
-        + _INNER_COALESCE
-        + _OUTER_COALESCE.replace("INNER", "merge_inner"),
-        _FORK_DOCS,
-        _writes("a2"),
-    ),
+    "coalesce-in-coalesce": (_NESTED_FORK, _writes("a2")),
     # the same, with every inner branch lost: the inner group fails holding no member
-    "coalesce-in-coalesce-losing-both": (
-        _HEAD.rstrip("\n")
-        + _INNER_FORK
-        + _mark("mark_a1", "inner_a1", "in_a1", "a1")
-        + _mark("mark_a2", "inner_a2", "in_a2", "a2")
-        + _SLOW_BRANCH
-        + _INNER_COALESCE
-        + _OUTER_COALESCE.replace("INNER", "merge_inner"),
-        _FORK_DOCS,
-        lambda transform, _row: transform._operations[0].expression in {"'a1'", "'a2'"},
-    ),
+    "coalesce-in-coalesce-losing-both": (_NESTED_FORK, lambda transform, _row: transform._operations[0].expression in {"'a1'", "'a2'"}),
     # a failed collector group loses a member of an enclosing coalesce
-    "collector-in-coalesce": (
-        _HEAD.rstrip("\n") + _INNER_SCOPE + _SLOW_BRANCH + _SCOPE_CLOSER + "\ncoalesce:" + _OUTER_COALESCE.replace("INNER", "stitched"),
-        _SCOPE_DOCS,
-        _loses_item(2),
-    ),
+    "collector-in-coalesce": (_NESTED_SCOPE + "\ncoalesce:" + _OUTER_COALESCE.replace("INNER", "stitched"), _loses_item(2)),
     # a failed collector group loses a member of an enclosing row union
     "collector-in-row-union": (
-        _HEAD.rstrip("\n")
-        + _INNER_SCOPE
-        + _SLOW_BRANCH
-        + _mark("finalize", "union_release", "out", "done")
-        + _SCOPE_CLOSER
-        + _OUTER_ROW_UNION,
-        _SCOPE_DOCS,
+        _NESTED_SCOPE.replace("\ncollectors:", _mark("finalize", "union_release", "out", "done") + "\ncollectors:") + _OUTER_ROW_UNION,
         _loses_item(2),
     ),
 }
@@ -236,11 +259,11 @@ _SHAPES: dict[str, tuple[str, list[dict[str, Any]], Loses]] = {
 
 def _build(root: Path, shape: str, *, purpose: SinkEffectExecutionPurpose = SinkEffectExecutionPurpose.FRESH) -> dict[str, Any]:
     """Build the pipeline through the production path, with every object new."""
-    settings_yaml, docs, _loses = _SHAPES[shape]
+    settings_yaml, _loses = _SHAPES[shape]
     root.mkdir(parents=True, exist_ok=True)
     input_path = root / "docs.jsonl"
     if purpose is SinkEffectExecutionPurpose.FRESH:
-        input_path.write_text("\n".join(json.dumps(doc) for doc in docs) + "\n")
+        input_path.write_text("\n".join(json.dumps(doc) for doc in _DOCS) + "\n")
     settings = load_settings_from_yaml_string(settings_yaml.format(input_path=input_path, out_path=root / "out.jsonl"))
     with passthrough_batch_plugins():
         bundle = instantiate_plugins_from_config(settings, preflight_mode=True, sink_effect_purpose=purpose)
@@ -323,7 +346,7 @@ def _leased_claims(env: dict[str, Any]) -> int:
 def test_a_stop_that_leaves_nothing_to_do_is_not_interrupted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_property: Callable[[str, object], None], shape: str
 ) -> None:
-    result = sweep_stops(tmp_path, monkeypatch, _builder(shape), _SHAPES[shape][2])
+    result = sweep_stops(tmp_path, monkeypatch, _builder(shape), _SHAPES[shape][1])
 
     print(tally(shape, result))
     for line in (*result.nothing_left, *result.silent, *result.refused_unsettled):
@@ -335,6 +358,32 @@ def test_a_stop_that_leaves_nothing_to_do_is_not_interrupted(
     assert result.silent == []
     assert result.refused_unsettled == []
     assert result.classes["resumed-equal"] > 0
+
+
+@pytest.mark.parametrize("shape", sorted(set(_SHAPES) - {"coalesce-in-coalesce-losing-both"}))
+def test_a_loss_recorded_as_the_enclosing_closer_is_told_is_never_replayed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str
+) -> None:
+    monkeypatch.setattr(ValueTransform, "process", _lose(_SHAPES[shape][1], ValueTransform.process))
+    replayed: list[str] = []
+    original_adopt = TokenSchedulerRepository.adopt_group_losses
+
+    def recording_adopt(self: TokenSchedulerRepository, **kwargs: Any) -> Any:
+        replayed.extend(kwargs["loss_ids"])
+        return original_adopt(self, **kwargs)
+
+    monkeypatch.setattr(TokenSchedulerRepository, "adopt_group_losses", recording_adopt)
+    env = _build(tmp_path, shape)
+
+    _run(env, threading.Event())
+
+    with env["db"].connection() as conn:
+        escalated = conn.execute(
+            select(group_losses_table.c.loss_id, group_losses_table.c.adopted_epoch).where(group_losses_table.c.reason == "group_failed")
+        ).all()
+    assert len(escalated) == 1
+    assert escalated[0].adopted_epoch is not None
+    assert escalated[0].loss_id not in replayed
 
 
 class _ProcessFault(RuntimeError):
@@ -360,7 +409,7 @@ class _FaultAtRead(threading.Event):
 def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_property: Callable[[str, object], None], shape: str
 ) -> None:
-    monkeypatch.setattr(ValueTransform, "process", _lose(_SHAPES[shape][2], ValueTransform.process))
+    monkeypatch.setattr(ValueTransform, "process", _lose(_SHAPES[shape][1], ValueTransform.process))
     control_root = tmp_path / "control"
     control_env = _build(control_root, shape)
     counting = _FaultAtRead()

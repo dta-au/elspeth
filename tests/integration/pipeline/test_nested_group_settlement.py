@@ -448,10 +448,12 @@ def test_nested_inner_failure_settles_outer_member(run_pipeline) -> None:
     assert result.non_terminal_tokens() == []
 
 
-def test_escalated_loss_is_committed_as_applied(run_pipeline, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The inner group's failure stages a loss for the enclosing closer and tells that closer in
-    memory at once. Like a direct loss whose closer was told, it is committed already adopted,
-    so no replay adopts it."""
+def test_loss_staged_by_the_intake_escalation_pass_is_adopted_by_the_replay(run_pipeline, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Here the inner group fails while it holds no member, so no settlement walk runs: the
+    intake's escalation pass stages the enclosing member's loss without telling the enclosing
+    closer. That loss is committed unadopted, and the next pass's replay is its one application.
+    The inner branch's own loss, whose closer was told inside its claim, is committed already
+    adopted and is never replayed."""
     replayed: list[str] = []
     original_adopt = TokenSchedulerRepository.adopt_group_losses
 
@@ -466,7 +468,7 @@ def test_escalated_loss_is_committed_as_applied(run_pipeline, monkeypatch: pytes
     escalated = [row for row in rows if row.reason == "group_failed"]
     direct = [row for row in rows if row.reason != "group_failed"]
     assert len(escalated) == 1 and len(direct) == 1
-    assert replayed == []
+    assert replayed == [escalated[0].loss_id]
     assert [row.adopted_epoch for row in rows].count(None) == 0
 
 
