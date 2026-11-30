@@ -76,6 +76,7 @@ class _EarlyCompletionResume:
         self.factory.scheduler.leases.verify_resume_coverage.return_value = None
         self.factory.barrier_restore.pending_empty_expansion_groups.return_value = ()
         self.factory.barrier_restore.collector_groups_awaiting_verdict.return_value = ()
+        self.factory.scheduler.list_unadopted_group_losses.return_value = []
         self.factory.data_flow.sweep_deferred_invariants_or_crash = MagicMock(spec=object)
         self.factory.run_lifecycle.finalize_run = MagicMock(spec=object)
         self.token = _make_heartbeat_safe_token(run_id, self.factory)

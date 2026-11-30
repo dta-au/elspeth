@@ -1058,6 +1058,7 @@ class ResumeCoordinator:
             has_active_scheduler_work = not state.has_restored_barrier_work and factory.scheduler.count_active_work(run_id=run_id) > 0
             pending_empty_collector_groups: tuple[tuple[str, str], ...] = ()
             collector_groups_awaiting_verdict: tuple[CollectorGroupAwaitingVerdict, ...] = ()
+            has_unadopted_group_loss = False
             if not state.has_restored_barrier_work and not has_active_scheduler_work:
                 require_all_opener_node_ids = tuple(
                     str(node_id)
@@ -1075,15 +1076,13 @@ class ResumeCoordinator:
                     run_id=run_id,
                     closers=graph.get_group_bindings().collector_closers(),
                 )
-            if has_active_scheduler_work or pending_empty_collector_groups or collector_groups_awaiting_verdict or snapshot_rows:
+                # A loss no leader has adopted is replayed by the first intake
+                # pass, whatever its closer and whatever the group's policy.
+                has_unadopted_group_loss = bool(factory.scheduler.list_unadopted_group_losses(run_id=run_id))
+            has_owed_group_work = bool(pending_empty_collector_groups or collector_groups_awaiting_verdict or has_unadopted_group_loss)
+            if has_active_scheduler_work or has_owed_group_work or snapshot_rows:
                 resume_failure_counter_baseline = _derive_resume_failure_counter_baseline(factory, run_id)
-            if (
-                not state.has_restored_barrier_work
-                and not has_active_scheduler_work
-                and not pending_empty_collector_groups
-                and not collector_groups_awaiting_verdict
-                and not snapshot_rows
-            ):
+            if not state.has_restored_barrier_work and not has_active_scheduler_work and not has_owed_group_work and not snapshot_rows:
                 check_combined_coordination_latch()
                 # No work and no restored barrier holds: nothing remains for a
                 # journal restore to mint, so the coverage check is complete here.
