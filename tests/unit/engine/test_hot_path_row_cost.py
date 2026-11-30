@@ -24,10 +24,12 @@ not one statement. Moving lines above a _KNOWN_SUPERLINEAR key requires a re-pin
 from __future__ import annotations
 
 import cProfile
+import gc
 import pstats
 import re
 import threading
 import time
+import weakref
 from collections import Counter
 from collections.abc import Iterator, Mapping
 from pathlib import Path
@@ -554,12 +556,24 @@ def _profiled_run(shape: str, rows: int, db: LandscapeDB, root: Path) -> tuple[C
     event.listen(engine, "before_cursor_execute", before_cursor_execute)
     event.listen(engine, "commit", on_commit)
     try:
-        profiler = cProfile.Profile()
-        profiler.enable()
+        # The profiler counts every elspeth call the process makes while it is enabled,
+        # including calls the cyclic collector makes: an earlier test's unreachable app runs
+        # its weakref finalizers (web/app.py _close_readiness_runner) whenever a collection
+        # reaches it, which would read as one call at whichever size it lands in. Collect that
+        # garbage now, and keep the collector off until the profiler stops.
+        gc.collect()
+        collector_was_enabled = gc.isenabled()
+        gc.disable()
         try:
-            _pipeline(shape, rows, db, root)
+            profiler = cProfile.Profile()
+            profiler.enable()
+            try:
+                _pipeline(shape, rows, db, root)
+            finally:
+                profiler.disable()
         finally:
-            profiler.disable()
+            if collector_was_enabled:
+                gc.enable()
         package_dir = Path(elspeth.__file__).resolve().parent
         for (filename, line, name), (_primitive, calls_total, _own_time, _cumulative, _callers) in pstats.Stats(profiler).stats.items():
             path = Path(filename).resolve()
@@ -710,6 +724,76 @@ def test_oracle_names_a_quadratic_function() -> None:
     profiles = {size: {function: size * size} for size in _SIZES}
     with pytest.raises(AssertionError, match=r"synthetic/quadratic\.py:1:helper"):
         _assert_oracle(profiles, "synthetic measurement")
+
+
+class _CycleNode:
+    partner: _CycleNode
+
+
+def _counted_readiness_close(calls: Mapping[str, int]) -> list[str]:
+    return sorted(key for key in calls if key.endswith((":_close_readiness_runner", "readiness.py:640:close")))
+
+
+def test_profile_window_excludes_finalizers_of_earlier_garbage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The CI shape: an earlier app is unreachable cyclic garbage whose weakref finalizer
+    # closes its readiness runner. A collection inside the window would count that call.
+    from elspeth.web.app import _close_readiness_runner
+    from elspeth.web.readiness import ReadinessProbeRunner
+
+    first = _CycleNode()
+    second = _CycleNode()
+    first.partner, second.partner = second, first
+    finalizer = weakref.finalize(first, _close_readiness_runner, ReadinessProbeRunner())
+    del first, second
+
+    # An explicit collection runs even while the collector is disabled, so it reaches the
+    # planted garbage inside the window unless the window collected it beforehand.
+    real_pipeline = _pipeline
+
+    def pipeline_that_collects(shape: str, rows: int, db: LandscapeDB, root: Path) -> None:
+        gc.collect()
+        real_pipeline(shape, rows, db, root)
+
+    monkeypatch.setitem(globals(), "_pipeline", pipeline_that_collects)
+    db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}")
+    try:
+        _counts, calls = _profiled_run("linear", 1, db, tmp_path / "payload")
+    finally:
+        db.close()
+
+    assert not finalizer.alive, "the planted garbage was never collected; the test proves nothing"
+    assert _counted_readiness_close(calls) == []
+
+
+def test_profile_window_runs_no_automatic_collection(tmp_path: Path) -> None:
+    # Every automatic collection calls the real finalizer target. At a threshold of one,
+    # the pipeline's own allocations would trigger many inside the window if the
+    # collector were left on.
+    from elspeth.web.app import _close_readiness_runner
+    from elspeth.web.readiness import ReadinessProbeRunner
+
+    runner = ReadinessProbeRunner()
+    collections: list[int] = []
+
+    def on_collection(phase: str, _info: dict[str, int]) -> None:
+        if phase == "start":
+            collections.append(1)
+            _close_readiness_runner(runner)
+
+    threshold = gc.get_threshold()
+    gc.callbacks.append(on_collection)
+    gc.set_threshold(1)
+    db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}")
+    try:
+        _counts, calls = _profiled_run("linear", 1, db, tmp_path / "payload")
+    finally:
+        db.close()
+        gc.set_threshold(*threshold)
+        gc.callbacks.remove(on_collection)
+        runner.close()
+
+    assert collections, "no collection ran at all; the test proves nothing"
+    assert _counted_readiness_close(calls) == []
 
 
 @pytest.mark.parametrize("shape", ("linear", "fork"))
