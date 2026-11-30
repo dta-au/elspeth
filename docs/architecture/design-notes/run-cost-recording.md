@@ -233,10 +233,6 @@ run as well as SQLite: PostgreSQL reflects a one-element `IN` as `=`.
   operation (INFERRED: each poll is its own call row; confirm when building),
   local filesystem calls, writes to the operator's own database, and the
   gateway's readiness check (`plugins/transforms/llm/providers/gateway.py:878`).
-- **`NOT_INCURRED`** also covers a call recorded but never sent: a row whose
-  stored evidence says `request_sent=False` (section 2). The client error
-  carries that fact, so a provider writing the logical row for the same
-  refused request passes `NotIncurred` too.
 - **Transport rows (`CHARGED_ON_PAIRED_ROW`).** The gateway and OpenRouter
   LLM providers write two rows per call. The shared HTTP client writes a raw
   `HTTP` transport row, and the provider then writes the logical `LLM` row
@@ -290,6 +286,14 @@ run as well as SQLite: PostgreSQL reflects a one-element `IN` as `=`.
   the plugin passed, and usage roll-ups leave `NOT_INCURRED` rows out. The
   same override applies to a refusal record: a refused replayed call is
   `NOT_INCURRED`, not billable.
+- **`NOT_INCURRED`** also covers a call recorded but never sent (section 2).
+  It is decided at write time, by the code that records `request_sent=False`:
+  that fact sits in the call's error data, not in a column, so a roll-up
+  cannot decide it later. The limiter refusal carries it as an attribute
+  (`plugins/infrastructure/clients/http.py:257`), so a provider writing the
+  logical row for the same refused request passes `NotIncurred` too. Every
+  client that can refuse before sending must expose the same fact; the build
+  checks each one.
 - **`cost_unknown_reason`** is one of: `PROVIDER_DID_NOT_REPORT`,
   `NO_PRICE_TABLE_FOR_SERVICE`, `PRICE_TABLE_UNAVAILABLE`,
   `MODEL_NOT_IN_PRICE_TABLE`, `PRICE_NOT_LOOKED_UP`,
@@ -318,7 +322,7 @@ in `contracts/`; the composer type is left alone.
 | unrecognised service tier, which comes from the response (`:643-644`, `:297`) | `RESPONSE_NOT_PARSED` |
 | pricing library not installed (`:653-662`) | `PRICE_TABLE_UNAVAILABLE` |
 | the model name would sign in, or would query a provider (`:664-673`) | `PRICE_NOT_LOOKED_UP` |
-| the catalogue has no entry for the model: `get_model_info` raises (`:676`; measured on the installed library, it raises for an unmapped name) | `MODEL_NOT_IN_PRICE_TABLE` |
+| the catalogue has no entry for the model: `get_model_info` raises (`:676`; MEASURED on the installed library 1.102.2 with the bundled map: an unmapped name raises, and today's code logs `calculator_exception`; a mapped control model prices) | `MODEL_NOT_IN_PRICE_TABLE` |
 | no real rates in the catalogue (`:677-678`); cache-write rate missing (`:690-697`) | `MODEL_NOT_IN_PRICE_TABLE` |
 | the cost calculation raised, or returned a malformed result (`:720-755`) | `PRICE_CALCULATION_FAILED` |
 | malformed reported value (`:758-770`); malformed private data (`:306-312`) | `RESPONSE_NOT_PARSED` |
@@ -367,7 +371,8 @@ One typed value is passed wherever a call is already recorded:
 ```
 CallBilling(
     usage: tuple[UsageLine, ...],
-    cost: ReportedCost | ComputedCost | UnknownCost | NotBillable | NotIncurred,
+    cost: ReportedCost | ComputedCost | UnknownCost | NotBillable | NotIncurred
+          | ChargedOnPairedRow,
 )
 ```
 
@@ -398,7 +403,8 @@ These are frozen dataclasses over enums and integers, checked with
     afterwards.
   - The design: the caller passes a typed `BillingRule` with the request. It
     is either a fixed verdict (a poll is `NOT_BILLABLE`; a fetch records
-    `BYTES_IN` measured from the response) or an owned parser that the client
+    `BYTES_IN` measured from the response; the gateway's and OpenRouter's
+    request is `CHARGED_ON_PAIRED_ROW`) or an owned parser that the client
     runs on the response before its single write.
   - `BillingRule` is a **required** argument, with no default, on every
     public request method of the audited HTTP client. Most spending services
@@ -445,8 +451,11 @@ the refusal records below.
   the total.
   Failed LLM calls already carry a cost (`contracts/call_data.py:284-286`).
   One sub-figure is shown: "of which repeated attempts". For each token at
-  each node, every node state after that pair's first state is a repeated
-  attempt. That covers retries within a run, a work item reclaimed after a
+  each node, the first state is the one with the earliest `started_at`
+  (`schema.py:1602`), ties broken by `attempt`; every later state of that
+  pair is a repeated attempt. Buffering a token into a batch writes no node
+  state (the only node-state opener in `engine/executors/aggregation.py` is
+  the flush, `:852`), so a batch's first flush is not a repeat. That covers retries within a run, a work item reclaimed after a
   peer's lease expired (`engine/scheduler_drain.py:962-973`), a node run
   again after a resume, and the flush of a retry batch (it is a second state
   of the same first-member token at the same node,
@@ -525,9 +534,10 @@ the refusal records below.
     `NOT_BILLABLE` call (a real poll, say) is not billable. A refused
     `CHARGED_ON_PAIRED_ROW` row with nothing pointing at it is a billable
     `UNKNOWN` call (section 4.2), so a sent request is never left out.
-  - The refusal write is best effort today (section 2). Making it durable
-    is part of this build; until then, a refusal lost to a database fault
-    is the one way a sent call can be missing, and section 7 says so.
+  - The refusal write is best effort (section 2). A refusal lost to a
+    database fault is the one way a sent call can be missing, and section 7
+    says so. Whether that write can be made more durable is left to the
+    builder (section 12).
 - **Run total.** Summed from calls and refusal records, never from rows. The
   identity to test is: row-owned + shared + overhead + refused after dispatch
   = run total.
@@ -557,7 +567,7 @@ the refusal records below.
   (record that as a `REQUESTS` line measured from the response);
 - whether a timed-out or failed call was billed;
 - a call refused by a fence whose refusal record was itself lost to a
-  database fault, until that write is made durable (section 6);
+  database fault (section 6);
 - storage, egress, tracing ingestion, or host compute;
 - price changes after the run.
 
@@ -576,7 +586,7 @@ system sees only part of the real cost, and the display must say so.
 - The fence-refusal record and its event context gain the `billing` fields
   (usage lines are a nested list, so the flat scalar context becomes a typed
   nested shape), the cache-write and cache-read counts, and
-  `transport_call_id`. The write becomes durable rather than best effort.
+  `transport_call_id`.
 - `batches.aggregation_state_id` is written when the flush state opens, not
   only at completion (section 6).
 - Exporter: new cost fields on call records, a `call_usage` record type, and
@@ -801,6 +811,9 @@ build.
   `contracts/contexts.py`. Also `pdf_rasterize.py:953`, which records through
   `record_row_call`.
 - Whether the Power Automate sink writes two rows per request (section 4.2).
+- Whether the fence-refusal write can be made more durable than best
+  effort. The fault that loses it is usually the same fault that refused the
+  call, so this needs analysis, not a promise.
 - That reconciliation records a response-lost row for a sink effect whose
   returned write was refused on leader loss
   (`core/landscape/execution/sink_effect_lifecycle.py:707`).
