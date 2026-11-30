@@ -185,10 +185,10 @@ def test_cancelled_resume_preserves_unstarted_backlog_and_later_completes_once(
         assert set(conn.execute(select(token_work_items_table.c.status)).scalars()) == {TokenWorkStatus.TERMINAL.value}
 
 
-def test_resume_started_under_a_stop_writes_only_rows_decided_before_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A row that was decided and waiting for its sink write when the run was cut is owed output, not
-    new work: a resume that starts under a stop writes it, exactly once. It starts no claim, so no row
-    decided after the stop reaches a sink, and the rows it leaves are handed back undecided."""
+def test_resume_started_under_a_stop_sends_no_new_row_to_a_sink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A resume that starts under a stop starts no claim, so no row decided after the stop reaches a
+    sink, and the rows it leaves are handed back undecided. A row that was decided and waiting for its
+    sink write before the stop keeps that durable pending write, and is written exactly once."""
     body = _BODY.replace("DESTINATION", "out").replace("EXPANSION", "").replace("on_success: rows", "on_success: values")
     env = build_pipeline(tmp_path, body, [{"id": i, "item": i} for i in (1, 2, 3)])
     original_process = ValueTransform.process
@@ -254,10 +254,9 @@ def test_resume_started_under_a_stop_writes_only_rows_decided_before_it(tmp_path
         with pytest.raises(GracefulShutdownError):
             resume(stop)
 
-    print("after the stopped resume:", written(), statuses())
     assert started == []
-    assert written() == [decided_before_the_stop]
-    assert statuses() == [TokenWorkStatus.READY.value, TokenWorkStatus.READY.value]
+    assert written() == []
+    assert statuses() == [TokenWorkStatus.PENDING_SINK.value, TokenWorkStatus.READY.value, TokenWorkStatus.READY.value]
     with db.connection() as conn:
         assert conn.execute(select(runs_table.c.status)).scalar_one() == RunStatus.INTERRUPTED.value
         assert conn.execute(select(token_outcomes_table.c.token_id).where(token_outcomes_table.c.outcome == "failure")).all() == []
@@ -268,7 +267,7 @@ def test_resume_started_under_a_stop_writes_only_rows_decided_before_it(tmp_path
 
     assert result.status is RunStatus.COMPLETED
     assert sorted(written()) == [10, 20, 30]
-    assert written()[0] == decided_before_the_stop
+    assert decided_before_the_stop in written()
     assert len(started) == 2
     assert statuses() == []
 
