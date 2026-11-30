@@ -3507,7 +3507,7 @@ class RowProcessor:
             return []
         # A loss staged for an enclosing closer by an inner group's failure is
         # always left for the intake replay.
-        return self._notify_closer_of_loss(binding, frame, current_token, effective_reason, child_items, commit_as_applied=True)
+        return self._notify_closer_of_loss(binding, frame, current_token, effective_reason, child_items, commit_as_applied=not escalated)
 
     def _mark_staged_loss_applied_in_claim(self, frame: LineageFrame, epoch: int) -> None:
         """Record on the staged loss that its closer was told of it inside this claim."""
