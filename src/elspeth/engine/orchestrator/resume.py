@@ -299,7 +299,7 @@ def run_resume_processing_loop(
             # snapshot rows, and rows a timeout sweep above released. The
             # durable PENDING_SINK rehydration sees those same tokens; retain
             # only results not accumulated this pass.
-            already_pending = {token.token_id for bucket in pending_tokens.values() for token, _ in bucket if not bucket}
+            already_pending = {token.token_id for bucket in pending_tokens.values() for token, _ in bucket}
             results = processor.drain_scheduled_work(ctx)
             newly_recovered = tuple(result for result in results if result.token.token_id not in already_pending)
             counters.rows_processed += len({result.token.row_id for result in newly_recovered})
