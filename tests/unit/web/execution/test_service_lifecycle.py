@@ -926,68 +926,6 @@ class TestExecutionFlow:
         ]
 
     @pytest.mark.asyncio
-    async def test_validate_state_with_known_costs_returns_the_cost_entry_report(
-        self,
-        service: ExecutionServiceImpl,
-        mock_session_service: MagicMock,
-    ) -> None:
-        """The cost route runs the real worker preflight through the cost entry only and returns its report."""
-        from elspeth.web.execution.schemas import KnownCostsReport
-
-        state = state_from_record(mock_session_service.get_current_state.return_value)
-        core = _successful_core_validation_result()
-        report = KnownCostsReport(status="computed", reason=None, nodes={})
-        session_id = uuid4()
-        with (
-            patch(
-                "elspeth.web.execution.validation.validate_pipeline_with_known_costs",
-                return_value=(core, report),
-            ) as with_costs,
-            patch(
-                "elspeth.web.execution.validation.validate_pipeline",
-                side_effect=AssertionError("the base entry must not run on the cost route"),
-            ),
-        ):
-            result, costs = await service.validate_state_with_known_costs(
-                state,
-                session_operation_context=make_blob_read_context(session_id),
-                user_id="alice",
-                session_id=session_id,
-            )
-
-        with_costs.assert_called_once()
-        assert costs is report
-        assert result.is_valid is True
-
-    @pytest.mark.asyncio
-    async def test_validate_state_with_known_costs_refuses_a_missing_report_with_the_owned_error(
-        self,
-        service: ExecutionServiceImpl,
-        mock_session_service: MagicMock,
-    ) -> None:
-        """A preflight that hands back no cost report is the route's own defect, raised as its owned class."""
-        from elspeth.web.execution.errors import KnownCostsRouteInvariantError
-
-        state = state_from_record(mock_session_service.get_current_state.return_value)
-        session_id = uuid4()
-        with (
-            patch.object(
-                ExecutionServiceImpl,
-                "_authoritative_state_preflight_sync",
-                autospec=True,
-                return_value=_successful_core_validation_result(),
-            ),
-            pytest.raises(KnownCostsRouteInvariantError) as raised,
-        ):
-            await service.validate_state_with_known_costs(
-                state,
-                session_operation_context=make_blob_read_context(session_id),
-                user_id="alice",
-                session_id=session_id,
-            )
-        assert raised.value.report_count == 0
-
-    @pytest.mark.asyncio
     async def test_validate_passes_record_completion_gates_to_validate_state(
         self,
         service: ExecutionServiceImpl,

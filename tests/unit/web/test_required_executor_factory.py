@@ -28,9 +28,12 @@ from tests.helpers.composer_operations import build_composer_operation_app
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("latch", ["instance_draining", "required_generation_unavailable"])
-async def test_cached_ready_refuses_immediately_for_exact_local_latch(tmp_path, latch) -> None:
+async def test_cached_ready_refuses_immediately_for_exact_local_latch(tmp_path, latch, monkeypatch) -> None:
     fixture = await build_composer_operation_app(tmp_path)
     app = fixture.app
+    # One instant, so the seeded report cannot outlive the cache's two-second
+    # TTL on a slow runner and send the first request into real probes.
+    monkeypatch.setattr(app.state.readiness_cache, "_now", lambda: 1000.0)
 
     async def healthy():
         return ReadinessReport(True, (ReadinessCheck("controlled", True, "healthy"),))
