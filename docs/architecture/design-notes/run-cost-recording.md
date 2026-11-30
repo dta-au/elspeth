@@ -271,8 +271,9 @@ run as well as SQLite: PostgreSQL reflects a one-element `IN` as `=`.
   `:1080-1090`). The reconcile is a real request: a Power Automate `status`
   POST, which triggers a flow run (`plugins/sinks/power_automate.py:351-355`),
   or a Dataverse GET (`plugins/sinks/dataverse.py:787`). It counts as its own
-  call. Both sinks declare their reconcile action billable (this design's
-  call).
+  call. The Power Automate sink declares its reconcile action billable,
+  because the status POST triggers a flow run (this design's call); whether
+  Dataverse's reconcile GET is billable is open (section 13, point 2).
   The Power Automate client also writes an audited-client row for the same
   request (`plugins/infrastructure/clients/power_automate.py:313`, `:327`).
   It is paired the same way: that row is `CHARGED_ON_PAIRED_ROW`, and the
