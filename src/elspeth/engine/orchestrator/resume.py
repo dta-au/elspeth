@@ -327,6 +327,8 @@ def run_resume_processing_loop(
             coalesce_node_map=coalesce_node_map,
         )
 
+        if work_was_prevented(processor.work_prevented):
+            return True
         if processor.has_unresolved_scheduler_work():
             active_work = "; ".join(processor.summarize_unresolved_scheduler_work()) or "<unknown>"
             raise OrchestrationInvariantError(
