@@ -79,6 +79,7 @@ from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
+from elspeth.engine.admission import WorkPrevented
 from elspeth.engine.clock import MockClock
 from elspeth.engine.coalesce_executor import CoalesceExecutor
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
@@ -522,6 +523,7 @@ class TestQuarantinedRowsAdvanceCoalesceDeadlines:
         processor.complete_coalesce_merge.return_value = []
         processor.row_union_executor = None
         processor.collector_executor = None
+        processor.work_prevented = WorkPrevented()
 
         driver = SourceIterationDriver(
             events=MagicMock(spec=EventBusProtocol),

@@ -36,6 +36,7 @@ from elspeth.contracts.errors import (
 )
 from elspeth.contracts.events import PhaseCompleted, PipelinePhase
 from elspeth.contracts.types import NodeID
+from elspeth.engine.admission import shutdown_requested, work_was_prevented
 from elspeth.engine.executors.replay_sink_effect import verify_virtual_sink_members
 from elspeth.engine.orchestrator.aggregation import flush_remaining_aggregation_buffers
 from elspeth.engine.orchestrator.cleanup import cleanup_plugins
@@ -62,7 +63,7 @@ if TYPE_CHECKING:
     from elspeth.core.landscape.factory import RecorderFactory
     from elspeth.engine.coalesce_executor import CoalesceExecutor
     from elspeth.engine.orchestrator.checkpointing import CheckpointCoordinator
-    from elspeth.engine.orchestrator.ports import EndOfInputBarrierProcessorPort
+    from elspeth.engine.orchestrator.ports import EndOfInputBarrierProcessorPort, LateWorkDrainPort
     from elspeth.engine.orchestrator.run_context_factory import RunContextFactory
     from elspeth.engine.orchestrator.run_state import (
         GraphArtifacts,
@@ -172,6 +173,7 @@ class LeaderDrainCoordinator:
                 run_ctx.ctx,
                 retry_manager=preflight_retry_manager,
                 shutdown_event=shutdown_event,
+                check_coordination_latch=check_coordination_latch,
             )
         except BaseException as pending_exc:
             cleanup_plugins(config, run_ctx.ctx, include_source=True, pending_exc=pending_exc)
@@ -259,6 +261,9 @@ class LeaderDrainCoordinator:
                 the same resumable GracefulShutdownError the source loop and sink
                 flush raise (counter-bearing, run_id-scoped), not a bare message.
                 """
+                # Peers still hold claims, or decided rows still await a
+                # sink: the stop keeps this leader from finishing them.
+                loop_ctx.processor.work_prevented.record()
                 _c = loop_ctx.counters
                 return GracefulShutdownError(
                     rows_processed=_c.rows_processed,
@@ -337,25 +342,29 @@ class LeaderDrainCoordinator:
                     # leader's already-written tokens. Returns True when this
                     # pass drained+flushed follower work so the coordinator
                     # re-checks immediately without sleeping.
-                    follower_results = loop_ctx.processor.drain_scheduled_work(loop_ctx.ctx)
-                    if not follower_results:
-                        return False
-                    accumulate_row_outcomes(follower_results, loop_ctx.counters, loop_ctx.pending_tokens)
-                    self._sink_flush.flush_and_write_sinks(
-                        factory,
-                        run_id,
-                        loop_ctx,
-                        artifacts.sink_id_map,
-                        artifacts.edge_map,
-                        interrupted_by_shutdown=False,
-                        on_token_written_factory=self._checkpoints.make_checkpoint_after_sink_factory(
-                            run_ctx.processor, coordination_token=coordination_token
-                        ),
-                        scheduler_terminalizer=run_ctx.processor,
-                        check_coordination_latch=check_coordination_latch,
-                        coordination_token=coordination_token,
+                    def _flush(interrupted_by_shutdown: bool) -> None:
+                        self._sink_flush.flush_and_write_sinks(
+                            factory,
+                            run_id,
+                            loop_ctx,
+                            artifacts.sink_id_map,
+                            artifacts.edge_map,
+                            interrupted_by_shutdown=interrupted_by_shutdown,
+                            on_token_written_factory=self._checkpoints.make_checkpoint_after_sink_factory(
+                                run_ctx.processor, coordination_token=coordination_token
+                            ),
+                            scheduler_terminalizer=run_ctx.processor,
+                            check_coordination_latch=check_coordination_latch,
+                            coordination_token=coordination_token,
+                        )
+
+                    return drain_late_work_to_sinks(
+                        processor=loop_ctx.processor,
+                        ctx=loop_ctx.ctx,
+                        counters=loop_ctx.counters,
+                        pending_tokens=loop_ctx.pending_tokens,
+                        flush_sinks=_flush,
                     )
-                    return True
 
                 _leader_follower_drain.drain_pending_sink_work(_drain_and_flush)
 
@@ -442,6 +451,41 @@ class LeaderDrainCoordinator:
 # unwind.
 
 
+def drain_late_work_to_sinks(
+    *,
+    processor: LateWorkDrainPort,
+    ctx: PluginContext,
+    counters: ExecutionCounters,
+    pending_tokens: PendingTokenMap,
+    flush_sinks: Callable[[bool], None],
+) -> bool:
+    """Drain work that arrived after the final source flush and hand it to the sinks.
+
+    Returns whether the pass did anything. ``flush_sinks`` receives whether a
+    stop kept work from running: a drain that handed a claim back returns no
+    results, and the sink handoff must still run so the run ends interrupted.
+    """
+    late_results = processor.drain_scheduled_work(ctx)
+    work_prevented = work_was_prevented(processor.work_prevented)
+    if not late_results and not work_prevented:
+        return False
+    accumulate_row_outcomes(late_results, counters, pending_tokens)
+    flush_sinks(work_prevented)
+    return True
+
+
+def _record_cut_end_of_input_pass(processor: EndOfInputBarrierProcessorPort) -> None:
+    """Record that a stop cut the end-of-input pass while the run still owed work.
+
+    The run's own durable state decides: waiting rows, barrier holds,
+    aggregation buffers, group losses no closer has answered, and groups with
+    no members awaiting a verdict. A pipeline that merely has a collector owes
+    nothing by that fact alone.
+    """
+    if processor.owed_barrier_work().any:
+        processor.work_prevented.record()
+
+
 def run_end_of_input_barrier_flush(
     *,
     config: PipelineConfig,
@@ -476,6 +520,9 @@ def run_end_of_input_barrier_flush(
     collector_executor = processor.collector_executor
     if not config.aggregation_settings and coalesce_executor is None and row_union_executor is None and collector_executor is None:
         return
+    if shutdown_requested(ctx.shutdown_event):
+        _record_cut_end_of_input_pass(processor)
+        return
 
     unquiesced = processor.count_unquiesced_scheduler_work()
     if unquiesced:
@@ -489,12 +536,18 @@ def run_end_of_input_barrier_flush(
 
     flush_iteration_bound = config.escalation_fixpoint_bound
     for _ in range(flush_iteration_bound):
+        if shutdown_requested(ctx.shutdown_event):
+            _record_cut_end_of_input_pass(processor)
+            return
         # §E.2 intake: adopt anything deposited by the final drains (and, on
         # the takeover path, inherited intake-pending rows), release late
         # arrivals (§E.3a), replay durable branch losses (§E.5) — all before
         # the END_OF_SOURCE trigger evaluation below.
         intake_results = processor.run_barrier_intake(ctx)
         accumulate_row_outcomes(intake_results, counters, pending_tokens)
+        if shutdown_requested(ctx.shutdown_event):
+            _record_cut_end_of_input_pass(processor)
+            return
 
         if config.aggregation_settings:
             flush_result = flush_remaining_aggregation_buffers(
@@ -504,6 +557,9 @@ def run_end_of_input_barrier_flush(
                 pending_tokens=pending_tokens,
             )
             counters.accumulate_flush_result(flush_result)
+            if shutdown_requested(ctx.shutdown_event):
+                _record_cut_end_of_input_pass(processor)
+                return
 
             # TERMINAL GUARANTEE: After end-of-source flush, all aggregation
             # buffers must be empty. Any remaining tokens would be silently
@@ -526,6 +582,9 @@ def run_end_of_input_barrier_flush(
                 counters=counters,
                 pending_tokens=pending_tokens,
             )
+            if shutdown_requested(ctx.shutdown_event):
+                _record_cut_end_of_input_pass(processor)
+                return
 
         if row_union_executor is not None:
             flush_row_union_pending(
@@ -534,6 +593,9 @@ def run_end_of_input_barrier_flush(
                 ctx=ctx,
                 counters=counters,
             )
+            if shutdown_requested(ctx.shutdown_event):
+                _record_cut_end_of_input_pass(processor)
+                return
 
         # No collector flush arm, by design (spec §5): a collector closes on
         # end_of_group only — it has no timeout and nothing to force at EOF.

@@ -24,7 +24,7 @@ from pydantic import BaseModel, Field, JsonValue, ValidationError, field_validat
 
 from elspeth.contracts import CallStatus, CallType, Determinism, PluginSchema, SourceRow
 from elspeth.contracts.contexts import SourceContext
-from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded
+from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded, ContractRowRejected
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identifiers import validate_field_names
@@ -53,6 +53,7 @@ from elspeth.plugins.infrastructure.text_decoding import (
     escaped_line_to_bytes,
     line_byte_codec_from_head,
 )
+from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.field_normalization import (
     ExternalHeaderError,
     FieldMappingCollisionError,
@@ -406,7 +407,7 @@ class AzureBlobSource(BaseSource):
     name = "azure_blob"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:a5c6b2404038c1a2"
+    source_file_hash: str | None = "sha256:c5397464adb029ea"
     config_model = AzureBlobSourceConfig
 
     usage_when_to_use: str = (
@@ -1176,12 +1177,6 @@ class AzureBlobSource(BaseSource):
         if self._field_resolution is None:
             prospective_resolution = self._resolve_json_field_names(raw_keys)
 
-            if self._contract_builder is None and self.get_schema_contract() is None:
-                initial_contract = create_contract_from_config(
-                    self._schema_config,
-                    field_resolution=prospective_resolution.resolution_mapping,
-                )
-                self._contract_builder = ContractBuilder(initial_contract)
         else:
             prospective_resolution = self._field_resolution
 
@@ -1217,9 +1212,8 @@ class AzureBlobSource(BaseSource):
         return normalized, prospective_resolution
 
     def _normalize_row_keys(self, row: Any) -> Mapping[str, Any]:
-        """Normalize and commit field resolution for direct trusted callers."""
-        normalized, prospective_resolution = self._prepare_normalized_row_keys(row)
-        self._field_resolution = prospective_resolution
+        """Preview normalized values without publishing row metadata."""
+        normalized, _ = self._prepare_normalized_row_keys(row)
         return normalized
 
     def _resolve_json_field_names(self, raw_keys: list[str]) -> FieldResolution:
@@ -1281,56 +1275,58 @@ class AzureBlobSource(BaseSource):
         try:
             # Validate and potentially coerce row data
             validated = self._schema_class.model_validate(row_to_validate)
-            validated_row = validated.to_row()
-
-            # For FLEXIBLE/OBSERVED schemas, process first valid row to lock contract
-            if self._contract_builder is not None and not self._first_valid_row_processed:
-                if prospective_resolution is None:
-                    field_resolution_map: Mapping[str, str] = {k: k for k in validated_row}
-                else:
-                    field_resolution_map = prospective_resolution.resolution_mapping
-
-                self._contract_builder.process_first_row(validated_row, field_resolution_map)
-                self.set_schema_contract(self._contract_builder.contract)
-                self._first_valid_row_processed = True
-
-            # Validate against locked contract to catch type drift on inferred
-            # fields. Pydantic extra="allow" accepts any type for extras — the
-            # contract knows inferred types from the first row and enforces here.
-            contract = self.require_schema_contract()
-            if self._format in ("json", "jsonl") and self._contract_builder is not None and contract.mode in ("OBSERVED", "FLEXIBLE"):
-                # JSON/JSONL blobs can be sparse. If a later row emits a new
-                # normalized key, the row contract must own its original-name
-                # and type metadata before validation and yield.
-                if prospective_resolution is None:
-                    raise ValueError("field_resolution must be established before sparse-field contract inference")
-                contract = self._contract_builder.process_sparse_fields(
-                    validated_row,
-                    prospective_resolution.resolution_mapping,
+        except ValidationError as e:
+            # This is a trust boundary: external data may be invalid. Record the
+            # failure, then yield the quarantined row for routing; under
+            # "discard" the row is intentionally dropped.
+            # Input-free text: str(e) echoes the offending Tier-3 value
+            # into audit surfaces (elspeth-a300402c58).
+            error_text = safe_validation_error_text(e, self._schema_class)
+            ctx.record_validation_error(
+                row=row_to_validate,
+                error=error_text,
+                schema_mode=self._schema_config.mode,
+                destination=self._on_validation_failure,
+            )
+            if self._on_validation_failure != "discard":
+                yield SourceRow.quarantined(
+                    row=row_to_validate,
+                    error=error_text,
+                    destination=self._on_validation_failure,
+                    source_row_index=source_row_index,
                 )
-                self.set_schema_contract(contract)
+            return
 
-            self._field_resolution = prospective_resolution
-            if contract.locked:
-                violations = contract.validate(validated_row)
-                if violations:
-                    error_msg = "; ".join(str(v) for v in violations)
-                    ctx.record_validation_error(
-                        row=validated_row,
-                        error=error_msg,
-                        schema_mode=self._schema_config.mode,
-                        destination=self._on_validation_failure,
-                    )
-                    if self._on_validation_failure != "discard":
-                        yield SourceRow.quarantined(
-                            row=validated_row,
-                            error=error_msg,
-                            destination=self._on_validation_failure,
-                            source_row_index=source_row_index,
-                        )
-                    return
-
-            yield SourceRow.valid(validated_row, contract=contract, source_row_index=source_row_index)
+        # Schema growth, the contract and the raw-name resolution are published
+        # together below, and only for a row every check accepted.
+        try:
+            admitted = admit_source_row(
+                validated,
+                schema_config=self._schema_config,
+                builder=self._contract_builder,
+                contract=self.get_schema_contract(),
+                resolution=prospective_resolution,
+                infer_sparse=self._format in ("json", "jsonl"),
+                source_row_index=source_row_index,
+            )
+        except ContractRowRejected as e:
+            # Type drift on an established field. The text names fields and
+            # types, never a value.
+            validated_row = validated.to_row()
+            ctx.record_validation_error(
+                row=validated_row,
+                error=str(e),
+                schema_mode=self._schema_config.mode,
+                destination=self._on_validation_failure,
+            )
+            if self._on_validation_failure != "discard":
+                yield SourceRow.quarantined(
+                    row=validated_row,
+                    error=str(e),
+                    destination=self._on_validation_failure,
+                    source_row_index=source_row_index,
+                )
+            return
         except ContractFieldLimitExceeded as e:
             ctx.record_validation_error(
                 row=row_to_validate,
@@ -1345,28 +1341,12 @@ class AzureBlobSource(BaseSource):
                     destination=self._on_validation_failure,
                     source_row_index=source_row_index,
                 )
-        except ValidationError as e:
-            # Record validation failure in audit trail
-            # This is a trust boundary: external data may be invalid.
-            # Input-free text: str(e) echoes the offending Tier-3 value
-            # into audit surfaces (elspeth-a300402c58).
-            error_text = safe_validation_error_text(e, self._schema_class)
-            ctx.record_validation_error(
-                row=row_to_validate,
-                error=error_text,
-                schema_mode=self._schema_config.mode,
-                destination=self._on_validation_failure,
-            )
-
-            # Yield quarantined row for routing to configured sink
-            # If "discard", don't yield - row is intentionally dropped
-            if self._on_validation_failure != "discard":
-                yield SourceRow.quarantined(
-                    row=row_to_validate,
-                    error=error_text,
-                    destination=self._on_validation_failure,
-                    source_row_index=source_row_index,
-                )
+            return
+        self._contract_builder = admitted.builder
+        self.set_schema_contract(admitted.contract)
+        self._field_resolution = admitted.resolution
+        self._first_valid_row_processed = True
+        yield admitted.source_row
 
     def close(self) -> None:
         """Release the owned Azure clients, transport and credential exactly once."""

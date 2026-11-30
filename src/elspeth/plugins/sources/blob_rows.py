@@ -29,7 +29,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from elspeth.contracts import Determinism, PluginSchema, SourceRow
 from elspeth.contracts.blobs import STORAGE_MIME_TYPES
 from elspeth.contracts.contexts import LifecycleContext, SourceContext
-from elspeth.contracts.contract_builder import ContractBuilder
+from elspeth.contracts.contract_builder import ContractBuilder, ContractRowRejected
 from elspeth.contracts.emitted_option import EmittedToOutput
 from elspeth.contracts.payload_store import PayloadStore
 from elspeth.contracts.plugin_assistance import PluginAssistance
@@ -38,12 +38,16 @@ from elspeth.contracts.schema_contract_factory import create_contract_from_confi
 from elspeth.plugins.infrastructure.base import BaseSource
 from elspeth.plugins.infrastructure.config_base import DataPluginConfig
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
+from elspeth.plugins.sources._schema_admission import admit_source_row
 
 _PAYLOAD_REF_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 _BLOB_ID_PATTERN = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
 
 _MAX_BLOBS = 1_000
 
+# The fields every emitted row carries. This is the source's own fact: load()
+# builds each row with exactly these keys, and callers that declare what the
+# source guarantees read the set from here.
 _ROW_FIELDS = ("blob_id", "blob_ref", "blob_filename", "blob_mime_type", "blob_size_bytes")
 
 
@@ -129,7 +133,7 @@ class BlobRowsSource(BaseSource):
     name = "blob_rows"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:694f938d877c1127"
+    source_file_hash: str | None = "sha256:af6f9fa778f105d3"
     config_model = BlobRowsSourceConfig
     # DESIGN DEVIATION (recorded for adjudication): the approved design lists
     # ``creates_tokens = True``, but that attribute exists only on the
@@ -245,23 +249,13 @@ class BlobRowsSource(BaseSource):
 
     def _validate_and_yield(self, row: dict[str, Any], ctx: SourceContext, *, source_row_index: int) -> Iterator[SourceRow]:
         """Validate one custody row against the configured schema."""
+        # Only a schema or contract failure quarantines; any other ValueError
+        # raised here is a ContractBuilder "source plugin bug" and must crash.
         try:
             validated = self._schema_class.model_validate(row)
-            validated_row = validated.to_row()
-
-            if self._contract_builder is not None and not self._first_valid_row_processed:
-                field_resolution = {name: name for name in _ROW_FIELDS}
-                self._contract_builder.process_first_row(validated_row, field_resolution)
-                self.set_schema_contract(self._contract_builder.contract)
-                self._first_valid_row_processed = True
-
-            contract = self.require_schema_contract()
-            yield SourceRow.valid(validated_row, contract=contract, source_row_index=source_row_index)
         except ValidationError as exc:
             # Input-free text: str(exc) echoes the offending value (here a
             # custody filename) into audit surfaces (elspeth-a300402c58).
-            # Only a schema failure quarantines; any other ValueError in this
-            # block is a ContractBuilder "source plugin bug" and must crash.
             error_msg = f"blob_rows row failed schema validation: {safe_validation_error_text(exc, self._schema_class)}"
             ctx.record_validation_error(
                 row=row,
@@ -276,6 +270,39 @@ class BlobRowsSource(BaseSource):
                     destination=self._on_validation_failure,
                     source_row_index=source_row_index,
                 )
+            return
+        try:
+            admitted = admit_source_row(
+                validated,
+                schema_config=self._schema_config,
+                builder=self._contract_builder,
+                contract=self.get_schema_contract(),
+                resolution=None,
+                infer_sparse=False,
+                source_row_index=source_row_index,
+            )
+        except ContractRowRejected as exc:
+            # A contract rejection names fields and types, never a value.
+            validated_row = validated.to_row()
+            error_msg = f"blob_rows row failed schema validation: {exc}"
+            ctx.record_validation_error(
+                row=validated_row,
+                error=error_msg,
+                schema_mode=self._schema_config.mode,
+                destination=self._on_validation_failure,
+            )
+            if self._on_validation_failure != "discard":
+                yield SourceRow.quarantined(
+                    row=validated_row,
+                    error=error_msg,
+                    destination=self._on_validation_failure,
+                    source_row_index=source_row_index,
+                )
+            return
+        self._contract_builder = admitted.builder
+        self.set_schema_contract(admitted.contract)
+        self._first_valid_row_processed = True
+        yield admitted.source_row
 
     def close(self) -> None:
         """No resources to close."""

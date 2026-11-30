@@ -34,6 +34,8 @@ from elspeth.core.config import GateSettings
 from elspeth.core.dag.group_bindings import CloserKind
 from elspeth.engine._best_effort import best_effort
 from elspeth.engine._error_hash import compute_error_hash
+from elspeth.engine.admission import shutdown_requested
+from elspeth.engine.scheduler_drain import ClaimProgress, UnstartedWorkInterrupted
 from elspeth.engine.work_items import WorkItem
 
 if TYPE_CHECKING:
@@ -128,6 +130,7 @@ class TokenTraversalEngine:
         *,
         attempt_offset: int,
         row_union_name: RowUnionName | None = None,
+        claim_progress: ClaimProgress = ClaimProgress.UNCLAIMED,
     ) -> _TransformOutcome:
         """Handle a single transform node: execute with retry, route errors, handle multi-row.
 
@@ -157,6 +160,7 @@ class TokenTraversalEngine:
                 token=current_token,
                 ctx=ctx,
                 attempt_offset=attempt_offset,
+                claim_progress=claim_progress,
             )
             # Emit TransformCompleted telemetry AFTER Landscape recording succeeds
             # (Landscape recording happens inside _execute_transform_with_retry)
@@ -1142,6 +1146,13 @@ class TokenTraversalEngine:
         node_id: NodeID | None = current_node_id
         max_inner_iterations = len(self._processor._node_to_next) + 1
         inner_iterations = 0
+        # A transform-local zero attempts is insufficient: an earlier gate or
+        # transform in this claim may already have produced effects. Only the
+        # first executable node (a gate or an ordinary transform) may preserve
+        # the original claim as unstarted. Structural traversal and lease
+        # checks do not revoke it. Once a gate or transform has run, a stop
+        # before a later transform is a cancel after partial work.
+        claim_progress = ClaimProgress.UNSTARTED if ctx.work_item is not None else ClaimProgress.UNCLAIMED
         while node_id is not None:
             inner_iterations += 1
             if inner_iterations > max_inner_iterations:
@@ -1198,6 +1209,12 @@ class TokenTraversalEngine:
             # every implementation missing the new member and the dispatch
             # raise fired mid-traversal (ef5e6e593).
             if isinstance(plugin, GateSettings):
+                if claim_progress is ClaimProgress.UNSTARTED and shutdown_requested(ctx.shutdown_event):
+                    # Nothing in this claim has run: leave it undecided
+                    # rather than evaluate the gate and then refuse the
+                    # transform behind it as an attempted failure.
+                    raise UnstartedWorkInterrupted
+                claim_progress = ClaimProgress.STARTED
                 # NOTE: child_items is mutated inside (fork paths, coalesce notifications).
                 gate_outcome = self.handle_gate_node(
                     plugin,
@@ -1279,7 +1296,9 @@ class TokenTraversalEngine:
                     last_on_success_sink,
                     attempt_offset=attempt_offset,
                     row_union_name=row_union_name,
+                    claim_progress=claim_progress,
                 )
+                claim_progress = ClaimProgress.STARTED
                 if isinstance(transform_outcome, _TransformTerminal):
                     return transform_outcome.result, child_items
                 current_token = transform_outcome.updated_token

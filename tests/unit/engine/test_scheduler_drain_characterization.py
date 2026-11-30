@@ -83,6 +83,7 @@ from elspeth.engine.scheduler_drain import ProcessorMode
 from elspeth.engine.spans import SpanFactory
 from elspeth.engine.work_items import WorkItem
 from tests.fixtures.audit_hashing import fake_sha256
+from tests.fixtures.group_lineage import ensure_expand_group_record
 from tests.fixtures.landscape import (
     RecorderSetup,
     expire_leader_seat,
@@ -205,6 +206,15 @@ class _RecordingScheduler:
 
     def peer_active_leases(self, *args: Any, **kwargs: Any) -> Any:
         return self._inner.peer_active_leases(*args, **kwargs)
+
+    def count_unquiesced_work(self, *args: Any, **kwargs: Any) -> Any:
+        return self._inner.count_unquiesced_work(*args, **kwargs)
+
+    def list_blocked_barrier_items(self, *args: Any, **kwargs: Any) -> Any:
+        return self._inner.list_blocked_barrier_items(*args, **kwargs)
+
+    def list_unadopted_group_losses(self, *args: Any, **kwargs: Any) -> Any:
+        return self._inner.list_unadopted_group_losses(*args, **kwargs)
 
     @staticmethod
     def serialize_row_payload(row: Any) -> str:
@@ -369,6 +379,10 @@ def _unscheduled_work_item(setup: RecorderSetup, *, sequence: int, collector_nam
     lineage_path = (
         () if collector_name is None else (LineageFrame(kind=FrameKind.EXPAND, group_id=f"eg-{sequence}", member_key=token.token_id),)
     )
+    if collector_name is not None:
+        # A real expansion mints its group record with its frames; the
+        # barrier key reads that record for the member's frame.
+        ensure_expand_group_record(setup.factory, run_id=setup.run_id, group_id=f"eg-{sequence}", opener_token_id=token.token_id)
     return WorkItem(
         token=TokenInfo(
             row_id=row.row_id, token_id=token.token_id, row_data=PipelineRow({"id": sequence}, _CONTRACT), lineage_path=lineage_path

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -45,6 +46,7 @@ from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_lifecycle_repository import RunLifecycleRepository
+from elspeth.engine.admission import OwedWork, WorkPrevented, work_was_prevented
 from elspeth.engine.coalesce_executor import CoalesceExecutor
 from elspeth.engine.orchestrator import PipelineConfig, prepare_for_run
 from elspeth.engine.orchestrator.cleanup import cleanup_plugins
@@ -111,7 +113,20 @@ def _mock_processor() -> MagicMock:
     processor = MagicMock(spec=RowProcessor)
     processor.row_union_executor = None
     processor.collector_executor = None
+    processor.work_prevented = WorkPrevented()
+    processor.owed_barrier_work.return_value = _owed()
     return processor
+
+
+def _owed(**counts: int) -> OwedWork:
+    """Owed work with every kind at zero unless named."""
+    return OwedWork(
+        unquiesced_rows=counts.get("unquiesced_rows", 0),
+        blocked_holds=counts.get("blocked_holds", 0),
+        buffered_aggregation_rows=counts.get("buffered_aggregation_rows", 0),
+        unsettled_group_losses=counts.get("unsettled_group_losses", 0),
+        pending_empty_groups=counts.get("pending_empty_groups", 0),
+    )
 
 
 def _insert_failed_run(db: LandscapeDB, run_id: str) -> None:
@@ -808,7 +823,7 @@ class TestResumeFinalizesAsFailed:
             counters=ExecutionCounters(),
             pending_tokens={"default": []},
             processor=processor,
-            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE),
+            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE, shutdown_event=None),
             config=config,
             agg_transform_lookup={},
             coalesce_executor=None,
@@ -873,6 +888,66 @@ class TestResumeFinalizesAsFailed:
         assert call_order, "neither the sweep nor the drain ran"
         assert call_order[0] == "sweep", call_order
         assert "drain" in call_order
+
+    def test_resume_loop_stopped_during_the_sweeps_leaves_waiting_work_and_reports_interrupted(self) -> None:
+        processor = _mock_processor()
+        processor.has_scheduled_work.return_value = True
+        processor.has_unresolved_scheduler_work.return_value = True
+        processor.count_unquiesced_scheduler_work.return_value = 0
+        processor.has_blocked_barrier_work.return_value = False
+        # The stop arrives during the sweeps. The drain still runs, but under
+        # a stop it starts no claim; the row left waiting is what interrupts.
+        processor.drain_scheduled_work.return_value = []
+        processor.owed_barrier_work.return_value = _owed(unquiesced_rows=1)
+        row_union_executor = MagicMock(spec=RowUnionExecutor)
+        row_union_executor.get_registered_names.return_value = ["variant_union"]
+        row_union_executor.flush_pending.return_value = []
+        event = threading.Event()
+
+        def _sweep_then_stop(row_union_name: str, *, coordination_token: CoordinationToken) -> list[object]:
+            event.set()
+            return []
+
+        row_union_executor.check_timeouts.side_effect = _sweep_then_stop
+        processor.row_union_executor = row_union_executor
+        loop_ctx = LoopContext(
+            counters=ExecutionCounters(),
+            pending_tokens={"default": []},
+            processor=processor,
+            ctx=_registered_context("run-stop-during-sweeps"),
+            config=PipelineConfig(sources={"primary": _specced_source()}, transforms=(), sinks={"default": _specced_sink()}),
+            agg_transform_lookup={},
+            coalesce_executor=None,
+            coalesce_node_map={},
+        )
+
+        interrupted = run_resume_processing_loop(loop_ctx, shutdown_event=event)
+
+        processor.drain_scheduled_work.assert_called_once()
+        assert interrupted is True
+        assert work_was_prevented(processor.work_prevented) is True
+
+    def test_resume_loop_stopped_with_nothing_owed_is_not_interrupted(self) -> None:
+        """A stop in force when the loop starts interrupts only when the run still owes work."""
+        processor = _mock_processor()
+        processor.has_scheduled_work.return_value = False
+        event = threading.Event()
+        event.set()
+        loop_ctx = LoopContext(
+            counters=ExecutionCounters(),
+            pending_tokens={"default": []},
+            processor=processor,
+            ctx=_registered_context("run-stop-nothing-owed"),
+            config=PipelineConfig(sources={"primary": _specced_source()}, transforms=(), sinks={"default": _specced_sink()}),
+            agg_transform_lookup={},
+            coalesce_executor=None,
+            coalesce_node_map={},
+        )
+
+        interrupted = run_resume_processing_loop(loop_ctx, shutdown_event=event, flush_end_of_input=False)
+
+        assert interrupted is False
+        assert work_was_prevented(processor.work_prevented) is False
 
     @pytest.mark.parametrize("flush_end_of_input", [True, False])
     def test_resume_loop_sweeps_restored_coalesce_timeouts_before_scheduler_drain(self, flush_end_of_input: bool) -> None:
@@ -950,7 +1025,7 @@ class TestResumeFinalizesAsFailed:
         )
         run_ctx = SimpleNamespace(
             processor=processor,
-            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE),
+            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE, shutdown_event=None),
             agg_transform_lookup={},
             coalesce_executor=None,
             coalesce_node_map={},
@@ -999,7 +1074,7 @@ class TestResumeFinalizesAsFailed:
         )
         run_ctx = SimpleNamespace(
             processor=processor,
-            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE),
+            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE, shutdown_event=None),
             agg_transform_lookup={},
             coalesce_executor=None,
             coalesce_node_map={},
@@ -1061,7 +1136,7 @@ class TestResumeFinalizesAsFailed:
         )
         run_ctx = SimpleNamespace(
             processor=processor,
-            ctx=MagicMock(spec=PluginContext, run_id=processor.run_id, run_mode=RunMode.LIVE),
+            ctx=MagicMock(spec=PluginContext, run_id=processor.run_id, run_mode=RunMode.LIVE, shutdown_event=None),
             agg_transform_lookup={},
             coalesce_executor=None,
             coalesce_node_map={},
@@ -1115,7 +1190,7 @@ class TestResumeFinalizesAsFailed:
         )
         run_ctx = SimpleNamespace(
             processor=processor,
-            ctx=MagicMock(spec=PluginContext, run_id=processor.run_id, run_mode=RunMode.LIVE),
+            ctx=MagicMock(spec=PluginContext, run_id=processor.run_id, run_mode=RunMode.LIVE, shutdown_event=None),
             agg_transform_lookup={},
             coalesce_executor=None,
             coalesce_node_map={},
@@ -1232,7 +1307,7 @@ class TestResumeFinalizesAsFailed:
             counters=ExecutionCounters(),
             pending_tokens={"refunds_sink": []},
             processor=processor,
-            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE),
+            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE, shutdown_event=None),
             config=config,
             agg_transform_lookup={},
             coalesce_executor=None,
@@ -1300,7 +1375,7 @@ class TestResumeFinalizesAsFailed:
             counters=ExecutionCounters(),
             pending_tokens={"default": []},
             processor=processor,
-            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE),
+            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE, shutdown_event=None),
             config=config,
             agg_transform_lookup={},
             coalesce_executor=None,
@@ -1459,7 +1534,7 @@ class TestResumeFinalizesAsFailed:
             counters=ExecutionCounters(),
             pending_tokens={"refunds_sink": []},
             processor=processor,
-            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE),
+            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE, shutdown_event=None),
             config=config,
             agg_transform_lookup={},
             coalesce_executor=None,
@@ -1537,7 +1612,7 @@ class TestResumeFinalizesAsFailed:
             counters=ExecutionCounters(),
             pending_tokens={"refunds_sink": []},
             processor=processor,
-            ctx=MagicMock(spec=PluginContext, contract=orders_contract, run_mode=RunMode.LIVE),
+            ctx=MagicMock(spec=PluginContext, contract=orders_contract, run_mode=RunMode.LIVE, shutdown_event=None),
             config=config,
             agg_transform_lookup={},
             coalesce_executor=None,
@@ -1586,7 +1661,7 @@ class TestResumeFinalizesAsFailed:
         processor.summarize_unresolved_scheduler_work.return_value = ("READY count=1 node=transform-normalize",)
         run_ctx = SimpleNamespace(
             processor=processor,
-            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE),
+            ctx=MagicMock(spec=PluginContext, run_mode=RunMode.LIVE, shutdown_event=None),
             agg_transform_lookup={},
             coalesce_executor=None,
             coalesce_node_map={},
@@ -1749,6 +1824,8 @@ class TestResumeFinalizesAsFailed:
         mock_factory = _covered_factory()
         mock_factory.scheduler.count_active_work.return_value = 0
         mock_factory.barrier_restore.pending_empty_expansion_groups.return_value = ()
+        mock_factory.barrier_restore.collector_groups_awaiting_verdict.return_value = ()
+        mock_factory.scheduler.list_unadopted_group_losses.return_value = []
         mock_factory.data_flow.sweep_deferred_invariants_or_crash = MagicMock(spec=object)
         mock_factory.run_lifecycle.finalize_run = MagicMock(spec=object)
         # ADR-030 §A.3 (slice 4): resume() always starts a RunHeartbeatThread.
@@ -1907,6 +1984,8 @@ class TestResumeFinalizesAsFailed:
         mock_factory = _covered_factory()
         mock_factory.scheduler.count_active_work.return_value = 0
         mock_factory.barrier_restore.pending_empty_expansion_groups.return_value = ()
+        mock_factory.barrier_restore.collector_groups_awaiting_verdict.return_value = ()
+        mock_factory.scheduler.list_unadopted_group_losses.return_value = []
         mock_factory.data_flow.sweep_deferred_invariants_or_crash = MagicMock(spec=DataFlowRepository.sweep_deferred_invariants_or_crash)
         mock_factory.run_lifecycle.finalize_run = MagicMock(spec=RunLifecycleRepository.finalize_run)
         # F2 (resume-fork-reemit): rows_processed is now sourced from a dedicated

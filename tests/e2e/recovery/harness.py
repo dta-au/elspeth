@@ -9,8 +9,8 @@ changes in the move; ``test_concurrent_resume.py`` imports everything back.
 
 Construction note (kept honest, same technique as
 test_eof_resume_proof.py): the crashed-mid-claim state cannot be reached
-by a graceful shutdown — the engine always finishes the in-flight row before
-honoring the shutdown event. So each test first runs the REAL pipeline (real
+by a graceful shutdown — the engine finishes an operation already started and
+hands back, undecided, a claim that has started none. So each test first runs the REAL pipeline (real
 Orchestrator, real checkpoint writer, real scheduler journal) to an interrupted-but-
 checkpointed state, then crafts the kill instant through the production
 Tier-1 writers themselves: ``RecorderFactory.data_flow.create_row_with_token`` /
@@ -562,11 +562,14 @@ class _InterruptibleSource(_TestSourceBase):
     def load(self, ctx: Any) -> Iterator[SourceRow]:
         self.load_invocations += 1
         for source_row_index, row in enumerate(self._rows):
-            if self._event is not None and self._interrupt_after is not None and source_row_index + 1 >= self._interrupt_after:
-                self._event.set()
             contract = _observed_contract(row)
             self._schema_contract = contract
             yield SourceRow.valid(row, contract=contract, source_row_index=source_row_index)
+            # Request the stop once the row has been processed. A stop
+            # requested before the yield would hand the row back undecided.
+            if self._event is not None and self._interrupt_after is not None and source_row_index + 1 >= self._interrupt_after:
+                self._event.set()
+                return
 
 
 class _PassthroughTransform(BaseTransform):
@@ -685,8 +688,8 @@ def _resume_point(crashed: _CrashedRun) -> Any:
 def _run_to_interrupted_checkpoint(tmp_path: Path, clock: MockClock) -> _CrashedRun:
     """Run the REAL pipeline to an interrupted, checkpointed state.
 
-    The graceful shutdown fires while the final source row is being yielded,
-    so all three rows are fully processed (terminal outcomes + sink writes +
+    The source requests the graceful shutdown once its final row has been
+    processed, so all three rows are fully processed (terminal outcomes + sink writes +
     post-sink checkpoints) and the run lands FAILED-with-checkpoint — the
     production precondition for resume. The crash instant is then crafted on
     top via :func:`_craft_crashed_lease`.
@@ -709,7 +712,7 @@ def _run_to_interrupted_checkpoint(tmp_path: Path, clock: MockClock) -> _Crashed
     assert run_id is not None
 
     # The engine recorded 'interrupted' for the source because the shutdown
-    # event was honored before the iterator's StopIteration. At the simulated
+    # was requested before the iterator reported StopIteration. At the simulated
     # kill instant the source HAD fully completed iteration, so flip the one
     # column to the engine's own completed-iteration value ('loaded' — the
     # same value finalize_source_iteration records, and the value resume.py's

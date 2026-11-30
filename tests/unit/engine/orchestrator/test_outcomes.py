@@ -60,7 +60,8 @@ class _FakeCoalesceOutcome:
     failure_reason: str | None
     coalesce_name: str | None = None
     consumed_tokens: tuple[TokenInfo, ...] = ()
-    join_group_id: str | None = None
+    # A real outcome carries the merge's identity whenever it carries a merged token.
+    join_group_id: str | None = "join-1"
 
 
 @dataclass
@@ -144,6 +145,7 @@ class _FakeProcessor:
         coalesce_name: CoalesceName,
         consumed_tokens: tuple[TokenInfo, ...],
         merged_token: TokenInfo,
+        join_group_id: str,
         coalesce_node_id: NodeID,
         ctx: _FakeContext,
     ) -> list[_FakeRowResult]:

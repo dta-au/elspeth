@@ -125,6 +125,9 @@ class _BlobServiceClientFake:
     def get_container_client(self, _container: str) -> _BlobContainerClientFake:
         return self.container_client
 
+    def close(self) -> None:
+        """The real service client is closed by source teardown."""
+
 
 def _fake_blob_service(data: object = b"", *, download_error: BaseException | None = None) -> _BlobServiceClientFake:
     return _BlobServiceClientFake(_BlobContainerClientFake(_BlobClientFake(data=data, download_error=download_error)))
@@ -1323,17 +1326,24 @@ class TestAzureBlobSparseFieldMapping:
 
         # Sparse row first; mapped 'Customer Name' appears only in the later row.
         src = make()
-        r1 = src._normalize_row_keys({"id": 1})
-        r2 = src._normalize_row_keys({"id": 2, "Customer Name": "Alice"})
-        assert dict(r1) == {"id": 1}
-        assert dict(r2) == {"id": 2, "client_name": "Alice"}
+        rows = [{"id": 1}, {"id": 2, "Customer Name": "Alice"}]
+        try:
+            with patch(PATCH_AUTH, return_value=_fake_blob_service(json.dumps(rows).encode())):
+                emitted = list(src.load(_SourceContextFake()))
+            assert [row.is_quarantined for row in emitted] == [False, False]
+            assert [row.row for row in emitted] == [{"id": 1}, {"id": 2, "client_name": "Alice"}]
+        finally:
+            src.close()
 
         # Reversed order must produce identical normalized output.
         src2 = make()
-        r1b = src2._normalize_row_keys({"id": 2, "Customer Name": "Alice"})
-        r2b = src2._normalize_row_keys({"id": 1})
-        assert dict(r1b) == {"id": 2, "client_name": "Alice"}
-        assert dict(r2b) == {"id": 1}
+        try:
+            with patch(PATCH_AUTH, return_value=_fake_blob_service(json.dumps(list(reversed(rows))).encode())):
+                emitted = list(src2.load(_SourceContextFake()))
+            assert [row.is_quarantined for row in emitted] == [False, False]
+            assert [row.row for row in emitted] == [{"id": 2, "client_name": "Alice"}, {"id": 1}]
+        finally:
+            src2.close()
 
 
 class TestDeclaredFieldReachability:

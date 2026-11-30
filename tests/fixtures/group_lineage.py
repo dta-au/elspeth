@@ -249,6 +249,28 @@ def ensure_fork_group_record(factory: RecorderFactory, *, run_id: str, group_id:
     persisted is fine — only the FK and the NULL ``closes_group_id`` matter to
     the readers; ``member_count`` is the fixture's declared branch count).
     """
+    _ensure_group_record(
+        factory, run_id=run_id, group_id=group_id, kind=FrameKind.FORK, opener_token_id=opener_token_id, member_count=member_count
+    )
+
+
+def ensure_expand_group_record(
+    factory: RecorderFactory, *, run_id: str, group_id: str, opener_token_id: str, member_count: int = 1
+) -> None:
+    """The EXPAND counterpart of :func:`ensure_fork_group_record`: the
+    ``group_records`` row every real expansion mints, for a CRAFTED expand
+    frame. ``closes_group_id`` stays NULL, so the group is an ordinary
+    opener's group and never a collector release group. One token opens at
+    most one group, so each crafted group needs its own ``opener_token_id``.
+    """
+    _ensure_group_record(
+        factory, run_id=run_id, group_id=group_id, kind=FrameKind.EXPAND, opener_token_id=opener_token_id, member_count=member_count
+    )
+
+
+def _ensure_group_record(
+    factory: RecorderFactory, *, run_id: str, group_id: str, kind: FrameKind, opener_token_id: str, member_count: int
+) -> None:
     from sqlalchemy import select
 
     with factory._db.engine.begin() as conn:
@@ -261,7 +283,7 @@ def ensure_fork_group_record(factory: RecorderFactory, *, run_id: str, group_id:
             insert(group_records_table).values(
                 run_id=run_id,
                 group_id=group_id,
-                kind=FrameKind.FORK.value,
+                kind=kind.value,
                 opener_token_id=opener_token_id,
                 member_count=member_count,
                 created_at=NOW,

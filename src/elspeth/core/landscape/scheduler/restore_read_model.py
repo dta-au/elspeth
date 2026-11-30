@@ -45,7 +45,7 @@ from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.enums import BatchStatus, FrameKind, OutputMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identity import LineageFrame
-from elspeth.contracts.scheduler import TokenWorkItem
+from elspeth.contracts.scheduler import CollectorGroupAwaitingVerdict, TokenWorkItem
 from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape.batch_lineage import batch_retry_lineage_ids, recorded_failure_verdict_condition
@@ -543,6 +543,105 @@ class BarrierRestoreReadModel:
             )
         )
         return tuple((str(row.group_id), str(row.node_id)) for row in self._ops.execute_fetchall(query))
+
+    def collector_groups_awaiting_verdict(
+        self, *, run_id: str, closers: Sequence[tuple[str, str, str]]
+    ) -> tuple[CollectorGroupAwaitingVerdict, ...]:
+        """Collector groups the loss ledger names that no closer has closed yet.
+
+        ``closers`` is ``(closer_name, collector_node_id, policy)`` per
+        configured collector.
+
+        A group is closed when any of these durable facts holds:
+
+        - a group-failure marker exists (every ``require_all`` failure writes
+          one);
+        - a token carrying the group's frame completed a node state at the
+          collector node (a flush that ran);
+        - the policy is ``best_effort`` and every roster member is in the
+          ledger. That close writes nothing at all, so the ledger and the
+          roster size are its only durable trace.
+
+        This is the ONE answer to "which ledger groups still owe a verdict":
+        the resume's work check, the stop-time owed-work check and the
+        restore that rebuilds ledger-only groups all read it, so they cannot
+        disagree about a group.
+
+        Raises ``AuditIntegrityError`` for an open group whose loss names no
+        recorded group, or that has more lost members than members.
+        """
+        awaiting: list[CollectorGroupAwaitingVerdict] = []
+        for closer_name, collector_node_id, policy in closers:
+            lost = func.count(func.distinct(group_losses_table.c.member_key)).label("lost")
+            adopted = func.count(group_losses_table.c.adopted_epoch).label("adopted")
+            completed_here = (
+                select(node_states_table.c.state_id)
+                .select_from(
+                    node_states_table.join(
+                        token_lineage_frames_table,
+                        (node_states_table.c.token_id == token_lineage_frames_table.c.token_id)
+                        & (node_states_table.c.run_id == token_lineage_frames_table.c.run_id),
+                    )
+                )
+                .where(
+                    node_states_table.c.run_id == run_id,
+                    node_states_table.c.node_id == collector_node_id,
+                    token_lineage_frames_table.c.group_id == group_losses_table.c.group_id,
+                    node_states_table.c.completed_at.isnot(None),
+                )
+                .exists()
+            )
+            query = (
+                select(group_losses_table.c.group_id, group_records_table.c.member_count, lost, adopted)
+                # Outer: a loss whose group has no record must reach the check
+                # below, not vanish from the answer.
+                .outerjoin(
+                    group_records_table,
+                    and_(
+                        group_records_table.c.run_id == group_losses_table.c.run_id,
+                        group_records_table.c.group_id == group_losses_table.c.group_id,
+                    ),
+                )
+                .outerjoin(
+                    collector_group_failures_table,
+                    and_(
+                        collector_group_failures_table.c.run_id == group_losses_table.c.run_id,
+                        collector_group_failures_table.c.group_id == group_losses_table.c.group_id,
+                    ),
+                )
+                .where(
+                    group_losses_table.c.run_id == run_id,
+                    group_losses_table.c.closer_name == closer_name,
+                    collector_group_failures_table.c.group_id.is_(None),
+                    ~completed_here,
+                )
+                .group_by(group_losses_table.c.group_id, group_records_table.c.member_count)
+                .order_by(group_losses_table.c.group_id)
+            )
+            for row in self._ops.execute_fetchall(query):
+                # Both tables are written by the engine alone. A loss without
+                # its group's record, or more lost members than the group has,
+                # is damaged audit data; answering "nothing owed" from it would
+                # let a run finish without the group's verdict.
+                if row.member_count is None:
+                    raise AuditIntegrityError(
+                        f"group_losses names group {row.group_id!r} at closer {closer_name!r} (run {run_id!r}) but no group record exists for it"
+                    )
+                if int(row.lost) > int(row.member_count):
+                    raise AuditIntegrityError(
+                        f"group {row.group_id!r} at closer {closer_name!r} (run {run_id!r}) has {int(row.lost)} lost members "
+                        f"recorded but only {int(row.member_count)} members"
+                    )
+                if policy == "best_effort" and int(row.lost) == int(row.member_count):
+                    continue
+                awaiting.append(
+                    CollectorGroupAwaitingVerdict(
+                        closer_name=closer_name,
+                        group_id=str(row.group_id),
+                        has_adopted_loss=int(row.adopted) > 0,
+                    )
+                )
+        return tuple(awaiting)
 
     def get_token_mint_step(self, *, run_id: str, token_id: str) -> int | None:
         """``tokens.step_in_pipeline`` of one token: the step of the node that minted it.

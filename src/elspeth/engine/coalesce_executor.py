@@ -701,6 +701,7 @@ class CoalesceExecutor:
             barrier_restore_reads=self._barrier_restore_reads,
             run_id=self._run_id,
             clock=self._clock,
+            is_release_group=lambda gid: self._token_manager.is_release_group(self._run_id, gid),
         ).restore(
             items=items,
             scalars=scalars,

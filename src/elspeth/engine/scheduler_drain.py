@@ -54,6 +54,7 @@ from elspeth.contracts.scheduler import GroupLossSpec, TokenWorkItem, TokenWorkS
 from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine._tier_1_chain import raise_keeping_own_links, tier_1_error_in_chain
+from elspeth.engine.admission import AdmissionPermit, WorkPrevented, admit_work, shutdown_requested
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -102,6 +103,24 @@ def _raise_tier_1_error_in_chain(coordination_signal: BaseException) -> None:
 
 class RowResultError(Exception):
     """Handled row result whose authoritative disposition is a failure."""
+
+
+class UnstartedWorkInterrupted(Exception):
+    """Cooperative shutdown before this claim entered an executable operation."""
+
+
+class ClaimProgress(enum.Enum):
+    """How far one traversal has run when a transform is about to be attempted.
+
+    One value decides both shutdown outcomes for that transform: an
+    ``UNSTARTED`` claim is handed back undecided, and a ``STARTED`` traversal
+    fails the row as cancelled after partial work, because resume would
+    repeat the gate or transform that already ran.
+    """
+
+    UNCLAIMED = "unclaimed"  # no scheduler claim, nothing run yet
+    UNSTARTED = "unstarted"  # scheduler claim, nothing run yet
+    STARTED = "started"  # a gate or transform has already run
 
 
 class ProcessorMode(enum.Enum):
@@ -313,8 +332,10 @@ class SchedulerDrainCoordinator:
         resume_checkpoint_id: str | None,
         live_barrier_holds: dict[str, _LiveBarrierHold],
         pending_group_losses: list[GroupLossSpec],
+        work_prevented: WorkPrevented,
     ) -> None:
         self._processor = processor
+        self._work_prevented = work_prevented
         # Explicit role decided at construction (elspeth-577179bba1): the
         # maintenance skip below keys on THIS, never on re-deriving
         # follower-ness from the coordination sentinels.
@@ -498,6 +519,15 @@ class SchedulerDrainCoordinator:
             if before_claim is not None:
                 before_claim()
 
+            # A source emission claimed at ingest must reach its fenced
+            # disposition below, even when no operation has started. Other
+            # claims and barrier intake stop here after shutdown.
+            # Accepted results and durable READY/BLOCKED work survive together;
+            # the caller flushes results and checkpoints the remaining work.
+            if not preclaimed_queue and shutdown_requested(ctx.shutdown_event):
+                self._record_work_left_behind(pending_items)
+                break
+
             # Ruling 44 (R2): the intake pass's arms drain staged escalations
             # via take_pending_group_losses(), which — unlike
             # take_claim_group_losses() — has no frame authentication against
@@ -543,15 +573,23 @@ class SchedulerDrainCoordinator:
                 self.run_maintenance()
                 maintenance_iteration = iterations
 
+            # Intake may run a plugin that requests shutdown. Its committed
+            # outputs above still belong in results; its READY continuations
+            # must wait for the next resume rather than enter RetryManager's
+            # pre-attempt interruption conversion.
+            if not preclaimed_queue and shutdown_requested(ctx.shutdown_event):
+                self._record_work_left_behind(pending_items)
+                break
+
             claimed: TokenWorkItem | None
             if preclaimed_queue:
                 claimed = preclaimed_queue.pop(0)
             else:
-                claimed = self._scheduler.claim_ready(
-                    member_token=self._member_token,
-                    lease_owner=self._scheduler_lease_owner,
-                    lease_seconds=self._scheduler_lease_seconds,
-                )
+                permit = admit_work(ctx.shutdown_event)
+                if permit is None:
+                    self._record_work_left_behind(pending_items)
+                    break
+                claimed = self._claim_ready(permit)
             if claimed is None:
                 if recover_pending_sinks:
                     recovered = self.run_maintenance()
@@ -630,6 +668,13 @@ class SchedulerDrainCoordinator:
                         f"Scheduler has {len(pending_items)} in-memory continuations for run {self._run_id!r} "
                         f"but no READY work item could be claimed. Stranded: {stranded}. Active journal work: {active}."
                     )
+                break
+
+            # No claim starts after the stop, whatever its route: a source
+            # emission claimed at ingest is handed back undecided here too,
+            # before it can reach a hold or a sink.
+            if shutdown_requested(ctx.shutdown_event):
+                self._preserve_unstarted_claim(claimed)
                 break
 
             if claimed.work_item_id in pending_items:
@@ -730,6 +775,9 @@ class SchedulerDrainCoordinator:
                         self._pending_group_losses.clear()
                         exc.add_note("scheduler lease completion refused; in-flight token result was abandoned")
                         raise
+                    except UnstartedWorkInterrupted:
+                        self._preserve_unstarted_claim(claimed)
+                        return results
                     except Exception as processing_exc:
                         try:
                             self._scheduler.mark_failed(
@@ -875,6 +923,37 @@ class SchedulerDrainCoordinator:
                 break
 
         return results
+
+    def _claim_ready(self, permit: AdmissionPermit) -> TokenWorkItem | None:
+        permit.consume()
+        return self._scheduler.claim_ready(
+            member_token=self._member_token,
+            lease_owner=self._scheduler_lease_owner,
+            lease_seconds=self._scheduler_lease_seconds,
+        )
+
+    def _record_work_left_behind(self, pending_items: dict[str, WorkItem]) -> None:
+        """Record that a stop ended this drain with claimable work still waiting."""
+        if pending_items or self._scheduler.count_unquiesced_work(run_id=self._run_id) > 0:
+            self._work_prevented.record()
+
+    def _preserve_unstarted_claim(self, claimed: TokenWorkItem) -> None:
+        """Keep an unstarted claim undecided for ordinary immediate resume.
+
+        FAILED without a token outcome retains the payload and is requeued by
+        resume. No plugin ran, so this writes neither a node failure nor a
+        terminal outcome or group loss. The normal owner/member fence remains
+        authoritative if cancellation races with eviction or lease loss.
+        """
+        if self._pending_group_losses:
+            raise OrchestrationInvariantError("An unstarted scheduler claim cannot carry staged group losses")
+        self._scheduler.mark_failed(
+            work_item_id=claimed.work_item_id,
+            expected_lease_owner=self._claimed_scheduler_lease_owner(claimed),
+            group_losses=(),
+            member_token=self._member_token,
+        )
+        self._work_prevented.record()
 
     def _drain_preexisting_pending_sinks(self, results: list[RowResult]) -> None:
         """Re-emit PENDING_SINK rows left durable by a prior crashed worker.

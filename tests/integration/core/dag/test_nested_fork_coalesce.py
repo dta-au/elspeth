@@ -7,7 +7,7 @@ witness (schema.py EXPECTED_SCENARIOS, manifest.yaml evidence, SHA rotations) is
 WS1a Task 8a's own ledger item, not this ticket's. This test proves the two
 underlying engine defects the walker/coalesce-completion fix (graph.py's
 _is_nested_barrier_branch/_resolve_nested_branch_first_node,
-work_items.py's resolve_merged_branch_barrier) closes: the fixture and expected
+processor.py's _merged_continuation_cursor) closes: the fixture and expected
 output are the verbatim shape from Task 8a's preserved fixtures
 (.superpowers/sdd/2026-08-21-unified-lineage-ws1a-model-core/task-8a-fixtures/).
 
@@ -15,8 +15,8 @@ Round-2 review (elspeth-0bd2cde19a, ws2-e1-review, 2026-08-23) added two more
 end-to-end cases in this file: a LOSS-triggered nested merge (F1 — a THIRD
 merge-release path the original fix missed, distinct from the arrival-fire
 path the first test above exercises) and a nested region inside an unbound
-consumer-fed outer branch (F3 — resolve_merged_branch_barrier's ``(None,
-None)`` arm, reachable since E2 made consumer-fed outer branches authorable).
+consumer-fed outer branch (F3 — the merged continuation's no-cursor
+arm, reachable since E2 made consumer-fed outer branches authorable).
 """
 
 from __future__ import annotations
@@ -384,7 +384,7 @@ def test_loss_triggered_nested_merge_holds_at_the_enclosing_barrier(tmp_path: Pa
 
 # ===== F3: nested region inside an unbound consumer-fed outer branch =====
 #
-# resolve_merged_branch_barrier's (None, None) arm — reachable since E2
+# The merged continuation's no-cursor arm — reachable since E2
 # (elspeth-a01889580f's sibling ticket) made consumer-fed outer branches
 # authorable: a fork branch bound to a coalesce whose merged output feeds an
 # ORDINARY transform (spec §7 E2), not another barrier. The continuation
@@ -451,7 +451,7 @@ def test_nested_region_inside_unbound_outer_branch_completes(tmp_path: Path) -> 
     Regression (elspeth-0bd2cde19a round-2 F3): outer_a is a fork branch
     bound to merge_inner (a coalesce), but merge_inner's own output feeds
     'after_inner' — an ordinary transform, not another coalesce/row_union.
-    resolve_merged_branch_barrier resolves (None, None) for this shape: no
+    The continuation cursor resolves to no barrier for this shape: no
     enclosing barrier to carry. Both outer_a's merged rows (via after_inner)
     and outer_b's rows (via tail_b) must reach the sink.
     """

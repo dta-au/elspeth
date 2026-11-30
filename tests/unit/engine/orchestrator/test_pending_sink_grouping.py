@@ -25,6 +25,7 @@ from elspeth.contracts import PendingOutcome, TokenInfo
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import OrchestrationInvariantError
+from elspeth.engine.admission import WorkPrevented
 from elspeth.engine.orchestrator.sink_flush import SinkFlushCoordinator
 from elspeth.engine.orchestrator.types import ExecutionCounters
 from elspeth.engine.spans import SpanFactory
@@ -578,6 +579,7 @@ def test_flush_threads_live_coordination_worker_into_sink_effects() -> None:
     processor = SimpleNamespace(
         coordination_token=SimpleNamespace(worker_id="worker:run-1:process-unique"),
         resolve_sink_step=lambda: 5,
+        work_prevented=WorkPrevented(),
     )
     loop_ctx = SimpleNamespace(
         counters=ExecutionCounters(),

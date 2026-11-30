@@ -26,7 +26,7 @@ class TestContractBuilderInference:
         first_row = {"id": 1, "name": "Alice", "score": 3.14}
         field_resolution = {"id": "id", "name": "name", "score": "score"}
 
-        updated = builder.process_first_row(first_row, field_resolution)
+        updated = builder.process_first_row(builder.validate_row(first_row, field_resolution, first=True))
 
         assert updated.locked is True
         assert len(updated.fields) == 3
@@ -46,7 +46,7 @@ class TestContractBuilderInference:
         first_row = {"amount_usd": 100}
         field_resolution = {"'Amount USD'": "amount_usd"}
 
-        updated = builder.process_first_row(first_row, field_resolution)
+        updated = builder.process_first_row(builder.validate_row(first_row, field_resolution, first=True))
 
         field = updated.fields[0]
         assert field.normalized_name == "amount_usd"
@@ -63,7 +63,7 @@ class TestContractBuilderInference:
         first_row = {"id": 1, "extra": "value"}
         field_resolution = {"id": "id", "extra": "extra"}
 
-        updated = builder.process_first_row(first_row, field_resolution)
+        updated = builder.process_first_row(builder.validate_row(first_row, field_resolution, first=True))
 
         assert len(updated.fields) == 2
         extra_field = next(f for f in updated.fields if f.normalized_name == "extra")
@@ -83,7 +83,7 @@ class TestContractBuilderInference:
         field_resolution = {"id": "id"}
 
         # Should return same contract (already locked)
-        updated = builder.process_first_row(first_row, field_resolution)
+        updated = builder.process_first_row(builder.validate_row(first_row, field_resolution, first=True))
         assert updated is contract
 
     def test_infer_numpy_types(self) -> None:
@@ -100,7 +100,7 @@ class TestContractBuilderInference:
         }
         field_resolution = {k: k for k in first_row}
 
-        updated = builder.process_first_row(first_row, field_resolution)
+        updated = builder.process_first_row(builder.validate_row(first_row, field_resolution, first=True))
 
         types = {f.normalized_name: f.python_type for f in updated.fields}
         assert types["np_int"] is int
@@ -117,7 +117,7 @@ class TestContractBuilderInference:
         first_row = {"ts": pd.Timestamp("2024-01-01")}
         field_resolution = {"ts": "ts"}
 
-        updated = builder.process_first_row(first_row, field_resolution)
+        updated = builder.process_first_row(builder.validate_row(first_row, field_resolution, first=True))
 
         ts_field = updated.fields[0]
         assert ts_field.python_type is datetime
@@ -137,7 +137,7 @@ class TestContractBuilderInference:
         first_row = {"nullable": None}
         field_resolution = {"nullable": "nullable"}
 
-        updated = builder.process_first_row(first_row, field_resolution)
+        updated = builder.process_first_row(builder.validate_row(first_row, field_resolution, first=True))
 
         field = updated.fields[0]
         assert field.python_type is object, "None should infer as object (unknown type), not NoneType"
@@ -157,7 +157,7 @@ class TestContractBuilderInference:
         first_row = {"nullable": pd.NA}
         field_resolution = {"nullable": "nullable"}
 
-        updated = builder.process_first_row(first_row, field_resolution)
+        updated = builder.process_first_row(builder.validate_row(first_row, field_resolution, first=True))
 
         field = updated.fields[0]
         assert field.python_type is object, "pd.NA should infer as object (unknown type), not NoneType"
@@ -177,7 +177,7 @@ class TestContractBuilderInference:
         # First row has None for 'score' — type unknown
         first_row = {"id": 1, "score": None}
         field_resolution = {"id": "id", "score": "score"}
-        locked = builder.process_first_row(first_row, field_resolution)
+        locked = builder.process_first_row(builder.validate_row(first_row, field_resolution, first=True))
 
         # Second row has real float for 'score' — must NOT be a violation
         violations = locked.validate({"id": 2, "score": 95.5})
@@ -193,7 +193,7 @@ class TestContractBuilderInference:
         first_row = {"ts": pd.NaT}
         field_resolution = {"ts": "ts"}
 
-        updated = builder.process_first_row(first_row, field_resolution)
+        updated = builder.process_first_row(builder.validate_row(first_row, field_resolution, first=True))
 
         field = updated.fields[0]
         assert field.python_type is object
@@ -212,7 +212,7 @@ class TestContractBuilderValidation:
 
         first_row = {"id": 1, "name": "Alice"}
         field_resolution = {"id": "id", "name": "name"}
-        locked_contract = builder.process_first_row(first_row, field_resolution)
+        locked_contract = builder.process_first_row(builder.validate_row(first_row, field_resolution, first=True))
 
         # Valid row
         violations = locked_contract.validate({"id": 2, "name": "Bob"})
@@ -227,7 +227,7 @@ class TestContractBuilderValidation:
 
         first_row = {"amount": 100}  # int
         field_resolution = {"amount": "amount"}
-        locked_contract = builder.process_first_row(first_row, field_resolution)
+        locked_contract = builder.process_first_row(builder.validate_row(first_row, field_resolution, first=True))
 
         # Wrong type
         violations = locked_contract.validate({"amount": "not_an_int"})
@@ -247,7 +247,7 @@ class TestContractBuilderValidation:
 
         first_row = {"id": 1, "extra": "alpha"}
         field_resolution = {"id": "id", "extra": "extra"}
-        locked_contract = builder.process_first_row(first_row, field_resolution)
+        locked_contract = builder.process_first_row(builder.validate_row(first_row, field_resolution, first=True))
 
         violations = locked_contract.validate({"id": 2, "extra": 42})
 
@@ -297,7 +297,7 @@ class TestContractBuilderProperty:
         # After processing
         first_row = {"x": 1}
         field_resolution = {"x": "x"}
-        locked = builder.process_first_row(first_row, field_resolution)
+        locked = builder.process_first_row(builder.validate_row(first_row, field_resolution, first=True))
 
         assert builder.contract is locked
         assert builder.contract.locked is True
@@ -312,13 +312,13 @@ class TestContractBuilderProperty:
         # First call locks
         first_row = {"x": 1}
         field_resolution = {"x": "x"}
-        locked = builder.process_first_row(first_row, field_resolution)
+        locked = builder.process_first_row(builder.validate_row(first_row, field_resolution, first=True))
         assert locked.locked is True
 
         # Second call returns same (already locked)
         second_row = {"x": 2, "y": 3}
         second_resolution = {"x": "x", "y": "y"}
-        same = builder.process_first_row(second_row, second_resolution)
+        same = builder.process_first_row(builder.validate_row(second_row, second_resolution, first=True))
         assert same is locked  # Same object, no changes
 
 
@@ -338,7 +338,7 @@ class TestContractBuilderDeclaredFieldPreservation:
         first_row = {"amount": 100, "extra": "text"}
         field_resolution = {"Amount": "amount", "extra": "extra"}
 
-        updated = builder.process_first_row(first_row, field_resolution)
+        updated = builder.process_first_row(builder.validate_row(first_row, field_resolution, first=True))
 
         # Check declared field preserved
         amount_field = next(f for f in updated.fields if f.normalized_name == "amount")
@@ -363,7 +363,7 @@ class TestContractBuilderDeclaredFieldPreservation:
         first_row = {"id": 1, "name": "Alice", "extra": 3.14}
         field_resolution = {"ID": "id", "Name": "name", "extra": "extra"}
 
-        updated = builder.process_first_row(first_row, field_resolution)
+        updated = builder.process_first_row(builder.validate_row(first_row, field_resolution, first=True))
 
         assert len(updated.fields) == 3
 
@@ -386,7 +386,7 @@ class TestContractBuilderEdgeCases:
         contract = SchemaContract(mode="OBSERVED", fields=(), locked=False)
         builder = ContractBuilder(contract)
 
-        updated = builder.process_first_row({}, {})
+        updated = builder.process_first_row(builder.validate_row({}, {}, first=True))
 
         assert updated.locked is True
         assert len(updated.fields) == 0
@@ -407,7 +407,7 @@ class TestContractBuilderEdgeCases:
         first_row = {"payload": {"key": "value", "nested": True}}
         field_resolution = {"payload": "payload"}
 
-        updated = builder.process_first_row(first_row, field_resolution)
+        updated = builder.process_first_row(builder.validate_row(first_row, field_resolution, first=True))
 
         assert updated.locked is True
         payload_field = next(f for f in updated.fields if f.normalized_name == "payload")
@@ -428,7 +428,7 @@ class TestContractBuilderEdgeCases:
         first_row = {"tags": ["alpha", "beta", "gamma"]}
         field_resolution = {"tags": "tags"}
 
-        updated = builder.process_first_row(first_row, field_resolution)
+        updated = builder.process_first_row(builder.validate_row(first_row, field_resolution, first=True))
 
         assert updated.locked is True
         tags_field = next(f for f in updated.fields if f.normalized_name == "tags")
@@ -454,7 +454,7 @@ class TestContractBuilderEdgeCases:
         }
         field_resolution = {k: k for k in first_row}
 
-        updated = builder.process_first_row(first_row, field_resolution)
+        updated = builder.process_first_row(builder.validate_row(first_row, field_resolution, first=True))
 
         types = {f.normalized_name: f.python_type for f in updated.fields}
         assert types["id"] is int
@@ -476,7 +476,7 @@ class TestContractBuilderEdgeCases:
         builder = ContractBuilder(contract)
 
         with pytest.raises(TypeError, match="programmer bug in type normalization"):
-            builder.process_first_row({"payload": {"key": "value"}}, {"payload": "payload"})
+            builder.process_first_row(builder.validate_row({"payload": {"key": "value"}}, {"payload": "payload"}, first=True))
 
     def test_flexible_with_dict_extra_field(self) -> None:
         """FLEXIBLE mode handles dict extras from JSON sources.
@@ -493,7 +493,7 @@ class TestContractBuilderEdgeCases:
         first_row = {"id": 1, "usage": {"prompt_tokens": 100, "completion_tokens": 50}}
         field_resolution = {"id": "id", "usage": "usage"}
 
-        updated = builder.process_first_row(first_row, field_resolution)
+        updated = builder.process_first_row(builder.validate_row(first_row, field_resolution, first=True))
 
         assert len(updated.fields) == 2
         usage_field = next(f for f in updated.fields if f.normalized_name == "usage")
@@ -515,7 +515,7 @@ class TestContractBuilderEdgeCases:
         first_row = {"items": [{"name": "a"}, {"name": "b"}]}
         field_resolution = {"items": "items"}
 
-        updated = builder.process_first_row(first_row, field_resolution)
+        updated = builder.process_first_row(builder.validate_row(first_row, field_resolution, first=True))
 
         items_field = updated.fields[0]
         assert items_field.python_type is object
@@ -537,7 +537,7 @@ class TestContractBuilderEdgeCases:
         field_resolution = {"Amount USD": "amount_usd", "Amount_USD": "amount_usd"}
 
         with pytest.raises(ValueError, match="amount_usd"):
-            builder.process_first_row(first_row, field_resolution)
+            builder.process_first_row(builder.validate_row(first_row, field_resolution, first=True))
 
     def test_field_in_row_not_in_resolution_crashes(self) -> None:
         """Field in row but not in resolution raises KeyError (Tier 1 integrity).
@@ -557,7 +557,7 @@ class TestContractBuilderEdgeCases:
         field_resolution = {"Known": "known"}  # 'orphan' not in resolution
 
         with pytest.raises(KeyError, match="orphan"):
-            builder.process_first_row(first_row, field_resolution)
+            builder.process_first_row(builder.validate_row(first_row, field_resolution, first=True))
 
     def test_process_first_row_enforces_inferred_field_cap(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Over-wide first rows must raise the typed cap exception, not lock."""
@@ -573,7 +573,7 @@ class TestContractBuilderEdgeCases:
         field_resolution = {name: name for name in first_row}
 
         with pytest.raises(ContractFieldLimitExceeded, match="field 'c'"):
-            builder.process_first_row(first_row, field_resolution)
+            builder.process_first_row(builder.validate_row(first_row, field_resolution, first=True))
 
         assert builder.contract is contract
 
@@ -599,4 +599,4 @@ class TestContractBuilderEdgeCases:
         builder = ContractBuilder(contract)
 
         with pytest.raises(ContractFieldLimitExceeded, match="already exceeds maximum inferred schema fields"):
-            builder.process_sparse_fields({"a": 1, "b": 2, "c": 3}, {"a": "a", "b": "b", "c": "c"})
+            builder.process_sparse_fields(builder.validate_row({"a": 1, "b": 2, "c": 3}, {"a": "a", "b": "b", "c": "c"}, first=False))

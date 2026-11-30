@@ -29,6 +29,7 @@ recording scheduler — no bare mocks).
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 from unittest.mock import patch
 
@@ -37,6 +38,7 @@ import pytest
 from elspeth.contracts import RowResult
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.errors import OrchestrationInvariantError
+from elspeth.engine.admission import work_was_prevented
 from elspeth.engine.processor import SCHEDULER_MAINTENANCE_INTERVAL
 from elspeth.engine.scheduler_drain import ProcessorMode
 from elspeth.engine.work_items import WorkItem
@@ -287,3 +289,25 @@ def test_follower_drain_cadence_never_runs_lease_recovery() -> None:
 
     assert spy.calls_for("recover_expired_leases") == [], "follower maintenance must never reap peer leases"
     assert spy.calls_for("claim_pending_sink") == []
+
+
+# ---------------------------------------------------------------------------
+# A follower's intake pass is never cut by a stop
+# ---------------------------------------------------------------------------
+
+
+def test_a_stop_never_cuts_a_follower_intake_pass() -> None:
+    """A follower has no barrier executor, so its intake pass has nothing a stop could prevent.
+    With claimable work in the journal and the stop set, the pass must not record prevented work:
+    the follower's own drain reports the claim it leaves behind."""
+    follower, spy, setup, clock = _build(lease_owner=FOLLOWER_OWNER, mode=ProcessorMode.FOLLOWER)
+    _register_worker(setup, FOLLOWER_OWNER)
+    _enqueue_ready(setup, spy, clock, sequence=0)
+    ctx = _ctx(setup, worker_id=FOLLOWER_OWNER)
+    ctx.shutdown_event = threading.Event()
+    ctx.shutdown_event.set()
+    assert follower.owed_barrier_work().unquiesced_rows == 1
+
+    assert follower._run_barrier_intake_pass(ctx) == ([], [])
+
+    assert work_was_prevented(follower.work_prevented) is False

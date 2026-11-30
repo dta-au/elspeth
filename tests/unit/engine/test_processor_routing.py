@@ -1198,15 +1198,17 @@ class TestCompleteCoalesceMerge:
             coalesce_name=CoalesceName("merge"),
             consumed_tokens=(held_token,),
             merged_token=merged_token,
+            join_group_id="join-1",
             coalesce_node_id=coalesce_node,
             ctx=ctx,
         )
 
-        # The merged token was driven to its terminal coalesce sink handoff:
-        # the merged token resolves the coalesce on_success sink.
+        # The merged token is handed to its terminal coalesce's own sink, on
+        # the coalesced path, as an arrival-fired merge is.
         assert len(results) == 1
         assert results[0].token.token_id == "merged-1"
-        assert (results[0].outcome, results[0].path) == (TerminalOutcome.SUCCESS, TerminalPath.DEFAULT_FLOW)
+        assert (results[0].outcome, results[0].path) == (TerminalOutcome.SUCCESS, TerminalPath.COALESCED)
+        assert results[0].join_group_id == "join-1"
         assert results[0].sink_name == "merged_sink"
         assert results[0].scheduler_pending_sink is True
 

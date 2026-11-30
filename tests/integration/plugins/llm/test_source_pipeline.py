@@ -33,6 +33,7 @@ from elspeth.core.landscape.row_data import RowDataState
 from elspeth.core.landscape.schema import node_states_table, operations_table, rows_table, tokens_table
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
+from elspeth.engine.processor import RowProcessor
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.clients.llm import LLMClientError
 from elspeth.plugins.infrastructure.discovery import create_dynamic_hookimpl, discover_all_plugins
@@ -671,6 +672,7 @@ def test_exhausted_llm_source_is_not_reopened_when_eof_work_resumes(
 def test_interrupted_llm_source_refuses_resume_before_exhaustion(
     isolated_manager: PluginManager,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     db, payload_store, source, output_path, pipeline, graph = _build_pipeline(
         manager=isolated_manager,
@@ -688,12 +690,23 @@ def test_interrupted_llm_source_refuses_resume_before_exhaustion(
 
     def respond(_request: httpx.Request) -> httpx.Response:
         _assert_only_source_operation_exists(db)
-        shutdown_event.set()
         return httpx.Response(
             200,
             json=_http_success_body("openrouter"),
             headers={"content-type": "application/json"},
         )
+
+    # Request the stop once the emitted row has been processed and before the
+    # source is advanced again. A stop requested while the row is still being
+    # produced would hand the row back undecided instead of delivering it.
+    original_process_row = RowProcessor.process_row
+
+    def stop_after_row(self: RowProcessor, **kwargs: Any) -> Any:
+        results = original_process_row(self, **kwargs)
+        shutdown_event.set()
+        return results
+
+    monkeypatch.setattr(RowProcessor, "process_row", stop_after_row)
 
     with respx.mock(assert_all_called=True) as router:
         route = router.post("https://openrouter.ai/api/v1/chat/completions").mock(side_effect=respond)

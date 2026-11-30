@@ -23,7 +23,7 @@ from elspeth.contracts import (
     SourceRow,
 )
 from elspeth.contracts.contexts import SourceContext
-from elspeth.contracts.contract_builder import ContractBuilder
+from elspeth.contracts.contract_builder import ContractBuilder, ContractRowRejected
 from elspeth.contracts.plugin_assistance import PluginAssistance
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.schema_contract_factory import create_contract_from_config
@@ -31,6 +31,7 @@ from elspeth.plugins.infrastructure.base import BaseSource
 from elspeth.plugins.infrastructure.config_base import CSVDelimiter, TabularSourceDataConfig, TextEncoding
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.text_decoding import decoding_codec
+from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.field_normalization import ExternalHeaderError, FieldResolution, resolve_field_names
 
 _DECODE_CHUNK_BYTES = 64 * 1024
@@ -162,7 +163,7 @@ class CSVSource(BaseSource):
     name = "csv"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:9ce7cf9e1d01b40a"
+    source_file_hash: str | None = "sha256:371b7d169533bae2"
     # Structural observed-cell fact (elspeth-e6e552ce34): csv.reader yields
     # strings, and observed schemas preserve parsed cells untouched (module
     # docstring), so under mode: observed EVERY emitted cell is str by
@@ -626,45 +627,41 @@ class CSVSource(BaseSource):
             # Validate row against schema
             try:
                 validated = self._schema_class.model_validate(row)
-                validated_row = validated.to_row()
 
-                # Process first valid row for type inference
-                if not first_valid_row_processed:
-                    self._contract_builder.process_first_row(
-                        validated_row,
-                        self._field_resolution.resolution_mapping,
+                # The contract enforces inferred types: pydantic extra="allow"
+                # accepts any type for extras. Inference from the first valid
+                # row is committed only once that row passes this check.
+                try:
+                    admitted = admit_source_row(
+                        validated,
+                        schema_config=self._schema_config,
+                        builder=self._contract_builder,
+                        contract=self.get_schema_contract(),
+                        resolution=self._field_resolution,
+                        infer_sparse=False,
+                        source_row_index=row_num - 1,
                     )
-                    self.set_schema_contract(self._contract_builder.contract)
-                    first_valid_row_processed = True
-
-                # Validate against locked contract to catch type drift on
-                # inferred fields. Pydantic extra="allow" accepts any type
-                # for extras — the contract enforces inferred types here.
-                contract = self.require_schema_contract()
-                if contract.locked:
-                    violations = contract.validate(validated_row)
-                    if violations:
-                        error_msg = "; ".join(str(v) for v in violations)
-                        ctx.record_validation_error(
+                except ContractRowRejected as exc:
+                    validated_row = validated.to_row()
+                    ctx.record_validation_error(
+                        row=validated_row,
+                        error=str(exc),
+                        schema_mode=self._schema_config.mode,
+                        destination=self._on_validation_failure,
+                    )
+                    if self._on_validation_failure != "discard":
+                        yield SourceRow.quarantined(
                             row=validated_row,
-                            error=error_msg,
-                            schema_mode=self._schema_config.mode,
+                            error=str(exc),
                             destination=self._on_validation_failure,
+                            source_row_index=row_num - 1,
                         )
-                        if self._on_validation_failure != "discard":
-                            yield SourceRow.quarantined(
-                                row=validated_row,
-                                error=error_msg,
-                                destination=self._on_validation_failure,
-                                source_row_index=row_num - 1,
-                            )
-                        continue
+                    continue
+                self._contract_builder = admitted.builder
+                self.set_schema_contract(admitted.contract)
+                first_valid_row_processed = True
 
-                yield SourceRow.valid(
-                    validated_row,
-                    contract=contract,
-                    source_row_index=row_num - 1,
-                )
+                yield admitted.source_row
             except ValidationError as e:
                 # Input-free text: str(e) echoes the offending Tier-3 value
                 # into audit surfaces (elspeth-a300402c58).
