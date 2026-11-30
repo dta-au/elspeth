@@ -2603,7 +2603,6 @@ class RowProcessor:
                     token=token,
                     attempt=attempt_tracker["current"],
                 )
-            self._work_prevented.record()
             return self._convert_retryable_to_error_result(
                 e,
                 transform,
