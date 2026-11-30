@@ -36,7 +36,7 @@ from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.config import CheckpointSettings
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
-from elspeth.core.landscape.schema import node_states_table, runs_table, token_outcomes_table, token_work_items_table
+from elspeth.core.landscape.schema import group_losses_table, node_states_table, runs_table, token_outcomes_table, token_work_items_table
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.coalesce_executor import CoalesceExecutor, CoalesceOutcome
 from elspeth.engine.orchestrator import Orchestrator
@@ -456,3 +456,8 @@ def test_stop_inside_the_last_claim_that_loses_a_branch_stamps_the_derived_statu
     assert _failure_reasons(env) == _failure_reasons(control_env)
     with env["db"].connection() as conn:
         assert conn.execute(select(runs_table.c.status)).scalar_one() == "completed_with_failures"
+        # The coalesce was told of the loss inside the claim, so the loss is
+        # committed already adopted and nothing is left for a replay.
+        epochs = conn.execute(select(group_losses_table.c.adopted_epoch)).scalars().all()
+        assert len(epochs) == 1
+        assert None not in epochs
