@@ -214,3 +214,7 @@ class WorkItemFactory:
             on_success_sink=on_success_sink,
             join_group_id=join_group_id,
         )
+
+
+def planted_owner(token: TokenInfo) -> object:
+    return token.lineage_path[-1]
