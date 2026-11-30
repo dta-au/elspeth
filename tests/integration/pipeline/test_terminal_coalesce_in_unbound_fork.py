@@ -37,6 +37,7 @@ from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.schema import runs_table, token_work_items_table
 from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.engine.coalesce_executor import CoalesceExecutor, CoalesceOutcome
 from elspeth.engine.orchestrator import Orchestrator
 from elspeth.engine.orchestrator.preflight import (
     assemble_and_validate_pipeline_config,
@@ -267,24 +268,29 @@ def test_arrival_fired_merge_reaches_the_coalesce_sink(tmp_path: Path, shape: st
 def test_timeout_fired_merge_reaches_the_coalesce_sink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str) -> None:
     env = _build(tmp_path, shape)
     event = threading.Event()
-    original = ValueTransform.process
+    original_process = ValueTransform.process
+    original_accept = CoalesceExecutor.accept
     seen: list[str] = []
 
-    def stop_after_first_inner_branch(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
-        result = original(self, row, ctx)
-        marker = result.row["marker"] if result.row is not None else None
-        seen.append(marker)
-        if marker in {"a1", "a2"}:
-            event.set()
+    def record_branch(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+        result = original_process(self, row, ctx)
+        if result.row is not None:
+            seen.append(result.row["marker"])
         return result
 
+    def stop_once_the_first_branch_is_held(self: CoalesceExecutor, *args: Any, **kwargs: Any) -> CoalesceOutcome:
+        outcome = original_accept(self, *args, **kwargs)
+        event.set()
+        return outcome
+
     with monkeypatch.context() as patcher:
-        patcher.setattr(ValueTransform, "process", stop_after_first_inner_branch)
+        patcher.setattr(ValueTransform, "process", record_branch)
+        patcher.setattr(CoalesceExecutor, "accept", stop_once_the_first_branch_is_held)
         with pytest.raises(GracefulShutdownError):
             _run(env, event)
 
-    # One inner branch arrived and is held at the coalesce; the other was
-    # handed back without running.
+    # One inner branch arrived and the coalesce holds it; the other was handed
+    # back without running.
     assert len([marker for marker in seen if marker in {"a1", "a2"}]) == 1
     with env["db"].connection() as conn:
         statuses = sorted(conn.execute(select(token_work_items_table.c.status)).scalars().all())
