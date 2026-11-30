@@ -27,6 +27,7 @@ from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from enum import Enum
 from functools import partial
 from pathlib import Path, PurePath
 from types import CoroutineType, MappingProxyType
@@ -1308,6 +1309,12 @@ class _ExecutionLossWatcherOwner:
     close_requested: asyncio.Event
     task: asyncio.Task[None] | None = None
     outcome: tuple[asyncio.Task[None], BaseException | None] | None = None
+
+
+class EngineRecoveryRefusalResult(Enum):
+    SETTLED = "settled"
+    DEFER_TO_RECOVERY = "defer_to_recovery"
+    DECLINED = "declined"
 
 
 class ExecutionServiceImpl:
@@ -3182,8 +3189,14 @@ class ExecutionServiceImpl:
             auth_provider_type=auth_provider_type,
         )
 
-    async def _settle_engine_recovery_refusal(self, run_id: UUID, lease: SessionOperationLease, cause: ResumeRefusalCause) -> bool:
-        """Settle a drift refusal raised after the recovery worker was submitted."""
+    async def _settle_engine_recovery_refusal(
+        self, run_id: UUID, lease: SessionOperationLease, cause: ResumeRefusalCause
+    ) -> EngineRecoveryRefusalResult:
+        """Handle a submitted worker's refusal in Sessions, user intent, then Landscape order.
+
+        An ended Landscape run goes to the main recovery route, which projects
+        its own outcome; in particular, an owner-written failure stays failed.
+        """
         from elspeth.contracts.enums import RunStatus
         from elspeth.web.blobs.service import BlobServiceImpl
         from elspeth.web.execution.recovery import RunRecoveryCoordinator, interrupted_by_its_owner, observe_run, should_settle_mid_read
@@ -3193,7 +3206,7 @@ class ExecutionServiceImpl:
         if run.status in SESSION_TERMINAL_RUN_STATUS_VALUES:
             # Sessions already committed this run's outcome; recovery never
             # settles it. Base's refusal handling applies.
-            return False
+            return EngineRecoveryRefusalResult.DECLINED
         if run.cancel_requested_at is not None:
             try:
                 await self._materialize_durable_cancellation(run, lease, effects_may_have_begun=True)
@@ -3208,8 +3221,8 @@ class ExecutionServiceImpl:
                     refusal_cause=exc.cause.value,
                     operator_action="none; the next recovery pass re-observes this run",
                 )
-                return True
-            return True
+                return EngineRecoveryRefusalResult.SETTLED
+            return EngineRecoveryRefusalResult.SETTLED
         observation = await run_sync_in_worker(
             observe_run,
             self._settings.get_landscape_url(),
@@ -3218,9 +3231,8 @@ class ExecutionServiceImpl:
             passphrase=self._settings.landscape_passphrase,
         )
         if observation.status == RunStatus.INTERRUPTED:
-            # The main route's rule: an interrupted run settles only when its
-            # owner interrupted it mid-read. Otherwise (complete sources, or
-            # an operator's abandon) base's refusal handling applies.
+            # Only an owner's mid-read interruption settles here. The main
+            # route reconciles every other interruption to its own outcome.
             if not should_settle_mid_read(observation) or not await run_sync_in_worker(
                 interrupted_by_its_owner,
                 self._settings.get_landscape_url(),
@@ -3228,20 +3240,20 @@ class ExecutionServiceImpl:
                 create_tables=False,
                 passphrase=self._settings.landscape_passphrase,
             ):
-                return False
+                return EngineRecoveryRefusalResult.DEFER_TO_RECOVERY
         elif observation.status != RunStatus.RUNNING:
-            # A run that already ended (FAILED by its owner, or a success) or
-            # has no Landscape record is not settled here: base's refusal
-            # handling applies. The main route reconciles the same FAILED
-            # state to ``failed``.
-            return False
+            # No Landscape record still takes base handling. An ended run
+            # belongs to the main route, preserving its recorded outcome.
+            if observation.status is None:
+                return EngineRecoveryRefusalResult.DECLINED
+            return EngineRecoveryRefusalResult.DEFER_TO_RECOVERY
         settlement = select_recovery_settlement(
             sources_complete=observation.sources_complete,
             cause=cause,
             user_intent=False,
         )
         if settlement is None:
-            return False
+            return EngineRecoveryRefusalResult.DECLINED
         blob_service = self._blob_service
         if blob_service is None:
             raise AuditIntegrityError("Recovery settlement requires blob service")
@@ -3254,7 +3266,7 @@ class ExecutionServiceImpl:
             landscape_passphrase=self._settings.landscape_passphrase,
         )
         await coordinator._settle_recovery(run, observation, lease, settlement)
-        return True
+        return EngineRecoveryRefusalResult.SETTLED
 
     async def recover_run(
         self,
@@ -5251,7 +5263,15 @@ class ExecutionServiceImpl:
                 except ExecutionEnvelopeRefused as refused:
                     self._call_async(self._record_recovery_refusal(run_uuid, session_operation_lease, refused))
                     return None
-                if settled:
+                if settled is EngineRecoveryRefusalResult.DEFER_TO_RECOVERY:
+                    slog.warning(
+                        "run_worker_refusal_deferred_to_recovery",
+                        run_id=run_id,
+                        refusal_cause=exc.cause.value,
+                        operator_action="none; the next recovery pass reconciles this run from its Landscape outcome",
+                    )
+                    return None
+                if settled is EngineRecoveryRefusalResult.SETTLED:
                     return None
             refusal_reason = exc.reason if isinstance(exc, _RunRecoveryRequired) else RecoveryRequiredReason.COMPATIBILITY_MISMATCH
             if landscape_db is not None:
