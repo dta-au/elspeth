@@ -1,7 +1,9 @@
 """A stop that arrives after every row is decided does not change the run's status.
 
 Nothing is left to cancel at that point, so the run is stamped with the
-status its audit record derives, on a fresh run and on a resume alike.
+status its audit record derives, on a fresh run and on a resume alike. A stop
+that leaves a claim undecided still ends the run INTERRUPTED: the sink
+handoff raises once its writes are durable.
 """
 
 from __future__ import annotations
@@ -15,9 +17,11 @@ import pytest
 from sqlalchemy import select
 
 from elspeth.contracts import PipelineRow, RunStatus
+from elspeth.contracts.errors import GracefulShutdownError
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.core.checkpoint import RecoveryManager
-from elspeth.core.landscape.schema import runs_table
+from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
+from elspeth.core.landscape.schema import runs_table, token_outcomes_table, token_work_items_table
 from elspeth.engine.orchestrator import resume as resume_module
 from elspeth.engine.orchestrator import run_lifecycle
 from elspeth.plugins.infrastructure.results import TransformResult
@@ -112,3 +116,89 @@ def test_stop_after_all_work_on_a_resume_stamps_the_derived_status(tmp_path: Pat
     assert calls == ["settled"]
     assert result.status is RunStatus.COMPLETED
     assert _recorded_status(env) == RunStatus.COMPLETED.value
+
+
+def _stop_at_the_first_claim(monkeypatch: pytest.MonkeyPatch, event: threading.Event) -> None:
+    """Request the stop as the scheduler hands out a claim, so that claim starts nothing."""
+    original = TokenSchedulerRepository.claim_ready
+
+    def claim_then_stop(self: TokenSchedulerRepository, **kwargs: Any) -> Any:
+        claim = original(self, **kwargs)
+        if claim is not None:
+            event.set()
+        return claim
+
+    monkeypatch.setattr(TokenSchedulerRepository, "claim_ready", claim_then_stop)
+
+
+def _undecided_claims(env: dict[str, Any]) -> list[str]:
+    """Tokens whose work item was handed back (FAILED) with no recorded outcome."""
+    with env["db"].connection() as conn:
+        decided = select(token_outcomes_table.c.token_id)
+        return [
+            str(token_id)
+            for (token_id,) in conn.execute(
+                select(token_work_items_table.c.token_id)
+                .where(token_work_items_table.c.status == "failed")
+                .where(token_work_items_table.c.token_id.not_in(decided))
+            )
+        ]
+
+
+def test_stop_that_leaves_a_claim_undecided_on_a_fresh_run_ends_interrupted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = build_pipeline(tmp_path, _PIPELINE, _ROWS)
+    event = threading.Event()
+    _stop_at_the_first_claim(monkeypatch, event)
+    catalog_sha256, catalog_source = env["catalog"]
+
+    with pytest.raises(GracefulShutdownError):
+        env["orchestrator"].run(
+            env["config"],
+            graph=env["graph"],
+            settings=env["settings"],
+            payload_store=env["payload_store"],
+            openrouter_catalog_sha256=catalog_sha256,
+            openrouter_catalog_source=catalog_source,
+            shutdown_event=event,
+        )
+
+    assert len(_undecided_claims(env)) == 1
+    assert _recorded_status(env) == RunStatus.INTERRUPTED.value
+
+
+def test_stop_that_leaves_a_claim_undecided_on_a_resume_ends_interrupted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    env = build_pipeline(tmp_path, _PIPELINE, _ROWS)
+
+    def fault(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+        raise _BacklogFault("fault after expansion")
+
+    with monkeypatch.context() as fault_patch:
+        fault_patch.setattr(ValueTransform, "process", fault)
+        with pytest.raises(_BacklogFault):
+            catalog_sha256, catalog_source = env["catalog"]
+            env["orchestrator"].run(
+                env["config"],
+                graph=env["graph"],
+                settings=env["settings"],
+                payload_store=env["payload_store"],
+                openrouter_catalog_sha256=catalog_sha256,
+                openrouter_catalog_source=catalog_source,
+            )
+    with env["db"].connection() as conn:
+        run_id = conn.execute(select(runs_table.c.run_id)).scalar_one()
+    recovery = RecoveryManager(env["db"], env["checkpoints"])
+    event = threading.Event()
+    _stop_at_the_first_claim(monkeypatch, event)
+
+    with pytest.raises(GracefulShutdownError):
+        env["orchestrator"].resume(
+            resume_point=recovery.get_resume_point(run_id, env["graph"]),
+            config=env["config"],
+            graph=env["graph"],
+            settings=env["settings"],
+            payload_store=env["payload_store"],
+            shutdown_event=event,
+        )
+
+    assert len(_undecided_claims(env)) == 1
+    assert _recorded_status(env) == RunStatus.INTERRUPTED.value
