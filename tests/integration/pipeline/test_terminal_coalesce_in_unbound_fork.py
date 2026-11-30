@@ -18,11 +18,12 @@ from __future__ import annotations
 
 import json
 import threading
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts import PipelineRow
@@ -266,8 +267,7 @@ def test_arrival_fired_merge_reaches_the_coalesce_sink(tmp_path: Path, shape: st
 
 @pytest.mark.parametrize("shape", sorted(_SHAPES))
 def test_timeout_fired_merge_reaches_the_coalesce_sink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str) -> None:
-    clock = MockClock(start=1_750_000_000.0)
-    env = _build(tmp_path, shape, clock)
+    env = _build(tmp_path, shape, MockClock(start=1_750_000_000.0))
     event = threading.Event()
     original = ValueTransform.process
     seen: list[str] = []
@@ -294,7 +294,17 @@ def test_timeout_fired_merge_reaches_the_coalesce_sink(tmp_path: Path, monkeypat
     assert "ready" in statuses
     assert _rows(env["merged_path"]) == []
 
-    clock.advance(_TIMEOUT_SECONDS * 2)
+    # The downtime outlasts the coalesce's timeout: a restored hold's age is
+    # read from its durable hold time.
+    with env["db"].engine.begin() as conn:
+        held_at = conn.execute(
+            select(token_work_items_table.c.barrier_blocked_at).where(token_work_items_table.c.status == "blocked")
+        ).scalar_one()
+        conn.execute(
+            update(token_work_items_table)
+            .where(token_work_items_table.c.status == "blocked")
+            .values(barrier_blocked_at=held_at - timedelta(seconds=_TIMEOUT_SECONDS * 4))
+        )
     _resume(env)
 
     merged = _rows(env["merged_path"])
