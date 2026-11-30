@@ -119,7 +119,9 @@ def test_sweep_timeout_escalation_loss_is_durable_and_drains_pending() -> None:
     """A nested inner coalesce's timeout failure escalates to the outer
     group; the escalated loss lands in the durable `group_losses` table
     (real repository read) via the SAME transaction as the sweep's own
-    barrier terminalization, and nothing is left staged afterward."""
+    barrier terminalization, and nothing is left staged afterward. The
+    enclosing coalesce is told in memory by the sweep, so the row is written
+    as already adopted by the sweeping leader."""
     clock = MockClock(start=1_750_000_000.0)
     db, factory = _make_factory(run_id=RUN_ID)
     token_manager = TokenManager(factory.data_flow, step_resolver=lambda node_id: 2)
@@ -227,7 +229,9 @@ def test_sweep_timeout_escalation_loss_is_durable_and_drains_pending() -> None:
     # Ruling 42: token_id is the LOST MEMBER's own token, not the reporting
     # inner sibling's.
     assert rows[0]["token_id"] == "tok-outer-a"
-    assert rows[0]["adopted_epoch"] is None  # not yet replayed into any leader's memory
+    # The sweep settles outside a claim and tells the enclosing coalesce in memory, so the
+    # loss is committed as already adopted by this leader; no replay is owed for it.
+    assert rows[0]["adopted_epoch"] == leader_token_for(db, RUN_ID).leader_epoch
 
     # I2 / Ruling 40: the ONE consumed inner token has a durable FAILURE/
     # UNROUTED token_outcomes row — real DB read, not a mock's captured args.
