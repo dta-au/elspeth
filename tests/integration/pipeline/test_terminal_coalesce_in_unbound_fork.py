@@ -289,6 +289,31 @@ def test_arrival_fired_merge_reaches_the_coalesce_sink(tmp_path: Path, shape: st
     assert [row["marker"] for row in _rows(env["out_path"])] == (["b"] if shape == "inside-open-fork" else [])
 
 
+@pytest.mark.parametrize("lost", ["a1", "a2"])
+@pytest.mark.parametrize("shape", sorted(_SHAPES))
+def test_merge_fired_by_a_lost_branch_reaches_the_coalesce_sink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str, lost: str
+) -> None:
+    """One inner branch fails. The coalesce merges the branch it has: fired by the surviving
+    branch's arrival when the other was lost first, and by the loss itself when it comes second."""
+    original_process = ValueTransform.process
+
+    def process(self: ValueTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+        result = original_process(self, row, ctx)
+        if result.row is not None and result.row["marker"] == lost:
+            return TransformResult.error({"reason": "deliberate_failure"}, retryable=False)
+        return result
+
+    monkeypatch.setattr(ValueTransform, "process", process)
+    env = _build(tmp_path, shape)
+
+    _run(env)
+
+    merged = _rows(env["merged_path"])
+    assert len(merged) == 1
+    assert set(merged[0]) & {"inner_a1", "inner_a2"} == {"inner_a2" if lost == "a1" else "inner_a1"}
+
+
 class _SecondBranchFault(RuntimeError):
     """An ordinary plugin fault in the branch that has not arrived yet."""
 
