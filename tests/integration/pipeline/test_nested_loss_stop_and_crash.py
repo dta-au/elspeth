@@ -613,6 +613,9 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
     assert classes["resumed-equal"] > 0
     assert classes["refused-member-cannot-settle"] == _REFUSED_FAULTS.get(shape, 0)
     assert leased_at_fault > 0
+    # The known exchange happens at every fault that found the loss recorded with rows
+    # still undecided, and nowhere else.
+    assert len(known_cause_points) == (recorded_with_work_left if shape in _KNOWN_CAUSE_EXCHANGE else 0)
     if shape in _OPEN_ENCLOSING_GROUP:
         assert all(epoch is not None for epoch in control_escalated)
         assert applied_with_work_left > 0
