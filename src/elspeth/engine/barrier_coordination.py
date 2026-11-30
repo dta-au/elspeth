@@ -457,7 +457,7 @@ class BarrierIntakeCoordinator:
             and self._collector_executor is None
         ):
             self._stage_pending_escalations()
-            return BarrierIntakePassOutcome(dispositions=(), cut=shutdown_requested(ctx.shutdown_event))
+            return BarrierIntakePassOutcome(dispositions=(), cut=False)
         if shutdown_requested(ctx.shutdown_event):
             return self._finish_intake_pass(dispositions, ctx)
 
