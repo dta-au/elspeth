@@ -627,7 +627,7 @@ class BarrierRestoreReadModel:
                     raise AuditIntegrityError(
                         f"group_losses names group {row.group_id!r} at closer {closer_name!r} (run {run_id!r}) but no group record exists for it"
                     )
-                if int(row.lost) < 0:
+                if int(row.lost) > int(row.member_count):
                     raise AuditIntegrityError(
                         f"group {row.group_id!r} at closer {closer_name!r} (run {run_id!r}) has {int(row.lost)} lost members "
                         f"recorded but only {int(row.member_count)} members"
