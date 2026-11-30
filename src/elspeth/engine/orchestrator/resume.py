@@ -226,7 +226,6 @@ def run_resume_processing_loop(
     loop_ctx: LoopContext,
     *,
     shutdown_event: threading.Event | None = None,
-    source_snapshot_rows_processed: bool = False,
     flush_end_of_input: bool = True,
 ) -> bool:
     """Re-drive a resumed run's durable scheduler work, then flush barriers at end of input.
@@ -296,12 +295,11 @@ def run_resume_processing_loop(
             # not drained.
             processor.work_prevented.record()
         else:
-            # Freshly ingested snapshot rows already contributed their terminal
-            # results to pending_tokens. The durable PENDING_SINK rehydration sees
-            # those same tokens; retain only results not accumulated this pass.
-            already_pending = (
-                {token.token_id for bucket in pending_tokens.values() for token, _ in bucket} if source_snapshot_rows_processed else set()
-            )
+            # Tokens already queued for a sink in this pass: freshly ingested
+            # snapshot rows, and rows a timeout sweep above released. The
+            # durable PENDING_SINK rehydration sees those same tokens; retain
+            # only results not accumulated this pass.
+            already_pending = {token.token_id for bucket in pending_tokens.values() for token, _ in bucket}
             results = processor.drain_scheduled_work(ctx)
             newly_recovered = tuple(result for result in results if result.token.token_id not in already_pending)
             counters.rows_processed += len({result.token.row_id for result in newly_recovered})
@@ -1432,7 +1430,6 @@ class ResumeCoordinator:
                 interrupted = run_resume_processing_loop(
                     loop_ctx,
                     shutdown_event=shutdown_event,
-                    source_snapshot_rows_processed=bool(source_snapshot_rows),
                 )
 
                 # 4. Flush + write sinks with checkpoint advancement
