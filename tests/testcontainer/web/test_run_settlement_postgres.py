@@ -36,6 +36,8 @@ from sqlalchemy import create_engine, event, func, select, text, update
 from tests.fixtures.identities import grant_test_pipeline_user
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
 from tests.helpers.composer_pg_http import pg_http_settings
+from tests.helpers.progress_wait import wait_while_progressing
+from tests.helpers.run_progress import landscape_work_counts
 from tests.helpers.session_fences import seed_live_operation_context
 from tests.testcontainer.web.test_external_deployment_postgres import _DatabasePair, _identifier
 from tests.unit.web.blobs.test_service import _seed_active_run
@@ -80,6 +82,15 @@ _PASSWORD = "settlement local test password"
 # A single sink effect over about 12,000 rows currently fails on the evidence size cap; this test needs fewer rows to test settlement.
 _ROWS = 5_000
 _DEADLINE = 240.0
+# A saga wait fails once the run's recorded work has not changed for _STALL_SECONDS, and otherwise keeps
+# waiting up to _SAGA_CEILING_SECONDS. A fixed deadline cannot hold: the same quiet resume took 179.5 s and
+# 238.4 s in two runs, and on a loaded host it took 358 s while the work kept moving. The longest measured
+# stretch without a change in the recorded work, across every phase and under load, is about 45 s.
+_STALL_SECONDS = 120.0
+_SAGA_CEILING_SECONDS = 900.0
+# Each poll reads the run row twice (for the condition and for the snapshot) and eight work counts; a 120 s
+# stall limit needs no finer sampling, and the polls must not add load to the host whose speed they measure.
+_SAGA_POLL_SECONDS = 1.0
 # The engine's default scheduler item lease (300 s) plus slack.
 _ITEM_LEASE_DEADLINE = 360.0
 _MID_READ_MESSAGE = "This run was interrupted while reading its input; run it again."
@@ -350,23 +361,46 @@ class _Harness:
             return conn.execute(select(runs_table).where(runs_table.c.id == run_id)).one()
 
     def wait_for_saga(self, run_id: str, saga_state: str):
-        """The run row once its saga reaches ``saga_state``; on deadline, fail with the state it reached."""
-        end = time.monotonic() + _DEADLINE
-        while time.monotonic() < end:
+        """The run row once its saga reaches ``saga_state``.
+
+        Fails once the run's recorded work stops changing for ``_STALL_SECONDS``, or at the ceiling,
+        with the state it reached.
+        """
+
+        def reached():
             row = self.run(run_id)
-            if row.saga_state == saga_state:
-                return row
-            time.sleep(0.25)
+            return row if row.saga_state == saga_state else None
+
+        def describe() -> str:
+            row = self.run(run_id)
+            state = {
+                "status": row.status,
+                "saga_state": row.saga_state,
+                "error": row.error,
+                "cancellation_source": row.cancellation_source,
+                "recovery_required_reason": row.recovery_required_reason,
+                "landscape": self.landscape_view(run_id),
+            }
+            return f"waiting for saga {saga_state!r}; reached {state}"
+
+        return wait_while_progressing(
+            reached,
+            lambda: self.work_progress(run_id),
+            stall_seconds=_STALL_SECONDS,
+            ceiling_seconds=_SAGA_CEILING_SECONDS,
+            poll_seconds=_SAGA_POLL_SECONDS,
+            describe=describe,
+        )
+
+    def work_progress(self, run_id: str) -> tuple[object, ...]:
+        """The run's recorded work, as a comparable snapshot: the run row and its Landscape work counts.
+
+        No liveness clock is included (see ``landscape_work_counts``): a live but stuck leader must still
+        count as a stall.
+        """
         row = self.run(run_id)
-        reached = {
-            "status": row.status,
-            "saga_state": row.saga_state,
-            "error": row.error,
-            "cancellation_source": row.cancellation_source,
-            "recovery_required_reason": row.recovery_required_reason,
-            "landscape": self.landscape_view(run_id),
-        }
-        pytest.fail(f"deadline waiting for saga {saga_state!r}; reached {reached}")
+        with self.landscape.connect() as conn:
+            return ((row.status, row.saga_state, row.owner_instance_id), *landscape_work_counts(conn, run_id))
 
     def landscape_view(self, run_id: str) -> dict[str, Any]:
         with self.landscape.connect() as conn:
