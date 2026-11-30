@@ -600,6 +600,12 @@ Never use the question dialog tool.
     someone brings back a concrete reason. So old plans and old test results
     for code that has merged to main are deleted, not kept or surfaced. The
     same goes for proofs, probes, mutants and trial merges for that code.
+  - Decide "merged" semantically, not only by git ancestry: [M 2026-11-30]
+    code may have reached main by a cherry-pick or a rework. For a branch
+    that git reports as unmerged, compare its changes with main's content.
+    For each behaviour that is not in main, find out why: either it
+    landed in another form, it was removed by design (cite the ruling), or
+    it is unlanded and goes to the maintainer.
   - A tree whose only uncommitted content is byte-identical to files
     committed in main loses nothing on restore. Restore it, then remove it
     through `scripts/worktree-cleanup.sh`; never with a raw `--force`.
