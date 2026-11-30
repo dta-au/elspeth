@@ -40,6 +40,7 @@ from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.contracts.types import CoalesceName, NodeID
 from elspeth.core.config import AggregationSettings
+from elspeth.core.dag.group_bindings import CloserKind, GroupBinding
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
 from elspeth.core.landscape.schema import (
     group_losses_table,
@@ -326,6 +327,34 @@ class TestGroupLossHandOff:
 
         coalesce.notify_branch_lost.assert_not_called()
         (spec,) = processor._pending_group_losses
+        assert spec.applied_in_memory_epoch is None
+
+    def test_loss_staged_for_an_enclosing_collector_is_left_for_the_replay(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A collector is not told inside the walk: its loss is applied by the intake replay, so an
+        inner group's failure recorded against an enclosing scope member stays unadopted."""
+        coalesce = Mock(spec=CoalesceExecutor)
+        _db, factory = _make_factory()
+        processor = self._forked_processor(factory, coalesce)
+        frame = LineageFrame(kind=FrameKind.EXPAND, group_id="g-outer", member_key="member-1")
+        remaining = TokenInfo(row_id="row-1", token_id="tok-inner", row_data=make_row({}), lineage_path=(frame,))
+        binding = GroupBinding(
+            kind=FrameKind.EXPAND,
+            opener_node_id=NodeID("outer-explode"),
+            opener_name="outer_explode",
+            closer_node_id=NodeID("collector-outer"),
+            closer_name="outer_stitch",
+            closer_kind=CloserKind.COLLECTOR,
+            policy="require_all",
+            member_roster=(),
+        )
+        monkeypatch.setattr(processor, "_first_bound_frame", lambda token: (frame, binding))
+        monkeypatch.setattr(processor, "_resolve_member_token_id", lambda frame: "tok-lost")
+
+        assert processor._settle_member_losses(remaining, "inner_failure", [], escalated=True) == []
+
+        coalesce.notify_branch_lost.assert_not_called()
+        (spec,) = processor._pending_group_losses
+        assert (spec.closer_name, spec.reason) == ("outer_stitch", "group_failed")
         assert spec.applied_in_memory_epoch is None
 
     def test_loss_staged_by_a_worker_with_no_executor_is_left_for_the_replay(self, monkeypatch: pytest.MonkeyPatch) -> None:
