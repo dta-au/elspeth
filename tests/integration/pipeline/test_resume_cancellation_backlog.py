@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 from sqlalchemy import select
@@ -21,6 +22,8 @@ from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.core.checkpoint import RecoveryManager
 from elspeth.core.landscape.schema import node_states_table, runs_table, token_outcomes_table, token_work_items_table
 from elspeth.engine.orchestrator import leader_drain
+from elspeth.engine.orchestrator import resume as resume_module
+from elspeth.engine.processor import RowProcessor
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from tests.integration.pipeline.test_barrier_hold_payload import build_pipeline, resume_pipeline, run_pipeline
@@ -248,12 +251,26 @@ def test_resume_started_under_a_stop_sends_no_new_row_to_a_sink(tmp_path: Path, 
         return original_process(self, row, ctx)
 
     stop = threading.Event()
-    stop.set()
+    drains: list[int] = []
+    original_preflights = resume_module.run_transform_runtime_preflights
+    original_drain = RowProcessor.drain_scheduled_work
+
+    def stop_after_the_preflights(*args: Any, **kwargs: Any) -> None:
+        original_preflights(*args, **kwargs)
+        stop.set()
+
+    def counted_drain(self: RowProcessor, ctx: PluginContext) -> Any:
+        drains.append(1)
+        return original_drain(self, ctx)
+
     with monkeypatch.context() as record_patch:
         record_patch.setattr(ValueTransform, "process", record)
+        record_patch.setattr(resume_module, "run_transform_runtime_preflights", stop_after_the_preflights)
+        record_patch.setattr(RowProcessor, "drain_scheduled_work", counted_drain)
         with pytest.raises(GracefulShutdownError):
             resume(stop)
 
+    print("PROBE drains", drains, "written", written(), "statuses", statuses())
     assert started == []
     assert written() == []
     assert statuses() == [TokenWorkStatus.PENDING_SINK.value, TokenWorkStatus.READY.value, TokenWorkStatus.READY.value]
