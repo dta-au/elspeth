@@ -368,7 +368,7 @@ class SourceIterationDriver:
         last source is exhausted, not after each individual source.
 
         On graceful shutdown we intentionally skip end-of-source flushes. A
-        shutdown stops after the current row; it must not synthesize
+        shutdown starts no further operation; it must not synthesize
         END_OF_SOURCE aggregation outputs or force pending coalesces to resolve.
         """
         config = loop_ctx.config
@@ -992,8 +992,12 @@ class SourceIterationDriver:
                         if check_coordination_latch is not None:
                             check_coordination_latch()
 
-                        # The current row is completed or durably retained by
-                        # the scheduler; stop before advancing the source.
+                        # Stop before advancing the source. A row whose claim
+                        # had started an operation has completed it; a row in
+                        # hand whose claim had started none was handed back
+                        # undecided. If this source is left incomplete, the
+                        # interrupt ceremony records that row abandoned; after
+                        # an exhausted source, resume requeues it.
                         if shutdown_requested(shutdown_event):
                             interrupted_by_shutdown = True
                             break

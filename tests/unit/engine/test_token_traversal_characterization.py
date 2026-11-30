@@ -36,6 +36,7 @@ queueing) lives in test_processor.py and is exercised by the full-suite gate.
 from __future__ import annotations
 
 import logging
+import threading
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -56,6 +57,7 @@ from elspeth.engine.processor import (
     _TransformContinue,
     _TransformTerminal,
 )
+from elspeth.engine.scheduler_drain import UnstartedWorkInterrupted
 from elspeth.testing import make_row, make_token_info
 from tests.fixtures.factories import make_context
 from tests.fixtures.landscape import leader_coordination_token
@@ -270,6 +272,33 @@ class TestProcessSingleTokenOrchestration:
         assert isinstance(result, RowResult)
         assert (result.outcome, result.path) == (TerminalOutcome.SUCCESS, TerminalPath.GATE_ROUTED)
         assert result.sink_name == "error_sink"
+
+    def test_gate_first_in_an_unstarted_claim_is_not_evaluated_after_shutdown(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A stop that arrives before the claim's first node leaves the claim unstarted, gate included."""
+        _db, factory = _make_factory()
+        source_node = NodeID("source-0")
+        gate_node = NodeID("gate-1")
+        gate_config = GateSettings(name="router", input="default", condition="True", routes={"true": "error_sink", "false": "default"})
+        processor = _make_processor(
+            factory,
+            node_step_map={source_node: 0, gate_node: 1},
+            node_to_next={source_node: gate_node, gate_node: None},
+            node_to_plugin={gate_node: gate_config},
+        )
+        token = make_token_info(row_id="row-1", token_id="tok-1", data={"value": 1})
+        evaluated: list[str] = []
+
+        def _route(gate_config, node_id, token, ctx, token_manager=None, *, attempt_offset=0):
+            evaluated.append(node_id)
+            raise AssertionError("the gate must not be evaluated")
+
+        monkeypatch.setattr(processor._gate_executor, "execute_config_gate", _route)
+        ctx = _claimed_context(factory, token)
+        ctx.shutdown_event = threading.Event()
+        ctx.shutdown_event.set()
+        with pytest.raises(UnstartedWorkInterrupted):
+            processor._process_single_token(token=token, ctx=ctx, current_node_id=gate_node, attempt_offset=0)
+        assert evaluated == []
 
     def test_gate_continue_advances_to_terminal(self) -> None:
         """A CONTINUE gate outcome advances the token to the next node then terminates."""

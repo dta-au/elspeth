@@ -504,8 +504,8 @@ class SchedulerDrainCoordinator:
                 before_claim()
 
             # A source emission claimed at ingest must reach its fenced
-            # disposition below. Other claims and barrier intake stop here
-            # after shutdown.
+            # disposition below, even when no operation has started. Other
+            # claims and barrier intake stop here after shutdown.
             # Accepted results and durable READY/BLOCKED work survive together;
             # the caller flushes results and checkpoints the remaining work.
             if not preclaimed_queue and shutdown_requested(ctx.shutdown_event):
@@ -564,8 +564,7 @@ class SchedulerDrainCoordinator:
                 break
 
             claimed: TokenWorkItem | None
-            claimed_at_ingest = bool(preclaimed_queue)
-            if claimed_at_ingest:
+            if preclaimed_queue:
                 claimed = preclaimed_queue.pop(0)
             else:
                 permit = admit_work(ctx.shutdown_event)
@@ -652,13 +651,10 @@ class SchedulerDrainCoordinator:
                     )
                 break
 
-            # A claim taken here as the stop arrived goes back undecided, as
-            # if it had not been claimed. A source emission's own claim was
-            # made by its admitted ingest: it continues to its first
-            # executable node, which refuses there and leaves the claim
-            # undecided; a row with no such node before its sink or hold is
-            # accepted output and reaches it.
-            if not claimed_at_ingest and shutdown_requested(ctx.shutdown_event):
+            # No claim starts after the stop, whatever its route: a source
+            # emission claimed at ingest is handed back undecided here too,
+            # before it can reach a hold or a sink.
+            if shutdown_requested(ctx.shutdown_event):
                 self._preserve_unstarted_claim(claimed)
                 break
 
