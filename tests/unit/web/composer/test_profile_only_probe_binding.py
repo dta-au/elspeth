@@ -288,7 +288,7 @@ def test_every_profile_bound_transform_has_an_inert_binding_and_no_row_is_stale(
                     break
 
     assert profiled == {
-        ("source", "llm", "llm"),
+        ("source", "llm", "llm_source"),
         ("source", "aws_s3", "s3"),
         ("transform", "llm", "llm"),
         ("transform", "aws_bedrock_prompt_shield", "bedrock_guardrail"),
