@@ -27,7 +27,10 @@ from elspeth.engine.orchestrator import run_lifecycle, source_iteration
 from elspeth.engine.orchestrator.sink_flush import SinkFlushCoordinator
 from elspeth.engine.orchestrator.source_iteration import SourceIterationDriver
 from elspeth.plugins.infrastructure.results import TransformResult
+from elspeth.plugins.sinks.json_sink import JSONSink
+from elspeth.plugins.transforms.json_explode import JSONExplode
 from elspeth.plugins.transforms.value_transform import ValueTransform
+from tests.fixtures.passthrough_batch_plugins import PassthroughIdentityBatch
 from tests.integration.pipeline.test_barrier_hold_payload import build_pipeline, resume_pipeline, run_pipeline
 from tests.integration.pipeline.test_resume_cancellation_backlog import _BODY, _EXPANSION, _BacklogFault
 
@@ -393,9 +396,24 @@ def test_run_interrupted_by_a_stop_inside_its_last_transform_resumes_to_a_settle
     assert _recorded_status(env) == RunStatus.INTERRUPTED.value
     assert _undecided_claims(env) == []
     written = env["output_path"].read_text()
+    resume_calls: list[str] = []
 
-    result = resume_pipeline(env)
+    def counted(name: str, original_call: Callable[..., Any]) -> Callable[..., Any]:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            resume_calls.append(name)
+            return original_call(*args, **kwargs)
 
+        return call
+
+    with monkeypatch.context() as count_patch:
+        count_patch.setattr(ValueTransform, "process", counted("value_transform", ValueTransform.process))
+        count_patch.setattr(JSONExplode, "process", counted("json_explode", JSONExplode.process))
+        count_patch.setattr(PassthroughIdentityBatch, "process", counted("batch", PassthroughIdentityBatch.process))
+        count_patch.setattr(JSONSink, "write", counted("sink_write", JSONSink.write))
+        result = resume_pipeline(env)
+
+    # The resume has nothing to run or write: it only settles the run's status.
+    assert resume_calls == []
     assert result.status is RunStatus.COMPLETED_WITH_FAILURES
     assert _recorded_status(env) == RunStatus.COMPLETED_WITH_FAILURES.value
     assert env["output_path"].read_text() == written
