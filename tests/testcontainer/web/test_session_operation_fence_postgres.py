@@ -815,23 +815,11 @@ def test_postgres_fenced_update_rejects_every_ownership_assignment(
     )
 
 
-class _ObservedDatabaseClockRepository(PostgresSessionOperationRepository):
-    """Expose when a deciding operation samples PostgreSQL time."""
-
-    def __init__(self, engine: Engine, *, clock_sampled: Event) -> None:
-        super().__init__(engine)
-        self._clock_sampled = clock_sampled
-
-    def _database_now(self, conn: Connection) -> datetime:
-        value = super()._database_now(conn)
-        self._clock_sampled.set()
-        return value
-
-
 @pytest.mark.parametrize("operation", ("mutate", "renew", "release", "archive_delete"))
 def test_postgres_waiter_cannot_act_after_expiry(
     postgres_engine: Engine,
     operation: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repository = PostgresSessionOperationRepository(postgres_engine)
     created = _create(repository, owner=f"creator-{uuid4()}")
@@ -852,7 +840,15 @@ def test_postgres_waiter_cannot_act_after_expiry(
 
     clock_sampled = Event()
     callback_called = Event()
-    contender = _ObservedDatabaseClockRepository(postgres_engine, clock_sampled=clock_sampled)
+    real_database_now = coordination_repository.sessions_database_now
+
+    def observed_database_now(conn: Connection) -> datetime:
+        value = real_database_now(conn)
+        clock_sampled.set()
+        return value
+
+    monkeypatch.setattr(coordination_repository, "sessions_database_now", observed_database_now)
+    contender = PostgresSessionOperationRepository(postgres_engine)
 
     def act() -> None:
         if operation == "mutate":
@@ -994,18 +990,16 @@ def test_postgres_open_blob_reads_do_not_block_an_exclusive_claimant(postgres_en
 # --- elspeth-f98e0ae8b2 (under A-3): read admissions are recorded, and refused across connections once released or expired ---
 
 
-class _SkewedClockRepository(PostgresSessionOperationRepository):
+def _skew_database_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     """Read PostgreSQL's clock one hour AHEAD of the real clock_timestamp().
 
-    A read admission recorded by a plain repository is live by the real clock
-    and expired by this one, so a LEASE_EXPIRED refusal through this
-    repository proves the expiry is compared against the authority's database
-    clock; a comparison against process time would still see the row as live.
+    A read admission recorded before the skew is live by the real clock and
+    expired by this one, so a LEASE_EXPIRED refusal under it proves the expiry
+    is compared against the authority's database clock; a comparison against
+    process time would still see the row as live.
     """
-
-    @staticmethod
-    def _database_now(conn: Connection) -> datetime:
-        return PostgresSessionOperationRepository._database_now(conn) + timedelta(hours=1)
+    real = coordination_repository.sessions_database_now
+    monkeypatch.setattr(coordination_repository, "sessions_database_now", lambda conn: real(conn) + timedelta(hours=1))
 
 
 def _postgres_read_row(engine: Engine, *, session_id: str, operation_id: str):
@@ -1086,7 +1080,7 @@ def test_postgres_read_release_on_one_connection_is_a_refusal_on_another(postgre
         assert lost.value.reason is FenceLossReason.RELEASED
 
 
-def test_postgres_read_expiry_is_measured_against_database_time(postgres_engine: Engine) -> None:
+def test_postgres_read_expiry_is_measured_against_database_time(postgres_engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
     repository = PostgresSessionOperationRepository(postgres_engine)
     created = _create(repository, owner=f"creator-{uuid4()}")
     reader = repository.acquire(
@@ -1096,16 +1090,17 @@ def test_postgres_read_expiry_is_measured_against_database_time(postgres_engine:
         lease_seconds=30,
     )
     # Live by PostgreSQL's clock, expired one hour ahead of it — on a different connection.
-    skewed = _SkewedClockRepository(postgres_engine)
-    for proof in (
-        lambda: skewed.compare_and_swap(reader),
-        lambda: skewed.mutate(reader, lambda _transaction: None),
-        lambda: skewed.renew(reader, lease_seconds=30),
-        lambda: skewed.release(reader),
-    ):
-        with pytest.raises(SessionOperationFenceLost) as lost:
-            proof()
-        assert lost.value.reason is FenceLossReason.LEASE_EXPIRED
+    with monkeypatch.context() as skew:
+        _skew_database_clock(skew)
+        for proof in (
+            lambda: repository.compare_and_swap(reader),
+            lambda: repository.mutate(reader, lambda _transaction: None),
+            lambda: repository.renew(reader, lease_seconds=30),
+            lambda: repository.release(reader),
+        ):
+            with pytest.raises(SessionOperationFenceLost) as lost:
+                proof()
+            assert lost.value.reason is FenceLossReason.LEASE_EXPIRED
     # The real clock still admits the same row, and renew extends it from that clock.
     repository.compare_and_swap(reader)
     assert repository.renew(reader, lease_seconds=3600) == reader

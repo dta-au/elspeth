@@ -8,8 +8,9 @@ from sqlalchemy import Engine, func, insert, select, update
 
 from elspeth.contracts.auth import AuthProviderType
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.web.coordination.database_clock import database_now
 from elspeth.web.coordination.repository import SessionDerivedCustodyError
-from elspeth.web.coordination.run_recovery_authority import _database_now, _run_record_from_row
+from elspeth.web.coordination.run_recovery_authority import _run_record_from_row
 from elspeth.web.execution.schemas import CancelledData
 from elspeth.web.sessions.locking import locked_session_transaction
 from elspeth.web.sessions.models import run_events_table, run_start_permits_table, runs_table, sessions_table
@@ -35,7 +36,7 @@ class RepositoryRunCancellationAuthority:
                 raise SessionDerivedCustodyError
             if run.status not in {"pending", "running"} or run.cancel_requested_at is not None:
                 return _run_record_from_row(run)
-            now = _database_now(conn)
+            now = database_now(conn)
             permit = conn.execute(
                 select(run_start_permits_table).where(run_start_permits_table.c.run_id == str(run_id)).with_for_update()
             ).one_or_none()

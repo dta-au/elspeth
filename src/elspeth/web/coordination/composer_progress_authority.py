@@ -18,7 +18,8 @@ from sqlalchemy import Engine, Row, Select, delete, func, insert, select, update
 from elspeth.contracts.composer_progress import ComposerProgressEvent, ComposerProgressSink
 from elspeth.web.async_workers import run_stream_read_in_worker, run_sync_in_worker
 from elspeth.web.composer.progress import ComposerProgressSnapshot, ComposerRequestLease
-from elspeth.web.coordination.membership_authority import _database_clock_value, _ensure_utc, _require_nonblank
+from elspeth.web.coordination.database_clock import database_now_value
+from elspeth.web.coordination.membership_authority import _ensure_utc, _require_nonblank
 from elspeth.web.sessions.models import (
     composer_inflight_requests_table,
     composer_progress_snapshots_table,
@@ -168,7 +169,7 @@ class SessionComposerProgressAuthority:
                 raise ComposerProgressSessionUnavailable("Composer progress session is unavailable")
             if conn.execute(_identity_query(user_id)).one_or_none() is None:
                 raise ComposerProgressIdentityInactive("Composer progress identity is inactive")
-            now = _database_clock_value(conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one())
+            now = database_now_value(conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one())
             conn.execute(
                 insert(composer_inflight_requests_table).values(
                     request_token=lease.request_token,
@@ -191,7 +192,7 @@ class SessionComposerProgressAuthority:
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("cleanup limit must be an integer between 1 and 1000")
         with self._engine.begin() as conn:
-            scan_time = _database_clock_value(conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one())
+            scan_time = database_now_value(conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one())
             candidates = conn.execute(
                 select(sessions_table.c.id, sessions_table.c.user_id)
                 .join(composer_inflight_requests_table, composer_inflight_requests_table.c.session_id == sessions_table.c.id)
@@ -223,7 +224,7 @@ class SessionComposerProgressAuthority:
                 ).one_or_none()
                 if identity is None:
                     continue
-                now = _database_clock_value(conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one())
+                now = database_now_value(conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one())
                 tokens = (
                     conn.execute(
                         select(composer_inflight_requests_table.c.request_token)
@@ -285,7 +286,7 @@ class SessionComposerProgressAuthority:
                 raise ComposerProgressSessionUnavailable("Composer progress session is unavailable")
             if conn.execute(_identity_query(lease.user_id)).one_or_none() is None:
                 raise ComposerProgressIdentityInactive("Composer progress identity is inactive")
-            now = _database_clock_value(conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one())
+            now = database_now_value(conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one())
             renewed = conn.execute(
                 update(composer_inflight_requests_table)
                 .where(
@@ -321,7 +322,7 @@ class SessionComposerProgressAuthority:
                 raise ComposerProgressSessionUnavailable("Composer progress session is unavailable")
             if conn.execute(_identity_query(lease.user_id)).one_or_none() is None:
                 raise ComposerProgressIdentityInactive("Composer progress identity is inactive")
-            now = _database_clock_value(conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one())
+            now = database_now_value(conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one())
             active = conn.execute(
                 select(composer_inflight_requests_table.c.request_token).where(
                     composer_inflight_requests_table.c.request_token == lease.request_token,
@@ -365,7 +366,7 @@ class SessionComposerProgressAuthority:
                 raise ComposerProgressSessionUnavailable("Composer progress session is unavailable")
             if conn.execute(_identity_query(lease.user_id)).one_or_none() is None:
                 raise ComposerProgressIdentityInactive("Composer progress identity is inactive")
-            now = _database_clock_value(conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one())
+            now = database_now_value(conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one())
             active = conn.execute(
                 select(composer_inflight_requests_table.c.request_token).where(
                     composer_inflight_requests_table.c.request_token == lease.request_token,
@@ -401,7 +402,7 @@ class SessionComposerProgressAuthority:
                 raise ComposerProgressSessionUnavailable("Composer progress session is unavailable")
             if conn.execute(_identity_query(user_id)).one_or_none() is None:
                 raise ComposerProgressIdentityInactive("Composer progress identity is inactive")
-            now = _database_clock_value(conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one())
+            now = database_now_value(conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one())
             existing = conn.execute(
                 select(composer_progress_snapshots_table.c.session_id).where(
                     composer_progress_snapshots_table.c.session_id == session_id,
@@ -447,7 +448,7 @@ class SessionComposerProgressAuthority:
                 raise ComposerProgressIdentityInactive("Composer progress identity is inactive")
             if conn.execute(_ownership_query(session_id, user_id, lock=False)).one_or_none() is None:
                 raise ComposerProgressSessionUnavailable("Composer progress session is unavailable")
-            now = _database_clock_value(conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one())
+            now = database_now_value(conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one())
             row = conn.execute(
                 select(composer_progress_snapshots_table).where(composer_progress_snapshots_table.c.session_id == session_id)
             ).one_or_none()
@@ -474,7 +475,7 @@ class SessionComposerProgressAuthority:
                 .scalars()
                 .all()
             )
-            now = _database_clock_value(conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one())
+            now = database_now_value(conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one())
             result: list[ComposerProgressSnapshot] = []
             for session_id in session_ids:
                 count = conn.execute(

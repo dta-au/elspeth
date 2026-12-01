@@ -949,7 +949,11 @@ async def test_delegated_grant_locks_before_reading_database_clock(harness: _Har
         )
     finally:
         event.remove(harness.engine, "before_cursor_execute", capture)
-    clocks = [index for index, statement in enumerate(seen) if "CURRENT_TIMESTAMP" in statement]
+    clocks = [
+        index
+        for index, statement in enumerate(seen)
+        if "CURRENT_TIMESTAMP" in statement or ("strftime(" in statement.lower() and "'now'" in statement.lower())
+    ]
     reads = [
         index for index, statement in enumerate(seen) if statement.lstrip().upper().startswith("SELECT") and "FROM identit" in statement
     ]

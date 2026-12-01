@@ -17,7 +17,8 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import select, text
 
-from elspeth.web.coordination.database_clock import database_now, database_now_column, database_now_value
+from elspeth.web.coordination import database_clock
+from elspeth.web.coordination.database_clock import database_now, database_now_column, database_now_default, database_now_value
 from elspeth.web.sessions.engine import create_session_engine
 
 
@@ -71,6 +72,57 @@ def test_sqlite_function_and_column_forms_agree_on_type_zone_and_precision() -> 
     assert combined.tzinfo is UTC and separate.tzinfo is UTC
     assert combined.microsecond % 1000 == 0 and separate.microsecond % 1000 == 0, "both forms are millisecond-resolution"
     assert abs((separate - combined).total_seconds()) < 1
+
+
+def test_sqlite_insert_default_carries_sub_second_precision() -> None:
+    """The row-stamping expression and the clock read agree on precision."""
+    engine = create_session_engine("sqlite:///:memory:")
+    with engine.connect() as conn:
+        raw = conn.execute(select(database_now_default("sqlite"))).scalar_one()
+        assert type(raw) is str
+        assert "." in raw, f"insert-default clock has no fractional part: {raw!r}"
+        seen = False
+        for _ in range(_MAX_SUBSECOND_READS):
+            if database_now_value(conn.execute(select(database_now_default("sqlite"))).scalar_one()).microsecond != 0:
+                seen = True
+                break
+            time.sleep(0.0013)
+    assert seen, "database_now_default never returned a sub-second value"
+
+
+def test_non_sqlite_insert_default_is_unchanged_current_timestamp() -> None:
+    from sqlalchemy.dialects import postgresql
+
+    compiled = str(select(database_now_default("postgresql")).compile(dialect=postgresql.dialect()))
+    assert compiled == "SELECT CURRENT_TIMESTAMP AS current_timestamp_1"
+    assert str(database_now_default("mysql").compile(dialect=postgresql.dialect())) == "CURRENT_TIMESTAMP"
+
+
+def test_database_now_executes_the_same_expression_as_the_column_form() -> None:
+    """``database_now`` spells its SQL as a literal (the writer manifest needs
+    that), so the literal must equal the select-list expression."""
+    statements: list[str] = []
+
+    class _Recorder:
+        dialect = SimpleNamespace(name="sqlite")
+
+        def exec_driver_sql(self, statement: str) -> SimpleNamespace:
+            statements.append(statement)
+            return SimpleNamespace(scalar_one=lambda: "2026-12-01 00:00:00.123")
+
+    assert database_now(_Recorder()).microsecond == 123000  # type: ignore[arg-type]
+    assert statements == [f"SELECT {database_clock._SQLITE_NOW_EXPRESSION}"]
+
+
+def test_the_exec_driver_sql_clock_authorities_carry_the_same_expressions() -> None:
+    """Membership and identity read the clock through ``exec_driver_sql`` text
+    the writer manifest can resolve in-module, so they keep a literal mapping.
+    It must say exactly what this authority says."""
+    from elspeth.web.coordination import identity_authority, membership_authority
+
+    expected = {name: f"SELECT {expression}" for name, expression in database_clock._DATABASE_NOW_EXPRESSIONS.items()}
+    assert expected == membership_authority._DATABASE_CLOCK_SQL
+    assert expected == identity_authority._DATABASE_CLOCK_SQL
 
 
 def test_it_tracks_the_database_not_the_process() -> None:

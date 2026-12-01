@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 from dataclasses import dataclass, field
+from datetime import UTC
 from typing import NoReturn
 
 import pytest
@@ -11,6 +12,7 @@ import sqlalchemy as sa
 
 from elspeth.contracts.auth import AuthProviderType
 from elspeth.contracts.secrets import FingerprintKeyMissingError
+from elspeth.web.coordination.database_clock import database_now
 from elspeth.web.secrets.user_store import RepositoryUserSecretAuthority, UserSecretAuthority, UserSecretStore
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import user_secrets_table
@@ -149,7 +151,7 @@ def test_repository_authority_uses_database_clock_and_preserves_creation_time(
         mutation_authority=RepositoryUserSecretAuthority(engine),
     )
     with engine.connect() as conn:
-        before = conn.execute(sa.select(sa.func.current_timestamp())).scalar_one()
+        before = database_now(conn)
 
     store.set_secret("TOKEN", value="first", user_id="alice", auth_provider_type="local")
     with engine.connect() as conn:
@@ -184,11 +186,16 @@ def test_repository_authority_uses_database_clock_and_preserves_creation_time(
                 )
             )
         ).one()
-        after = conn.execute(sa.select(sa.func.current_timestamp())).scalar_one()
+        after = database_now(conn)
 
-    assert before <= first.created_at <= after
-    assert before <= first.updated_at <= after
+    # SQLite reads the stored UTC stamp back naive; the clock reads are aware UTC.
+    created_at, first_updated_at, second_updated_at = (
+        value.replace(tzinfo=UTC) if value.tzinfo is None else value for value in (first.created_at, first.updated_at, second.updated_at)
+    )
+    assert before <= created_at <= after
+    assert before <= first_updated_at <= after
     assert second.id == first.id
     assert second.created_at == first.created_at
-    assert before <= second.updated_at <= after
+    assert before <= second_updated_at <= after
+    assert created_at.microsecond % 1000 == 0
     assert (first.version, second.version) == (1, 2)

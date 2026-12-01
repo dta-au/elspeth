@@ -6,7 +6,7 @@ import hashlib
 import hmac
 import math
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Literal, final
 from uuid import uuid4
 
@@ -37,15 +37,6 @@ class RateLimitDecision:
 
     allowed: bool
     retry_after: int
-
-
-def _database_now(conn: Connection) -> datetime:
-    if conn.dialect.name == "sqlite":
-        return database_now(conn)
-    value = conn.execute(select(func.clock_timestamp())).scalar_one()
-    if not isinstance(value, datetime) or value.tzinfo is None:
-        raise RuntimeError("Rate limit database clock must return an aware datetime")
-    return value.astimezone(UTC)
 
 
 def _validate_request(scope: RateLimitScope, subject: str, limit: int, window_seconds: int) -> None:
@@ -81,7 +72,7 @@ class RepositoryRateLimitAuthority:
 
     def _cleanup(self) -> None:
         with self._engine.begin() as conn:
-            now = _database_now(conn)
+            now = database_now(conn)
             query = (
                 select(rate_limit_buckets_table.c.subject_digest)
                 .where(rate_limit_buckets_table.c.expires_at <= now)
@@ -117,7 +108,7 @@ class RepositoryRateLimitAuthority:
         _validate_request(scope, subject, limit, window_seconds)
         scope_key = hmac.digest(self._key, scope.encode("ascii"), hashlib.sha256)
         digest = hmac.new(scope_key, subject.encode("utf-8"), hashlib.sha256).hexdigest()
-        created_at = _database_now(conn)
+        created_at = database_now(conn)
         bucket_insert = (
             pg_insert(rate_limit_buckets_table) if conn.dialect.name == "postgresql" else sqlite_insert(rate_limit_buckets_table)
         )
@@ -141,7 +132,7 @@ class RepositoryRateLimitAuthority:
         bucket = conn.execute(bucket_query).one()
         if bucket.window_seconds != window_seconds or bucket.request_limit != limit:
             raise RateLimitPolicyMismatchError("Rate limit policy disagrees with active bucket")
-        now = _database_now(conn)
+        now = database_now(conn)
         conn.execute(
             delete(rate_limit_events_table).where(
                 rate_limit_events_table.c.subject_digest == digest, rate_limit_events_table.c.expires_at <= now

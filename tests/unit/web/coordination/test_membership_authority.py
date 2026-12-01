@@ -20,12 +20,12 @@ from elspeth.web.application_finalizers import ApplicationFinalizerOwner
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination import membership_lifecycle as lifecycle_module
 from elspeth.web.coordination.contracts import CompatibilityKey, InstanceState
+from elspeth.web.coordination.database_clock import database_now_value
 from elspeth.web.coordination.membership_authority import (
     RepositoryWebInstanceMembershipAuthority,
     WebInstanceIdentity,
     WebInstanceMembershipLost,
     WebInstanceRegistrationConflict,
-    _database_clock_value,
     current_compatibility_key,
     web_instance_identity_from_settings,
 )
@@ -363,9 +363,9 @@ class TestDrainAndStop:
 
 
 class TestDatabaseClockAdmission:
-    """``_database_clock_value`` is the admission that keeps leases on the database clock.
+    """``database_now_value`` is the admission that keeps leases on the database clock.
 
-    Every lifecycle test above runs on SQLite, whose ``CURRENT_TIMESTAMP`` is the
+    Every lifecycle test above runs on SQLite, whose database clock is the
     same wall clock as the process, so swapping the admission for
     ``datetime.now(UTC)`` would leave all of them green. The pin is therefore on
     the admission itself: the scalar the database returned is what comes back,
@@ -375,13 +375,13 @@ class TestDatabaseClockAdmission:
 
     def test_returns_the_database_value_verbatim(self) -> None:
         database_now = datetime(2026, 9, 5, 1, 2, 3, 456789, tzinfo=UTC)
-        assert _database_clock_value(database_now) == database_now
+        assert database_now_value(database_now) == database_now
 
     def test_naive_offset_and_iso_text_values_are_admitted_as_the_same_instant(self) -> None:
         instant = datetime(2026, 9, 5, 1, 2, 3, tzinfo=UTC)
-        assert _database_clock_value(instant.replace(tzinfo=None)) == instant
-        assert _database_clock_value("2026-09-05 01:02:03") == instant
-        assert _database_clock_value(datetime(2026, 9, 5, 11, 2, 3, tzinfo=timezone(timedelta(hours=10)))) == instant
+        assert database_now_value(instant.replace(tzinfo=None)) == instant
+        assert database_now_value("2026-09-05 01:02:03") == instant
+        assert database_now_value(datetime(2026, 9, 5, 11, 2, 3, tzinfo=timezone(timedelta(hours=10)))) == instant
 
     @pytest.mark.parametrize(
         "value",
@@ -390,17 +390,17 @@ class TestDatabaseClockAdmission:
     )
     def test_refuses_a_non_datetime_scalar_instead_of_substituting_the_process_clock(self, value: object) -> None:
         with pytest.raises(RuntimeError, match="non-datetime"):
-            _database_clock_value(value)
+            database_now_value(value)
 
     def test_sqlite_lease_timestamps_are_the_database_scalar_not_the_process_clock(self, engine: Engine) -> None:
-        """SQLite's ``CURRENT_TIMESTAMP`` is whole-second UTC text; a process clock carries microseconds."""
+        """SQLite's database clock is millisecond UTC text; a process clock carries microseconds."""
         authority = RepositoryWebInstanceMembershipAuthority(engine)
         record = authority.register(_identity(), lease_seconds=30)
         with engine.connect() as conn:
-            database_now = datetime.fromisoformat(conn.exec_driver_sql("SELECT CURRENT_TIMESTAMP").scalar_one()).replace(tzinfo=UTC)
+            database_now = database_now_value(conn.exec_driver_sql("SELECT strftime('%Y-%m-%d %H:%M:%f', 'now')").scalar_one())
 
-        assert record.last_heartbeat_at.microsecond == 0
-        assert record.lease_expires_at.microsecond == 0
+        assert record.last_heartbeat_at.microsecond % 1000 == 0
+        assert record.lease_expires_at.microsecond % 1000 == 0
         assert abs(record.last_heartbeat_at - database_now) <= timedelta(seconds=2)
 
 
