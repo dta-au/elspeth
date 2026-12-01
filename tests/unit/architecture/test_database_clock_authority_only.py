@@ -65,26 +65,50 @@ def _docstring_nodes(tree: ast.AST) -> set[int]:
 _NOW_FUNCTIONS = frozenset({"datetime", "date", "time", "julianday", "unixepoch"})
 _FUNC_MODULE_NAMES = frozenset({"func", "functions", "expression"})
 _CLOCK_NAMES = frozenset({"now", "current_timestamp"})
-# ``datetime()`` / ``date('now')`` / ``time("now")``: SQLite reads the current
-# time when the time-value is omitted or is ``now``, in either quote style.
-_NOW_CALL_TEXT = re.compile(r"\b(?:datetime|date|time|julianday)\s*\(\s*(?:\)|'now'|\"now\")", re.IGNORECASE)
-# One ``strftime(<format>[, <time-value>...`` call: the FORMAT argument is the
-# only place a ``%f`` fraction counts.
-_STRFTIME_TEXT = re.compile(r"\bstrftime\s*\(\s*(?P<q>['\"])(?P<fmt>.*?)(?P=q)\s*(?:,\s*(?P<arg>[^,)]*))?", re.IGNORECASE | re.DOTALL)
+# ``datetime()`` / ``date('now')`` / ``unixepoch("now")``: SQLite reads the
+# current time when the time-value is omitted or is ``now``, in either quote
+# style. ``unixepoch(created_at)`` converts a stored value and is not a read.
+_NOW_CALL_TEXT = re.compile(r"\b(?:datetime|date|time|julianday|unixepoch)\s*\(\s*(?:\)|'now'|\"now\")", re.IGNORECASE)
+_STRFTIME_OPEN = re.compile(r"\bstrftime\s*\(", re.IGNORECASE)
+
+
+def _read_argument(text: str, start: int) -> tuple[str, bool, int]:
+    """One SQL call argument from ``start``: ``(text, is_quoted_literal, index after it)``."""
+    while start < len(text) and text[start].isspace():
+        start += 1
+    if start < len(text) and text[start] in "'\"":
+        end = text.find(text[start], start + 1)
+        end = len(text) if end == -1 else end + 1
+        literal = text[start + 1 : end - 1]
+        return literal, True, end
+    end = start
+    while end < len(text) and text[end] not in ",)":
+        end += 1
+    return text[start:end].strip(), False, end
+
+
+def _strftime_reads_now_without_fraction(text: str) -> bool:
+    """Any ``strftime(`` whose time-value is ``now`` or omitted and whose FORMAT is not a literal holding ``%f``.
+
+    A format that is not a quoted literal (a bound placeholder, a column) cannot
+    be shown to carry a fraction, so it fails safe and is flagged.
+    """
+    for opening in _STRFTIME_OPEN.finditer(text):
+        fmt, quoted, index = _read_argument(text, opening.end())
+        reads_now = True
+        if index < len(text) and text[index] == ",":
+            time_value, _, _ = _read_argument(text, index + 1)
+            reads_now = time_value.lower() == "now"
+        if reads_now and not (quoted and "%f" in fmt):
+            return True
+    return False
 
 
 def _whole_second_now_text(text: str) -> bool:
     """SQL text that reads SQLite's current time at whole-second precision."""
-    upper = text.upper()
-    if "CURRENT_TIMESTAMP" in upper or "UNIXEPOCH(" in upper.replace(" ", ""):
+    if "CURRENT_TIMESTAMP" in text.upper():
         return True
-    if _NOW_CALL_TEXT.search(text):
-        return True
-    for call in _STRFTIME_TEXT.finditer(text):
-        reads_now = call.group("arg") is None or "now" in call.group("arg").lower()
-        if reads_now and "%f" not in call.group("fmt"):
-            return True
-    return False
+    return bool(_NOW_CALL_TEXT.search(text)) or _strftime_reads_now_without_fraction(text)
 
 
 def _func_receivers(tree: ast.AST) -> frozenset[str]:
@@ -215,6 +239,11 @@ def test_the_authority_modules_exist() -> None:
         ("conn.exec_driver_sql(\"SELECT strftime('%s')\")", ["sql-text"]),
         ("conn.exec_driver_sql(\"SELECT strftime('%Y-%m-%d %H:%M:%f', 'now'), strftime('%s', 'now')\")", ["sql-text"]),
         ('conn.exec_driver_sql("SELECT unixepoch()")', ["sql-text"]),
+        ("conn.exec_driver_sql(\"SELECT unixepoch('now')\")", ["sql-text"]),
+        ("conn.exec_driver_sql(\"SELECT strftime(?, 'now')\")", ["sql-text"]),
+        ('conn.exec_driver_sql("SELECT strftime(:fmt, \\"now\\")")', ["sql-text"]),
+        ("conn.exec_driver_sql(\"SELECT strftime(fmt_column, 'now') FROM t\")", ["sql-text"]),
+        ('conn.exec_driver_sql("SELECT strftime(?)")', ["sql-text"]),
         ("conn.exec_driver_sql(\"SELECT julianday('now')\")", ["sql-text"]),
     ],
 )
@@ -241,6 +270,9 @@ def test_scanner_catches_every_known_spelling(source: str, kinds: list[str]) -> 
         "moment.date()\nmoment.time()\nmoment.datetime()",
         "func.datetime(column, '+5 seconds')",
         "func.date(column)",
+        'conn.exec_driver_sql("SELECT unixepoch(created_at) FROM t")',
+        'conn.exec_driver_sql("SELECT strftime(?, created_at) FROM t")',
+        "conn.exec_driver_sql(\"SELECT strftime('%Y-%m-%d %H:%M:%f', 'now')\")",
         "from datetime import datetime\ndatetime.now()",
         "from sqlalchemy import func\nfunc.coalesce(a, b)",
     ],
