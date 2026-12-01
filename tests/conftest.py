@@ -10,6 +10,7 @@ Responsibilities:
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import os
 import stat
@@ -743,3 +744,47 @@ def explicit_owned_test_telemetry(monkeypatch: pytest.MonkeyPatch) -> Iterator[N
     yield
     for owner in owners:
         owner.shutdown_sync()
+
+
+# ---------------------------------------------------------------------------
+# Timing-sensitive tests start from a collected, frozen heap
+# ---------------------------------------------------------------------------
+#
+# CI runs the timing_sensitive selection serially in one process, so by the
+# time a late test runs, the heap holds everything earlier tests left alive
+# and the cyclic garbage they left for the collector. A full (oldest
+# generation) collection that lands inside a test's timing window then holds
+# the event-loop thread for as long as it takes to scan that heap and destroy
+# that garbage: about 1.9 s in CI, against windows of one second or less.
+#
+# Before each timing_sensitive test, collect everything now (outside any
+# window) and move what survives into the permanent generation, which later
+# collections do not scan. A collection inside the window then only sees
+# objects the test itself made. This covers this process only; child
+# processes a test spawns have their own heaps.
+#
+# The heap stays frozen while consecutive timing_sensitive tests run, so the
+# next test's collection does not rescan it. A frozen object that later
+# becomes cyclic garbage is not reclaimed until the heap is unfrozen; in a
+# test process that costs a little memory and nothing else. The heap is
+# unfrozen before any test without the marker runs, and at the end of the
+# session, so tests without the marker never see a frozen heap.
+
+
+def _is_timing_sensitive(item: pytest.Item) -> bool:
+    return item.get_closest_marker("timing_sensitive") is not None
+
+
+@pytest.fixture(autouse=True)
+def _timing_sensitive_tests_start_from_a_frozen_heap(request: pytest.FixtureRequest) -> None:
+    """Collect and freeze the heap before a timing_sensitive test; do nothing otherwise."""
+    if not _is_timing_sensitive(request.node):
+        return
+    gc.collect()
+    gc.freeze()
+
+
+def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None) -> None:
+    """Unfreeze after a timing_sensitive test unless the next test is one too."""
+    if _is_timing_sensitive(item) and (nextitem is None or not _is_timing_sensitive(nextitem)):
+        gc.unfreeze()
