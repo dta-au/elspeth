@@ -706,9 +706,7 @@ def test_sqlite_archive_judges_an_own_receipt_by_the_takeover_boundary(
             .values(lease_expires_at=lease_expires_at)
         )
     if lease == "expires_at_the_decision_instant":
-        monkeypatch.setattr(
-            coordination_repository._SessionOperationAuthorityRepository, "_database_now", staticmethod(lambda _conn: instant)
-        )
+        monkeypatch.setattr(coordination_repository, "sessions_database_now", lambda _conn: instant)
     context = authority.acquire(
         session_id=target.id,
         operation_kind=SessionOperationKind.ARCHIVE,
@@ -2516,19 +2514,64 @@ def _expire_read_admission(engine, *, session_id: str, operation_id: str) -> Non
         )
 
 
-class _SkewedClockAuthority(SQLiteLocalSessionOperationAuthority):
+def _skew_database_clock(monkeypatch: pytest.MonkeyPatch) -> None:
     """Read the database clock one hour AHEAD of the real database clock.
 
-    A read admission recorded by the plain authority is live by the real
-    clock and expired by this one. A proof through this authority that is
-    refused as LEASE_EXPIRED therefore proves the comparison uses the
-    authority's database clock; a comparison against process time would
-    still see the row as live and let the proof through.
+    A read admission recorded before the skew is live by the real clock and
+    expired by this one. A proof refused as LEASE_EXPIRED under the skew
+    therefore proves the comparison uses the authority's database clock; a
+    comparison against process time would still see the row as live.
     """
+    real = database_now
+    monkeypatch.setattr(coordination_repository, "sessions_database_now", lambda conn: real(conn) + timedelta(hours=1))
 
-    @staticmethod
-    def _database_now(conn: Connection) -> datetime:
-        return SQLiteLocalSessionOperationAuthority._database_now(conn) + timedelta(hours=1)
+
+def _fork_child_with_live_fence(engine, authority: SQLiteLocalSessionOperationAuthority, *, expires_at: datetime) -> tuple[str, str]:
+    """A session whose fence is a live SESSION_FORK fence owned by ``fork-owner``."""
+    child = _created(authority)
+    with engine.begin() as conn:
+        conn.execute(
+            update(session_operation_fences_table)
+            .where(session_operation_fences_table.c.session_id == str(child.id))
+            .values(
+                operation_kind=SessionOperationKind.SESSION_FORK.value,
+                operation_epoch=2,
+                owner_instance_id="fork-owner",
+                lease_expires_at=expires_at,
+                released_at=None,
+            )
+        )
+    return str(child.id), "fork-owner"
+
+
+def test_fork_child_adoption_compares_the_persisted_parent_binding_at_millisecond_precision(engine) -> None:
+    """Adoption is exact equality of two PERSISTED expiries (the child's, and the
+    parent's current one the caller reads from its own row), never a resampled
+    clock, so it is independent of the clock's precision: an equal pair is
+    adopted at millisecond precision, and a pair that differs by one
+    millisecond is an independent authority."""
+    authority = SQLiteLocalSessionOperationAuthority(engine)
+    with engine.connect() as conn:
+        start = database_now(conn)
+    expires_at = start.replace(microsecond=0) + timedelta(seconds=30, milliseconds=123)
+    child_id, owner = _fork_child_with_live_fence(engine, authority, expires_at=expires_at)
+    resume = coordination_repository._SessionOperationAuthorityRepository._resume_or_take_over_fork_child
+
+    with engine.begin() as conn:
+        now = database_now(conn)
+        adopted = resume(conn, child_session_id=child_id, owner_instance_id=owner, lease_expires_at=expires_at, database_now=now)
+        row = conn.execute(select(session_operation_fences_table).where(session_operation_fences_table.c.session_id == child_id)).one()
+    assert adopted.fence.lease_token == row.lease_token
+    assert adopted.fence.operation_epoch == 2
+
+    with engine.begin() as conn, pytest.raises(AuditIntegrityError, match="independently live session authority"):
+        resume(
+            conn,
+            child_session_id=child_id,
+            owner_instance_id=owner,
+            lease_expires_at=expires_at + timedelta(milliseconds=1),
+            database_now=database_now(conn),
+        )
 
 
 def _read_proofs(
@@ -2554,8 +2597,8 @@ def test_sqlite_blob_read_admission_is_recorded_with_a_database_time_expiry(engi
     token, expires_at = rows[reader.fence.operation_id]
     assert token == reader.fence.lease_token
     with engine.connect() as conn:
-        database_now = authority._database_now(conn)
-    assert timedelta(seconds=40) < expires_at - database_now <= timedelta(seconds=45)
+        database_now_value = database_now(conn)
+    assert timedelta(seconds=40) < expires_at - database_now_value <= timedelta(seconds=45)
     with engine.connect() as conn:
         recorded_epoch = conn.execute(
             select(session_read_admissions_table.c.operation_epoch).where(
@@ -2601,18 +2644,19 @@ def test_sqlite_expired_read_context_is_refused_on_every_proof(engine) -> None:
     assert _read_rows(engine, session_id=str(created.id))[reader.fence.operation_id][1] == _EXPIRED_EXPIRES_AT
 
 
-def test_sqlite_read_expiry_is_measured_against_the_database_clock(engine) -> None:
+def test_sqlite_read_expiry_is_measured_against_the_database_clock(engine, monkeypatch: pytest.MonkeyPatch) -> None:
     """A row live by the real clock is expired one hour ahead of it — and only there."""
     authority = SQLiteLocalSessionOperationAuthority(engine)
     created = _created(authority)
     reader = authority.acquire(
         session_id=created.id, operation_kind=SessionOperationKind.BLOB_READ, owner_instance_id="reader", lease_seconds=30
     )
-    skewed = _SkewedClockAuthority(engine)
-    for proof in _read_proofs(skewed, reader):
-        with pytest.raises(SessionOperationFenceLost) as lost:
-            proof()
-        assert lost.value.reason is FenceLossReason.LEASE_EXPIRED
+    with monkeypatch.context() as skew:
+        _skew_database_clock(skew)
+        for proof in _read_proofs(authority, reader):
+            with pytest.raises(SessionOperationFenceLost) as lost:
+                proof()
+            assert lost.value.reason is FenceLossReason.LEASE_EXPIRED
     # The same row, the real clock: still live.
     authority.compare_and_swap(reader)
     authority.release(reader)

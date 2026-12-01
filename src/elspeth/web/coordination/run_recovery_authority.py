@@ -12,6 +12,7 @@ from sqlalchemy import ColumnElement, Connection, Engine, select, update
 from elspeth.contracts.advisory_locks import ELSPETH_SESSIONS_LOCK_CLASSID
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.coordination.contracts import CancellationSource, RecoveryRequiredReason, RunSagaState
+from elspeth.web.coordination.database_clock import database_now as sessions_database_now
 from elspeth.web.sessions.locking import locked_session_transaction, process_session_lock
 from elspeth.web.sessions.models import (
     runs_table,
@@ -31,21 +32,6 @@ from elspeth.web.sessions.protocol import (
 
 def _ensure_utc(value: datetime) -> datetime:
     return value if value.tzinfo is not None else value.replace(tzinfo=UTC)
-
-
-def _database_now(conn: Connection) -> datetime:
-    dialect = conn.dialect.name
-    if dialect == "postgresql":
-        value = conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
-    elif dialect == "sqlite":
-        value = conn.exec_driver_sql("SELECT CURRENT_TIMESTAMP").scalar_one()
-    else:
-        raise NotImplementedError(f"sessions database time not implemented for {dialect}")
-    if isinstance(value, str):
-        value = datetime.fromisoformat(value)
-    if not isinstance(value, datetime):
-        raise RuntimeError("sessions database clock returned a non-datetime value")
-    return _ensure_utc(value)
 
 
 def _run_record_from_row(row: Any) -> RunRecord:
@@ -169,7 +155,7 @@ class RepositoryGlobalRunRecoveryAuthority:
         result: list[RunRecord] = []
         for candidate in candidates:
             with locked_session_transaction(self._engine, candidate.session_id) as conn:
-                if not self._session_allows_recovery(conn, session_id=candidate.session_id, database_now=_database_now(conn)):
+                if not self._session_allows_recovery(conn, session_id=candidate.session_id, database_now=sessions_database_now(conn)):
                     continue
                 row = conn.execute(select(runs_table).where(runs_table.c.id == candidate.id, _recoverable_run_predicate())).one_or_none()
                 if row is not None:
@@ -186,7 +172,7 @@ class RepositoryGlobalRunRecoveryAuthority:
         reason: str | None,
     ) -> RunRecord | None:
         with locked_session_transaction(self._engine, session_id) as conn:
-            database_now = _database_now(conn)
+            database_now = sessions_database_now(conn)
             if not self._session_allows_recovery(conn, session_id=session_id, database_now=database_now):
                 return None
             row = conn.execute(select(runs_table).where(runs_table.c.id == run_id).with_for_update()).one_or_none()

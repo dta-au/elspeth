@@ -15,6 +15,7 @@ from tests.fixtures import composer_operation_store
 
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.session_operation import SessionOperationKind
+from elspeth.web.coordination import repository as coordination_repository
 from elspeth.web.coordination.composer_operation_authority import ComposerAsyncOperationAuthority
 from elspeth.web.coordination.database_clock import database_now
 from elspeth.web.coordination.rate_limit_authority import ComposerQuotaAdmission, RepositoryRateLimitAuthority
@@ -1293,7 +1294,7 @@ async def test_failed_terminal_private_cause_is_atomic_frozen_and_exactly_correl
             controlled_now = job_authority.database_now(conn)
         monkeypatch.setattr(job_authority, "database_now", lambda _conn: controlled_now)
         monkeypatch.setattr(service_module, "database_now", lambda _conn: controlled_now)
-        monkeypatch.setattr(repository, "_database_now", lambda _conn: controlled_now)
+        monkeypatch.setattr(coordination_repository, "sessions_database_now", lambda _conn: controlled_now)
     record, running = start(operation_store, deadline_seconds=1.0 if case == "deadline" else 180.0)
     original = RuntimeError("B7_PRIVATE_CAUSE_CANARY: late settlement failure")
     capture = ComposerOperationFailureFacts(

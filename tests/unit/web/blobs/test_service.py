@@ -3843,9 +3843,7 @@ class TestCopyBlobsForFork:
             with db_engine.connect() as conn:
                 instant = database_now(conn) + timedelta(seconds=1)
             values.update(lease_token="lease", lease_expires_at=instant)
-            monkeypatch.setattr(
-                coordination_repository._SessionOperationAuthorityRepository, "_database_now", staticmethod(lambda _conn: instant)
-            )
+            monkeypatch.setattr(coordination_repository, "sessions_database_now", lambda _conn: instant)
             monkeypatch.setattr(blob_service_module, "database_now", lambda _conn: instant)
         elif fork_status == "completed":
             values.update(

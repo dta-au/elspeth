@@ -13,6 +13,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts.auth import AuthProviderType
 from elspeth.web.coordination.approval_authority import active_non_author_approver
+from elspeth.web.coordination.database_clock import database_now
 from elspeth.web.sessions.locking import locked_session_transaction
 from elspeth.web.sessions.models import (
     approvals_table,
@@ -33,22 +34,6 @@ from elspeth.web.sessions.protocol import (
     AuditAccessLogWriteError,
     WorkflowInspectDenied,
 )
-
-
-def _database_now(conn: Connection) -> datetime:
-    dialect = conn.dialect.name
-    if dialect == "postgresql":
-        value = conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
-    elif dialect == "sqlite":
-        value = conn.exec_driver_sql("SELECT CURRENT_TIMESTAMP").scalar_one()
-    else:
-        raise NotImplementedError(f"sessions database time not implemented for {dialect}")
-    if isinstance(value, str):
-        value = datetime.fromisoformat(value)
-    if not isinstance(value, datetime):
-        raise RuntimeError("sessions database clock returned a non-datetime value")
-    return value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
-
 
 _ATTESTED_SINCE_REQUEST = exists().where(
     review_attestations_table.c.session_id == review_requests_table.c.session_id,
@@ -122,7 +107,7 @@ class RepositoryAuditAccessLogAuthority:
                 raise AuditAccessLogWriteError("audit-grade transcript access subject is not live and owned")
             record = AuditAccessLogRecord(
                 id=str(uuid4()),
-                timestamp=_database_now(conn),
+                timestamp=database_now(conn),
                 session_id=session_id,
                 requesting_principal=requesting_principal,
                 request_path=request_path,
@@ -207,7 +192,7 @@ class RepositoryAuditAccessLogAuthority:
                 .order_by(identity_roles_table.c.role_id)
                 .with_for_update()
             ).all()
-            now = _database_now(conn)
+            now = database_now(conn)
             approver_grants = tuple(row for row in grants if row.role == "approver")
             approved_to_inspect = False
             if approver_grants:

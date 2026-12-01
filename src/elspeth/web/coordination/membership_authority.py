@@ -34,6 +34,7 @@ from elspeth.web.coordination.contracts import (
     CompatibilityKey,
     InstanceState,
 )
+from elspeth.web.coordination.database_clock import database_now_value
 from elspeth.web.coordination.upkeep_engine import LeaseUpkeepSiblingRefusal, LeaseUpkeepSiblingRefused
 from elspeth.web.deployment_profiles import deployment_startup_profile
 from elspeth.web.sessions.models import SESSION_SCHEMA_EPOCH, web_instances_table
@@ -44,7 +45,7 @@ _MEMBERSHIP_STATES_ACCEPTING_HEARTBEATS: tuple[str, ...] = (InstanceState.ACTIVE
 
 _DATABASE_CLOCK_SQL: dict[str, str] = {
     "postgresql": "SELECT clock_timestamp()",
-    "sqlite": "SELECT CURRENT_TIMESTAMP",
+    "sqlite": "SELECT strftime('%Y-%m-%d %H:%M:%f', 'now')",
 }
 
 
@@ -58,20 +59,6 @@ def _ensure_utc(value: datetime) -> datetime:
     stored ten hours late. ``database_clock.database_now`` makes the same choice.
     """
     return value.astimezone(UTC) if value.tzinfo is not None else value.replace(tzinfo=UTC)
-
-
-def _database_clock_value(value: object) -> datetime:
-    """Admit the scalar the database clock query returned as an aware datetime.
-
-    The connection itself is never handed to this helper: the writer manifest
-    treats a connection passed to any callable as an escaped handle, so each
-    authority method reads the clock through the connection's own methods.
-    """
-    if type(value) is str:
-        value = datetime.fromisoformat(value)
-    if type(value) is not datetime:
-        raise RuntimeError("sessions database clock returned a non-datetime value")
-    return _ensure_utc(value)
 
 
 def _require_nonblank(value: object, field_name: str) -> None:
@@ -230,7 +217,7 @@ class RepositoryWebInstanceMembershipAuthority:
         _require_lease_seconds(lease_seconds)
         key = identity.compatibility_key
         with self._engine.begin() as conn:
-            database_now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            database_now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
             existing = conn.execute(
                 select(web_instances_table.c.state, web_instances_table.c.lease_expires_at)
                 .where(web_instances_table.c.instance_id == identity.instance_id)
@@ -275,7 +262,7 @@ class RepositoryWebInstanceMembershipAuthority:
         _require_nonblank(instance_id, "instance_id")
         _require_lease_seconds(lease_seconds)
         with self._engine.begin() as conn:
-            database_now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            database_now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
             row = conn.execute(
                 update(web_instances_table)
                 .where(
@@ -297,7 +284,7 @@ class RepositoryWebInstanceMembershipAuthority:
         _require_nonblank(instance_id, "instance_id")
         _require_lease_seconds(lease_seconds)
         with self._engine.begin() as conn:
-            database_now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            database_now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
             row = conn.execute(
                 update(web_instances_table)
                 .where(
@@ -319,7 +306,7 @@ class RepositoryWebInstanceMembershipAuthority:
         """Record a clean stop and expire the lease now, so peers may take over at once."""
         _require_nonblank(instance_id, "instance_id")
         with self._engine.begin() as conn:
-            database_now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            database_now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
             row = conn.execute(
                 update(web_instances_table)
                 .where(

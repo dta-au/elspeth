@@ -38,7 +38,8 @@ class _LostRaceConnection:
         self.now = datetime(2026, 8, 2, 5, 0, tzinfo=UTC)
 
     def exec_driver_sql(self, _statement: str) -> _Result:
-        return _Result(self.now)
+        # SQLite's driver hands the clock back as text.
+        return _Result(self.now.replace(tzinfo=None).isoformat(sep=" ", timespec="milliseconds"))
 
     def execute(self, statement: Any) -> _Result:
         if isinstance(statement, Update):

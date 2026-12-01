@@ -88,6 +88,7 @@ from elspeth.web.coordination.contracts import (
     SessionOperationFenceLost,
     SessionOperationKind,
 )
+from elspeth.web.coordination.database_clock import database_now as sessions_database_now
 from elspeth.web.coordination.mutation_connection_registry import (
     _register_mutation_connection,
     _resolve_mutation_connection,
@@ -5204,21 +5205,6 @@ class _SessionOperationAuthorityRepository:
         del conn, owner_instance_id, database_now
         return False
 
-    @staticmethod
-    def _database_now(conn: Connection) -> datetime:
-        dialect = conn.dialect.name
-        if dialect == "postgresql":
-            value = conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
-        elif dialect == "sqlite":
-            value = conn.exec_driver_sql("SELECT CURRENT_TIMESTAMP").scalar_one()
-        else:
-            raise NotImplementedError(f"session operation database time not implemented for {dialect}")
-        if isinstance(value, str):
-            value = datetime.fromisoformat(value)
-        if not isinstance(value, datetime):
-            raise RuntimeError("sessions database clock returned a non-datetime value")
-        return _ensure_utc(value)
-
     def create_session_with_initial_fence(
         self,
         *,
@@ -5244,7 +5230,7 @@ class _SessionOperationAuthorityRepository:
             lease_token = _new_lease_token(owner_instance_id=owner_instance_id)
             try:
                 with self._locked_transaction(session_id_text) as conn:
-                    created_at = self._database_now(conn)
+                    created_at = sessions_database_now(conn)
                     conn.execute(
                         insert(sessions_table).values(
                             id=session_id_text,
@@ -5268,7 +5254,7 @@ class _SessionOperationAuthorityRepository:
                         )
                     )
 
-                    release_time = self._database_now(conn)
+                    release_time = sessions_database_now(conn)
                     released = conn.execute(
                         update(session_operation_fences_table)
                         .where(
@@ -5359,7 +5345,7 @@ class _SessionOperationAuthorityRepository:
         row = self._select_fence(conn, session_id=session_id_text)
         if row is None:
             raise SessionOperationFenceLost(FenceLossReason.MISSING)
-        database_now = self._database_now(conn)
+        database_now = sessions_database_now(conn)
         released_at = row.released_at
         lease_expires_at = _ensure_utc(row.lease_expires_at)
         if session_row.archived_at is not None:
@@ -5427,7 +5413,7 @@ class _SessionOperationAuthorityRepository:
             job = get_composer_operation_for_start_on_connection(conn, claim)
             if job.claim_owner_instance_id != owner_instance_id:
                 raise ComposerOperationFenceLost(session_id=claim.session_id, operation_id=claim.operation_id, attempt=claim.attempt)
-            if job.deadline_at <= self._database_now(conn):
+            if job.deadline_at <= sessions_database_now(conn):
                 body: dict[str, JsonValue] = {
                     "error_type": "composer_operation_deadline_expired",
                     "detail": "The composer request waited too long to start. Please resubmit.",
@@ -5500,7 +5486,7 @@ class _SessionOperationAuthorityRepository:
             if row is None:
                 raise SessionOperationFenceLost(FenceLossReason.MISSING)
             custody_epoch = row.operation_epoch
-            database_now = self._database_now(conn)
+            database_now = sessions_database_now(conn)
             conn.execute(
                 delete(session_read_admissions_table).where(
                     session_read_admissions_table.c.session_id == session_id,
@@ -5658,7 +5644,7 @@ class _SessionOperationAuthorityRepository:
             raise SessionOperationFenceLost(FenceLossReason.OWNER_INACTIVE)
         if self._select_fence(conn, session_id=fence.session_id) is None:
             raise SessionOperationFenceLost(FenceLossReason.MISSING)
-        return self._database_now(conn)
+        return sessions_database_now(conn)
 
     def _lock_fence_for_release_and_read_database_time(
         self,
@@ -5681,7 +5667,7 @@ class _SessionOperationAuthorityRepository:
             raise SessionOperationFenceLost(FenceLossReason.MISSING)
         if self._select_fence(conn, session_id=fence.session_id) is None:
             raise SessionOperationFenceLost(FenceLossReason.MISSING)
-        return self._database_now(conn)
+        return sessions_database_now(conn)
 
     def renew(
         self,
@@ -5788,7 +5774,7 @@ class _SessionOperationAuthorityRepository:
         parent_id = authority.parent.parent_context.fence.session_id
         child_id = authority.child_context.fence.session_id
         with self._locked_pair_transaction(parent_id, child_id) as conn:
-            database_now = self._database_now(conn)
+            database_now = sessions_database_now(conn)
             self._validate_fork_child_lease_locked(
                 conn,
                 authority=authority,
@@ -5811,7 +5797,7 @@ class _SessionOperationAuthorityRepository:
         child_context = authority.child_context
         child_id = child_context.fence.session_id
         with self._locked_pair_transaction(parent_id, child_id) as conn:
-            database_now = self._database_now(conn)
+            database_now = sessions_database_now(conn)
             self._validate_fork_child_lease_locked(
                 conn,
                 authority=authority,
@@ -6352,7 +6338,7 @@ class _SessionOperationAuthorityRepository:
                 return ArchiveDeleteReconciliation.CONSUMED
             if (session_row is None) != (fence_row is None):
                 raise AuditIntegrityError("session operation archive reconciliation found a half-present session/fence pair")
-            database_now = self._database_now(conn)
+            database_now = sessions_database_now(conn)
             exact = conn.execute(
                 select(session_operation_fences_table.c.session_id).where(and_(*self._exact_active_predicates(context, database_now)))
             ).one_or_none()
@@ -6413,7 +6399,7 @@ class _SessionOperationAuthorityRepository:
             if session_row is None:
                 raise SessionOperationFenceLost(FenceLossReason.MISSING)
 
-            database_now = self._database_now(conn)
+            database_now = sessions_database_now(conn)
             exact = conn.execute(
                 select(session_operation_fences_table.c.session_id).where(
                     and_(*self._exact_active_predicates(current_context, database_now))

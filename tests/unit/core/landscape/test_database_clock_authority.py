@@ -8024,21 +8024,21 @@ def test_divergent_sessions_and_landscape_clocks_never_cross_production_fence(
     sessions_database_now = datetime(2040, 1, 1, tzinfo=UTC)
 
     class ScalarResult:
-        def scalar_one(self) -> datetime:
-            return sessions_database_now
+        def scalar_one(self) -> str:
+            # SQLite's driver hands the clock back as text.
+            return sessions_database_now.replace(tzinfo=None).isoformat(sep=" ", timespec="milliseconds")
 
     class SessionsConnection:
         dialect = SimpleNamespace(name="sqlite")
 
         def exec_driver_sql(self, statement: str) -> ScalarResult:
-            assert "CURRENT_TIMESTAMP" in statement.upper()
+            assert "STRFTIME(" in statement.upper() and "'NOW'" in statement.upper()
             return ScalarResult()
 
-    sessions_module = importlib.import_module("elspeth.web.coordination.repository")
-    sessions_repository = sessions_module._SessionOperationAuthorityRepository
+    sessions_clock = importlib.import_module("elspeth.web.coordination.database_clock")
     checkpoint_module = importlib.import_module("elspeth.core.checkpoint.manager")
     effect_module = importlib.import_module("elspeth.core.landscape.execution.sink_effect_lifecycle")
-    observed_sessions_now = sessions_repository._database_now(SessionsConnection())
+    observed_sessions_now = sessions_clock.database_now(SessionsConnection())
     assert observed_sessions_now == sessions_database_now
 
     def as_utc(value: datetime) -> datetime:
