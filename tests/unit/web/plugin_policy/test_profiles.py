@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import FrozenInstanceError
 from typing import Any, cast
 
@@ -2053,8 +2054,21 @@ def test_profile_pool_size_avoids_sequential_retry_budget_only_for_pooled_nodes(
         registry.lower_options(PluginId("transform", "llm"), alias="tutorial", safe_options={"pool_size": 2})
 
 
-def test_env_profile_pool_reaches_transform_and_ordered_stays_sequential(monkeypatch: pytest.MonkeyPatch) -> None:
+def _required_web_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Supply required web settings explicitly; CI has no operator ``.env`` file."""
+    for name in tuple(os.environ):
+        if name.startswith("ELSPETH_WEB__"):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("ELSPETH_WEB__COMPOSER_MAX_COMPOSITION_TURNS", "4")
+    monkeypatch.setenv("ELSPETH_WEB__COMPOSER_MAX_DISCOVERY_TURNS", "4")
+    monkeypatch.setenv("ELSPETH_WEB__COMPOSER_TIMEOUT_SECONDS", "120")
+    monkeypatch.setenv("ELSPETH_WEB__COMPOSER_RATE_LIMIT_PER_MINUTE", "20")
+    monkeypatch.setenv("ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY", "0" * 64)
     monkeypatch.setenv("ELSPETH_WEB__COMPOSER_CONTEXT_MAX_PROMPT_TOKENS", "200000")
+
+
+def test_env_profile_pool_reaches_transform_and_ordered_stays_sequential(monkeypatch: pytest.MonkeyPatch) -> None:
+    _required_web_env(monkeypatch)
     monkeypatch.setenv(
         "ELSPETH_WEB__LLM_PROFILES",
         json.dumps(
@@ -2095,7 +2109,7 @@ def test_env_profile_pool_reaches_transform_and_ordered_stays_sequential(monkeyp
 
 @pytest.mark.parametrize("pool_size", [1, 5])
 def test_env_pooled_profile_source_constructs(monkeypatch: pytest.MonkeyPatch, pool_size: int) -> None:
-    monkeypatch.setenv("ELSPETH_WEB__COMPOSER_CONTEXT_MAX_PROMPT_TOKENS", "200000")
+    _required_web_env(monkeypatch)
     monkeypatch.setenv(
         "ELSPETH_WEB__LLM_PROFILES",
         json.dumps(
