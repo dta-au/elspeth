@@ -35,6 +35,11 @@ from elspeth.web.schema_probe import SchemaState
 from elspeth.web.sessions.engine import create_session_engine
 from tests.helpers.readiness_deadlines import raise_readiness_deadlines
 
+# Bound on a probe worker thread starting. The wait returns as soon as the
+# thread enters, so the bound only matters when entry never happens; on a
+# loaded CI runner a thread start has taken longer than one second.
+_WORKER_ENTRY_SECONDS = 30.0
+
 
 def _ok(name: str) -> tuple[ReadinessCheck, ...]:
     return (ReadinessCheck(name=name, ok=True, detail="ok"),)
@@ -57,7 +62,7 @@ class TestReadinessProbeRunner:
 
         try:
             leading = asyncio.create_task(runner.run("data_dir", ("data_dir",), blocked))
-            assert await asyncio.to_thread(entered.wait, 1.0)
+            assert await asyncio.to_thread(entered.wait, _WORKER_ENTRY_SECONDS)
 
             duplicates = await asyncio.gather(*(runner.run("data_dir", ("data_dir",), blocked) for _ in range(20)))
             assert calls == 1
@@ -131,7 +136,7 @@ class TestReadinessProbeRunner:
 
         task = asyncio.create_task(runner.run("data_dir", ("data_dir",), blocked))
         try:
-            assert await asyncio.to_thread(entered.wait, 1.0)
+            assert await asyncio.to_thread(entered.wait, _WORKER_ENTRY_SECONDS)
             await asyncio.wait_for(asyncio.to_thread(runner.close), timeout=0.5)
             closed = await runner.run("blob_dir", ("blob_dir",), _ok, "blob_dir")
             assert closed == (ReadinessCheck("blob_dir", False, "probe runner closed"),)
@@ -217,7 +222,7 @@ class TestReadinessProbeRunner:
 
         task = asyncio.create_task(runner.run("payload_store", ("payload_store",), blocked))
         try:
-            assert await asyncio.to_thread(entered.wait, 1.0)
+            assert await asyncio.to_thread(entered.wait, _WORKER_ENTRY_SECONDS)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
@@ -253,7 +258,7 @@ class TestReadinessProbeRunner:
 
         task = asyncio.create_task(runner.run("landscape", ("landscape_db", "landscape_schema"), failing))
         try:
-            assert await asyncio.to_thread(entered.wait, 1.0)
+            assert await asyncio.to_thread(entered.wait, _WORKER_ENTRY_SECONDS)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
@@ -301,7 +306,7 @@ class TestReadinessProbeRunner:
 
         task = asyncio.create_task(runner.run("session", ("session_db", "session_schema"), blocked_failure))
         try:
-            assert await asyncio.to_thread(entered.wait, 1.0)
+            assert await asyncio.to_thread(entered.wait, _WORKER_ENTRY_SECONDS)
             runner.close()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(asyncio.shield(task), timeout=0.25)
