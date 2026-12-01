@@ -393,14 +393,18 @@ class TestDatabaseClockAdmission:
             database_now_value(value)
 
     def test_sqlite_lease_timestamps_are_the_database_scalar_not_the_process_clock(self, engine: Engine) -> None:
-        """SQLite's database clock is millisecond UTC text; a process clock carries microseconds."""
+        """Lease stamps come from the database scalar, not the process clock.
+
+        A process clock carries sub-millisecond microseconds; the database scalar is on a
+        millisecond grid. (Millisecond precision itself is proven in test_database_clock.)
+        """
         authority = RepositoryWebInstanceMembershipAuthority(engine)
         record = authority.register(_identity(), lease_seconds=30)
         with engine.connect() as conn:
             database_now = database_now_value(conn.exec_driver_sql("SELECT strftime('%Y-%m-%d %H:%M:%f', 'now')").scalar_one())
 
-        assert record.last_heartbeat_at.microsecond % 1000 == 0
-        assert record.lease_expires_at.microsecond % 1000 == 0
+        assert record.last_heartbeat_at.microsecond % 1000 == 0, "on the database millisecond grid, not the process clock"
+        assert record.lease_expires_at.microsecond % 1000 == 0, "on the database millisecond grid, not the process clock"
         assert abs(record.last_heartbeat_at - database_now) <= timedelta(seconds=2)
 
 

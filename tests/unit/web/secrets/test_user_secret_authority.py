@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import re
 from dataclasses import dataclass, field
 from datetime import UTC
 from typing import NoReturn
@@ -197,5 +198,7 @@ def test_repository_authority_uses_database_clock_and_preserves_creation_time(
     assert second.id == first.id
     assert second.created_at == first.created_at
     assert before <= second_updated_at <= after
-    assert created_at.microsecond % 1000 == 0
+    with engine.connect() as conn:
+        raw = conn.exec_driver_sql("SELECT created_at FROM user_secrets WHERE name = 'TOKEN'").scalar_one()
+    assert re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}", raw), raw
     assert (first.version, second.version) == (1, 2)

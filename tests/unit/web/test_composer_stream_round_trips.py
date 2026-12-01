@@ -22,6 +22,7 @@ the engine while a frame is counted.
 
 from __future__ import annotations
 
+import re
 import threading
 import types
 from collections.abc import AsyncIterator, Iterator
@@ -394,7 +395,8 @@ def test_one_statement_clock_matches_database_now_on_the_same_connection(sqlite_
     assert type(raw) is type(driver) is str
     assert type(combined) is type(separate) is datetime
     assert combined.tzinfo is UTC and separate.tzinfo is UTC
-    assert combined.microsecond % 1000 == separate.microsecond % 1000 == 0
+    fraction = r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}"
+    assert re.fullmatch(fraction, raw) and re.fullmatch(fraction, driver), (raw, driver)
     assert abs((separate - combined).total_seconds()) < 1
     with pytest.raises(NotImplementedError):
         database_now_column("mysql")
