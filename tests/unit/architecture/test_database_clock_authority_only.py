@@ -17,13 +17,14 @@ outside those two modules, found by AST (never by regex over prose):
 * an attribute access ``<anything>.current_timestamp`` (``func`` and
   ``sa.func`` alike);
 * an ``import`` of the name ``current_timestamp``;
-* ``func.now`` / ``sa.func.now`` (SQLite renders it as ``CURRENT_TIMESTAMP``;
-  only an attribute ``now`` on a name or attribute called ``func``, never
-  ``datetime.now``);
-* SQLite's other whole-second reads of the current time: a string constant
-  holding ``datetime('now')`` / ``date('now')`` / ``time('now')`` /
-  ``julianday('now')`` / ``unixepoch(`` / ``strftime(...'now')`` without a
-  ``%f`` fraction, and the same as a ``func.<fn>("now")`` call.
+* ``.now`` on ``func`` or on SQLAlchemy's functions module under any alias
+  (SQLite renders it as ``CURRENT_TIMESTAMP``), and an import of ``now`` or
+  ``current_timestamp`` from a ``sqlalchemy`` module; never ``datetime.now``;
+* SQLite's other whole-second reads of the current time, in SQL text and as
+  ``func.<fn>(...)`` calls: ``datetime()`` / ``date()`` / ``time()`` /
+  ``julianday()`` / ``unixepoch()`` with no argument or with ``now`` (either
+  quote style), and ``strftime`` whose FORMAT argument has no ``%f`` while its
+  time-value is ``now`` or omitted.
 
 The scanner is controlled in both directions below: every spelling it must
 catch is caught, and prose or an unrelated identifier that merely shares the
@@ -61,52 +62,88 @@ def _docstring_nodes(tree: ast.AST) -> set[int]:
     return ids
 
 
-_WHOLE_SECOND_NOW_FUNCTIONS = frozenset({"datetime", "date", "time", "julianday", "unixepoch", "strftime"})
-_NOW_CALL_TEXT = re.compile(r"\b(?:datetime|date|time|julianday|unixepoch)\s*\(\s*(?:'now'|\"now\")", re.IGNORECASE)
-_STRFTIME_NOW_TEXT = re.compile(r"\bstrftime\s*\(", re.IGNORECASE)
-
-
-def _is_func_now(node: ast.Attribute) -> bool:
-    receiver = node.value
-    return node.attr == "now" and (
-        (isinstance(receiver, ast.Name) and receiver.id == "func") or (isinstance(receiver, ast.Attribute) and receiver.attr == "func")
-    )
+_NOW_FUNCTIONS = frozenset({"datetime", "date", "time", "julianday", "unixepoch"})
+_FUNC_MODULE_NAMES = frozenset({"func", "functions", "expression"})
+_CLOCK_NAMES = frozenset({"now", "current_timestamp"})
+# ``datetime()`` / ``date('now')`` / ``time("now")``: SQLite reads the current
+# time when the time-value is omitted or is ``now``, in either quote style.
+_NOW_CALL_TEXT = re.compile(r"\b(?:datetime|date|time|julianday)\s*\(\s*(?:\)|'now'|\"now\")", re.IGNORECASE)
+# One ``strftime(<format>[, <time-value>...`` call: the FORMAT argument is the
+# only place a ``%f`` fraction counts.
+_STRFTIME_TEXT = re.compile(r"\bstrftime\s*\(\s*(?P<q>['\"])(?P<fmt>.*?)(?P=q)\s*(?:,\s*(?P<arg>[^,)]*))?", re.IGNORECASE | re.DOTALL)
 
 
 def _whole_second_now_text(text: str) -> bool:
     """SQL text that reads SQLite's current time at whole-second precision."""
-    if "CURRENT_TIMESTAMP" in text.upper() or "UNIXEPOCH(" in text.upper().replace(" ", ""):
+    upper = text.upper()
+    if "CURRENT_TIMESTAMP" in upper or "UNIXEPOCH(" in upper.replace(" ", ""):
         return True
     if _NOW_CALL_TEXT.search(text):
         return True
-    return bool(_STRFTIME_NOW_TEXT.search(text) and "'now'" in text.lower() and "%f" not in text)
+    for call in _STRFTIME_TEXT.finditer(text):
+        reads_now = call.group("arg") is None or "now" in call.group("arg").lower()
+        if reads_now and "%f" not in call.group("fmt"):
+            return True
+    return False
 
 
-def _is_whole_second_now_call(node: ast.Call) -> bool:
+def _func_receivers(tree: ast.AST) -> frozenset[str]:
+    """Names that denote ``sqlalchemy.func`` or its functions module in this file, aliases included."""
+    names = {"func"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and (node.module or "").startswith("sqlalchemy"):
+            names.update((alias.asname or alias.name) for alias in node.names if alias.name in _FUNC_MODULE_NAMES)
+        elif isinstance(node, ast.Import):
+            names.update(
+                alias.asname
+                for alias in node.names
+                if alias.asname and alias.name.startswith("sqlalchemy") and alias.name.rsplit(".", 1)[-1] in _FUNC_MODULE_NAMES
+            )
+    return frozenset(names)
+
+
+def _is_func_receiver(expression: ast.expr, receivers: frozenset[str]) -> bool:
+    if isinstance(expression, ast.Name):
+        return expression.id in receivers
+    return isinstance(expression, ast.Attribute) and expression.attr in _FUNC_MODULE_NAMES
+
+
+def _is_whole_second_now_call(node: ast.Call, receivers: frozenset[str]) -> bool:
+    """``func.datetime()`` / ``func.date("now")`` / ``func.strftime("%s")`` and friends."""
     function = node.func
-    if not isinstance(function, ast.Attribute) or function.attr not in _WHOLE_SECOND_NOW_FUNCTIONS:
+    if not isinstance(function, ast.Attribute) or not _is_func_receiver(function.value, receivers):
         return False
     strings = [arg.value for arg in node.args if isinstance(arg, ast.Constant) and isinstance(arg.value, str)]
-    if not any(value.lower() == "now" for value in strings):
-        return False
-    if function.attr == "strftime":
-        return not any("%f" in value for value in strings)
-    return True
+    if function.attr in _NOW_FUNCTIONS:
+        return not node.args or any(value.lower() == "now" for value in strings)
+    if function.attr == "strftime" and node.args:
+        first = node.args[0]
+        if not (isinstance(first, ast.Constant) and isinstance(first.value, str)) or "%f" in first.value:
+            return False
+        return len(node.args) == 1 or (isinstance(node.args[1], ast.Constant) and str(node.args[1].value).lower() == "now")
+    return False
 
 
 def clock_reads(tree: ast.AST) -> list[tuple[int, str]]:
-    """Every ``CURRENT_TIMESTAMP`` spelling in one parsed module, as ``(line, kind)``."""
+    """Every whole-second SQLite clock spelling in one parsed module, as ``(line, kind)``."""
     docstrings = _docstring_nodes(tree)
+    receivers = _func_receivers(tree)
     found: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings:
             if _whole_second_now_text(node.value):
                 found.append((node.lineno, "sql-text"))
-        elif isinstance(node, ast.Attribute) and (node.attr.lower() == "current_timestamp" or _is_func_now(node)):
-            found.append((node.lineno, "attribute"))
-        elif isinstance(node, ast.Call) and _is_whole_second_now_call(node):
+        elif isinstance(node, ast.Attribute):
+            if node.attr.lower() == "current_timestamp" or (node.attr == "now" and _is_func_receiver(node.value, receivers)):
+                found.append((node.lineno, "attribute"))
+        elif isinstance(node, ast.Call) and _is_whole_second_now_call(node, receivers):
             found.append((node.lineno, "now-call"))
-        elif isinstance(node, (ast.ImportFrom, ast.Import)):
+        elif isinstance(node, ast.ImportFrom):
+            if (node.module or "").startswith("sqlalchemy"):
+                for alias in node.names:
+                    if alias.name.lower() in _CLOCK_NAMES:
+                        found.append((node.lineno, "import"))
+        elif isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name.rsplit(".", 1)[-1].lower() == "current_timestamp":
                     found.append((node.lineno, "import"))
@@ -139,34 +176,51 @@ def test_the_authority_modules_exist() -> None:
 
 
 @pytest.mark.parametrize(
-    ("source", "kind"),
+    ("source", "kinds"),
     [
-        ('conn.exec_driver_sql("SELECT CURRENT_TIMESTAMP").scalar_one()', "sql-text"),
-        ('conn.exec_driver_sql("select current_timestamp")', "sql-text"),
-        ('text("UPDATE t SET at = CURRENT_TIMESTAMP")', "sql-text"),
-        ('literal_column("CURRENT_TIMESTAMP")', "sql-text"),
-        ('x = {"sqlite": "SELECT CURRENT_TIMESTAMP"}', "sql-text"),
-        ('f"SELECT CURRENT_TIMESTAMP, {col}"', "sql-text"),
-        ("func.current_timestamp()", "attribute"),
-        ("sa.func.current_timestamp()", "attribute"),
-        ("sqlalchemy.func.current_timestamp()", "attribute"),
-        ("from sqlalchemy import current_timestamp", "import"),
-        ("from sqlalchemy.sql.functions import current_timestamp as ct", "import"),
-        ('func.datetime("now")', "now-call"),
-        ('sa.func.strftime("%s", "now")', "now-call"),
-        ('func.julianday("now")', "now-call"),
-        ("func.now()", "attribute"),
-        ("sa.func.now()", "attribute"),
-        ("sqlalchemy.func.now()", "attribute"),
-        ("conn.exec_driver_sql(\"SELECT datetime('now')\")", "sql-text"),
-        ("conn.exec_driver_sql(\"SELECT strftime('%s', 'now')\")", "sql-text"),
-        ('conn.exec_driver_sql("SELECT unixepoch()")', "sql-text"),
-        ("conn.exec_driver_sql(\"SELECT julianday('now')\")", "sql-text"),
+        ('conn.exec_driver_sql("SELECT CURRENT_TIMESTAMP").scalar_one()', ["sql-text"]),
+        ('conn.exec_driver_sql("select current_timestamp")', ["sql-text"]),
+        ('text("UPDATE t SET at = CURRENT_TIMESTAMP")', ["sql-text"]),
+        ('literal_column("CURRENT_TIMESTAMP")', ["sql-text"]),
+        ('x = {"sqlite": "SELECT CURRENT_TIMESTAMP"}', ["sql-text"]),
+        ('f"SELECT CURRENT_TIMESTAMP, {col}"', ["sql-text"]),
+        ("func.current_timestamp()", ["attribute"]),
+        ("sa.func.current_timestamp()", ["attribute"]),
+        ("sqlalchemy.func.current_timestamp()", ["attribute"]),
+        ("from sqlalchemy import current_timestamp", ["import"]),
+        ("from sqlalchemy.sql.functions import current_timestamp as ct", ["import"]),
+        ("from sqlalchemy.sql.functions import now", ["import"]),
+        ("from sqlalchemy.sql.expression import now as n", ["import"]),
+        ("func.now()", ["attribute"]),
+        ("sa.func.now()", ["attribute"]),
+        ("sqlalchemy.func.now()", ["attribute"]),
+        ("from sqlalchemy import func as sa_func\nsa_func.now()", ["attribute"]),
+        ("import sqlalchemy.sql.functions as fn\nfn.now()", ["attribute"]),
+        ("from sqlalchemy.sql import functions\nfunctions.now()", ["attribute"]),
+        ("sqlalchemy.sql.functions.now()", ["attribute"]),
+        ("from sqlalchemy.sql import functions as F\nF.current_timestamp()", ["attribute"]),
+        ('func.datetime("now")', ["now-call"]),
+        ("func.datetime()", ["now-call"]),
+        ("sa.func.date()", ["now-call"]),
+        ("from sqlalchemy import func as f2\nf2.julianday()", ["now-call"]),
+        ('sa.func.strftime("%s", "now")', ["now-call"]),
+        ('func.strftime("%s")', ["now-call"]),
+        ('func.julianday("now")', ["now-call"]),
+        ("conn.exec_driver_sql(\"SELECT datetime('now')\")", ["sql-text"]),
+        ("conn.exec_driver_sql('SELECT datetime(\"now\")')", ["sql-text"]),
+        ('conn.exec_driver_sql("SELECT datetime()")', ["sql-text"]),
+        ('conn.exec_driver_sql("SELECT date(), time(), julianday()")', ["sql-text"]),
+        ("conn.exec_driver_sql(\"SELECT strftime('%s', 'now')\")", ["sql-text"]),
+        ('conn.exec_driver_sql(\'SELECT strftime("%Y-%m-%d %H:%M:%S", "now")\')', ["sql-text"]),
+        ("conn.exec_driver_sql(\"SELECT strftime('%s')\")", ["sql-text"]),
+        ("conn.exec_driver_sql(\"SELECT strftime('%Y-%m-%d %H:%M:%f', 'now'), strftime('%s', 'now')\")", ["sql-text"]),
+        ('conn.exec_driver_sql("SELECT unixepoch()")', ["sql-text"]),
+        ("conn.exec_driver_sql(\"SELECT julianday('now')\")", ["sql-text"]),
     ],
 )
-def test_scanner_catches_every_known_spelling(source: str, kind: str) -> None:
+def test_scanner_catches_every_known_spelling(source: str, kinds: list[str]) -> None:
     """Positive control: a scanner that matches nothing would also report a clean tree."""
-    assert [found_kind for _line, found_kind in clock_reads(ast.parse(source))] == [kind]
+    assert [found_kind for _line, found_kind in clock_reads(ast.parse(source))] == kinds
 
 
 @pytest.mark.parametrize(
@@ -177,12 +231,18 @@ def test_scanner_catches_every_known_spelling(source: str, kind: str) -> None:
         "# CURRENT_TIMESTAMP in a comment\nx = 1",
         "def leak(current_timestamp=None):\n    return g(current_timestamp)",
         "conn.exec_driver_sql(\"SELECT strftime('%Y-%m-%d %H:%M:%f', 'now')\")",
+        "conn.exec_driver_sql(\"SELECT strftime('%Y', created_at)\")",
         'conn.exec_driver_sql("SELECT clock_timestamp()")',
         "func.strftime('%Y-%m-%d %H:%M:%f', 'now')",
+        "func.strftime('%Y', column)",
         "datetime.now(UTC)",
         "clock.now()",
         "self.now",
+        "moment.date()\nmoment.time()\nmoment.datetime()",
         "func.datetime(column, '+5 seconds')",
+        "func.date(column)",
+        "from datetime import datetime\ndatetime.now()",
+        "from sqlalchemy import func\nfunc.coalesce(a, b)",
     ],
 )
 def test_scanner_ignores_prose_and_unrelated_names(source: str) -> None:
