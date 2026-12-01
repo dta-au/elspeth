@@ -74,7 +74,7 @@
     "vitest": "^4.1.2"
   },
   "overrides": {
-    "minimatch": "11.0.5",
+    "minimatch": "11.0.8",
     "braces": "npm:@dieub/braces-depth-guard@3.0.3-pn.2",
     "mermaid": {
       "katex": "0.18.2"
