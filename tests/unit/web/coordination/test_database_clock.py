@@ -10,13 +10,14 @@ for the same instant.
 
 from __future__ import annotations
 
+import time
 from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import select, text
 
-from elspeth.web.coordination.database_clock import database_now
+from elspeth.web.coordination.database_clock import database_now, database_now_column, database_now_value
 from elspeth.web.sessions.engine import create_session_engine
 
 
@@ -28,6 +29,48 @@ def test_sqlite_returns_an_aware_utc_time() -> None:
 
     assert now.tzinfo is not None, "a naive datetime cannot be compared against a stored aware one"
     assert now.utcoffset() == timedelta(0)
+
+
+_MAX_SUBSECOND_READS = 200
+
+
+def test_sqlite_clock_carries_sub_second_precision() -> None:
+    """Whole-second SQLite time would stamp audited calls up to a second early.
+
+    Both forms must carry a fraction: the raw driver string has a ``.fff``
+    part, and across repeated reads a non-zero microsecond appears (a single
+    read can legitimately land on ``.000``, so the proof is bounded, not one-shot).
+    """
+    engine = create_session_engine("sqlite:///:memory:")
+    with engine.connect() as conn:
+        raw_column = conn.execute(select(database_now_column("sqlite"))).scalar_one()
+        assert type(raw_column) is str
+        assert "." in raw_column, f"select-list clock has no fractional part: {raw_column!r}"
+
+        seen_function = seen_column = False
+        for _ in range(_MAX_SUBSECOND_READS):
+            if database_now(conn).microsecond != 0:
+                seen_function = True
+            if database_now_value(conn.execute(select(database_now_column("sqlite"))).scalar_one()).microsecond != 0:
+                seen_column = True
+            if seen_function and seen_column:
+                break
+            time.sleep(0.0013)
+
+    assert seen_function, "database_now never returned a sub-second value"
+    assert seen_column, "database_now_column never returned a sub-second value"
+
+
+def test_sqlite_function_and_column_forms_agree_on_type_zone_and_precision() -> None:
+    engine = create_session_engine("sqlite:///:memory:")
+    with engine.connect() as conn:
+        combined = database_now_value(conn.execute(select(database_now_column("sqlite"))).scalar_one())
+        separate = database_now(conn)
+
+    assert type(combined) is type(separate) is datetime
+    assert combined.tzinfo is UTC and separate.tzinfo is UTC
+    assert combined.microsecond % 1000 == 0 and separate.microsecond % 1000 == 0, "both forms are millisecond-resolution"
+    assert abs((separate - combined).total_seconds()) < 1
 
 
 def test_it_tracks_the_database_not_the_process() -> None:

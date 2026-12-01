@@ -58,9 +58,16 @@ from sqlalchemy.engine import Connection
 # trip; the value still comes from the database (ADR-047) and is admitted by
 # ``database_now_value``, so both forms return the same type, zone and
 # precision.
+#
+# SQLite uses ``strftime('%Y-%m-%d %H:%M:%f', 'now')`` rather than
+# ``CURRENT_TIMESTAMP``: the latter truncates to the whole second, so a value
+# anchored on it (the provider-attempt start that stamps audited call times)
+# could sit up to a second before the work it describes. ``%f`` gives
+# millisecond precision, the same choice the Landscape clock makes.
+_SQLITE_NOW_EXPRESSION: Final = "strftime('%Y-%m-%d %H:%M:%f', 'now')"
 _DATABASE_NOW_EXPRESSIONS: Final[dict[str, str]] = {
     "postgresql": "clock_timestamp()",
-    "sqlite": "CURRENT_TIMESTAMP",
+    "sqlite": _SQLITE_NOW_EXPRESSION,
 }
 
 
@@ -84,7 +91,7 @@ def database_now_value(value: object) -> datetime:
     those two: the driver's value is foreign data, and a subclass of either
     is not something a driver produces.
 
-    Naive values are UTC by construction — SQLite's CURRENT_TIMESTAMP is
+    Naive values are UTC by construction — SQLite's ``'now'`` time value is
     documented as UTC — so they are stamped, not converted. Aware values are
     CONVERTED, so the return is UTC in fact and not merely in name.
     """
@@ -113,7 +120,7 @@ def database_now(conn: Connection) -> datetime:
     if dialect == "postgresql":
         value = conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
     elif dialect == "sqlite":
-        value = conn.exec_driver_sql("SELECT CURRENT_TIMESTAMP").scalar_one()
+        value = conn.exec_driver_sql(f"SELECT {_SQLITE_NOW_EXPRESSION}").scalar_one()
     else:
         raise NotImplementedError(f"sessions database time not implemented for {dialect}")
     return database_now_value(value)
