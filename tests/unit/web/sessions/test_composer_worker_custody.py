@@ -315,8 +315,13 @@ async def test_shutdown_drain_retains_worker_slot_until_actual_terminal_sql_fini
             else:
                 assert not watcher_tasks[0].done()
             release.set()
+            # Bound the join without cancelling the job. On expiry wait_for
+            # would cancel it, and the worker keeps that cancellation as one
+            # more original, so a slow host would change the outcome asserted.
+            _finished, unfinished = await asyncio.wait(owned_jobs, timeout=30)
+            assert not unfinished
             with pytest.raises((asyncio.CancelledError, BaseExceptionGroup)) as cancellation:
-                await asyncio.wait_for(asyncio.gather(*owned_jobs), timeout=2)
+                await asyncio.gather(*owned_jobs)
             assert len(owner_originals) == 1
             assert len(watcher_originals) == int(watcher_cutoff)
             _assert_exact_shutdown_outcome(cancellation.value, (*owner_originals, *watcher_originals))
