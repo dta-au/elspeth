@@ -101,6 +101,12 @@ from tests.helpers.readiness_deadlines import raise_readiness_deadlines
 from tests.helpers.timeline import Timeline
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 
+# Bound on a precondition: a worker thread reaching the point a test then
+# measures around. The wait returns as soon as the thread arrives, so the
+# bound only matters when it never does; in CI a full garbage collection on
+# the event-loop thread has delayed arrival by about two seconds.
+_WORKER_ENTRY_SECONDS = 30.0
+
 
 @pytest.mark.asyncio
 async def test_lifespan_provisions_token_only_container_cap_and_audits_once(tmp_path: Path) -> None:
@@ -712,7 +718,7 @@ class TestHealthEndpoint:
             # bounded pool; the synchronous child-process wait runs off-loop.
             task = asyncio.create_task(run_sync_in_worker(render_nested_loops))
             await asyncio.sleep(0.3)
-            assert attempted.is_set()
+            assert await asyncio.to_thread(attempted.wait, _WORKER_ENTRY_SECONDS)
             assert not task.done()
             started = asyncio.get_running_loop().time()
             health = await client.get("/api/health")
@@ -754,9 +760,9 @@ class TestHealthEndpoint:
         _record_readiness_path(timeline, app, monkeypatch)
 
         def wait_for_resolver() -> bool:
-            timeline.mark("1 s wait for the blob resolver started")
-            reached = entered.wait(1.0)
-            timeline.mark(f"1 s wait for the blob resolver ended: entered={reached}")
+            timeline.mark("wait for the blob resolver started")
+            reached = entered.wait(_WORKER_ENTRY_SECONDS)
+            timeline.mark(f"wait for the blob resolver ended: entered={reached}")
             return reached
 
         transport = httpx.ASGITransport(app=app)
