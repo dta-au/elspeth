@@ -98,6 +98,9 @@ entry does not establish qualification, a published tag or an image.
   record instead of replaying it. No column or name changes.
 - `rows_coalesced` includes merges fired by a timeout or end of input at a
   terminal coalesce.
+- On SQLite, the web sessions database clock keeps millisecond precision.
+  LLM call times in the audit trail were anchored to a whole-second clock
+  and could be recorded up to one second early. PostgreSQL is unchanged.
 
 ### Known issues
 
