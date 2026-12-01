@@ -8024,8 +8024,9 @@ def test_divergent_sessions_and_landscape_clocks_never_cross_production_fence(
     sessions_database_now = datetime(2040, 1, 1, tzinfo=UTC)
 
     class ScalarResult:
-        def scalar_one(self) -> datetime:
-            return sessions_database_now
+        def scalar_one(self) -> str:
+            # SQLite's driver hands the clock back as text.
+            return sessions_database_now.replace(tzinfo=None).isoformat(sep=" ", timespec="milliseconds")
 
     class SessionsConnection:
         dialect = SimpleNamespace(name="sqlite")

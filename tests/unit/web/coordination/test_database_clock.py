@@ -10,6 +10,7 @@ for the same instant.
 
 from __future__ import annotations
 
+import re
 import time
 from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -70,8 +71,15 @@ def test_sqlite_function_and_column_forms_agree_on_type_zone_and_precision() -> 
 
     assert type(combined) is type(separate) is datetime
     assert combined.tzinfo is UTC and separate.tzinfo is UTC
-    assert combined.microsecond % 1000 == 0 and separate.microsecond % 1000 == 0, "both forms are millisecond-resolution"
     assert abs((separate - combined).total_seconds()) < 1
+
+
+def test_sqlite_column_form_driver_text_has_exactly_three_fraction_digits() -> None:
+    """The raw driver text, not a parsed value: a whole-second text has no fraction and fails this."""
+    engine = create_session_engine("sqlite:///:memory:")
+    with engine.connect() as conn:
+        raw = conn.execute(select(database_now_column("sqlite"))).scalar_one()
+    assert re.fullmatch(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}", raw), raw
 
 
 def test_sqlite_insert_default_carries_sub_second_precision() -> None:
@@ -155,13 +163,13 @@ class TestUtcNormalisation:
     """
 
     @staticmethod
-    def _conn_returning(value: object) -> object:
+    def _conn_returning(value: object, dialect: str = "postgresql") -> object:
         class _Result:
             def scalar_one(self) -> object:
                 return value
 
         return SimpleNamespace(
-            dialect=SimpleNamespace(name="postgresql"),
+            dialect=SimpleNamespace(name=dialect),
             exec_driver_sql=lambda _sql: _Result(),
         )
 
@@ -180,23 +188,45 @@ class TestUtcNormalisation:
         assert database_now(self._conn_returning(already)) == already  # type: ignore[arg-type]
 
     def test_a_naive_value_is_stamped_not_shifted(self) -> None:
-        """Stamping a naive value that is already UTC must not move it."""
+        """Stamping a naive value that is already UTC must not move it.
+
+        ``database_now_value`` is the shared admission (the column and
+        ``exec_driver_sql`` forms use it without a dialect), so it still
+        stamps; ``database_now`` itself refuses a naive PostgreSQL value below.
+        """
         # Derived from an aware value rather than written naive: the lint that
         # forbids a bare naive datetime is right in general, and the naivety
         # here is the INPUT under test, not an oversight.
         naive = datetime(2026, 9, 5, 4, 0, tzinfo=UTC).replace(tzinfo=None)
 
-        result = database_now(self._conn_returning(naive))  # type: ignore[arg-type]
+        result = database_now_value(naive)
 
         assert result.hour == 4
         assert result.utcoffset() == timedelta(0)
 
     def test_an_iso_string_is_parsed(self) -> None:
         """SQLite hands back a string, not a datetime."""
-        result = database_now(self._conn_returning("2026-09-05 04:00:00"))  # type: ignore[arg-type]
-        assert result == datetime(2026, 9, 5, 4, 0, tzinfo=UTC)
+        result = database_now(self._conn_returning("2026-09-05 04:00:00.123", dialect="sqlite"))  # type: ignore[arg-type]
+        assert result == datetime(2026, 9, 5, 4, 0, 0, 123000, tzinfo=UTC)
 
     def test_a_non_datetime_is_refused(self) -> None:
         """A driver returning something else is corruption, not a value to coerce."""
         with pytest.raises(RuntimeError, match="non-datetime"):
             database_now(self._conn_returning(12345))  # type: ignore[arg-type]
+        with pytest.raises(RuntimeError, match="non-datetime"):
+            database_now_value(12345)
+
+    @pytest.mark.parametrize(
+        ("dialect", "value", "match"),
+        [
+            ("postgresql", "2026-09-05 04:00:00", "non-datetime"),
+            ("postgresql", datetime(2026, 9, 5, 4, 0, tzinfo=UTC).replace(tzinfo=None), "naive"),
+            ("sqlite", datetime(2026, 9, 5, 4, 0, tzinfo=UTC), "non-text"),
+            ("sqlite", 1788580800, "non-text"),
+        ],
+    )
+    def test_the_driver_shape_is_checked_per_dialect_before_admission(self, dialect: str, value: object, match: str) -> None:
+        """PostgreSQL must hand back an aware datetime and SQLite text; a naive
+        PostgreSQL value would otherwise be read as UTC in silence."""
+        with pytest.raises(RuntimeError, match=match):
+            database_now(self._conn_returning(value, dialect=dialect))  # type: ignore[arg-type]

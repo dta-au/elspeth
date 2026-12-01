@@ -7,7 +7,9 @@ is single-use only as far as that drift allows.
 
 ONE AUTHORITY
 -------------
-This is the only place the sessions database's clock is read or expressed.
+This is the authority for the sessions database's clock. (Membership and
+identity keep a literal copy of the per-dialect SQL text because the writer
+manifest resolves it in-module; a test pins both equal to this module.)
 Every authority that needs "now" calls ``database_now`` (its own query) or
 carries ``database_now_column`` (one more column of a SELECT it already
 runs) and admits the driver's value with ``database_now_value``. Insert
@@ -76,7 +78,7 @@ def database_now_default(dialect_name: str) -> ColumnElement[Any]:
     stamped by the database and a clock read agree on precision. Every other
     dialect keeps ``CURRENT_TIMESTAMP`` unchanged (PostgreSQL: transaction
     start time, as before; the MySQL family is a supported store for user
-    secrets and has no whole-second SQLite problem to fix).
+    secrets; its reads of these columns do not need sub-second ordering).
     """
     if dialect_name == "sqlite":
         return func.strftime("%Y-%m-%d %H:%M:%f", "now")
@@ -111,6 +113,8 @@ def database_now(conn: Connection) -> datetime:
     life, so a long transaction judging an expiry with it would use a
     timestamp from before its own work began.
 
+    The driver's shape is checked per dialect before admission: PostgreSQL
+    must return an aware ``datetime`` and SQLite text, anything else raises.
     An unsupported dialect raises rather than falling back to the process
     clock. A silent fallback would read as working while quietly restoring
     the exact drift this function exists to remove.
@@ -118,8 +122,15 @@ def database_now(conn: Connection) -> datetime:
     dialect = conn.dialect.name
     if dialect == "postgresql":
         value = conn.exec_driver_sql("SELECT clock_timestamp()").scalar_one()
+        # timestamptz comes back aware; a naive value would be silently read as UTC.
+        if type(value) is not datetime:
+            raise RuntimeError("sessions database clock returned a non-datetime value on PostgreSQL")
+        if value.tzinfo is None:
+            raise RuntimeError("sessions database clock returned a naive datetime on PostgreSQL")
     elif dialect == "sqlite":
         value = conn.exec_driver_sql("SELECT strftime('%Y-%m-%d %H:%M:%f', 'now')").scalar_one()
+        if type(value) is not str:
+            raise RuntimeError("sessions database clock returned a non-text value on SQLite")
     else:
         raise NotImplementedError(f"sessions database time not implemented for {dialect}")
     return database_now_value(value)
