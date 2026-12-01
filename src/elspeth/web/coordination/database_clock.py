@@ -125,7 +125,7 @@ def database_now(conn: Connection) -> datetime:
         # timestamptz comes back aware; a naive value would be silently read as UTC.
         if type(value) is not datetime:
             raise RuntimeError("sessions database clock returned a non-datetime value on PostgreSQL")
-        if value.tzinfo is None:
+        if value.tzinfo is None or value.utcoffset() is None:
             raise RuntimeError("sessions database clock returned a naive datetime on PostgreSQL")
     elif dialect == "sqlite":
         value = conn.exec_driver_sql("SELECT strftime('%Y-%m-%d %H:%M:%f', 'now')").scalar_one()

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 import time
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from types import SimpleNamespace
 
 import pytest
@@ -153,6 +153,19 @@ def test_an_unsupported_dialect_raises_rather_than_falling_back() -> None:
         database_now(fake)  # type: ignore[arg-type]
 
 
+class _NoOffset(tzinfo):
+    """A tzinfo attached to the value whose utcoffset() is None: still naive in effect."""
+
+    def utcoffset(self, dt: datetime | None) -> None:
+        return None
+
+    def dst(self, dt: datetime | None) -> None:
+        return None
+
+    def tzname(self, dt: datetime | None) -> str:
+        return "none"
+
+
 class TestUtcNormalisation:
     """The behaviour the three existing copies disagree about.
 
@@ -221,6 +234,7 @@ class TestUtcNormalisation:
         [
             ("postgresql", "2026-09-05 04:00:00", "non-datetime"),
             ("postgresql", datetime(2026, 9, 5, 4, 0, tzinfo=UTC).replace(tzinfo=None), "naive"),
+            ("postgresql", datetime(2026, 9, 5, 4, 0, tzinfo=_NoOffset()), "naive"),
             ("sqlite", datetime(2026, 9, 5, 4, 0, tzinfo=UTC), "non-text"),
             ("sqlite", 1788580800, "non-text"),
         ],
