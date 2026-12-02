@@ -73,6 +73,13 @@ LABEL org.opencontainers.image.revision="${GATEWAY_REVISION}" \
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PATH="/venv/bin:$PATH"
 
+# Temporary. OpenSSL 3.5.9-r0 in the pinned base carries a HIGH advisory
+# (CVE-2026-124709), fixed in 3.5.9-r2. On 2026-12-02 the `3.14-alpine` tag
+# still shipped 3.5.9-r0, so there was no patched base to move to. This
+# upgrades those two system packages and nothing else. Delete it when the
+# base image is re-pinned to a digest that carries the fix.
+RUN apk add --no-cache --upgrade "libcrypto3>=3.5.9-r2" "libssl3>=3.5.9-r2"
+
 COPY --from=builder /venv /venv
 
 # The runtime runs only /venv. The base image's system pip is never used, and
