@@ -2,7 +2,9 @@
 
 This module owns the context manager that installs SIGINT/SIGTERM handlers
 for the duration of a pipeline run, surfacing an :class:`threading.Event`
-that the processing loop polls to stop cleanly after the current row.
+that the processing loop polls to stop cleanly: an operation already
+started finishes, and no further operation starts (a row in hand that has
+started none is left undecided).
 
 It is a pure delegation target for the Orchestrator (same pattern as
 aggregation.py / outcomes.py / graph_wiring.py): it holds no orchestrator

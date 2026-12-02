@@ -30,7 +30,7 @@ from elspeth.contracts.aws_s3 import (
     s3_profiled_binding_fingerprint,
 )
 from elspeth.contracts.contexts import SourceContext
-from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded
+from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded, ContractRowRejected
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identifiers import validate_field_names
 from elspeth.contracts.plugin_assistance import PluginAssistance
@@ -57,6 +57,7 @@ from elspeth.plugins.infrastructure.text_decoding import (
     escaped_line_to_bytes,
     line_byte_codec_from_head,
 )
+from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.field_normalization import (
     ExternalHeaderError,
     FieldMappingCollisionError,
@@ -931,7 +932,7 @@ class AWSS3Source(BaseSource):
     name = "aws_s3"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:d84d272b6ff2ea82"
+    source_file_hash: str | None = "sha256:3b04c18b685fb0b6"
     config_model = AWSS3SourceConfig
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
 
@@ -1440,12 +1441,6 @@ class AWSS3Source(BaseSource):
         raw_keys = [key for key, _ in row_items]
         if self._field_resolution is None:
             prospective_resolution = self._resolve_json_field_names(raw_keys)
-            if self._contract_builder is None and self.get_schema_contract() is None:
-                initial_contract = create_contract_from_config(
-                    self._schema_config,
-                    field_resolution=prospective_resolution.resolution_mapping,
-                )
-                self._contract_builder = ContractBuilder(initial_contract)
         else:
             prospective_resolution = self._field_resolution
 
@@ -1479,9 +1474,8 @@ class AWSS3Source(BaseSource):
         return normalized, prospective_resolution
 
     def _normalize_row_keys(self, row: Any) -> Mapping[str, Any]:
-        """Normalize and commit field resolution for direct trusted callers."""
-        normalized, prospective_resolution = self._prepare_normalized_row_keys(row)
-        self._field_resolution = prospective_resolution
+        """Preview normalized values without publishing row metadata."""
+        normalized, _ = self._prepare_normalized_row_keys(row)
         return normalized
 
     def _resolve_json_field_names(self, raw_keys: list[str]) -> FieldResolution:
@@ -1522,61 +1516,6 @@ class AWSS3Source(BaseSource):
 
         try:
             validated = self._schema_class.model_validate(row_to_validate)
-            validated_row = validated.to_row()
-            if self._contract_builder is not None and not self._first_valid_row_processed:
-                if prospective_resolution is None:
-                    field_resolution_map: Mapping[str, str] = {key: key for key in validated_row}
-                else:
-                    field_resolution_map = prospective_resolution.resolution_mapping
-                self._contract_builder.process_first_row(validated_row, field_resolution_map)
-                self.set_schema_contract(self._contract_builder.contract)
-                self._first_valid_row_processed = True
-
-            contract = self.require_schema_contract()
-            if self._format in ("json", "jsonl") and self._contract_builder is not None and contract.mode in ("OBSERVED", "FLEXIBLE"):
-                if prospective_resolution is None:
-                    raise ValueError("field_resolution must exist before sparse-field inference")
-                contract = self._contract_builder.process_sparse_fields(
-                    validated_row,
-                    prospective_resolution.resolution_mapping,
-                )
-                self.set_schema_contract(contract)
-
-            self._field_resolution = prospective_resolution
-            if contract.locked:
-                violations = contract.validate(validated_row)
-                if violations:
-                    message = "; ".join(str(violation) for violation in violations)
-                    ctx.record_validation_error(
-                        row=validated_row,
-                        error=message,
-                        schema_mode=self._schema_config.mode,
-                        destination=self._on_validation_failure,
-                    )
-                    if self._on_validation_failure != "discard":
-                        yield SourceRow.quarantined(
-                            row=validated_row,
-                            error=message,
-                            destination=self._on_validation_failure,
-                            source_row_index=source_row_index,
-                        )
-                    return
-            yield SourceRow.valid(validated_row, contract=contract, source_row_index=source_row_index)
-        except ContractFieldLimitExceeded as exc:
-            message = str(exc)
-            ctx.record_validation_error(
-                row=row_to_validate,
-                error=message,
-                schema_mode=self._schema_config.mode,
-                destination=self._on_validation_failure,
-            )
-            if self._on_validation_failure != "discard":
-                yield SourceRow.quarantined(
-                    row=row_to_validate,
-                    error=message,
-                    destination=self._on_validation_failure,
-                    source_row_index=source_row_index,
-                )
         except ValidationError as exc:
             message = safe_validation_error_text(exc, self._schema_class)
             ctx.record_validation_error(
@@ -1592,6 +1531,54 @@ class AWSS3Source(BaseSource):
                     destination=self._on_validation_failure,
                     source_row_index=source_row_index,
                 )
+            return
+        try:
+            admitted = admit_source_row(
+                validated,
+                schema_config=self._schema_config,
+                builder=self._contract_builder,
+                contract=self.get_schema_contract(),
+                resolution=prospective_resolution,
+                infer_sparse=self._format in ("json", "jsonl"),
+                source_row_index=source_row_index,
+            )
+        except ContractRowRejected as exc:
+            # The text names fields and types, never a value.
+            validated_row = validated.to_row()
+            ctx.record_validation_error(
+                row=validated_row,
+                error=str(exc),
+                schema_mode=self._schema_config.mode,
+                destination=self._on_validation_failure,
+            )
+            if self._on_validation_failure != "discard":
+                yield SourceRow.quarantined(
+                    row=validated_row,
+                    error=str(exc),
+                    destination=self._on_validation_failure,
+                    source_row_index=source_row_index,
+                )
+            return
+        except ContractFieldLimitExceeded as exc:
+            ctx.record_validation_error(
+                row=row_to_validate,
+                error=str(exc),
+                schema_mode=self._schema_config.mode,
+                destination=self._on_validation_failure,
+            )
+            if self._on_validation_failure != "discard":
+                yield SourceRow.quarantined(
+                    row=row_to_validate,
+                    error=str(exc),
+                    destination=self._on_validation_failure,
+                    source_row_index=source_row_index,
+                )
+            return
+        self._contract_builder = admitted.builder
+        self.set_schema_contract(admitted.contract)
+        self._field_resolution = admitted.resolution
+        self._first_valid_row_processed = True
+        yield admitted.source_row
 
     def get_field_resolution(self) -> tuple[Mapping[str, str], str | None] | None:
         if self._field_resolution is None:

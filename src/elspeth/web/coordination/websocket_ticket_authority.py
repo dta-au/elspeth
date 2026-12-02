@@ -12,7 +12,8 @@ from sqlalchemy import Engine, delete, insert, select, update
 
 from elspeth.web.auth.models import AuthenticationError, UserIdentity
 from elspeth.web.auth.session_token import SessionBinding
-from elspeth.web.coordination.membership_authority import _DATABASE_CLOCK_SQL, _database_clock_value, _ensure_utc
+from elspeth.web.coordination.database_clock import database_now_value
+from elspeth.web.coordination.membership_authority import _DATABASE_CLOCK_SQL, _ensure_utc
 from elspeth.web.execution.websocket_ticket import WebSocketCredential, WebSocketTicket
 from elspeth.web.sessions.models import identities_table, identity_roles_table, runs_table, sessions_table, websocket_tickets_table
 
@@ -62,7 +63,7 @@ class RepositorySessionWebsocketTicketAuthority:
                 )
                 .with_for_update()
             ).all()
-            now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
             holds_user_role = any(
                 row.scope is None and row.revoked_at is None and (row.expires_at is None or _ensure_utc(row.expires_at) > now)
                 for row in user_roles
@@ -140,7 +141,7 @@ class RepositorySessionWebsocketTicketAuthority:
             record = conn.execute(
                 select(websocket_tickets_table).where(websocket_tickets_table.c.ticket_digest == digest).with_for_update()
             ).one_or_none()
-            now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
             holds_user_role = any(
                 row.scope is None and row.revoked_at is None and (row.expires_at is None or _ensure_utc(row.expires_at) > now)
                 for row in user_roles

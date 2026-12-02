@@ -629,6 +629,21 @@ def test_pending_attempt_blocks_new_operation_but_allows_same_live_fence(fenced_
         )
 
 
+def test_provider_attempt_start_carries_sub_second_precision_on_sqlite(fenced_session_with_policy: FencedSessionWithPolicy) -> None:
+    """The attempt start anchors audited call timestamps, so whole seconds would put calls up to a second early."""
+    fenced = fenced_session_with_policy
+    conn = _resolve_mutation_connection(fenced.connection_token)
+    context = _operation(fenced)
+    for _ in range(200):
+        attempt = begin_provider_attempt_on_connection(
+            conn, session_operation_context=context, source="composer", policy=NO_REQUIRED_POLICY
+        )
+        if attempt.started_at.microsecond != 0:
+            return
+        time.sleep(0.0013)
+    pytest.fail("provider attempt started_at never carried a sub-second value")
+
+
 @pytest.mark.parametrize("unknown", [False, True])
 def test_settled_attempt_removes_pending_and_preserves_unknown_usage(
     fenced_session_with_policy: FencedSessionWithPolicy, unknown: bool

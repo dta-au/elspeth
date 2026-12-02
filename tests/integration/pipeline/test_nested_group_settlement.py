@@ -53,6 +53,7 @@ from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose, SinkEffec
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.dag.models import GraphValidationError
 from elspeth.core.landscape import LandscapeDB
+from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
     group_losses_table,
     token_outcomes_table,
@@ -445,6 +446,30 @@ def test_nested_inner_failure_settles_outer_member(run_pipeline) -> None:
     assert len(inner) == 1 and len(escalated) == 1
     assert escalated[0].closer_name == "merge_outer"
     assert result.non_terminal_tokens() == []
+
+
+def test_loss_staged_by_the_intake_escalation_pass_is_adopted_by_the_replay(run_pipeline, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Here the inner group fails while it holds no member, so no settlement walk runs: the
+    intake's escalation pass stages the enclosing member's loss without telling the enclosing
+    closer. That loss is committed unadopted, and the next pass's replay is its one application.
+    The inner branch's own loss, whose closer was told inside its claim, is committed already
+    adopted and is never replayed."""
+    replayed: list[str] = []
+    original_adopt = TokenSchedulerRepository.adopt_group_losses
+
+    def recording_adopt(self: TokenSchedulerRepository, **kwargs: Any):
+        replayed.extend(kwargs["loss_ids"])
+        return original_adopt(self, **kwargs)
+
+    monkeypatch.setattr(TokenSchedulerRepository, "adopt_group_losses", recording_adopt)
+    result = run_pipeline("nested_fork_coalesce_inner_quarantine")
+    with result._connect() as conn:
+        rows = conn.execute(select(group_losses_table.c.loss_id, group_losses_table.c.reason, group_losses_table.c.adopted_epoch)).all()
+    escalated = [row for row in rows if row.reason == "group_failed"]
+    direct = [row for row in rows if row.reason != "group_failed"]
+    assert len(escalated) == 1 and len(direct) == 1
+    assert replayed == [escalated[0].loss_id]
+    assert [row.adopted_epoch for row in rows].count(None) == 0
 
 
 def test_row_union_failure_inside_bound_region_defers(run_pipeline) -> None:

@@ -593,9 +593,22 @@ Never use the question dialog tool.
   - Hygiene: [M] clean up worktrees and branches, make sure any Dependabot
     updates land, and do general hygiene. Use `scripts/worktree-cleanup.sh`.
     Land Dependabot through CI. Merged and read-only worktrees and branches
-    go to the lead integrator for verification (section 8). List anything
-    dirty, unmerged or holding unlanded work for the maintainer; do not
-    remove it.
+    go to the lead integrator for verification (section 8).
+  - What is kept: [M 2026-11-30] unlanded product code is surfaced to the
+    maintainer, not deleted. The default presumption for everything else is
+    that once the code has merged to main it needs no further keeping, unless
+    someone brings back a concrete reason. So old plans and old test results
+    for code that has merged to main are deleted, not kept or surfaced. The
+    same goes for proofs, probes, mutants and trial merges for that code.
+  - Decide "merged" semantically, not only by git ancestry: [M 2026-11-30]
+    code may have reached main by a cherry-pick or a rework. For a branch
+    that git reports as unmerged, compare its changes with main's content.
+    For each behaviour that is not in main, find out why: either it
+    landed in another form, it was removed by design (cite the ruling), or
+    it is unlanded and goes to the maintainer.
+  - A tree whose only uncommitted content is byte-identical to files
+    committed in main loses nothing on restore. Restore it, then remove it
+    through `scripts/worktree-cleanup.sh`; never with a raw `--force`.
 
 ## 6. Testing
 
@@ -829,6 +842,21 @@ the integrator's order rules [I] unless marked [M].
   logs. Each session prunes only its own `~/.pt/<session>/` folder. Why: unpruned
   basetemps filled the root disk to zero bytes and failed three sessions'
   runs.
+- [M 2026-11-30] Nothing retired stays on the SSD. At the end-of-release
+  cleanup the custody holder deletes each retired integration lane: its lane
+  folder under `.claude/lanes/`, its worktrees and its `~/.pt/<session>/`
+  temp. A lane is retired when its release has landed or the lead integrator
+  closes it. Delete means delete: look at each item; proofs, probes, test
+  evidence and landed content go, with no bundles or archives. The deletion
+  rules in section 8 apply.
+- [M 2026-11-30] Keep only unlanded product code, or an item that a named
+  pending decision depends on, and move what is kept off the SSD to the SATA
+  bulk disk; the custody holder names the target directory. Move a kept
+  worktree with `git worktree move`, so git's registration follows it, and
+  check `git worktree list` afterwards.
+- Why: the SSD also holds the CI runners' working space. On 2026-11-30 it ran
+  out of space during a release CI and failed the running jobs; lane folders
+  and worktrees under `.claude/` held about 47 GB of it.
 
 **Runners and waits**
 
@@ -941,7 +969,8 @@ the integrator's order rules [I] unless marked [M].
     branch's upstream, not the branch that holds the work, so it refuses a
     lane branch whose tip is in the integration branch.
 - **Hard to reverse stays with the maintainer:** deleting data or volumes,
-  deleting unmerged or dirty work, deleting an unmerged published remote
+  deleting unlanded product code (section 5 says what is deleted without
+  asking), deleting an unmerged published remote
   branch, wiping shared state, and anything the lead integrator, or for its
   own close-outs the agent reviewing them, is unsure of.
 - Why: a parent-PID walk once sent SIGTERM to every session on the box. Single
@@ -1253,6 +1282,9 @@ and there are no tutorial-special paths. Read them there.
 - [ ] Main's post-merge CI green; tag the release merge; image workflow green.
 - [ ] Hygiene: `scripts/worktree-cleanup.sh`, merged branches, Dependabot;
       list anything dirty or unmerged for the maintainer.
+- [ ] Retired lanes deleted, or their kept items moved to the bulk disk
+      (section 7, Temp and disk); report the space freed with `du` before
+      and after.
 - [ ] Hand over to the next integrator; declare done to all peers.
 
 **Taking over as integrator**

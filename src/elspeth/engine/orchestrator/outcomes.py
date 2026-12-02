@@ -395,6 +395,8 @@ def _process_merged_coalesce_outcome(
     merged_token = outcome.merged_token
     if merged_token is None:
         raise OrchestrationInvariantError("CoalesceOutcome has_merged=True but merged_token is None")
+    if outcome.join_group_id is None:
+        raise OrchestrationInvariantError("CoalesceOutcome has a merged token but no join_group_id")
     try:
         coalesce_node_id = coalesce_node_map[coalesce_name]
     except KeyError as exc:
@@ -411,6 +413,7 @@ def _process_merged_coalesce_outcome(
             coalesce_name=coalesce_name,
             consumed_tokens=tuple(outcome.consumed_tokens),
             merged_token=merged_token,
+            join_group_id=outcome.join_group_id,
             coalesce_node_id=coalesce_node_id,
             ctx=ctx,
         )

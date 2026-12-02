@@ -42,6 +42,7 @@ if TYPE_CHECKING:
         TokenInfo,
     )
     from elspeth.contracts.coordination import CoordinationToken
+    from elspeth.engine.admission import WorkPrevented
     from elspeth.engine.orchestrator.checkpointing import CheckpointCoordinator
     from elspeth.engine.orchestrator.ports import (
         CheckpointAfterSinkCallback,
@@ -144,6 +145,7 @@ class SinkFlushCoordinator:
         worker_id: str | None = None,
         coordination_token: CoordinationToken | None = None,
         check_coordination_latch: Callable[[], None] | None = None,
+        work_prevented: WorkPrevented | None = None,
     ) -> DiversionCounts:
         """Write pending tokens to sinks using SinkExecutor.
 
@@ -176,6 +178,10 @@ class SinkFlushCoordinator:
         from elspeth.engine.executors.sink import DiversionCounts, SinkExecutor
 
         def _shutdown_during_sink_effect_wait() -> GracefulShutdownError:
+            # A sink effect another writer holds is not finished, so the rows
+            # it carries are work the stop kept this run from completing.
+            if work_prevented is not None:
+                work_prevented.record()
             return GracefulShutdownError(
                 rows_processed=counters.rows_processed,
                 run_id=run_id,
@@ -376,6 +382,7 @@ class SinkFlushCoordinator:
             sink_step=loop_ctx.processor.resolve_sink_step(),
             on_token_written_factory=on_token_written_factory,
             scheduler_terminalizer=scheduler_terminalizer,
+            work_prevented=loop_ctx.processor.work_prevented,
             worker_id=(loop_ctx.processor.coordination_token.worker_id if loop_ctx.processor.coordination_token is not None else None),
             coordination_token=loop_ctx.processor.coordination_token,
             check_coordination_latch=check_coordination_latch,

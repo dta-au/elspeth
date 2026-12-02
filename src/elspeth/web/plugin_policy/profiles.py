@@ -308,7 +308,15 @@ class DetachedProfileLowering:
     region: str | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
-        if type(self.kind) is not str or self.kind not in {"llm", "bedrock_guardrail", "s3", "textract", "azure_search", "unavailable"}:
+        if type(self.kind) is not str or self.kind not in {
+            "llm",
+            "llm_source",
+            "bedrock_guardrail",
+            "s3",
+            "textract",
+            "azure_search",
+            "unavailable",
+        }:
             raise TypeError("detached profile lowering kind must be exact")
         if self.profile_json is not None and type(self.profile_json) is not str:
             raise TypeError("detached profile settings must be an exact JSON string")
@@ -330,9 +338,11 @@ class DetachedProfileLowering:
             raise ValueError("profile_unavailable")
         assert self.profile_json is not None
         resolver: OperatorProfileResolver
-        if self.kind == "llm":
+        if self.kind in {"llm", "llm_source"}:
             profile = TypeAdapter(RuntimeLLMProfile).validate_json(self.profile_json, strict=True)
-            resolver = _LLMProfileResolver(((profile.alias, profile),), preferred_alias=None)
+            resolver = _LLMProfileResolver(
+                ((profile.alias, profile),), preferred_alias=None, component_kind="source" if self.kind == "llm_source" else "transform"
+            )
         elif self.kind == "bedrock_guardrail":
             resolver = _BedrockGuardrailProfileResolver(
                 (BedrockGuardrailProfileSettings.model_validate_json(self.profile_json, strict=True),), default_alias=None
@@ -358,8 +368,10 @@ class _LLMProfileResolver:
         profiles: tuple[tuple[str, RuntimeLLMProfile], ...],
         *,
         preferred_alias: str | None,
+        component_kind: Literal["source", "transform"] = "transform",
     ) -> None:
         self._profiles = dict(profiles)
+        self._component_kind = component_kind
         aliases = tuple(self._profiles)
         self._preferred_alias = preferred_alias if preferred_alias in self._profiles else None
         self._ordered_aliases = (
@@ -595,7 +607,9 @@ class _LLMProfileResolver:
             profile = self._profiles[alias]
         except KeyError:
             raise ValueError("profile_unavailable") from None
-        executable, audit_safe = lower_llm_profile_options(alias, profile, safe_options, private_fields=LLM_PROFILE_PRIVATE_FIELDS)
+        executable, audit_safe = lower_llm_profile_options(
+            alias, profile, safe_options, component_kind=self._component_kind, private_fields=LLM_PROFILE_PRIVATE_FIELDS
+        )
         # Web-authored multi-query LLM nodes cannot set the sequential retry
         # budget themselves — ``pool_size`` and ``max_capacity_retry_seconds``
         # are private profile options rejected by the node's public schema — yet
@@ -607,7 +621,7 @@ class _LLMProfileResolver:
         if (
             "queries" in executable
             and executable["queries"] is not None
-            and "pool_size" not in executable
+            and ("pool_size" not in executable or executable["pool_size"] == 1)
             and "max_capacity_retry_seconds" not in executable
         ):
             from elspeth.web.provider_config_policy import WEB_LLM_SEQUENTIAL_MULTI_QUERY_MAX_RETRY_SECONDS
@@ -1561,6 +1575,7 @@ class OperatorProfileRegistry:
             PluginId("source", "llm"): _LLMProfileResolver(
                 settings.llm_profiles,
                 preferred_alias=settings.default_llm_profile,
+                component_kind="source",
             ),
             PluginId("transform", "llm"): llm_transform_resolver,
         }
@@ -1759,7 +1774,8 @@ class OperatorProfileRegistry:
             if alias not in resolver._profiles:
                 return DetachedProfileLowering("unavailable", None)
             return DetachedProfileLowering(
-                "llm", TypeAdapter(RuntimeLLMProfile).dump_json(resolver._profiles[alias], warnings="error").decode()
+                "llm_source" if plugin_id.kind == "source" else "llm",
+                TypeAdapter(RuntimeLLMProfile).dump_json(resolver._profiles[alias], warnings="error").decode(),
             )
         if type(resolver) is _BedrockGuardrailProfileResolver:
             if alias not in resolver._profiles:

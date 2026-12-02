@@ -288,9 +288,12 @@ class _TypedResumeSource(_TestSourceBase):
         contract = self._schema_contract
         assert contract is not None
         for source_row_index, row in enumerate(self._rows):
+            yield SourceRow.valid(row, contract=contract, source_row_index=source_row_index)
+            # Request the stop once the row has been processed. A stop
+            # requested before the yield would hand the row back undecided.
             if self._shutdown_event is not None and self._interrupt_after is not None and source_row_index + 1 >= self._interrupt_after:
                 self._shutdown_event.set()
-            yield SourceRow.valid(row, contract=contract, source_row_index=source_row_index)
+                return
 
 
 class _FailingBeforeRowsSource(_TypedResumeSource):

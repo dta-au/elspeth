@@ -44,13 +44,14 @@ from elspeth.contracts.freeze import deep_freeze
 from elspeth.contracts.identity import LineageFrame, innermost_own_frame, path_fork_group_id
 from elspeth.contracts.results import FailureInfo, failed_barrier_group_results
 from elspeth.contracts.scheduler import BatchMembershipSpec, BufferedOutcomeSpec, GroupLossSpec, TokenWorkItem
-from elspeth.contracts.types import BranchName, CoalesceName, CollectorName, NodeID, RowUnionName
+from elspeth.contracts.types import CoalesceName, CollectorName, NodeID, RowUnionName
 from elspeth.core.config import GateSettings
 from elspeth.core.dag.group_bindings import CloserKind, GroupBinding, GroupBindingRegistry
 from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.core.landscape.scheduler_repository import GroupLoss, token_from_journal_item
-from elspeth.engine.work_items import WorkItem, WorkItemFactory, resolve_merged_branch_barrier
+from elspeth.engine.admission import shutdown_requested
+from elspeth.engine.work_items import WorkItem, WorkItemFactory
 
 if TYPE_CHECKING:
     from elspeth.contracts import (
@@ -233,6 +234,10 @@ class BarrierIntakePassOutcome:
     """All dispositions produced by one §E.2 intake pass, in intake order."""
 
     dispositions: tuple[BarrierIntakeDisposition, ...]
+    # Whether a cooperative stop was in force when the pass ended. A cut pass
+    # may have left steps unrun; its caller records prevented work when the
+    # run still owes any.
+    cut: bool
 
     @property
     def results(self) -> list[RowResult]:
@@ -250,7 +255,8 @@ class BarrierIntakeCoordinator:
     delegate to caller convention: batch membership opens BEFORE the fenced
     adoption verb, executor memory is fed ONLY on the adopted=True arm with
     backdated accept timing, and aggregation triggers are evaluated from the
-    SAME intake step as the triggering arrival's adoption.
+    SAME intake step as the triggering arrival's adoption. A fire that a
+    restore or a cooperative stop left owed runs before the next adoption.
     """
 
     def __init__(
@@ -268,7 +274,6 @@ class BarrierIntakeCoordinator:
         clock: Clock,
         aggregation_settings: Mapping[NodeID, AggregationSettings],
         coalesce_node_ids: Mapping[CoalesceName, NodeID],
-        branch_to_coalesce: Mapping[BranchName, CoalesceName],
         coordination_token: CoordinationToken | None,
         scheduler_lease_owner: str,
         live_barrier_holds: dict[str, _LiveBarrierHold],
@@ -282,7 +287,6 @@ class BarrierIntakeCoordinator:
         take_pending_group_losses: Callable[[], tuple[GroupLossSpec, ...]],
         row_union_executor: RowUnionExecutor | None = None,
         row_union_node_ids: Mapping[RowUnionName, NodeID] | None = None,
-        branch_to_row_union: Mapping[BranchName, RowUnionName] | None = None,
         complete_row_union_fire: Callable[..., None] | None = None,
         released_row_union_items: Callable[..., tuple[WorkItem, ...]] | None = None,
         group_bindings: GroupBindingRegistry | None = None,
@@ -292,8 +296,7 @@ class BarrierIntakeCoordinator:
         route_collector_release: Callable[..., CollectorRelease] | None = None,
         merged_continuation_cursor: Callable[
             [TokenInfo, CoalesceName], tuple[CoalesceName | None, RowUnionName | None, CollectorName | None]
-        ]
-        | None = None,
+        ],
     ) -> None:
         self._run_id = run_id
         self._scheduler = scheduler
@@ -307,7 +310,6 @@ class BarrierIntakeCoordinator:
         self._clock = clock
         self._aggregation_settings = aggregation_settings
         self._coalesce_node_ids = coalesce_node_ids
-        self._branch_to_coalesce = branch_to_coalesce
         self._coordination_token = coordination_token
         self._scheduler_lease_owner = scheduler_lease_owner
         self._live_barrier_holds = live_barrier_holds
@@ -321,7 +323,6 @@ class BarrierIntakeCoordinator:
         self._take_pending_group_losses = take_pending_group_losses
         self._row_union_executor = row_union_executor
         self._row_union_node_ids: Mapping[RowUnionName, NodeID] = row_union_node_ids or {}
-        self._branch_to_row_union: Mapping[BranchName, RowUnionName] = branch_to_row_union or {}
         self._complete_row_union_fire = complete_row_union_fire
         self._released_row_union_items = released_row_union_items
         self._group_bindings: GroupBindingRegistry = group_bindings if group_bindings is not None else GroupBindingRegistry(bindings=())
@@ -335,22 +336,27 @@ class BarrierIntakeCoordinator:
         self._complete_collector_fire = complete_collector_fire
         self._route_collector_release = route_collector_release
         self._merged_continuation_cursor = merged_continuation_cursor
-        # META-31: a resumed processor's collector restore installs any
-        # roster that is already complete as PARKED (WS4 fix-round #2/#3);
-        # only a PluginContext-bearing sweep AFTER that restore can close
-        # it, and the first intake pass is the earliest such point. Owed
-        # until every swept outcome has been DISPOSED (22ce94253 review
-        # I-1): the executor closes those groups durably before returning
-        # them, so an outcome it has handed over is held below until its
-        # own disposition succeeds — clearing the flag on the executor
-        # call alone lost every outcome after a raising disposition.
+        # Restore parks complete rosters for a PluginContext-bearing sweep.
+        # This flag tracks that initial sweep; executor pending closes also
+        # make fresh cancellation-deferred groups eligible. Outcomes handed
+        # over by the executor remain held below until disposition succeeds,
+        # independently of the restore flag (22ce94253 review I-1).
         self._collector_restore_sweep_owed: bool = resume_checkpoint_id is not None and collector_executor is not None
+        # Aggregation nodes whose trigger must be observed again before
+        # another arrival is adopted: every node after a restore (a restored
+        # batch may already satisfy its trigger), and a node whose fire a
+        # cooperative stop deferred. Empty for an uninterrupted fresh run,
+        # where the post-adoption check is the only evaluation point.
+        self._aggregation_fire_owed: set[NodeID] = (
+            {NodeID(node_id) for node_id in aggregation_settings} if resume_checkpoint_id is not None else set()
+        )
         self._undisposed_sweep_outcomes: list[CollectorOutcome] = []
         # spec §6.3 (Task 8): parked closer FAIL verdicts awaiting settlement,
-        # keyed on (closer_name, group_id). In-memory only — re-derivable at
-        # takeover because replaying the durable losses re-fires the closer's
-        # FAIL verdict, which re-parks the note (note_group_failed's own
-        # docstring), and escalation staging is idempotent on the ledger's
+        # keyed on (closer_name, group_id). In-memory only, and not re-derived
+        # at takeover: a loss committed as already adopted is not replayed, so
+        # a verdict parked here that no intake pass has staged is lost with
+        # the process. The enclosing member then cannot settle and the resume
+        # refuses, naming it. Escalation staging is idempotent on the ledger's
         # natural key.
         self._failed_group_notes: dict[tuple[str, str], str] = {}
 
@@ -423,16 +429,17 @@ class BarrierIntakeCoordinator:
         EOF loop via ``RowProcessor.run_barrier_intake``). Steps, in design
         order:
 
-        1. arrival intake — every intake-pending BLOCKED barrier row
+        1. owed aggregation fires — after a restore or a cooperative stop,
+           a batch whose trigger is already satisfied closes before another
+           arrival is adopted (nothing is owed in an uninterrupted fresh run);
+        2. arrival intake — every intake-pending BLOCKED barrier row
            (``barrier_adopted_epoch IS NULL``) is adopted via the fenced
            backdated adoption verb and fed into executor memory; coalesce
            adoption runs the executor accept, surfacing merge fires, group
            failures and late-arrival releases (§E.3a) here;
-        2. per-adoption aggregation trigger evaluation — count/condition
-           triggers fire from the SAME intake step as the triggering
-           arrival's adoption (the §E.2 replacement for the deleted in-claim
-           flush arm; batch composition is preserved because the check runs
-           after EACH adoption, exactly like the old accept-then-check);
+           count/condition triggers fire from the SAME intake step as the
+           triggering arrival's adoption (batch composition is preserved
+           because the check runs after EACH adoption: accept-then-check);
         3. branch-loss replay (§E.5) — unadopted durable losses are marked
            (journal-first) and replayed through ``notify_branch_lost``
            before the next trigger evaluation; at N=1 this is a structural
@@ -442,13 +449,32 @@ class BarrierIntakeCoordinator:
         results/child_items reproduces the pre-extraction append ordering.
         """
         dispositions: list[BarrierIntakeDisposition] = []
+        # A processor with no barrier executor (every follower) has no intake
+        # work, so a stop cannot cut its pass.
         if (
             not self._aggregation_settings
             and self._coalesce_executor is None
             and self._row_union_executor is None
             and self._collector_executor is None
         ):
-            return BarrierIntakePassOutcome(dispositions=())
+            self._stage_pending_escalations()
+            return BarrierIntakePassOutcome(dispositions=(), cut=False)
+        if shutdown_requested(ctx.shutdown_event):
+            return self._finish_intake_pass(dispositions, ctx)
+
+        # Close a batch whose fire is owed before adopting another arrival:
+        # the next arrival belongs to the following batch. Configuration
+        # order keeps the pass deterministic.
+        if self._aggregation_fire_owed:
+            for configured_node_id in self._aggregation_settings:
+                owed_node_id = NodeID(configured_node_id)
+                if owed_node_id not in self._aggregation_fire_owed:
+                    continue
+                if shutdown_requested(ctx.shutdown_event):
+                    return self._finish_intake_pass(dispositions, ctx)
+                ready_disposition = self._fire_ready_aggregation(owed_node_id, ctx)
+                if ready_disposition is not None:
+                    dispositions.append(ready_disposition)
 
         # ADR-030 §E.2 intake scan shape: only intake-pending rows
         # (barrier_adopted_epoch IS NULL).  The SQL predicate avoids
@@ -461,6 +487,8 @@ class BarrierIntakeCoordinator:
             aggregation_keys = {str(node_id) for node_id in self._aggregation_settings}
             collector_names = {str(name) for name in self._collector_node_ids}
             for row in pending_rows:
+                if shutdown_requested(ctx.shutdown_event):
+                    return self._finish_intake_pass(dispositions, ctx)
                 if row.barrier_key in aggregation_keys:
                     disposition = self._adopt_aggregation_row(row, ctx)
                 elif row.barrier_key in coalesce_keys:
@@ -483,15 +511,51 @@ class BarrierIntakeCoordinator:
                 if disposition is not None:
                     dispositions.append(disposition)
 
+        if shutdown_requested(ctx.shutdown_event):
+            return self._finish_intake_pass(dispositions, ctx)
         dispositions.extend(self._replay_group_losses(ctx))
+        if shutdown_requested(ctx.shutdown_event):
+            return self._finish_intake_pass(dispositions, ctx)
         dispositions.extend(self._flush_restored_collector_groups(ctx))
+        if shutdown_requested(ctx.shutdown_event):
+            return self._finish_intake_pass(dispositions, ctx)
         self._close_pending_empty_collector_groups(ctx)
+        return self._finish_intake_pass(dispositions, ctx)
+
+    def _finish_intake_pass(self, dispositions: Sequence[BarrierIntakeDisposition], ctx: PluginContext) -> BarrierIntakePassOutcome:
         # spec §6.3 (Task 8) — escalation runs AFTER durable-loss replay, in
         # the SAME intake step: a note staged into the ledger THIS pass is
         # picked up by the NEXT pass's replay above (one-pass-per-drain-cycle
         # latency, spec-accepted).
         self._stage_pending_escalations()
-        return BarrierIntakePassOutcome(dispositions=tuple(dispositions))
+        return BarrierIntakePassOutcome(dispositions=tuple(dispositions), cut=shutdown_requested(ctx.shutdown_event))
+
+    def count_owed_group_work(self) -> tuple[int, int]:
+        """``(unsettled group losses, pending empty groups)`` from durable state.
+
+        A loss is unsettled while no leader has adopted it, or while its
+        collector group has no verdict. A pending empty group is a
+        ``require_all`` collector group with no members and no verdict.
+        """
+        unsettled = len(self._scheduler.list_unadopted_group_losses(run_id=self._run_id))
+        pending_empty = 0
+        if self._collector_executor is not None:
+            if not isinstance(self._barrier_restore_reads, BarrierRestoreReadModel):
+                raise OrchestrationInvariantError("Collector owed-work accounting requires the barrier restore read model")
+            unsettled += len(
+                self._barrier_restore_reads.collector_groups_awaiting_verdict(
+                    run_id=self._run_id,
+                    closers=self._group_bindings.collector_closers(),
+                )
+            )
+            if self._require_all_collector_openers:
+                pending_empty = len(
+                    self._barrier_restore_reads.pending_empty_expansion_groups(
+                        run_id=self._run_id,
+                        opener_node_ids=tuple(self._require_all_collector_openers),
+                    )
+                )
+        return unsettled, pending_empty
 
     def _close_pending_empty_collector_groups(self, ctx: PluginContext) -> None:
         """Leader-close zero-member groups minted by followers or interrupted openers.
@@ -510,6 +574,8 @@ class BarrierIntakeCoordinator:
             opener_node_ids=tuple(self._require_all_collector_openers),
         )
         for group_id, opener_node_id in pending:
+            if shutdown_requested(ctx.shutdown_event):
+                return
             self._collector_executor.notify_empty_group(self._require_all_collector_openers[opener_node_id], group_id, ctx)
 
     def _adopt_aggregation_row(self, row: TokenWorkItem, ctx: PluginContext) -> BarrierIntakeDisposition | None:
@@ -542,13 +608,21 @@ class BarrierIntakeCoordinator:
             # this leader's own pass). MUST NOT re-feed memory (§C.4 row 6a).
             return None
         self._aggregation_executor.accept_adopted_row(node_id, token, accept_time=arrived_monotonic)
+        disposition = self._fire_ready_aggregation(node_id, ctx)
+        return disposition if disposition is not None else BarrierIntakeDisposition(kind=BarrierIntakeDispositionKind.HELD)
 
-        # Step 2: per-adoption trigger evaluation — the §E.2 home of the old
-        # in-claim count/condition flush decision (accept-then-check), so
-        # batch composition is byte-identical to the in-claim era.
+    def _fire_ready_aggregation(self, node_id: NodeID, ctx: PluginContext) -> BarrierIntakeDisposition | None:
+        """Run one admitted trigger; a fire stopped by shutdown stays owed."""
+        if shutdown_requested(ctx.shutdown_event):
+            self._aggregation_fire_owed.add(node_id)
+            return None
+
+        # Shared trigger evaluation for the owed pass and the post-adoption
+        # check (accept-then-check).
         should_flush, trigger_type = self._aggregation_executor.check_flush_status(node_id)
         if not should_flush:
-            return BarrierIntakeDisposition(kind=BarrierIntakeDispositionKind.HELD)
+            self._aggregation_fire_owed.discard(node_id)
+            return None
         transform = self._nav.resolve_plugin_for_node(node_id)
         # Nominal (negative) dispatch — elspeth-8783933d99: reject the closed
         # container's known non-transform shapes (structural None, GateSettings)
@@ -570,12 +644,21 @@ class BarrierIntakeCoordinator:
                 f"Aggregation node {node_id!r} fired a {trigger_type} trigger at intake but transform "
                 f"{transform.name!r} is not batch-aware. DAG/config inconsistency."
             )
+        if shutdown_requested(ctx.shutdown_event):
+            self._aggregation_fire_owed.add(node_id)
+            return None
         flush_results, flush_child_items = self._flush_batch(
             node_id,
             transform,
             ctx,
             trigger_type if trigger_type is not None else TriggerType.COUNT,
         )
+        # The flush refuses its own admission when a stop arrives first, so
+        # the trigger is observed again on the next pass in that case.
+        if shutdown_requested(ctx.shutdown_event):
+            self._aggregation_fire_owed.add(node_id)
+        else:
+            self._aggregation_fire_owed.discard(node_id)
         return BarrierIntakeDisposition(
             kind=BarrierIntakeDispositionKind.FLUSH_FIRED,
             results=tuple(flush_results),
@@ -888,7 +971,7 @@ class BarrierIntakeCoordinator:
         return self._dispose_collector_outcome(outcome, scope_row_id=row.row_id)
 
     def _flush_restored_collector_groups(self, ctx: PluginContext) -> list[BarrierIntakeDisposition]:
-        """META-31: the post-restore flush sweep, once per resume, after the restore.
+        """Close restored or cooperatively deferred complete collector rosters.
 
         ``CollectorExecutor.flush_restored_complete_groups(ctx)`` closes
         every group the restore parked with an already-complete roster —
@@ -918,8 +1001,9 @@ class BarrierIntakeCoordinator:
         groups DURABLY by the time they are returned, so each outcome is
         held in ``_undisposed_sweep_outcomes`` and dropped only after its
         own disposition succeeds; a raising disposition propagates with the
-        failed outcome and every later one still held, the sweep stays owed,
-        and the next intake pass resumes disposing from the held list
+        failed outcome and every later one still held. The held list keeps
+        the next intake eligible even for a fresh run whose restore-owed
+        flag is False. The next pass resumes disposing from that list
         without calling the executor again (it returned normally, so it
         holds nothing). The owed flag clears only once the list is empty.
         Clearing it on the executor call alone turned a lease loss inside
@@ -928,7 +1012,13 @@ class BarrierIntakeCoordinator:
         with no retry and no later resume able to see them (a closed group
         is not restored as pending).
         """
-        if not self._collector_restore_sweep_owed or self._collector_executor is None:
+        if self._collector_executor is None:
+            return []
+        if (
+            not self._collector_restore_sweep_owed
+            and not self._undisposed_sweep_outcomes
+            and not self._collector_executor.has_pending_group_closes()
+        ):
             return []
         if not self._undisposed_sweep_outcomes:
             self._undisposed_sweep_outcomes.extend(self._collector_executor.flush_restored_complete_groups(ctx))
@@ -940,7 +1030,8 @@ class BarrierIntakeCoordinator:
             del self._undisposed_sweep_outcomes[0]
             if disposition is not None:
                 dispositions.append(disposition)
-        self._collector_restore_sweep_owed = False
+        if not shutdown_requested(ctx.shutdown_event):
+            self._collector_restore_sweep_owed = False
         return dispositions
 
     def _unterminalized(self, tokens: Sequence[TokenInfo]) -> tuple[TokenInfo, ...]:
@@ -1137,28 +1228,10 @@ class BarrierIntakeCoordinator:
                 kind=BarrierIntakeDispositionKind.PENDING_SINK,
                 results=(replace(terminal_result, scheduler_pending_sink=True),),
             )
-        # A nested branch's release still carries an OUTER fork frame (this
-        # coalesce's own frame is popped) — resolve the continuation's
-        # barrier context FRESH from that branch identity, never reuse
-        # coalesce_name (the barrier it was just released from): see
-        # resolve_merged_branch_barrier's docstring (elspeth-0bd2cde19a / E1b).
-        continuation_collector_name: CollectorName | None = None
-        if self._merged_continuation_cursor is not None:
-            # The processor's cursor derivation covers the scope case too: a
-            # coalesce INSIDE a scope releases the scope's member, whose
-            # continuation must hold at the collector (the collector cursor
-            # replaces the coalesce cursor; see
-            # RowProcessor._merged_continuation_cursor).
-            continuation_coalesce_name, continuation_row_union_name, continuation_collector_name = self._merged_continuation_cursor(
-                outcome.merged_token, coalesce_name
-            )
-        else:
-            continuation_coalesce_name, continuation_row_union_name = resolve_merged_branch_barrier(
-                outcome.merged_token.branch_name,
-                completed_coalesce_name=coalesce_name,
-                branch_to_coalesce=self._branch_to_coalesce,
-                branch_to_row_union=self._branch_to_row_union,
-            )
+        # Every merge entry point uses the processor's nearest-barrier resolver.
+        continuation_coalesce_name, continuation_row_union_name, continuation_collector_name = self._merged_continuation_cursor(
+            outcome.merged_token, coalesce_name
+        )
         merged_item = self._work_items.create(
             token=outcome.merged_token,
             current_node_id=coalesce_node_id,
@@ -1239,13 +1312,21 @@ class BarrierIntakeCoordinator:
         losses = self._scheduler.list_unadopted_group_losses(run_id=self._run_id)
         if not losses:
             return dispositions
+        if ctx is not None and shutdown_requested(ctx.shutdown_event):
+            return dispositions
         coordination_token = self._require_coordination_token()
-        self._scheduler.adopt_group_losses(
-            loss_ids=[loss.loss_id for loss in losses],
-            coordination_token=coordination_token,
-        )
         collector_names = {str(name) for name in self._collector_node_ids}
         for loss in losses:
+            if ctx is not None and shutdown_requested(ctx.shutdown_event):
+                return dispositions
+            # Mark only the loss this iteration will notify. Once the mark
+            # commits, finish that notification even if shutdown arrived in
+            # the transaction; collector close defers its fresh plugin arm.
+            # Later losses remain eligible for ordinary intake replay.
+            self._scheduler.adopt_group_losses(
+                loss_ids=[loss.loss_id],
+                coordination_token=coordination_token,
+            )
             row_id = self._row_id_for_loss(loss)
             if loss.closer_name in collector_names:
                 if self._collector_executor is None:
@@ -1383,10 +1464,11 @@ class BarrierIntakeCoordinator:
     def note_group_failed(self, *, closer_name: str, group_id: str, reason: str) -> None:
         """Park a closer FAIL verdict for intake-time escalation (spec §6.3).
 
-        Idempotent in-memory park; re-derivable at takeover because replaying
-        the durable losses re-fires the closer's FAIL verdict, which re-parks
-        the note, and escalation staging is idempotent on the ledger's
-        natural key."""
+        Idempotent in-memory park. It is not re-derived at takeover: a loss
+        committed as already adopted is not replayed, so a verdict that no
+        intake pass has staged is lost with the process, and the resume then
+        refuses over the enclosing member that cannot settle. Escalation
+        staging is idempotent on the ledger's natural key."""
         self._failed_group_notes[(closer_name, group_id)] = reason
 
     def _note_coalesce_group_failed_from_token(self, *, closer_name: str, token: TokenInfo, reason: str) -> None:
@@ -1787,7 +1869,13 @@ class BarrierRecoveryCoordinator:
             # frame — the same two-authority check the live intake applies.
             is_collector_row = item.collector_name is not None and item.collector_name in collector_names
             if is_collector_row:
-                frame = item.lineage_path[-1] if item.lineage_path else None
+                if self._collector_executor is None:
+                    raise OrchestrationInvariantError(
+                        f"BLOCKED collector journal row for token {item.token_id!r} (run {self._run_id!r}) names collector "
+                        f"{item.collector_name!r} but no CollectorExecutor is configured."
+                    )
+                own = innermost_own_frame(item.lineage_path, is_release_group=self._collector_executor.is_release_group)
+                frame = None if own is None else own[1]
                 expected_key = (
                     collector_barrier_key(str(item.collector_name), frame.group_id)
                     if frame is not None and frame.kind is FrameKind.EXPAND
@@ -2681,6 +2769,15 @@ class BarrierRecoveryCoordinator:
             self._collector_executor.restore_from_journal(
                 items=collector_items,
                 state_ids=collector_state_ids,
+                attempt_offsets=attempt_offsets,
+                resume_checkpoint_id=restore.resume_checkpoint_id,
+            )
+        elif self._collector_executor is not None:
+            # No journal row names a collector group, but the loss ledger can:
+            # the executor rebuilds a group it alone knows.
+            self._collector_executor.restore_from_journal(
+                items=(),
+                state_ids={},
                 attempt_offsets=attempt_offsets,
                 resume_checkpoint_id=restore.resume_checkpoint_id,
             )

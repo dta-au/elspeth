@@ -1007,7 +1007,26 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
 # mark now sits in SinkEffectCoordinator._record_result_refused#1, so
 # _build_returned_record keeps only the unrecorded mark (as #1). Measured the
 # same way against a git archive of 3eccd59dc.
-_EXPECTED_CALL_COUNT = 277
+# Work admission (2026-11-30): 277 -> 278. Moved 1: the drain's
+# self._scheduler.claim_ready#1 left SchedulerDrainCoordinator.drain_claims
+# for the typed verb SchedulerDrainCoordinator._claim_ready. Arrived 1:
+# SchedulerDrainCoordinator._preserve_unstarted_claim ->
+# self._scheduler.mark_failed#1, the fenced disposition that returns a claim
+# nothing ran under (same verb and lease-owner arguments as the drain's
+# existing failure arm). Measured by listing the scanner's callers on this
+# tree and on a git archive of faf7b8bad; no other caller differs.
+# Source admission (2026-11-30): 277 -> 275. Arrived 1, departed 3, moved 0.
+# Departed: DataverseSource._load_rows -> ctx.record_validation_error#5 and #6
+# (the first-row and sparse field-cap handlers and the contract handler are now
+# one handler, #4, after the shared admission step) and
+# JSONSource._validate_and_yield -> ctx.record_validation_error#1 (the contract
+# handler now records through JSONSource._record_validation_failure, as the
+# other handlers in that method do). Arrived:
+# BlobRowsSource._validate_and_yield -> ctx.record_validation_error#2 (the
+# contract handler this source did not have). Measured with this file's own
+# scanner against a git archive of faf7b8bad, which reproduces 277.
+# Both together: 277 -> 276 (278 less the net two departures above).
+_EXPECTED_CALL_COUNT = 276
 # Release integration retains the ACA callers and the Dataverse lifecycle
 # wrapper: six validation writes move from load() to _load_rows().
 # AGG-ERROR-EDGE: 0b7a9382… -> d82c45a5…, the one caller added above.
@@ -1038,7 +1057,12 @@ _EXPECTED_CALL_COUNT = 277
 # _EXPECTED_CALL_COUNT.
 # Refusal clauses split: a63b9285… -> the value below, the arrival and
 # departure named at _EXPECTED_CALL_COUNT.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "b7256fe4af895408f407bf4d9328fb5602d1ed168dc17a3ec994a625cadf8bd7"
+# Work admission: b7256fe4… -> the value below, the move and the arrival
+# named at _EXPECTED_CALL_COUNT.
+# Source admission (2026-11-30): b7256fe4… -> the value below, the one arrival
+# and three departures named at _EXPECTED_CALL_COUNT.
+# Both together: the value below, measured on the tree that carries both.
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "5888154bf45a607ccc06518923758d4b7f6d37deb48526c4a9f3e81a63c875d2"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -10428,7 +10452,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/web/coordination/repository.py",
             "_SessionOperationAuthorityRepository",
-            "962faaad6deb4145db6ef45e4b1301cd4d446b5c6375a81ab06df9ff2ae0f5b2",
+            "dee6404027648b2123880e0fad4eda5db86ec6cfc73079f62ba2fb2e058e0c2c",
         ),
         (
             "src/elspeth/web/coordination/repository.py",

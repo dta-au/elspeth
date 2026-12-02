@@ -5562,44 +5562,6 @@ allow_hits:
   judge_transport: codex_cli
   ast_path: 'body[29]/body[4]/value/right'
   judge_metadata_signature: 'hmac-sha256:v2:ef72293cbfaa903ab301df64bcada4c44250d1d8fa03b810bfcf9397137954d4'
-- key: web/coordination/audit_access_log_authority.py:R5:_database_now:fp=177ef055377c7547
-  owner: john
-  reason: |-
-    PRESCRIBED FORM — audit_access_log_authority._database_now enforces the result contract of its own clock SQL. After optional ISO-text parsing, this negative datetime check raises RuntimeError for every other result rather than supplying a process timestamp or continuing with malformed time. RepositoryAuditAccessLogAuthority.record_audit_grade_view uses the returned value as the AuditAccessLogRecord timestamp and commits it only after proving the live owned session in the same transaction. The check is an offensive reification invariant, not recovery from a bad audit record. Its value comes from the local database call, not from an external-data parameter eligible for decorator suppression.
-  safety: |-
-    Suppression gated by cicd-judge; see judge_rationale below.
-  expires: '2026-12-07'
-  judge_verdict: ACCEPTED
-  judge_recorded_at: '2026-09-08T06:43:03.610687+00:00'
-  judge_model: gpt-5.6-sol
-  judge_policy_hash: 'sha256:f1b6f8bf56c4aca42b0a591ca75762788c727d9c7d023b4c036a774f86691ccb'
-  judge_confidence: 0.98
-  judge_rationale: |-
-    PRESCRIBED FORM — `_database_now` accepts the two visible dialect representations of the database clock, performs meaning-preserving ISO-text parsing, and then offensively raises `RuntimeError` if the result is still not a `datetime`. The flagged `isinstance` does not conceal, default, or continue past a contract violation; it makes an invalid database/driver result fail explicitly before the timestamp can be returned or recorded. This is not decorator-eligible because the checked value originates inside the function from `exec_driver_sql(...).scalar_one()`, rather than from an external-data parameter.
-  judge_signature_version: 2
-  scope_fingerprint: ec5216aa2950ddaf0789dc387fa8a0142ae5b9a686673780a8caa73d723e1a07
-  judge_transport: codex_cli
-  ast_path: 'body[11]/body[3]/test/operand'
-  judge_metadata_signature: 'hmac-sha256:v2:bd58c6c69ac657bbd18067f95ad193cd8f61539d769438077239f47afab4c9ce'
-- key: web/coordination/audit_access_log_authority.py:R5:_database_now:fp=3e714cd7c09de10e
-  owner: john
-  reason: |-
-    RULE MISFIRES — audit_access_log_authority._database_now dispatches the legitimate database-driver clock representations: PostgreSQL clock_timestamp returns datetime while SQLite CURRENT_TIMESTAMP returns ISO text. The str arm parses that same timestamp with datetime.fromisoformat; malformed text raises. The following datetime guard also raises on any unsupported result, and UTC normalization preserves the clock instant before record_audit_grade_view writes the audit-access record. No absent time is defaulted and no local process clock substitutes for database time. The subject is the locally fetched scalar rather than the Connection parameter.
-  safety: |-
-    Suppression gated by cicd-judge; see judge_rationale below.
-  expires: '2026-12-07'
-  judge_verdict: ACCEPTED
-  judge_recorded_at: '2026-09-08T06:43:05.917184+00:00'
-  judge_model: gpt-5.6-sol
-  judge_policy_hash: 'sha256:f1b6f8bf56c4aca42b0a591ca75762788c727d9c7d023b4c036a774f86691ccb'
-  judge_confidence: 0.98
-  judge_rationale: |-
-    RULE MISFIRES — the value is a database-driver-produced scalar whose runtime representation is not fixed across the explicitly supported PostgreSQL and SQLite dialects, so the `isinstance` check performs required boundary discrimination rather than defensively rechecking an ELSPETH-owned contract. The string branch meaningfully parses the database timestamp, malformed text propagates an exception, and the subsequent guard raises on every unsupported representation; no absence is defaulted or timestamp fabricated. The decorator alternative does not apply because the flagged subject is the locally fetched query result, not data rooted in the `conn` parameter.
-  judge_signature_version: 2
-  scope_fingerprint: ec5216aa2950ddaf0789dc387fa8a0142ae5b9a686673780a8caa73d723e1a07
-  judge_transport: codex_cli
-  ast_path: 'body[11]/body[2]/test'
-  judge_metadata_signature: 'hmac-sha256:v2:4fed729f267f1f2051fb664e08356d554d37c17e3b337dd56c43863a629fa6dc'
 - key: web/coordination/lifecycle.py:R4:SessionOperationLease:_close:fp=cb861f08e80fe1e8
   owner: john
   reason: |-
@@ -5851,52 +5813,6 @@ allow_hits:
   judge_transport: codex_cli
   ast_path: 'body[65]/body[7]/body[2]/test/operand'
   judge_metadata_signature: 'hmac-sha256:v2:84ed4dae81e93e8eb3d3f41fa64c56abd7b0a4648d8e84f807d7ceaae30c3900'
-- key: web/coordination/repository.py:R5:_SessionOperationAuthorityRepository:_database_now:fp=65f79742587fe49d
-  owner: john
-  reason: |-
-    PRESCRIBED FORM — _SessionOperationAuthorityRepository._database_now refuses any result that is still not datetime after its SQL clock text arm. It raises RuntimeError rather than falling back to process time or an old lease deadline. _lock_fence_and_read_database_time reads this clock after locking session/fence authority, and _exact_active_predicates compares stored expiry against it. Thus malformed clock output cannot admit a mutation or renewal. The nominal guard enforces database-result reification and is not redundant rechecking with recovery.
-  safety: |-
-    Suppression gated by cicd-judge; see judge_rationale below.
-  expires: '2026-12-07'
-  judge_verdict: ACCEPTED
-  judge_recorded_at: '2026-09-08T06:54:08.937050+00:00'
-  judge_model: gpt-5.6-sol
-  judge_policy_hash: 'sha256:f1b6f8bf56c4aca42b0a591ca75762788c727d9c7d023b4c036a774f86691ccb'
-  judge_confidence: 0.97
-  judge_rationale: |-
-    PRESCRIBED FORM — the SQL driver’s scalar clock result is external-system data whose runtime representation is not guaranteed uniformly across the PostgreSQL and SQLite branches. The code performs a meaning-preserving conversion of the documented text representation, then offensively raises RuntimeError for every remaining non-datetime value; it neither fabricates a time nor silently recovers. The visible control flow establishes that malformed output cannot reach `_ensure_utc` or be returned as a trusted database time, so the R5 concern is handled in the policy-prescribed form.
-  judge_signature_version: 2
-  scope_fingerprint: 6212c0f8569f2f9c9d60558a705545ded9896b6030004f5eb238d58af2a6ce95
-  judge_transport: codex_cli
-  ast_path: 'body[71]/body[8]/body[3]/test/operand'
-  judge_metadata_signature: 'hmac-sha256:v2:f8fb9a662f429f316152a9d09d78835551367daa2beb1430e608266a32aa93f0'
-  judge_excerpt_redactions:
-    - pattern: dotenv_secret_assignment
-      byte_count: 61
-      redacted_hash: c4ad0002fb665e28
-- key: web/coordination/repository.py:R5:_SessionOperationAuthorityRepository:_database_now:fp=67224b579ff8a4e8
-  owner: john
-  reason: |-
-    RULE MISFIRES — _SessionOperationAuthorityRepository._database_now selects PostgreSQL clock_timestamp or SQLite CURRENT_TIMESTAMP by the configured dialect. The driver result may be datetime or ISO timestamp text; isinstance(value, str) selects the latter for datetime.fromisoformat. Invalid text raises, unsupported result types raise at the following guard, and _ensure_utc normalizes the admitted datetime for fence comparisons. This meaning-preserving driver representation conversion never fabricates the current time and does not read a client-supplied timestamp. The subject originates at local exec_driver_sql, not the Connection parameter.
-  safety: |-
-    Suppression gated by cicd-judge; see judge_rationale below.
-  expires: '2026-12-07'
-  judge_verdict: ACCEPTED
-  judge_recorded_at: '2026-09-08T06:53:55.451056+00:00'
-  judge_model: gpt-5.6-sol
-  judge_policy_hash: 'sha256:f1b6f8bf56c4aca42b0a591ca75762788c727d9c7d023b4c036a774f86691ccb'
-  judge_confidence: 0.98
-  judge_rationale: |-
-    RULE MISFIRES — the checked value is an unpromoted database-driver result whose representation varies by configured dialect, so the `isinstance(value, str)` branch is legitimate boundary discrimination rather than a defensive re-check of an ELSPETH-owned fixed contract. The conversion from ISO timestamp text to `datetime` is meaning-preserving, malformed text raises, the following guard raises for every unsupported shape, and `_ensure_utc` receives only an admitted `datetime`; no value is silently suppressed or fabricated. The decorator alternative does not apply because the subject originates from `exec_driver_sql(...).scalar_one()`, not from an external-data function parameter.
-  judge_signature_version: 2
-  scope_fingerprint: 6212c0f8569f2f9c9d60558a705545ded9896b6030004f5eb238d58af2a6ce95
-  judge_transport: codex_cli
-  ast_path: 'body[71]/body[8]/body[2]/test'
-  judge_metadata_signature: 'hmac-sha256:v2:002b4dddafe1d5546beaa667ec89ca0deaee3015f0c4f01af569e4ddfd815c52'
-  judge_excerpt_redactions:
-    - pattern: dotenv_secret_assignment
-      byte_count: 61
-      redacted_hash: c4ad0002fb665e28
 - key: web/coordination/repository.py:R5:_ensure_utc:fp=147ed8277bb9692b
   owner: john
   reason: |-
@@ -5916,44 +5832,6 @@ allow_hits:
   judge_transport: codex_cli
   ast_path: 'body[54]/body[1]/test/operand'
   judge_metadata_signature: 'hmac-sha256:v2:bde1323ebda7501969bbb8cf97aec12b2dcf32e6e3f6a26fa98d563dceedb7c7'
-- key: web/coordination/run_recovery_authority.py:R5:_database_now:fp=1be768e38df3c3c6
-  owner: john
-  reason: |-
-    PRESCRIBED FORM — run_recovery_authority._database_now raises RuntimeError if the database clock result is not datetime after its ISO-text branch. _cancel_candidate uses the admitted clock under locked_session_transaction to test session and instance expiry via _session_allows_recovery, compute age cutoffs and record finished_at. A malformed result never becomes a guessed cancellation time or an admission to recovery. This negative nominal check is an offensive database-result invariant, and its subject is the locally fetched scalar rather than parameter-rooted Tier-3 input.
-  safety: |-
-    Suppression gated by cicd-judge; see judge_rationale below.
-  expires: '2026-12-07'
-  judge_verdict: ACCEPTED
-  judge_recorded_at: '2026-09-08T06:57:12.206176+00:00'
-  judge_model: gpt-5.6-sol
-  judge_policy_hash: 'sha256:f1b6f8bf56c4aca42b0a591ca75762788c727d9c7d023b4c036a774f86691ccb'
-  judge_confidence: 0.98
-  judge_rationale: |-
-    PRESCRIBED FORM — The visible code performs R5 shape discrimination on a database-produced clock scalar, meaning-preservingly parses the documented ISO-text variant, and raises a meaningful RuntimeError for every remaining non-datetime result before returning it. No malformed value is swallowed, defaulted, fabricated, or admitted into recovery calculations, so the code is an offensive invariant check at the database boundary. The checked value is fetched locally through the typed connection rather than supplied as an external-data parameter, so the @trust_boundary decorator contract does not apply.
-  judge_signature_version: 2
-  scope_fingerprint: 0b08db7cd506acb7491c9ee23f5acfe3b80e773fd133426a6f58befd397cdc6b
-  judge_transport: codex_cli
-  ast_path: 'body[13]/body[3]/test/operand'
-  judge_metadata_signature: 'hmac-sha256:v2:191d06b54c219e39b9ebcc47212802565ccf5ffe4bc28eeee736e43d2ba004aa'
-- key: web/coordination/run_recovery_authority.py:R5:_database_now:fp=eb698c82a6faa18e
-  owner: john
-  reason: |-
-    RULE MISFIRES — run_recovery_authority._database_now discriminates SQLite CURRENT_TIMESTAMP text from PostgreSQL clock_timestamp datetime, both legitimate driver outputs for the chosen SQL. datetime.fromisoformat converts only the text arm and raises on malformed text; the following guard rejects every remaining non-datetime. _ensure_utc supplies the documented UTC interpretation for naive SQLite timestamps without changing the measured database instant. _cancel_candidate then uses this exact clock for recovery decisions and cancellation evidence; no process-clock fallback or fabricated absent value is introduced.
-  safety: |-
-    Suppression gated by cicd-judge; see judge_rationale below.
-  expires: '2026-12-07'
-  judge_verdict: ACCEPTED
-  judge_recorded_at: '2026-09-08T06:56:44.719525+00:00'
-  judge_model: gpt-5.6-sol
-  judge_policy_hash: 'sha256:f1b6f8bf56c4aca42b0a591ca75762788c727d9c7d023b4c036a774f86691ccb'
-  judge_confidence: 0.98
-  judge_rationale: |-
-    RULE MISFIRES — the value is an externally authored database-driver result whose runtime shape is not guaranteed by an ELSPETH first-party contract at this point. The visible dialect branches support legitimate SQLite text and PostgreSQL datetime representations; the text arm is meaning-preservingly parsed, malformed text raises, and the subsequent guard raises on every remaining non-datetime rather than suppressing or fabricating data. This is the Tier-3-to-Tier-2 validation boundary for the database clock, and the finding is not rooted in an external-data parameter eligible for the function-level decorator contract.
-  judge_signature_version: 2
-  scope_fingerprint: 0b08db7cd506acb7491c9ee23f5acfe3b80e773fd133426a6f58befd397cdc6b
-  judge_transport: codex_cli
-  ast_path: 'body[13]/body[2]/test'
-  judge_metadata_signature: 'hmac-sha256:v2:8cfdf2a3474edd234fe52c120ae54cc97a21dbe234926fb9b588bd0c3cd9e02d'
 - key: web/execution/routes.py:R4:_close_execute_lease_before_transfer:fp=4a494fe45532cfe9
   owner: john
   reason: |-

@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 from elspeth.contracts.enums import TriggerType
 from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.types import NodeID
+from elspeth.engine.admission import shutdown_requested
 from elspeth.engine.orchestrator.outcomes import accumulate_row_outcomes
 from elspeth.engine.orchestrator.ports import AggregationProcessorPort
 from elspeth.engine.orchestrator.run_state import AggNodeEntry, PendingTokenMap
@@ -137,6 +138,8 @@ def check_aggregation_timeouts(
     counters = ExecutionCounters()
 
     for agg_node_id_str, agg_settings in config.aggregation_settings.items():
+        if shutdown_requested(ctx.shutdown_event):
+            break
         agg_node_id = NodeID(agg_node_id_str)
 
         # Use public facade method to check timeout (no private member access)
@@ -227,6 +230,8 @@ def flush_remaining_aggregation_buffers(
     counters = ExecutionCounters()
 
     for agg_node_id_str, agg_settings in config.aggregation_settings.items():
+        if shutdown_requested(ctx.shutdown_event):
+            break
         agg_node_id = NodeID(agg_node_id_str)
 
         # Use public facade (not private member)

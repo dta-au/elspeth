@@ -22,6 +22,7 @@ the engine while a frame is counted.
 
 from __future__ import annotations
 
+import re
 import threading
 import types
 from collections.abc import AsyncIterator, Iterator
@@ -123,7 +124,7 @@ def _is_transaction_control(sql: str) -> bool:
 
 def _is_clock_sample(sql: str) -> bool:
     upper = sql.upper()
-    return "CLOCK_TIMESTAMP()" in upper or "CURRENT_TIMESTAMP" in upper
+    return "CLOCK_TIMESTAMP()" in upper or "CURRENT_TIMESTAMP" in upper or ("STRFTIME(" in upper and "'NOW'" in upper)
 
 
 @contextmanager
@@ -390,12 +391,13 @@ def test_one_statement_clock_matches_database_now_on_the_same_connection(sqlite_
         raw = conn.execute(select(database_now_column(conn.dialect.name))).scalar_one()
         combined = database_now_value(raw)
         separate = database_now(conn)
-        driver = conn.exec_driver_sql("SELECT CURRENT_TIMESTAMP").scalar_one()
+        driver = conn.exec_driver_sql("SELECT strftime('%Y-%m-%d %H:%M:%f', 'now')").scalar_one()
     assert type(raw) is type(driver) is str
     assert type(combined) is type(separate) is datetime
     assert combined.tzinfo is UTC and separate.tzinfo is UTC
-    assert combined.microsecond == separate.microsecond == 0
-    assert abs((separate - combined).total_seconds()) <= 1
+    fraction = r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3}"
+    assert re.fullmatch(fraction, raw) and re.fullmatch(fraction, driver), (raw, driver)
+    assert abs((separate - combined).total_seconds()) < 1
     with pytest.raises(NotImplementedError):
         database_now_column("mysql")
 

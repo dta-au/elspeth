@@ -9,7 +9,7 @@ reopens the mutable input path or reruns source validation.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -19,6 +19,7 @@ from elspeth.contracts.results import SourceRow
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.core.canonical import stable_hash
 from elspeth.core.checkpoint.serialization import checkpoint_dumps, checkpoint_loads
+from elspeth.engine.admission import WorkAdmissionRefused, admit_work, advance_source
 
 _SNAPSHOT_VERSION = 1
 SOURCE_SNAPSHOT_MAX_BYTES = 64 * 1024 * 1024
@@ -69,14 +70,32 @@ def load_committed_source_snapshot(
     return decode_source_snapshot(content, source_name=source_name)
 
 
-def capture_source_snapshot_rows(rows: Iterable[SourceRow], ctx: PluginContext) -> Iterator[SourceRow]:
+def capture_source_snapshot_rows(
+    rows: Iterable[SourceRow], ctx: PluginContext, *, check_advance: Callable[[], None] | None = None
+) -> Iterator[SourceRow]:
     """Bind each quarantined emission to its already recorded validation error.
 
     Consume provenance before requesting the next emission, while the source's
     context still owns the pending error. Equal payloads remain separate
     emissions with separate IDs; resume never reconstructs identity from data.
+    ``check_advance`` may refuse an advance or exhausted capture by raising;
+    its exception propagates rather than presenting a truncated stream as EOF.
     """
-    for source_row in rows:
+    source_iterator = iter(rows)
+    while True:
+        if check_advance is not None:
+            check_advance()
+        permit = admit_work(ctx.shutdown_event)
+        if permit is None:
+            raise WorkAdmissionRefused("shutdown requested during source snapshot capture")
+        try:
+            source_row = advance_source(permit, source_iterator)
+        except StopIteration:
+            if check_advance is not None:
+                check_advance()
+            if admit_work(ctx.shutdown_event) is None:
+                raise WorkAdmissionRefused("shutdown requested at source snapshot exhaustion") from None
+            return
         if type(source_row) is not SourceRow:
             raise TypeError("source snapshot requires SourceRow values")
         if source_row.is_quarantined:

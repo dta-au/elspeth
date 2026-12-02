@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from elspeth.contracts.plugin_context import PluginContext
     from elspeth.contracts.scheduler import GroupLossSpec
     from elspeth.contracts.types import CoalesceName, NodeID
+    from elspeth.engine.admission import OwedWork, WorkPrevented
     from elspeth.engine.executors.collector import CollectorExecutor
     from elspeth.engine.row_union_executor import RowUnionExecutor
     from elspeth.engine.work_items import WorkItem
@@ -141,6 +142,17 @@ class SchedulerJournalPort(SchedulerDrainPort, SchedulerQuiescencePort, Protocol
     """Processor surface for scheduler journal drains and quiescence checks."""
 
 
+class WorkPreventedSource(Protocol):
+    """Access to the run's record of work a cooperative stop kept from running."""
+
+    @property
+    def work_prevented(self) -> WorkPrevented: ...
+
+
+class LateWorkDrainPort(SchedulerDrainPort, WorkPreventedSource, Protocol):
+    """Surface needed to drain work that arrived after the final source flush."""
+
+
 class BarrierIntakePort(RunIdentityPort, Protocol):
     """Processor surface for journal-first barrier intake and quiescence."""
 
@@ -154,6 +166,10 @@ class BarrierIntakePort(RunIdentityPort, Protocol):
 
     def count_unquiesced_scheduler_work(self) -> int:
         """Count scheduler work that could still deposit barrier arrivals."""
+        ...
+
+    def owed_barrier_work(self) -> OwedWork:
+        """Count everything the run still owes, from durable state."""
         ...
 
     def summarize_unquiesced_scheduler_work(self) -> tuple[str, ...]:
@@ -185,6 +201,7 @@ class CoalesceCompletionPort(Protocol):
         coalesce_name: CoalesceName,
         consumed_tokens: tuple[TokenInfo, ...],
         merged_token: TokenInfo,
+        join_group_id: str,
         coalesce_node_id: NodeID,
         ctx: PluginContext,
     ) -> list[RowResult]:
@@ -268,6 +285,7 @@ class CollectorExecutorSource(Protocol):
 
 class EndOfInputBarrierProcessorPort(
     AggregationProcessorPort,
+    WorkPreventedSource,
     BarrierIntakePort,
     CoalesceCompletionPort,
     RowUnionExecutorSource,
@@ -289,6 +307,7 @@ class RowProcessorHandle(
     SinkTerminalizationPort,
     BarrierScalarsSource,
     SinkStepResolver,
+    WorkPreventedSource,
     Protocol,
 ):
     """Composed full processor contract stored in run/loop contexts."""

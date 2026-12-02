@@ -711,7 +711,7 @@ wheels = [
 
 [[package]]
 name = "elspeth"
-version = "0.8.19"
+version = "0.8.20"
 source = { editable = "." }
 dependencies = [
     { name = "beautifulsoup4" },
@@ -794,7 +794,6 @@ all = [
     { name = "sqlcipher3" },
     { name = "starlette" },
     { name = "testcontainers" },
-    { name = "tiktoken" },
     { name = "types-jsonschema" },
     { name = "types-networkx" },
     { name = "types-pyyaml" },
@@ -851,7 +850,6 @@ llm = [
     { name = "litellm" },
     { name = "multidict" },
     { name = "openai" },
-    { name = "tiktoken" },
 ]
 mcp = [
     { name = "mcp" },
@@ -888,7 +886,6 @@ webui = [
     { name = "pyjwt", extra = ["crypto"] },
     { name = "python-multipart" },
     { name = "starlette" },
-    { name = "tiktoken" },
     { name = "uvicorn", extra = ["standard"] },
     { name = "websockets" },
 ]
@@ -1034,9 +1031,6 @@ requires-dist = [
     { name = "testcontainers", extras = ["postgres"], marker = "extra == 'all'", specifier = ">=4.0,<5" },
     { name = "testcontainers", extras = ["postgres"], marker = "extra == 'dev'", specifier = ">=4.0,<5" },
     { name = "textual", specifier = ">=7.5,<8" },
-    { name = "tiktoken", marker = "extra == 'all'", specifier = ">=0.12,<1" },
-    { name = "tiktoken", marker = "extra == 'llm'", specifier = ">=0.12,<1" },
-    { name = "tiktoken", marker = "extra == 'webui'", specifier = ">=0.12,<1" },
     { name = "typer", specifier = ">=0.25,<1" },
     { name = "types-jsonschema", marker = "extra == 'all'", specifier = ">=4.26,<5" },
     { name = "types-jsonschema", marker = "extra == 'dev'", specifier = ">=4.26,<5" },

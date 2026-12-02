@@ -73,6 +73,16 @@ LABEL org.opencontainers.image.revision="${GATEWAY_REVISION}" \
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PATH="/venv/bin:$PATH"
 
+# Temporary. The pinned base carries HIGH advisories in two system package
+# groups: OpenSSL 3.5.9-r0 (CVE-2026-124709, fixed in 3.5.9-r2) and BusyBox
+# 1.37.0-r31 (CVE-2026-140044, fixed in 1.37.0-r32). On 2026-12-02 the
+# `3.14-alpine` tag still shipped both, so there was no patched base to move
+# to. This upgrades those packages and nothing else. Delete it when the base
+# image is re-pinned to a digest that carries the fixes.
+RUN apk add --no-cache --upgrade \
+    "libcrypto3>=3.5.9-r2" "libssl3>=3.5.9-r2" \
+    "busybox>=1.37.0-r32" "busybox-binsh>=1.37.0-r32" "ssl_client>=1.37.0-r32"
+
 COPY --from=builder /venv /venv
 
 # The runtime runs only /venv. The base image's system pip is never used, and

@@ -234,6 +234,18 @@ the server store; a user-scoped profile resolves only through that principal's
 store. Web-authored pipeline state stores the opaque profile alias, not the
 provider, model, endpoint, or credential binding.
 
+An operator may set `pool_size` to an integer of at least 1 in an `llm_profiles`
+entry. It bounds concurrent provider calls within each profile-bound LLM
+transform; omitting it leaves the transform's sequential default. The profile
+setting does not apply to LLM sources or transforms with
+`query_input_mode: ordered`, which always run sequentially. In batch YAML, a
+pooled profile requires a literal `query_input_mode` of `upstream` or `ordered`
+when that option is present; an environment placeholder is refused before
+expansion. Authors and the Composer cannot set `pool_size` on a profile-bound
+LLM transform. On the web, a profile-bound multi-query transform with a pool
+above 1 keeps the runtime capacity-retry budget of one hour; the web adds
+the 30-second bound only to sequential multi-query transforms.
+
 For profiled LLM sources and transforms, `temperature` belongs to the
 operator's LLM profile. An omitted profile setting adds no temperature option;
 an explicit number from `0.0` to `2.0` is forwarded, and explicit `null` omits

@@ -39,7 +39,7 @@ from elspeth.web.composer import yaml_generator
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.coordination.contracts import RecoveryRequiredReason, SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
-from elspeth.web.execution.envelope import EnvelopeRecoveryReason, _EnvelopePayload
+from elspeth.web.execution.envelope import _EnvelopePayload
 from elspeth.web.execution.progress import ProgressBroadcaster
 from elspeth.web.execution.protocol import FrozenRunSettings
 from elspeth.web.execution.recovery import RunRecoveryCoordinator
@@ -324,29 +324,88 @@ def _recover_unavailable_retained_source(session_url, landscape_url, data_dir, r
             sessions = _service(engine, f"fresh-refusal-{uuid4()}")
             execution, blobs = _execution(sessions, engine, session_url, landscape_url, data_dir, execution_fixture=execution_fixture)
             coordinator = RunRecoveryCoordinator(sessions, execution, blobs, landscape_url=landscape_url, create_tables=False)
-            refusals = []
-            record_refusal = execution._record_recovery_refusal
-
-            async def observe_refusal(refused_run_id, lease, error):
-                refusals.append((refused_run_id, error.reason))
-                await record_refusal(refused_run_id, lease, error)
-
             try:
-                with (
-                    patch.object(execution, "_record_recovery_refusal", new=observe_refusal),
-                    patch.object(
-                        execution._executor, "submit", side_effect=AssertionError("Unavailable source must not dispatch")
-                    ) as submit,
-                ):
+                with patch.object(
+                    execution._executor, "submit", side_effect=AssertionError("Unavailable source must not dispatch")
+                ) as submit:
                     await coordinator.recover()
-                    assert refusals == [(UUID(run_id), EnvelopeRecoveryReason.SOURCE_UNAVAILABLE)]
                     submit.assert_not_called()
+                # The stored row identifies the refusal. With no worker dispatched,
+                # INCOMPLETE_SOURCE on a still-pending run is written only by
+                # recovery's envelope refusal for an unavailable retained source:
+                # the worker's own incomplete-source refusals need a dispatch, and
+                # the mid-read settlement ends the run instead of leaving it pending.
                 run = await sessions.get_run(UUID(run_id))
                 assert run.status == "pending"
                 assert run.saga_state == "recovery_required"
                 assert run.recovery_required_reason is RecoveryRequiredReason.INCOMPLETE_SOURCE
                 assert not execution.get_live_run_ids()
                 connection.send((str(run.id), run.saga_state, run.recovery_required_reason.value))
+            finally:
+                await execution_fixture.shutdown_service(execution)
+                engine.dispose()
+        except BaseException as original:
+            primary = original
+            raise
+        finally:
+            try:
+                await execution_fixture.close()
+            except BaseException as cleanup:
+                if primary is not None and cleanup is not primary:
+                    raise BaseExceptionGroup("Child execution and owned cleanup failed", [primary, cleanup]) from None
+                raise
+
+    asyncio.run(recover())
+
+
+def _recover_with_a_cancel_after_the_refusal_decision(session_url, landscape_url, data_dir, run_id, connection):
+    """Recovery refuses the unavailable source while a user cancel lands between its decision and its write.
+
+    The decision and the cancel are the real ones: the wrapper awaits the real
+    decision, then commits the user's cancel through the real cancel route
+    before handing the decision back. Nothing is injected.
+    """
+
+    async def recover():
+        execution_fixture = ExecutionTestCustody(asyncio.get_running_loop(), Path(data_dir))
+        primary: BaseException | None = None
+        try:
+            engine = create_session_engine(session_url)
+            sessions = _service(engine, f"fresh-refusal-cancel-{uuid4()}")
+            execution, blobs = _execution(sessions, engine, session_url, landscape_url, data_dir, execution_fixture=execution_fixture)
+            coordinator = RunRecoveryCoordinator(sessions, execution, blobs, landscape_url=landscape_url, create_tables=False)
+            decide = execution._settle_worker_recovery_refusal
+            decisions = []
+
+            async def decide_then_cancel(refused_run_id, lease, cause):
+                decided = await decide(refused_run_id, lease, cause)
+                decisions.append(decided.name)
+                if len(decisions) == 1:
+                    await execution.cancel(refused_run_id, user=UserIdentity(user_id="alice", username="Alice"))
+                return decided
+
+            try:
+                with (
+                    patch.object(execution, "_settle_worker_recovery_refusal", new=decide_then_cancel),
+                    patch.object(
+                        execution._executor, "submit", side_effect=AssertionError("Unavailable source must not dispatch")
+                    ) as submit,
+                ):
+                    await coordinator.recover()
+                    submit.assert_not_called()
+                    await coordinator.recover()
+                run = await sessions.get_run(UUID(run_id))
+                assert not execution.get_live_run_ids()
+                connection.send(
+                    (
+                        str(run.id),
+                        run.status,
+                        run.saga_state,
+                        run.cancellation_source,
+                        run.cancel_requested_at is not None,
+                        tuple(decisions),
+                    )
+                )
             finally:
                 await execution_fixture.shutdown_service(execution)
                 engine.dispose()
@@ -505,6 +564,49 @@ def test_fresh_process_refuses_unavailable_retained_source(request, tmp_path, da
         with LandscapeDB.from_url(landscape_url, create_tables=False) as landscape, landscape.engine.connect() as conn:
             assert conn.execute(select(func.count()).select_from(landscape_runs_table)).scalar_one() == 0
             assert conn.execute(select(func.count()).select_from(run_start_admissions_table)).scalar_one() == 0
+    finally:
+        engine.dispose()
+
+
+def test_a_user_cancel_after_the_refusal_decision_still_ends_the_run_cancelled(request, tmp_path):
+    """A cancel that lands between recovery's refusal decision and its recovery-required write wins.
+
+    The owner died with its start permit issued, so a user cancel keeps the
+    run pending with its cancel recorded. The recovery-required write must
+    not overwrite that cancel: recovery takes its decision once more, sees the
+    cancel and ends the run cancelled by the user, freeing the session.
+    """
+    session_url, landscape_url = request.getfixturevalue("recovery_databases")
+    run_id, session_id, owner, _source_path, output_path = _process(
+        _die_during_web_dispatch, session_url, landscape_url, str(tmp_path), "permit", expected_exit=75
+    )
+    _assert_actual_dispatch_crash_phase(tmp_path, run_id, session_id, owner, "permit")
+    engine = create_session_engine(session_url)
+    try:
+        with engine.connect() as conn:
+            envelope = conn.execute(
+                select(run_execution_inputs_table.c.envelope).where(run_execution_inputs_table.c.run_id == run_id)
+            ).scalar_one()
+            permit = conn.execute(select(run_start_permits_table).where(run_start_permits_table.c.run_id == run_id)).one()
+        assert permit.start_state == "start_permitted"
+        (retained,) = _EnvelopePayload.model_validate(envelope).retained_inputs
+        Path(retained.retained_path).unlink()
+        _expire_dead_owner(session_url, session_id, owner)
+        reported = _process(
+            _recover_with_a_cancel_after_the_refusal_decision, session_url, landscape_url, str(tmp_path), run_id, expected_exit=0
+        )
+        print({"reported": reported})
+        reported_run_id, status, saga_state, cancellation_source, cancel_recorded, decisions = reported
+        assert reported_run_id == run_id
+        assert cancel_recorded
+        assert (status, saga_state, cancellation_source) == ("cancelled", "terminal", "user"), reported
+        # The decision is retaken exactly once: the retake sees the cancel.
+        assert decisions == ("DECLINED", "SETTLED"), decisions
+        assert not Path(output_path).exists()
+        with engine.connect() as conn:
+            events = conn.execute(select(run_events_table.c.event_type).where(run_events_table.c.run_id == run_id)).scalars().all()
+        assert events.count("cancelled") == 1
+        assert not {"failed", "completed"}.intersection(events)
     finally:
         engine.dispose()
 

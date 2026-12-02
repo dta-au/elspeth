@@ -447,6 +447,12 @@ async def test_recovery_acquisition_propagates_missing_fence_integrity_failure(
         # order), through the first refusal handler; mid-read never restores.
         "governance-on-drift",
         "mid-read",
+        # The pass observed no Landscape run; by the time recover_run refuses,
+        # the run's Landscape record has ended. The refusal decision then
+        # leaves it to the next pass and writes nothing (envelope site, and the
+        # archived-session site with governance on).
+        "admitted-ended-meanwhile",
+        "archived-ended-meanwhile",
     ],
 )
 async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, tmp_path, execution_fixture: ExecutionTestCustody, route):
@@ -461,18 +467,24 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
     admission.
     """
     import asyncio
+    from datetime import UTC, datetime
     from types import SimpleNamespace
     from unittest.mock import AsyncMock, Mock
     from uuid import uuid4
 
     from elspeth.web.blobs.service import BlobServiceImpl
-    from elspeth.web.coordination.contracts import StartPermitState
+    from elspeth.web.coordination.contracts import RecoveryRequiredReason, StartPermitState
     from elspeth.web.coordination.lifecycle import SessionOperationLease
     from elspeth.web.execution import recovery as recovery_module
     from elspeth.web.execution.envelope import EnvelopeRecoveryReason, ExecutionEnvelopeRefused, RunExecutionInput
     from elspeth.web.execution.recovery import RunRecoveryCoordinator
     from elspeth.web.execution.settlement import BUILD_CHANGED_IMPLEMENTATION, MID_READ
-    from elspeth.web.sessions.protocol import RunStartPermitRecord, SessionOperationAuthority
+    from elspeth.web.sessions.protocol import (
+        RunStartPermitRecord,
+        SessionOperationAuthority,
+        SessionOperationMutationTransaction,
+        SessionOperationRunMutations,
+    )
     from tests.unit.web.execution.test_session_operation_lease import _execution_service
 
     session_id = uuid4()
@@ -525,20 +537,22 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
         order.append("restore")
         if route == "restore-error":
             raise OSError("package file unreadable")
-        if route == "admitted-no-settlement":
+        if route in {"admitted-no-settlement", "admitted-ended-meanwhile"}:
             # Selects no settlement, so the callback returns False.
             raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SOURCE_UNAVAILABLE)
         raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED)
 
-    if route == "governance-on-drift":
+    if route in {"governance-on-drift", "archived-ended-meanwhile"}:
         monkeypatch.setattr(execution._settings, "workflow_governance", "on")
     execution_sessions.assess_run_start_admission.side_effect = assess
-    execution_sessions.get_session.return_value = SimpleNamespace(archived_at=None, user_id="owner", auth_provider_type="local")
+    execution_sessions.get_session.return_value = SimpleNamespace(
+        archived_at=datetime.now(UTC) if route == "archived-ended-meanwhile" else None, user_id="owner", auth_provider_type="local"
+    )
+    # The refusal decision reads the same run record recovery selected.
+    execution_sessions.get_run.return_value = run
     monkeypatch.setattr(execution, "_restore_admitted_run", AsyncMock(spec=execution._restore_admitted_run, side_effect=restore))
     admission_refusal = AsyncMock(spec=execution._settle_admission_refusal)
     monkeypatch.setattr(execution, "_settle_admission_refusal", admission_refusal)
-    recovery_required = AsyncMock(spec=execution._record_recovery_refusal)
-    monkeypatch.setattr(execution, "_record_recovery_refusal", recovery_required)
     original_acquire = SessionOperationLease.acquire
     acquired = []
 
@@ -554,7 +568,14 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
         if route == "mid-read"
         else RecoveryObservation(None, False, None)
     )
-    monkeypatch.setattr(recovery_module, "observe_run", Mock(spec=recovery_module.observe_run, return_value=observation))
+    if route in {"admitted-ended-meanwhile", "archived-ended-meanwhile"}:
+        # The pass's own observation, then the refusal decision's later one.
+        observations = iter([observation, RecoveryObservation(RunStatus.COMPLETED, False, None)])
+        monkeypatch.setattr(
+            recovery_module, "observe_run", Mock(spec=recovery_module.observe_run, side_effect=lambda *a, **k: next(observations))
+        )
+    else:
+        monkeypatch.setattr(recovery_module, "observe_run", Mock(spec=recovery_module.observe_run, return_value=observation))
     coordinator = RunRecoveryCoordinator(
         sessions, execution, BlobServiceImpl(engine, tmp_path), landscape_url="sqlite://", create_tables=False
     )
@@ -580,12 +601,23 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
             admission_refusal.assert_awaited_once_with(run.id, lease)
         else:
             admission_refusal.assert_not_awaited()
+        writes = execution_sessions.session_operation_authority.mutate.call_args_list
         if route == "admitted-no-settlement":
-            recovery_required.assert_awaited_once()
-            recorded_run_id, recorded_lease, recorded = recovery_required.await_args.args
-            assert (recorded_run_id, recorded_lease, recorded.reason) == (run.id, lease, EnvelopeRecoveryReason.SOURCE_UNAVAILABLE)
+            # No Landscape record, so the refusal decision declines and the
+            # refusal is recorded as recovery-required under the caller's lease,
+            # by the write that yields to a user cancel.
+            assert len(writes) == 1
+            context, write = writes[0].args
+            assert context == lease.context
+            tx = Mock(spec=SessionOperationMutationTransaction)
+            tx.runs = Mock(spec=SessionOperationRunMutations)
+            write(tx)
+            tx.runs.mark_recovery_required_unless_cancelled.assert_called_once_with(
+                run_id=run.id, reason=RecoveryRequiredReason.INCOMPLETE_SOURCE
+            )
+            tx.runs.mark_recovery_required.assert_not_called()
         else:
-            recovery_required.assert_not_awaited()
+            assert writes == []
         if route in {"admitted-drift", "governance-on-drift"}:
             settle.assert_awaited_once()
             assert settle.await_args.args[3] is BUILD_CHANGED_IMPLEMENTATION
@@ -601,6 +633,8 @@ async def test_recovery_restores_an_envelope_only_after_admission(monkeypatch, t
             "restore-error": ["admission", "restore"],
             "governance-on-drift": ["restore"],
             "mid-read": [],
+            "admitted-ended-meanwhile": ["admission", "restore"],
+            "archived-ended-meanwhile": [],
         }
         assert order == expected_order[route]
     finally:

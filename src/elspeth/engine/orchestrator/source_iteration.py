@@ -22,7 +22,6 @@ Dependencies held by this driver:
 
 from __future__ import annotations
 
-import enum
 import hashlib
 import threading
 import time
@@ -42,10 +41,20 @@ from elspeth.contracts.events import (
     PipelinePhase,
 )
 from elspeth.contracts.plugin_context import PluginContext
+from elspeth.contracts.source_cancellation import SourceShutdownRequested
 from elspeth.contracts.types import CoalesceName, NodeID
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import RunSourceLifecycleState
 from elspeth.core.operations import track_operation
+from elspeth.engine.admission import (
+    AdmissionPermit,
+    WorkAdmissionRefused,
+    admit_work,
+    advance_source,
+    record_work_prevented,
+    shutdown_requested,
+    work_was_prevented,
+)
 from elspeth.engine.orchestrator.aggregation import check_aggregation_timeouts
 from elspeth.engine.orchestrator.ceremony import RunCeremony
 from elspeth.engine.orchestrator.idle_timeout_pump import IdleTimeoutPump
@@ -80,11 +89,11 @@ if TYPE_CHECKING:
     from elspeth.core.events import EventBusProtocol
 
 
-class _SourceRowSentinel(enum.Enum):
-    EXHAUSTED = enum.auto()
-
-
-_SOURCE_ROW_EXHAUSTED = _SourceRowSentinel.EXHAUSTED
+def _advance_for_context(ctx: PluginContext, source_iterator: Iterator[SourceRow]) -> SourceRow:
+    permit = admit_work(ctx.shutdown_event)
+    if permit is None:
+        raise WorkAdmissionRefused("shutdown requested before source advance")
+    return advance_source(permit, source_iterator)
 
 
 class SourceIterationDriver:
@@ -248,9 +257,13 @@ class SourceIterationDriver:
         coalesce_node_map: Mapping[CoalesceName, NodeID],
         source_id: NodeID,
         source_operation_id: str | None,
+        permit: AdmissionPermit,
         pump: IdleTimeoutPump | None = None,
     ) -> SourceRow:
         """Fetch the next source row while periodically flushing idle timeouts.
+
+        ``permit`` is the caller's admission for this one advance: the caller
+        owns the shutdown and authority check, this method only spends it.
 
         SourceProtocol lifecycle and iterator advancement stay on this caller
         thread. Only timeout/coalesce maintenance runs on the pump's persistent
@@ -272,7 +285,7 @@ class SourceIterationDriver:
 
         source_row: SourceRow | None
         if pump is not None:
-            source_row = pump.fetch(lambda: next(source_iterator))
+            source_row = pump.fetch(lambda: advance_source(permit, source_iterator))
         else:
             one_shot = self._build_idle_timeout_pump(
                 loop_ctx,
@@ -281,7 +294,7 @@ class SourceIterationDriver:
             )
             one_shot.start()
             try:
-                source_row = one_shot.fetch(lambda: next(source_iterator))
+                source_row = one_shot.fetch(lambda: advance_source(permit, source_iterator))
             finally:
                 one_shot.stop()
 
@@ -363,7 +376,7 @@ class SourceIterationDriver:
         last source is exhausted, not after each individual source.
 
         On graceful shutdown we intentionally skip end-of-source flushes. A
-        shutdown stops after the current row; it must not synthesize
+        shutdown starts no further operation; it must not synthesize
         END_OF_SOURCE aggregation outputs or force pending coalesces to resolve.
         """
         config = loop_ctx.config
@@ -477,17 +490,26 @@ class SourceIterationDriver:
 
             try:
                 source_iterator = iter(active_source.load(ctx)) if source_rows is None else source_rows
-                first_row = next(source_iterator, _SOURCE_ROW_EXHAUSTED)
-                if first_row is _SOURCE_ROW_EXHAUSTED:
+                try:
+                    first_row = _advance_for_context(ctx, source_iterator)
+                except StopIteration:
                     self._events.emit(PhaseCompleted(phase=PipelinePhase.SOURCE, duration_seconds=time.perf_counter() - phase_start))
                     return
+            except (WorkAdmissionRefused, SourceShutdownRequested):
+                # A cooperative stop is not a source load failure.
+                raise
             except Exception as e:
                 self._ceremony.emit_phase_error(PipelinePhase.SOURCE, e, target=active_source.name)
                 raise
 
             self._events.emit(PhaseCompleted(phase=PipelinePhase.SOURCE, duration_seconds=time.perf_counter() - phase_start))
             yield first_row
-            yield from source_iterator
+            while True:
+                try:
+                    row = _advance_for_context(ctx, source_iterator)
+                except StopIteration:
+                    return
+                yield row
 
         return _source_iter()
 
@@ -542,8 +564,8 @@ class SourceIterationDriver:
             Optional zero-argument callable that raises
             :class:`~elspeth.contracts.errors.RunWorkerEvictedError` if the
             heartbeat thread has detected seat deposition or registry eviction.
-            Called at the same boundary as the ``shutdown_event`` check — once
-            per row, after row processing completes.  Pass
+            Called before source advances, throughout finite snapshot capture,
+            at exhaustion, and after row processing, before shutdown checks. Pass
             ``RunHeartbeatThread.check_and_raise`` here.  ``None`` (the
             default) disables latch polling (e.g. non-coordinated single-shot
             runs or tests that do not start a heartbeat thread).
@@ -559,6 +581,24 @@ class SourceIterationDriver:
         coalesce_node_map = dict(loop_ctx.coalesce_node_map)
         agg_transform_lookup = dict(loop_ctx.agg_transform_lookup)
         row_union_executor = processor.row_union_executor
+
+        # This loop's own shutdown_event and latch are the one authority for
+        # every source advance it makes; the context carries the same event to
+        # code that is handed nothing else.
+        def source_shutdown_requested() -> bool:
+            if check_coordination_latch is not None:
+                check_coordination_latch()
+            return shutdown_requested(shutdown_event)
+
+        def admit_source_advance() -> AdmissionPermit:
+            permit = admit_work(shutdown_event, check_coordination_latch=check_coordination_latch)
+            if permit is None:
+                raise WorkAdmissionRefused("shutdown requested before source advance")
+            return permit
+
+        def check_snapshot_advance() -> None:
+            if source_shutdown_requested():
+                raise WorkAdmissionRefused("shutdown requested during source snapshot capture")
 
         audited_source: AuditedSource | None = None
         source_rows: Iterator[SourceRow] | None = None
@@ -596,27 +636,55 @@ class SourceIterationDriver:
                 RunSourceLifecycleState.LOADING,
                 coordination_token=coordination_token,
             )
-            with (
-                self._span_factory.source_span(active_source.name, run_id=run_id),
-                track_operation(
-                    recorder=factory.execution,
-                    run_id=run_id,
-                    node_id=source_id,
-                    operation_type="source_load",
-                    ctx=ctx,
-                    input_data={**source_load_input_data(active_source), "snapshot_for_resume": True},
-                ) as snapshot_operation,
-            ):
-                content = encode_source_snapshot(
-                    capture_source_snapshot_rows(self.load_source_with_events(run_id, ctx, active_source=active_source), ctx),
-                    source_name=active_source_name,
-                    max_bytes=SOURCE_SNAPSHOT_MAX_BYTES,
+            try:
+                with (
+                    self._span_factory.source_span(active_source.name, run_id=run_id),
+                    track_operation(
+                        recorder=factory.execution,
+                        run_id=run_id,
+                        node_id=source_id,
+                        operation_type="source_load",
+                        ctx=ctx,
+                        input_data={**source_load_input_data(active_source), "snapshot_for_resume": True},
+                    ) as snapshot_operation,
+                ):
+                    content = encode_source_snapshot(
+                        capture_source_snapshot_rows(
+                            self.load_source_with_events(run_id, ctx, active_source=active_source),
+                            ctx,
+                            check_advance=check_snapshot_advance,
+                        ),
+                        source_name=active_source_name,
+                        max_bytes=SOURCE_SNAPSHOT_MAX_BYTES,
+                    )
+                    check_snapshot_advance()
+                    snapshot_ref = hashlib.sha256(content).hexdigest()
+                    snapshot_operation.output_data = {
+                        "source_snapshot_ref": snapshot_ref,
+                        "source_snapshot_version": 1,
+                    }
+            except (WorkAdmissionRefused, SourceShutdownRequested):
+                # A stopped iterator must not look like EOF to the encoder.
+                # The failed operation has closed and restored attribution;
+                # retain incompleteness and use the normal leader sink handoff.
+                self._lifecycle_recorder.record_run_source_lifecycle(
+                    factory,
+                    source_id,
+                    active_source_name,
+                    active_source,
+                    RunSourceLifecycleState.INTERRUPTED,
+                    coordination_token=coordination_token,
                 )
-                snapshot_ref = hashlib.sha256(content).hexdigest()
-                snapshot_operation.output_data = {
-                    "source_snapshot_ref": snapshot_ref,
-                    "source_snapshot_version": 1,
-                }
+                # The source was not read to its end: its remaining rows are
+                # work the stop prevented.
+                record_work_prevented(processor.work_prevented)
+                stopped_at = time.perf_counter()
+                return LoopResult(
+                    interrupted=work_was_prevented(processor.work_prevented),
+                    start_time=stopped_at,
+                    phase_start=stopped_at,
+                    last_progress_time=stopped_at,
+                )
             # The operation's metadata commits before the large blob is
             # published. A crash at either side leaves no unreferenced source
             # copy; lifecycle stays LOADING until both writes are complete.
@@ -703,7 +771,7 @@ class SourceIterationDriver:
                 idle_pump.start()
             try:
                 source_exhausted = False
-                interrupted_by_shutdown = shutdown_event is not None and shutdown_event.is_set()
+                interrupted_by_shutdown = False
                 pending_source_item: SourceRow | None = None
                 try:
                     if use_idle_polling:
@@ -714,12 +782,22 @@ class SourceIterationDriver:
                             coalesce_node_map=coalesce_node_map,
                             source_id=source_id,
                             source_operation_id=source_operation_id,
+                            permit=admit_source_advance(),
                             pump=idle_pump,
                         )
                     else:
-                        pending_source_item = next(source_iterator)
+                        pending_source_item = advance_source(admit_source_advance(), source_iterator)
+                except (WorkAdmissionRefused, SourceShutdownRequested):
+                    # The source was not advanced: its unread rows are work
+                    # the stop prevented.
+                    interrupted_by_shutdown = True
+                    record_work_prevented(processor.work_prevented)
                 except StopIteration:
-                    interrupted_by_shutdown = shutdown_event is not None and shutdown_event.is_set()
+                    # A source may end its iteration early on a stop, so an
+                    # end reported under a stop is not proof of exhaustion.
+                    if source_shutdown_requested():
+                        interrupted_by_shutdown = True
+                        record_work_prevented(processor.work_prevented)
                     source_exhausted = not interrupted_by_shutdown
 
                 # Deferred recording flags — field resolution after first iteration,
@@ -760,12 +838,19 @@ class SourceIterationDriver:
                                         coalesce_node_map=coalesce_node_map,
                                         source_id=source_id,
                                         source_operation_id=source_operation_id,
+                                        permit=admit_source_advance(),
                                         pump=idle_pump,
                                     )
                                 else:
-                                    source_item = next(source_iterator)
+                                    source_item = advance_source(admit_source_advance(), source_iterator)
+                            except (WorkAdmissionRefused, SourceShutdownRequested):
+                                interrupted_by_shutdown = True
+                                record_work_prevented(processor.work_prevented)
+                                break
                             except StopIteration:
-                                interrupted_by_shutdown = shutdown_event is not None and shutdown_event.is_set()
+                                if source_shutdown_requested():
+                                    interrupted_by_shutdown = True
+                                    record_work_prevented(processor.work_prevented)
                                 source_exhausted = not interrupted_by_shutdown
                                 break
 
@@ -855,8 +940,11 @@ class SourceIterationDriver:
                             )
                             if check_coordination_latch is not None:
                                 check_coordination_latch()
-                            if shutdown_event is not None and shutdown_event.is_set():
+                            if shutdown_requested(shutdown_event):
+                                # The source is not advanced again; its unread
+                                # rows are work the stop prevented.
                                 interrupted_by_shutdown = True
+                                record_work_prevented(processor.work_prevented)
                                 break
                             continue
 
@@ -933,9 +1021,15 @@ class SourceIterationDriver:
                         if check_coordination_latch is not None:
                             check_coordination_latch()
 
-                        # Graceful shutdown — current row fully processed, safe to stop
-                        if shutdown_event is not None and shutdown_event.is_set():
+                        # Stop before advancing the source. A row whose claim
+                        # had started an operation has completed it; a row in
+                        # hand whose claim had started none was handed back
+                        # undecided. If this source is left incomplete, the
+                        # interrupt ceremony records that row abandoned; after
+                        # an exhausted source, resume requeues it.
+                        if shutdown_requested(shutdown_event):
                             interrupted_by_shutdown = True
+                            record_work_prevented(processor.work_prevented)
                             break
 
                         # Restore operation_id for next iteration (generators execute on next())
@@ -991,7 +1085,7 @@ class SourceIterationDriver:
                     idle_pump.stop()
 
         return LoopResult(
-            interrupted=interrupted_by_shutdown,
+            interrupted=work_was_prevented(processor.work_prevented),
             start_time=start_time,
             phase_start=phase_start,
             last_progress_time=last_progress_time,

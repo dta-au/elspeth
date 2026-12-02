@@ -63,6 +63,9 @@ class _HoldingCollectorExecutor:
         self.accepted: list[tuple[str, str, PluginContext]] = []
         self.setup: RecorderSetup | None = None
 
+    def has_pending_group_closes(self) -> bool:
+        return False
+
     def is_release_group(self, group_id: str) -> bool:
         assert self.setup is not None, "_build wires the recorder before any arrival"
         return self.setup.data_flow.is_release_group(run_id=self.setup.run_id, group_id=group_id)
@@ -397,13 +400,17 @@ class TestReleaseCursorDerivation:
             )
         )
         registry.register_expand_group("g-outer", opener_name="outer_explode")
-        return _make_processor(
+        processor = _make_processor(
             factory,
             branch_to_coalesce={BranchName("path_a"): CoalesceName("merge")},
             branch_to_row_union={BranchName("path_u"): RowUnionName("union")},
             coalesce_node_ids={CoalesceName("merge"): NodeID("coalesce::merge")},
             group_bindings=registry,
         )
+        # Dispatch-only frames model ordinary groups; durable release fixtures
+        # below keep the real predicate and mint their groups through the writer.
+        processor._token_manager.is_release_group = lambda run_id, group_id: False
+        return processor
 
     def test_no_remaining_frame_carries_no_cursor(self) -> None:
         token = make_token_info(data={})
@@ -635,7 +642,7 @@ class TestNestedReleaseCursor:
         union_node = NodeID("row_union::variants")
         after_merge = NodeID("after-merge")
         after_union = NodeID("after-union")
-        return _make_processor(
+        processor = _make_processor(
             factory,
             coalesce_node_ids={CoalesceName("merge"): merge_node},
             row_union_node_ids={RowUnionName("variants"): union_node},
@@ -651,6 +658,8 @@ class TestNestedReleaseCursor:
             },
             group_bindings=registry,
         )
+        processor._token_manager.is_release_group = lambda run_id, group_id: False
+        return processor
 
     def test_merged_continuation_cursor_three_shapes(self) -> None:
         _db, factory = _make_factory()
@@ -661,6 +670,21 @@ class TestNestedReleaseCursor:
         assert processor._merged_continuation_cursor(in_scope, CoalesceName("inner")) == (None, None, CollectorName("outer_stitch"))
         assert processor._merged_continuation_cursor(flat, CoalesceName("inner")) == (CoalesceName("inner"), None, None)
         assert processor._merged_continuation_cursor(nested_fork, CoalesceName("inner")) == (CoalesceName("merge"), None, None)
+
+    @pytest.mark.parametrize(
+        ("branch", "expected"),
+        [
+            ("path_u", (None, RowUnionName("variants"), None)),
+            ("consumer_path", (None, None, None)),
+        ],
+        ids=["enclosing-branch-feeds-a-union", "enclosing-branch-feeds-a-consumer"],
+    )
+    def test_merged_continuation_cursor_follows_the_enclosing_fork_branch(self, branch: str, expected: tuple[Any, Any, Any]) -> None:
+        """An enclosing fork branch names its own closer, or none: never the completed coalesce."""
+        _db, factory = _make_factory()
+        processor = self._processor(factory)
+        nested = make_token_info(data={}, lineage_path=(LineageFrame(kind=FrameKind.FORK, group_id="fg", member_key=branch),))
+        assert processor._merged_continuation_cursor(nested, CoalesceName("inner")) == expected
 
     def test_row_union_release_inside_a_scope_carries_the_collector_cursor(self) -> None:
         _db, factory = _make_factory()
@@ -687,6 +711,7 @@ class TestNestedReleaseCursor:
                 coalesce_name=CoalesceName("merge"),
                 consumed_tokens=(),
                 merged_token=merged,
+                join_group_id="join-1",
                 coalesce_node_id=NodeID("coalesce::merge"),
                 ctx=make_context(
                     run_id="test-run", landscape=factory.data_flow, coordination_token=leader_coordination_token(factory, "test-run")

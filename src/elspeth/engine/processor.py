@@ -61,8 +61,10 @@ from elspeth.engine.scheduler_drain import (
     SCHEDULER_MAINTENANCE_INTERVAL as SCHEDULER_MAINTENANCE_INTERVAL,  # re-export: tests import from here
 )
 from elspeth.engine.scheduler_drain import (
+    ClaimProgress,
     ProcessorMode,
     SchedulerDrainCoordinator,
+    UnstartedWorkInterrupted,
     is_scheduler_sink_bound_result,
     require_scheduler_outcome,
     require_scheduler_sink_name,
@@ -90,7 +92,7 @@ from elspeth.engine.token_traversal import (
 from elspeth.engine.token_traversal import (
     _TransformTerminal as _TransformTerminal,  # re-export
 )
-from elspeth.engine.work_items import WorkItem, WorkItemFactory, resolve_merged_branch_barrier
+from elspeth.engine.work_items import WorkItem, WorkItemFactory
 
 if TYPE_CHECKING:
     from elspeth.contracts import (
@@ -173,6 +175,7 @@ from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.core.landscape.scheduler_repository import (
     TokenSchedulerRepository,
 )
+from elspeth.engine.admission import OwedWork, WorkAdmissionRefused, WorkPrevented, shutdown_requested
 from elspeth.engine.clock import DEFAULT_CLOCK
 from elspeth.engine.executors import (
     AggregationExecutor,
@@ -870,7 +873,6 @@ class RowProcessor:
             clock=self._clock,
             aggregation_settings=self._aggregation_settings,
             coalesce_node_ids=self._coalesce_node_ids,
-            branch_to_coalesce=self._branch_to_coalesce,
             group_bindings=self._group_bindings,
             coordination_token=coordination_token,
             scheduler_lease_owner=self._scheduler_lease_owner,
@@ -885,7 +887,6 @@ class RowProcessor:
             take_pending_group_losses=self.take_pending_group_losses,
             row_union_executor=self._row_union_executor,
             row_union_node_ids=self._row_union_node_ids,
-            branch_to_row_union=self._branch_to_row_union,
             complete_row_union_fire=self._complete_row_union_fire,
             released_row_union_items=self.released_row_union_items,
             collector_executor=self._collector_executor,
@@ -902,6 +903,7 @@ class RowProcessor:
         # processor-side producers, and drives token processing through this
         # processor at call time (the traversal engine is component 4 of the
         # same split).
+        self._work_prevented = WorkPrevented()
         self._scheduler_drain = SchedulerDrainCoordinator(
             processor=self,
             mode=mode,
@@ -921,6 +923,7 @@ class RowProcessor:
             resume_checkpoint_id=self._resume_checkpoint_id,
             live_barrier_holds=self._live_barrier_holds,
             pending_group_losses=self._pending_group_losses,
+            work_prevented=self._work_prevented,
         )
         # Component 4 (c49): the DAG token-traversal state machine. Holds only a
         # back-reference and resolves processor seams at call time, so tests that
@@ -2126,14 +2129,17 @@ class RowProcessor:
         ) -> None:
             self._record_flush_violation(build_flush_context(buffered_tokens, batch_id), violation)
 
-        result, buffered_tokens, batch_id = self._aggregation_executor.execute_flush(
-            node_id=node_id,
-            transform=cast(BatchTransformProtocol, transform),
-            ctx=ctx,
-            trigger_type=trigger_type,
-            validate_success=validate_success,
-            record_input_violation=record_input_violation,
-        )
+        try:
+            result, buffered_tokens, batch_id = self._aggregation_executor.execute_flush(
+                node_id=node_id,
+                transform=cast(BatchTransformProtocol, transform),
+                ctx=ctx,
+                trigger_type=trigger_type,
+                validate_success=validate_success,
+                record_input_violation=record_input_violation,
+            )
+        except WorkAdmissionRefused:
+            return (), []
 
         # Test doubles and compatibility adapters may return without invoking
         # the executor-owned precompletion callback; validate before their
@@ -2439,6 +2445,7 @@ class RowProcessor:
         ctx: PluginContext,
         *,
         attempt_offset: int,
+        claim_progress: ClaimProgress = ClaimProgress.UNCLAIMED,
     ) -> tuple[TransformResult, TokenInfo, str | None]:
         """Execute transform with optional retry for transient failures.
 
@@ -2464,6 +2471,13 @@ class RowProcessor:
         Returns:
             Tuple of (TransformResult, updated TokenInfo, error_sink)
         """
+        # One claim state decides both shutdown outcomes: an unstarted claim
+        # is handed back undecided; once a gate or transform has run in this
+        # traversal the row fails as cancelled after partial work.
+        allow_unstarted_shutdown = claim_progress is ClaimProgress.UNSTARTED
+        earlier_operation_ran = claim_progress is ClaimProgress.STARTED
+        if allow_unstarted_shutdown and shutdown_requested(ctx.shutdown_event):
+            raise UnstartedWorkInterrupted
         if self._retry_manager is None:
             # No retry configured - single attempt
             # Must still catch retryable exceptions and convert to error results
@@ -2476,13 +2490,18 @@ class RowProcessor:
                     attempt=attempt_offset,
                 )
             except InterruptedError as e:
+                state_id = stamped_node_state_id(e)
+                if isinstance(e, WorkAdmissionRefused) and state_id is None:
+                    if allow_unstarted_shutdown:
+                        raise UnstartedWorkInterrupted from e
+                    state_id = self._record_pre_attempt_shutdown_state(exc=e, transform=transform, token=token, attempt=attempt_offset)
                 return self._convert_retryable_to_error_result(
                     e,
                     transform,
                     token,
                     ctx,
-                    reason="shutdown_requested",
-                    state_id=stamped_node_state_id(e),
+                    reason="cancelled_after_partial_work" if earlier_operation_ran else "shutdown_requested",
+                    state_id=state_id,
                     retryable=False,
                 )
             except PluginRetryableError as e:
@@ -2515,8 +2534,11 @@ class RowProcessor:
         # DIVERT routing_event to the state that actually failed.
         attempt_tracker = {"current": attempt_offset}
         state_tracker: dict[str, str | None] = {"last_failed_state_id": None}
+        operation_invoked = False
 
         def execute_attempt() -> tuple[TransformResult, TokenInfo, str | None]:
+            nonlocal operation_invoked
+            operation_invoked = True
             attempt = attempt_tracker["current"]
             attempt_tracker["current"] += 1
             # The state id belongs to this attempt, never merely the most
@@ -2559,6 +2581,20 @@ class RowProcessor:
                 shutdown_event=ctx.shutdown_event,
             )
         except InterruptedError as e:
+            if (
+                allow_unstarted_shutdown
+                and isinstance(e, WorkAdmissionRefused)
+                and (not operation_invoked or attempt_tracker["current"] == attempt_offset + 1)
+                and stamped_node_state_id(e) is None
+                and state_tracker["last_failed_state_id"] is None
+            ):
+                raise UnstartedWorkInterrupted from e
+            # An earlier attempt of this transform is partial work too: the
+            # stop arrived in its backoff wait (unstamped, citing the failed
+            # attempt) or at or inside a later attempt.
+            earlier_attempt_ran = attempt_tracker["current"] > attempt_offset + 1 or (
+                stamped_node_state_id(e) is None and state_tracker["last_failed_state_id"] is not None
+            )
             state_id = stamped_node_state_id(e) or state_tracker["last_failed_state_id"]
             if state_id is None:
                 state_id = self._record_pre_attempt_shutdown_state(
@@ -2572,7 +2608,7 @@ class RowProcessor:
                 transform,
                 token,
                 ctx,
-                reason="shutdown_requested",
+                reason="cancelled_after_partial_work" if earlier_operation_ran or earlier_attempt_ran else "shutdown_requested",
                 # Stamped when the shutdown fired inside execute_transform
                 # (batch waiter); otherwise the RetryManager raised it and the
                 # last failed attempt's state is the divert attribution point.
@@ -3021,9 +3057,9 @@ class RowProcessor:
         barrier coordinator, lost-branch in _notify_coalesce_closer_of_loss) so the audit
         RowResult shape cannot drift between them.
 
-        This constructs ONLY the RowResult — it does NOT emit telemetry or record outcomes.
-        Each call site retains its own telemetry handling (e.g. _notify_coalesce_closer_of_loss
-        deliberately does not emit TokenCompleted here, deferring to accumulate_row_outcomes).
+        This constructs only the RowResult; callers handle the scheduler handoff,
+        telemetry, and outcome recording. The loss-notification caller does not
+        emit TokenCompleted here.
         """
         sink_name = self._nav.resolve_coalesce_sink(coalesce_name, context=context)
         return RowResult(
@@ -3471,6 +3507,30 @@ class RowProcessor:
             return []
         return self._notify_closer_of_loss(binding, frame, current_token, effective_reason, child_items)
 
+    def _mark_staged_loss_applied(self, frame: LineageFrame, epoch: int) -> None:
+        """Record on the staged loss that its closer has been told of it in memory.
+
+        Called only where a coalesce or row union executor took the
+        notification, for a direct loss and for one an inner group's failure
+        recorded against an enclosing member alike: both are the same
+        application under the same fence, and the staged row then commits as
+        already adopted. A collector closer, a worker with no executor and a
+        caller that asked for no in-memory notification never reach this, so
+        their losses stay for the intake replay.
+
+        Inside a claim the row is written in a transaction that first checks
+        this worker's membership, and every change of leader evicts the
+        previous leader in its own transaction. Outside a claim it is written
+        in a transaction that first checks this worker still leads. Either
+        way a deposed leader cannot commit an adopted row after its successor
+        has read the ledger.
+        """
+        for index, staged in enumerate(self._pending_group_losses):
+            if (staged.group_id, staged.member_key) == (frame.group_id, frame.member_key):
+                self._pending_group_losses[index] = replace(staged, applied_in_memory_epoch=epoch)
+                return
+        raise OrchestrationInvariantError(f"No staged loss for group {frame.group_id!r} member {frame.member_key!r} to mark as applied.")
+
     def _stage_group_loss(self, spec: GroupLossSpec) -> None:
         for staged in self._pending_group_losses:
             if (staged.group_id, staged.member_key) != (spec.group_id, spec.member_key):
@@ -3840,13 +3900,15 @@ class RowProcessor:
         row_union_name = RowUnionName(binding.closer_name)
         if self._row_union_executor is None:
             return []
+        coordination_token = self._require_coordination_token()
         outcome = self._row_union_executor.notify_branch_lost(
-            coordination_token=self._require_coordination_token(),
+            coordination_token=coordination_token,
             row_union_name=str(row_union_name),
             fork_group_id=frame.group_id,
             lost_branch=frame.member_key,
             reason=reason,
         )
+        self._mark_staged_loss_applied(frame, coordination_token.leader_epoch)
         if outcome is None or not outcome.consumed_tokens:
             return []
         # notify_branch_lost only ever fails a v1 row_union group closed
@@ -3915,13 +3977,15 @@ class RowProcessor:
         if self._coalesce_executor is None:
             return []
 
+        coordination_token = self._require_coordination_token()
         outcome = self._coalesce_executor.notify_branch_lost(
-            coordination_token=self._require_coordination_token(),
+            coordination_token=coordination_token,
             coalesce_name=coalesce_name,
             fork_group_id=frame.group_id,
             lost_branch=frame.member_key,
             reason=reason,
         )
+        self._mark_staged_loss_applied(frame, coordination_token.leader_epoch)
 
         if outcome is None:
             return []
@@ -3932,23 +3996,22 @@ class RowProcessor:
             if outcome.join_group_id is None:
                 raise OrchestrationInvariantError("CoalesceOutcome.merged_token is set but join_group_id is None — invariant violated")
             if self._nav.resolve_next_node(coalesce_node_id) is None:
+                terminal_result = self._terminal_coalesce_row_result(
+                    outcome.merged_token,
+                    coalesce_name,
+                    join_group_id=outcome.join_group_id,
+                    context=f"branch-loss notification for row '{current_token.row_id}'",
+                )
                 self._complete_coalesce_fire(
                     coalesce_name=coalesce_name,
                     consumed_tokens=tuple(outcome.consumed_tokens),
                     scope_row_id=current_token.row_id,
+                    merged_sink_result=terminal_result,
                 )
-                # Terminal coalesce — no downstream transforms.
-                # Do NOT emit TokenCompleted here: the merged token still
-                # needs to flow through the sink write for durable recording.
-                # Telemetry is emitted later by accumulate_row_outcomes.
-                return [
-                    self._terminal_coalesce_row_result(
-                        outcome.merged_token,
-                        coalesce_name,
-                        join_group_id=outcome.join_group_id,
-                        context=f"branch-loss notification for row '{current_token.row_id}'",
-                    ),
-                ]
+                # Terminal coalesce — the merged sink handoff is durable with
+                # the consumed inputs. The returned result carries that handoff
+                # to the sink write. No TokenCompleted is emitted here.
+                return [replace(terminal_result, scheduler_pending_sink=True)]
             # Non-terminal — consume held siblings and emit the merged child's
             # READY continuation in ONE atomic journal transition (F1/D6),
             # then resume the merged token at the coalesce step.
@@ -3970,7 +4033,7 @@ class RowProcessor:
             # byte-identical (elspeth-0bd2cde19a round-2 F1's p8
             # measurement — see
             # .superpowers/sdd/2026-08-21-unified-lineage-ws2-config-validation/task-e1-review.md).
-            # See resolve_merged_branch_barrier's docstring.
+            # See _merged_continuation_cursor's docstring.
             continuation_coalesce_name, continuation_row_union_name, continuation_collector_name = self._merged_continuation_cursor(
                 outcome.merged_token, coalesce_name
             )
@@ -4127,6 +4190,11 @@ class RowProcessor:
     def summarize_scheduled_work(self) -> tuple[str, ...]:
         """Return grouped active scheduler work for invariant diagnostics."""
         return self._scheduler.summarize_active_work(run_id=self._run_id)
+
+    @property
+    def work_prevented(self) -> WorkPrevented:
+        """This run's record of work a cooperative stop kept from running."""
+        return self._work_prevented
 
     def has_unresolved_scheduler_work(self) -> bool:
         """Return whether scheduler work remains short of a durable sink handoff.
@@ -4766,12 +4834,11 @@ class RowProcessor:
 
         Consumes the fired group's BLOCKED rows and emits the merged output in
         the same transaction (F1/D6) — a crash after the branches are consumed
-        can no longer lose the merged output. Non-terminal coalesces pass
-        ``merged_item`` (a READY continuation); intake-fired TERMINAL
-        coalesces pass ``merged_sink_result`` (the COALESCED sink-bound
-        result), emitted as a fresh PENDING_SINK row on the terminal lane so
-        the merged output is journal-durable before the in-process sink write
-        (closing the historical in-claim memory-only ride).
+        can no longer lose the merged output. Non-terminal and timeout/EOF
+        coalesces pass ``merged_item`` (a READY continuation); intake- and
+        loss-fired terminal coalesces pass ``merged_sink_result`` (the
+        COALESCED sink-bound result), emitted as a fresh PENDING_SINK row
+        before the in-process sink write.
 
         COALESCE barriers share ONE ``barrier_key`` (the coalesce_name) across
         every row pending at the coalesce, so ``scope_row_id`` (the firing
@@ -4885,31 +4952,19 @@ class RowProcessor:
         )
 
     def _released_collector_cursor(self, token: TokenInfo) -> tuple[CoalesceName | None, RowUnionName | None, CollectorName | None]:
-        """Barrier cursor for a token a collector just released (spec §7 rules 2/5).
+        """Nearest remaining bound barrier for collector and coalesce releases.
 
-        ``collect_tokens`` popped the closed group's EXPAND frame and minted
-        the release with its OWN release-group EXPAND frame INNERMOST
-        (META-37: ``(EXPAND, release_group_id, own token_id)``,
-        data_flow ``collect_tokens``) — so the innermost frame is never the
-        enclosing region, and reading ``lineage_path[-1]`` alone left a
-        release inside a fork with no cursor at all (it then terminal-
-        defaulted past the coalesce to a nonexistent sink). Walk OUTWARD
-        past inert/unbound frames — the ``_first_bound_frame`` discipline —
-        to the first frame that names an enclosing barrier: a FORK frame
-        resolves through the branch maps
-        (``resolve_merged_branch_barrier``'s nested arm; a branch feeding
-        neither map has no barrier and the walk continues), an EXPAND frame
-        through the binding registry with the META-9.1 re-derivation (a
-        collector-in-collector nest). The release-group frame itself
-        resolves INERT structurally, not heuristically: its
-        ``group_records.opener_token_id`` is the representative MEMBER,
-        which holds no node_state at any declared opener node
-        (``collect_tokens`` never calls ``register_expand_group``), so the
-        re-derivation classifies it undeclared and the walk moves outward.
-        A release with no remaining bound frame carries no cursor — an
-        ordinary consumer or a sink awaits it.
+        Select each candidate through the own-frame walk, which skips written
+        collector release groups. A candidate with no bound closer is inert
+        for routing, so continue with its enclosing path. Unknown expansion
+        bindings are re-derived from durable opener state before advancing.
         """
-        for frame in reversed(token.lineage_path):
+        remaining = token.lineage_path
+        while (
+            own := innermost_own_frame(remaining, is_release_group=lambda gid: self._token_manager.is_release_group(self._run_id, gid))
+        ) is not None:
+            index, frame = own
+            remaining = remaining[:index]
             if frame.kind is FrameKind.FORK:
                 branch_key = BranchName(frame.member_key)
                 if branch_key in self._branch_to_coalesce:
@@ -4926,19 +4981,18 @@ class RowProcessor:
         return None, None, None
 
     def _enclosing_collector_cursor(self, token: TokenInfo) -> CollectorName | None:
-        """The collector cursor a token owes its ENCLOSING scope, if its
-        innermost frame is a bound EXPAND frame (spec §7 rules 2/5).
+        """The collector cursor a token owes its enclosing scope, if its
+        own frame below release provenance is a bound EXPAND frame.
 
         Resolved through the registry with the META-9.1 re-derivation, so a
         release on a worker that never ran the opener still finds the
-        binding. None when the innermost frame is not EXPAND, or the
+        binding. None when the own frame is not EXPAND, or the
         expansion is undeclared (inert).
         """
-        if not token.lineage_path:
+        own = innermost_own_frame(token.lineage_path, is_release_group=lambda gid: self._token_manager.is_release_group(self._run_id, gid))
+        if own is None or own[1].kind is not FrameKind.EXPAND:
             return None
-        frame = token.lineage_path[-1]
-        if frame.kind is not FrameKind.EXPAND:
-            return None
+        frame = own[1]
         binding = self._group_bindings.binding_for(frame)
         if binding is None:
             binding = self._rederive_expand_binding(frame)
@@ -4953,28 +5007,34 @@ class RowProcessor:
     ) -> tuple[CoalesceName | None, RowUnionName | None, CollectorName | None]:
         """Barrier cursor for a coalesce merge's released continuation.
 
-        ``resolve_merged_branch_barrier`` covers the flat case (the completed
-        name, load-bearing for a terminal coalesce's sink resolution) and the
-        nested-fork case (the enclosing branch's own barrier). A coalesce
-        INSIDE A SCOPE is the third shape: the merged token's remaining
-        innermost frame is the scope's bound EXPAND frame, so the
-        continuation is that group's member and must hold at the collector —
-        the collector cursor REPLACES the completed coalesce name (such a
-        coalesce is never terminal: its output has to reach the collector,
-        so the flat name is not load-bearing there). One cursor per item
-        (``WorkItem``'s one-barrier rule).
+        Resolve the nearest remaining bound frame before applying the flat
+        terminal-coalesce fallback. An enclosing scope's collector takes
+        precedence over a more distant fork's closer. An unbound fork with
+        no remaining closer continues through its ordinary consumer.
+
+        The merged token has had its OWN closer's frame closed, so three
+        shapes remain:
+
+        - A bound frame remains (FORK and EXPAND frames nest in either
+          order): the continuation is that frame's member, freshly arriving
+          at ITS closer. Never ``completed_coalesce_name`` — reusing the
+          barrier it was just released from makes ``_maybe_coalesce_token``
+          re-hold the release at the same barrier.
+        - No frame remains, or only inert expansion frames (the flat case):
+          ``completed_coalesce_name`` is returned unchanged. That value is
+          load-bearing for a terminal coalesce: ``process_single_token``
+          resolves its on_success sink only while the cursor still names the
+          just-completed barrier.
+        - An unbound FORK frame remains with no closer beyond it: no cursor.
+          The branch continues through an ordinary consumer, and the
+          completed name must not be carried along it.
+
+        One cursor per item (``WorkItem``'s one-barrier rule).
         """
-        coalesce_name, row_union_name = resolve_merged_branch_barrier(
-            merged_token.branch_name,
-            completed_coalesce_name=completed_coalesce_name,
-            branch_to_coalesce=self._branch_to_coalesce,
-            branch_to_row_union=self._branch_to_row_union,
-        )
-        if merged_token.branch_name is None:
-            enclosing = self._enclosing_collector_cursor(merged_token)
-            if enclosing is not None:
-                return None, None, enclosing
-        return coalesce_name, row_union_name, None
+        cursor = self._released_collector_cursor(merged_token)
+        if cursor != (None, None, None):
+            return cursor
+        return (completed_coalesce_name if merged_token.branch_name is None else None), None, None
 
     def route_collector_release(
         self,
@@ -5070,6 +5130,7 @@ class RowProcessor:
         coalesce_name: CoalesceName,
         consumed_tokens: tuple[TokenInfo, ...],
         merged_token: TokenInfo,
+        join_group_id: str,
         coalesce_node_id: NodeID,
         ctx: PluginContext,
     ) -> list[RowResult]:
@@ -5081,12 +5142,32 @@ class RowProcessor:
         processed from the coalesce node. The drain's initial enqueue
         reconciles idempotently against the READY row inserted here (same
         deterministic work_item_id and field derivation).
+
+        A terminal coalesce (``on_success`` names a sink) has no node to
+        continue at: its sink-bound result is emitted in the same completion,
+        exactly as the intake-time fire and the loss-triggered fire do. The
+        sink is the coalesce's own on every fire path, whatever frames the
+        merged token still carries.
         """
-        # A nested branch's release still carries an OUTER fork frame (this
-        # coalesce's own frame is popped) — resolve the continuation's
-        # barrier context FRESH from that branch identity, never reuse
+        if self._nav.resolve_next_node(coalesce_node_id) is None:
+            terminal_result = self._terminal_coalesce_row_result(
+                merged_token,
+                coalesce_name,
+                join_group_id=join_group_id,
+                context=f"out-of-claim coalesce fire for token '{merged_token.token_id}'",
+            )
+            self._complete_coalesce_fire(
+                coalesce_name=coalesce_name,
+                consumed_tokens=consumed_tokens,
+                scope_row_id=merged_token.row_id,
+                merged_sink_result=terminal_result,
+            )
+            return [replace(terminal_result, scheduler_pending_sink=True)]
+        # A nested release still carries its enclosing frames (this coalesce's
+        # own frame is popped) — resolve the continuation's barrier context
+        # FRESH from the nearest remaining bound frame, never reuse
         # coalesce_name (the barrier it was just released from): see
-        # resolve_merged_branch_barrier's docstring (elspeth-0bd2cde19a / E1b).
+        # _merged_continuation_cursor's docstring (elspeth-0bd2cde19a / E1b).
         continuation_coalesce_name, continuation_row_union_name, continuation_collector_name = self._merged_continuation_cursor(
             merged_token, coalesce_name
         )
@@ -5181,7 +5262,24 @@ class RowProcessor:
         contract for the drain loop and the orchestrator's EOF loop.
         """
         outcome = self._barrier_intake.run_intake_pass(ctx)
+        # The one place a cut intake pass is reported: whichever step the stop
+        # skipped, the run's durable state says whether anything is still owed.
+        if outcome.cut and self.owed_barrier_work().any:
+            self._work_prevented.record()
         return outcome.results, outcome.child_items
+
+    def owed_barrier_work(self) -> OwedWork:
+        """Everything this run still owes, read from durable state and barrier memory."""
+        unsettled_group_losses, pending_empty_groups = self._barrier_intake.count_owed_group_work()
+        return OwedWork(
+            unquiesced_rows=self._scheduler.count_unquiesced_work(run_id=self._run_id),
+            blocked_holds=len(self._scheduler.list_blocked_barrier_items(run_id=self._run_id)),
+            buffered_aggregation_rows=sum(
+                self._aggregation_executor.get_buffer_count(NodeID(node_id)) for node_id in self._aggregation_settings
+            ),
+            unsettled_group_losses=unsettled_group_losses,
+            pending_empty_groups=pending_empty_groups,
+        )
 
     def run_barrier_intake(self, ctx: PluginContext) -> list[RowResult]:
         """Public §E.2 intake entry for the orchestrator's EOF loop (§D step 3).
@@ -5435,7 +5533,10 @@ class RowProcessor:
             # compound address pairs the cursor's collector with the member's
             # own EXPAND group — a single collector spans many concurrent
             # groups, so the bare name is not an address.
-            frame = item.token.lineage_path[-1] if item.token.lineage_path else None
+            own = innermost_own_frame(
+                item.token.lineage_path, is_release_group=lambda gid: self._token_manager.is_release_group(self._run_id, gid)
+            )
+            frame = None if own is None else own[1]
             if frame is None or frame.kind is not FrameKind.EXPAND:
                 raise OrchestrationInvariantError(
                     f"Work item for token {item.token.token_id!r} carries collector cursor {item.collector_name!r} "

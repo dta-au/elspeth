@@ -62,9 +62,9 @@ from elspeth.contracts.auth import (
     RelationshipType,
 )
 from elspeth.web.auth.models import IdentityClaims
-from elspeth.web.coordination.database_clock import database_now_column
+from elspeth.web.coordination.database_clock import database_now_column, database_now_value
 from elspeth.web.coordination.identity_lifecycle import IdentityAuthorityRevoked, IdentityLifecycleEffect
-from elspeth.web.coordination.membership_authority import _database_clock_value, _ensure_utc
+from elspeth.web.coordination.membership_authority import _ensure_utc
 from elspeth.web.coordination.mutation_connection_registry import _register_mutation_connection, _unregister_mutation_connection
 from elspeth.web.sessions.engine import session_unicode_lower
 from elspeth.web.sessions.identity_repository import (
@@ -90,11 +90,11 @@ from elspeth.web.sessions.models import (
 # The sessions database's clock, read through the connection's own
 # ``exec_driver_sql``.  Declared here, not imported, so the writer manifest
 # can see that the text it executes is a SELECT (the same mapping the
-# membership authority carries; both re-point to the shared database_clock
-# module when it lands, comment 9424 on elspeth-e483fe7f85).
+# membership authority carries). The expressions must equal the shared
+# database_clock module's; a test pins that.
 _DATABASE_CLOCK_SQL: Final[dict[str, str]] = {
     "postgresql": "SELECT clock_timestamp()",
-    "sqlite": "SELECT CURRENT_TIMESTAMP",
+    "sqlite": "SELECT strftime('%Y-%m-%d %H:%M:%f', 'now')",
 }
 
 _ROLE_VALUES: Final = frozenset(get_args(IdentityRole))
@@ -1496,7 +1496,7 @@ class RepositoryIdentityAuthority:
         """Unrevoked grants that have not expired at database time."""
         _require_nonblank(identity_id, "identity_id")
         with self._engine.connect() as conn:
-            now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
             rows = conn.execute(_ROLES_OF_IDENTITY, {"identity_id": identity_id}).all()
         return _active_grants(rows, now)
 
@@ -1505,13 +1505,13 @@ class RepositoryIdentityAuthority:
         _require_nonblank(identity_id, "identity_id")
         _require_role(role)
         with self._engine.connect() as conn:
-            now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
             rows = conn.execute(_ROLES_OF_IDENTITY, {"identity_id": identity_id}).all()
         return any(grant.role == role and grant.scope is None for grant in _active_grants(rows, now))
 
     def count_active_human_admins(self) -> int:
         with self._engine.connect() as conn:
-            now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
             rows = conn.execute(_ADMIN_HOLDER_ROWS).all()
         return _active_human_admin_count(rows, now)
 
@@ -1524,7 +1524,7 @@ class RepositoryIdentityAuthority:
         the mutations decide R5 for themselves, under their own lock.
         """
         with self._engine.connect() as conn:
-            now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
             rows = conn.execute(_ADMIN_HOLDER_ROWS).all()
         return frozenset(row.identity_id for row in rows if _is_active(row.expires_at, row.revoked_at, now))
 
@@ -1738,7 +1738,7 @@ class RepositoryIdentityAuthority:
         be needed.
         """
         with self._engine.begin() as conn:
-            now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
             # FIRST, when taken at all -- before the target row, per the
             # constant's ordering rule.
             admin_holders = conn.execute(_ADMIN_HOLDER_ROWS_FOR_UPDATE).all() if lock_admin_population else None
@@ -2224,7 +2224,7 @@ class RepositoryIdentityAuthority:
         _require_nonblank(subject, "subject")
         _require_nonblank(reason, "reason")
         with self._engine.begin() as conn:
-            now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
             # R5's population, locked before anything else (see the constant).
             admin_holders = conn.execute(_ADMIN_HOLDER_ROWS_FOR_UPDATE).all()
             existing = conn.execute(_IDENTITY_BY_NATURAL_KEY_FOR_UPDATE, {"provider": provider, "subject": subject}).one_or_none()
@@ -2315,7 +2315,7 @@ class RepositoryIdentityAuthority:
                 # A literal, not an attribute: the writer manifest classifies
                 # only the statement text it can see at the call.
                 conn.exec_driver_sql("LOCK TABLE identity_roles, identities IN SHARE ROW EXCLUSIVE MODE")
-            now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
             if mode is AdminBootstrapMode.CONFIGURED_SEED and conn.execute(_HISTORICAL_HUMAN_ADMIN).first() is not None:
                 raise AdminAlreadyBootstrapped()
             if _active_human_admin_count(conn.execute(_ADMIN_HOLDER_ROWS).all(), now) > 0:
@@ -2449,7 +2449,7 @@ class RepositoryIdentityAuthority:
             if identity is None or identity.kind != "human" or identity.provider != provider or identity.access_state != "active":
                 return False
             rows = conn.execute(_ROLES_OF_IDENTITY, {"identity_id": identity_id}).all()
-            now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
         return any(grant.role == role and grant.scope is None for grant in _active_grants(rows, now))
 
     def read_stream_session_scope(
@@ -2483,7 +2483,7 @@ class RepositoryIdentityAuthority:
                 identity = conn.execute(_IDENTITY_BY_ID_AT_SQLITE_TIME, {"identity_id": identity_id}).one_or_none()
             if identity is None or identity.kind != "human" or identity.provider != provider or identity.access_state != "active":
                 return None
-            now = _database_clock_value(identity.database_now)
+            now = database_now_value(identity.database_now)
             family = conn.execute(
                 _LIVE_SESSION_FAMILY, {"family_id": family_id, "identity_id": identity_id, "provider": provider, "now": now}
             ).first()
@@ -2541,7 +2541,7 @@ class RepositoryIdentityAuthority:
         _require_activation_role(role)
         _require_nonblank(note, "note")
         with self._engine.begin() as conn:
-            now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
             actor_row = conn.execute(_IDENTITY_BY_ID, {"identity_id": actor.identity_id}).one_or_none()
             actor_grants = _active_grants(conn.execute(_ROLES_OF_IDENTITY, {"identity_id": actor.identity_id}).all(), now)
             verified = _verified_actor(actor, actor_row, actor_grants)
@@ -2640,7 +2640,7 @@ class RepositoryIdentityAuthority:
         _require_activation_role(role)
         _require_nonblank(note, "note")
         with self._engine.begin() as conn:
-            now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
             actor_row = conn.execute(_IDENTITY_BY_ID, {"identity_id": actor.identity_id}).one_or_none()
             actor_grants = _active_grants(conn.execute(_ROLES_OF_IDENTITY, {"identity_id": actor.identity_id}).all(), now)
             verified = _verified_actor(actor, actor_row, actor_grants)
@@ -2786,7 +2786,7 @@ class RepositoryIdentityAuthority:
         _require_nonblank(identity_id, "identity_id")
         _require_nonblank(note, "note")
         with self._engine.begin() as conn:
-            now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
             actor_row = conn.execute(_IDENTITY_BY_ID, {"identity_id": actor.identity_id}).one_or_none()
             actor_grants = _active_grants(conn.execute(_ROLES_OF_IDENTITY, {"identity_id": actor.identity_id}).all(), now)
             verified = _verified_actor(actor, actor_row, actor_grants)
@@ -2865,7 +2865,7 @@ class RepositoryIdentityAuthority:
         _require_nonblank(identity_id, "identity_id")
         _require_nonblank(reason, "reason")
         with self._engine.begin() as conn:
-            now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
             # R5's population, locked before anything else (see the constant).
             admin_holders = conn.execute(_ADMIN_HOLDER_ROWS_FOR_UPDATE).all()
             actor_row = conn.execute(_IDENTITY_BY_ID, {"identity_id": actor.identity_id}).one_or_none()
@@ -2947,7 +2947,7 @@ class RepositoryIdentityAuthority:
         _require_optional_text(note, "note")
         _require_optional_datetime(expires_at, "expires_at")
         with self._engine.begin() as conn:
-            now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
             actor_row = conn.execute(_IDENTITY_BY_ID, {"identity_id": actor.identity_id}).one_or_none()
             actor_grants = _active_grants(conn.execute(_ROLES_OF_IDENTITY, {"identity_id": actor.identity_id}).all(), now)
             verified = _verified_actor(actor, actor_row, actor_grants)
@@ -3071,7 +3071,7 @@ class RepositoryIdentityAuthority:
                 if locked_edge is not None:
                     locked_edges.append(locked_edge)
 
-            now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
             actor_row = identity_rows[actor_identity_id]
             if actor_row is None or actor_row.access_state != "active" or actor_row.kind != "human" or actor_row.provider == "service":
                 raise AdminAuthorityRequired()
@@ -3132,7 +3132,7 @@ class RepositoryIdentityAuthority:
         _require_nonblank(role_id, "role_id")
         _require_optional_text(note, "note")
         with self._engine.begin() as conn:
-            now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
             # R5's population, locked before anything else (see the constant).
             admin_holders = conn.execute(_ADMIN_HOLDER_ROWS_FOR_UPDATE).all()
             actor_row = conn.execute(_IDENTITY_BY_ID, {"identity_id": actor.identity_id}).one_or_none()
@@ -3199,7 +3199,7 @@ class RepositoryIdentityAuthority:
         if from_identity_id == to_identity_id:
             raise RelationshipSelfEdge()
         with self._engine.begin() as conn:
-            now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
             actor_row = conn.execute(_IDENTITY_BY_ID, {"identity_id": actor.identity_id}).one_or_none()
             actor_grants = _active_grants(conn.execute(_ROLES_OF_IDENTITY, {"identity_id": actor.identity_id}).all(), now)
             verified = _verified_actor(actor, actor_row, actor_grants)
@@ -3284,7 +3284,7 @@ class RepositoryIdentityAuthority:
         _require_nonblank(relationship_id, "relationship_id")
         _require_optional_text(note, "note")
         with self._engine.begin() as conn:
-            now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
             actor_row = conn.execute(_IDENTITY_BY_ID, {"identity_id": actor.identity_id}).one_or_none()
             actor_grants = _active_grants(conn.execute(_ROLES_OF_IDENTITY, {"identity_id": actor.identity_id}).all(), now)
             verified = _verified_actor(actor, actor_row, actor_grants)
@@ -3342,7 +3342,7 @@ class RepositoryIdentityAuthority:
             conn.execute(_ADMIN_HOLDER_ROWS_FOR_UPDATE).all()
             actor_row = conn.execute(_IDENTITY_BY_ID_FOR_UPDATE, {"identity_id": actor.identity_id}).one_or_none()
             actor_role_rows = conn.execute(_ROLES_OF_IDENTITY_FOR_UPDATE, {"identity_id": actor.identity_id}).all()
-            now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
             actor_grants = _active_grants(actor_role_rows, now)
             verified = _verified_actor(actor, actor_row, actor_grants)
             cutoff = now - timedelta(days=retention_days)

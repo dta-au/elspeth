@@ -5,11 +5,12 @@ from __future__ import annotations
 import hashlib
 from typing import Any, Protocol, final, runtime_checkable
 
-from sqlalchemy import Engine, func, select
+from sqlalchemy import Engine, select
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.web.coordination.database_clock import database_now_default
 from elspeth.web.sessions.models import skill_markdown_history_table
 
 
@@ -48,7 +49,7 @@ class RepositorySkillMarkdownHistoryAuthority:
             "hash": skill_hash,
             "filename": filename,
             "content": content,
-            "first_seen_at": func.current_timestamp(),
+            "first_seen_at": database_now_default(self._dialect),
         }
         stmt: Any
         if self._dialect == "sqlite":

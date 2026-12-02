@@ -132,6 +132,7 @@ def _coalesce_restorer(
         ),
         run_id="run_1",
         clock=clock if clock is not None else MockClock(start=100.0),
+        is_release_group=lambda group_id: False,
     )
 
 
@@ -434,10 +435,12 @@ class TestCoalesceFacadeValidateBeforeMutate:
         execution.has_completed_group_for_node.return_value = False
         execution.get_completed_group_ids_for_nodes = _read_model_autospec.get_completed_group_ids_for_nodes
         execution.get_completed_group_ids_for_nodes.return_value = set()
+        token_manager = MagicMock(spec=TokenManager)
+        token_manager.is_release_group.return_value = False
         executor = CoalesceExecutor(
             execution=execution,
             span_factory=MagicMock(spec=SpanFactory),
-            token_manager=MagicMock(spec=TokenManager),
+            token_manager=token_manager,
             run_id="run_1",
             step_resolver=lambda node_id: 1,
             data_flow=MagicMock(spec=DataFlowRepository),

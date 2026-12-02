@@ -27,6 +27,7 @@ from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from enum import Enum
 from functools import partial
 from pathlib import Path, PurePath
 from types import CoroutineType, MappingProxyType
@@ -161,7 +162,6 @@ from elspeth.web.execution.errors import (
     CompletionGateIntegrityError,
     ExecutionApprovalRequired,
     ExecutionReadinessError,
-    KnownCostsRouteInvariantError,
     MalformedBlobRefError,
     PathAllowlistViolationError,
     PipelineValidationError,
@@ -192,7 +192,6 @@ from elspeth.web.execution.schemas import (
     CancelledData,
     CompletedData,
     FailedData,
-    KnownCostsReport,
     ProgressData,
     RunAccounting,
     RunEvent,
@@ -1310,6 +1309,46 @@ class _ExecutionLossWatcherOwner:
     outcome: tuple[asyncio.Task[None], BaseException | None] | None = None
 
 
+def _recovery_required_reason_for(error: ExecutionEnvelopeRefused) -> RecoveryRequiredReason:
+    """The recovery-required reason an envelope refusal is recorded under."""
+    from elspeth.web.execution.envelope import EnvelopeRecoveryReason
+
+    if error.reason is EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED:
+        return RecoveryRequiredReason.IMPLEMENTATION_DRIFT
+    if error.reason is EnvelopeRecoveryReason.DEPLOYMENT_CHANGED:
+        return RecoveryRequiredReason.GENERATION_DRIFT
+    if error.reason in (EnvelopeRecoveryReason.SECRET_VERSION_CHANGED, EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE):
+        return RecoveryRequiredReason.SECRET_VERSION_UNAVAILABLE
+    if error.reason is EnvelopeRecoveryReason.SOURCE_UNAVAILABLE:
+        return RecoveryRequiredReason.INCOMPLETE_SOURCE
+    return RecoveryRequiredReason.COMPATIBILITY_MISMATCH
+
+
+def _log_refusal_deferred(run_id: UUID | str, *, engine_refusal: bool, refusal: ResumeRefusalCause | RecoveryRequiredReason) -> None:
+    """The one trace for a resume refusal left to the next recovery pass; nothing was written."""
+    slog.warning(
+        "run_worker_refusal_deferred_to_recovery",
+        run_id=str(run_id),
+        refusal_kind="engine" if engine_refusal else "recovery_required",
+        refusal_cause=refusal.value,
+        operator_action="none; the next recovery pass reconciles this run from its Landscape outcome",
+    )
+
+
+class WorkerRecoveryRefusalResult(Enum):
+    """What one decision did with a refusal met while resuming an admitted run.
+
+    ``SETTLED``: the run's outcome was written (a user cancel materialized, or
+    a settlement). ``DEFER_TO_RECOVERY``: nothing was written; the next
+    recovery pass reconciles the run from Landscape. ``DECLINED``: the caller
+    keeps its own handling (recovery-required).
+    """
+
+    SETTLED = "settled"
+    DEFER_TO_RECOVERY = "defer_to_recovery"
+    DECLINED = "declined"
+
+
 class ExecutionServiceImpl:
     """Pipeline execution service with ThreadPoolExecutor backend.
 
@@ -1853,14 +1892,13 @@ class ExecutionServiceImpl:
         session_id: UUID | None,
         session_operation_context: SessionOperationContext,
         blob_reads: BlobReadLog | None = None,
-        known_costs_sink: list[KnownCostsReport] | None = None,
     ) -> ValidationResult:
         """Run the canonical 23 checks and bounded source proof in one worker.
 
         ``blob_reads`` is supplied only by the advisory validate_state memo.
         """
         from elspeth.web.composer.tools.generation import compute_proof_diagnostics
-        from elspeth.web.execution.validation import validate_pipeline, validate_pipeline_with_known_costs
+        from elspeth.web.execution.validation import validate_pipeline
 
         def _blob_get_metadata(blob_id: UUID) -> BlobRecord | None:
             if self._blob_service is None:
@@ -1903,40 +1941,20 @@ class ExecutionServiceImpl:
                 raise BlobNotFoundError(str(blob_id))
             return record, content
 
-        # Two typed calls, not one call through a union: the base entry point
-        # returns only the verdict, and only the route-only sink asks for the
-        # separate display-only report.
-        if known_costs_sink is None:
-            result = validate_pipeline(
-                state,
-                self._settings,
-                self._yaml_generator,
-                secret_service=self._secret_service,
-                secret_wiring_policy=self._secret_wiring_policy,
-                user_id=user_id,
-                blob_get_metadata=_observed_blob_metadata,
-                blob_get_content=_blob_get_content,
-                session_id=str(session_id) if session_id is not None else None,
-                plugin_snapshot=plugin_snapshot,
-                profile_registry=self._operator_profile_registry,
-                catalog=self._catalog,
-            )
-        else:
-            result, known_costs = validate_pipeline_with_known_costs(
-                state,
-                self._settings,
-                self._yaml_generator,
-                secret_service=self._secret_service,
-                secret_wiring_policy=self._secret_wiring_policy,
-                user_id=user_id,
-                blob_get_metadata=_observed_blob_metadata,
-                blob_get_content=_blob_get_content,
-                session_id=str(session_id) if session_id is not None else None,
-                plugin_snapshot=plugin_snapshot,
-                profile_registry=self._operator_profile_registry,
-                catalog=self._catalog,
-            )
-            known_costs_sink.append(known_costs)
+        result = validate_pipeline(
+            state,
+            self._settings,
+            self._yaml_generator,
+            secret_service=self._secret_service,
+            secret_wiring_policy=self._secret_wiring_policy,
+            user_id=user_id,
+            blob_get_metadata=_observed_blob_metadata,
+            blob_get_content=_blob_get_content,
+            session_id=str(session_id) if session_id is not None else None,
+            plugin_snapshot=plugin_snapshot,
+            profile_registry=self._operator_profile_registry,
+            catalog=self._catalog,
+        )
         if not result.is_valid:
             return result
 
@@ -3182,8 +3200,21 @@ class ExecutionServiceImpl:
             auth_provider_type=auth_provider_type,
         )
 
-    async def _settle_engine_recovery_refusal(self, run_id: UUID, lease: SessionOperationLease, cause: ResumeRefusalCause) -> bool:
-        """Settle a drift refusal raised after the recovery worker was submitted."""
+    async def _settle_worker_recovery_refusal(
+        self, run_id: UUID, lease: SessionOperationLease, cause: ResumeRefusalCause | None
+    ) -> WorkerRecoveryRefusalResult:
+        """Decide a refusal met while resuming an admitted run: Sessions, user intent, then Landscape.
+
+        The one decision for every refusal a resume meets before it would mark
+        the run recovery-required: an engine refusal (``cause``), or a
+        precheck, envelope or late refusal (``cause`` None).
+
+        A user cancel is materialized first. A run whose Landscape record has
+        ended goes to the main recovery route, which projects the run's own
+        recorded outcome; only an owner's mid-read interruption settles here.
+        On a run still running, an engine cause may select a settlement; any
+        other refusal keeps the caller's own handling.
+        """
         from elspeth.contracts.enums import RunStatus
         from elspeth.web.blobs.service import BlobServiceImpl
         from elspeth.web.execution.recovery import RunRecoveryCoordinator, interrupted_by_its_owner, observe_run, should_settle_mid_read
@@ -3193,13 +3224,14 @@ class ExecutionServiceImpl:
         if run.status in SESSION_TERMINAL_RUN_STATUS_VALUES:
             # Sessions already committed this run's outcome; recovery never
             # settles it. Base's refusal handling applies.
-            return False
+            return WorkerRecoveryRefusalResult.DECLINED
         if run.cancel_requested_at is not None:
             try:
                 await self._materialize_durable_cancellation(run, lease, effects_may_have_begun=True)
             except NonResumableRunError as exc:
-                # A live competing seat, or a run that ended first: the next
-                # pass re-observes it. Same trace as the coordinator's deferral.
+                # A live competing seat, or a run that ended first: nothing was
+                # written, and the next pass re-observes it. Same trace as the
+                # coordinator's deferral.
                 slog.warning(
                     "run_recovery_settlement_deferred",
                     run_id=str(run_id),
@@ -3208,8 +3240,8 @@ class ExecutionServiceImpl:
                     refusal_cause=exc.cause.value,
                     operator_action="none; the next recovery pass re-observes this run",
                 )
-                return True
-            return True
+                return WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY
+            return WorkerRecoveryRefusalResult.SETTLED
         observation = await run_sync_in_worker(
             observe_run,
             self._settings.get_landscape_url(),
@@ -3218,9 +3250,8 @@ class ExecutionServiceImpl:
             passphrase=self._settings.landscape_passphrase,
         )
         if observation.status == RunStatus.INTERRUPTED:
-            # The main route's rule: an interrupted run settles only when its
-            # owner interrupted it mid-read. Otherwise (complete sources, or
-            # an operator's abandon) base's refusal handling applies.
+            # Only an owner's mid-read interruption settles here. The main
+            # route reconciles every other interruption to its own outcome.
             if not should_settle_mid_read(observation) or not await run_sync_in_worker(
                 interrupted_by_its_owner,
                 self._settings.get_landscape_url(),
@@ -3228,20 +3259,24 @@ class ExecutionServiceImpl:
                 create_tables=False,
                 passphrase=self._settings.landscape_passphrase,
             ):
-                return False
+                return WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY
         elif observation.status != RunStatus.RUNNING:
-            # A run that already ended (FAILED by its owner, or a success) or
-            # has no Landscape record is not settled here: base's refusal
-            # handling applies. The main route reconciles the same FAILED
-            # state to ``failed``.
-            return False
+            # No Landscape record still takes base handling. An ended run
+            # belongs to the main route, preserving its recorded outcome.
+            if observation.status is None:
+                return WorkerRecoveryRefusalResult.DECLINED
+            return WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY
+        elif cause is None:
+            # A precheck, envelope or late refusal on a run still running
+            # keeps the caller's recovery-required handling.
+            return WorkerRecoveryRefusalResult.DECLINED
         settlement = select_recovery_settlement(
             sources_complete=observation.sources_complete,
             cause=cause,
             user_intent=False,
         )
         if settlement is None:
-            return False
+            return WorkerRecoveryRefusalResult.DECLINED
         blob_service = self._blob_service
         if blob_service is None:
             raise AuditIntegrityError("Recovery settlement requires blob service")
@@ -3254,7 +3289,63 @@ class ExecutionServiceImpl:
             landscape_passphrase=self._settings.landscape_passphrase,
         )
         await coordinator._settle_recovery(run, observation, lease, settlement)
-        return True
+        return WorkerRecoveryRefusalResult.SETTLED
+
+    async def _mark_recovery_required_unless_settled(
+        self, run_id: UUID, lease: SessionOperationLease, reason: RecoveryRequiredReason
+    ) -> WorkerRecoveryRefusalResult:
+        """A resume's non-engine refusal: decided by ``_settle_worker_recovery_refusal``, else recovery-required.
+
+        An envelope refusal raised by the decision's own cancel arm is recorded
+        exactly as the worker's envelope refusals are. A user cancel committed
+        after the decision is never overwritten: the write yields to it and the
+        decision is taken once more.
+        """
+        try:
+            decided = await self._settle_worker_recovery_refusal(run_id, lease, None)
+        except ExecutionEnvelopeRefused as refused:
+            await self._record_recovery_refusal(run_id, lease, refused)
+            return WorkerRecoveryRefusalResult.DECLINED
+        if decided is WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY:
+            _log_refusal_deferred(run_id, engine_refusal=False, refusal=reason)
+        elif decided is WorkerRecoveryRefusalResult.DECLINED and not await self._mark_recovery_required_unless_cancelled(
+            run_id, lease, reason
+        ):
+            return await self._decide_again_after_a_late_cancel(run_id, lease, None, reason)
+        return decided
+
+    async def _mark_recovery_required_unless_cancelled(
+        self, run_id: UUID, lease: SessionOperationLease, reason: RecoveryRequiredReason
+    ) -> bool:
+        """The resume's recovery-required write; False when a user cancel committed first, and nothing was written."""
+        return await run_sync_in_worker(
+            self._session_service.session_operation_authority.mutate,
+            lease.context,
+            lambda tx: tx.runs.mark_recovery_required_unless_cancelled(run_id=run_id, reason=reason),
+        )
+
+    async def _decide_again_after_a_late_cancel(
+        self,
+        run_id: UUID,
+        lease: SessionOperationLease,
+        cause: ResumeRefusalCause | None,
+        refusal: ResumeRefusalCause | RecoveryRequiredReason,
+    ) -> WorkerRecoveryRefusalResult:
+        """The one retake after a recovery-required write yielded to a user cancel.
+
+        The cancel is durable now, so the decision takes its cancel arm (or the
+        run's terminal row). The retake never makes the yielding write again and
+        never retakes. Its only write is the damage record when the cancel
+        arm's envelope is refused, as at the decision's other callers.
+        """
+        try:
+            decided = await self._settle_worker_recovery_refusal(run_id, lease, cause)
+        except ExecutionEnvelopeRefused as refused:
+            await self._record_recovery_refusal(run_id, lease, refused)
+            return WorkerRecoveryRefusalResult.DECLINED
+        if decided is WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY:
+            _log_refusal_deferred(run_id, engine_refusal=cause is not None, refusal=refusal)
+        return decided
 
     async def recover_run(
         self,
@@ -3292,10 +3383,8 @@ class ExecutionServiceImpl:
             if session.archived_at is not None or (
                 not self._trained_operator_mode and (active is None or not await run_sync_in_worker(active, session.user_id))
             ):
-                await run_sync_in_worker(
-                    self._session_service.session_operation_authority.mutate,
-                    session_operation_lease.context,
-                    lambda tx: tx.runs.mark_recovery_required(run_id=run.id, reason=RecoveryRequiredReason.COMPATIBILITY_MISMATCH),
+                await self._mark_recovery_required_unless_settled(
+                    run.id, session_operation_lease, RecoveryRequiredReason.COMPATIBILITY_MISMATCH
                 )
                 return False
             try:
@@ -3309,7 +3398,7 @@ class ExecutionServiceImpl:
                 # The callback's True also covers a settlement that deferred
                 # without writing; the coordinator names those cases.
                 if settle_envelope_refusal is None or not await settle_envelope_refusal(exc):
-                    await self._record_recovery_refusal(run.id, session_operation_lease, exc)
+                    await self._mark_recovery_required_unless_settled(run.id, session_operation_lease, _recovery_required_reason_for(exc))
                 return False
             approval_inputs = await run_sync_in_worker(
                 self._approval_inputs_from_frozen,
@@ -3338,10 +3427,8 @@ class ExecutionServiceImpl:
             if session.archived_at is not None or (
                 not self._trained_operator_mode and (active is None or not await run_sync_in_worker(active, session.user_id))
             ):
-                await run_sync_in_worker(
-                    self._session_service.session_operation_authority.mutate,
-                    session_operation_lease.context,
-                    lambda tx: tx.runs.mark_recovery_required(run_id=run.id, reason=RecoveryRequiredReason.COMPATIBILITY_MISMATCH),
+                await self._mark_recovery_required_unless_settled(
+                    run.id, session_operation_lease, RecoveryRequiredReason.COMPATIBILITY_MISMATCH
                 )
                 return False
         if restored is None:
@@ -3354,7 +3441,7 @@ class ExecutionServiceImpl:
                 )
             except ExecutionEnvelopeRefused as exc:
                 if settle_envelope_refusal is None or not await settle_envelope_refusal(exc):
-                    await self._record_recovery_refusal(run.id, session_operation_lease, exc)
+                    await self._mark_recovery_required_unless_settled(run.id, session_operation_lease, _recovery_required_reason_for(exc))
                 return False
         assert run.pipeline_yaml is not None
         shutdown_event = threading.Event()
@@ -3637,19 +3724,7 @@ class ExecutionServiceImpl:
     async def _record_recovery_refusal(
         self, run_id: UUID, session_operation_lease: SessionOperationLease, error: ExecutionEnvelopeRefused
     ) -> None:
-        from elspeth.web.coordination.contracts import RecoveryRequiredReason
-        from elspeth.web.execution.envelope import EnvelopeRecoveryReason
-
-        if error.reason is EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED:
-            reason = RecoveryRequiredReason.IMPLEMENTATION_DRIFT
-        elif error.reason is EnvelopeRecoveryReason.DEPLOYMENT_CHANGED:
-            reason = RecoveryRequiredReason.GENERATION_DRIFT
-        elif error.reason in (EnvelopeRecoveryReason.SECRET_VERSION_CHANGED, EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE):
-            reason = RecoveryRequiredReason.SECRET_VERSION_UNAVAILABLE
-        elif error.reason is EnvelopeRecoveryReason.SOURCE_UNAVAILABLE:
-            reason = RecoveryRequiredReason.INCOMPLETE_SOURCE
-        else:
-            reason = RecoveryRequiredReason.COMPATIBILITY_MISMATCH
+        reason = _recovery_required_reason_for(error)
         await run_sync_in_worker(
             self._session_service.session_operation_authority.mutate,
             session_operation_lease.context,
@@ -3915,38 +3990,6 @@ class ExecutionServiceImpl:
                 blob_reads_current=_blob_reads_current,
             )
         return merge_completion_gates(result, completion_gates, state)
-
-    async def validate_state_with_known_costs(
-        self,
-        state: CompositionState,
-        *,
-        session_operation_context: SessionOperationContext,
-        user_id: str | None = None,
-        session_id: UUID | None = None,
-        completion_gates: CompletionGateFacts | None = None,
-    ) -> tuple[ValidationResult, KnownCostsReport]:
-        """Route-only validation; bypass the shared advisory result memo.
-
-        The memo stores only the base result. Recomputing here ties plugin facts
-        to this exact state and leaves all other validate_state callers alone.
-        """
-        plugin_snapshot = self._plugin_snapshot_for_user(user_id, operation="validation")
-        reports: list[KnownCostsReport] = []
-
-        def _preflight() -> ValidationResult:
-            return self._authoritative_state_preflight_sync(
-                state,
-                plugin_snapshot=plugin_snapshot,
-                user_id=user_id,
-                session_id=session_id,
-                session_operation_context=session_operation_context,
-                known_costs_sink=reports,
-            )
-
-        result = await run_sync_in_worker(_preflight)
-        if len(reports) != 1:
-            raise KnownCostsRouteInvariantError(report_count=len(reports))
-        return merge_completion_gates(result, completion_gates, state), reports[0]
 
     async def _blob_reads_still_current(
         self,
@@ -5226,7 +5269,12 @@ class ExecutionServiceImpl:
             raise
 
         except ExecutionEnvelopeRefused as exc:
-            self._call_async(self._record_recovery_refusal(run_uuid, session_operation_lease, exc))
+            if resume_existing:
+                self._call_async(
+                    self._mark_recovery_required_unless_settled(run_uuid, session_operation_lease, _recovery_required_reason_for(exc))
+                )
+            else:
+                self._call_async(self._record_recovery_refusal(run_uuid, session_operation_lease, exc))
             return None
 
         except (NonResumableRunError, _RunRecoveryRequired) as exc:
@@ -5242,22 +5290,35 @@ class ExecutionServiceImpl:
                     operator_action="none; the reviving process or the next recovery pass settles this run",
                 )
                 return None
-            if isinstance(exc, NonResumableRunError) and resume_existing:
-                # The hook runs inside this handler, so the sibling handlers
-                # above do not see what it raises. An envelope refusal from its
-                # cancel arm is recorded exactly as the handler above does.
+            if resume_existing:
+                # An engine refusal and a precheck refusal take the same
+                # decision. It runs inside this handler, so the sibling
+                # handlers above do not see what it raises. An envelope
+                # refusal from its cancel arm is recorded exactly as the
+                # handler above does.
+                refusal: ResumeRefusalCause | RecoveryRequiredReason = exc.cause if isinstance(exc, NonResumableRunError) else exc.reason
+                engine_cause = refusal if isinstance(refusal, ResumeRefusalCause) else None
                 try:
-                    settled = self._call_async(self._settle_engine_recovery_refusal(run_uuid, session_operation_lease, exc.cause))
+                    settled = self._call_async(self._settle_worker_recovery_refusal(run_uuid, session_operation_lease, engine_cause))
                 except ExecutionEnvelopeRefused as refused:
                     self._call_async(self._record_recovery_refusal(run_uuid, session_operation_lease, refused))
                     return None
-                if settled:
+                if settled is WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY:
+                    _log_refusal_deferred(run_id, engine_refusal=engine_cause is not None, refusal=refusal)
+                    return None
+                if settled is WorkerRecoveryRefusalResult.SETTLED:
                     return None
             refusal_reason = exc.reason if isinstance(exc, _RunRecoveryRequired) else RecoveryRequiredReason.COMPATIBILITY_MISMATCH
             if landscape_db is not None:
                 repositories = RecorderFactory(landscape_db)
                 if repositories.run_coordination.live_leader(run_id=run_id) is not None:
                     return None
+            if resume_existing:
+                # A user cancel committed after the decision is never
+                # overwritten: the write yields and the decision is taken once more.
+                if not self._call_async(self._mark_recovery_required_unless_cancelled(run_uuid, session_operation_lease, refusal_reason)):
+                    self._call_async(self._decide_again_after_a_late_cancel(run_uuid, session_operation_lease, engine_cause, refusal))
+                return None
             self._call_async(
                 run_sync_in_worker(
                     self._session_service.session_operation_authority.mutate,
@@ -5334,6 +5395,11 @@ class ExecutionServiceImpl:
                     if isinstance(exc, SinkEffectCapabilityError)
                     else RecoveryRequiredReason.INCOMPLETE_SOURCE
                 )
+                if resume_existing:
+                    # A resume's late refusal takes the same decision as its
+                    # prechecks: an ended run is left to the recovery pass.
+                    self._call_async(self._mark_recovery_required_unless_settled(run_uuid, session_operation_lease, reason))
+                    return None
                 self._call_async(
                     run_sync_in_worker(
                         self._session_service.session_operation_authority.mutate,

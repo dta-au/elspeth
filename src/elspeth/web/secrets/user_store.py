@@ -28,6 +28,7 @@ from elspeth.contracts.secrets import (
 )
 from elspeth.contracts.security import secret_fingerprint
 from elspeth.core.security.secret_loader import SecretNotFoundError, SecretRef
+from elspeth.web.coordination.database_clock import database_now_default
 from elspeth.web.sessions.models import user_secrets_table
 
 _PBKDF2_ITERATIONS = 480_000
@@ -160,8 +161,8 @@ class RepositoryUserSecretAuthority:
             "encrypted_value": encrypted_value,
             "salt": salt,
             "version": 1,
-            "created_at": sa.func.current_timestamp(),
-            "updated_at": sa.func.current_timestamp(),
+            "created_at": database_now_default(self._dialect),
+            "updated_at": database_now_default(self._dialect),
         }
         stmt: Any
         if self._dialect == "sqlite":

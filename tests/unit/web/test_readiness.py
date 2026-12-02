@@ -33,6 +33,12 @@ from elspeth.web.readiness import (
 )
 from elspeth.web.schema_probe import SchemaState
 from elspeth.web.sessions.engine import create_session_engine
+from tests.helpers.readiness_deadlines import raise_readiness_deadlines
+
+# Bound on a probe worker thread starting. The wait returns as soon as the
+# thread enters, so the bound only matters when entry never happens; on a
+# loaded CI runner a thread start has taken longer than one second.
+_WORKER_ENTRY_SECONDS = 30.0
 
 
 def _ok(name: str) -> tuple[ReadinessCheck, ...]:
@@ -56,7 +62,7 @@ class TestReadinessProbeRunner:
 
         try:
             leading = asyncio.create_task(runner.run("data_dir", ("data_dir",), blocked))
-            assert await asyncio.to_thread(entered.wait, 1.0)
+            assert await asyncio.to_thread(entered.wait, _WORKER_ENTRY_SECONDS)
 
             duplicates = await asyncio.gather(*(runner.run("data_dir", ("data_dir",), blocked) for _ in range(20)))
             assert calls == 1
@@ -130,7 +136,7 @@ class TestReadinessProbeRunner:
 
         task = asyncio.create_task(runner.run("data_dir", ("data_dir",), blocked))
         try:
-            assert await asyncio.to_thread(entered.wait, 1.0)
+            assert await asyncio.to_thread(entered.wait, _WORKER_ENTRY_SECONDS)
             await asyncio.wait_for(asyncio.to_thread(runner.close), timeout=0.5)
             closed = await runner.run("blob_dir", ("blob_dir",), _ok, "blob_dir")
             assert closed == (ReadinessCheck("blob_dir", False, "probe runner closed"),)
@@ -216,7 +222,7 @@ class TestReadinessProbeRunner:
 
         task = asyncio.create_task(runner.run("payload_store", ("payload_store",), blocked))
         try:
-            assert await asyncio.to_thread(entered.wait, 1.0)
+            assert await asyncio.to_thread(entered.wait, _WORKER_ENTRY_SECONDS)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
@@ -252,7 +258,7 @@ class TestReadinessProbeRunner:
 
         task = asyncio.create_task(runner.run("landscape", ("landscape_db", "landscape_schema"), failing))
         try:
-            assert await asyncio.to_thread(entered.wait, 1.0)
+            assert await asyncio.to_thread(entered.wait, _WORKER_ENTRY_SECONDS)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
@@ -300,7 +306,7 @@ class TestReadinessProbeRunner:
 
         task = asyncio.create_task(runner.run("session", ("session_db", "session_schema"), blocked_failure))
         try:
-            assert await asyncio.to_thread(entered.wait, 1.0)
+            assert await asyncio.to_thread(entered.wait, _WORKER_ENTRY_SECONDS)
             runner.close()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(asyncio.shield(task), timeout=0.25)
@@ -421,8 +427,10 @@ class TestReadinessCache:
         assert await follower == self._report()
 
     @pytest.mark.asyncio
-    async def test_completed_task_is_harvested_without_original_waiter(self) -> None:
+    async def test_completed_task_is_harvested_without_original_waiter(self, monkeypatch: pytest.MonkeyPatch) -> None:
         cache = ReadinessCache()
+        # One instant, so a slow resume cannot age the harvested report past the TTL.
+        monkeypatch.setattr(cache, "_now", lambda: 100.0)
         started = asyncio.Event()
         release = asyncio.Event()
         calls = 0
@@ -764,6 +772,8 @@ class TestReadinessDatabaseChecks:
         def fail(*_args: object, **_kwargs: object) -> _FakeEngine:
             raise RuntimeError("RAW_URL_SENTINEL RAW_SQL_SENTINEL RAW_DRIVER_SENTINEL")
 
+        # Real directory probes run; a timeout would replace the failure class asserted below.
+        raise_readiness_deadlines(monkeypatch)
         monkeypatch.setattr(readiness, "create_session_engine", fail)
         monkeypatch.setattr(readiness, "create_engine", fail)
         runner = ReadinessProbeRunner()
@@ -1011,6 +1021,8 @@ class TestReadinessAuthAndReport:
 
     @pytest.mark.asyncio
     async def test_report_refuses_r11_and_logs_auth_mode(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Real connection and directory probes run; this asserts the exact failed set.
+        raise_readiness_deadlines(monkeypatch)
         settings = _settings_stub(tmp_path, workflow_governance="on", compartment_id="compartment-a")
         session_engine = create_session_engine(f"sqlite:///{tmp_path / 'session.db'}")
         monkeypatch.setattr(readiness, "probe_session_schema", lambda conn: SchemaState.CURRENT)
@@ -1046,6 +1058,8 @@ class TestReadinessAuthAndReport:
 
     @pytest.mark.asyncio
     async def test_report_has_exact_order_and_unique_names(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Real connection and directory probes run; this asserts a ready report.
+        raise_readiness_deadlines(monkeypatch)
         settings = _settings_stub(tmp_path)
         session_engine = create_session_engine(f"sqlite:///{tmp_path / 'session.db'}")
         monkeypatch.setattr(readiness, "probe_session_schema", lambda conn: SchemaState.CURRENT)
@@ -1116,6 +1130,8 @@ class TestInstanceMembershipCheck:
     async def test_report_is_not_ready_while_draining_and_names_only_that_check(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        # Real connection and directory probes run; this asserts the exact failed set.
+        raise_readiness_deadlines(monkeypatch)
         settings = _settings_stub(tmp_path)
         session_engine = create_session_engine(f"sqlite:///{tmp_path / 'session.db'}")
         monkeypatch.setattr(readiness, "probe_session_schema", lambda conn: SchemaState.CURRENT)

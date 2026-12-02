@@ -39,8 +39,13 @@ from tenacity import (
 
 from elspeth.contracts.config import RuntimeRetryProtocol
 from elspeth.contracts.errors import MaxRetriesExceeded
+from elspeth.engine.admission import WorkAdmissionRefused, admit_work
 
 T = TypeVar("T")
+
+
+class RetryShutdownRequestedError(WorkAdmissionRefused):
+    """RetryManager stopped at an explicit cooperative shutdown boundary."""
 
 
 class RetryManager:
@@ -102,15 +107,15 @@ class RetryManager:
         last_error: BaseException | None = None
 
         def raise_if_shutdown_requested(when: str) -> None:
-            if shutdown_event is not None and shutdown_event.is_set():
-                raise InterruptedError(f"shutdown requested {when}")
+            if admit_work(shutdown_event) is None:
+                raise RetryShutdownRequestedError(f"shutdown requested {when}")
 
         def interruptible_sleep(seconds: float) -> None:
             if shutdown_event is None:
                 time.sleep(seconds)
                 return
             if shutdown_event.wait(timeout=seconds):
-                raise InterruptedError("shutdown requested during retry wait")
+                raise RetryShutdownRequestedError("shutdown requested during retry wait")
 
         # Use tenacity's before_sleep hook to invoke on_retry callback.
         # This ensures callback fires ONLY when a retry is actually scheduled,

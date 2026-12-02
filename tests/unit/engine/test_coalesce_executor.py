@@ -150,6 +150,10 @@ class _TokenManagerDouble:
     def __init__(self) -> None:
         self.coalesce_tokens = _CallRecorder(_coalesce_tokens_impl)
 
+    def is_release_group(self, run_id: str, group_id: str) -> bool:
+        """These coalesce-only fixtures contain ordinary fork groups."""
+        return False
+
 
 class _SpanFactorySentinel:
     pass

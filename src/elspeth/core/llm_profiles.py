@@ -129,6 +129,7 @@ class LLMProfileSettings(BaseModel):
     timeout_seconds: float = Field(default=60.0, gt=0, le=300, repr=False)
     max_tokens: int | None = Field(default=None, gt=0, le=131072, repr=False)
     temperature: float | None = Field(default=None, ge=0.0, le=2.0, strict=True, allow_inf_nan=False, repr=False)
+    pool_size: int | None = Field(default=None, ge=1, strict=True, repr=False)
 
     @model_validator(mode="after")
     def _validate_provider_binding(self) -> LLMProfileSettings:
@@ -225,6 +226,7 @@ class RuntimeLLMProfile:
                 *provider_fields[settings.provider],
                 ("max_tokens", settings.max_tokens),
                 ("pricing_model", settings.pricing_model),
+                ("pool_size", settings.pool_size),
             )
             if value is not None
         )
@@ -247,6 +249,7 @@ def lower_llm_profile_options(
     profile: RuntimeLLMProfile,
     safe_options: Mapping[str, object],
     *,
+    component_kind: Literal["source", "transform"] = "transform",
     private_fields: frozenset[str] = LLM_PROFILE_PRIVATE_FIELDS,
 ) -> tuple[dict[str, object], dict[str, object]]:
     """Return ``(executable_options, audit_safe_options)`` for a resolved profile.
@@ -280,6 +283,16 @@ def lower_llm_profile_options(
     if profile.provider != "azure":
         executable["model"] = profile.model
     executable.update(profile.provider_options)
+    mode = safe_options["query_input_mode"] if "query_input_mode" in safe_options else None
+    # Source configs have no pool_size. Ordered transforms consume earlier
+    # query results, so they also run sequentially.
+    if component_kind == "source" or mode == "ordered":
+        if "pool_size" in executable:
+            del executable["pool_size"]
+    elif "pool_size" in executable and executable["pool_size"] != 1 and mode not in (None, "upstream"):
+        # CLI environment expansion follows this pass. Refuse an unresolved
+        # mode rather than allowing it to become ordered with a retained pool.
+        raise ValueError("profile pool_size above 1 requires a literal query_input_mode of upstream or ordered")
     if profile.credential_ref is not None:
         assert profile.credential_scope is not None
         executable["api_key"] = {

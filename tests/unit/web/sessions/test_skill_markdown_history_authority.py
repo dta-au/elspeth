@@ -7,6 +7,7 @@ import hashlib
 import inspect
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -17,6 +18,7 @@ from sqlalchemy import event, select
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer.service import ComposerServiceImpl
+from elspeth.web.coordination.database_clock import database_now
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import skill_markdown_history_table
 from elspeth.web.sessions.protocol import SessionServiceProtocol
@@ -82,17 +84,19 @@ def test_exact_insert_is_true_and_duplicate_is_false_with_database_clock(engine)
     content = "# Composer skill"
     skill_hash = _hash(content)
     with engine.connect() as conn:
-        before = conn.exec_driver_sql("SELECT CURRENT_TIMESTAMP").scalar_one()
+        before = database_now(conn)
 
     assert authority.upsert_exact(skill_hash=skill_hash, filename="pipeline_composer.md", content=content) is True
     assert authority.upsert_exact(skill_hash=skill_hash, filename="pipeline_composer.md", content=content) is False
 
     with engine.connect() as conn:
         row = conn.execute(select(skill_markdown_history_table)).mappings().one()
-        after = conn.exec_driver_sql("SELECT CURRENT_TIMESTAMP").scalar_one()
+        after = database_now(conn)
     assert row["hash"] == skill_hash
     assert row["first_seen_at"] is not None
-    assert before <= row["first_seen_at"].isoformat(sep=" ") <= after
+    first_seen_at = row["first_seen_at"]
+    first_seen_at = first_seen_at.replace(tzinfo=UTC) if first_seen_at.tzinfo is None else first_seen_at
+    assert before <= first_seen_at <= after
 
 
 def test_conflicting_existing_filename_raises_integrity_error(engine) -> None:

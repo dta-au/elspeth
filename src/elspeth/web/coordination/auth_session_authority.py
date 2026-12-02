@@ -5,7 +5,8 @@ from datetime import UTC, datetime
 from sqlalchemy import Engine, delete, insert, select, update
 
 from elspeth.contracts.auth import AuthProviderType
-from elspeth.web.coordination.membership_authority import _DATABASE_CLOCK_SQL, _database_clock_value
+from elspeth.web.coordination.database_clock import database_now_value
+from elspeth.web.coordination.membership_authority import _DATABASE_CLOCK_SQL
 from elspeth.web.sessions.models import auth_session_families_table as families
 
 
@@ -22,7 +23,7 @@ class RepositoryAuthSessionAuthority:
 
     def create(self, *, family_id: str, identity_id: str, provider: AuthProviderType, expires_at: int) -> None:
         with self._engine.begin() as conn:
-            now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
             expired = (
                 conn.execute(
                     select(families.c.family_id)
@@ -47,7 +48,7 @@ class RepositoryAuthSessionAuthority:
 
     def is_active(self, *, family_id: str, identity_id: str, provider: AuthProviderType) -> bool:
         with self._engine.connect() as conn:
-            now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
             return (
                 conn.execute(
                     select(families.c.family_id).where(
@@ -63,7 +64,7 @@ class RepositoryAuthSessionAuthority:
 
     def revoke(self, *, family_id: str, identity_id: str, provider: AuthProviderType) -> None:
         with self._engine.begin() as conn:
-            now = _database_clock_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
+            now = database_now_value(conn.exec_driver_sql(self._clock_sql).scalar_one())
             conn.execute(
                 update(families)
                 .where(

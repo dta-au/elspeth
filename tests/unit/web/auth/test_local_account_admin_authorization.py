@@ -120,7 +120,7 @@ async def test_expired_admin_grant_cannot_manage_local_credentials(tmp_path: Pat
         assert before.json()["local_accounts"] is True
 
         # Advance the authority's database-clock boundary, leaving the bearer valid.
-        monkeypatch.setattr(identity_authority, "_database_clock_value", lambda _value: expires_at + timedelta(seconds=1))
+        monkeypatch.setattr(identity_authority, "database_now_value", lambda _value: expires_at + timedelta(seconds=1))
         after = await client.get("/api/auth/admin/people/capabilities", headers=headers)
         assert after.status_code == 200
         assert after.json()["local_accounts"] is False

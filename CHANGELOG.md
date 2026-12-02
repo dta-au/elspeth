@@ -8,6 +8,121 @@ The full history is in the repository's releases and commit history.
 
 ---
 
+## 0.8.20 - 2026-12-01
+
+The Web Composer's per-row input cost estimate on LLM nodes, added in
+0.8.19, is removed, and the `/validate` response no longer carries
+`known_costs`. Validating a pipeline with inline LLM prompts is served from
+the validation cache again, and the first validate in a process no longer
+loads tokenizer files. Web server recovery honours a user's cancel, a stop
+ends a run `interrupted` only when it kept the run from recorded work, a
+stopped resume writes the rows it had already decided, and a merge fired by a
+lost branch reaches its sink. The session epoch stays at 79
+and the Landscape epoch at 51, so 0.8.19 session and Landscape stores open
+unchanged. Resuming a run across a release is not supported, so finish or
+abandon interrupted runs before upgrading; see the upgrade notes. The dated
+entry does not establish qualification, a published tag or an image.
+
+### Upgrade notes
+
+- **No schema epoch change.** The session epoch stays at 79 and the Landscape
+  epoch at 51, and no table, column or CHECK changes, so 0.8.19 session and
+  Landscape stores open unchanged. This authorizes no migration, reset,
+  restamping or downgrade.
+- **Upgrading from 0.8.18 or earlier: apply the 0.8.19 and 0.8.18 upgrade
+  notes first.**
+- **Finish or abandon interrupted runs before upgrading.** Resuming a run
+  across a release is not supported. After this upgrade every interrupted web
+  run is refused, and so is a CLI run with an LLM step (this release changes
+  the LLM transform's source again) or with a config gate, coalesce, queue or
+  row union (these record the ELSPETH version).
+- **Run `elspeth join` followers on the same release as their leader.** A
+  CLI settings file with `llm_profiles` now resolves to a different settings
+  hash, so a follower on an earlier release is refused with `join_refused`.
+- **Breaking: the `/validate` response no longer carries `known_costs`.** A
+  client that reads the field must stop. There is no compatibility response.
+- **`tiktoken` is no longer a direct requirement.** The `llm`, `webui` and
+  `all` extras no longer declare it. It stays installed as a LiteLLM
+  dependency, and no locked version changes.
+- **A run fails with `AuditIntegrityError` when the recorded losses of an
+  aggregation group that has no verdict yet contradict the group's record.**
+  This applies to losses recorded at an aggregation (collector) group: when
+  such a loss names a group that has no group record, or the group has more
+  lost members than members. It is checked when a resume decides what work is
+  left and restores its aggregation groups, and when a stop decides whether a
+  run still owes work.
+
+### Removed
+
+- Web Composer: the graph view's node card for an LLM node no longer shows
+  the known uncached input cost per row, and the `/validate` response no
+  longer carries `known_costs`.
+
+### Changed
+
+- Web Composer: validating a pipeline whose LLM prompts are written inline is
+  served from the validation cache again, so a change to the pipeline no
+  longer runs one more full validation than needed. Secret references and
+  prompt-file bindings still skip the cache.
+- The first validate in each web server process no longer loads tokenizer
+  files, which took about 0.2 s.
+
+### Fixed
+
+- An operator LLM profile can set `pool_size` to bound concurrent provider
+  calls for each profile-bound LLM transform; ordered queries remain sequential.
+  Concurrency applies to the queries within one row. On the web, a pooled
+  multi-query transform keeps the one-hour capacity-retry budget instead of
+  the 30-second bound for sequential ones.
+- Web server recovery honours a user's cancel. When recovery resumes a web
+  run that is pending or running and already carries a cancel, the run ends
+  cancelled by the user instead of being held for recovery. This includes a
+  cancel that arrives while recovery is still deciding. Recovery refuses to
+  resume a run that has already ended.
+- A `best_effort` coalesce that writes directly to a sink no longer fails the
+  run when the merge is fired by the loss of its last branch: the merged row
+  reaches the sink, as it does when an arriving branch fires the merge. Such
+  a run could not be resumed either.
+- A stop ends a run `interrupted` only when the run recorded work the stop
+  kept it from doing. A stop that comes after all work is done ends the run
+  with the status its work produced. A run whose interrupted status cannot
+  be established ends `failed`, a status a resume accepts; it never ends
+  `completed`.
+- A resume that is stopped after its preflights writes the rows that were
+  already decided and waiting for a sink before the stop, and starts no
+  further work. The next resume writes everything else, and each row is
+  written exactly once across the resumes. A stop that is already set when
+  the resume starts writes nothing.
+- A group loss that the run applied in memory is recorded as adopted in the
+  same commit as the work that caused it, and a resume reads it from the
+  record instead of replaying it. No column or name changes.
+- `rows_coalesced` includes merges fired by a timeout or end of input at a
+  terminal coalesce.
+- On SQLite, the web sessions database clock keeps millisecond precision.
+  LLM call times in the audit trail were anchored to a whole-second clock
+  and could be recorded up to one second early. PostgreSQL is unchanged.
+
+### Known issues
+
+- A `require_all` coalesce that writes straight to a sink, and is not itself
+  inside another fork's branch, ends its run as failed instead of completed
+  with failures when one branch's row error is routed to a sink; the failed
+  row is still written to that sink and nothing is merged. Workaround
+  (measured): route that branch's row errors to discard instead; the failed
+  row is then not written anywhere. Inside another fork's branch the same
+  case ends completed with failures. (Present since at least 0.8.16; fix
+  planned for 0.8.21.)
+- A web run whose run record ends at the moment a resume is deciding about
+  it can be left marked as needing recovery, although its run record shows
+  it ended; recovery does not settle it. (Present before this release.)
+
+### Publication and acceptance
+
+Automatic image publication from main remains held. The 0.8.20 tag and
+container publication follow successful required checks and the protected
+merge. Operator signing, live-provider acceptance and deployment remain
+separate steps.
+
 ## 0.8.19 - 2026-11-30
 
 Web server recovery that settles stuck runs with a reason, a known per-row

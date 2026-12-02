@@ -76,6 +76,7 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_lifecycle_repository import _IMMUTABLE_SUCCESS_RUN_STATUSES
 from elspeth.core.landscape.schema import SOURCE_COMPLETE_LIFECYCLE_STATES, rows_table
 from elspeth.engine._best_effort import best_effort
+from elspeth.engine.admission import record_work_prevented, shutdown_requested, work_was_prevented
 from elspeth.engine.barrier_coordination import BarrierJournalRestoreContext
 from elspeth.engine.executors.replay_sink_effect import verify_virtual_sink_members
 from elspeth.engine.orchestrator.aggregation import check_aggregation_timeouts
@@ -116,6 +117,7 @@ from elspeth.engine.retry import RetryManager
 
 if TYPE_CHECKING:
     from elspeth.contracts.payload_store import PayloadStore
+    from elspeth.contracts.scheduler import CollectorGroupAwaitingVerdict
     from elspeth.core.checkpoint import CheckpointManager
     from elspeth.core.checkpoint.recovery import RecoveryManager
     from elspeth.core.config import ElspethSettings
@@ -225,7 +227,6 @@ def run_resume_processing_loop(
     loop_ctx: LoopContext,
     *,
     shutdown_event: threading.Event | None = None,
-    source_snapshot_rows_processed: bool = False,
     flush_end_of_input: bool = True,
 ) -> bool:
     """Re-drive a resumed run's durable scheduler work, then flush barriers at end of input.
@@ -258,20 +259,17 @@ def run_resume_processing_loop(
     coalesce_node_map = dict(loop_ctx.coalesce_node_map)
     row_union_executor = processor.row_union_executor
 
-    # A buffered-only resume carries restored aggregation/coalesce state. If
-    # shutdown is already requested, honor it before any end-of-source flush
-    # work so buffered state is checkpointed again instead of being flushed to
-    # sinks.
-    interrupted_by_shutdown = shutdown_event is not None and shutdown_event.is_set()
+    # A stop already requested is honoured before any sweep or end-of-input
+    # flush, so restored barrier state stays pending for the next checkpoint
+    # instead of being failed or flushed to sinks.
+    stop_at_entry = shutdown_requested(shutdown_event)
 
     # elspeth-0bffbd1af1 / elspeth-321f335ff2: restored pending groups carry
     # backdated arrival anchors, so a group whose timeout expired during
     # downtime is already stale HERE — sweep it closed before the scheduler
-    # drain can supply its missing branch and complete it. Skipped on an
-    # already-requested shutdown so restored barrier state stays pending for
-    # the next checkpoint instead of being failed by the sweep. Coalesce
-    # before row_union: the same order as every other sweep boundary.
-    if not interrupted_by_shutdown and coalesce_executor is not None:
+    # drain can supply its missing branch and complete it. Coalesce before
+    # row_union: the same order as every other sweep boundary.
+    if not stop_at_entry and coalesce_executor is not None:
         handle_coalesce_timeouts(
             coalesce_executor=coalesce_executor,
             coalesce_node_map=coalesce_node_map,
@@ -281,7 +279,7 @@ def run_resume_processing_loop(
             pending_tokens=pending_tokens,
         )
 
-    if not interrupted_by_shutdown and row_union_executor is not None:
+    if not stop_at_entry and not shutdown_requested(shutdown_event) and row_union_executor is not None:
         handle_row_union_timeouts(
             row_union_executor=row_union_executor,
             processor=processor,
@@ -289,18 +287,26 @@ def run_resume_processing_loop(
             counters=counters,
         )
 
-    if not interrupted_by_shutdown and processor.has_scheduled_work():
-        # Freshly ingested snapshot rows already contributed their terminal
-        # results to pending_tokens. The durable PENDING_SINK rehydration sees
-        # those same tokens; retain only results not accumulated this pass.
-        already_pending = (
-            {token.token_id for bucket in pending_tokens.values() for token, _ in bucket} if source_snapshot_rows_processed else set()
-        )
+    if processor.has_scheduled_work():
+        # Under a stop the drain starts no claim: it hands decided rows that
+        # await a sink back to this pass and records any work it leaves
+        # waiting. Tokens already queued for a sink in this pass (freshly
+        # ingested snapshot rows, rows a timeout sweep above released) come
+        # back from the same rehydration; retain only results not
+        # accumulated this pass.
+        already_pending = {token.token_id for bucket in pending_tokens.values() for token, _ in bucket}
         results = processor.drain_scheduled_work(ctx)
         newly_recovered = tuple(result for result in results if result.token.token_id not in already_pending)
         counters.rows_processed += len({result.token.row_id for result in newly_recovered})
         accumulate_row_outcomes(newly_recovered, counters, pending_tokens)
 
+    # The stop prevents work only where the run still owes some: the drain
+    # recorded rows it left waiting, and barrier state the skipped sweeps and
+    # end-of-input flush would have resolved is read here. A stop that
+    # prevented nothing does not interrupt.
+    if shutdown_requested(shutdown_event) and processor.owed_barrier_work().any:
+        record_work_prevented(processor.work_prevented)
+    interrupted_by_shutdown = work_was_prevented(processor.work_prevented)
     if not interrupted_by_shutdown and flush_end_of_input:
         # CRITICAL: Flush remaining barriers only at true end-of-source.
         # ADR-030 §D steps 2-3 (slice 3): journal-quiescence gate, then the
@@ -316,6 +322,8 @@ def run_resume_processing_loop(
             coalesce_node_map=coalesce_node_map,
         )
 
+        if work_was_prevented(processor.work_prevented):
+            return True
         if processor.has_unresolved_scheduler_work():
             active_work = "; ".join(processor.summarize_unresolved_scheduler_work()) or "<unknown>"
             raise OrchestrationInvariantError(
@@ -751,6 +759,7 @@ class ResumeCoordinator:
         # failure ceremony like sweep_deferred_invariants_or_crash.
         assert_bound_groups_settled_from_audit(self._db, run_id, graph)
         terminal_status, audit_counters = derive_resume_terminal_status_from_audit(factory, run_id)
+        heartbeat.check_and_raise()
         factory.run_lifecycle.finalize_run(terminal_status, coordination_token=coordination_token)
         result = audit_counters.to_run_result(run_id, terminal_status)
 
@@ -1044,6 +1053,8 @@ class ResumeCoordinator:
             # additional database query cannot change the branch decision.
             has_active_scheduler_work = not state.has_restored_barrier_work and factory.scheduler.count_active_work(run_id=run_id) > 0
             pending_empty_collector_groups: tuple[tuple[str, str], ...] = ()
+            collector_groups_awaiting_verdict: tuple[CollectorGroupAwaitingVerdict, ...] = ()
+            has_unadopted_group_loss = False
             if not state.has_restored_barrier_work and not has_active_scheduler_work:
                 require_all_opener_node_ids = tuple(
                     str(node_id)
@@ -1054,14 +1065,20 @@ class ResumeCoordinator:
                     run_id=run_id,
                     opener_node_ids=require_all_opener_node_ids,
                 )
-            if has_active_scheduler_work or pending_empty_collector_groups or snapshot_rows:
+                # A group known only to the loss ledger has no journal row
+                # either; the restore rebuilds it and the first intake pass
+                # closes it.
+                collector_groups_awaiting_verdict = factory.barrier_restore.collector_groups_awaiting_verdict(
+                    run_id=run_id,
+                    closers=graph.get_group_bindings().collector_closers(),
+                )
+                # A loss no leader has adopted is replayed by the first intake
+                # pass, whatever its closer and whatever the group's policy.
+                has_unadopted_group_loss = bool(factory.scheduler.list_unadopted_group_losses(run_id=run_id))
+            has_owed_group_work = bool(pending_empty_collector_groups or collector_groups_awaiting_verdict or has_unadopted_group_loss)
+            if has_active_scheduler_work or has_owed_group_work or snapshot_rows:
                 resume_failure_counter_baseline = _derive_resume_failure_counter_baseline(factory, run_id)
-            if (
-                not state.has_restored_barrier_work
-                and not has_active_scheduler_work
-                and not pending_empty_collector_groups
-                and not snapshot_rows
-            ):
+            if not state.has_restored_barrier_work and not has_active_scheduler_work and not has_owed_group_work and not snapshot_rows:
                 check_combined_coordination_latch()
                 # No work and no restored barrier holds: nothing remains for a
                 # journal restore to mint, so the coverage check is complete here.
@@ -1290,25 +1307,6 @@ class ResumeCoordinator:
                 coordination_token=coordination_token,
             )
 
-            preflight_retry_manager = RetryManager(RuntimeRetryConfig.from_settings(settings.retry)) if settings is not None else None
-            try:
-                # The processor is built and the barrier journal restored (which
-                # mints the work of committed coalesce/aggregation residuals):
-                # every token must now be decided or covered before anything is
-                # re-driven or written to a sink.
-                refuse_unaccounted_resume(factory, coordination_token)
-                run_transform_runtime_preflights(
-                    factory,
-                    run_id,
-                    config,
-                    run_ctx.ctx,
-                    retry_manager=preflight_retry_manager,
-                    shutdown_event=shutdown_event,
-                )
-            except BaseException as pending_exc:
-                cleanup_plugins(config, run_ctx.ctx, include_source=False, pending_exc=pending_exc)
-                raise
-
             loop_ctx = LoopContext(
                 counters=ExecutionCounters(),
                 pending_tokens={name: [] for name in config.sinks},
@@ -1319,6 +1317,34 @@ class ResumeCoordinator:
                 coalesce_executor=run_ctx.coalesce_executor,
                 coalesce_node_map=run_ctx.coalesce_node_map,
             )
+            preflight_retry_manager = RetryManager(RuntimeRetryConfig.from_settings(settings.retry)) if settings is not None else None
+            try:
+                # The processor is built and the barrier journal restored (which
+                # mints the work of committed coalesce/aggregation residuals):
+                # every token must now be decided or covered before anything is
+                # re-driven or written to a sink.
+                refuse_unaccounted_resume(factory, coordination_token)
+                try:
+                    run_transform_runtime_preflights(
+                        factory,
+                        run_id,
+                        config,
+                        run_ctx.ctx,
+                        retry_manager=preflight_retry_manager,
+                        shutdown_event=shutdown_event,
+                        check_coordination_latch=check_coordination_latch,
+                    )
+                except GracefulShutdownError:
+                    # Restore may have remapped batches and rebuilt barrier
+                    # scalars. Retain that state without dispatching work or
+                    # entering the sink path merely to reach its checkpoint.
+                    if check_coordination_latch is not None:
+                        check_coordination_latch()
+                    self._checkpoints.checkpoint_interrupted_progress(loop_ctx, coordination_token=coordination_token)
+                    raise
+            except BaseException as pending_exc:
+                cleanup_plugins(config, run_ctx.ctx, include_source=False, pending_exc=pending_exc)
+                raise
 
             cleanup_pending_exc: BaseException | None = None
             try:
@@ -1334,7 +1360,9 @@ class ResumeCoordinator:
                     )
                 quarantine_router = QuarantineRouter(ceremony=self._ceremony)
                 for source_name, source_id, row_index, source_row in source_snapshot_rows:
-                    if shutdown_event is not None and shutdown_event.is_set():
+                    if shutdown_requested(shutdown_event):
+                        # This snapshot row and any after it are not ingested.
+                        record_work_prevented(run_ctx.processor.work_prevented)
                         break
                     if check_coordination_latch is not None:
                         check_coordination_latch()
@@ -1407,7 +1435,6 @@ class ResumeCoordinator:
                 interrupted = run_resume_processing_loop(
                     loop_ctx,
                     shutdown_event=shutdown_event,
-                    source_snapshot_rows_processed=bool(source_snapshot_rows),
                 )
 
                 # 4. Flush + write sinks with checkpoint advancement

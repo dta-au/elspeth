@@ -140,6 +140,14 @@ class GroupBindingRegistry:
     def by_closer_node(self) -> dict[NodeID, GroupBinding]:
         return {b.closer_node_id: b for b in self.bindings}
 
+    def collector_closers(self) -> tuple[tuple[str, str, str], ...]:
+        """``(closer_name, closer_node_id, policy)`` for every collector-closed group binding."""
+        return tuple(
+            (binding.closer_name, str(binding.closer_node_id), binding.policy)
+            for binding in self.bindings
+            if binding.closer_kind is CloserKind.COLLECTOR
+        )
+
     def is_error_routable_closer(self, name: str) -> bool:
         """Whether ``name`` is a legal rule-9 ``on_error`` closer target at
         RUNTIME (spec §7 rule 9, WS3 Task 9b): any bound closer — coalesce,

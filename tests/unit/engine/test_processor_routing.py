@@ -1198,15 +1198,17 @@ class TestCompleteCoalesceMerge:
             coalesce_name=CoalesceName("merge"),
             consumed_tokens=(held_token,),
             merged_token=merged_token,
+            join_group_id="join-1",
             coalesce_node_id=coalesce_node,
             ctx=ctx,
         )
 
-        # The merged token was driven to its terminal coalesce sink handoff:
-        # the merged token resolves the coalesce on_success sink.
+        # The merged token is handed to its terminal coalesce's own sink, on
+        # the coalesced path, as an arrival-fired merge is.
         assert len(results) == 1
         assert results[0].token.token_id == "merged-1"
-        assert (results[0].outcome, results[0].path) == (TerminalOutcome.SUCCESS, TerminalPath.DEFAULT_FLOW)
+        assert (results[0].outcome, results[0].path) == (TerminalOutcome.SUCCESS, TerminalPath.COALESCED)
+        assert results[0].join_group_id == "join-1"
         assert results[0].sink_name == "merged_sink"
         assert results[0].scheduler_pending_sink is True
 
@@ -1442,9 +1444,36 @@ class TestNotifyCoalesceOfLostBranch:
         assert "not enough branches" in results[0].error.message
 
     def test_lost_branch_triggers_terminal_merge(self) -> None:
-        """Branch loss triggers merge at terminal coalesce → COALESCED result."""
-        _, factory = _make_factory()
-        merged_token = make_token_info(data={"merged": True})
+        """Branch loss triggers merge at terminal coalesce → COALESCED result with a durable sink handoff.
+
+        The merged row's pending sink write is journal-durable the moment the
+        merge fires (as on the arrival-fired path), so the merged token and its
+        row must exist in the audit DB, and the result carries the handoff.
+        """
+        db, factory = _make_factory()
+        row = factory.data_flow.create_row_with_token(
+            source_node_id="source-0",
+            row_index=0,
+            source_row_index=0,
+            ingest_sequence=0,
+            data={},
+            coordination_token=leader_coordination_token(factory, "test-run"),
+        )[0]
+        factory.data_flow.register_node(
+            plugin_name="coalesce:merge",
+            node_type=NodeType.COALESCE,
+            plugin_version="1.0",
+            config={},
+            node_id="coalesce::merge",
+            schema_config=_DYNAMIC_SCHEMA,
+            coordination_token=leader_coordination_token(factory, "test-run"),
+        )
+        merged_token = make_token_info(row_id=row.row_id, token_id="merged-1", data={"merged": True})
+        factory.data_flow.create_token(
+            row.row_id,
+            token_id="merged-1",
+            coordination_token=leader_coordination_token(factory, "test-run"),
+        )
         coalesce = create_autospec(CoalesceExecutor, instance=True)
         coalesce.notify_branch_lost.return_value = CoalesceOutcome(
             held=False,
@@ -1462,7 +1491,7 @@ class TestNotifyCoalesceOfLostBranch:
             coalesce_on_success_map={CoalesceName("merge"): "output"},
         )
         token = TokenInfo(
-            row_id="row-1",
+            row_id=row.row_id,
             token_id="token-1",
             row_data=make_row({}),
             lineage_path=(LineageFrame(kind=FrameKind.FORK, group_id="fg-path_a", member_key="path_a"),),
@@ -1477,6 +1506,20 @@ class TestNotifyCoalesceOfLostBranch:
         assert len(results) == 1
         _assert_outcome_pair(results[0], TerminalOutcome.SUCCESS, TerminalPath.COALESCED)
         assert results[0].sink_name == "output"
+        assert results[0].token.token_id == "merged-1"
+        assert results[0].scheduler_pending_sink is True
+        # The merged row's pending sink write is already journal-durable.
+        from sqlalchemy import select
+
+        from elspeth.core.landscape.schema import token_work_items_table
+
+        with db.connection() as conn:
+            status, pending_sink_name = conn.execute(
+                select(token_work_items_table.c.status, token_work_items_table.c.pending_sink_name).where(
+                    token_work_items_table.c.token_id == "merged-1"
+                )
+            ).one()
+        assert (status, pending_sink_name) == ("pending_sink", "output")
 
     def test_lost_branch_terminal_merge_missing_sink_mapping_raises(self) -> None:
         """Terminal coalesce merge from branch loss must have sink mapping."""

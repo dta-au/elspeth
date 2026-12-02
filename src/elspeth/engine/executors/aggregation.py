@@ -43,6 +43,7 @@ from elspeth.contracts.types import NodeID, StepResolver
 from elspeth.core.canonical import stable_hash
 from elspeth.core.config import AggregationSettings
 from elspeth.core.landscape.execution_repository import ExecutionRepository
+from elspeth.engine.admission import AdmissionPermit, WorkAdmissionRefused, admit_work
 from elspeth.engine.aggregation_result import aggregation_result_members, validated_quarantined_indices
 from elspeth.engine.clock import DEFAULT_CLOCK
 from elspeth.engine.executors.batch_contract_validation import (
@@ -441,6 +442,7 @@ class AggregationExecutor:
     def _invoke_batch_transform(
         self,
         *,
+        permit: AdmissionPermit,
         transform: BatchTransformProtocol,
         pipeline_rows: Sequence[PipelineRow],
         ctx: PluginContext,
@@ -454,6 +456,7 @@ class AggregationExecutor:
         """
         start = time.perf_counter()
         try:
+            permit.consume()
             result = transform.process(list(pipeline_rows), ctx)
             duration_ms = (time.perf_counter() - start) * 1000
         except (RunLeadershipLostError, RunMembershipLostError):
@@ -504,6 +507,7 @@ class AggregationExecutor:
     def _run_flush_transform(
         self,
         *,
+        permit: AdmissionPermit,
         node_id: NodeID,
         node: _AggregationNodeState,
         transform: BatchTransformProtocol,
@@ -532,6 +536,7 @@ class AggregationExecutor:
         try:
             self._validate_batch_inputs(node_id, transform, pipeline_rows)
             result, duration_ms = self._invoke_batch_transform(
+                permit=permit,
                 transform=transform,
                 pipeline_rows=pipeline_rows,
                 ctx=ctx,
@@ -813,6 +818,9 @@ class AggregationExecutor:
                 which records each member's terminal before raising). The batch
                 is marked FAILED and the run aborts.
         """
+        permit = admit_work(ctx.shutdown_event)
+        if permit is None:
+            raise WorkAdmissionRefused("shutdown requested before aggregation admission")
         node = self._get_node(node_id, "execute_flush")
         batch_id = node.batch_id
         if batch_id is None:
@@ -880,6 +888,7 @@ class AggregationExecutor:
 
             try:
                 result, duration_ms = self._run_flush_transform(
+                    permit=permit,
                     node_id=node_id,
                     node=node,
                     transform=transform,

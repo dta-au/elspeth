@@ -49,6 +49,7 @@ from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.execution.node_states import serialize_completion_metadata
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.engine._error_hash import compute_error_hash
+from elspeth.engine.admission import AdmissionPermit, admit_work, shutdown_requested
 from elspeth.engine.aggregation_result import validated_quarantined_indices
 from elspeth.engine.clock import DEFAULT_CLOCK
 from elspeth.engine.executors.batch_contract_validation import (
@@ -63,6 +64,7 @@ from elspeth.engine.journal_restore import CollectorJournalRestorer
 from elspeth.engine.spans import SpanFactory
 
 if TYPE_CHECKING:
+    from elspeth.contracts.scheduler import CollectorGroupAwaitingVerdict
     from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
     from elspeth.engine.clock import Clock
     from elspeth.engine.tokens import TokenManager
@@ -250,6 +252,10 @@ class CollectorExecutor:
         """Total in-memory buffered members across open groups (EOF diagnostics)."""
         return sum(len(g.arrived) for g in self._pending.values())
 
+    def has_pending_group_closes(self) -> bool:
+        """Whether complete groups or undelivered outcomes still need a sweep."""
+        return bool(self._restored_complete_keys or self._undelivered_sweep_outcomes)
+
     def is_release_group(self, group_id: str) -> bool:
         """META-38: the written release fact for ``group_id``, through this
         executor's own TokenManager memo (durable read, once per group)."""
@@ -337,6 +343,11 @@ class CollectorExecutor:
             raise AuditIntegrityError(
                 f"Token {token.token_id} claims member {member_key!r} of group {group_id!r} "
                 f"at collector '{collector_name}' but the durable roster is {sorted(pending.roster)!r}."
+            )
+        if member_key in pending.lost:
+            raise OrchestrationInvariantError(
+                f"Member {member_key!r} of group {group_id!r} arrived at collector '{collector_name}' but is "
+                "recorded lost — a token cannot both arrive and be error-routed."
             )
         existing = pending.arrived[member_key] if member_key in pending.arrived else None
         if existing is not None:
@@ -469,10 +480,24 @@ class CollectorExecutor:
             self._run_id, [record.opener_token_id], node_id=str(node_id)
         )
         flush_attempt = max_attempts[record.opener_token_id] + 1 if record.opener_token_id in max_attempts else 0
+        # Every open starts from the FULL loss ledger, adopted losses
+        # included. A group can be opened by a live arrival, by a replayed
+        # loss, or by a restore, and an adopted loss is never replayed again:
+        # this read is the only way it reaches a group whose earlier
+        # in-memory entry is gone (a resume with no member held at the
+        # collector). Without it the roster can never settle.
+        losses = self._barrier_restore_reads.get_group_member_losses(run_id=self._run_id, closer_name=collector_name, group_id=group_id)
+        for lost_member_key in losses:
+            if lost_member_key not in roster:
+                raise AuditIntegrityError(
+                    f"Ledger loss for member {lost_member_key!r} of group {group_id!r} at collector "
+                    f"'{collector_name}' names a member outside the durable roster {sorted(roster)!r}."
+                )
         return _PendingGroup(
             roster=roster,
             opener_token_id=record.opener_token_id,
             ordinals=ordinals,
+            lost=dict(losses),
             first_arrival=first_arrival,
             flush_attempt=flush_attempt,
             # A resume_checkpoint_id is genuine PROVENANCE for a re-attempt —
@@ -541,6 +566,7 @@ class CollectorExecutor:
         if key in self._completed_keys or self._check_landscape_for_completion(collector_name, group_id):
             return None
         pending = self._pending[key] if key in self._pending else None
+        opened_here = pending is None
         if pending is None:
             pending = self._open_group(collector_name, group_id, first_arrival=self._clock.monotonic())
         if member_key not in pending.roster:
@@ -555,12 +581,16 @@ class CollectorExecutor:
             raise OrchestrationInvariantError(
                 f"Member {member_key!r} already arrived at collector '{collector_name}' but was reported lost — processor bug."
             )
-        if member_key in pending.lost:
+        if member_key in pending.lost and not opened_here:
             raise OrchestrationInvariantError(
                 f"Member {member_key!r} already marked lost at collector '{collector_name}' — "
                 f"duplicate loss notification (the replay must dedup with has_replayed_member_loss first)."
             )
-        pending.lost[member_key] = reason
+        # A group opened by this very notification read the ledger, which
+        # already records this loss (record-then-notify): that is the same
+        # loss, not a duplicate, and the ledger's reason stands.
+        if member_key not in pending.lost:
+            pending.lost[member_key] = reason
         if self._roster_settled(pending):
             return self._close_group(collector_name, key, pending, ctx)
         return None
@@ -788,31 +818,40 @@ class CollectorExecutor:
                 pending.arrived[member.member_key] = _MemberEntry(
                     token=member.token, arrival_time=restore_now, state_id=member.state_id, ordinal=ordinal
                 )
-            # Fix round 2 (b): rebuild pending.lost from the FULL group_losses
-            # ledger, adopted losses INCLUDED. A loss the crashed leader
+            # pending.lost came from the FULL group_losses ledger at the open
+            # above, adopted losses INCLUDED. A loss the crashed leader
             # already adopted is absent from list_unadopted_group_losses, so
-            # the journal-first replay can never re-stage it — this read is
-            # the only way it reaches the rebuilt roster. Cross-checked
-            # exactly as notify_member_lost checks a live loss.
-            losses = self._barrier_restore_reads.get_group_member_losses(run_id=self._run_id, closer_name=collector_name, group_id=group_id)
-            for member_key, reason in losses.items():
-                if member_key not in pending.roster:
-                    raise AuditIntegrityError(
-                        f"Ledger loss for member {member_key!r} of group {group_id!r} at collector "
-                        f"'{collector_name}' names a member outside the durable roster {sorted(pending.roster)!r}."
-                    )
+            # the journal-first replay can never re-stage it. Cross-checked
+            # against the journaled arrivals exactly as accept() checks a
+            # live one.
+            for member_key in pending.lost:
                 if member_key in pending.arrived:
                     raise OrchestrationInvariantError(
                         f"Member {member_key!r} of group {group_id!r} at collector '{collector_name}' is both a "
                         "journaled arrival and a ledger loss — a token cannot both arrive and be error-routed."
                     )
-                pending.lost[member_key] = reason
             if self._roster_settled(pending):
                 # I-8 (complete-roster restore, journal-before-dispatch):
                 # park for the post-restore flush-trigger sweep — see the
                 # docstring. Never flushed here: no PluginContext.
                 complete_keys.append(group.key)
             built_groups.append((group.key, pending))
+
+        # A group can be known to the loss ledger alone: every member so far
+        # was lost, so no BLOCKED row exists to rebuild it from, and an
+        # adopted loss is never replayed. Rebuild each such group that still
+        # owes a verdict; a settled one is parked for the same sweep. A group
+        # whose losses are all unadopted is left to the intake replay.
+        built_keys = {key for key, _pending in built_groups}
+        for awaiting in self.groups_awaiting_verdict():
+            key = (awaiting.closer_name, awaiting.group_id)
+            if not awaiting.has_adopted_loss or key in built_keys or key in self._completed_keys:
+                continue
+            collector_name, group_id = key
+            pending = self._open_group(collector_name, group_id, first_arrival=restore_now, resume_checkpoint_id=resume_checkpoint_id)
+            if self._roster_settled(pending):
+                complete_keys.append(key)
+            built_groups.append((key, pending))
 
         # Install only after every group in this restore call validated
         # cleanly (validate-before-mutate, matching CoalesceJournalRestorer's
@@ -835,12 +874,11 @@ class CollectorExecutor:
         )
 
     def flush_restored_complete_groups(self, ctx: PluginContext) -> tuple[CollectorOutcome, ...]:
-        """Post-restore flush-trigger sweep (I-8): close every group
-        :meth:`restore_from_journal` installed with an already-complete roster.
+        """Close complete rosters parked by restore or cooperative cancellation.
 
         The ``PluginContext``-bearing follow-up call that restore itself
-        cannot make. Call once per resume, after the ``restore_from_journal``
-        that parked the keys, from a ctx-bearing intake pass (the order
+        cannot make. Call from a ctx-bearing intake pass after restore, or
+        when a live close was deferred by cancellation (the order
         against the group-loss replay is NOT load-bearing — a roster
         completed by ledger-rebuilt losses is parked by restore itself) —
         the returned outcomes carry the same ``consumed_tokens`` a
@@ -881,13 +919,25 @@ class CollectorExecutor:
         outcomes, self._undelivered_sweep_outcomes = self._undelivered_sweep_outcomes, []
         try:
             while self._restored_complete_keys:
+                if shutdown_requested(ctx.shutdown_event):
+                    break
                 key = self._restored_complete_keys[0]
-                outcomes.append(self._close_group(key[0], key, self._pending[key], ctx))
+                outcome = self._close_group(key[0], key, self._pending[key], ctx)
+                if outcome.held:
+                    break
+                outcomes.append(outcome)
                 del self._restored_complete_keys[0]
         except BaseException:
             self._undelivered_sweep_outcomes = outcomes
             raise
         return tuple(outcomes)
+
+    def groups_awaiting_verdict(self) -> tuple[CollectorGroupAwaitingVerdict, ...]:
+        """Every ledger group no closer has closed (the shared durable read)."""
+        return self._barrier_restore_reads.collector_groups_awaiting_verdict(
+            run_id=self._run_id,
+            closers=tuple((name, str(node_id), self._scopes[name].policy) for name, node_id in self._node_ids.items()),
+        )
 
     def _check_landscape_for_completion(self, collector_name: str, group_id: str) -> bool:
         # M-3 (fix round 2): the `collector_name not in self._node_ids` guard
@@ -934,7 +984,17 @@ class CollectorExecutor:
                 group_id=group_id,
                 closed_without_plugin=GroupSettlementReason.ALL_MEMBERS_LOST.value,
             )
-        return self._execute_flush(collector_name, key, pending, ctx)
+        # Finish committed adoption/notification bookkeeping, including
+        # plugin-free verdicts above, but preserve a complete arrived group
+        # instead of starting a fresh plugin after shutdown. Its OPEN holds
+        # reconstruct this close on public resume; the queue also supports
+        # continuing this executor after its caller clears the event.
+        permit = admit_work(ctx.shutdown_event)
+        if permit is None:
+            if key not in self._restored_complete_keys:
+                self._restored_complete_keys.append(key)
+            return CollectorOutcome(held=True, collector_name=collector_name, group_id=group_id)
+        return self._execute_flush(permit, collector_name, key, pending, ctx)
 
     def _fail_group(
         self,
@@ -1090,7 +1150,9 @@ class CollectorExecutor:
     # (record_batch_violation_failures, shared with the aggregation seam)
     # before the violation propagates.
 
-    def _execute_flush(self, collector_name: str, key: tuple[str, str], pending: _PendingGroup, ctx: PluginContext) -> CollectorOutcome:
+    def _execute_flush(
+        self, permit: AdmissionPermit, collector_name: str, key: tuple[str, str], pending: _PendingGroup, ctx: PluginContext
+    ) -> CollectorOutcome:
         """end_of_group flush: opener-ordinal order, transform-only, audit-guarded."""
         group_id = key[1]
         node_id = self._node_ids[collector_name]
@@ -1182,6 +1244,7 @@ class CollectorExecutor:
                         self._declared_input_proof, node_id=node_id, transform=transform, node_kind="Collector"
                     ),
                 )
+                permit.consume()
                 result = transform.process(pipeline_rows, ctx)
                 if result.status == "success":
                     if result.row is None and result.rows is None:

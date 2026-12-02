@@ -2157,10 +2157,9 @@ def _is_exact_progress_callback_edge(call: ast.Call, callback: ast.AST) -> bool:
 # direct call. Nothing else about the shape is admitted — a different keyword,
 # callee, member, or binding is still an escape.
 _VALIDATE_PIPELINE_MODULE = "elspeth.web.execution.validation"
-# The two validator entry points that take the blob callbacks. Each name is
-# admitted only when it is itself bound exactly once by an exact import from
-# _VALIDATE_PIPELINE_MODULE; one bound name never admits a call to the other.
-_VALIDATOR_ENTRY_NAMES = ("validate_pipeline", "validate_pipeline_with_known_costs")
+# The validator entry point that takes the blob callbacks is admitted only
+# when bound exactly once by an exact import from _VALIDATE_PIPELINE_MODULE.
+_VALIDATOR_ENTRY_NAMES = ("validate_pipeline",)
 _PROOF_DIAGNOSTICS_MODULE = "elspeth.web.composer.tools.generation"
 _PROOF_RESOLVER_MEMBER = "_authoritative_proof_blob_resolver"
 
@@ -2929,7 +2928,9 @@ def _expected_recovery_refusal_handler(name: str) -> ast.ExceptHandler:
         "        pass\n"
         f"    except ExecutionEnvelopeRefused as {name}:\n"
         f"        if {_RECOVERY_SETTLEMENT_CALLBACK} is None or not await {_RECOVERY_SETTLEMENT_CALLBACK}({name}):\n"
-        f"            await self._record_recovery_refusal(run.id, session_operation_lease, {name})\n"
+        "            await self._mark_recovery_required_unless_settled(\n"
+        f"                run.id, session_operation_lease, _recovery_required_reason_for({name})\n"
+        "            )\n"
         "        return False\n"
     )
     function = ast.parse(source).body[0]
@@ -2937,7 +2938,7 @@ def _expected_recovery_refusal_handler(name: str) -> ast.ExceptHandler:
     return function.body[0].handlers[0]
 
 
-_RECOVERY_REVIEWED_SHAPE = "da62ba9b03df923038a68baeef47d9f1fecf2fc632af640300327b9d39a1dd77"
+_RECOVERY_REVIEWED_SHAPE = "f734b6f92fd30fd45c1de5eda9421220b64b1bfaf4891d035ae22890649f31ec"
 
 
 def _exact_recovery_lease_owner_edges(
@@ -3349,12 +3350,12 @@ def _exact_recovery_lease_owner_edges(
         "_create_loss_watcher": 1,
         "_execution_obligation": 1,
         "_join_loss_watcher": 1,
+        "_mark_recovery_required_unless_settled": 4,
         "_materialize_durable_cancellation": 1,
         "_principal_is_active": 2,
-        "_record_recovery_refusal": 2,
         "_restore_admitted_run": 2,
         "_run_pipeline": 1,
-        "_session_service": 6,
+        "_session_service": 4,
         "_settings": 1,
         "_settle_admission_refusal": 1,
         "_shutdown_events": 2,
@@ -3460,14 +3461,13 @@ def _exact_recovery_lease_owner_edges(
             "Attribute[_create_loss_watcher].value/Call[self._create_loss_watcher].func/Assign.value": 1,
             "Attribute[_execution_obligation].value/Call[self._execution_obligation].func/Assign.value": 1,
             "Attribute[_join_loss_watcher].value/Call[self._join_loss_watcher].func/Await.value/Assign.value": 1,
+            "Attribute[_mark_recovery_required_unless_settled].value/Call[self._mark_recovery_required_unless_settled].func/Await.value/Expr.value": 4,
             "Attribute[_materialize_durable_cancellation].value/Call[self._materialize_durable_cancellation].func/Await.value/Expr.value": 1,
             "Attribute[_principal_is_active].value/Assign.value": 2,
-            "Attribute[_record_recovery_refusal].value/Call[self._record_recovery_refusal].func/Await.value/Expr.value": 2,
             "Attribute[_restore_admitted_run].value/Call[self._restore_admitted_run].func/Await.value/Assign.value": 2,
             "Attribute[_run_pipeline].value/Call[partial].args[0]/Call[self._submit_owned_pipeline].args[3]/Expr.value": 1,
             "Attribute[_session_service].value/Attribute[assess_run_start_admission].value/Call[self._session_service.assess_run_start_admission].func/Await.value/Assign.value": 2,
             "Attribute[_session_service].value/Attribute[get_session].value/Call[self._session_service.get_session].func/Await.value/Assign.value": 2,
-            "Attribute[_session_service].value/Attribute[session_operation_authority].value/Attribute[mutate].value/Call[run_sync_in_worker].args[0]/Await.value/Expr.value": 2,
             "Attribute[_settings].value/Attribute[workflow_governance].value/Compare.left/If.test": 1,
             "Attribute[_settle_admission_refusal].value/Call[self._settle_admission_refusal].func/Await.value/Expr.value": 1,
             "Attribute[_shutdown_events].value/Subscript.value/Assign.targets[0]": 1,
@@ -3663,7 +3663,10 @@ def _caller_lease_escapes(member: _FunctionNode) -> bool:
         "self._signal_shutdown_on_operation_loss": 0,
         "self._settle_admission_refusal": 1,
         "self._materialize_durable_cancellation": 1,
-        "self._settle_engine_recovery_refusal": 1,
+        "self._settle_worker_recovery_refusal": 1,
+        "self._mark_recovery_required_unless_settled": 1,
+        "self._mark_recovery_required_unless_cancelled": 1,
+        "self._decide_again_after_a_late_cancel": 1,
         "self._record_recovery_refusal": 1,
         "self._record_run_token_usage": 1,
         "self._admit_run_llm_call": 1,
@@ -4016,16 +4019,16 @@ def _settlement_coordinator_execution_uses(roots: frozenset[str]) -> tuple[str, 
 
 
 def _proven_settlement_coordinator_self_edges(owner: ast.ClassDef) -> frozenset[int]:
-    """The one reviewed bare ``self``: the engine-refusal hook's recovery coordinator.
+    """The one reviewed bare ``self``: the refusal hook's recovery coordinator.
 
-    ``_settle_engine_recovery_refusal`` constructs ``RunRecoveryCoordinator``
+    ``_settle_worker_recovery_refusal`` constructs ``RunRecoveryCoordinator``
     with the execution service and calls only its settlement methods. That
     single constructor argument is admitted while the coordinator code those
     calls reach provably never touches the execution service; any other bare
     ``self`` stays a finding.
     """
     hooks = [
-        member for member in owner.body if isinstance(member, ast.AsyncFunctionDef) and member.name == "_settle_engine_recovery_refusal"
+        member for member in owner.body if isinstance(member, ast.AsyncFunctionDef) and member.name == "_settle_worker_recovery_refusal"
     ]
     if len(hooks) != 1:
         return frozenset()
@@ -4374,8 +4377,6 @@ _BLOB_METADATA_EDGE = """
         return {validator}(state, session_id=session_id, {keyword}=_blob_get_metadata)
 """
 
-_COST_VALIDATOR = "validate_pipeline_with_known_costs"
-
 
 def _blob_metadata_case(
     *,
@@ -4408,48 +4409,6 @@ def _blob_metadata_case(
         ("other-module-binding-escapes", _blob_metadata_case(module="elspeth.web.execution.staging", admitted=False)),
         ("admitted-wrong-context-flagged", _blob_metadata_case(admitted=True, context="other_context", context_offenders=("get_blob",))),
         ("admitted-wrong-receiver-flagged", _blob_metadata_case(admitted=True, receiver="self._staging", unresolved_receiver_count=1)),
-        ("cost-entry-exact-admitted", _blob_metadata_case(validator=_COST_VALIDATOR, admitted=True)),
-        (
-            "cost-entry-shared-import-admitted",
-            _blob_metadata_case(
-                validator=_COST_VALIDATOR,
-                imports=f"from {_VALIDATE_PIPELINE_MODULE} import validate_pipeline, {_COST_VALIDATOR}",
-                admitted=True,
-            ),
-        ),
-        (
-            "cost-entry-other-module-escapes",
-            _blob_metadata_case(validator=_COST_VALIDATOR, module="elspeth.web.execution.staging", admitted=False),
-        ),
-        (
-            "cost-entry-not-admitted-by-the-sibling-binding",
-            _blob_metadata_case(
-                validator=_COST_VALIDATOR,
-                imports=(
-                    f"from {_VALIDATE_PIPELINE_MODULE} import validate_pipeline\n"
-                    f"        from elspeth.web.execution.staging import {_COST_VALIDATOR}"
-                ),
-                admitted=False,
-            ),
-        ),
-        (
-            "cost-entry-wrong-context-flagged",
-            _blob_metadata_case(validator=_COST_VALIDATOR, admitted=True, context="other_context", context_offenders=("get_blob",)),
-        ),
-        (
-            "cost-entry-wrong-receiver-flagged",
-            _blob_metadata_case(validator=_COST_VALIDATOR, admitted=True, receiver="self._staging", unresolved_receiver_count=1),
-        ),
-        (
-            "validate-pipeline-not-admitted-by-the-cost-entry-binding",
-            _blob_metadata_case(
-                imports=(
-                    "from elspeth.web.execution.staging import validate_pipeline\n"
-                    f"        from {_VALIDATE_PIPELINE_MODULE} import {_COST_VALIDATOR}"
-                ),
-                admitted=False,
-            ),
-        ),
         (
             "exact-import-plus-local-rebinding-escapes",
             _blob_metadata_case(
@@ -4493,7 +4452,7 @@ _BLOB_CONTENT_EDGE = """
 """
 
 
-@pytest.mark.parametrize("validator", ["validate_pipeline", _COST_VALIDATOR])
+@pytest.mark.parametrize("validator", ["validate_pipeline"])
 @pytest.mark.parametrize(("keyword", "admitted"), [("blob_get_content", True), ("blob_content", False)])
 def test_blob_content_callback_edge_requires_exact_validator_keyword(keyword: str, admitted: bool, validator: str) -> None:
     """A renamed content callback is again an unreachable effect, not an accepted shortcut."""

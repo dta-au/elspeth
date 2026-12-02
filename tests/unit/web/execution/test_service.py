@@ -4203,8 +4203,8 @@ def test_engine_refusal_hook_envelope_refusal_is_recorded(service: ExecutionServ
         ),
         patch.object(
             service,
-            "_settle_engine_recovery_refusal",
-            new=AsyncMock(spec=service._settle_engine_recovery_refusal, side_effect=refused),
+            "_settle_worker_recovery_refusal",
+            new=AsyncMock(spec=service._settle_worker_recovery_refusal, side_effect=refused),
         ) as hook,
         patch.object(service, "_record_recovery_refusal", new=record),
     ):

@@ -5,9 +5,9 @@ from __future__ import annotations
 import pytest
 
 from elspeth.contracts.errors import OrchestrationInvariantError
-from elspeth.contracts.types import BranchName, CoalesceName, CollectorName, NodeID, RowUnionName
+from elspeth.contracts.types import CoalesceName, CollectorName, NodeID, RowUnionName
 from elspeth.engine.dag_navigator import DAGNavigator
-from elspeth.engine.work_items import WorkItem, WorkItemFactory, resolve_merged_branch_barrier
+from elspeth.engine.work_items import WorkItem, WorkItemFactory
 from elspeth.testing import make_token_info
 
 
@@ -157,62 +157,3 @@ def test_factory_passes_collector_name_through_without_resolving_a_node_id() -> 
     assert item.collector_name == CollectorName("stitch")
     assert item.coalesce_name is None
     assert item.row_union_name is None
-
-
-class TestResolveMergedBranchBarrier:
-    """Unit coverage for resolve_merged_branch_barrier's four outcomes (elspeth-0bd2cde19a)."""
-
-    def test_flat_case_returns_completed_coalesce_name_unchanged(self) -> None:
-        """merged_branch_name is None (no enclosing frame) -> completed_coalesce_name verbatim.
-
-        One contract for all three call sites (round-2 F1 correction:
-        measured control-vs-patched byte-identical at
-        _notify_coalesce_closer_of_loss too (WS3 Task 5 renamed this from
-        _notify_coalesce_of_lost_branch, same body), scratchpad/p8_flat_lossmerge.py
-        — that site's own earlier terminal/non-terminal split means this
-        value is load-bearing only at complete_coalesce_merge/
-        _fire_coalesce_merge's terminal-coalesce check, but is harmless
-        everywhere, so all three sites pass the same thing).
-        """
-        assert resolve_merged_branch_barrier(
-            None,
-            completed_coalesce_name=CoalesceName("merge_outer"),
-            branch_to_coalesce={},
-            branch_to_row_union={},
-        ) == (CoalesceName("merge_outer"), None)
-
-    def test_nested_branch_bound_to_coalesce_resolves_fresh(self) -> None:
-        result = resolve_merged_branch_barrier(
-            "outer_a",
-            completed_coalesce_name=CoalesceName("merge_inner"),
-            branch_to_coalesce={BranchName("outer_a"): CoalesceName("merge_outer")},
-            branch_to_row_union={},
-        )
-        assert result == (CoalesceName("merge_outer"), None)
-
-    def test_nested_branch_bound_to_row_union_resolves_fresh(self) -> None:
-        result = resolve_merged_branch_barrier(
-            "outer_a",
-            completed_coalesce_name=CoalesceName("merge_inner"),
-            branch_to_coalesce={},
-            branch_to_row_union={BranchName("outer_a"): RowUnionName("union_outer")},
-        )
-        assert result == (None, RowUnionName("union_outer"))
-
-    def test_nested_branch_bound_to_neither_map_returns_none_none(self) -> None:
-        """Reachable today (E2 made consumer-fed outer branches authorable, F3).
-
-        A nested region inside an UNBOUND fork branch (fed by an ordinary
-        consumer, spec §7 E2 — no enclosing barrier): the continuation
-        carries no barrier context, distinct from BOTH the flat-default
-        return AND a resolved barrier. See
-        tests/integration/core/dag/test_nested_fork_coalesce.py's unbound-
-        outer-branch case for the end-to-end witness.
-        """
-        result = resolve_merged_branch_barrier(
-            "outer_a",
-            completed_coalesce_name=CoalesceName("merge_inner"),
-            branch_to_coalesce={},
-            branch_to_row_union={},
-        )
-        assert result == (None, None)

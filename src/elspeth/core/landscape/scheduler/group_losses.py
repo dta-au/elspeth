@@ -114,7 +114,7 @@ def record_group_losses(
             "reason": spec.reason,
             "recorded_by": recorded_by,
             "recorded_at": now,
-            "adopted_epoch": None,
+            "adopted_epoch": spec.applied_in_memory_epoch,
         }
         for spec in by_key.values()
     ]

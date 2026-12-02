@@ -32,12 +32,14 @@ from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.types import BranchName, CoalesceName, NodeID, RowUnionName
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.engine.admission import work_was_prevented
 from elspeth.engine.coalesce_executor import CoalesceExecutor
 from elspeth.engine.executors.state_guard import stamp_node_state_id
 from elspeth.engine.orchestrator.ports import TelemetryManagerProtocol
 from elspeth.engine.processor import RowProcessor, _TransformTerminal
 from elspeth.engine.retry import RetryManager
 from elspeth.engine.row_union_executor import RowUnionExecutor, RowUnionOutcome
+from elspeth.engine.scheduler_drain import ClaimProgress
 from elspeth.plugins.infrastructure.clients.llm import LLMClientError
 from elspeth.testing import make_row, make_token_info
 from tests.fixtures.factories import make_context
@@ -298,6 +300,60 @@ class TestExecuteTransformNoRetry:
         assert result.reason["reason"] == "shutdown_requested"
         assert result.retryable is False
         assert error_sink == "discard"
+
+    def test_interrupted_error_after_an_earlier_operation_names_the_partial_work(self) -> None:
+        """Without a retry manager, a stop inside a transform whose claim had
+        already run an earlier operation carries the partial-work reason."""
+        _, _factory, processor = self._setup()
+        transform = _make_mock_transform(node_id="t1", on_error="discard")
+        token = make_token_info(data={"value": 42})
+        ctx = make_context()
+
+        with patch.object(
+            processor._transform_executor,
+            "execute_transform",
+            side_effect=InterruptedError("Shutdown requested while waiting for token tok-1 (state st-1)"),
+        ):
+            result, _out_token, error_sink = processor._execute_transform_with_retry(
+                transform=transform,
+                token=token,
+                ctx=ctx,
+                attempt_offset=0,
+                claim_progress=ClaimProgress.STARTED,
+            )
+
+        assert result.status == "error"
+        assert result.reason is not None
+        assert result.reason["reason"] == "cancelled_after_partial_work"
+        assert result.retryable is False
+        assert error_sink == "discard"
+
+    @pytest.mark.parametrize("stop_requested", [True, False])
+    def test_interrupted_transform_fails_its_row_and_is_not_recorded_as_prevented_work(self, stop_requested: bool) -> None:
+        """The failed row and its reason are the record of what the stop cost; the run's status is left alone."""
+        _, _factory, processor = self._setup()
+        transform = _make_mock_transform(node_id="t1", on_error="discard")
+        token = make_token_info(data={"value": 42})
+        ctx = make_context()
+        ctx.shutdown_event = threading.Event()
+        if stop_requested:
+            ctx.shutdown_event.set()
+
+        with patch.object(
+            processor._transform_executor,
+            "execute_transform",
+            side_effect=InterruptedError("Shutdown requested while waiting for token tok-1 (state st-1)"),
+        ):
+            result, _out_token, _error_sink = processor._execute_transform_with_retry(
+                transform=transform,
+                token=token,
+                ctx=ctx,
+                attempt_offset=0,
+                claim_progress=ClaimProgress.STARTED,
+            )
+
+        assert result.status == "error"
+        assert work_was_prevented(processor.work_prevented) is False
 
     def test_transient_connection_error_with_on_error(self) -> None:
         """ConnectionError with on_error returns error result (no re-raise)."""
@@ -1445,13 +1501,64 @@ class TestExecuteTransformWithRetry:
 
         assert result.status == "error"
         assert result.reason is not None
-        assert result.reason["reason"] == "shutdown_requested"
+        assert result.reason["reason"] == "cancelled_after_partial_work"
         assert error_sink == "error-sink"
         record_event.assert_called_once()
         assert record_event.call_args.kwargs["state_id"] == "state-attempt-0"
 
+    def test_shutdown_inside_a_later_attempt_names_the_partial_work(self) -> None:
+        """A stop raised inside a second attempt is stamped with that
+        attempt's state; the first attempt already ran, so the row carries
+        the partial-work reason and the divert cites the second attempt."""
+        from elspeth.contracts.config import RuntimeRetryConfig
+
+        _, factory = _make_factory()
+        retry_manager = RetryManager(RuntimeRetryConfig(max_attempts=3, base_delay=0.01, max_delay=0.1, jitter=0.0, exponential_base=2.0))
+        processor = _make_processor(factory, retry_manager=retry_manager)
+        processor._error_edge_ids = {NodeID("t1"): "error-edge-1"}
+
+        transform = _make_mock_transform(node_id="t1", on_error="error-sink")
+        token = make_token_info(data={"value": 42})
+        ctx = make_context(state_id="stale-previous-state")
+        ctx.shutdown_event = threading.Event()
+        attempts: list[int] = []
+
+        def fail_then_stop_inside(**kwargs: Any) -> tuple[TransformResult, TokenInfo, str | None]:
+            attempts.append(kwargs["attempt"])
+            if len(attempts) == 1:
+                error: BaseException = ConnectionError("connection reset")
+                stamp_node_state_id(error, "state-attempt-0")
+                raise error
+            error = InterruptedError("Shutdown requested while waiting for token tok-1 (state state-attempt-1)")
+            stamp_node_state_id(error, "state-attempt-1")
+            raise error
+
+        with (
+            patch.object(processor._transform_executor, "execute_transform", side_effect=fail_then_stop_inside),
+            patch.object(factory.execution, "record_routing_event") as record_event,
+        ):
+            result, _out_token, error_sink = processor._execute_transform_with_retry(
+                transform=transform,
+                token=token,
+                ctx=ctx,
+                attempt_offset=0,
+            )
+
+        assert attempts == [0, 1]
+        assert result.status == "error"
+        assert result.reason is not None
+        assert result.reason["reason"] == "cancelled_after_partial_work"
+        assert error_sink == "error-sink"
+        record_event.assert_called_once()
+        assert record_event.call_args.kwargs["state_id"] == "state-attempt-1"
+
     def test_pre_attempt_shutdown_records_state_backed_divert_without_partial_audit(self) -> None:
-        """A pre-set shutdown must not write transform_error without its DIVERT."""
+        """A pre-set shutdown must not write transform_error without its DIVERT.
+
+        The claim has already run an earlier operation, which is the only
+        state in which a claimed transform is refused before its attempt
+        rather than handed back.
+        """
         from elspeth.contracts.config import RuntimeRetryConfig
 
         _, factory = _make_factory()
@@ -1500,11 +1607,12 @@ class TestExecuteTransformWithRetry:
                 token=token,
                 ctx=ctx,
                 attempt_offset=0,
+                claim_progress=ClaimProgress.STARTED,
             )
 
         execute_transform.assert_not_called()
         assert result.status == "error"
-        assert result.reason == {"reason": "shutdown_requested", "error": "shutdown requested before retry attempt"}
+        assert result.reason == {"reason": "cancelled_after_partial_work", "error": "shutdown requested before retry attempt"}
         assert result.retryable is False
         assert error_sink == "error-sink"
 
