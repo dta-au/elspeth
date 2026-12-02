@@ -541,7 +541,9 @@ def _pipeline(shape: str, rows: int, db: LandscapeDB, root: Path) -> None:
     assert len(output.results) == rows
 
 
-def _profiled_run(shape: str, rows: int, db: LandscapeDB, root: Path) -> tuple[Counter[str], dict[str, int]]:
+def _profiled_run(
+    shape: str, rows: int, db: LandscapeDB, root: Path, counted_root: Path | None = None
+) -> tuple[Counter[str], dict[str, int]]:
     counts: Counter[str] = Counter()
     calls: dict[str, int] = {}
     main_thread = threading.get_ident()
@@ -594,12 +596,16 @@ def _profiled_run(shape: str, rows: int, db: LandscapeDB, root: Path) -> tuple[C
             if collector_was_enabled:
                 gc.enable()
         package_dir = Path(elspeth.__file__).resolve().parent
+        # A test can count code it plants outside the package (counted_root), so planted
+        # code never runs under a path inside the coverage-measured source tree.
+        roots = [package_dir] if counted_root is None else [package_dir, counted_root.resolve()]
         for (filename, line, name), calls_total in calls_by_site.items():
             path = Path(filename).resolve()
-            if not path.is_relative_to(package_dir):
+            owner = next((candidate for candidate in roots if path.is_relative_to(candidate)), None)
+            if owner is None:
                 continue
             # Distinct code objects can share a key (two generator expressions on one line).
-            key = f"{path.relative_to(package_dir).as_posix()}:{line}:{name}"
+            key = f"{path.relative_to(owner).as_posix()}:{line}:{name}"
             calls[key] = calls.get(key, 0) + calls_total
             counter = _HASH_FUNCTIONS.get((str(path), line, name))
             if counter is not None:
@@ -849,13 +855,15 @@ def test_profile_window_runs_no_automatic_collection(tmp_path: Path) -> None:
 
 def test_profile_window_keeps_equal_code_from_different_files_apart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Code objects with equal bodies compare equal across files, so counting by code object
-    # would merge two files' functions into one key. Plant two such functions under the
-    # package directory (the paths need not exist) and call each once inside the window.
-    package_dir = Path(elspeth.__file__).resolve().parent
+    # would merge two files' functions into one key. Plant two such functions under a
+    # counted root outside the package (the paths need not exist) and call each once inside
+    # the window. Planting them under the package would put files that exist nowhere into
+    # the coverage data of src/elspeth, which the combined coverage job refuses.
+    planted_root = tmp_path / "planted"
     source = "def planted():\n    return 1\n"
     planted: list[FunctionType] = []
     for name in ("_planted_equal_code_a.py", "_planted_equal_code_b.py"):
-        module_code = compile(source, str(package_dir / name), "exec")
+        module_code = compile(source, str(planted_root / name), "exec")
         (function_code,) = (constant for constant in module_code.co_consts if isinstance(constant, CodeType))
         planted.append(FunctionType(function_code, {}))
     assert planted[0].__code__ == planted[1].__code__, "the planted functions no longer share an equal code object"
@@ -869,7 +877,7 @@ def test_profile_window_keeps_equal_code_from_different_files_apart(tmp_path: Pa
     monkeypatch.setitem(globals(), "_pipeline", pipeline_calling_planted)
     db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}")
     try:
-        _counts, calls = _profiled_run("linear", 1, db, tmp_path / "payload")
+        _counts, calls = _profiled_run("linear", 1, db, tmp_path / "payload", counted_root=planted_root)
     finally:
         db.close()
 
