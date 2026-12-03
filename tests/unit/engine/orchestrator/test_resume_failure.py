@@ -21,7 +21,7 @@ import pytest
 from pydantic import BaseModel
 from sqlalchemy.exc import OperationalError
 
-from elspeth.contracts import Checkpoint, NodeID, ResumePoint, RoutingMode, RunStatus
+from elspeth.contracts import Checkpoint, NodeID, ResumePoint, RoutingMode, RunStatus, SourceRow
 from elspeth.contracts.audit import DISCARD_SINK_NAME, TokenOutcome
 from elspeth.contracts.checkpoint import ResumeCheck, ResumeRefusalCause
 from elspeth.contracts.coordination import CoordinationSnapshot, CoordinationToken
@@ -585,7 +585,7 @@ class TestResumeFinalizesAsFailed:
             f"Run should be finalized as FAILED when resume fails with non-shutdown exception. finalize_run calls: {finalize_calls}"
         )
 
-    @pytest.mark.parametrize("work_source", ["restored-barrier", "scheduler-only"])
+    @pytest.mark.parametrize("work_source", ["restored-barrier", "scheduler-only", "barrier-and-snapshot"])
     def test_resume_partial_failure_ceremony_reports_cumulative_audit_counters(self, work_source: str) -> None:
         """Partial-result resume failures must not emit resume-local-only counters."""
         db = make_landscape_db()
@@ -612,9 +612,13 @@ class TestResumeFinalizesAsFailed:
             run_id=run_id,
             source_names_by_source={NodeID("source"): "source"},
             source_lifecycle_by_source={NodeID("source"): "exhausted"},
-            has_restored_barrier_work=work_source == "restored-barrier",
+            has_restored_barrier_work=work_source != "scheduler-only",
             coordination_token=coordination_token,
         )
+        suffix = ()
+        if work_source == "barrier-and-snapshot":
+            row = SourceRow.valid({"x": 1}, contract=_observed_contract("x", int), source_row_index=0)
+            suffix = (("source", NodeID("source"), 0, row),)
         mock_factory.scheduler.count_active_work.return_value = int(work_source == "scheduler-only")
         resume_only_result = RunResult(
             run_id=run_id,
@@ -675,10 +679,11 @@ class TestResumeFinalizesAsFailed:
                 "process_resumed_rows",
                 side_effect=_RunFailedWithPartialResultError(failure, resume_only_result),
             ),
+            patch("elspeth.engine.orchestrator.resume.pending_source_snapshot_rows", return_value=(suffix, 0)),
             patch(
                 "elspeth.engine.orchestrator.resume.derive_resume_terminal_status_from_audit",
                 return_value=(RunStatus.COMPLETED_WITH_FAILURES, baseline_counters),
-            ),
+            ) as derive_baseline,
             pytest.raises(RuntimeError, match="resume sweep failed") as raised,
         ):
             orch.resume(
@@ -690,6 +695,7 @@ class TestResumeFinalizesAsFailed:
 
         assert raised.value is failure
         assert raised.value.__cause__ is cause
+        derive_baseline.assert_called_once_with(mock_factory, run_id)
         summaries = [event for event in emitted_events if isinstance(event, RunSummary)]
         assert len(summaries) == 1
         summary = summaries[0]

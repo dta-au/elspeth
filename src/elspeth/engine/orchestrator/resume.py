@@ -201,7 +201,7 @@ def pending_source_snapshot_rows(
             select(func.max(rows_table.c.ingest_sequence)).where(rows_table.c.run_id == run_id)
         ).scalar_one()
         for source_name, active_source in config.sources.items():
-            if active_source.config.get("snapshot_for_resume") is not True:
+            if "snapshot_for_resume" not in active_source.config or active_source.config["snapshot_for_resume"] is not True:
                 continue
             source_id = source_id_map[source_name]
             snapshot = load_committed_source_snapshot(
@@ -1037,9 +1037,6 @@ class ResumeCoordinator:
                 graph,
             )
 
-            if state.has_restored_barrier_work:
-                resume_failure_counter_baseline = _derive_resume_failure_counter_baseline(factory, run_id)
-
             # F1 QUIESCENCE GATE: the resume's work is the run's durable
             # scheduler work — journal BLOCKED barrier rows (RESTORED into
             # executor buffers at processor construction), READY/LEASED items,
@@ -1079,9 +1076,9 @@ class ResumeCoordinator:
                 # pass, whatever its closer and whatever the group's policy.
                 has_unadopted_group_loss = bool(factory.scheduler.list_unadopted_group_losses(run_id=run_id))
             has_owed_group_work = bool(pending_empty_collector_groups or collector_groups_awaiting_verdict or has_unadopted_group_loss)
-            if has_active_scheduler_work or has_owed_group_work or snapshot_rows:
+            if state.has_restored_barrier_work or has_active_scheduler_work or has_owed_group_work or snapshot_rows:
                 resume_failure_counter_baseline = _derive_resume_failure_counter_baseline(factory, run_id)
-            if not state.has_restored_barrier_work and not has_active_scheduler_work and not has_owed_group_work and not snapshot_rows:
+            else:
                 check_combined_coordination_latch()
                 # No work and no restored barrier holds: nothing remains for a
                 # journal restore to mint, so the coverage check is complete here.
@@ -1361,6 +1358,8 @@ class ResumeCoordinator:
                         shutdown_event=shutdown_event,
                         flush_end_of_input=False,
                     )
+                    snapshot_aggregations = dict(run_ctx.agg_transform_lookup)
+                    snapshot_coalesce_nodes = dict(run_ctx.coalesce_node_map)
                 quarantine_router = QuarantineRouter(ceremony=self._ceremony)
                 for source_name, source_id, row_index, source_row in source_snapshot_rows:
                     if shutdown_requested(shutdown_event):
@@ -1393,7 +1392,7 @@ class ResumeCoordinator:
                             processor=run_ctx.processor,
                             ctx=run_ctx.ctx,
                             pending_tokens=loop_ctx.pending_tokens,
-                            agg_transform_lookup=dict(run_ctx.agg_transform_lookup),
+                            agg_transform_lookup=snapshot_aggregations,
                         )
                         loop_ctx.counters.accumulate_flush_result(timeout_result)
                         results = run_ctx.processor.process_row(
@@ -1416,13 +1415,13 @@ class ResumeCoordinator:
                             processor=run_ctx.processor,
                             ctx=run_ctx.ctx,
                             pending_tokens=loop_ctx.pending_tokens,
-                            agg_transform_lookup=dict(run_ctx.agg_transform_lookup),
+                            agg_transform_lookup=snapshot_aggregations,
                         )
                         loop_ctx.counters.accumulate_flush_result(timeout_result)
                     if run_ctx.coalesce_executor is not None:
                         handle_coalesce_timeouts(
                             coalesce_executor=run_ctx.coalesce_executor,
-                            coalesce_node_map=dict(run_ctx.coalesce_node_map),
+                            coalesce_node_map=snapshot_coalesce_nodes,
                             processor=run_ctx.processor,
                             ctx=run_ctx.ctx,
                             counters=loop_ctx.counters,
