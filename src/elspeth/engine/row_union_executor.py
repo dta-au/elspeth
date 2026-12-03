@@ -697,7 +697,7 @@ class RowUnionExecutor:
         timed_out = [
             key
             for key, pending in self._pending.items()
-            if key[0] == row_union_name and (now - pending.first_arrival) > settings.timeout_seconds
+            if key[0] == row_union_name and (now - pending.first_arrival) >= settings.timeout_seconds
         ]
         return [
             self._fail_pending(settings, key, "row_union_timeout", is_timeout=True, coordination_token=coordination_token)

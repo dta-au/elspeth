@@ -336,7 +336,9 @@ class TestTimeouts:
         _register(executor, _make_settings(timeout_seconds=5.0))
         tok_a = _make_token(token_id="tok_a", branch_name="branch_a")
         executor.accept(tok_a, "variant_union", coordination_token=coordination_token)
-        clock.advance(10.0)
+        clock.advance(4.0)
+        assert executor.check_timeouts("variant_union", coordination_token=coordination_token) == []
+        clock.advance(1.0)
         outcomes = executor.check_timeouts("variant_union", coordination_token=coordination_token)
         assert len(outcomes) == 1
         assert outcomes[0].failure_reason == "row_union_timeout"
