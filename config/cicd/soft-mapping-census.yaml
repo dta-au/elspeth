@@ -285,7 +285,6 @@ files:
     Mapping[str, object]: 1
   src/elspeth/engine/orchestrator/call_mode_session.py:
     Mapping[str, Any]: 17
-    dict[str, Any]: 1
     dict[str, object]: 1
   src/elspeth/engine/orchestrator/preflight.py:
     Mapping[str, object]: 1
@@ -1107,6 +1106,6 @@ totals:
   Mapping[str, object]: 317
   MutableMapping[str, Any]: 9
   boundary: 70
-  dict[str, Any]: 1110
+  dict[str, Any]: 1109
   dict[str, object]: 395
-  soft: 2648
+  soft: 2647

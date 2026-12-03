@@ -779,61 +779,57 @@ class AuditedCallModeSession:
             raise AuditIntegrityError(f"Source call {call.call_id} was already consumed")
         if call is None or call.call_id != admitted_source_call_id:
             raise AuditIntegrityError("Verification source call changed after pre-dispatch admission")
-        differences: dict[str, Any] = {}
+        differences: dict[str, str | dict[str, str]] = {}
         is_match: bool | None = None
-        if call is not None:
-            source_response = self._factory.execution.get_call_response_data(call.call_id)
-            if source_response.state is CallDataState.AVAILABLE:
-                recorded_response = source_response.data
-            elif source_response.state is CallDataState.NEVER_STORED and call.status is CallStatus.ERROR:
-                recorded_response = None
-            else:
-                recorded_response = None
-                differences["source_response"] = source_response.state.value
-            recorded_error = _retained_error_evidence(call)
-            if not differences:
-                if call.status is not live_status:
-                    differences["status"] = {"source": call.status.value, "current": live_status.value}
-                method = request_data["method"] if "method" in request_data else None
-                url = request_data["url"] if "url" in request_data else None
-                chat_completion_request = (
-                    call_type is CallType.HTTP
-                    and method == "POST"
-                    and type(url) is str
-                    and urlsplit(url).path.endswith("/chat/completions")
-                )
-                recorded_comparison = _verification_response(call_type, recorded_response, chat_completion_request=chat_completion_request)
-                live_comparison = _verification_response(call_type, live_response_data, chat_completion_request=chat_completion_request)
-                canonical_read = (
-                    call_type is CallType.HTTP
-                    and current_state_id is None
-                    and current_operation_id in self._source_read_scopes
-                    and self._is_source_read(request_data)
-                )
-                if canonical_read:
-                    assert current_operation_id is not None
-                    bound = self._source_read_scopes[current_operation_id]
-                    recorded_comparison = canonical_source_read_response(recorded_response, max_body_bytes=bound)
-                    try:
-                        live_comparison = canonical_source_read_response(live_response_data, max_body_bytes=bound)
-                    except AuditIntegrityError:
-                        differences["canonical_response"] = "invalid_evidence"
-                if "canonical_response" not in differences:
-                    source_hash = stable_hash(recorded_comparison)
-                    current_hash = stable_hash(live_comparison)
-                    if source_hash != current_hash:
-                        differences["response_hash"] = {"source": source_hash, "current": current_hash}
-                source_error_hash = stable_hash(recorded_error)
-                current_error_hash = stable_hash(live_error_data)
-                if source_error_hash != current_error_hash:
-                    differences["error_hash"] = {"source": source_error_hash, "current": current_error_hash}
-                is_match = not differences
-            self._consumed.add(call.call_id)
+        source_response = self._factory.execution.get_call_response_data(call.call_id)
+        if source_response.state is CallDataState.AVAILABLE:
+            recorded_response = source_response.data
+        elif source_response.state is CallDataState.NEVER_STORED and call.status is CallStatus.ERROR:
+            recorded_response = None
+        else:
+            recorded_response = None
+            differences["source_response"] = source_response.state.value
+        recorded_error = _retained_error_evidence(call)
+        if not differences:
+            if call.status is not live_status:
+                differences["status"] = {"source": call.status.value, "current": live_status.value}
+            method = request_data["method"] if "method" in request_data else None
+            url = request_data["url"] if "url" in request_data else None
+            chat_completion_request = (
+                call_type is CallType.HTTP and method == "POST" and type(url) is str and urlsplit(url).path.endswith("/chat/completions")
+            )
+            recorded_comparison = _verification_response(call_type, recorded_response, chat_completion_request=chat_completion_request)
+            live_comparison = _verification_response(call_type, live_response_data, chat_completion_request=chat_completion_request)
+            canonical_read = (
+                call_type is CallType.HTTP
+                and current_state_id is None
+                and current_operation_id in self._source_read_scopes
+                and self._is_source_read(request_data)
+            )
+            if canonical_read:
+                assert current_operation_id is not None
+                bound = self._source_read_scopes[current_operation_id]
+                recorded_comparison = canonical_source_read_response(recorded_response, max_body_bytes=bound)
+                try:
+                    live_comparison = canonical_source_read_response(live_response_data, max_body_bytes=bound)
+                except AuditIntegrityError:
+                    differences["canonical_response"] = "invalid_evidence"
+            if "canonical_response" not in differences:
+                source_hash = stable_hash(recorded_comparison)
+                current_hash = stable_hash(live_comparison)
+                if source_hash != current_hash:
+                    differences["response_hash"] = {"source": source_hash, "current": current_hash}
+            source_error_hash = stable_hash(recorded_error)
+            current_error_hash = stable_hash(live_error_data)
+            if source_error_hash != current_error_hash:
+                differences["error_hash"] = {"source": source_error_hash, "current": current_error_hash}
+            is_match = not differences
+        self._consumed.add(call.call_id)
         self._factory.execution.record_verification_decision(
             current_run_id=self._current_run_id,
             current_call_id=current_call_id,
             source_run_id=self._source_run_id,
-            source_call_id=call.call_id if call is not None else None,
+            source_call_id=call.call_id,
             is_match=is_match,
             differences_json=canonical_json(differences),
             coordination_token=self._coordination_token,
@@ -842,9 +838,9 @@ class AuditedCallModeSession:
             self._failed_decisions.add(current_call_id)
         return VerificationDecision(
             current_call_id=current_call_id,
-            source_call_id=call.call_id if call is not None else None,
+            source_call_id=call.call_id,
             is_match=is_match,
-            differences=deep_thaw(differences),
+            differences=differences,
         )
 
     def assert_complete(self) -> None:
