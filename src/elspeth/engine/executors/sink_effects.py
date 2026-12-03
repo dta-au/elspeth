@@ -13,6 +13,7 @@ import logging
 import math
 import threading
 import time
+from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -761,7 +762,7 @@ class SinkEffectCoordinator:
                 coordination_token=coordination_token,
             )
         returned_commit = self._returned_attempt(
-            effect.effect_id,
+            self._effects.get_attempts(effect.effect_id),
             action=SinkEffectAttemptAction.COMMIT,
             request_hash=self._commit_request_hash(plan),
         )
@@ -882,8 +883,17 @@ class SinkEffectCoordinator:
             raise TypeError("member effect execution requires pipeline members")
         effect_input = request.effect_input
         last_exact: tuple[SinkEffectCommitResult | SinkEffectReconcileResult, SinkEffectAttempt] | None = None
+        # Each ordinal is visited once under this lease. Work done for one
+        # member cannot change the recovery history of a later member.
+        durable_by_ordinal = {record.ordinal: record for record in self._effects.get_members(plan.effect_id)}
+        history_by_ordinal: defaultdict[int, list[SinkEffectAttempt]] = defaultdict(list)
+        for attempt in self._effects.get_attempts(plan.effect_id):
+            if attempt.member_ordinal is not None:
+                history_by_ordinal[attempt.member_ordinal].append(attempt)
         for member in effect_input.members:
-            durable = self._member_record(plan.effect_id, member.ordinal)
+            if member.ordinal not in durable_by_ordinal:
+                raise LandscapeRecordError(f"sink effect {plan.effect_id} is missing member ordinal {member.ordinal}")
+            durable = durable_by_ordinal[member.ordinal]
             if durable.member_state is SinkEffectState.FINALIZED:
                 continue
             if durable.prepared_disposition == "diverted":
@@ -893,7 +903,7 @@ class SinkEffectCoordinator:
                 continue
 
             returned_commit = self._returned_attempt(
-                plan.effect_id,
+                history_by_ordinal[member.ordinal],
                 action=SinkEffectAttemptAction.COMMIT,
                 request_hash=self._member_commit_request_hash(plan, member),
                 member_ordinal=member.ordinal,
@@ -905,13 +915,13 @@ class SinkEffectCoordinator:
                 continue
 
             latest_lost_commit = self._latest_attempt(
-                plan.effect_id,
+                history_by_ordinal[member.ordinal],
                 action=SinkEffectAttemptAction.COMMIT,
                 state=SinkEffectAttemptState.RESPONSE_LOST,
                 member_ordinal=member.ordinal,
             )
             returned_reconcile = self._returned_attempt(
-                plan.effect_id,
+                history_by_ordinal[member.ordinal],
                 action=SinkEffectAttemptAction.RECONCILE,
                 request_hash=self._member_reconcile_request_hash(plan, member),
                 started_after=None if latest_lost_commit is None else latest_lost_commit.started_at,
@@ -1007,12 +1017,6 @@ class SinkEffectCoordinator:
         self._fault(SinkEffectExecutionSeam.AFTER_FINALIZE_BEFORE_RESPONSE)
         return finalized
 
-    def _member_record(self, effect_id: str, ordinal: int) -> SinkEffectMemberRecord:
-        record = next((item for item in self._effects.get_members(effect_id) if item.ordinal == ordinal), None)
-        if record is None:
-            raise LandscapeRecordError(f"sink effect {effect_id} is missing member ordinal {ordinal}")
-        return record
-
     def _reconcile_member(
         self,
         plan: SinkEffectPlan,
@@ -1061,8 +1065,8 @@ class SinkEffectCoordinator:
             ),
             coordination_token=coordination_token,
         )
-        self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
-        return result, self._attempt_by_id(plan.effect_id, attempt.attempt_id)
+        recorded = self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
+        return result, recorded
 
     def _commit_member(
         self,
@@ -1114,14 +1118,8 @@ class SinkEffectCoordinator:
             ),
             coordination_token=coordination_token,
         )
-        self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
-        return result, self._attempt_by_id(plan.effect_id, attempt.attempt_id)
-
-    def _attempt_by_id(self, effect_id: str, attempt_id: str) -> SinkEffectAttempt:
-        attempt = next((item for item in self._effects.get_attempts(effect_id) if item.attempt_id == attempt_id), None)
-        if attempt is None:
-            raise LandscapeRecordError(f"sink effect attempt {attempt_id} disappeared")
-        return attempt
+        recorded = self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
+        return result, recorded
 
     def _latest_exact_member_result(
         self,
@@ -1510,7 +1508,7 @@ class SinkEffectCoordinator:
                 }
             )
             returned_inspection = self._returned_attempt(
-                effect.effect_id,
+                self._effects.get_attempts(effect.effect_id),
                 action=SinkEffectAttemptAction.INSPECT,
                 request_hash=request_hash,
             )
@@ -1670,12 +1668,12 @@ class SinkEffectCoordinator:
     ) -> tuple[SinkEffectReconcileResult, str]:
         request_hash = self._reconcile_request_hash(plan)
         latest_lost_commit = self._latest_attempt(
-            plan.effect_id,
+            self._effects.get_attempts(plan.effect_id),
             action=SinkEffectAttemptAction.COMMIT,
             state=SinkEffectAttemptState.RESPONSE_LOST,
         )
         returned = self._returned_attempt(
-            plan.effect_id,
+            self._effects.get_attempts(plan.effect_id),
             action=SinkEffectAttemptAction.RECONCILE,
             request_hash=request_hash,
             started_after=None if latest_lost_commit is None else latest_lost_commit.started_at,
@@ -1838,7 +1836,7 @@ class SinkEffectCoordinator:
     @overload
     def _returned_attempt(
         self,
-        effect_id: str,
+        history: Sequence[SinkEffectAttempt],
         *,
         action: Literal[SinkEffectAttemptAction.INSPECT],
         request_hash: str,
@@ -1849,7 +1847,7 @@ class SinkEffectCoordinator:
     @overload
     def _returned_attempt(
         self,
-        effect_id: str,
+        history: Sequence[SinkEffectAttempt],
         *,
         action: Literal[SinkEffectAttemptAction.COMMIT],
         request_hash: str,
@@ -1860,7 +1858,7 @@ class SinkEffectCoordinator:
     @overload
     def _returned_attempt(
         self,
-        effect_id: str,
+        history: Sequence[SinkEffectAttempt],
         *,
         action: Literal[SinkEffectAttemptAction.RECONCILE],
         request_hash: str,
@@ -1870,7 +1868,7 @@ class SinkEffectCoordinator:
 
     def _returned_attempt(
         self,
-        effect_id: str,
+        history: Sequence[SinkEffectAttempt],
         *,
         action: SinkEffectAttemptAction,
         request_hash: str,
@@ -1879,7 +1877,7 @@ class SinkEffectCoordinator:
     ) -> tuple[SinkEffectReturnedResult, SinkEffectAttempt] | None:
         winners = [
             attempt
-            for attempt in self._effects.get_attempts(effect_id)
+            for attempt in history
             if attempt.action is action
             and attempt.member_ordinal == member_ordinal
             and attempt.request_hash == request_hash
@@ -1899,7 +1897,7 @@ class SinkEffectCoordinator:
 
     def _latest_attempt(
         self,
-        effect_id: str,
+        history: Sequence[SinkEffectAttempt],
         *,
         action: SinkEffectAttemptAction,
         state: SinkEffectAttemptState,
@@ -1907,7 +1905,7 @@ class SinkEffectCoordinator:
     ) -> SinkEffectAttempt | None:
         attempts = [
             attempt
-            for attempt in self._effects.get_attempts(effect_id)
+            for attempt in history
             if attempt.action is action and attempt.state is state and attempt.member_ordinal == member_ordinal
         ]
         return attempts[-1] if attempts else None
