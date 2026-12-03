@@ -285,9 +285,6 @@ files:
     Mapping[str, Any]: 1
   src/elspeth/engine/orchestrator/types.py:
     Mapping[str, Any]: 1
-  src/elspeth/engine/spans.py:
-    Mapping[str, Any]: 1
-    dict[str, Any]: 5
   src/elspeth/engine/tokens.py:
     dict[str, Any]: 2
   src/elspeth/mcp/analyzer.py:
@@ -1082,10 +1079,10 @@ files:
   src/elspeth/web/shareable_reviews/service.py:
     dict[str, object]: 1
 totals:
-  Mapping[str, Any]: 812
+  Mapping[str, Any]: 811
   Mapping[str, object]: 311
   MutableMapping[str, Any]: 9
   boundary: 70
-  dict[str, Any]: 1101
+  dict[str, Any]: 1096
   dict[str, object]: 388
-  soft: 2621
+  soft: 2615
