@@ -1221,6 +1221,7 @@ class TestResumeFinalizesAsFailed:
         assert spy_cleanup.call_args.kwargs["include_source"] is True
         assert spy_cleanup.call_args.kwargs["pending_exc"] is preflight_error
         sink.close.assert_called_once_with()
+        assert orch._checkpoints._active_graph is None
 
     def test_setup_resume_context_uses_all_source_roots(self) -> None:
         """Multi-source resume must build a full source map instead of calling graph.get_sources()[0]."""

@@ -135,8 +135,6 @@ class LeaderDrainCoordinator:
             ``Orchestrator._register_graph_nodes_and_edges`` delegator so
             instance-level stubs on the orchestrator keep intercepting.
         """
-        self._checkpoints.set_active_graph(graph)
-
         # F1 design D4: sequence-0 run-start checkpoint. Written before any
         # source iteration so every checkpointing-enabled run carries a
         # topology baseline; a run with NO checkpoint row then genuinely
@@ -435,7 +433,6 @@ class LeaderDrainCoordinator:
 
         finally:
             cleanup_plugins(config, run_ctx.ctx, include_source=True, pending_exc=cleanup_pending_exc)
-            self._checkpoints.set_active_graph(None)
 
         return loop_ctx.counters.to_run_result(run_id, status=RunStatus.RUNNING)
 

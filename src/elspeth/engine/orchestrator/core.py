@@ -349,19 +349,23 @@ class Orchestrator:
         Returns RunStatus.RUNNING — the public run() wrapper transitions to
         COMPLETED after finalize_run().
         """
-        return self._leader_drain.execute_run(
-            factory,
-            run_id,
-            config,
-            graph,
-            settings,
-            payload_store=payload_store,
-            shutdown_event=shutdown_event,
-            coordination_token=coordination_token,
-            check_coordination_latch=check_coordination_latch,
-            before_plugin_effects=before_plugin_effects,
-            register_graph_nodes_and_edges=self._register_graph_nodes_and_edges,
-        )
+        try:
+            self._checkpoints.set_active_graph(graph)
+            return self._leader_drain.execute_run(
+                factory,
+                run_id,
+                config,
+                graph,
+                settings,
+                payload_store=payload_store,
+                shutdown_event=shutdown_event,
+                coordination_token=coordination_token,
+                check_coordination_latch=check_coordination_latch,
+                before_plugin_effects=before_plugin_effects,
+                register_graph_nodes_and_edges=self._register_graph_nodes_and_edges,
+            )
+        finally:
+            self._checkpoints.set_active_graph(None)
 
     def resume(
         self,
