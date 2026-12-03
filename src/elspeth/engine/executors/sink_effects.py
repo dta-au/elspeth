@@ -1317,6 +1317,7 @@ class SinkEffectCoordinator:
                     raise LandscapeRecordError("sink routing context has ambiguous completed outcomes")
                 completed[outcome.token_id] = outcome
         restored: list[SinkEffectMember] = []
+        primary_members: dict[str, defaultdict[str, list[SinkEffectMemberRecord]]] = {}
         for durable in durable_members:
             if (
                 durable.effect_id != effect.effect_id
@@ -1337,15 +1338,20 @@ class SinkEffectCoordinator:
                     raise LandscapeRecordError("sink routing context failsink disposition is divergent")
                 if durable.primary_effect_id is None:
                     raise LandscapeRecordError("sink routing context is missing its primary linkage")
-                primary = self._effects.get_effect(durable.primary_effect_id)
-                if (
-                    primary is None
-                    or primary.run_id != effect.run_id
-                    or primary.role is not SinkEffectRole.PRIMARY
-                    or primary.state is not SinkEffectState.FINALIZED
-                ):
-                    raise LandscapeRecordError("sink routing context primary effect is divergent")
-                linked = [member for member in self._effects.get_members(primary.effect_id) if member.token_id == durable.token_id]
+                if durable.primary_effect_id not in primary_members:
+                    primary = self._effects.get_effect(durable.primary_effect_id)
+                    if (
+                        primary is None
+                        or primary.run_id != effect.run_id
+                        or primary.role is not SinkEffectRole.PRIMARY
+                        or primary.state is not SinkEffectState.FINALIZED
+                    ):
+                        raise LandscapeRecordError("sink routing context primary effect is divergent")
+                    by_token: defaultdict[str, list[SinkEffectMemberRecord]] = defaultdict(list)
+                    for member in self._effects.get_members(primary.effect_id):
+                        by_token[member.token_id].append(member)
+                    primary_members[primary.effect_id] = by_token
+                linked = primary_members[durable.primary_effect_id][durable.token_id]
                 if (
                     len(linked) != 1
                     or linked[0].row_id != durable.row_id
@@ -1369,6 +1375,7 @@ class SinkEffectCoordinator:
                     error_hash=terminal.error_hash,
                 )
             disposition_reason = None
+            hydrated = None
             if include_disposition_reason:
                 from elspeth.engine.executors.sink_disposition_reason import resolve_sink_disposition_reason
 
@@ -1396,7 +1403,10 @@ class SinkEffectCoordinator:
                 )
             except (TypeError, ValueError) as exc:
                 raise LandscapeRecordError("sink routing context completed evidence is invalid") from exc
-            restored.append(self._hydrate_member(durable, routing_context=routing))
+            if hydrated is None:
+                restored.append(self._hydrate_member(durable, routing_context=routing))
+            else:
+                restored.append(replace(hydrated, pending_identity_hash=routing.identity_hash, routing_context=routing))
         members = tuple(restored)
         if compute_pipeline_membership_hash(members) != effect.membership_or_manifest_hash:
             raise LandscapeRecordError("sink routing context does not bind the original effect membership")
