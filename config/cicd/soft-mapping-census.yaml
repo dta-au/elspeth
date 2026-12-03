@@ -266,9 +266,6 @@ files:
     Mapping[str, object]: 1
   src/elspeth/engine/executors/sink_effects.py:
     Mapping[str, object]: 1
-  src/elspeth/engine/executors/sink_required_fields.py:
-    Mapping[str, object]: 2
-    dict[str, object]: 2
   src/elspeth/engine/executors/state_guard.py:
     Mapping[str, Any]: 1
     Mapping[str, object]: 2
@@ -1089,9 +1086,9 @@ files:
     dict[str, object]: 1
 totals:
   Mapping[str, Any]: 812
-  Mapping[str, object]: 314
+  Mapping[str, object]: 312
   MutableMapping[str, Any]: 9
   boundary: 70
   dict[str, Any]: 1101
-  dict[str, object]: 391
-  soft: 2627
+  dict[str, object]: 389
+  soft: 2623

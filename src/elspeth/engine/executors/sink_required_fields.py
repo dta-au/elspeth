@@ -9,7 +9,7 @@ This contract registers for ONE dispatch site:
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable
 from typing import Any, ClassVar, cast
 
 from elspeth.contracts.declaration_contracts import (
@@ -79,11 +79,13 @@ def _bounded_field_name(field_name: str) -> str:
     return f"{field_name[:prefix_len]}{suffix}"
 
 
-def _bounded_runtime_observed_payload(runtime_observed: frozenset[str]) -> dict[str, object]:
+def _required_fields_payload(declared: frozenset[str], runtime_observed: frozenset[str], missing: list[str]) -> SinkRequiredFieldsPayload:
     sorted_observed = sorted(runtime_observed)
     sample_names = sorted_observed[:_MAX_RUNTIME_OBSERVED_FIELDS]
     omitted_names = sorted_observed[_MAX_RUNTIME_OBSERVED_FIELDS:]
-    payload: dict[str, object] = {
+    payload: SinkRequiredFieldsPayload = {
+        "declared": sorted(declared),
+        "missing": missing,
         "runtime_observed": [_bounded_field_name(name) for name in sample_names],
         "runtime_observed_count": len(sorted_observed),
         "runtime_observed_truncated": bool(omitted_names),
@@ -100,7 +102,7 @@ def _bounded_runtime_observed_payload(runtime_observed: frozenset[str]) -> dict[
     return payload
 
 
-def _runtime_observed_message(observed_payload: Mapping[str, object]) -> str:
+def _runtime_observed_message(observed_payload: SinkRequiredFieldsPayload) -> str:
     observed_sample = observed_payload["runtime_observed"]
     observed_count = observed_payload["runtime_observed_count"]
     if observed_payload["runtime_observed_truncated"]:
@@ -140,7 +142,7 @@ def _format_optional_missing_fields_context(
 def verify_sink_required_fields(
     *,
     declared_required_fields: frozenset[str],
-    row_data: Mapping[str, object],
+    runtime_observed: frozenset[str],
     row_contract: SchemaContract | None,
     plugin_name: str,
     node_id: str,
@@ -149,29 +151,24 @@ def verify_sink_required_fields(
     token_id: str,
 ) -> None:
     """Verify the row satisfies the sink's required-field declaration."""
-    runtime_observed = frozenset(row_data.keys())
-    missing = declared_required_fields - runtime_observed
+    missing = sorted(declared_required_fields - runtime_observed)
     if not missing:
         return
 
-    contract_context = _format_optional_missing_fields_context(missing=sorted(missing), row_contract=row_contract)
+    contract_context = _format_optional_missing_fields_context(missing=missing, row_contract=row_contract)
 
-    observed_payload = _bounded_runtime_observed_payload(runtime_observed)
+    payload = _required_fields_payload(declared_required_fields, runtime_observed, missing)
     raise SinkRequiredFieldsViolation(
         plugin=plugin_name,
         node_id=node_id,
         run_id=run_id,
         row_id=row_id,
         token_id=token_id,
-        payload={
-            "declared": sorted(declared_required_fields),
-            **observed_payload,
-            "missing": sorted(missing),
-        },
+        payload=payload,
         message=(
             f"Sink {plugin_name!r} (node {node_id!r}) declared required fields "
-            f"{sorted(declared_required_fields)!r} but row {row_id!r} only exposed "
-            f"{_runtime_observed_message(observed_payload)}; missing {sorted(missing)!r}.{contract_context}"
+            f"{payload['declared']!r} but row {row_id!r} only exposed "
+            f"{_runtime_observed_message(payload)}; missing {missing!r}.{contract_context}"
         ),
     )
 
@@ -205,7 +202,7 @@ class SinkRequiredFieldsContract(DeclarationContract):
             )
         verify_sink_required_fields(
             declared_required_fields=declared_required_fields,
-            row_data=cast(Mapping[str, object], inputs.row_data),
+            runtime_observed=frozenset(inputs.row_data),
             row_contract=cast(SchemaContract | None, inputs.row_contract),
             plugin_name=inputs.plugin.name,
             node_id=inputs.node_id,
