@@ -362,36 +362,36 @@ def prepare_audit_export_snapshot(
     bundle: AuditExportSpooledBundle | None = None
     witness: AuditExportTerminalWitness | None = None
     spool: BinaryIO | None = None
-    with open_export_read_transaction(db.engine) as read_model:
-        if snapshots.has_unsupported_version_for_run(read_model.connection, run_id):
-            raise ValueError("audit-export lineage contains unsupported exporter_version")
-        for existing_signer_key_id in snapshots.find_lineage_signer_key_ids(read_model.connection, key):
-            config.assert_signer_rotation_allowed(existing_signer_key_id=existing_signer_key_id)
-        winner = snapshots.find_winner(read_model.connection, key)
-        if winner is None:
-            witness = read_model.get_export_terminal_witness(run_id)
-            derivation = _derivation_config(witness, config, signing_key)
-            exporter = LandscapeExporter(
-                db,
-                signing_key=signing_key,
-                include_raw_error_rows=config.include_raw_error_rows,
-                auth_events=config.auth_events,
-                compartment_id=config.compartment_id,
-                read_model=read_model,
-                signer_key_id=config.signer_key_id,
-                export_format=config.format,
-                exporter_version=config.exporter_version,
-                serialization_version=config.serialization_version,
-                chunking_algorithm_version=config.chunking_algorithm_version,
-                per_chunk_byte_limit=_required_limit(config.per_chunk_byte_limit, "per_chunk_byte_limit"),
-                per_chunk_record_limit=_required_limit(config.per_chunk_record_limit, "per_chunk_record_limit"),
-                derivation_config=derivation,
-            )
-            spool = TemporaryFile(  # noqa: SIM115 - lifetime deliberately crosses the read transaction
-                mode="w+b",
-                dir=_private_spool_root(config),
-            )
-            try:
+    try:
+        with open_export_read_transaction(db.engine) as read_model:
+            if snapshots.has_unsupported_version_for_run(read_model.connection, run_id):
+                raise ValueError("audit-export lineage contains unsupported exporter_version")
+            for existing_signer_key_id in snapshots.find_lineage_signer_key_ids(read_model.connection, key):
+                config.assert_signer_rotation_allowed(existing_signer_key_id=existing_signer_key_id)
+            winner = snapshots.find_winner(read_model.connection, key)
+            if winner is None:
+                witness = read_model.get_export_terminal_witness(run_id)
+                derivation = _derivation_config(witness, config, signing_key)
+                exporter = LandscapeExporter(
+                    db,
+                    signing_key=signing_key,
+                    include_raw_error_rows=config.include_raw_error_rows,
+                    auth_events=config.auth_events,
+                    compartment_id=config.compartment_id,
+                    read_model=read_model,
+                    signer_key_id=config.signer_key_id,
+                    export_format=config.format,
+                    exporter_version=config.exporter_version,
+                    serialization_version=config.serialization_version,
+                    chunking_algorithm_version=config.chunking_algorithm_version,
+                    per_chunk_byte_limit=_required_limit(config.per_chunk_byte_limit, "per_chunk_byte_limit"),
+                    per_chunk_record_limit=_required_limit(config.per_chunk_record_limit, "per_chunk_record_limit"),
+                    derivation_config=derivation,
+                )
+                spool = TemporaryFile(  # noqa: SIM115 - lifetime deliberately crosses the read transaction
+                    mode="w+b",
+                    dir=_private_spool_root(config),
+                )
                 bundle = derive_audit_export_bundle_to_spool(
                     exporter.iter_unsigned_run_records(run_id),
                     derivation,
@@ -402,36 +402,36 @@ def prepare_audit_export_snapshot(
                 )
                 spool.flush()
                 os.fsync(spool.fileno())
-            except BaseException as primary_exc:
-                _contain_cleanup_failure(spool.close, "spool close after derivation failure", pending_exc=primary_exc)
-                spool = None
-                raise
 
-    signing_mode = AuditExportSigningMode(config.signing_mode)
-    verifier = _manifest_verifier(signing_mode, signing_key)
-    record_verifier = _record_signature_verifier(signing_mode, signing_key)
-    if winner is not None:
-        return snapshots.bind_winner(
-            winner,
-            coordination_token=coordination_token,
-            content_store_resolver=resolver,
-            limits=_read_limits(config),
-            signed_manifest_verifier=verifier,
-            record_signature_verifier=record_verifier,
+        signing_mode = AuditExportSigningMode(config.signing_mode)
+        verifier = _manifest_verifier(signing_mode, signing_key)
+        record_verifier = _record_signature_verifier(signing_mode, signing_key)
+        if winner is not None:
+            return snapshots.bind_winner(
+                winner,
+                coordination_token=coordination_token,
+                content_store_resolver=resolver,
+                limits=_read_limits(config),
+                signed_manifest_verifier=verifier,
+                record_signature_verifier=record_verifier,
+            )
+
+        assert bundle is not None and witness is not None and spool is not None
+        candidate_id = uuid4().hex
+        descriptors = (
+            *(chunk.descriptor for chunk in bundle.chunks),
+            AuditExportContentDescriptor(
+                content_ref=bundle.signed_manifest.content_ref,
+                content_hash=bundle.signed_manifest.content_hash,
+                size_bytes=bundle.signed_manifest.size_bytes,
+                object_kind="final_manifest",
+            ),
         )
-
-    assert bundle is not None and witness is not None and spool is not None
-    candidate_id = uuid4().hex
-    descriptors = (
-        *(chunk.descriptor for chunk in bundle.chunks),
-        AuditExportContentDescriptor(
-            content_ref=bundle.signed_manifest.content_ref,
-            content_hash=bundle.signed_manifest.content_hash,
-            size_bytes=bundle.signed_manifest.size_bytes,
-            object_kind="final_manifest",
-        ),
-    )
-    offsets = (*bundle.chunk_offsets, bundle.signed_manifest_offset)
+        offsets = (*bundle.chunk_offsets, bundle.signed_manifest_offset)
+    except BaseException as primary_exc:
+        if spool is not None:
+            _contain_cleanup_failure(spool.close, "spool close after derivation failure", pending_exc=primary_exc)
+        raise
     try:
         for descriptor, (offset, size) in zip(descriptors, offsets, strict=True):
             observed_ref = content_store.put_immutable(
