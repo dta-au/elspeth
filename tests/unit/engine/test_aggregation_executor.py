@@ -1710,29 +1710,10 @@ class TestAggregationExecutorTerminality:
 
         transform = _make_aggregation_transform("agg_transform")
         transform.process.return_value = TransformResult.success(
-            make_row({"value": "aggregated"}, contract=contract),
+            make_row({"value": 2**60}, contract=contract),
             success_reason={"action": "aggregated"},
         )
-        ctx = make_context()
-
-        # Make output hash fail (simulating NaN in transform output)
-        import elspeth.engine.executors.aggregation as agg_mod
-
-        original_hash = agg_mod.stable_hash  # type: ignore[attr-defined]
-        call_count = 0
-
-        def failing_hash(data: Any) -> str:
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                return original_hash(data)  # input hash succeeds
-            raise ValueError("NaN detected in output")
-
-        agg_mod.stable_hash = failing_hash  # type: ignore[attr-defined, assignment]
-        try:
-            result, _tokens, _batch_id = executor.execute_flush(nid, transform, ctx, TriggerType.COUNT)
-        finally:
-            agg_mod.stable_hash = original_hash  # type: ignore[attr-defined]
+        result, _tokens, _batch_id = executor.execute_flush(nid, transform, make_context(), TriggerType.COUNT)
 
         assert result.status == "error"
         assert result.reason is not None

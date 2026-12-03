@@ -820,7 +820,6 @@ class AggregationExecutor:
         )
 
         batch_input: dict[str, Any] = {"batch_rows": list(snapshot.buffered_rows)}
-        input_hash = stable_hash(batch_input)
         step = self._step_resolver(node_id)
 
         # NodeStateGuard guarantees the node state reaches terminal status.
@@ -873,7 +872,7 @@ class AggregationExecutor:
                     pipeline_rows=snapshot.pipeline_rows,
                     ctx=ctx,
                     guard=guard,
-                    input_hash=input_hash,
+                    input_hash=guard.state.input_hash,
                 )
 
                 # Complete node state and batch
