@@ -233,6 +233,19 @@ def build_row_processor(
     coalesce_node_map: dict[CoalesceName, NodeID] = graph.get_coalesce_id_map()
     branch_to_row_union: dict[BranchName, RowUnionName] = graph.get_branch_to_row_union_map()
     row_union_node_map: dict[RowUnionName, NodeID] = graph.get_row_union_id_map()
+    if coalesce_id_map != coalesce_node_map:
+        raise OrchestrationInvariantError("Registered coalesce node IDs differ from the execution graph")
+    if mode is not ProcessorMode.FOLLOWER and settings is not None:
+        configured_coalesces = {CoalesceName(entry.name) for entry in settings.coalesce}
+        if configured_coalesces != coalesce_node_map.keys():
+            raise OrchestrationInvariantError(
+                f"Coalesce names differ between settings {sorted(configured_coalesces)} and graph {sorted(coalesce_node_map)}"
+            )
+        configured_unions = {RowUnionName(entry.name) for entry in settings.row_unions}
+        if configured_unions != row_union_node_map.keys():
+            raise OrchestrationInvariantError(
+                f"Row-union names differ between settings {sorted(configured_unions)} and graph {sorted(row_union_node_map)}"
+            )
     # THE settle-member walk's frame resolver (spec §6.1) — stored by
     # reference on the graph (graph.py:877's docstring), never copied, so
     # this same instance is also threaded to the processor's own
@@ -276,7 +289,7 @@ def build_row_processor(
         )
 
         for coalesce_settings_entry in settings.coalesce:
-            coalesce_node_id = coalesce_id_map[CoalesceName(coalesce_settings_entry.name)]
+            coalesce_node_id = coalesce_node_map[CoalesceName(coalesce_settings_entry.name)]
             # Extract guaranteed fields from branch schemas for lost-branch audit trail.
             # Returns dict[branch_name, SchemaConfig]; we extract guaranteed fields.
             branch_schema_configs = graph.get_coalesce_branch_schemas(CoalesceName(coalesce_settings_entry.name))
@@ -408,22 +421,16 @@ def build_row_processor(
     # falling back to settings for non-terminal coalesce nodes. Followers never
     # complete a coalesce merge locally, so their map is empty (§B.2).
     coalesce_on_success_map: dict[CoalesceName, str] = {}
-    if mode is not ProcessorMode.FOLLOWER:
-        terminal_sink_map = graph.get_terminal_sink_map()
-        for cname, cnode_id in coalesce_node_map.items():
-            if cnode_id in terminal_sink_map:
-                coalesce_on_success_map[cname] = terminal_sink_map[cnode_id]
-            elif settings is not None and settings.coalesce:
-                for coalesce_settings_entry in settings.coalesce:
-                    if CoalesceName(coalesce_settings_entry.name) == cname and coalesce_settings_entry.on_success is not None:
-                        coalesce_on_success_map[cname] = coalesce_settings_entry.on_success
-
-    # A terminal collector (on_success names a sink) releases straight to that
-    # sink; graph-authoritative like coalesce_on_success_map above. Followers
-    # never complete a collector flush locally, so their map is empty.
     collector_on_success_map: dict[CollectorName, str] = {}
     if mode is not ProcessorMode.FOLLOWER:
         terminal_sink_map = graph.get_terminal_sink_map()
+        if settings is not None:
+            coalesce_on_success_map = {
+                CoalesceName(entry.name): entry.on_success for entry in settings.coalesce if entry.on_success is not None
+            }
+        for cname, cnode_id in coalesce_node_map.items():
+            if cnode_id in terminal_sink_map:
+                coalesce_on_success_map[cname] = terminal_sink_map[cnode_id]
         for collector_name, collector_node_id in collector_node_map.items():
             if collector_node_id in terminal_sink_map:
                 collector_on_success_map[collector_name] = terminal_sink_map[collector_node_id]

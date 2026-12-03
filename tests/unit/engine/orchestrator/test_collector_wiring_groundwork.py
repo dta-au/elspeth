@@ -21,7 +21,7 @@ from elspeth.contracts.enums import NodeType
 from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose, SinkEffectInputKind
 from elspeth.contracts.types import CollectorName, NodeID
-from elspeth.core.config import ElspethSettings
+from elspeth.core.config import CoalesceSettings, ElspethSettings, RowUnionSettings
 from elspeth.core.dag import ExecutionGraph
 from elspeth.engine.orchestrator import PipelineConfig
 from elspeth.engine.orchestrator.graph_wiring import assign_plugin_node_ids, build_dag_traversal_context
@@ -365,6 +365,20 @@ class TestFactoryWiring:
         scopeless = settings.model_copy(update={"scopes": []})
         with pytest.raises(OrchestrationInvariantError, match="no scopes: entry"):
             _build_processor(graph, config, scopeless, mode=ProcessorMode.LEADER)
+
+
+@pytest.mark.parametrize(
+    ("field", "entry"),
+    [
+        ("coalesce", CoalesceSettings(name="extra", branches={"a": "a", "b": "b"})),
+        ("row_unions", RowUnionSettings(name="extra", branches={"a": "a", "b": "b"}, on_success="out")),
+    ],
+)
+def test_barrier_settings_must_match_the_graph(field: str, entry: CoalesceSettings | RowUnionSettings) -> None:
+    settings, _bundle, graph, config = _build(_ONE_COLLECTOR_YAML)
+    foreign = settings.model_copy(update={field: [entry]})
+    with pytest.raises(OrchestrationInvariantError, match=r"names differ between settings.*extra.*and graph"):
+        _build_processor(graph, config, foreign, mode=ProcessorMode.LEADER)
 
 
 def test_collector_node_id_type_is_the_graphs() -> None:
