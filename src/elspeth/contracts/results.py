@@ -51,6 +51,25 @@ def _require_pipeline_row(value: object, *, location: str) -> PipelineRow:
     return value
 
 
+def _require_quarantine_headers(row: object, headers: SchemaContract) -> None:
+    """Rejected rows may retain display spellings for their own keys."""
+    if not isinstance(row, Mapping):
+        raise ValueError("Quarantine header metadata requires a rejected mapping row")
+    if (
+        headers.mode != "OBSERVED"
+        or headers.locked
+        or any(
+            field.normalized_name not in row
+            or field.python_type is not object
+            or field.required
+            or not field.nullable
+            or field.source != "inferred"
+            for field in headers.fields
+        )
+    ):
+        raise ValueError("Quarantine header metadata must describe only spellings of rejected row keys")
+
+
 def _require_shared_contract_identity(rows: Sequence[PipelineRow], *, location: str) -> None:
     """Reject multi-row outputs whose rows do not share one contract object."""
     if len(rows) < 2:
@@ -846,21 +865,8 @@ class SourceRow:
         accidental misuse where quarantine metadata is silently ignored).
         """
         if self.is_quarantined:
-            headers = self.quarantine_header_contract
-            if headers is not None and (
-                headers.mode != "OBSERVED"
-                or headers.locked
-                or not isinstance(self.row, Mapping)
-                or any(
-                    field.normalized_name not in self.row
-                    or field.python_type is not object
-                    or field.required
-                    or not field.nullable
-                    or field.source != "inferred"
-                    for field in headers.fields
-                )
-            ):
-                raise ValueError("Quarantine header metadata must describe only spellings of rejected row keys")
+            if self.quarantine_header_contract is not None:
+                _require_quarantine_headers(self.row, self.quarantine_header_contract)
             if self.source_row_index is None:
                 raise ValueError("Quarantined SourceRow must have source_row_index. Pass source_row_index= to SourceRow.quarantined().")
             require_int(self.source_row_index, "SourceRow.source_row_index", min_value=0)
