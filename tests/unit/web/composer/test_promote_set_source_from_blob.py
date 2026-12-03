@@ -805,10 +805,10 @@ class TestSetSourceFromBlobDerivedGuarantees:
             "token_id": "token-1",
         }
         # Empty-string values: every key present — the guarantee holds.
-        verify_source_guaranteed_fields(row_data={"a": "", "b": ""}, **common)
+        verify_source_guaranteed_fields(row_field_names={"a": "", "b": ""}.keys(), **common)
         # Absent key: the guarantee is violated regardless of sibling values.
         with pytest.raises(SourceGuaranteedFieldsViolation) as excinfo:
-            verify_source_guaranteed_fields(row_data={"a": ""}, **common)
+            verify_source_guaranteed_fields(row_field_names={"a": ""}.keys(), **common)
         assert list(excinfo.value.payload["missing"]) == ["b"]
 
     def test_all_empty_values_row_is_data_not_absence(self, tmp_path: Path) -> None:

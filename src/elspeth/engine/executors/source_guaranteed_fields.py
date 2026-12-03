@@ -8,7 +8,7 @@ This contract registers for ONE dispatch site:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection
 from typing import Any, ClassVar, cast
 
 from elspeth.contracts.declaration_contracts import (
@@ -54,7 +54,7 @@ def _build_contract(fields: tuple[str, ...]) -> SchemaContract:
 def verify_source_guaranteed_fields(
     *,
     declared_guaranteed_fields: frozenset[str],
-    row_data: Mapping[str, object],
+    row_field_names: Collection[str],
     row_contract: SchemaContract | None,
     plugin_name: str,
     node_id: str,
@@ -69,8 +69,7 @@ def verify_source_guaranteed_fields(
         )
 
     runtime_contract_fields = frozenset(fc.normalized_name for fc in row_contract.fields)
-    runtime_payload_fields = frozenset(row_data.keys())
-    runtime_observed = runtime_contract_fields & runtime_payload_fields
+    runtime_observed = runtime_contract_fields.intersection(row_field_names)
     missing = declared_guaranteed_fields - runtime_observed
     if not missing:
         return
@@ -122,7 +121,7 @@ class SourceGuaranteedFieldsContract(DeclarationContract):
             )
         verify_source_guaranteed_fields(
             declared_guaranteed_fields=inputs.static_contract,
-            row_data=cast(Mapping[str, object], inputs.row_data),
+            row_field_names=inputs.row_data.keys(),
             row_contract=cast(SchemaContract | None, inputs.row_contract),
             plugin_name=inputs.plugin.name,
             node_id=inputs.node_id,
