@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { executePipeline, validatePipeline } from "./client";
+import keyed from "@/test/fixtures/keyed-execution.json";
 
 describe("api/client execution state binding", () => {
   let fetchSpy: ReturnType<typeof vi.spyOn>;
@@ -92,12 +93,23 @@ describe("api/client execution state binding", () => {
   });
 
   it("sends the same execution key alongside acknowledgement tokens and pins the revision", async () => {
-    const key = crypto.randomUUID();
-    fetchSpy.mockResolvedValue(new Response(JSON.stringify({ run_id: runId }), { status: 202 }));
-    await executePipeline("session-1", { accepted: true, token: "fanout" }, { accepted: true, token: "secret" }, "state-1", key);
+    const key = keyed.execution_key;
+    fetchSpy.mockResolvedValue(new Response(JSON.stringify({ run_id: keyed.run_id }), { status: 202 }));
+    await executePipeline(keyed.session_id, { accepted: true, token: "fanout" }, { accepted: true, token: "secret" }, "state-1", key);
     const [url, init] = fetchSpy.mock.calls[0];
-    expect(url).toBe("/api/sessions/session-1/execute?state_id=state-1");
+    expect(url).toBe(`/api/sessions/${keyed.session_id}/execute?state_id=state-1`);
     expect(JSON.parse(init.body)).toEqual({ execution_key: key, fanout_ack_token: "fanout", secret_ack_token: "secret" });
+  });
+
+  it("rejects a keyed confirmation naming a different valid run", async () => {
+    fetchSpy.mockResolvedValue(new Response(JSON.stringify({ run_id: runId }), { status: 202 }));
+    await expect(executePipeline(keyed.session_id, undefined, undefined, "state-1", keyed.execution_key)).rejects.toThrow();
+  });
+
+  it.each(["", "malformed"])("holds an invalid supplied execution key (%j) before HTTP", async (key) => {
+    fetchSpy.mockResolvedValue(new Response(JSON.stringify({ run_id: runId }), { status: 202 }));
+    await expect(executePipeline(keyed.session_id, undefined, undefined, "state-1", key)).rejects.toThrow();
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   it.each([" ", "invalid", null, 42])("rejects an unusable execution run ID %j", async (run_id) => {

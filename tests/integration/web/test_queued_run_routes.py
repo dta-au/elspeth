@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ import pytest
 from httpx import ReadError, Response
 
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.coordination import repository
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.integration.web.conftest import _save_composition_state_with_compose_authority
 from tests.integration.web.test_execute_terminal_write_held import TEST_CSV, _bounded, _run_with_a_held_write
@@ -30,8 +32,12 @@ async def _route_statuses(run: Any, session_id: str, run_id: str) -> tuple[str, 
 @pytest.mark.integration
 @_bounded
 async def test_queued_run_routes_advance_only_after_the_single_worker_starts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fixture_path = Path(__file__).resolve().parents[3] / "src/elspeth/web/frontend/src/test/fixtures/keyed-execution.json"
+    keyed = json.loads(fixture_path.read_text())
     async with _run_with_a_held_write(tmp_path, monkeypatch) as first:
-        created = await first.client.post("/api/sessions", headers=first.headers, json={"title": "next run"})
+        with monkeypatch.context() as identifiers:
+            identifiers.setattr(repository, "_new_session_id", lambda: UUID(keyed["session_id"]))
+            created = await first.client.post("/api/sessions", headers=first.headers, json={"title": "next run"})
         assert created.status_code == 201, created.text
         session_id = created.json()["id"]
         blob_dir = tmp_path / "blobs" / session_id
@@ -78,7 +84,7 @@ async def test_queued_run_routes_advance_only_after_the_single_worker_starts(tmp
             provenance="session_seed",
         )
         endpoint = f"/api/sessions/{session_id}/execute"
-        body = {"execution_key": str(uuid4())}
+        body = {"execution_key": keyed["execution_key"]}
         unpinned = await first.client.post(endpoint, headers=first.headers, json=body)
         assert unpinned.status_code == 422
         assert unpinned.json()["detail"]["error_type"] == "execution_key_requires_state_id"
@@ -118,6 +124,7 @@ async def test_queued_run_routes_advance_only_after_the_single_worker_starts(tmp
         recovered, replay = await asyncio.gather(submit(), submit())
         assert recovered.status_code == replay.status_code == 202
         run_id = recovered.json()["run_id"]
+        assert run_id == keyed["run_id"]
         assert replay.json() == {"run_id": run_id}
         assert await _route_statuses(first, session_id, run_id) == ("pending", "pending")
         conflict = await submit(uuid4())

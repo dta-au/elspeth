@@ -1,4 +1,5 @@
 import { canonicalUuid, operationKind, validateComposerRecoveryBody, decodeComposerOperationAck, decodeComposerOperationSnapshot, decodeComposerOperationFailurePage } from "./composerOperationDecoder";
+import { keyedRunId } from "@/utils/executionKeys";
 import { authFetch, currentAuthGeneration, isCurrentAuthGeneration, responseOwnsCredential } from "./authSession";
 import { BLOB_LIST_MAX_FILES, BLOB_LIST_PAGE_SIZE, BlobListTruncatedError } from "./blobListing";
 // ============================================================================
@@ -1431,7 +1432,11 @@ export async function executePipeline(
   stateId?: string,
   executionKey?: string,
 ): Promise<{ run_id: string }> {
-  if (executionKey && !stateId) throw new Error("A keyed execution requires a reviewed state ID.");
+  const expectedRunId = executionKey === undefined ? null : keyedRunId(sessionId, executionKey);
+  if (executionKey !== undefined) {
+    if (!stateId) throw new Error("A keyed execution requires a reviewed state ID.");
+    if (expectedRunId === null) throw new Error("A keyed execution requires a valid session ID and execution key.");
+  }
   const params = new URLSearchParams();
   if (stateId) {
     params.set("state_id", stateId);
@@ -1456,7 +1461,11 @@ export async function executePipeline(
   }
   const response = await authFetch(`/api/sessions/${sessionId}/execute${query}`, init);
   const run = await parseResponse<{ run_id?: unknown } | null>(response);
-  return { run_id: canonicalUuid(run?.run_id) };
+  const runId = canonicalUuid(run?.run_id);
+  if (expectedRunId !== null && runId !== expectedRunId) {
+    throw new Error("Execution confirmation identifies a different run.");
+  }
+  return { run_id: runId };
 }
 
 /** Get the status of a specific run. */

@@ -40,6 +40,7 @@ import { useBlobStore } from "./blobStore";
 import { useInterpretationEventsStore } from "./interpretationEventsStore";
 import { useSessionStore } from "./sessionStore";
 import { composerCustodyScope } from "./composerOperationCustody";
+import { executionStorageKey, keyedRunId, reconcileExecutionKeys, retainExecutionKey, retireExecutionKey } from "@/utils/executionKeys";
 
 const MAX_RECENT_ERRORS = 50;
 const STALE_FANOUT_READINESS_ERROR =
@@ -124,6 +125,7 @@ interface ExecutionState {
    */
   wsStreamEnded: boolean;
   error: string | null;
+  uncertainLaunch: { runId: string; sessionId: string; message: string } | null;
   /** Last exact-state approval refusal from execute; also shown beside readiness. */
   pendingApproval: string | null;
   /**
@@ -293,8 +295,9 @@ function canConfirmExecution(state: ExecutionState, sessionId: string): boolean 
     state.validationResult?.readiness?.execution_ready === true;
 }
 
-function shouldApplyRunListResult(sessionId: string, requestSeq: number): boolean {
+function shouldApplyRunListResult(sessionId: string, requestSeq: number, authGeneration: number): boolean {
   return (
+    isCurrentAuthGeneration(authGeneration) &&
     requestSeq > runListAppliedSeq &&
     useSessionStore.getState().activeSessionId === sessionId
   );
@@ -575,21 +578,27 @@ function projectRunList(
   const runs = mergeRunListRows(
     state, incoming, terminalRevisionAtRead, reconciliationRunId, conflicts,
   );
+  const pending = state.uncertainLaunch;
+  const history: Partial<ExecutionState> = { runs };
+  if (pending && incoming.some(run => run.id === pending.runId && run.session_id === pending.sessionId)) {
+    history.uncertainLaunch = null;
+    if (state.error === pending.message) history.error = null;
+  }
   const activeRow = state.activeRunId !== null
     ? runs.find((run) => run.id === state.activeRunId)
     : undefined;
   if (activeRow?.status === "running" && state.progress?.status === "pending") {
-    return { runs, progress: { ...state.progress, status: "running" } };
+    return { ...history, progress: { ...state.progress, status: "running" } };
   }
   if (!activeRow || !isTerminalRunStatus(activeRow.status) || state.progress === null) {
-    return { runs };
+    return history;
   }
   const wasTerminal = isTerminalRunStatus(state.progress.status);
   if (!wasTerminal || state.progress.status !== activeRow.status) {
     runTerminalRevision += 1;
   }
   return {
-    runs,
+    ...history,
     progress: {
       ...state.progress,
       status: activeRow.status,
@@ -741,6 +750,7 @@ const initialExecutionState = {
   wsDisconnected: false,
   wsStreamEnded: false,
   error: null as string | null,
+  uncertainLaunch: null,
   pendingApproval: null as string | null,
   lastRunOutcome: null as RunOutcome | null,
   runDisclosureAckBySession: {} as Record<string, boolean>,
@@ -827,34 +837,26 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
     // Save only the key before dispatch. A replay after a lost response or
     // reload can request fresh acknowledgements for the same pinned revision.
     const storageKey = stateId && scope
-      ? "elspeth_execution:" + JSON.stringify([scope.authProvider, scope.principalId, sessionId, stateId])
+      ? executionStorageKey(scope, sessionId, stateId)
       : null;
     let executionKey: string | undefined;
     if (storageKey) {
       try {
-        executionKey = sessionStorage.getItem(storageKey) ?? crypto.randomUUID();
-        sessionStorage.setItem(storageKey, executionKey);
+        executionKey = retainExecutionKey(storageKey);
       } catch {
         set({ isExecuting: false, error: "Could not save the execution key in this tab. Enable browser session storage and try again." });
         return null;
       }
     }
-    set({ isExecuting: true, error: null, pendingApproval: null });
+    set({ isExecuting: true, error: null, uncertainLaunch: null, pendingApproval: null });
     try {
       const { run_id } =
         fanoutAck === undefined && secretAck === undefined && stateId === undefined
           ? await api.executePipeline(sessionId)
           : await api.executePipeline(sessionId, fanoutAck, secretAck, stateId, executionKey);
       let cleanupError: string | null = null;
-      if (storageKey) {
-        try {
-          // The launch can be confirmed after navigation or after a newer key was issued.
-          if (sessionStorage.getItem(storageKey) === executionKey) {
-            sessionStorage.removeItem(storageKey);
-          }
-        } catch {
-          cleanupError = "Run confirmed. Browser storage could not clear its execution key; another attempt in this tab may reopen this run.";
-        }
+      if (storageKey && executionKey && !retireExecutionKey(storageKey, executionKey)) {
+        cleanupError = "Run confirmed. Browser storage could not clear its execution key; another attempt in this tab may reopen this run.";
       }
       if (!shouldApplyExecutionResult(sessionId, requestSeq, authGeneration)) {
         if (requestSeq === executionRequestSeq) {
@@ -862,14 +864,9 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         }
         return null;
       }
-      set({
+      const confirmed = {
         error: cleanupError,
         pendingGuardLaunch: null,
-        activeRunId: run_id,
-        // The launch session travels with the run: it is the routing key
-        // every outcome record stamps (see the activeRunSessionId doc
-        // comment).
-        activeRunSessionId: sessionId,
         isExecuting: false,
         pendingFanoutGuard: null,
         pendingFanoutSessionId: null,
@@ -877,6 +874,16 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         pendingSecretGuard: null,
         pendingSecretSessionId: null,
         pendingSecretFanoutAck: null,
+      };
+      if (get().activeRunId === run_id) {
+        // History already owns this run's progress, socket, and completion notification.
+        set(confirmed);
+        return run_id;
+      }
+      set({
+        ...confirmed,
+        activeRunId: run_id,
+        activeRunSessionId: sessionId,
         // A fresh launch supersedes any unacknowledged prior outcome: the
         // Run-tab badge switches to the live pulse and the toast retires.
         lastRunOutcome: null,
@@ -901,13 +908,17 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
       get().connectWebSocket(run_id);
       return run_id;
     } catch (err) {
+      const apiErr = err as ApiError;
+      if (apiErr.status === 409 && apiErr.error_type === "execution_key_conflict" && storageKey && executionKey) {
+        // The server bound this key to another revision. Retrying it here cannot recover a run.
+        retireExecutionKey(storageKey, executionKey);
+      }
       if (!shouldApplyExecutionResult(sessionId, requestSeq, authGeneration)) {
         if (requestSeq === executionRequestSeq) {
           set({ isExecuting: false });
         }
         return null;
       }
-      const apiErr = err as ApiError;
       if (
         apiErr.status === 428 &&
         apiErr.error_type === "execution_secret_approval_required" &&
@@ -960,9 +971,18 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
           : apiErr.status >= 500 || apiErr.status === 408
             ? [apiErr.detail, unknownOutcome].filter(Boolean).join(" ")
             : apiErr.detail ?? unknownOutcome;
+      const ambiguous = apiErr.status === undefined || apiErr.status >= 500 || apiErr.status === 408 ||
+        (apiErr.status === 409 && apiErr.error_type === "execution_admission_busy");
+      const runId = ambiguous && executionKey ? keyedRunId(sessionId, executionKey) : null;
+      if (runId && get().runs.some(run => run.id === runId && run.session_id === sessionId)) {
+        // History already confirmed admission while the POST was outstanding.
+        set({ isExecuting: false, error: null });
+        return runId;
+      }
       set({
         isExecuting: false,
         error: message,
+        uncertainLaunch: runId ? { runId, sessionId, message } : null,
       });
       return null;
     }
@@ -1313,6 +1333,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
   },
 
   async loadRuns(sessionId: string, reconciliationRunId?: string, signal?: AbortSignal) {
+    const authGeneration = currentAuthGeneration();
     const requestSeq = ++runListReadSeq;
     const terminalRevisionAtRead = runTerminalRevision;
     const conflicts = new Set<string>();
@@ -1321,7 +1342,8 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         ? await api.fetchRuns(sessionId, signal)
         : await api.fetchRuns(sessionId);
       if (signal?.aborted) return "stale";
-      if (!shouldApplyRunListResult(sessionId, requestSeq)) return "stale";
+      if (!shouldApplyRunListResult(sessionId, requestSeq, authGeneration)) return "stale";
+      reconcileExecutionKeys(composerCustodyScope(), sessionId, runs);
       runListAppliedSeq = requestSeq;
       // This projection also performs degraded-path reconciliation when REST
       // finds a terminal run whose WebSocket terminal event was lost.
@@ -1350,6 +1372,7 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
    * snapshot, and re-open the WebSocket so ProgressView reattaches.
    */
   async rehydrateActiveRun(sessionId: string) {
+    const authGeneration = currentAuthGeneration();
     const requestSeq = ++runListReadSeq;
     const terminalRevisionAtRead = runTerminalRevision;
     const conflicts = new Set<string>();
@@ -1361,7 +1384,8 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
       // and the next session activation retry.
       return;
     }
-    if (!shouldApplyRunListResult(sessionId, requestSeq)) return;
+    if (!shouldApplyRunListResult(sessionId, requestSeq, authGeneration)) return;
+    reconcileExecutionKeys(composerCustodyScope(), sessionId, runs);
     runListAppliedSeq = requestSeq;
     set((state) => projectRunList(state, runs, terminalRevisionAtRead, undefined, conflicts));
     confirmTerminalReconciliation(runs, conflicts, requestSeq);
