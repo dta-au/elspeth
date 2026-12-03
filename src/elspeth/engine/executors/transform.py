@@ -44,6 +44,7 @@ from elspeth.contracts.errors import (
     SchedulerLeaseLostError,
     ZeroEmissionSuccessContractViolation,
 )
+from elspeth.contracts.field_collision import can_overwrite_input_fields, detect_field_collisions
 from elspeth.contracts.field_spelling import DeclaredSpellings
 from elspeth.contracts.plugin_context import PluginContext, plugin_context_scope
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
@@ -432,8 +433,6 @@ class TransformExecutor:
         # would reach process() and write a second key beside the field it
         # names. Raised as a Tier-2 PluginContractViolation, so it routes via
         # on_error with one stable, value-free reason.
-        from elspeth.contracts.field_collision import can_overwrite_input_fields
-
         if node_id not in self._spelling_surfaces:
             self._spelling_surfaces[node_id] = _NodeSpellingSurface(
                 spellings=DeclaredSpellings.of(reads=transform.declared_read_fields, creates=transform.declared_created_fields),
@@ -469,14 +468,9 @@ class TransformExecutor:
         # dict (select_only field_mapper) consumes-and-replaces rather than
         # overwrites — arming on the declaration alone was a 100% row-loss
         # false positive (elspeth-6ea3619737). See can_overwrite_input_fields.
-        if transform.declared_output_fields and can_overwrite_input_fields(
-            passes_through_input=transform.passes_through_input,
-            forwards_input_fields=transform.forwards_input_fields,
-        ):
-            from elspeth.contracts.field_collision import detect_field_collisions
-
+        if transform.declared_output_fields and surface.forwards_input:
             collisions = detect_field_collisions(
-                set(input_dict.keys()),
+                set(input_dict),
                 transform.declared_output_fields,
             )
             if collisions is not None:
@@ -524,7 +518,7 @@ class TransformExecutor:
                 miss_kind = classify_declared_input_miss(
                     missing=missing_input,
                     proven=self._declared_input_proven[node_id],
-                    payload_keys=frozenset(token.row_data.keys()),
+                    payload_keys=frozenset(input_dict),
                 )
                 if miss_kind == "absent":
                     raise DeclaredInputFieldAbsentViolation(
@@ -1057,7 +1051,7 @@ class TransformExecutor:
                         updated_token = token.with_updated_data(result.row)
                     else:
                         # Multi-row result: keep original row_data (engine will expand tokens later)
-                        updated_token = token.with_updated_data(token.row_data)
+                        updated_token = token
                 else:
                     # Transform returned error status (not exception)
                     # This is a LEGITIMATE processing failure, not a bug
