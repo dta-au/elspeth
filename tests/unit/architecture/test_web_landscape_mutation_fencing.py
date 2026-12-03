@@ -254,6 +254,7 @@ _MUTATION_APIS: tuple[MutationApi, ...] = (
             "complete_aggregation_result",
             "complete_aggregation_failure",
             "complete_collector_failure",
+            "complete_coalesce_failure",
             "retry_batch",
         ),
     ),
@@ -330,7 +331,7 @@ _EXPECTED_API_CATEGORY_COUNTS = {
     # ExecutionRepository.complete_aggregation_failure, the batch's one verdict write.
     # CODEX-R2 (elspeth-5887fb7928 R4): 20 -> 21,
     # ExecutionRepository.complete_collector_failure, a collector group's one verdict write.
-    "execution": 21,
+    "execution": 22,
     # QR (lane 5887): 23 -> 24, TokenSchedulerRepository.ingest_quarantine_row_with_pending_sink.
     "scheduler": 24,
     "sink-effect": 11,
@@ -1028,7 +1029,9 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
 # Both together: 277 -> 276 (278 less the net two departures above).
 # Source boundary failure reporting owns the begin/complete pair. Successful
 # source ingress records its state in the scheduler transaction.
-_EXPECTED_CALL_COUNT = 275
+# Four terminal writers converge in RunFinalization, coalesce uses one group
+# verdict, and the sink now persists each original-header output contract.
+_EXPECTED_CALL_COUNT = 273
 # Release integration retains the ACA callers and the Dataverse lifecycle
 # wrapper: six validation writes move from load() to _load_rows().
 # AGG-ERROR-EDGE: 0b7a9382… -> d82c45a5…, the one caller added above.
@@ -1064,7 +1067,7 @@ _EXPECTED_CALL_COUNT = 275
 # Source admission (2026-11-30): b7256fe4… -> the value below, the one arrival
 # and three departures named at _EXPECTED_CALL_COUNT.
 # Both together: the value below, measured on the tree that carries both.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "9dd2c7984d2c841dba8e0f4d376a08c9e1e7c3b1e76151c641fd162e2b77a473"
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "094209da07ee97c8d4c06802effc73a42673a5e3abeab594ed236dc806976e09"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -1116,7 +1119,9 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "9dd2c7984d2c841dba8e0f4d376a08c9e1e7c3b1e7
 # value below. Against release a375d7f13: arrived 9, departed 2, moved 0 — exactly the
 # QR arrivals and departures named above. Measured by scripts/fencing_inventory.py
 # --baseline against a git archive of a375d7f13.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 154
+# Coalesce completes failed holds on its fenced connection. Quarantine
+# forwards the source contract to the existing row/token insertion helper.
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 155
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1133,7 +1138,7 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 154
 # metadata_by_state (9e5ea854d66cd366 -> 1ba889449a0b3026). 154 edges remain.
 # Measured by scripts/fencing_inventory.py --baseline against a git archive of
 # 47ce88025: two moved, no arrivals/departures.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "014d2579afb509b993713522977c473c3ee66599de8772371f57279e7f77556c"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "8364cd49b82c04b2dacecd86883142513778dd011a157b6b0f177ef3915ce3c0"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -1141,8 +1146,8 @@ _EXPECTED_SUBORDINATE_EDGE_SHA256 = "014d2579afb509b993713522977c473c3ee66599de8
 # each departing the follower: depart_worker ordinals 2 and 3 in join_run arrive.
 # Measured by scripts/fencing_inventory.py --baseline against a git archive of
 # 398655945: 44/a980dd0f… -> 46/d7f7be08…; arrived 2, departed 0, moved 0.
-_EXPECTED_COORDINATION_CALL_COUNT = 47
-_EXPECTED_COORDINATION_CALL_SHA256 = "f6d6dd752ac30bf4a3a0076fcb381b850324b9328b8428a65920e834414f2e77"
+_EXPECTED_COORDINATION_CALL_COUNT = 30
+_EXPECTED_COORDINATION_CALL_SHA256 = "20ced1bf7499fd641911a51393772b9e1f2d908988ae75a046182ee05d844dfb"
 _EXPECTED_INTERNAL_EDGE_COUNT = 93
 # QR (lane 5887): d1af3e66… -> the value below, 92 -> 93: the internal
 # insert_row_with_token_on edge moves from DataFlowRepository.create_quarantine_row_with_token
@@ -9983,7 +9988,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/landscape/execution_repository.py",
             "ExecutionRepository",
-            "80eae07fc9156300619ddec2e0fd9301cccb58ffd37283e374ba5b2d41ab8986",
+            "77a146305911944790b3459062026d7b335807909b3c01fa61ae52d82613fb89",
         ),
         (
             "src/elspeth/core/landscape/execution/sink_effects.py",
@@ -9998,7 +10003,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/engine/executors/sink_effects.py",
             "SinkEffectCoordinator",
-            "cc56a0712a3fe59e19549c73b96f7a088b025bd19c9b657f3f58296a0d09e306",
+            "03e6c08d10fa6695d945c57407647d12a6149e3bc4b82336eda289d9bd9fad67",
         ),
     )
     indexed = {unit.path: unit for unit in units}
@@ -10061,6 +10066,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
     ):
         return ["sink-effect read dependency source changed " + read_dependency_path], frozenset()
     protected_sink_fields = {
+        "_bind_original_headers",
         "_execution",
         "_payload_store",
         "_effects",
@@ -10339,9 +10345,16 @@ def _reserve_sink_effect_disjoint_receipts(units):
             "SinkExecutor": "elspeth.engine.executors.sink",
             "execute_audit_export_effect": "elspeth.engine.orchestrator.audit_export_effects",
         }[callable_name]
+        import_body = caller.body
+        if callable_name == "execute_audit_export_effect":
+            # Export owns cleanup from its first lazy import through effect publication.
+            cleanup = caller.body[-1]
+            if not isinstance(cleanup, ast.Try):
+                return ["sink-effect audit export cleanup scope changed"], {}
+            import_body = cleanup.body
         imports = [
             statement
-            for statement in caller.body
+            for statement in import_body
             if isinstance(statement, ast.ImportFrom)
             and statement.level == 0
             and statement.module == expected_import
@@ -10384,6 +10397,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         ]
         if (
             len(calls) != 1
+            or not _reserve_statement_dominates_same_body(caller, imports[0], calls[0])
             or parameter not in keyword_defaults
             or not isinstance(keyword_defaults[parameter], ast.Constant)
             or keyword_defaults[parameter].value is not None
@@ -10393,7 +10407,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         no_fault_hook_callers.add((caller_path, id(calls[0])))
     inline_requests = set()
     sink_unit = indexed.get("src/elspeth/engine/executors/sink.py")
-    for method_name in ("_write_primary_effect", "_handle_failsink_effect_diversions"):
+    for method_name, sink_name in (("_write_primary_effect", "sink"), ("_handle_failsink_effect_diversions", "failsink")):
         method = _reserve_node_at(sink_unit, "SinkExecutor." + method_name) if sink_unit is not None else None
         calls = (
             []
@@ -10418,6 +10432,12 @@ def _reserve_sink_effect_disjoint_receipts(units):
             or (sink_unit.path, id(calls[0].func.value)) not in constructors
         ):
             return ["sink-effect inline request construction or transfer changed"], {}
+        constructor = calls[0].func.value
+        header_binders = [ast.unparse(keyword.value) for keyword in constructor.keywords if keyword.arg == "bind_original_headers"]
+        if any(keyword.arg is None for keyword in constructor.keywords) or header_binders != [
+            f"{sink_name}.bind_original_header_contract if ctx.run_mode is RunMode.LIVE and {sink_name}.needs_resume_field_resolution else None"
+        ]:
+            return ["sink-effect original-header supplier changed " + method_name], {}
         inline_requests.add((sink_unit.path, id(calls[0].args[0])))
     export_path = "src/elspeth/engine/orchestrator/audit_export_effects.py"
     export_unit = indexed.get(export_path)
@@ -10442,6 +10462,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         or not isinstance(coordinator_store, ast.Assign)
         or ast.unparse(coordinator_store.targets[0]) != "coordinator"
         or (export_path, id(coordinator_store.value)) not in constructors
+        or any(keyword.arg in {"bind_original_headers", None} for keyword in coordinator_store.value.keywords)
         or not isinstance(result_return, ast.Return)
         or not isinstance(result_return.value, ast.Call)
         or ast.unparse(result_return.value.func) != "coordinator.execute_with_lease_wait"
@@ -10459,7 +10480,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/engine/orchestrator/authority_guard.py",
             "CallerAuthorityGuard",
-            "8a5c661a1b42a33c63257754932214b438ae2aac14ecfd37f99e451ff9654505",
+            "76e99571f3b81281b9c40357a00fd25732ae1ea3a8f99429e573e60a01819c35",
         ),
         (
             "src/elspeth/web/coordination/lifecycle.py",
@@ -14510,7 +14531,7 @@ def _raw_attribute_collector(unit: SourceUnit, units: tuple[SourceUnit, ...]) ->
 # The EMPTY-only admission, locked callback and stamp are unchanged.
 _NEW_LANDSCAPE_STAMP_SOURCES = {
     "src/elspeth/web/schema_probe.py": "0e4ba641686cba00c9b459e3cc241ce686847211197c2563a4991f5a5d31c4cd",
-    "src/elspeth/core/landscape/database.py": "39e9a510defefdc59656abda19b3863727288435ccc60ed1459f955d2773bccf",
+    "src/elspeth/core/landscape/database.py": "bc374bd3706226dae2f0a75c6f45a63df77dbcee3f8dd3f54a224801733b00dd",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -16103,7 +16124,8 @@ def _non_run_writer_violation(node: ast.FunctionDef | ast.AsyncFunctionDef, dml:
 _REVIEWED_REGISTRY_MODULES = {
     # Nominal identities, outer-transaction ownership, exact issued expiry,
     # reserve arithmetic, no renewal DML/callbacks, and physical rollback.
-    "src/elspeth/core/landscape/lease_deadlines.py": "44de6eafb463b54cdb75087ca45a41eb4259bec4122a3eff44a1045af7c3f009",
+    # Expiry propagates as a coordination decision across plugin retry handlers.
+    "src/elspeth/core/landscape/lease_deadlines.py": "065768c880dbd3a0ec5baa9f39ce78860919a0d0a7549911d97265a2cfff2bf5",
     # Separate fresh database sample, dialect-specific shape/UTC validation.
     "src/elspeth/core/landscape/database_clock.py": "e9c23dc544de396b4dab3421dba030908898eda27da4685b82c7b042ec909e65",
     # Guard registration after serialization/outbox INSERT; precommit failure
@@ -16160,7 +16182,8 @@ _REVIEWED_REGISTRY_MODULES = {
     # and nothing in the journal, guard or clock modules calls the helper.
     # Epoch 51 adds the append-only run_prompt_inputs table and required
     # trigger; constructor and deadline-guard ordering stay as before.
-    "src/elspeth/core/landscape/database.py": "63edf0d3b00f02f3572b3d02cf9af02e38e947bc3003c8cce01de6f25ddcd2d6",
+    # The incompatible-store diagnostic now links the published operator procedure.
+    "src/elspeth/core/landscape/database.py": "08ab20472b51312927bd2faf0b081b71d0e5b03b0aa90df7a84b9046b84da323",
 }
 
 
@@ -17393,6 +17416,19 @@ def _deadline_dependency_mutation_violations_for_units(units: tuple[SourceUnit, 
                         child = pending.pop()
                         child_name = resolver.qualified_name(child, use=child) if isinstance(child, (ast.Name, ast.Attribute)) else None
                         if namespace(child_name) or child_name in reviewed_callables:
+                            # The builtin consumes this exception type as class information.
+                            # Other tuple elements and uses of the same class are checked independently.
+                            if (
+                                child_name == "elspeth.core.landscape.lease_deadlines.LeaseDeadlineExpiredError"
+                                and isinstance(node, ast.Tuple)
+                                and child in node.elts
+                                and isinstance(parent, ast.Call)
+                                and not parent.keywords
+                                and len(parent.args) == 2
+                                and parent.args[1] is node
+                                and _reserve_proven_builtin_binding(parent, resolver, {"isinstance"}) == "isinstance"
+                            ):
+                                continue
                             problems.add(f"deadline-dependency container/choice escape: {unit.path}:{node.lineno}")
                             break
                         if isinstance(child, (ast.Dict, ast.List, ast.Set, ast.Tuple, ast.IfExp)):
@@ -19529,6 +19565,24 @@ def test_non_issuing_deadline_external_caller_or_escape_is_refused(extra):
 
 def _namespace_fixture(extra):
     return (_parse_source("src/elspeth/namespace_consumer.py", "import elspeth.core.landscape.lease_deadlines as d\n" + extra),)
+
+
+@pytest.mark.parametrize(
+    ("use", "admitted"),
+    (
+        ("isinstance(error, (ValueError, d.LeaseDeadlineExpiredError))", True),
+        ("packed = (ValueError, d.LeaseDeadlineExpiredError)", False),
+        ("callback(error, (ValueError, d.LeaseDeadlineExpiredError))", False),
+        ("isinstance = callback\nisinstance(error, (ValueError, d.LeaseDeadlineExpiredError))", False),
+        ("isinstance((ValueError, d.LeaseDeadlineExpiredError), tuple)", False),
+        ("isinstance(error, (d.record_issued_deadline, d.LeaseDeadlineExpiredError))", False),
+    ),
+)
+def test_deadline_exception_type_tuple_is_consumed_only_by_the_builtin_check(use, admitted):
+    path = "src/elspeth/core/landscape/lease_deadlines.py"
+    source = _parse_source(path, (_repo_root() / path).read_text())
+    violations = _deadline_dependency_mutation_violations((source, *_namespace_fixture(use)), _DEADLINE_REGISTRY_NAMESPACES)
+    assert (not violations) is admitted
 
 
 def test_deadline_namespace_direct_audited_calls_are_not_mutations():
@@ -25442,7 +25496,7 @@ def test_landscape_mutation_api_inventory_is_literal_complete_and_cardinality_on
     # CODEX-R2 (elspeth-5887fb7928 R4): 92 -> 93, ExecutionRepository.complete_collector_failure.
     # QR (lane 5887): 93 unchanged — DataFlowRepository.create_quarantine_row_with_token leaves,
     # TokenSchedulerRepository.ingest_quarantine_row_with_pending_sink (the fenced quarantine ingest) arrives.
-    assert len(_MUTATION_APIS) == 93
+    assert len(_MUTATION_APIS) == 94
     assert Counter(api.category for api in _MUTATION_APIS) == Counter(_EXPECTED_API_CATEGORY_COUNTS)
     assert len({(api.path, api.symbol) for api in _MUTATION_APIS}) == len(_MUTATION_APIS)
 
@@ -27083,28 +27137,56 @@ def other_member(c: RunLifecycleCoordinator):
 
 def test_actual_lifecycle_release_calls_have_proven_authority():
     units = _production_units()
-    unit = next(unit for unit in units if unit.path == "src/elspeth/engine/orchestrator/run_lifecycle.py")
-    calls = [
-        part
-        for part in ast.walk(unit.tree)
-        if isinstance(part, ast.Call) and isinstance(part.func, ast.Attribute) and part.func.attr == "release_seat"
-    ]
-    assert Counter(_symbol(call) for call in calls) == {
-        "RunLifecycleCoordinator.initialize_database_phase": 2,
-        "RunLifecycleCoordinator.run": 10,
+    expected = {
+        "src/elspeth/engine/orchestrator/run_lifecycle.py": {
+            "RunLifecycleCoordinator.initialize_database_phase": 1,
+            "RunLifecycleCoordinator.run": 1,
+        },
+        "src/elspeth/engine/orchestrator/resume.py": {"ResumeCoordinator.reconstruct_resume_state": 1},
+        "src/elspeth/engine/orchestrator/run_finalization.py": {"RunFinalization.release": 1},
     }
+    expected_forwarders = {
+        "RunLifecycleCoordinator.initialize_database_phase": 1,
+        "RunLifecycleCoordinator.run": 2,
+        "ResumeCoordinator.reconstruct_resume_state": 1,
+        "ResumeCoordinator._finalize_successful_resume": 1,
+        "ResumeCoordinator.resume": 1,
+    }
+    forwarders = Counter()
     proof = _AuthorityProof(units)
-    resolver = _resolver_for_unit(unit)
-    for call in calls:
-        arguments = _exact_keyword_arguments(call)
-        assert arguments is not None and set(arguments) == {"token"}, f"line {call.lineno}: release must bind only its exact token"
-        owner = _owner_function(call)
-        use = call
-        if owner is None:
-            context = _closed_release_callback_context(call, resolver, proof)
-            assert context is not None, f"line {call.lineno}: release callback must be immediate and source-proven"
-            owner, use = context
-        assert proof.expression(arguments["token"], owner, resolver, use, _LEADER_SCOPE), f"line {call.lineno}: release token is unproven"
+    for path, owners in expected.items():
+        unit = next(unit for unit in units if unit.path == path)
+        calls = [
+            part
+            for part in ast.walk(unit.tree)
+            if isinstance(part, ast.Call) and isinstance(part.func, ast.Attribute) and part.func.attr == "release_seat"
+        ]
+        assert Counter(_symbol(call) for call in calls) == owners
+        resolver = _resolver_for_unit(unit)
+        for call in calls:
+            arguments = _exact_keyword_arguments(call)
+            assert arguments is not None and set(arguments) == {"token"}, f"{path}:{call.lineno}: release must bind only its exact token"
+            owner = _owner_function(call)
+            assert owner is not None, f"{path}:{call.lineno}: release must run directly in its owning function"
+            assert proof.expression(arguments["token"], owner, resolver, call, _LEADER_SCOPE), (
+                f"{path}:{call.lineno}: release token is unproven"
+            )
+        for call in ast.walk(unit.tree):
+            if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute) or call.func.attr != "release":
+                continue
+            forwarders[_symbol(call)] += 1
+            assert _helper_receiver_owner(call.func.value, resolver, call) == "elspeth.engine.orchestrator.run_finalization.RunFinalization"
+            assert len(call.args) == 1 and not isinstance(call.args[0], ast.Starred)
+            arguments = {keyword.arg: keyword.value for keyword in call.keywords}
+            assert len(arguments) == len(call.keywords) and set(arguments) in (
+                {"coordination_token"},
+                {"coordination_token", "authority_lost"},
+            )
+            owner = _owner_function(call)
+            assert owner is not None and proof.expression(arguments["coordination_token"], owner, resolver, call, _LEADER_SCOPE), (
+                f"{path}:{call.lineno}: finalization release must receive the current leader token"
+            )
+    assert forwarders == expected_forwarders
 
 
 def test_returned_carrier_and_twohop_authority_extended_controls():

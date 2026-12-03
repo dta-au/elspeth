@@ -40,6 +40,7 @@ def test_two_sources_keep_their_own_quarantine_spelling(tmp_path: Path) -> None:
     )
     settings = matrix.write_settings(tmp_path, first, f"sqlite:///{tmp_path / 'landscape.db'}")
     config = yaml.safe_load(settings.read_text())
+    config["concurrency"] = {"max_workers": 1}
     other = copy.deepcopy(config["sources"]["src"])
     other_path = tmp_path / "other.jsonl"
     other_path.write_text('{"Customer-ID":"bad"}\n')
@@ -54,6 +55,14 @@ def test_two_sources_keep_their_own_quarantine_spelling(tmp_path: Path) -> None:
     assert result.exit_code == 1, result.output
     assert json.loads((tmp_path / "bad/bad.jsonl").read_text()) == {"Customer ID": "bad"}
     assert json.loads((tmp_path / "other-bad.jsonl").read_text()) == {"Customer-ID": "bad"}
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}", create_tables=False) as db:
+        config["replay_from"] = matrix.run_id_of(db)
+    for run_mode in ("replay", "verify"):
+        config["run_mode"] = run_mode
+        settings.write_text(yaml.safe_dump(config))
+        result = CliRunner().invoke(app, ["--no-dotenv", "run", "-s", str(settings), "--execute", "--format", "json"])
+        assert result.exit_code == 1, result.output
+        assert json.loads(result.output.splitlines()[-1])["status"] == "completed_with_failures"
 
 
 @pytest.mark.parametrize(("window", "programmatic"), [("W1", False), ("W3", False), ("W3", True)])

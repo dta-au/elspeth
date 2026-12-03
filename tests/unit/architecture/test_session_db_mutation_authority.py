@@ -6297,7 +6297,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "LandscapeDB._validate_schema",
         "<non-session-write-connection>",
         "write_connection",
-        "2cfb5322571d6d44",
+        "c33a10b09f09a372",
         1,
         None,
         line=1715,
@@ -6499,7 +6499,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # Source snapshot admission imports moved all three recovery readers
         # down 27 lines; the scanner confirms identical owned identities.
         # #187's ``defaultdict`` import moved all three down one more line.
-        line=137,
+        line=138,
     ),
     # Fingerprint re-pinned by elspeth-5dd23f4df9: the refuse reason this
     # function builds dropped its phantom "source-aware resume path" clause
@@ -6519,7 +6519,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         1,
         None,
         # A shared canonical-version resume check was added above.
-        line=261,
+        line=263,
     ),
     # Re-pinned by P4-D6 step 5: the connection is forwarded only to a
     # same-module private callee that executes on it, which the forwarding
@@ -6535,7 +6535,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "84ae91f9ab3fd929",
         1,
         None,
-        line=456,
+        line=458,
     ),
     # MEMBER-FENCE (elspeth-43ddb79074): the three entries below moved by LINE
     # ONLY -- same symbol, same fingerprint, same domain -- because the
@@ -6661,10 +6661,10 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "GroupLossRepository.has_pending_coalesce_sibling",
         "<non-session-write-connection>",
         "write_connection",
-        "0d15699a049c73ff",
+        "4dbdcff523e01cea",
         1,
         None,
-        line=270,
+        line=274,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/group_losses.py",
@@ -6674,7 +6674,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "96de5f8f04d0d42b",
         1,
         None,
-        line=283,
+        line=287,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/group_losses.py",
@@ -6684,7 +6684,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "b1352aa1e42a3d57",
         1,
         None,
-        line=318,
+        line=322,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/read_model.py",
