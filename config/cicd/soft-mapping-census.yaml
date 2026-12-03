@@ -284,7 +284,7 @@ files:
   src/elspeth/engine/orchestrator/audit_export_effects.py:
     Mapping[str, object]: 1
   src/elspeth/engine/orchestrator/call_mode_session.py:
-    Mapping[str, Any]: 18
+    Mapping[str, Any]: 17
     dict[str, Any]: 1
     dict[str, object]: 1
   src/elspeth/engine/orchestrator/preflight.py:
@@ -1110,10 +1110,10 @@ files:
   src/elspeth/web/shareable_reviews/service.py:
     dict[str, object]: 1
 totals:
-  Mapping[str, Any]: 818
+  Mapping[str, Any]: 817
   Mapping[str, object]: 319
   MutableMapping[str, Any]: 9
   boundary: 70
   dict[str, Any]: 1111
   dict[str, object]: 398
-  soft: 2655
+  soft: 2654

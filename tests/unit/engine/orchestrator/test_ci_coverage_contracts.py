@@ -69,6 +69,7 @@ def test_call_session_rejects_live_mode_and_foreign_fencing_token_before_archive
     ("error_json", "call_type", "reason"),
     [
         (None, CallType.HTTP, "structured error evidence"),
+        ("{", CallType.HTTP, "structured error evidence"),
         ("[]", CallType.HTTP, "structured error evidence"),
         ('{"message":"provider failed"}', CallType.LLM, "owned error category"),
         ('{"category":"invented"}', CallType.LLM, "owned error category"),
@@ -125,6 +126,7 @@ def test_error_archive_rejects_lost_response_before_plugin_lifecycle(state: Call
         (CallStatus.SUCCESS, CallDataState.PURGED, None, "complete retained response"),
         (CallStatus.ERROR, CallDataState.PURGED, '{"message":"failed"}', "incomplete retained response"),
         (CallStatus.ERROR, CallDataState.NEVER_STORED, "[]", "error evidence is malformed"),
+        (CallStatus.ERROR, CallDataState.NEVER_STORED, "{", "error evidence is malformed"),
         (CallStatus.ERROR, CallDataState.NEVER_STORED, None, "reconstructable error evidence"),
     ],
 )
@@ -140,6 +142,28 @@ def test_replay_checks_retention_again_at_consumption(
         session.replay_call(call_type=CallType.HTTP, request_data=_REQUEST, current_call_index=0, **_PARENT)
     with pytest.raises(AuditIntegrityError, match="1 unconsumed"):
         session.assert_complete()
+
+
+@pytest.mark.parametrize("error_json", [None, "[]", "{"])
+def test_verify_rechecks_error_evidence_before_recording_a_decision(error_json: str | None) -> None:
+    factory, call = _factory()
+    call.status = CallStatus.ERROR
+    call.error_json = '{"message":"request failed"}'
+    session = _session(factory)
+    session.admit_verify_call(call_type=CallType.HTTP, request_data=_REQUEST, current_call_index=0, **_PARENT)
+    call.error_json = error_json
+    with pytest.raises(AuditIntegrityError, match="error evidence"):
+        session.verify_call(
+            call_type=CallType.HTTP,
+            request_data=_REQUEST,
+            current_call_index=0,
+            current_call_id="current-call",
+            live_status=CallStatus.ERROR,
+            live_response_data=None,
+            live_error_data={"message": "request failed"},
+            **_PARENT,
+        )
+    factory.execution.record_verification_decision.assert_not_called()
 
 
 def test_parent_scoped_admission_requires_a_unique_unsettled_source_occurrence() -> None:

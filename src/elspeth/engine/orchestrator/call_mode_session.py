@@ -27,6 +27,8 @@ from elspeth.core.landscape.row_data import CallDataState
 from elspeth.engine.orchestrator.source_read_verification import canonical_source_read_response, source_read_verification_policy
 
 if TYPE_CHECKING:
+    from pydantic import JsonValue
+
     from elspeth.contracts import SourceProtocol
     from elspeth.contracts.audit import Call
     from elspeth.contracts.coordination import CoordinationToken
@@ -34,6 +36,24 @@ if TYPE_CHECKING:
 
 
 _FINGERPRINTED_AUTH = re.compile(r"<fingerprint:[0-9a-f]{64}>\Z")
+
+
+def _parse_error_evidence(text: str, message: str) -> dict[str, JsonValue]:
+    try:
+        parsed = canonical_json_loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise AuditIntegrityError(message) from exc
+    if type(parsed) is not dict:
+        raise AuditIntegrityError(message)
+    return parsed
+
+
+def _retained_error_evidence(call: Call) -> dict[str, JsonValue] | None:
+    if call.error_json is not None:
+        return _parse_error_evidence(call.error_json, f"Source call {call.call_id} error evidence is malformed")
+    if call.status is CallStatus.ERROR:
+        raise AuditIntegrityError(f"Source error call {call.call_id} has no reconstructable error evidence")
+    return None
 
 
 def _verification_response(call_type: CallType, response: Mapping[str, Any] | None, *, chat_completion_request: bool = False) -> object:
@@ -262,11 +282,10 @@ class AuditedCallModeSession:
                     raise AuditIntegrityError(f"Source error call {call.call_id} has incomplete response archive")
                 if call.error_json is None:
                     raise AuditIntegrityError(f"Source error call {call.call_id} lacks structured error evidence")
-                parsed_error = canonical_json_loads(call.error_json)
-                if type(parsed_error) is not dict:
-                    raise AuditIntegrityError(f"Source error call {call.call_id} lacks structured error evidence")
+                parsed_error = _parse_error_evidence(call.error_json, f"Source error call {call.call_id} lacks structured error evidence")
                 if call.call_type is CallType.LLM and (
                     "category" not in parsed_error
+                    or type(parsed_error["category"]) is not str
                     or parsed_error["category"]
                     not in {
                         "rate_limit",
@@ -329,14 +348,7 @@ class AuditedCallModeSession:
             raise AuditIntegrityError(f"Source call {call.call_id} has no complete retained response")
         if call.status is CallStatus.ERROR and response.state not in (CallDataState.AVAILABLE, CallDataState.NEVER_STORED):
             raise AuditIntegrityError(f"Source error call {call.call_id} has incomplete retained response")
-        error_data: Mapping[str, Any] | None = None
-        if call.error_json is not None:
-            parsed = canonical_json_loads(call.error_json)
-            if type(parsed) is not dict:
-                raise AuditIntegrityError(f"Source call {call.call_id} error evidence is malformed")
-            error_data = parsed
-        if call.status is CallStatus.ERROR and error_data is None:
-            raise AuditIntegrityError(f"Source error call {call.call_id} has no reconstructable error evidence")
+        error_data = _retained_error_evidence(call)
         self._consumed.add(call.call_id)
         return ReplayCallEvidence(
             source_call_id=call.call_id,
@@ -770,7 +782,7 @@ class AuditedCallModeSession:
             else:
                 recorded_response = None
                 differences["source_response"] = source_response.state.value
-            recorded_error = canonical_json_loads(call.error_json) if call.error_json is not None else None
+            recorded_error = _retained_error_evidence(call)
             if not differences:
                 if call.status is not live_status:
                     differences["status"] = {"source": call.status.value, "current": live_status.value}
