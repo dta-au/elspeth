@@ -55,10 +55,7 @@ docs/audit/triage/
 docs-archive/
 # Local review notes and reports.
 /docs/reviews/
-/docs/agents/*
-# Linked from AGENTS.md, CONTRIBUTING.md and the explore-and-pin skill, so they stay tracked.
-!/docs/agents/recent-code-hints.md
-!/docs/agents/explore-and-pin-methodology.md
+/docs/agents/
 /docs/architecture/composer-remediation/
 /docs/architecture/composer-tool-assessment/
 /docs/superpowers/plans/

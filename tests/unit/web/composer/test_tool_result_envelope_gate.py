@@ -21,7 +21,7 @@ live surface/tool/path census), the attribution maps (which owned payload type a
 never a silent skip) and the fence fixture (``tool_result_envelope_fence.json``):
 keys deliberately left untaught, each with a reason a reviewer can check. A
 fence that has since become taught, or whose key no longer ships, is itself a
-failure. Method: docs/agents/explore-and-pin-methodology.md (elspeth-e405ad7cd2).
+failure.
 """
 
 from __future__ import annotations

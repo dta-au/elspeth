@@ -1335,8 +1335,7 @@ class TestHandleCoalesceTimeouts:
         group's consumed tokens' terminals itself — this sweep must hand EVERY
         consumed token, exactly once, to the one failed-group seam, out of
         claim (a staged escalation loss commits with the sweep's release).
-        Completeness by set equality, not just no-duplicates (recent-code-hints
-        2026-08-21: the zero-write direction has no automatic detection)."""
+        Set equality also catches consumed tokens missing from the writes."""
         tokens = (
             _branch_token("token-a"),
             _branch_token("token-b"),

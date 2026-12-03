@@ -124,13 +124,8 @@ ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE=shape-only-when-key-missing \
 
 ## Whole-tree gates and conventions you will hit
 
-This section is the durable, tool-neutral list of the checks and conventions
-that turn a branch red for a contributor who does not know them. Each rule
-below was learned from a real incident; the dated record of when and why —
-commit hashes, ticket ids, measured numbers — is kept in
-[docs/agents/recent-code-hints.md](docs/agents/recent-code-hints.md), which
-links back to the headings here. Read this section before writing code; read
-the appendix when you need the history behind a rule.
+Read this section before writing code to identify which whole-tree checks
+apply to your change.
 
 ### Whole-tree gates
 
@@ -1013,9 +1008,8 @@ promises are `preserves_input_values` (transform) and `observed_value_type`
   into that tree which the gate walker does not follow: it carries the same
   `T20` ignore so a resolved path is treated alike, but is scanned by no
   gate.
-- Keep this section current: when you land a new whole-tree gate or a new
-  standing convention, add the rule here and the dated entry to
-  `docs/agents/recent-code-hints.md` in the same commit.
+- When you add a whole-tree gate or standing convention, document the rule
+  here in the same commit.
 
 ## Commit Guidelines
 

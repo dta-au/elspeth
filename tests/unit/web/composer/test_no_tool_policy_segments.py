@@ -408,11 +408,8 @@ class TestWrappedDiagnosticWireShapeLinkage:
     def test_the_round_trip_parametrization_covers_every_wrapped_template(self) -> None:
         """The case list above is hand-maintained — this is what makes it complete.
 
-        ``docs/agents/recent-code-hints.md`` claimed a new template would fail
-        the round-trip test. It would not: the parametrization is a literal
-        list, so a template added without a matching entry was simply never
-        exercised. ``_INTERPRETATION_REVIEW_HANDOFF_FINDINGS_SUFFIX_WITH_DETAIL``
-        is the case that exposed the gap (elspeth-2ed41f0a4a R2).
+        The round-trip test exercises only the cases in its parameter list.
+        Comparing that list with the declared templates catches omissions.
 
         Discovery is by AST over the module source rather than by reflection:
         resolving module attributes from parametrized NAMES is exactly the
