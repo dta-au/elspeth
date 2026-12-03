@@ -19,7 +19,10 @@ from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import OrchestrationInvariantError, PluginContractViolation
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.plugin_protocols import SinkProtocol
+from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.engine.executors.sink import SinkExecutor
+from elspeth.testing import make_field
+from tests.fixtures.executors import _make_token
 
 
 class _PermissiveSchema(PluginSchema):
@@ -55,6 +58,17 @@ class _Row:
 
 def _executor() -> SinkExecutor:
     return SinkExecutor(SimpleNamespace(), SimpleNamespace(), SimpleNamespace(), "run-1")  # type: ignore[arg-type]
+
+
+def test_shared_batch_contract_keeps_multi_row_field_order() -> None:
+    contract = SchemaContract(mode="FIXED", fields=(make_field("z"), make_field("a")), locked=True)
+    token = _make_token(data={"z": 1, "a": 2}, contract=contract)
+    executor = _executor()
+
+    assert executor._merge_batch_contract([token]) is contract
+    merged = executor._merge_batch_contract([token] * 4)
+    assert merged == contract.merge_for_batch(contract)
+    assert [field.normalized_name for field in merged.fields] == ["a", "z"]
 
 
 def test_default_effect_lease_owner_is_unique_per_executor() -> None:

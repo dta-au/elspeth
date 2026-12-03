@@ -29,6 +29,8 @@ from elspeth.contracts.declaration_contracts import (
     BoundaryInputs,
     BoundaryOutputs,
     DeclarationContractViolation,
+    DispatchSite,
+    registered_declaration_contracts_for_site,
 )
 from elspeth.contracts.diversion import RowDiversion
 from elspeth.contracts.enums import NodeStateStatus, RoutingMode, RunMode, TerminalOutcome, TerminalPath
@@ -180,9 +182,7 @@ class SinkExecutor:
             span_factory: Retained for callers. SinkFlushCoordinator owns the sink span.
             run_id: Run identifier for artifact registration
             coordination_token: The run's current leader token (ADR-048).
-                Every durable sink effect this executor drives fences on it;
-                like ``factory``, it is required on the effect path and
-                checked there, so a plain (non-effect) sink write needs neither.
+                Every durable sink effect requires this token and its owning factory.
         """
         self._execution = execution
         self._data_flow = data_flow
@@ -557,25 +557,30 @@ class SinkExecutor:
         # Resolved through each token's own contract — the one a lookup of the
         # row would use — on the failsink path too, whose enriched rows carry
         # no contract of their own but keep every field of the token's.
-        for token, row in zip(tokens, rows, strict=True):
-            spellings = declared_spellings.in_row(row_keys=frozenset(row), forwarded_keys=(), contract=token.row_data.contract)
-            if spellings:
-                raise HeaderSpelledDeclarationViolation(component=f"Sink '{sink.name}'", spellings=spellings)
-        for row_index, (token, row) in enumerate(zip(tokens, rows, strict=True)):
-            row_contract = None if row_contracts is None else row_contracts[row_index]
-            run_boundary_checks(
-                inputs=BoundaryInputs(
-                    plugin=sink,
-                    node_id=node_id,
-                    run_id=run_id,
-                    row_id=token.row_id,
-                    token_id=token.token_id,
-                    static_contract=sink.declared_required_fields,
-                    row_data=row,
-                    row_contract=row_contract,
-                ),
-                outputs=BoundaryOutputs(),
-            )
+        if len(tokens) != len(rows) or (row_contracts is not None and len(row_contracts) != len(rows)):
+            raise OrchestrationInvariantError("sink boundary rows, tokens and supplied contracts must align")
+        if not declared_spellings.is_empty:
+            for token, row in zip(tokens, rows, strict=True):
+                spellings = declared_spellings.in_row(row_keys=frozenset(row), forwarded_keys=(), contract=token.row_data.contract)
+                if spellings:
+                    raise HeaderSpelledDeclarationViolation(component=f"Sink '{sink.name}'", spellings=spellings)
+        if any(contract.applies_to(sink) for contract in registered_declaration_contracts_for_site(DispatchSite.BOUNDARY)):
+            outputs = BoundaryOutputs()
+            for row_index, (token, row) in enumerate(zip(tokens, rows, strict=True)):
+                row_contract = None if row_contracts is None else row_contracts[row_index]
+                run_boundary_checks(
+                    inputs=BoundaryInputs(
+                        plugin=sink,
+                        node_id=node_id,
+                        run_id=run_id,
+                        row_id=token.row_id,
+                        token_id=token.token_id,
+                        static_contract=sink.declared_required_fields,
+                        row_data=row,
+                        row_contract=row_contract,
+                    ),
+                    outputs=outputs,
+                )
         # Batch joins can normalize disagreeing spellings. Bind each member's
         # own contract, including only the diverted members for a failsink.
         if run_mode is RunMode.LIVE and sink.needs_resume_field_resolution:
@@ -603,6 +608,10 @@ class SinkExecutor:
         contract_merge_start = time.perf_counter()
         try:
             batch_contract = tokens[0].row_data.contract
+            if len(tokens) > 2 and all(token.row_data.contract is batch_contract for token in tokens):
+                # A multi-row join normalizes field order even when every row
+                # shares one contract. One self-join preserves that result.
+                return batch_contract.merge_for_batch(batch_contract)
             for token in tokens[1:]:
                 batch_contract = batch_contract.merge_for_batch(token.row_data.contract)
         except contract_errors.TIER_1_ERRORS:
@@ -625,7 +634,7 @@ class SinkExecutor:
         Opened BEFORE I/O so that Phase 1 failures can record FAILED states,
         preserving the invariant that every token reaches a terminal state. We
         don't yet know which tokens will be diverted — that's discovered by
-        sink.write() — so we open states for ALL tokens and partition later. On a
+        effect preparation or commit — so we open states for ALL tokens and partition later. On a
         begin failure, best-effort close any partially-opened states before
         re-raising (TIER_1 and generic paths both clean up then propagate).
         """
@@ -1523,6 +1532,7 @@ class SinkExecutor:
             effect_mode: Validated sink-effect mode. Required for non-empty batches.
             failsink: Resolved failsink instance (or None for discard mode)
             failsink_name: Config-level name of the failsink (for outcome recording)
+            failsink_effect_mode: Validated publication mode for the linked failsink.
             failsink_edge_id: Edge ID of the __failsink__ DIVERT edge in the DAG
             on_token_written: Optional callback called for each token after its
                              path completes durably. Primary tokens are checkpointed
@@ -1578,9 +1588,6 @@ class SinkExecutor:
             step_in_pipeline=step_in_pipeline,
         )
 
-        # Index by token_id for O(1) lookup in Phases 2 and 3.
-        state_by_token_id: dict[str, NodeState] = {token.token_id: state for token, state in all_states}
-
         effect_write = self._write_primary_effect(
             sink=sink,
             effect_mode=effect_mode,
@@ -1602,13 +1609,6 @@ class SinkExecutor:
         diverted_tokens = [(token, i) for i, token in enumerate(tokens) if i in diverted_indices]
 
         artifact = effect_write.artifact
-
-        # Retrieve pre-opened states for diverted tokens. Built BEFORE Phase 2
-        # so its cleanup envelope can close these anchors if Phase 2 fails —
-        # Phase 3 would never run to terminalize them (elspeth-5a5e83d3e5).
-        primary_divert_states: list[tuple[TokenInfo, int, NodeState]] = [
-            (token, idx, state_by_token_id[token.token_id]) for token, idx in diverted_tokens
-        ]
 
         if primary_tokens and on_token_written is not None:
             for token, _index in primary_tokens:
@@ -1634,6 +1634,8 @@ class SinkExecutor:
         failsink_count = 0
         discard_count = 0
         if diverted_tokens:
+            state_by_token_id = {token.token_id: state for token, state in all_states}
+            primary_divert_states = [(token, idx, state_by_token_id[token.token_id]) for token, idx in diverted_tokens]
             diversion_by_index = {d.row_index: d for d in diversions}
 
             if failsink is not None:
