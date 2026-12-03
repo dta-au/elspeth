@@ -565,6 +565,7 @@ class RowProcessor:
         self._run_id = run_id
         self._source_node_id: NodeID = source_node_id
         self._source_on_success: str = source_on_success
+        self._last_source_contract_checkpoint: tuple[SchemaContract, str] | None = None
         self._traversal = traversal
         self._node_step_map: Mapping[NodeID, int] = traversal.node_step_map
         self._terminal_step_index = max(self._node_step_map.values(), default=0) + 1
@@ -2850,6 +2851,15 @@ class RowProcessor:
             terminal_step_index=self._scheduler_step_index(None),
         )
 
+    def _source_contract_json(self, contract: SchemaContract) -> str:
+        """Reuse the last immutable contract by identity, preserving declaration order."""
+        cached = self._last_source_contract_checkpoint
+        if cached is not None and cached[0] is contract:
+            return cached[1]
+        serialized = checkpoint_dumps(contract.to_checkpoint_format())
+        self._last_source_contract_checkpoint = (contract, serialized)
+        return serialized
+
     def process_row(
         self,
         row_index: int,
@@ -2972,7 +2982,7 @@ class RowProcessor:
                 source_row_index=source_row_index,
                 ingest_sequence=ingest_sequence,
                 data=pipeline_row.to_dict(),
-                source_contract_json=checkpoint_dumps(source_row.contract.to_checkpoint_format()),
+                source_contract_json=self._source_contract_json(source_row.contract),
             )
         except CanonicalizationError as exc:
             # The ingest transaction hashes the valid row (a valid row is
