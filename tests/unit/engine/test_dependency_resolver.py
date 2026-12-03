@@ -191,7 +191,7 @@ class TestCycleDetection:
             f"depends_on:\n  - name: a\n    settings: {a.name}\nsource:\n  plugin: null_source\nsinks:\n  out:\n    plugin: json_sink\n"
         )
 
-        with pytest.raises(ValueError, match=r"[Cc]ircular|[Cc]ycle"):
+        with pytest.raises(ValueError, match=r"^Circular dependency detected:"):
             detect_cycles(a)
 
     def test_depth_limit_exceeded(self, tmp_path: Path) -> None:
@@ -484,7 +484,7 @@ class TestHashSettingsFile:
 
     def test_hash_binds_to_canonical_yaml_payload(self, tmp_path: Path) -> None:
         settings = tmp_path / "pipeline.yaml"
-        settings.write_text("plugins:\n  source:\n    path: data.csv\n")
+        settings.write_text("plugins:\n  source:\n    path: données.csv\n", encoding="utf-8")
         result = _hash_settings_file(settings)
         # _hash_settings_file is a byte-integrity hash over the canonical JSON of
         # the dependency file AS WRITTEN — it does NOT load/normalise the config
@@ -495,7 +495,7 @@ class TestHashSettingsFile:
         expected_payload = {
             "plugins": {
                 "source": {
-                    "path": "data.csv",
+                    "path": "données.csv",
                 },
             },
         }
