@@ -1026,7 +1026,9 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
 # contract handler this source did not have). Measured with this file's own
 # scanner against a git archive of faf7b8bad, which reproduces 277.
 # Both together: 277 -> 276 (278 less the net two departures above).
-_EXPECTED_CALL_COUNT = 276
+# Source boundary failure reporting owns the begin/complete pair. Successful
+# source ingress records its state in the scheduler transaction.
+_EXPECTED_CALL_COUNT = 275
 # Release integration retains the ACA callers and the Dataverse lifecycle
 # wrapper: six validation writes move from load() to _load_rows().
 # AGG-ERROR-EDGE: 0b7a9382… -> d82c45a5…, the one caller added above.
@@ -1062,7 +1064,7 @@ _EXPECTED_CALL_COUNT = 276
 # Source admission (2026-11-30): b7256fe4… -> the value below, the one arrival
 # and three departures named at _EXPECTED_CALL_COUNT.
 # Both together: the value below, measured on the tree that carries both.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "5888154bf45a607ccc06518923758d4b7f6d37deb48526c4a9f3e81a63c875d2"
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "9dd2c7984d2c841dba8e0f4d376a08c9e1e7c3b1e76151c641fd162e2b77a473"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
