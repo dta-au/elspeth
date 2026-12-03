@@ -472,25 +472,6 @@ allow_hits:
   judge_transport: codex_cli
   ast_path: 'body[15]/body[5]/body[2]/value'
   judge_metadata_signature: 'hmac-sha256:v2:2dee5219a9fa895311e40d99d45f5767412892d028da6161fbd9be85442e5313'
-- key: engine/orchestrator/landscape_registration.py:R1:resolve_node_audit_metadata:fp=1012ee2699596fd6
-  owner: john
-  reason: |-
-    Prescribed-form offensive invariant check, not a Tier-1 audit-data violation being hidden. In `src/elspeth/engine/orchestrator/landscape_registration.py:104-109`, `plugin = plugin_by_node.get(node_id)` is immediately reified: `if plugin is None:` raises `OrchestrationInvariantError(...)` with the graph node id, node type, and plugin name. This is not tolerant fallback for missing Tier-1 state; it crashes before `NodeAuditMetadata` is written. The suppression is valid only while the `.get(node_id)` remains directly followed by the `plugin is None` invariant raise and the success path at lines 110-114 uses the resolved plugin metadata.
-  safety: |-
-    Suppression gated by cicd-judge; see judge_rationale below.
-  expires: '2026-11-28'
-  judge_verdict: ACCEPTED
-  judge_recorded_at: '2026-08-30T10:29:44.693198+00:00'
-  judge_model: gpt-5.6-sol
-  judge_policy_hash: 'sha256:f1b6f8bf56c4aca42b0a591ca75762788c727d9c7d023b4c036a774f86691ccb'
-  judge_confidence: 0.98
-  judge_rationale: |-
-    PRESCRIBED FORM — `plugin_by_node.get(node_id)` is immediately followed by an explicit `plugin is None` invariant check that raises a detailed `OrchestrationInvariantError`, so no missing-key condition is silently suppressed or defaulted. The success path constructs `NodeAuditMetadata` only after the plugin has been resolved, and the visible code independently supports the site-specific rationale. This is an informative offensive invariant failure on an internally constructed mapping, not a Tier-3 parameter boundary, so the structural decorator does not apply.
-  judge_signature_version: 2
-  scope_fingerprint: 8a55e92e9221b5f124bbabd79a189003da165ddaede7a58b612cfb1083930987
-  judge_transport: codex_cli
-  ast_path: 'body[13]/body[7]/body[3]/value'
-  judge_metadata_signature: 'hmac-sha256:v2:0293f990957ee77394b408f11fe5e94fb97708a57e97262f054e7a4a6d6e8081'
 - key: engine/executors/sink.py:R4:SinkExecutor:_best_effort_cleanup:fp=70d4ee596ad149a0
   owner: john
   reason: |-
