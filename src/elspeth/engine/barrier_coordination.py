@@ -1839,7 +1839,7 @@ class BarrierRecoveryCoordinator:
         ambiguous = (coalesce_keys & aggregation_keys) | (row_union_keys & aggregation_keys) | (coalesce_keys & row_union_keys)
         if ambiguous:
             raise OrchestrationInvariantError(
-                f"Barrier-key namespace collision between coalesce names and aggregation node ids: {sorted(ambiguous)}. "
+                f"Barrier-key namespace collision among coalesce names, row_union names and aggregation node ids: {sorted(ambiguous)}. "
                 "The journal restore partition cannot disambiguate BLOCKED rows for these keys."
             )
 

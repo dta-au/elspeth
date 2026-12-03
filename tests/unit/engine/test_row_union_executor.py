@@ -468,9 +468,7 @@ class TestBranchLoss:
         assert late.failure_reason == "row_union_branch_lost"
 
     def test_lost_branch_after_release_records_nothing(self, coordination_token: CoordinationToken) -> None:
-        # Released tokens keep branch_name, so a terminal divert downstream
-        # of the union re-enters the loss path; a released group is not a
-        # pre-barrier loss and must not pollute the loss indexes.
+        # Replaying a notification after release must preserve the group's verdict.
         executor, _execution, data_flow, _clock = _make_executor()
         _register(executor)
         executor.accept(_make_token(token_id="tok_a", branch_name="branch_a"), "variant_union", coordination_token=coordination_token)

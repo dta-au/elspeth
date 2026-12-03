@@ -726,12 +726,9 @@ class RowUnionExecutor:
         key is marked completed so later siblings fail closed via the
         late-arrival arm instead of waiting forever.
 
-        A group that already closed is exempt entirely. In particular,
-        released tokens keep their branch_name, so a terminal divert
-        downstream of the union re-enters this path — that is not a
-        pre-barrier loss, and recording it would poison the loss indexes for
-        this key. Landscape point reads preserve this rule after cache
-        eviction.
+        Closure is final. A repeated notification for a closed group leaves
+        its verdict intact, including after cache eviction. Released tokens
+        have already shed this group's FORK frame.
         """
         if row_union_name not in self._settings:
             raise OrchestrationInvariantError(f"row_union '{row_union_name}' not registered")
