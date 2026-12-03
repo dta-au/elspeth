@@ -334,25 +334,6 @@ class AggregationExecutor:
         """
         return list(self._get_node(node_id, "get_buffered_tokens").tokens)
 
-    def _get_buffered_data(self, node_id: NodeID) -> tuple[list[dict[str, Any]], list[TokenInfo]]:
-        """Internal: Get buffered rows and tokens without clearing.
-
-        IMPORTANT: This method does NOT record audit trail. Production code
-        should use execute_flush() instead. This method is exposed for:
-        - Testing buffer contents without triggering flush
-
-        Args:
-            node_id: Aggregation node ID
-
-        Returns:
-            Tuple of (buffered_rows, buffered_tokens)
-
-        Raises:
-            OrchestrationInvariantError: If node_id is not a configured aggregation.
-        """
-        node = self._get_node(node_id, "_get_buffered_data")
-        return node.snapshot_rows(), list(node.tokens)
-
     def _validate_batch_inputs(self, node_id: NodeID, transform: BatchTransformProtocol, rows: Sequence[PipelineRow]) -> None:
         """Validate reconstructed batch input rows before plugin execution.
 
