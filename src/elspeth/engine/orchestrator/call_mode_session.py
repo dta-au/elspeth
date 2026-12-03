@@ -198,8 +198,10 @@ class AuditedCallModeSession:
         if (
             type(metadata) is not dict
             or metadata_hash != operation.input_data_hash
-            or metadata.get("source_plugin") != "power_automate"
-            or metadata.get("source_read_verification_policy") != "power-automate-canonical-json-v1"
+            or "source_plugin" not in metadata
+            or metadata["source_plugin"] != "power_automate"
+            or "source_read_verification_policy" not in metadata
+            or metadata["source_read_verification_policy"] != "power-automate-canonical-json-v1"
         ):
             raise AuditIntegrityError("Canonical source read policy operation evidence differs")
 
@@ -249,10 +251,13 @@ class AuditedCallModeSession:
     def _is_source_read(request: Mapping[str, Any]) -> bool:
         body = request["json"] if "json" in request else None
         return (
-            request["method"] == "POST"
+            "method" in request
+            and request["method"] == "POST"
             and isinstance(body, Mapping)
-            and body.get("protocol") == "elspeth.power-automate.v1"
-            and body.get("operation") == "read"
+            and "protocol" in body
+            and body["protocol"] == "elspeth.power-automate.v1"
+            and "operation" in body
+            and body["operation"] == "read"
             and "hop_number" not in request
             and "redirect_from" not in request
         )
