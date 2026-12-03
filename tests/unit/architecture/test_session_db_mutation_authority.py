@@ -6658,13 +6658,23 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/group_losses.py",
+        "GroupLossRepository.has_pending_coalesce_sibling",
+        "<non-session-write-connection>",
+        "write_connection",
+        "05b4814987f53e8c",
+        1,
+        None,
+        line=270,
+    ),
+    WriterIdentity(
+        "src/elspeth/core/landscape/scheduler/group_losses.py",
         "GroupLossRepository.list_unadopted_group_losses",
         "<non-session-write-connection>",
         "write_connection",
         "96de5f8f04d0d42b",
         1,
         None,
-        line=259,
+        line=283,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/group_losses.py",
@@ -6674,7 +6684,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "b1352aa1e42a3d57",
         1,
         None,
-        line=294,
+        line=318,
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/read_model.py",
@@ -20930,7 +20940,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
         line=542,
         connection_escape=True,
     )
-    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 54
+    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 55
     assert export_read_transaction in _REVIEWED_NON_SESSION_CONNECTIONS
     expected_session_reachable: tuple[WriterIdentity, ...] = (
         WriterIdentity(
