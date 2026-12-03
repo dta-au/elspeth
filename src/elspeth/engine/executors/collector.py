@@ -369,12 +369,6 @@ class CollectorExecutor:
                 f"collector '{collector_name}': {existing.token.token_id!r} then "
                 f"{token.token_id!r}. Build-time impossible (§7 rule 5) — engine bug."
             )
-        if member_key in pending.lost:
-            raise OrchestrationInvariantError(
-                f"Member {member_key!r} of group {group_id!r} both arrived and was reported "
-                f"lost at collector '{collector_name}' — a token cannot both arrive and be error-routed."
-            )
-
         # I-5 residual (fix round 3, META-20a): the ordinal lookup must be
         # resolved and validated BEFORE begin_node_state, not just before
         # the self._pending install above. The old order (begin_node_state
