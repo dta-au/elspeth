@@ -526,8 +526,8 @@ class ResumeCoordinator:
             leader ``coordination_token`` minted by the takeover CAS.
 
         Raises:
-            ValueError: If checkpoint_manager is not initialized.
-            OrchestrationInvariantError: If schema contract is missing from audit trail.
+            OrchestrationInvariantError: If checkpoint_manager is missing or the audit
+                trail lacks a schema contract.
             NonResumableRunError: If the resume checkpoint format is incompatible.
             NonResumableRunError: If the seat CAS loses to a live leader.
             AuditIntegrityError: If the run is terminally successful
@@ -834,7 +834,7 @@ class ResumeCoordinator:
             RunResult with recovery outcome
 
         Raises:
-            ValueError: If payload_store is not provided
+            OrchestrationInvariantError: If payload_store is missing.
         """
         if payload_store is None:
             raise OrchestrationInvariantError("payload_store is required for resume - row data must be retrieved from stored payloads")
@@ -1277,9 +1277,9 @@ class ResumeCoordinator:
         #
         # Source on_start():       Skipped (include_source_on_start=False)
         # Graph registration:     Loads from DB (setup_resume_context)
-        # Row intake:             None — no source row is re-derived; every
-        #                         ingested row (valid or quarantined) is
-        #                         already durable scheduler work
+        # Row intake:             Re-drive ingested rows from durable scheduler
+        #                         work. For a sealed snapshot, ingest any suffix
+        #                         that had yet to enter the scheduler.
         # Field resolution:       Skipped (loaded from DB in original run)
         # Schema contract:        Skipped (each work item's payload carries its own)
         # operation_id lifecycle: Not applicable (no source track_operation)
