@@ -1526,6 +1526,11 @@ class _TaintedCommitEvidenceSink(PartitioningObservableSink):
             id="mistyped-ordinal",
         ),
         pytest.param(
+            ({"ordinal": -1, "reason_hash": "a" * 64, "error_hash": "a" * 16},),
+            "effect diversion attribution is incomplete",
+            id="negative-ordinal",
+        ),
+        pytest.param(
             ({"ordinal": 0, "reason_hash": "b" * 64, "error_hash": "b" * 16},),
             "effect diversion attribution sources diverge for one durable member",
             id="divergent-sources",

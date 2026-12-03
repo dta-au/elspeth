@@ -76,7 +76,7 @@ from elspeth.core.operations import _render_exception
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.clock import DEFAULT_CLOCK
 from elspeth.engine.executors.declaration_dispatch import run_boundary_checks
-from elspeth.engine.executors.replay_sink_effect import VirtualReplaySinkEffect
+from elspeth.engine.executors.replay_sink_effect import VirtualReplaySinkEffect, durable_diversion_attributions
 from elspeth.engine.executors.sink_effects import (
     SinkEffectCoordinator,
     SinkEffectExecutionRequest,
@@ -978,26 +978,7 @@ class SinkExecutor:
         attribution_by_key: dict[tuple[str, int], tuple[str, str]] = {}
 
         def merge_attribution(effect_id: str, raw_attribution: object) -> None:
-            if type(raw_attribution) is not list:
-                raise AuditIntegrityError("effect diversion attribution must be a list")
-            for item in raw_attribution:
-                if type(item) is not dict:
-                    raise AuditIntegrityError("effect diversion attribution is not a mapping")
-                if set(item) != {"error_hash", "ordinal", "reason_hash"}:
-                    raise AuditIntegrityError("effect diversion attribution has a divergent field set")
-                ordinal = item["ordinal"]
-                reason_hash = item["reason_hash"]
-                error_hash = item["error_hash"]
-                if (
-                    type(ordinal) is not int
-                    or type(reason_hash) is not str
-                    or len(reason_hash) != 64
-                    or any(character not in "0123456789abcdef" for character in reason_hash)
-                    or type(error_hash) is not str
-                    or len(error_hash) != 16
-                    or any(character not in "0123456789abcdef" for character in error_hash)
-                ):
-                    raise AuditIntegrityError("effect diversion attribution is incomplete or invalid")
+            for ordinal, reason_hash, error_hash in durable_diversion_attributions(raw_attribution):
                 key = (effect_id, ordinal)
                 value = (reason_hash, error_hash)
                 if key in attribution_by_key:
