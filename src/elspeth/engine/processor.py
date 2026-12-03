@@ -75,15 +75,6 @@ from elspeth.engine.scheduler_drain import (
 from elspeth.engine.scheduler_work_codec import SchedulerWorkCodec
 from elspeth.engine.token_traversal import TokenTraversalEngine
 from elspeth.engine.token_traversal import (
-    _GateContinue as _GateContinue,  # re-export: callers import the union types from here
-)
-from elspeth.engine.token_traversal import (
-    _GateOutcome as _GateOutcome,  # re-export
-)
-from elspeth.engine.token_traversal import (
-    _GateTerminal as _GateTerminal,  # re-export
-)
-from elspeth.engine.token_traversal import (
     _TransformContinue as _TransformContinue,  # re-export: tests import from here
 )
 from elspeth.engine.token_traversal import (
@@ -586,9 +577,6 @@ class RowProcessor:
         self._retry_manager = retry_manager
         self._coalesce_executor = coalesce_executor
         self._coalesce_node_ids: dict[CoalesceName, NodeID] = dict(traversal.coalesce_node_map)
-        self._coalesce_name_by_node_id: dict[NodeID, CoalesceName] = {
-            node_id: coalesce_name for coalesce_name, node_id in self._coalesce_node_ids.items()
-        }
         # Explicit allowlist from the traversal context (elspeth-c522931bd1):
         # never derived as the complement of node_to_plugin, which silently
         # skipped plugin nodes missing from the mapping (fail-open).
@@ -847,10 +835,6 @@ class RowProcessor:
         # so the re-driven sink node_state does not collide at attempt 0.
         self._resume_checkpoint_id: str | None = barrier_restore.resume_checkpoint_id if barrier_restore is not None else None
         restore_reads = barrier_restore_reads if barrier_restore_reads is not None else execution
-        # Retained for the row_union post-release divert discriminator: a
-        # released group's status-COMPLETED node state is the durable proof
-        # that a later terminal divert is not a pre-barrier branch loss.
-        self._barrier_restore_reads = restore_reads
         # The typed restore read model alone (never the ExecutionRepository
         # fallback): the META-9.1 EXPAND re-derivation needs its
         # node-scoped attempt read and the durable closer-node resolver.
@@ -1523,7 +1507,6 @@ class RowProcessor:
                     # pass-through empty-emission path. The honest batch-level
                     # surface is the shared intersection across buffered tokens.
                     input_fields = frozenset.intersection(*per_input_field_sets)
-                    identity_token = fctx.triggering_token or fctx.buffered_tokens[0]
                     run_batch_flush_checks(
                         inputs=BatchFlushInputs(
                             plugin=fctx.transform,

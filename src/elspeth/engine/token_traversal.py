@@ -1011,16 +1011,6 @@ class TokenTraversalEngine:
                     f"Work items with {barrier_kind} metadata must start at or before the barrier."
                 )
 
-    def validate_coalesce_ordering(
-        self,
-        token: TokenInfo,
-        current_node_id: NodeID | None,
-        coalesce_node_id: NodeID | None,
-        coalesce_name: CoalesceName | None,
-    ) -> None:
-        """Compatibility wrapper for the original coalesce-only helper."""
-        self.validate_barrier_ordering(token, current_node_id, coalesce_node_id, coalesce_name, "coalesce")
-
     def handle_terminal_token(
         self,
         current_token: TokenInfo,
