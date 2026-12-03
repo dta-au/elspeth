@@ -1903,9 +1903,9 @@ class RowProcessor:
         if prepared.output_mode is not OutputMode.TRANSFORM:
             raise OrchestrationInvariantError("prepared transform route has the wrong aggregation output mode")
         output_rows = prepared.output_rows
-        quarantined_index_set = set(prepared.quarantined_indices)
         if not output_rows:
-            return self._route_empty_emission_results(fctx, quarantined_indices=frozenset(quarantined_index_set))
+            return self._route_empty_emission_results(fctx, quarantined_indices=prepared.quarantined_indices)
+        quarantined_index_set = set(prepared.quarantined_indices)
         if prepared.expansion_parent is None:  # pragma: no cover - guaranteed by preparation
             raise OrchestrationInvariantError("non-empty prepared transform route lacks an expansion parent")
 
@@ -3145,9 +3145,7 @@ class RowProcessor:
         # frame above the outer group's frame; keying the barrier on [-1]
         # would hold it under the release group and the outer roster would
         # never fill.
-        own = innermost_own_frame(
-            current_token.lineage_path, is_release_group=lambda gid: self._token_manager.is_release_group(self._run_id, gid)
-        )
+        own = innermost_own_frame(current_token.lineage_path, is_release_group=self._is_release_group)
         frame = None if own is None else own[1]
         if frame is None or frame.kind is not FrameKind.EXPAND:
             raise OrchestrationInvariantError(
@@ -3660,11 +3658,10 @@ class RowProcessor:
             )
         shared_group_id = group_id
 
-        def is_release_group(candidate_group_id: str) -> bool:
-            return self._token_manager.is_release_group(self._run_id, candidate_group_id)
-
         remaining_paths = {
-            truncate_at_closer_frame(consumed.lineage_path, kind=frame_kind, group_id=shared_group_id, is_release_group=is_release_group)
+            truncate_at_closer_frame(
+                consumed.lineage_path, kind=frame_kind, group_id=shared_group_id, is_release_group=self._is_release_group
+            )
             for consumed in consumed_tokens
         }
         if len(remaining_paths) != 1:
@@ -4917,6 +4914,9 @@ class RowProcessor:
             for token in released_tokens
         )
 
+    def _is_release_group(self, group_id: str) -> bool:
+        return self._token_manager.is_release_group(self._run_id, group_id)
+
     def _released_collector_cursor(self, token: TokenInfo) -> tuple[CoalesceName | None, RowUnionName | None, CollectorName | None]:
         """Nearest remaining bound barrier for collector and coalesce releases.
 
@@ -4926,9 +4926,7 @@ class RowProcessor:
         bindings are re-derived from durable opener state before advancing.
         """
         remaining = token.lineage_path
-        while (
-            own := innermost_own_frame(remaining, is_release_group=lambda gid: self._token_manager.is_release_group(self._run_id, gid))
-        ) is not None:
+        while (own := innermost_own_frame(remaining, is_release_group=self._is_release_group)) is not None:
             index, frame = own
             remaining = remaining[:index]
             if frame.kind is FrameKind.FORK:
@@ -4955,7 +4953,7 @@ class RowProcessor:
         binding. None when the own frame is not EXPAND, or the
         expansion is undeclared (inert).
         """
-        own = innermost_own_frame(token.lineage_path, is_release_group=lambda gid: self._token_manager.is_release_group(self._run_id, gid))
+        own = innermost_own_frame(token.lineage_path, is_release_group=self._is_release_group)
         if own is None or own[1].kind is not FrameKind.EXPAND:
             return None
         frame = own[1]
@@ -5499,9 +5497,7 @@ class RowProcessor:
             # compound address pairs the cursor's collector with the member's
             # own EXPAND group — a single collector spans many concurrent
             # groups, so the bare name is not an address.
-            own = innermost_own_frame(
-                item.token.lineage_path, is_release_group=lambda gid: self._token_manager.is_release_group(self._run_id, gid)
-            )
+            own = innermost_own_frame(item.token.lineage_path, is_release_group=self._is_release_group)
             frame = None if own is None else own[1]
             if frame is None or frame.kind is not FrameKind.EXPAND:
                 raise OrchestrationInvariantError(
