@@ -31,7 +31,6 @@ from __future__ import annotations
 import threading
 from typing import TYPE_CHECKING, Any
 
-import elspeth.engine.executors.declaration_contract_bootstrap  # noqa: F401
 from elspeth.contracts import hashing
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.enums import RunMode
