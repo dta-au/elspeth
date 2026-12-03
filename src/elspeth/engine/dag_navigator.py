@@ -124,11 +124,9 @@ class DAGNavigator:
         unmapped plugin nodes as skippable (elspeth-c522931bd1) — and
         derives coalesce_name_by_node_id automatically.
         """
-        coalesce_node_ids = dict(traversal.coalesce_node_map)
-        row_union_node_ids = dict(traversal.row_union_node_map)
-        collector_node_ids = dict(traversal.collector_node_map)
-        node_to_plugin = dict(traversal.node_to_plugin)
-        node_to_next = dict(traversal.node_to_next)
+        coalesce_node_ids = traversal.coalesce_node_map
+        row_union_node_ids = traversal.row_union_node_map
+        collector_node_ids = traversal.collector_node_map
 
         # Barrier nodes are structural by definition; the union keeps that
         # invariant even for snapshot implementations that omit them.
@@ -141,14 +139,14 @@ class DAGNavigator:
         coalesce_name_by_node_id = {node_id: coalesce_name for coalesce_name, node_id in coalesce_node_ids.items()}
 
         return cls(
-            node_to_plugin=node_to_plugin,
-            node_to_next=node_to_next,
+            node_to_plugin=traversal.node_to_plugin,
+            node_to_next=traversal.node_to_next,
             coalesce_node_ids=coalesce_node_ids,
             structural_node_ids=structural_node_ids,
             coalesce_name_by_node_id=coalesce_name_by_node_id,
             coalesce_on_success_map=coalesce_on_success_map or {},
             sink_names=sink_names or frozenset(),
-            branch_first_node=dict(traversal.branch_first_node),
+            branch_first_node=traversal.branch_first_node,
             row_union_node_ids=row_union_node_ids,
             collector_node_ids=collector_node_ids,
             collector_on_success_map=collector_on_success_map or {},
