@@ -17,6 +17,7 @@ from elspeth.contracts.errors import CapacityError, GracefulShutdownError, Plugi
 from elspeth.contracts.events import RunCompletionStatus, RunSummary
 from elspeth.core.events import EventBus
 from elspeth.engine.orchestrator.ceremony import RunCeremony
+from elspeth.engine.orchestrator.run_finalization import RunFinalization
 from elspeth.plugins.infrastructure.pooling.config import PoolConfig
 from elspeth.plugins.infrastructure.pooling.executor import PooledExecutor, RowContext
 from elspeth.testing import make_pipeline_row
@@ -65,6 +66,7 @@ def exercise_graceful_shutdown_summary() -> None:
                 setup.factory,
                 shutdown,
                 time.perf_counter(),
+                finalization=RunFinalization(),
                 coordination_token=setup.coordination_token,
             )
             assert len(summaries) == 1

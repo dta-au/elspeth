@@ -51,6 +51,20 @@ def test_snapshot_rejects_oversized_input_before_dispatch() -> None:
         encode_source_snapshot(rows, source_name="primary", max_bytes=100)
 
 
+def test_quarantine_spelling_round_trip_refuses_a_stored_validation_contract() -> None:
+    contract = SchemaContract("OBSERVED", (FieldContract("value", "Value", object, False, "inferred", nullable=True),))
+    row = SourceRow.quarantined(
+        {"value": "bad"}, "invalid", "quarantine", source_row_index=0, validation_error_id="e1", header_contract=contract
+    )
+    encoded = encode_source_snapshot((row,), source_name="primary", max_bytes=4096)
+    assert decode_source_snapshot(encoded, source_name="primary") == (row,)
+    header, row_line = encoded.decode().splitlines()
+    record = checkpoint_loads(row_line)
+    record["contract"] = replace(contract, locked=True).to_checkpoint_format()
+    with pytest.raises(AuditIntegrityError, match="snapshot row is invalid"):
+        decode_source_snapshot(f"{header}\n{checkpoint_dumps(record)}\n".encode(), source_name="primary")
+
+
 def test_snapshot_preserves_distinct_error_identities_for_equal_payloads() -> None:
     rows = tuple(
         SourceRow.quarantined(123, error="invalid object", destination="quarantine", source_row_index=index, validation_error_id=error_id)

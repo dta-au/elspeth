@@ -1085,7 +1085,7 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # c26a3149... -> 863c15c9..., measured by the production harness. Putting those
 # three values back reproduces the previous manifest byte for byte. Captured
 # from this file's parity failure (previous pin 92ac778a...).
-EXPECTED_CASE_REGISTRY_SHA256 = "ec0dd128406df5e9cbfc3b8ed87bce91ec2e56c64acfcc496f24ea96a19266cc"
+EXPECTED_CASE_REGISTRY_SHA256 = "da9d2e3244d4fba9b554d5399be4dae3799c6d112d2d2b79ade2695cd979c45d"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

@@ -556,6 +556,7 @@ def test_settle_failed_coalesce_group_out_of_claim_records_drains_releases_then_
         "failure_reason": "select_branch_not_arrived",
         "child_items": child_items,
         "group_failed": True,
+        "already_terminal": frozenset(),
     }
     mark_call = manager.mock_calls[2]
     assert mark_call.args == ("merge", ("tok-a", "tok-b"))

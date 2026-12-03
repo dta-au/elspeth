@@ -948,6 +948,10 @@ class SinkProtocol(_PluginReferenceContent, _PluginAssistanceHooks, Protocol):
     # Resume capability
     supports_resume: bool  # Can this sink append to existing output on resume?
 
+    def declared_display_headers(self) -> dict[str, str]:
+        """Column names rendered even if the current rows omit them."""
+        ...
+
     # Required-field enforcement (centralized in SinkExecutor).
     # Sinks that declare required fields have them checked BEFORE write().
     # Empty frozenset = no required-field check = all fields optional.

@@ -3708,33 +3708,21 @@ def resume(
         resume_sinks = {}
 
         for sink_name, sink in execution_sinks.items():
-            # For sinks with headers: original, provide field resolution
-            # mapping BEFORE validation so they can correctly compare display names
             if sink.needs_resume_field_resolution:
+                from elspeth.contracts.types import SinkName
                 from elspeth.core.landscape.factory import RecorderFactory
+                from elspeth.engine.executors.sink import validate_original_header_target
 
-                factory = RecorderFactory(db)
                 try:
-                    field_resolution = factory.run_lifecycle.get_resume_field_resolution(run_id)
-                except contract_errors.AuditIntegrityError as e:
+                    validation = validate_original_header_target(
+                        RecorderFactory(db), run_id, execution_graph.get_sink_id_map()[SinkName(sink_name)], sink
+                    )
+                except (contract_errors.AuditIntegrityError, contract_errors.PluginContractViolation, NotImplementedError, ValueError) as e:
                     typer.echo(f"Error: Cannot resume with sink '{sink_name}' (plugin: {sink.name}). {e}", err=True)
                     raise typer.Exit(1) from None
-                if field_resolution is None:
-                    typer.echo(
-                        f"Error: Cannot resume with sink '{sink_name}' (plugin: {sink.name}). "
-                        "This sink uses headers: original but the source field-resolution mapping "
-                        "is missing from the audit trail.",
-                        err=True,
-                    )
-                    raise typer.Exit(1)
-                try:
-                    sink.set_resume_field_resolution(field_resolution)
-                except (NotImplementedError, ValueError) as e:
-                    typer.echo(f"Error: Cannot resume with sink '{sink_name}': {e}", err=True)
-                    raise typer.Exit(1) from None
 
-            # Validate output target schema compatibility
-            validation = sink.validate_output_target()
+            else:
+                validation = sink.validate_output_target()
             if not validation.valid:
                 typer.echo(
                     f"\nError: Cannot resume with sink '{sink_name}'.\nOutput target schema mismatch: {validation.error_message}",

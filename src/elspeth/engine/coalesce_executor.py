@@ -513,6 +513,7 @@ class CoalesceExecutor:
         self._output_schemas: dict[str, SchemaContract | None] = {}
         # Pending tokens: (coalesce_name, fork_group_id) -> _PendingCoalesce
         self._pending: dict[tuple[str, str], _PendingCoalesce] = {}
+        self._undisposed_restored_verdicts: dict[tuple[str, str], CoalesceOutcome] = {}
         # Completed coalesces: tracks keys that have already merged/failed
         # Used to detect late arrivals after merge and reject them gracefully
         # Uses OrderedDict as bounded FIFO map to prevent unbounded memory growth.
@@ -687,6 +688,7 @@ class CoalesceExecutor:
         # raised on any journal/audit disagreement (validate-before-mutate:
         # a failed restore leaves the executor's in-memory state intact).
         self._pending.clear()
+        self._undisposed_restored_verdicts.clear()
         self._completed_keys.clear()
         self._failed_without_member_state.clear()
         for completed_key in restored.completed_keys:
@@ -718,10 +720,21 @@ class CoalesceExecutor:
 
     def pending_group_keys(self) -> tuple[tuple[str, str], ...]:
         """Snapshot pending keys for the first intake after journal restore."""
-        return tuple(self._pending)
+        return (*self._undisposed_restored_verdicts, *self._pending)
+
+    def retain_recorded_failure(self, key: tuple[str, str], reason: str, members: tuple[TokenInfo, ...]) -> None:
+        """Reattach the durable verdict to intake, which owns member settlement and escalation."""
+        self._undisposed_restored_verdicts[key] = CoalesceOutcome(
+            held=False, failure_reason=reason, coalesce_name=key[0], consumed_tokens=members
+        )
+
+    def acknowledge_restored_verdict(self, key: tuple[str, str]) -> None:
+        del self._undisposed_restored_verdicts[key]
 
     def resolve_restored_group(self, key: tuple[str, str], *, coordination_token: CoordinationToken) -> CoalesceOutcome | None:
         """Finish the arrival or loss decision interrupted after its durable hold."""
+        if key in self._undisposed_restored_verdicts:
+            return self._undisposed_restored_verdicts[key]
         if key not in self._pending:
             # Settling an inner group earlier in this sweep can settle its
             # enclosing group while propagating the loss.
@@ -730,13 +743,14 @@ class CoalesceExecutor:
         settings = self._settings[coalesce_name]
         pending = self._pending[key]
         node_id = self._node_ids[coalesce_name]
+        outcome = None
         if pending.lost_branches:
             outcome = self._evaluate_after_loss(settings, key, coordination_token=coordination_token)
-            if outcome is not None:
-                return outcome
-        if pending.branches and self._should_merge(settings, pending):
-            return self._execute_merge(settings, node_id, pending, key, coalesce_name, coordination_token=coordination_token)
-        return None
+        if outcome is None and pending.branches and self._should_merge(settings, pending):
+            outcome = self._execute_merge(settings, node_id, pending, key, coalesce_name, coordination_token=coordination_token)
+        if outcome is not None:
+            self._undisposed_restored_verdicts[key] = outcome
+        return outcome
 
     def _check_landscape_for_completion(self, coalesce_name: str, fork_group_id: str) -> bool:
         """Check the Landscape for whether a coalesce key has completed.
@@ -1086,21 +1100,16 @@ class CoalesceExecutor:
             select_branch=select_branch,
             member_disposition=GroupSettlementReason.SCOPE_GROUP_FAILED.value,
         )
-        for entry in pending.branches.values():
-            self._execution.complete_node_state(
-                member_token=coordination_token.membership,
-                state_id=entry.state_id,
-                status=NodeStateStatus.FAILED,
+        if pending.branches:
+            self._execution.complete_coalesce_failure(
+                coordination_token=coordination_token,
+                node_id=self._node_ids[coalesce_name],
+                member_holds=tuple(
+                    (entry.token.token_id, entry.state_id, (now - entry.arrival_time) * 1000) for entry in pending.branches.values()
+                ),
                 error=error,
-                duration_ms=(now - entry.arrival_time) * 1000,
                 context_after=context_after,
             )
-            # Terminal write retired (WS3 Task 6, spec §6.1 item 1): this
-            # arm no longer calls record_token_outcome directly for the
-            # consumed branches. The caller terminalizes them through the
-            # settlement channel (RowProcessor._record_group_member_terminals),
-            # which also walks each one's REMAINING lineage for an
-            # enclosing bound frame.
 
         del self._pending[key]
         self._mark_completed(key, merged=False)

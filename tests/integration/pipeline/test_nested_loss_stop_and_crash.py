@@ -492,6 +492,48 @@ class _ProcessFault(RuntimeError):
     """Stands in for the process dying at a point where the engine reads the stop signal."""
 
 
+def test_resumes_staged_loss_after_sibling_collector_releases_to_transform(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings, loses = _SHAPES[_HELD_NOTHING]
+    shape = "transform-before-outer"
+    settings = settings.replace(_LATE_BRANCH, _LATE_BRANCH + _mark("post_b", "b_intermediate", "b_out", "post"))
+    settings = settings.replace(_LATE_CLOSER, _LATE_CLOSER.replace("on_success: b_out", "on_success: b_intermediate"))
+    monkeypatch.setitem(_SHAPES, shape, (settings, loses))
+    monkeypatch.setattr(ValueTransform, "process", _lose(loses, ValueTransform.process))
+    control_root = tmp_path / "control"
+    control = _build(control_root, shape)
+    _run(control, threading.Event())
+    expected = _record(control, control_root, shape)
+    assert (("branch_lost:outer_a", ("outer_b",)), 1) in expected[-1]
+    control["db"].close()
+    stage = TokenSchedulerRepository.stage_escalation_loss
+
+    def interrupt_after_stage(scheduler: TokenSchedulerRepository, **kwargs: Any) -> bool:
+        assert stage(scheduler, **kwargs)
+        raise _ProcessFault("enclosing loss committed")
+
+    env = _build(tmp_path, shape)
+    with monkeypatch.context() as patch:
+        patch.setattr(TokenSchedulerRepository, "stage_escalation_loss", interrupt_after_stage)
+        with pytest.raises(_ProcessFault, match="enclosing loss committed"):
+            _run(env, threading.Event())
+    db = env["db"]
+    with db.connection() as conn:
+        row = conn.execute(select(token_work_items_table).where(token_work_items_table.c.status == "ready")).one()
+    scheduler = TokenSchedulerRepository(db.engine)
+    (loss,) = scheduler.list_unadopted_group_losses(run_id=row.run_id)
+    assert row.node_id != row.coalesce_node_id
+    assert row.coalesce_node_id is not None
+    assert scheduler.group_losses.has_pending_coalesce_sibling(loss, node_id=row.coalesce_node_id)
+    db.close()
+    fresh = _build(tmp_path, shape, purpose=SinkEffectExecutionPurpose.RESUME)
+    try:
+        assert _resume(fresh) is None
+        assert _record(fresh, tmp_path, shape) == expected
+        assert _undecided_tokens(fresh) == []
+    finally:
+        fresh["db"].close()
+
+
 @pytest.mark.testcontainer
 def test_postgres_resumes_after_staging_loss_with_sibling_queued_at_closer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ValueTransform, "process", _lose(_SHAPES[_HELD_NOTHING][1], ValueTransform.process))

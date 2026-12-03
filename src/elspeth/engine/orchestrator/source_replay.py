@@ -162,6 +162,7 @@ def _verified_rows(source: SourceProtocol, ctx: PluginContext, audited: AuditedS
                 or (_bound_quarantine_error(live.quarantine_error) if live.quarantine_error is not None else None)
                 != recorded.quarantine_error
                 or live.quarantine_destination != recorded.quarantine_destination
+                or live.quarantine_header_contract != recorded.quarantine_header_contract
                 or (live.contract.version_hash() if live.contract is not None else None)
                 != (recorded.contract.version_hash() if recorded.contract is not None else None)
             ):
@@ -397,6 +398,15 @@ def prepare_audited_sources(
             data = deep_thaw(payload.data)
             quarantine = _quarantine_details(factory, replay_from, row.row_id, row.source_node_id)
             validation_error = quarantine_errors_by_row.get(row.row_id)
+            contract = None
+            if row.source_contract_json is not None:
+                try:
+                    contract_data = checkpoint_loads(row.source_contract_json)
+                    if type(contract_data) is not dict:
+                        raise AuditIntegrityError(f"Source replay row {row.row_id}: malformed source contract")
+                    contract = SchemaContract.from_checkpoint(contract_data)
+                except (TypeError, ValueError):
+                    raise AuditIntegrityError(f"Source replay row {row.row_id}: malformed source contract") from None
             if quarantine is not None:
                 if validation_error is None and row_source_name in mandatory_quarantine_ledger_sources:
                     raise AuditIntegrityError(f"Source replay row {row.row_id}: quarantine validation evidence missing")
@@ -428,27 +438,28 @@ def prepare_audited_sources(
                         raise AuditIntegrityError(f"Source replay row {row.row_id}: quarantine payload disagrees with validation evidence")
                 if validation_error is not None and stable_hash(raw_data) != validation_error.row_hash:
                     raise AuditIntegrityError(f"Source replay row {row.row_id}: quarantine payload disagrees with validation evidence")
-                source_row = SourceRow.quarantined(
-                    raw_data,
-                    quarantine[0],
-                    quarantine[1],
-                    source_row_index=row.source_row_index,
-                    validation_error_id=validation_error.error_id if validation_error is not None else None,
-                )
+                # The empty observed pipeline contract describes no original
+                # spellings, including when a rejected scalar was wrapped in _raw.
+                if contract == SchemaContract(mode="OBSERVED", fields=()):
+                    contract = None
+                try:
+                    source_row = SourceRow.quarantined(
+                        raw_data,
+                        quarantine[0],
+                        quarantine[1],
+                        source_row_index=row.source_row_index,
+                        validation_error_id=validation_error.error_id if validation_error is not None else None,
+                        header_contract=contract,
+                    )
+                except (TypeError, ValueError):
+                    raise AuditIntegrityError(f"Source replay row {row.row_id}: malformed quarantine metadata") from None
             else:
                 if validation_error is not None:
                     raise AuditIntegrityError(f"Source replay row {row.row_id}: validation evidence has no quarantine decision")
                 if row_source_name not in schema_by_source:
                     schema_by_source[row_source_name] = reconstruct_schema_from_json(json.loads(schema_json_by_source[row_source_name]))
-                if row.source_contract_json is None:
+                if contract is None:
                     raise AuditIntegrityError(f"Source replay row {row.row_id}: source contract missing")
-                try:
-                    contract_data = checkpoint_loads(row.source_contract_json)
-                    if type(contract_data) is not dict:
-                        raise AuditIntegrityError(f"Source replay row {row.row_id}: malformed source contract")
-                    contract = SchemaContract.from_checkpoint(contract_data)
-                except (TypeError, ValueError):
-                    raise AuditIntegrityError(f"Source replay row {row.row_id}: malformed source contract") from None
                 try:
                     restored = schema_by_source[row_source_name].model_validate(data)
                 except ValidationError:

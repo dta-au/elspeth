@@ -163,7 +163,7 @@ class CSVSource(BaseSource):
     name = "csv"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:371b7d169533bae2"
+    source_file_hash: str | None = "sha256:a408025ca8530f3e"
     # Structural observed-cell fact (elspeth-e6e552ce34): csv.reader yields
     # strings, and observed schemas preserve parsed cells untouched (module
     # docstring), so under mode: observed EVERY emitted cell is str by
@@ -652,6 +652,7 @@ class CSVSource(BaseSource):
                     if self._on_validation_failure != "discard":
                         yield SourceRow.quarantined(
                             row=validated_row,
+                            header_contract=self._field_resolution.quarantine_headers(validated_row),
                             error=str(exc),
                             destination=self._on_validation_failure,
                             source_row_index=row_num - 1,
@@ -677,6 +678,7 @@ class CSVSource(BaseSource):
                     yield SourceRow.quarantined(
                         row=row,
                         error=error_text,
+                        header_contract=self._field_resolution.quarantine_headers(row),
                         destination=self._on_validation_failure,
                         source_row_index=row_num - 1,
                     )

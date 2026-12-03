@@ -8,8 +8,8 @@ there left node_states permanently OPEN — violating the audit trail.
 
 NodeStateGuard encodes the invariant structurally: an unhandled exception within
 the ``with`` block automatically completes the state as FAILED before propagating,
-except for explicit scheduler ownership loss. That narrow crash-image path leaves
-the stale attempt OPEN because a replacement generation owns terminal audit writes.
+unless run authority, scheduler ownership or lease completion was refused.
+The OPEN attempt records work whose terminal audit the worker could not authorize.
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ from elspeth.contracts.secret_scrub import scrub_payload_for_audit
 from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
 from elspeth.core.landscape.execution_repository import ExecutionRepository
+from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.core.operations import _render_exception
 
 if TYPE_CHECKING:
@@ -113,22 +114,8 @@ def stamped_node_state_id(exc: BaseException) -> str | None:
 
 
 def render_exception_message(exc: BaseException) -> str:
-    """Render a non-empty message for an executor's failure record.
-
-    ``ExecutionError`` rejects empty exception strings, and a hostile
-    ``__str__`` can raise — either would abort the terminal FAILED write and
-    leave the node state permanently OPEN (elspeth-d67453c22f). Audit
-    terminality outranks message fidelity: fall back to the exception type
-    name (guaranteed non-empty) when the message is empty/whitespace or
-    unrenderable. ``ExecutionError.exception`` and guard-raised
-    ``AuditIntegrityError`` messages reuse this rendered string, so it is
-    rendered by the one audit exception renderer (secret scrub, raising
-    ``__str__`` and database-error text handled there).
-    """
-    message = _render_exception(exc)
-    if not message.strip():
-        return type(exc).__name__
-    return message
+    """Render the operation or executor failure without losing its identity."""
+    return _render_exception(exc)
 
 
 class NodeStateGuard:
@@ -137,9 +124,8 @@ class NodeStateGuard:
     Opens a node state in ``__enter__`` and, if the caller has not explicitly
     completed it before an exception triggers ``__exit__``, auto-completes the
     state as FAILED with the exception details and the caller-supplied guarded
-    scope. The sole exception is an explicitly abandoned stale attempt
-    accompanied by ``SchedulerLeaseLostError`` or ``RunWorkerEvictedError``;
-    that attempt remains OPEN as crash evidence.
+    scope. A repository refusal of run authority or deadline completion leaves
+    the attempt OPEN, as does explicit abandonment after scheduler ownership loss.
 
     Usage::
 
@@ -235,7 +221,7 @@ class NodeStateGuard:
             # caller's ctx.state_id is scope-restored during unwind.
             stamp_node_state_id(exc_val, self.state_id)
 
-        if isinstance(exc_val, (RunLeadershipLostError, RunMembershipLostError)):
+        if isinstance(exc_val, (RunLeadershipLostError, RunMembershipLostError, LeaseDeadlineExpiredError)):
             # The repository refused before mutation. Preserve that verdict;
             # a second write would use lost authority or mask the first refusal.
             return

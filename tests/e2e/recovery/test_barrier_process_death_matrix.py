@@ -93,6 +93,7 @@ from tests.integration.pipeline.test_barrier_intake_dispositions import (
     _branch_token,
     _coalesce_processor,
     _real_coalesce_executor,
+    _record_foreign_loss,
     _usurp_seat,
 )
 from tests.unit.engine.test_processor import (
@@ -247,6 +248,62 @@ def _resume_coalesce_after_death(db: LandscapeDB, payload_path: str) -> None:
         stamp_blocked_rows_adopted=False,
     )
     assert processor.has_blocked_barrier_work() is False
+
+
+def _run_coalesce_to_failed_verdict(db: LandscapeDB, pause: Callable[[], None], payload_path: str) -> None:
+    factory = _new_barrier_factory(db, payload_path)
+    clock = MockClock(start=_T0)
+    processor = _coalesce_processor(factory, _real_coalesce_executor(factory, clock, policy="require_all"), clock)
+    assert _arrive_via_intake(factory, processor, _branch_token("a")) == []
+    _record_foreign_loss(db, clock, factory, branch="b", token_id="tok-branch-b", reason="quarantined")
+
+    def pause_before_settlement(*args: Any, **kwargs: Any) -> None:
+        pause()
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(processor._barrier_intake, "_settle_failed_coalesce_group", pause_before_settlement)
+        processor.run_barrier_intake(make_context(coordination_token=processor._require_coordination_token()))
+
+
+def _resume_failed_coalesce(db: LandscapeDB, payload_path: str) -> None:
+    factory = RecorderFactory(db, payload_store=FilesystemPayloadStore(Path(payload_path)))
+    _usurp_seat(db)
+    clock = MockClock(start=_T0 + 10)
+    processor = _coalesce_processor(
+        factory,
+        _real_coalesce_executor(factory, clock, policy="require_all"),
+        clock,
+        barrier_restore=BarrierJournalRestoreContext(resume_checkpoint_id="coalesce-failure", barrier_scalars=None, batch_id_remap={}),
+        stamp_blocked_rows_adopted=False,
+    )
+    ctx = make_context(coordination_token=processor._require_coordination_token())
+    (result,) = processor.run_barrier_intake(ctx)
+    assert result.error is not None and result.error.message == "branch_lost:b"
+    assert processor.run_barrier_intake(ctx) == []
+    assert not processor.has_blocked_barrier_work()
+
+
+@pytest.mark.timing_sensitive
+def test_process_death_after_failed_coalesce_holds_before_settlement(tmp_path: Path) -> None:
+    url = f"sqlite:///{tmp_path / 'failure.db'}"
+    args = (str(tmp_path / "payloads"),)
+    with LandscapeDB(url):
+        pass
+    _kill_at_seam(url, _run_coalesce_to_failed_verdict, args)
+    with LandscapeDB.from_url(url, create_tables=False) as db, db.connection() as conn:
+        assert conn.execute(select(node_states_table.c.status).where(node_states_table.c.node_id == _COALESCE_NODE)).scalars().all() == [
+            "failed"
+        ]
+        assert conn.execute(select(token_work_items_table.c.status)).scalars().all() == ["blocked"]
+        assert conn.execute(select(token_outcomes_table.c.token_id).where(token_outcomes_table.c.completed == 1)).all() == []
+    _run_fresh_recovery(url, _resume_failed_coalesce, args)
+    with LandscapeDB.from_url(url, create_tables=False) as db, db.connection() as conn:
+        assert conn.execute(select(token_work_items_table.c.status)).scalars().all() == ["terminal"]
+        assert conn.execute(
+            select(token_outcomes_table.c.token_id, token_outcomes_table.c.outcome, token_outcomes_table.c.path).where(
+                token_outcomes_table.c.completed == 1
+            )
+        ).all() == [("tok-branch-a", "failure", "unrouted")]
 
 
 def _real_row_union_executor(factory: RecorderFactory, clock: MockClock) -> RowUnionExecutor:

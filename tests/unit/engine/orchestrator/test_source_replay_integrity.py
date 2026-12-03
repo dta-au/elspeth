@@ -17,7 +17,7 @@ from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import RunMode, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
 from elspeth.contracts.plugin_context import PluginContext
-from elspeth.contracts.schema_contract import FieldContract
+from elspeth.contracts.schema_contract import FieldContract, SchemaContract
 from elspeth.core.canonical import stable_hash
 from elspeth.core.checkpoint.serialization import checkpoint_dumps
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
@@ -214,6 +214,20 @@ def test_generic_source_preserves_mapping_quarantine_without_validation_ledger()
     assert audited.rows[0].validation_error_id is None
     assert audited.validation_errors == ()
     source.load.assert_not_called()
+
+
+@pytest.mark.parametrize("original", ["bad", {"other": "bad"}, {"value": "bad"}])
+def test_quarantine_header_contract_must_describe_original_row_keys(original: object) -> None:
+    factory, source, row = _quarantine_audit(original=original)
+    contract = SchemaContract("OBSERVED", (FieldContract("value", "Value", object, False, "inferred", nullable=True),))
+    row.source_contract_json = checkpoint_dumps(contract.to_checkpoint_format())
+    if original == {"value": "bad"}:
+        restored = prepare_audited_sources(factory, "previous-run", {"primary": source})["primary"].rows[0]
+        assert restored.quarantine_header_contract == contract
+        assert restored.contract is None
+    else:
+        with pytest.raises(AuditIntegrityError, match="malformed quarantine metadata"):
+            prepare_audited_sources(factory, "previous-run", {"primary": source})
 
 
 @pytest.mark.parametrize(

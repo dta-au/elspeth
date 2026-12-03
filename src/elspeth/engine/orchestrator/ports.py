@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from elspeth.contracts.events import TelemetryEvent
     from elspeth.contracts.plugin_context import PluginContext
     from elspeth.contracts.scheduler import GroupLossSpec
+    from elspeth.contracts.schema_contract import SchemaContract
     from elspeth.contracts.types import CoalesceName, NodeID
     from elspeth.engine.admission import OwedWork, WorkPrevented
     from elspeth.engine.executors.collector import CollectorExecutor
@@ -58,6 +59,7 @@ class TokenCreationPort(RunIdentityPort, Protocol):
         source_row_index: int,
         ingest_sequence: int,
         row: object,
+        header_contract: SchemaContract | None = None,
         validation_error_id: str | None,
         quarantine_sink: str,
         quarantine_error: str,

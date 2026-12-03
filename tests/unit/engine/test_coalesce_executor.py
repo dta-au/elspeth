@@ -1338,25 +1338,11 @@ class TestUnionMerge:
         executor.accept(t1, "merge", coordination_token=_COORDINATION_TOKEN)
         executor.accept(t2, "merge", coordination_token=_COORDINATION_TOKEN)
 
-        # Inspect complete_node_state calls: the routed group failure must have
-        # recorded a FAILED hold per arrived member, each carrying the collision
-        # record and the closed failure reason.
-        fail_calls = [call for call in execution.complete_node_state.call_args_list if call.kwargs.get("status") == NodeStateStatus.FAILED]
-        assert len(fail_calls) == 2, "expected one FAILED hold per arrived member on union_collision_policy=fail"
-        assert {call.kwargs["error"].failure_reason for call in fail_calls} == {"union_field_collision"}
-
-        metadata_calls = [
-            call
-            for call in fail_calls
-            if call.kwargs.get("context_after") is not None and call.kwargs["context_after"].union_field_collisions is not None
-        ]
-        assert metadata_calls, (
-            "expected fail-path audit record to carry union_field_collisions; "
-            "without this, the Landscape audit trail loses the branch provenance "
-            "that union_collision_policy=fail is specifically designed to preserve"
-        )
-
-        md = metadata_calls[0].kwargs["context_after"]
+        execution.complete_coalesce_failure.assert_called_once()
+        verdict = execution.complete_coalesce_failure.call_args.kwargs
+        assert [token_id for token_id, _state, _duration in verdict["member_holds"]] == ["t1", "t2"]
+        assert verdict["error"].failure_reason == "union_field_collision"
+        md = verdict["context_after"]
         assert md.union_field_collisions == {"shared": ("a", "b")}
         assert "union_field_collision_values" not in md.to_dict()
         # field_origins must also be present (last_wins default before the raise).
@@ -2540,9 +2526,9 @@ class TestFailPendingDetails:
         executor.accept(_make_token(branch_name="a", token_id="t1"), "merge", coordination_token=_COORDINATION_TOKEN)
         clock.advance(6.0)
         executor.check_timeouts("merge", coordination_token=_COORDINATION_TOKEN)
-        # Check that complete_node_state was called with FAILED
-        fail_calls = [c for c in execution.complete_node_state.call_args_list if c.kwargs.get("status") == NodeStateStatus.FAILED]
-        assert len(fail_calls) == 1
+        execution.complete_coalesce_failure.assert_called_once()
+        [(token_id, _state_id, duration)] = execution.complete_coalesce_failure.call_args.kwargs["member_holds"]
+        assert (token_id, duration) == ("t1", 6000)
 
     def test_failure_does_not_record_token_outcomes_itself(self):
         """Task 6, spec §6.1: _fail_pending's failure arm no longer writes the
@@ -2639,9 +2625,7 @@ class TestFailPendingDetails:
         executor.accept(_make_token(branch_name="a", token_id="t1"), "merge", coordination_token=_COORDINATION_TOKEN)
         clock.advance(6.0)
         executor.check_timeouts("merge", coordination_token=_COORDINATION_TOKEN)
-        # The error payload recorded via complete_node_state must have timeout_ms
-        fail_call = next(c for c in execution.complete_node_state.call_args_list if c.kwargs.get("status") == NodeStateStatus.FAILED)
-        error = fail_call.kwargs["error"]
+        error = execution.complete_coalesce_failure.call_args.kwargs["error"]
         assert error.timeout_ms == 5000
         assert error.failure_reason == "incomplete_branches"
 
@@ -2652,8 +2636,7 @@ class TestFailPendingDetails:
         executor.register_coalesce(s, "node_1")
         executor.accept(_make_token(branch_name="a", token_id="t1"), "merge", coordination_token=_COORDINATION_TOKEN)
         executor.flush_pending(coordination_token=_COORDINATION_TOKEN)
-        fail_call = next(c for c in execution.complete_node_state.call_args_list if c.kwargs.get("status") == NodeStateStatus.FAILED)
-        error = fail_call.kwargs["error"]
+        error = execution.complete_coalesce_failure.call_args.kwargs["error"]
         assert error.timeout_ms is None
         assert error.failure_reason == "incomplete_branches"
 
@@ -4491,8 +4474,7 @@ class TestSurvivorHoldCarriesCauseAndDispositionMeta40:
         executor.accept(_make_token(branch_name="a", token_id="t1"), "merge", coordination_token=_COORDINATION_TOKEN)
         clock.advance(6.0)
         executor.check_timeouts("merge", coordination_token=_COORDINATION_TOKEN)
-        fail_call = next(c for c in execution.complete_node_state.call_args_list if c.kwargs.get("status") == NodeStateStatus.FAILED)
-        error = fail_call.kwargs["error"]
+        error = execution.complete_coalesce_failure.call_args.kwargs["error"]
         assert error.failure_reason == "incomplete_branches"
         assert error.member_disposition == GroupSettlementReason.SCOPE_GROUP_FAILED.value
         assert error.to_dict()["member_disposition"] == "scope_group_failed"

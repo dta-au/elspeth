@@ -48,10 +48,12 @@ from elspeth.contracts.errors import (
 from elspeth.contracts.field_spelling import DeclaredSpellings
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json_loads, stable_hash
+from elspeth.contracts.header_modes import merge_original_header_contracts, with_rendered_headers
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.contracts.secret_scrub import scrub_payload_for_audit, scrub_text_for_audit
+from elspeth.contracts.sink import OutputValidationResult
 from elspeth.contracts.sink_effect_http import HTTPSinkEffectCapability, SinkEffectHTTPEnvironment, SinkEffectHTTPPostFactory
 from elspeth.contracts.sink_effects import (
     SinkEffectAttemptAction,
@@ -94,6 +96,22 @@ if TYPE_CHECKING:
     import threading
 
     from elspeth.core.landscape.factory import RecorderFactory
+
+
+def validate_original_header_target(factory: RecorderFactory, run_id: str, node_id: str, sink: SinkProtocol) -> OutputValidationResult:
+    """Restore this sink's post-transform names before inspecting its existing target."""
+    _, contract = factory.data_flow.get_node_contracts(run_id, node_id)
+    if contract is not None:
+        sink.bind_original_header_contract(contract)
+    result = sink.validate_output_target()
+    if contract is None and not result.valid:
+        # This run has never written the target. A pre-existing append target
+        # may still be validated against a unanimous source mapping.
+        resolution = factory.run_lifecycle.get_resume_field_resolution(run_id)
+        if resolution is not None:
+            sink.set_resume_field_resolution(resolution)
+            return sink.validate_output_target()
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -526,8 +544,8 @@ class SinkExecutor:
                     f"Original violation: {violation!s}"
                 ) from record_failure
 
-    @staticmethod
     def _run_sink_boundary_checks(
+        self,
         *,
         sink: SinkProtocol,
         rows: list[dict[str, object]],
@@ -584,8 +602,20 @@ class SinkExecutor:
         # Batch joins can normalize disagreeing spellings. Bind each member's
         # own contract, including only the diverted members for a failsink.
         if run_mode is RunMode.LIVE and sink.needs_resume_field_resolution:
-            for token in tokens:
-                sink.bind_original_header_contract(token.row_data.contract)
+            try:
+                descriptions = (with_rendered_headers(token.row_data.contract, row) for token, row in zip(tokens, rows, strict=True))
+                candidate = next(descriptions)
+                for description in descriptions:
+                    candidate = merge_original_header_contracts(candidate, description)
+            except ValueError as conflict:
+                raise PluginContractViolation(str(conflict)) from conflict
+            durable = self._data_flow.update_node_output_contract(
+                node_id,
+                candidate,
+                member_token=self._require_coordination_token().membership,
+                rendered_headers=sink.declared_display_headers(),
+            )
+            sink.bind_original_header_contract(durable)
 
     def _merge_batch_contract(self, tokens: list[TokenInfo]) -> SchemaContract:
         """Describe the sink-bound tokens' row contracts with one batch contract.
@@ -928,6 +958,9 @@ class SinkExecutor:
             effect_adapter = VirtualReplaySinkEffect(factory=self._factory, source_run_id=ctx.replay_from, sink_node_id=sink_node_id)
         http_factory = self._http_factory_for_sink(sink_name, sink, ctx)
         result = SinkEffectCoordinator(
+            bind_original_headers=sink.bind_original_header_contract
+            if ctx.run_mode is RunMode.LIVE and sink.needs_resume_field_resolution
+            else None,
             factory=self._factory,
             worker_id=self._worker_id,
             coordination_token=self._require_coordination_token(),
@@ -1303,6 +1336,9 @@ class SinkExecutor:
             )
         http_factory = self._http_factory_for_sink(failsink_name, failsink, ctx)
         result = SinkEffectCoordinator(
+            bind_original_headers=failsink.bind_original_header_contract
+            if ctx.run_mode is RunMode.LIVE and failsink.needs_resume_field_resolution
+            else None,
             factory=self._factory,
             worker_id=self._worker_id,
             coordination_token=self._require_coordination_token(),

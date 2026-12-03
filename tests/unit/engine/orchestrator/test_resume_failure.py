@@ -243,7 +243,8 @@ def _admit_resume_point(orch: Orchestrator, resume_point: ResumePoint) -> Any:
         pytest.param("heartbeat-constructor", RuntimeError("heartbeat construction failed"), id="heartbeat-constructor"),
     ],
 )
-def test_post_acquisition_resume_failure_finalizes_and_releases(failure_stage: str, error: BaseException) -> None:
+@pytest.mark.parametrize("summary_fails", [False, True])
+def test_post_acquisition_resume_failure_finalizes_and_releases(failure_stage: str, error: BaseException, summary_fails: bool) -> None:
     """A failed restore must relinquish the real seat immediately, before expiry."""
     from sqlalchemy import select
 
@@ -283,6 +284,7 @@ def test_post_acquisition_resume_failure_finalizes_and_releases(failure_stage: s
             side_effect=error if failure_stage == "batches" else None,
         ),
         patch("elspeth.engine.orchestrator.resume.RunHeartbeatThread") as heartbeat,
+        patch.object(orch._ceremony, "emit_run_summary", side_effect=RuntimeError("summary failed") if summary_fails else None),
         patch.object(orch._ceremony, "safe_flush_telemetry") as flush,
     ):
         if failure_stage == "heartbeat":

@@ -1640,7 +1640,7 @@ class TestExecuteTransformWithRetry:
         _persist_token_for_scheduler(factory, token)
 
         with (
-            patch("elspeth.engine.processor.scrub_text_for_audit", side_effect=RuntimeError("shutdown audit preparation failed")),
+            patch("elspeth.engine.processor.render_exception_for_audit", side_effect=RuntimeError("shutdown audit preparation failed")),
             pytest.raises(RuntimeError, match="shutdown audit preparation failed"),
         ):
             processor._record_pre_attempt_shutdown_state(

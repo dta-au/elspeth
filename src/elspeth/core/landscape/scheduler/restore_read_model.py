@@ -42,9 +42,11 @@ from elspeth.contracts import (
     TokenOutcome,
 )
 from elspeth.contracts.audit import TokenRef
-from elspeth.contracts.enums import BatchStatus, FrameKind, OutputMode, TerminalOutcome, TerminalPath
+from elspeth.contracts.coalesce_enums import MergeStrategy
+from elspeth.contracts.enums import BatchStatus, FrameKind, GroupSettlementReason, OutputMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.identity import LineageFrame
+from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.contracts.identity import LineageFrame, path_branch_name
 from elspeth.contracts.scheduler import CollectorGroupAwaitingVerdict, TokenWorkItem
 from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape._database_ops import DatabaseOps
@@ -74,6 +76,47 @@ from elspeth.core.landscape.schema import (
 )
 
 _TOKEN_ID_CHUNK_SIZE = 500
+
+
+def _recorded_coalesce_group_verdict(error_json: str) -> tuple[str, tuple[str, ...]] | None:
+    """Distinguish a failed group from a cleanup or late-member hold in the journal."""
+    error = canonical_json_loads(error_json)
+    if type(error) is not dict:
+        raise ValueError("expected an error object")
+    if "type" in error:
+        if (
+            error.keys() != {"exception", "type", "phase"}
+            or error["phase"] != "coalesce_merge_cleanup"
+            or not all(type(error[key]) is str and error[key] for key in ("exception", "type"))
+        ):
+            raise ValueError("invalid merge cleanup evidence")
+        return None
+
+    required = {"failure_reason", "expected_branches", "branches_arrived", "merge_policy", "member_disposition"}
+    if not required <= error.keys() <= required | {"timeout_ms", "select_branch"}:
+        raise ValueError("invalid coalesce failure fields")
+    reason = error["failure_reason"]
+    expected = error["expected_branches"]
+    arrived = error["branches_arrived"]
+    if type(reason) is not str or not reason or type(expected) is not list or not expected or type(arrived) is not list:
+        raise ValueError("invalid cause or branch roster")
+    if any(type(branch) is not str or not branch for branch in (*expected, *arrived)):
+        raise ValueError("invalid branch name")
+    if len(set(expected)) != len(expected) or len(set(arrived)) != len(arrived) or not set(arrived) <= set(expected):
+        raise ValueError("invalid branch roster")
+    strategy = MergeStrategy(error["merge_policy"])
+    disposition = error["member_disposition"]
+    if reason in (GroupSettlementReason.LATE_ARRIVAL_AFTER_MERGE, GroupSettlementReason.SCOPE_GROUP_FAILED):
+        if arrived or disposition != reason or error.keys() != required:
+            raise ValueError("invalid late member evidence")
+        return None
+    if not arrived or disposition != GroupSettlementReason.SCOPE_GROUP_FAILED:
+        raise ValueError("invalid failed group evidence")
+    if "timeout_ms" in error and (type(error["timeout_ms"]) is not int or error["timeout_ms"] < 0):
+        raise ValueError("invalid coalesce timeout")
+    if "select_branch" in error and (strategy != MergeStrategy.SELECT or error["select_branch"] not in expected):
+        raise ValueError("invalid coalesce select branch")
+    return reason, tuple(arrived)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1049,6 +1092,46 @@ class BarrierRestoreReadModel:
             ]
         )
         return frozenset(row.token_id for rows in chunk_rows for row in rows)
+
+    def get_recorded_coalesce_failure(
+        self, run_id: str, node_id: str, items: Sequence[TokenWorkItem]
+    ) -> tuple[str, tuple[TokenWorkItem, ...]] | None:
+        """Recover the original group verdict from the atomically failed, still-blocked holds."""
+        by_token = {item.token_id: item for item in items}
+        states = node_states_table.c
+        rows = self._ops.execute_fetchall_many(
+            [
+                select(states.token_id, states.error_json).where(
+                    states.run_id == run_id,
+                    states.node_id == node_id,
+                    states.status == NodeStateStatus.FAILED.value,
+                    states.token_id.in_(chunk),
+                )
+                for chunk in bind_budget_chunks(tuple(by_token))
+            ]
+        )
+        members: dict[str, TokenWorkItem] = {}
+        expected: tuple[str, ...] = ()
+        cause: str | None = None
+        for chunk_rows in rows:
+            for row in chunk_rows:
+                try:
+                    verdict = _recorded_coalesce_group_verdict(row.error_json)
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise AuditIntegrityError(f"Malformed failed coalesce hold for token {row.token_id!r}") from exc
+                if verdict is None:
+                    continue
+                reason, branches = verdict
+                branch = path_branch_name(by_token[row.token_id].lineage_path)
+                if branch is None or branch in members or (cause is not None and verdict != (cause, expected)):
+                    raise AuditIntegrityError(f"Failed coalesce holds at {node_id!r} disagree on their roster or cause")
+                cause, expected = reason, branches
+                members[branch] = by_token[row.token_id]
+        if cause is None:
+            return None
+        if len(expected) != len(members) or set(expected) != set(members):
+            raise AuditIntegrityError(f"Failed coalesce holds at {node_id!r} do not cover their recorded branch roster")
+        return cause, tuple(members[branch] for branch in expected)
 
     def get_committed_coalesce_residual(
         self,

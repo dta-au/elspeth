@@ -38,8 +38,8 @@ if TYPE_CHECKING:
 _QUARANTINE_CONTRACT = SchemaContract(mode="OBSERVED", fields=(), locked=False)
 
 
-def quarantine_pipeline_row(row: object) -> PipelineRow:
-    """The audit row of a quarantined source row: the rejected data under an empty OBSERVED contract.
+def quarantine_pipeline_row(row: object, header_contract: SchemaContract | None = None) -> PipelineRow:
+    """The rejected data with the original spellings of any keys normalized by its source.
 
     A quarantined row failed source validation, so it carries no contract and
     may not even be a mapping. A mapping is normalised to a plain ``dict``
@@ -54,7 +54,7 @@ def quarantine_pipeline_row(row: object) -> PipelineRow:
         row_data = dict(row) if type(row) is not dict else row
     else:
         row_data = {"_raw": row}
-    return PipelineRow(row_data, _QUARANTINE_CONTRACT)
+    return PipelineRow(row_data, header_contract if header_contract is not None else _QUARANTINE_CONTRACT)
 
 
 def ingest_source_quarantine(
@@ -68,6 +68,7 @@ def ingest_source_quarantine(
     source_row_index: int,
     ingest_sequence: int,
     row: object,
+    header_contract: SchemaContract | None = None,
     validation_error_id: str | None,
     quarantine_sink: str,
     quarantine_error: str,
@@ -85,7 +86,7 @@ def ingest_source_quarantine(
     QUARANTINED_AT_SOURCE)`` result, carrying the audited hash for the shared
     accumulator; the outcome itself is recorded after sink durability.
     """
-    pipeline_row = quarantine_pipeline_row(row)
+    pipeline_row = quarantine_pipeline_row(row, header_contract)
     token = TokenInfo(row_id=generate_id(), token_id=generate_id(), row_data=pipeline_row)
     error_hash = compute_error_hash(quarantine_error)
     source_state_id = generate_id()
@@ -103,6 +104,7 @@ def ingest_source_quarantine(
             source_node_id=str(source_node_id),
             row_index=row_index,
             data=pipeline_row.to_dict(),
+            source_contract_json=checkpoint_dumps(header_contract.to_checkpoint_format()) if header_contract is not None else None,
             source_row_index=source_row_index,
             ingest_sequence=ingest_sequence,
             row_id=token.row_id,

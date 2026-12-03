@@ -304,7 +304,7 @@ class DataverseSource(BaseSource):
     _normalizes_external_names = True
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:b121d0bc15ac2db4"
+    source_file_hash: str | None = "sha256:9160817e07449049"
     determinism = Determinism.EXTERNAL_CALL  # Live REST API, not static file read
     config_model = DataverseSourceConfig
 
@@ -1054,6 +1054,7 @@ class DataverseSource(BaseSource):
                         if self._on_validation_failure != "discard":
                             yield SourceRow.quarantined(
                                 row=normalized_row,
+                                header_contract=prospective_resolution.quarantine_headers(normalized_row),
                                 error=error_text,
                                 destination=self._on_validation_failure,
                                 source_row_index=current_source_row_index,
@@ -1082,6 +1083,7 @@ class DataverseSource(BaseSource):
                         if self._on_validation_failure != "discard":
                             yield SourceRow.quarantined(
                                 row=validated_row,
+                                header_contract=prospective_resolution.quarantine_headers(validated_row),
                                 error=str(e),
                                 destination=self._on_validation_failure,
                                 source_row_index=current_source_row_index,

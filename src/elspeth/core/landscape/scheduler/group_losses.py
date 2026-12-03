@@ -260,7 +260,11 @@ class GroupLossRepository:
                 frame.group_id == loss.group_id,
                 frame.member_key != loss.member_key,
                 or_(
-                    and_(work.node_id == node_id, work.status.in_((TokenWorkStatus.READY, TokenWorkStatus.LEASED))),
+                    and_(
+                        or_(work.node_id == node_id, work.coalesce_node_id == node_id),
+                        work.status.in_((TokenWorkStatus.READY, TokenWorkStatus.LEASED)),
+                        work.pending_sink_name.is_(None),
+                    ),
                     and_(
                         work.barrier_key == loss.closer_name, work.status == TokenWorkStatus.BLOCKED, work.barrier_adopted_epoch.is_(None)
                     ),

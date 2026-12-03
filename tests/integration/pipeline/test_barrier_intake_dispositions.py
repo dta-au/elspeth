@@ -86,7 +86,7 @@ COALESCE_NODE = NodeID("coalesce::merge")
 MERGE = CoalesceName("merge")
 
 
-def _usurp_seat(db: LandscapeDB) -> None:
+def _usurp_seat(db: LandscapeDB, worker_id: str = USURPER) -> None:
     """Expire the incumbent, then mint the takeover through the real authority API."""
     with begin_write(db.engine) as conn:
         expired = read_landscape_transaction_time(conn) - timedelta(seconds=1)
@@ -97,7 +97,9 @@ def _usurp_seat(db: LandscapeDB) -> None:
                 leader_heartbeat_expires_at=expired,
             )
         )
-    RunCoordinationRepository(db.engine).acquire_run_leadership(run_id=RUN_ID, worker_id=USURPER, window_seconds=300, entry_point="resume")
+    RunCoordinationRepository(db.engine).acquire_run_leadership(
+        run_id=RUN_ID, worker_id=worker_id, window_seconds=300, entry_point="resume"
+    )
 
 
 def _real_coalesce_executor(factory: Any, clock: MockClock, *, policy: str, branches: tuple[str, ...] = ("a", "b")) -> CoalesceExecutor:
@@ -964,7 +966,10 @@ class TestBranchLossReplay:
         assert loss_row["adopted_epoch"] == 1
         _assert_quiescent_and_finalize_ready(processor)
 
-    def test_loss_survives_takeover_and_group_reaches_same_disposition(self) -> None:
+    @pytest.mark.parametrize("disposition_fault", ["uninterrupted", "retry", "takeover", "first-hold", "first-terminal"])
+    def test_loss_survives_takeover_and_group_reaches_same_disposition(
+        self, monkeypatch: pytest.MonkeyPatch, disposition_fault: str
+    ) -> None:
         """§E.5 takeover survival over the REAL executor: the dead leader
         recorded the loss (rode its disposition txn) but never replayed it.
         The new leader re-derives ``lost_branches`` from the LEDGER (the
@@ -974,19 +979,21 @@ class TestBranchLossReplay:
         as the no-crash run: branch a FAILURE/UNROUTED, journal quiescent."""
         clock = MockClock(start=_T0)
         db, factory = _make_factory()
-        executor_a = _real_coalesce_executor(factory, clock, policy="require_all")
+        branches = ("a", "c", "b")
+        executor_a = _real_coalesce_executor(factory, clock, policy="require_all", branches=branches)
         processor_a = _coalesce_processor(factory, executor_a, clock)
 
-        # Leader A: branch a held + adopted; b's loss recorded; A dies
+        # Leader A: branches a and c held + adopted; b's loss recorded; A dies
         # BEFORE the replay (adopted_epoch stays NULL).
         held_results = _arrive_via_intake(factory, processor_a, _branch_token("a"))
         assert held_results == []
+        assert _arrive_via_intake(factory, processor_a, _branch_token("c"), ingest_sequence=1) == []
         _record_foreign_loss(db, clock, factory, branch="b", token_id="tok-branch-b", reason="quarantined:boom")
         (loss_row,) = _loss_rows(db)
         assert loss_row["adopted_epoch"] is None
 
         _usurp_seat(db)
-        executor_b = _real_coalesce_executor(factory, clock, policy="require_all")
+        executor_b = _real_coalesce_executor(factory, clock, policy="require_all", branches=branches)
         processor_b = _coalesce_processor(
             factory,
             executor_b,
@@ -1001,7 +1008,7 @@ class TestBranchLossReplay:
         # Restore seeded lost_branches from the durable ledger.
         pending = executor_b._pending[("merge", "fg-row-1")]
         assert dict(pending.lost_branches) == {"b": "quarantined:boom"}
-        assert set(pending.branches) == {"a"}
+        assert set(pending.branches) == {"a", "c"}
 
         # Resolve the restored loss during intake, before EOF could classify
         # the group as incomplete and replace the loss-specific verdict.
@@ -1012,11 +1019,60 @@ class TestBranchLossReplay:
             coordination_token=processor_b._require_coordination_token(),
             member_token=processor_b._require_member_token(),
         )
-        (failed,) = processor_b.run_barrier_intake(ctx)
-        assert failed.error is not None
-        assert failed.error.message == "branch_lost:b"
+        if disposition_fault != "uninterrupted":
+
+            def interrupt(*args: Any, **kwargs: Any) -> None:
+                raise RuntimeError("fault during group disposition")
+
+            with monkeypatch.context() as patch:
+                if disposition_fault in ("first-hold", "first-terminal"):
+                    owner, method = (
+                        (factory.execution.node_states, "complete_node_state_on")
+                        if disposition_fault == "first-hold"
+                        else (factory.data_flow, "record_token_outcome_leader")
+                    )
+                    original = owner.complete_node_state_on if disposition_fault == "first-hold" else owner.record_token_outcome_leader
+
+                    def interrupt_after_write(*args: Any, **kwargs: Any) -> None:
+                        original(*args, **kwargs)
+                        interrupt()
+
+                    patch.setattr(owner, method, interrupt_after_write)
+                else:
+                    patch.setattr(processor_b._barrier_intake, "_settle_failed_coalesce_group", interrupt)
+                with pytest.raises(RuntimeError, match="fault during group disposition"):
+                    processor_b.run_barrier_intake(ctx)
+            assert _work_item_row(db, "tok-branch-a")["status"] == TokenWorkStatus.BLOCKED.value
+            with db.connection() as conn:
+                states = (
+                    conn.execute(select(node_states_table.c.status).where(node_states_table.c.node_id == COALESCE_NODE)).scalars().all()
+                )
+                terminals = (
+                    conn.execute(select(token_outcomes_table.c.token_id).where(token_outcomes_table.c.completed == 1)).scalars().all()
+                )
+            assert states == (["open", "open"] if disposition_fault == "first-hold" else ["failed", "failed"])
+            assert len(terminals) == (1 if disposition_fault == "first-terminal" else 0)
+            if disposition_fault != "retry":
+                _usurp_seat(db, "worker-next")
+                executor_b = _real_coalesce_executor(factory, clock, policy="require_all", branches=branches)
+                processor_b = _coalesce_processor(
+                    factory,
+                    executor_b,
+                    clock,
+                    barrier_restore=BarrierJournalRestoreContext(
+                        resume_checkpoint_id="ckpt-after-verdict", barrier_scalars=None, batch_id_remap={}
+                    ),
+                )
+                ctx = make_context(
+                    landscape=factory.plugin_audit_writer(),
+                    coordination_token=processor_b._require_coordination_token(),
+                    member_token=processor_b._require_member_token(),
+                )
+        failures = processor_b.run_barrier_intake(ctx)
+        assert [f.token.token_id for f in failures] == ["tok-branch-a", "tok-branch-c"]
+        assert all(f.error is not None and f.error.message == "branch_lost:b" for f in failures)
         counters = ExecutionCounters()
-        accumulate_row_outcomes([failed], counters, {})
+        accumulate_row_outcomes(failures, counters, {})
         run_end_of_input_barrier_flush(
             config=config,
             processor=processor_b,
@@ -1028,19 +1084,15 @@ class TestBranchLossReplay:
         )
 
         # Same disposition as the no-crash run: held branch a FAILED out.
-        assert _work_item_row(db, "tok-branch-a")["status"] == TokenWorkStatus.TERMINAL.value
+        assert all(_work_item_row(db, f"tok-branch-{b}")["status"] == TokenWorkStatus.TERMINAL.value for b in ("a", "c"))
         with db.connection() as conn:
-            outcome_row = (
-                conn.execute(
-                    select(token_outcomes_table)
-                    .where(token_outcomes_table.c.token_id == "tok-branch-a")
-                    .where(token_outcomes_table.c.completed == 1)
-                )
-                .mappings()
-                .one()
-            )
-        assert outcome_row["outcome"] == "failure"
+            outcomes = conn.execute(
+                select(token_outcomes_table.c.token_id, token_outcomes_table.c.outcome, token_outcomes_table.c.path)
+                .where(token_outcomes_table.c.completed == 1)
+                .order_by(token_outcomes_table.c.token_id)
+            ).all()
+        assert outcomes == [("tok-branch-a", "failure", "unrouted"), ("tok-branch-c", "failure", "unrouted")]
         (loss_after,) = _loss_rows(db)
-        assert loss_after["adopted_epoch"] == 2, "the takeover leader stamped the replay cursor under ITS epoch"
+        assert loss_after["adopted_epoch"] == processor_b._require_coordination_token().leader_epoch
         assert counters.rows_coalesce_failed == 1
         _assert_quiescent_and_finalize_ready(processor_b)

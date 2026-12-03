@@ -52,7 +52,7 @@ from sqlalchemy import delete, insert, select
 
 from elspeth.contracts import RowResult, TokenInfo
 from elspeth.contracts.audit import TokenRef
-from elspeth.contracts.enums import FrameKind, TerminalOutcome, TerminalPath
+from elspeth.contracts.enums import FrameKind, NodeType, RoutingMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import (
     AuditIntegrityError,
     OrchestrationInvariantError,
@@ -80,6 +80,7 @@ from elspeth.core.landscape.schema import (
 )
 from elspeth.engine.clock import MockClock
 from elspeth.engine.processor import SCHEDULER_MAINTENANCE_INTERVAL, DAGTraversalContext, RowProcessor
+from elspeth.engine.retry import RetryManager
 from elspeth.engine.scheduler_drain import ProcessorMode
 from elspeth.engine.spans import SpanFactory
 from elspeth.engine.work_items import WorkItem
@@ -94,6 +95,7 @@ from tests.fixtures.landscape import (
     member_token_for,
     register_test_node,
 )
+from tests.fixtures.plugins import PassTransform
 from tests.helpers.tree_gate import iter_gate_sources
 
 NODE_ID = "normalize"
@@ -246,6 +248,8 @@ def _build(
     mode: ProcessorMode = ProcessorMode.LEADER,
     span_factory: SpanFactory | None = None,
     setup: RecorderSetup | None = None,
+    transform: PassTransform | None = None,
+    retry_manager: RetryManager | None = None,
 ) -> tuple[RowProcessor, _RecordingScheduler, RecorderSetup, MockClock]:
     """Real RowProcessor over a real scheduler DB behind the recording wrapper."""
     if setup is None:
@@ -257,6 +261,14 @@ def _build(
         register_test_node(setup.data_flow, setup.run_id, NODE_ID)
     if mode is ProcessorMode.FOLLOWER and lease_owner is not None:
         _register_worker(setup, lease_owner)
+    edge_map = {}
+    if transform is not None and transform.on_error is not None and transform.on_error != "discard":
+        destination = transform.on_error
+        register_test_node(setup.data_flow, setup.run_id, destination, node_type=NodeType.SINK)
+        edge = setup.data_flow.register_edge(
+            NODE_ID, destination, "__error_0__", RoutingMode.DIVERT, coordination_token=setup.coordination_token
+        )
+        edge_map[(NodeID(NODE_ID), edge.label)] = edge.edge_id
     clock = MockClock(start=1_750_000_000.0)
     spy = _RecordingScheduler(setup.factory.scheduler)
     processor = RowProcessor(
@@ -270,11 +282,13 @@ def _build(
             # A real step for NODE_ID so resolve_sink_step() (used by the
             # pending-sink reconstruction) resolves to max(steps) + 1.
             node_step_map={NodeID(setup.source_node_id): 0, NodeID(NODE_ID): 1},
-            node_to_plugin={},
-            node_to_next={},
+            node_to_plugin={NodeID(NODE_ID): transform} if transform is not None else {},
+            node_to_next={NodeID(NODE_ID): None} if transform is not None else {},
             coalesce_node_map={},
         ),
         scheduler=cast(TokenSchedulerRepository, spy),
+        edge_map=edge_map,
+        retry_manager=retry_manager,
         scheduler_lease_owner=lease_owner,
         scheduler_heartbeat_seconds=heartbeat_seconds,
         coordination_token=(

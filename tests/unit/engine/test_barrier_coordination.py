@@ -327,6 +327,7 @@ def _make_coordinator(
         failure_reason: str,
         child_items: list[WorkItem],
         losses_ride_claim: bool,
+        resume_recorded_terminals: bool = False,
     ) -> list[RowResult]:
         if settle_failed_coalesce_group_calls is not None:
             settle_failed_coalesce_group_calls.append(

@@ -2364,6 +2364,7 @@ class BaseSink(ABC, SinkEffectContract):
     _headers_mode: HeaderMode
     _headers_custom_mapping: dict[str, str] | None = None
     _resolved_display_headers: dict[str, str] | None
+    declared_header_fields: frozenset[str] = frozenset()
     _display_headers_resolved: bool
     _needs_resume_field_resolution: bool
 
@@ -2453,6 +2454,12 @@ class BaseSink(ABC, SinkEffectContract):
             SchemaContract if set, None otherwise
         """
         return self._output_contract
+
+    def declared_display_headers(self) -> dict[str, str]:
+        """Return the fallback spelling for columns this sink renders even on sparse rows."""
+        from elspeth.plugins.infrastructure.display_headers import display_name_for
+
+        return {name: display_name_for(self._resolved_display_headers, name) for name in self.declared_header_fields}
 
     def set_output_contract(self, contract: SchemaContract) -> None:
         """Set or update the output contract.

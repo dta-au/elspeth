@@ -29,6 +29,7 @@ from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads, stable_hash
 from elspeth.contracts.results import ArtifactDescriptor
+from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.contracts.sink_effect_http import (
     SinkEffectHTTPBindContext,
     SinkEffectHTTPEnvironment,
@@ -339,6 +340,7 @@ class SinkEffectCoordinator:
         make_shutdown_error: Callable[[], BaseException] | None = None,
         http_post_factory: SinkEffectHTTPPostFactory | None = None,
         http_environment: SinkEffectHTTPEnvironment | None = None,
+        bind_original_headers: Callable[[SchemaContract], None] | None = None,
     ) -> None:
         if not isinstance(factory, RecorderFactory):
             raise TypeError("factory must be RecorderFactory")
@@ -378,6 +380,7 @@ class SinkEffectCoordinator:
             raise TypeError("http_environment must be exact SinkEffectHTTPEnvironment")
         self._http_post_factory = http_post_factory
         self._http_environment = http_environment
+        self._bind_original_headers = bind_original_headers
 
     def execute(
         self,
@@ -693,6 +696,13 @@ class SinkEffectCoordinator:
         coordination_token: CoordinationToken,
     ) -> SinkEffectFinalizationResult:
         self._require_predecessor(effect)
+        if effect.predecessor_effect_id is not None and self._bind_original_headers is not None:
+            # A different worker may have reserved and finalized a predecessor
+            # after we bound our own batch's names but before our reservation.
+            _, contract = self._factory.data_flow.get_node_contracts(effect.run_id, effect.sink_node_id)
+            if contract is None:
+                raise LandscapeRecordError("original-header sink effect is missing its output contract")
+            self._bind_original_headers(contract)
         ctx = self._context(effect)
         plan = self._prepare(effect, request, sink, ctx, coordination_token=coordination_token)
         effect = self._require_effect(effect.effect_id)
@@ -1341,6 +1351,7 @@ class SinkEffectCoordinator:
                     primary = self._effects.get_effect(durable.primary_effect_id)
                     if (
                         primary is None
+                        or primary.effect_id != durable.primary_effect_id
                         or primary.run_id != effect.run_id
                         or primary.role is not SinkEffectRole.PRIMARY
                         or primary.state is not SinkEffectState.FINALIZED

@@ -152,6 +152,7 @@ class TestQuarantineHappyPath:
             "ingest_sequence": 7,
             # Tier-3 sanitisation happened before the durable write.
             "row": {"amount": None},
+            "header_contract": None,
             "validation_error_id": "verr-1",
             "quarantine_sink": "quarantine",
             "quarantine_error": "bad value",

@@ -407,7 +407,7 @@ class AzureBlobSource(BaseSource):
     name = "azure_blob"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:c5397464adb029ea"
+    source_file_hash: str | None = "sha256:daa2862abd6e672f"
     config_model = AzureBlobSourceConfig
 
     usage_when_to_use: str = (
@@ -1292,6 +1292,9 @@ class AzureBlobSource(BaseSource):
                 yield SourceRow.quarantined(
                     row=row_to_validate,
                     error=error_text,
+                    header_contract=prospective_resolution.quarantine_headers(row_to_validate)
+                    if prospective_resolution is not None
+                    else None,
                     destination=self._on_validation_failure,
                     source_row_index=source_row_index,
                 )
@@ -1322,6 +1325,9 @@ class AzureBlobSource(BaseSource):
             if self._on_validation_failure != "discard":
                 yield SourceRow.quarantined(
                     row=validated_row,
+                    header_contract=prospective_resolution.quarantine_headers(validated_row)
+                    if prospective_resolution is not None
+                    else None,
                     error=str(e),
                     destination=self._on_validation_failure,
                     source_row_index=source_row_index,
@@ -1338,6 +1344,9 @@ class AzureBlobSource(BaseSource):
                 yield SourceRow.quarantined(
                     row=row_to_validate,
                     error=str(e),
+                    header_contract=prospective_resolution.quarantine_headers(row_to_validate)
+                    if prospective_resolution is not None
+                    else None,
                     destination=self._on_validation_failure,
                     source_row_index=source_row_index,
                 )

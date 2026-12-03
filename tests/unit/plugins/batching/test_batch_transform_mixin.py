@@ -36,6 +36,7 @@ from elspeth.contracts.identity import TokenInfo
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.engine.batch_adapter import SharedBatchAdapter
 from elspeth.engine.executors import TransformExecutor
 from elspeth.engine.retry import RetryManager
@@ -578,9 +579,10 @@ class TestBatchTransformMixinEviction:
             (RuntimeError("ordinary"), FrameworkBugError),
             (AuditIntegrityError("integrity"), AuditIntegrityError),
             (RunWorkerEvictedError(run_id="run", worker_id="worker"), FrameworkBugError),
+            (LeaseDeadlineExpiredError("renewal reserve exhausted"), FrameworkBugError),
             (SinkTransactionalInvariantError("sink integrity"), SinkTransactionalInvariantError),
         ],
-        ids=["ordinary", "audit_integrity", "worker_evicted", "tier1_contract"],
+        ids=["ordinary", "audit_integrity", "worker_evicted", "deadline", "tier1_contract"],
     )
     def test_evicted_late_failure_controls_end_run(self, failure: Exception, expected: type[Exception]) -> None:
         transform = SimpleBatchTransform()

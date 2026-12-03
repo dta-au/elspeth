@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from elspeth.contracts.events import TelemetryEvent
     from elspeth.core.events import EventBusProtocol
     from elspeth.engine.orchestrator.ports import TelemetryManagerProtocol
+    from elspeth.engine.orchestrator.run_finalization import RunFinalization
 
 
 def _failed_result_from_audit(factory: RecorderFactory, run_id: str) -> RunResult | None:
@@ -235,6 +236,7 @@ class RunCeremony:
         shutdown_exc: GracefulShutdownError,
         start_time: float,
         *,
+        finalization: RunFinalization,
         coordination_token: CoordinationToken,
     ) -> None:
         """Emit telemetry and EventBus events for a gracefully interrupted run.
@@ -254,7 +256,7 @@ class RunCeremony:
         """
 
         total_duration = time.perf_counter() - start_time
-        factory.run_lifecycle.finalize_run(RunStatus.INTERRUPTED, coordination_token=coordination_token)
+        finalization.finalize(factory, RunStatus.INTERRUPTED, coordination_token=coordination_token)
         summary_status, exit_code = cli_completion_for(RunStatus.INTERRUPTED)
         collector_groups_failed = factory.run_status_projection.count_failed_collector_groups(run_id)
 
@@ -286,6 +288,7 @@ class RunCeremony:
         start_time: float,
         result: RunResult | None = None,
         *,
+        finalization: RunFinalization,
         coordination_token: CoordinationToken,
     ) -> None:
         """Emit telemetry and EventBus events for a failed run.
@@ -305,7 +308,7 @@ class RunCeremony:
         """
 
         total_duration = time.perf_counter() - start_time
-        factory.run_lifecycle.finalize_run(RunStatus.FAILED, coordination_token=coordination_token)
+        finalization.finalize(factory, RunStatus.FAILED, coordination_token=coordination_token)
         self.emit_failed_summary(run_id, factory, total_duration, result)
 
     def emit_failed_summary(self, run_id: str, factory: RecorderFactory, total_duration: float, result: RunResult | None = None) -> None:

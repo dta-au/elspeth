@@ -13,7 +13,7 @@ from elspeth.contracts.audit_evidence import AuditEvidenceBase
 from elspeth.contracts.declaration_contracts import DeclarationContractViolation
 from elspeth.contracts.field_spelling import HEADER_SPELLING_RULE, HeaderSpelling, describe_header_spellings
 from elspeth.contracts.freeze import deep_freeze, freeze_fields
-from elspeth.contracts.secret_scrub import scrub_payload_for_audit, scrub_text_for_audit
+from elspeth.contracts.secret_scrub import render_exception_for_audit, scrub_payload_for_audit, scrub_text_for_audit
 
 # Re-export FrameworkBugError which lives in tier_registry to break the import
 # cycle between the registry primitive and the public exception module. Apply
@@ -941,7 +941,7 @@ class MaxRetriesExceeded(Exception):
     def __init__(self, attempts: int, last_error: BaseException) -> None:
         self.attempts = attempts
         self.last_error = last_error
-        super().__init__(f"Max retries ({attempts}) exceeded: {last_error}")
+        super().__init__(f"Max retries ({attempts}) exceeded: {render_exception_for_audit(last_error)}")
 
 
 # TIER-2: Control-flow signal for interrupted runs (SIGINT/SIGTERM) — not a system corruption or framework bug.
@@ -1896,7 +1896,7 @@ class PluginContractViolation(AuditEvidenceBase, RuntimeError):
         surface structured fields. Return value must be JSON-serializable —
         the Landscape records it through canonical JSON serialization.
         """
-        return {"exception_type": type(self).__name__, "message": scrub_text_for_audit(str(self))}
+        return {"exception_type": type(self).__name__, "message": render_exception_for_audit(self)}
 
     def to_transform_error_reason(self) -> TransformErrorReason:
         """The reason a routed violation carries to ``on_error``.
@@ -1904,7 +1904,7 @@ class PluginContractViolation(AuditEvidenceBase, RuntimeError):
         Secret-scrubbed; value discipline is the raise site's (the engine's own
         schema checks render ``contracts.safe_validation_errors``).
         """
-        return {"reason": "contract_violation", "error": scrub_text_for_audit(str(self))}
+        return {"reason": "contract_violation", "error": render_exception_for_audit(self)}
 
 
 # TIER-2: Pipeline configuration fault seen on the arriving row — a declaration spelled by the header of a field the row carries; routed via on_error like the field-collision preflight, never audit corruption.
@@ -1945,7 +1945,7 @@ class HeaderSpelledDeclarationViolation(PluginContractViolation):
             "reason": "target_is_header_spelling"
             if any(spelling.kind == "create" for spelling in self.spellings)
             else "declared_field_is_header_spelling",
-            "error": scrub_text_for_audit(str(self)),
+            "error": render_exception_for_audit(self),
             "fields": [spelling.literal for spelling in self.spellings],
             "canonical_fields": [spelling.canonical for spelling in self.spellings],
         }
@@ -2008,7 +2008,7 @@ class DeclaredInputFieldAbsentViolation(PluginContractViolation):
         """The routed reason: ``missing_field`` with the config field names only."""
         return {
             "reason": "missing_field",
-            "error": scrub_text_for_audit(str(self)),
+            "error": render_exception_for_audit(self),
             "fields": list(self.fields),
         }
 
@@ -2110,7 +2110,7 @@ class ZeroEmissionSuccessContractViolation(PluginContractViolation):
     def to_audit_dict(self) -> dict[str, Any]:
         return {
             "exception_type": "ZeroEmissionSuccessContractViolation",
-            "message": scrub_text_for_audit(str(self)),
+            "message": render_exception_for_audit(self),
             "transform": self.transform,
             "transform_node_id": self.transform_node_id,
             "run_id": self.run_id,
@@ -2193,7 +2193,7 @@ class DeclaredOutputTypeViolation(PluginContractViolation):
     def to_audit_dict(self) -> dict[str, Any]:
         return {
             "exception_type": "DeclaredOutputTypeViolation",
-            "message": scrub_text_for_audit(str(self)),
+            "message": render_exception_for_audit(self),
             "transform": self.transform,
             "field": self.field,
             "expected_type": self.expected_type,
@@ -2207,7 +2207,7 @@ class DeclaredOutputTypeViolation(PluginContractViolation):
         """The routed reason: the field, both type names, the index and the two bits — never the value."""
         return {
             "reason": "contract_violation",
-            "error": scrub_text_for_audit(str(self)),
+            "error": render_exception_for_audit(self),
             "field": self.field,
             "expected": self.expected_type,
             "actual": self.actual_type,

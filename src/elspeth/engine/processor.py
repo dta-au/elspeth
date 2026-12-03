@@ -155,7 +155,7 @@ from elspeth.contracts.scheduler import (
     TokenWorkItem,
     TokenWorkStatus,
 )
-from elspeth.contracts.secret_scrub import scrub_text_for_audit
+from elspeth.contracts.secret_scrub import render_exception_for_audit
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.checkpoint.serialization import checkpoint_dumps, checkpoint_loads
 from elspeth.core.config import AggregationSettings, GateSettings
@@ -2259,7 +2259,7 @@ class RowProcessor:
                 f"Transform '{transform.name}' has on_error=None — this should be impossible since TransformSettings requires on_error"
             )
 
-        error_details: TransformErrorReason = {"reason": reason, "error": scrub_text_for_audit(str(exc))}
+        error_details: TransformErrorReason = {"reason": reason, "error": render_exception_for_audit(exc)}
         if attempts is not None:
             error_details["attempts"] = attempts
         # Shared error-audit routine (elspeth-aeb0a8f756): identical
@@ -2371,7 +2371,7 @@ class RowProcessor:
                 NodeStateStatus.FAILED,
                 duration_ms=0.0,
                 error=ExecutionError(
-                    exception=scrub_text_for_audit(str(exc)),
+                    exception=render_exception_for_audit(exc),
                     exception_type=type(exc).__name__,
                     phase="retry_pre_attempt_shutdown",
                 ),
@@ -2769,6 +2769,7 @@ class RowProcessor:
         source_row_index: int,
         ingest_sequence: int,
         row: object,
+        header_contract: SchemaContract | None = None,
         validation_error_id: str | None,
         quarantine_sink: str,
         quarantine_error: str,
@@ -2797,6 +2798,7 @@ class RowProcessor:
             source_row_index=source_row_index,
             ingest_sequence=ingest_sequence,
             row=row,
+            header_contract=header_contract,
             validation_error_id=validation_error_id,
             quarantine_sink=quarantine_sink,
             quarantine_error=quarantine_error,
@@ -3691,6 +3693,7 @@ class RowProcessor:
         failure_reason: str,
         child_items: list[WorkItem],
         losses_ride_claim: bool,
+        resume_recorded_terminals: bool = False,
     ) -> list[RowResult]:
         """Terminalize a FAILED coalesce group and surface it — the ONE seam
         every coalesce group-failure arm uses (arrival intake, durable loss
@@ -3724,15 +3727,35 @@ class RowProcessor:
         terminalize or surface and returns before touching the staged-loss
         list, so an out-of-claim caller never drains a loss it would not
         commit.
+
+        A restored verdict may already have written some member terminals
+        before its journal release. Verify those outcomes against the verdict
+        and retain those members in the common lineage and escalation checks.
         """
         if not consumed_tokens:
             return []
+        recorded: set[str] = set()
+        if resume_recorded_terminals:
+            expected_hash = compute_error_hash(GroupSettlementReason.SCOPE_GROUP_FAILED.value)
+            for token in consumed_tokens:
+                existing = self._data_flow.get_token_outcome(token.token_id)
+                if existing is None or not existing.completed:
+                    continue
+                if (existing.run_id, existing.outcome, existing.path, existing.error_hash) != (
+                    self._run_id,
+                    TerminalOutcome.FAILURE,
+                    TerminalPath.UNROUTED,
+                    expected_hash,
+                ):
+                    raise AuditIntegrityError(f"Coalesce failure verdict conflicts with the terminal for token {token.token_id!r}")
+                recorded.add(token.token_id)
         cascaded = self._record_group_member_terminals(
             consumed_tokens,
             group_id=group_id,
             failure_reason=failure_reason,
             child_items=child_items,
             group_failed=True,
+            already_terminal=frozenset(recorded),
         )
         group_losses = () if losses_ride_claim else self._take_pending_group_losses()
         self._mark_coalesce_consumed_scheduler_work_terminal(
@@ -5100,6 +5123,7 @@ class RowProcessor:
             coalesce_name=continuation_coalesce_name,
             row_union_name=continuation_row_union_name,
             collector_name=continuation_collector_name,
+            join_group_id=join_group_id,
         )
         self._complete_coalesce_fire(
             coalesce_name=coalesce_name,

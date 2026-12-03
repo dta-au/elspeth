@@ -54,6 +54,7 @@ from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution_repository import ExecutionRepository
+from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.admission import AdmissionPermit, WorkAdmissionRefused, admit_work
 from elspeth.engine.executors.declaration_dispatch import (
@@ -953,7 +954,12 @@ class TransformExecutor:
                         state_id=guard.state_id,
                     )
                     duration_ms = (time.perf_counter() - start) * 1000
-                except (RunLeadershipLostError, RunMembershipLostError):
+                except (SchedulerLeaseLostError, RunWorkerEvictedError):
+                    # A fenced call inside the plugin can refuse the claim
+                    # before this worker's next heartbeat is due.
+                    guard.abandon_open_state()
+                    raise
+                except (RunLeadershipLostError, RunMembershipLostError, LeaseDeadlineExpiredError):
                     raise
                 except contract_errors.TIER_1_ERRORS:
                     self._verify_ownership_before_terminal_audit(guard)

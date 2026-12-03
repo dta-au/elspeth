@@ -485,7 +485,8 @@ class BarrierIntakeCoordinator:
                     return self._finish_intake_pass(dispositions, ctx)
                 outcome = self._coalesce_executor.resolve_restored_group(key, coordination_token=self._require_coordination_token())
                 if outcome is not None:
-                    dispositions.append(self._dispose_coalesce_verdict(CoalesceName(key[0]), key[1], outcome))
+                    dispositions.append(self._dispose_coalesce_verdict(CoalesceName(key[0]), key[1], outcome, restored=True))
+                    self._coalesce_executor.acknowledge_restored_verdict(key)
             self._coalesce_restore_sweep_owed = False
 
         # ADR-030 §E.2 intake scan shape: only intake-pending rows
@@ -1434,7 +1435,9 @@ class BarrierIntakeCoordinator:
             dispositions.append(self._dispose_coalesce_verdict(CoalesceName(loss.closer_name), loss.group_id, outcome))
         return dispositions
 
-    def _dispose_coalesce_verdict(self, coalesce_name: CoalesceName, group_id: str, outcome: CoalesceOutcome) -> BarrierIntakeDisposition:
+    def _dispose_coalesce_verdict(
+        self, coalesce_name: CoalesceName, group_id: str, outcome: CoalesceOutcome, *, restored: bool = False
+    ) -> BarrierIntakeDisposition:
         """Publish one restored or loss-triggered group verdict through the normal settlement channel."""
         if outcome.merged_token is not None:
             return self._fire_coalesce_merge(coalesce_name, outcome, scope_row_id=outcome.merged_token.row_id)
@@ -1449,6 +1452,7 @@ class BarrierIntakeCoordinator:
             failure_reason=outcome.failure_reason,
             child_items=child_items,
             losses_ride_claim=False,
+            resume_recorded_terminals=restored,
         )
         return BarrierIntakeDisposition(kind=BarrierIntakeDispositionKind.TERMINAL, results=tuple(results), child_items=tuple(child_items))
 
@@ -1971,6 +1975,7 @@ class BarrierRecoveryCoordinator:
         committed_aggregation_output_plans: list[_PreparedAggregationRoute] = []
         recorded_failure_plans: list[_FailedFlushDisposition] = []
         committed_coalesce_plans: list[tuple[CommittedCoalesceResidual, tuple[TokenWorkItem, ...]]] = []
+        failed_coalesce_plans: list[tuple[tuple[str, str], str, tuple[TokenInfo, ...]]] = []
         if self._aggregation_settings:
             members_by_batch: dict[str, list[str]] = {}
             for member in self._execution.get_all_batch_members_for_run(self._run_id):
@@ -2371,7 +2376,10 @@ class BarrierRecoveryCoordinator:
         # accept() never wrote the PENDING hold node_state (the leader died
         # between steps 1 and 2 of the coalesce intake adoption).
         #
-        # Two sub-cases, identified by whether the group's (coalesce_name,
+        # First recover a committed merge receipt or a failed group whose
+        # recorded member roster is still BLOCKED. Both precede late-row
+        # classification: the group's own members must finish its disposition.
+        # The remaining rows have two sub-cases, identified by whether the group's (coalesce_name,
         # fork_group_id) key is Landscape-completed via
         # get_completed_group_ids_for_nodes — re-keyed (elspeth-14660ce1c0,
         # F-1): the a195a3512 checkpoint report flagged this classification
@@ -2427,6 +2435,22 @@ class BarrierRecoveryCoordinator:
                         blocked_token_ids=tuple(item.token_id for item in group_items),
                     )
                     if coalesce_residual is None:
+                        if any(item.token_id not in coalesce_state_ids for item in group_items):
+                            failure = self._barrier_restore_reads.get_recorded_coalesce_failure(
+                                self._run_id, str(coalesce_node_id), group_items
+                            )
+                            if failure is not None:
+                                reason, member_items = failure
+                                members = tuple(
+                                    token_from_journal_item(
+                                        item,
+                                        attempt_offset=attempt_offsets[item.token_id],
+                                        resume_checkpoint_id=restore.resume_checkpoint_id,
+                                    )
+                                    for item in member_items
+                                )
+                                failed_coalesce_plans.append(((str(coalesce_name), group_id), reason, members))
+                                recovered_coalesce_member_ids.update(item.token_id for item in member_items)
                         continue
                     if self._complete_committed_coalesce_residual is None:
                         raise OrchestrationInvariantError(
@@ -2634,6 +2658,8 @@ class BarrierRecoveryCoordinator:
                 resume_checkpoint_id=restore.resume_checkpoint_id,
                 now=now,
             )
+            for key, reason, members in failed_coalesce_plans:
+                self._coalesce_executor.retain_recorded_failure(key, reason, members)
 
         if self._row_union_executor is not None:
             from elspeth.engine.row_union_executor import RowUnionRestoreEntry

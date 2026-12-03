@@ -2881,6 +2881,22 @@ class TestTransformExecutorBatchPath:
         with pytest.raises(RuntimeError, match="Failed to evict timed-out submission"):
             executor.execute_transform(transform, token, ctx, attempt=0)
 
+    def test_batch_waiter_deadline_refusal_keeps_open_attempt_and_submission(self) -> None:
+        from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
+
+        factory = _make_factory()
+        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        transform = self._make_batch_transform()
+        refusal = LeaseDeadlineExpiredError("completion reserve exhausted")
+        _install_batch_adapter(executor, _BatchAdapterDouble(_BatchWaiterDouble(side_effect=refusal)))
+
+        with pytest.raises(LeaseDeadlineExpiredError) as caught:
+            executor.execute_transform(transform, _make_token(), make_context(), attempt=0)
+
+        assert caught.value is refusal
+        transform.evict_submission.assert_not_called()
+        factory.execution.complete_node_state.assert_not_called()
+
     def test_non_timeout_exception_does_not_evict(self) -> None:
         """Non-TimeoutError exceptions do NOT trigger eviction."""
         factory = _make_factory()

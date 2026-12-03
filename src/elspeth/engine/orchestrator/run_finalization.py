@@ -1,0 +1,71 @@
+"""Track the terminal transaction and heartbeat for one leader invocation."""
+
+from __future__ import annotations
+
+import sys
+from typing import TYPE_CHECKING
+
+import elspeth.contracts.errors as contract_errors
+from elspeth.contracts.enums import RunStatus
+from elspeth.engine._best_effort import best_effort
+
+if TYPE_CHECKING:
+    from elspeth.contracts.coordination import CoordinationToken
+    from elspeth.core.landscape.factory import RecorderFactory
+    from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
+
+
+class RunFinalization:
+    def __init__(self) -> None:
+        self.status: RunStatus | None = RunStatus.RUNNING
+        self.release_attempted = False
+        self._stop_attempted = False
+        self._heartbeat_stopped = True
+
+    def finalize(self, factory: RecorderFactory, status: RunStatus, *, coordination_token: CoordinationToken) -> None:
+        try:
+            factory.run_lifecycle.finalize_run(status, coordination_token=coordination_token)
+            self.status = status
+        except BaseException:
+            # The transaction may already have committed when its readback is
+            # interrupted. Only a confirmed RUNNING record permits a failure stamp.
+            self.status = None
+            with best_effort("Read terminal status after finalize failure", run_id=coordination_token.run_id):
+                record = factory.run_lifecycle.get_run(coordination_token.run_id)
+                if record is not None:
+                    self.status = record.status
+            raise
+
+    def stop_heartbeat(self, heartbeat: RunHeartbeatThread | None) -> None:
+        if heartbeat is not None and not self._stop_attempted:
+            self._heartbeat_stopped = False
+            try:
+                heartbeat.stop()
+                self._heartbeat_stopped = True
+            except TimeoutError:
+                # A join exhausted its budget. Retain the seat even if the
+                # worker later quiesces, and avoid a second blocking join.
+                self._stop_attempted = True
+                raise
+            self._stop_attempted = True
+
+    @staticmethod
+    def check_final_heartbeat(heartbeat: RunHeartbeatThread | None) -> None:
+        if heartbeat is None:
+            return
+        pending = sys.exception()
+        if isinstance(pending, (*contract_errors.TIER_1_ERRORS, KeyboardInterrupt, SystemExit)):
+            with best_effort("Check final heartbeat during exception propagation"):
+                heartbeat.raise_fatal_failure()
+        else:
+            heartbeat.raise_fatal_failure()
+
+    def release(self, factory: RecorderFactory, *, coordination_token: CoordinationToken, authority_lost: bool = False) -> None:
+        """Release at most once, after heartbeat quiescence and a durable terminal status or caller refusal."""
+        if self.release_attempted or not self._heartbeat_stopped:
+            return
+        if not authority_lost and (self.status is None or self.status is RunStatus.RUNNING):
+            return
+        with best_effort("Release run leader seat", run_id=coordination_token.run_id):
+            self.release_attempted = True
+            factory.run_coordination.release_seat(token=coordination_token)
