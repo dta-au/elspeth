@@ -355,21 +355,22 @@ docs/release/pdf/output/
 
 # Planning and review documents
 docs/analysis
-docs/arch-analysis*
+docs/arch-analysis
 docs/audit
 docs/composer
 docs/design
 docs/diagnostics
+docs/development
+!docs/operator/
 docs/operator/*
 !docs/operator/migrations/
 docs/operator/migrations/*
-!docs/operator/migrations/adr-019.md
 docs/reviews
 docs/github-issues
 docs/plans
 docs/specs
 docs/quality-audit
-docs/development/public-pdf-api-*/*
+
 
 # ---------------------------------------------------------------------------
 # OS
