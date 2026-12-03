@@ -740,7 +740,7 @@ def assemble_and_validate_pipeline_config(
 def validate_value_source_compliance(
     transforms: Sequence[WiredTransform],
     *,
-    sources: Mapping[str, object] | None = None,
+    sources: Mapping[str, SourceProtocol] | None = None,
 ) -> None:
     """Reject pipelines whose plugin configs violate VALUE_SOURCES declarations.
 

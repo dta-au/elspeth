@@ -96,6 +96,7 @@ if TYPE_CHECKING:
     from elspeth.core.landscape import LandscapeDB
     from elspeth.engine.orchestrator.ceremony import RunCeremony
     from elspeth.engine.orchestrator.checkpointing import CheckpointCoordinator
+    from elspeth.engine.orchestrator.source_replay import AuditedSource
     from elspeth.engine.orchestrator.types import PipelineConfig, RunResult
     from elspeth.engine.spans import SpanFactory
 
@@ -464,7 +465,7 @@ class RunLifecycleCoordinator:
 
         runtime_mode = resolve_runtime_run_mode(config, settings)
         admit_source_run(self._db, runtime_mode, current_run_id=run_id)
-        audited_sources: Mapping[str, object] | None = None
+        audited_sources: Mapping[str, AuditedSource] | None = None
         if runtime_mode.mode is not RunMode.LIVE:
             source_run_id = runtime_mode.replay_from
             if source_run_id is None:
