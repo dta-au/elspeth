@@ -750,13 +750,12 @@ class CoalesceExecutor:
         settings = self._settings[coalesce_name]
         pending = self._pending[key]
         node_id = self._node_ids[coalesce_name]
-        step = self._step_resolver(node_id)
         if pending.lost_branches:
-            outcome = self._evaluate_after_loss(settings, key, step, coordination_token=coordination_token)
+            outcome = self._evaluate_after_loss(settings, key, coordination_token=coordination_token)
             if outcome is not None:
                 return outcome
         if pending.branches and self._should_merge(settings, pending):
-            return self._execute_merge(settings, node_id, pending, step, key, coalesce_name, coordination_token=coordination_token)
+            return self._execute_merge(settings, node_id, pending, key, coalesce_name, coordination_token=coordination_token)
         return None
 
     def _check_landscape_for_completion(self, coalesce_name: str, fork_group_id: str) -> bool:
@@ -1003,7 +1002,6 @@ class CoalesceExecutor:
                 settings=settings,
                 node_id=node_id,
                 pending=pending,
-                step=step,
                 key=key,
                 coalesce_name=coalesce_name,
             )
@@ -1053,7 +1051,6 @@ class CoalesceExecutor:
         self,
         settings: CoalesceSettings,
         key: tuple[str, str],
-        step: int,
         failure_reason: str,
         *,
         coordination_token: CoordinationToken,
@@ -1071,7 +1068,6 @@ class CoalesceExecutor:
         Args:
             settings: Coalesce settings for metadata
             key: (coalesce_name, fork_group_id) tuple
-            step: Resolved audit step index for the coalesce node
             failure_reason: Machine-readable failure reason string
             is_timeout: Whether this failure was triggered by a timeout.
                 Callers set this explicitly rather than inferring from the
@@ -1110,7 +1106,7 @@ class CoalesceExecutor:
             select_branch=select_branch,
             member_disposition=GroupSettlementReason.SCOPE_GROUP_FAILED.value,
         )
-        for _branch_name, entry in pending.branches.items():
+        for entry in pending.branches.values():
             self._execution.complete_node_state(
                 member_token=coordination_token.membership,
                 state_id=entry.state_id,
@@ -1157,7 +1153,6 @@ class CoalesceExecutor:
         settings: CoalesceSettings,
         node_id: NodeID,
         pending: _PendingCoalesce,
-        step: int,
         key: tuple[str, str],
         coalesce_name: str,
         *,
@@ -1188,7 +1183,6 @@ class CoalesceExecutor:
             return self._fail_pending(
                 settings,
                 key,
-                step,
                 failure_reason="select_branch_not_arrived",
                 coordination_token=coordination_token,
                 select_branch=settings.select_branch,
@@ -1225,7 +1219,6 @@ class CoalesceExecutor:
                 return self._fail_pending(
                     settings=settings,
                     key=key,
-                    step=step,
                     failure_reason=f"contract_type_conflict: {e}",
                     coordination_token=coordination_token,
                 )
@@ -1244,7 +1237,6 @@ class CoalesceExecutor:
                 return self._fail_pending(
                     settings=settings,
                     key=key,
-                    step=step,
                     failure_reason=UNION_FIELD_COLLISION_REASON,
                     coordination_token=coordination_token,
                     metadata=collision.metadata,
@@ -1322,7 +1314,7 @@ class CoalesceExecutor:
             # Generate error_hash once for all branches (consistent audit trail).
             error_hash = compute_error_hash(str(merge_exc), exception_type=type(merge_exc).__name__)
 
-            for _branch, entry in pending.branches.items():
+            for entry in pending.branches.values():
                 # Skip branches already completed in the happy path —
                 # overwriting COMPLETED with FAILED would corrupt the audit trail.
                 # (Happy path already recorded COALESCED outcome for these.)
@@ -1403,7 +1395,6 @@ class CoalesceExecutor:
         settings: CoalesceSettings,
         node_id: NodeID,
         pending: _PendingCoalesce,
-        step: int,
         key: tuple[str, str],
         coalesce_name: str,
         *,
@@ -1423,7 +1414,6 @@ class CoalesceExecutor:
             settings: Coalesce settings for this point
             node_id: DAG node ID for audit recording
             pending: The pending coalesce state
-            step: Resolved audit step index
             key: (coalesce_name, fork_group_id) tuple
             coalesce_name: Name of the coalesce configuration
             is_timeout: True when triggered by timeout (affects failure reasons
@@ -1443,7 +1433,6 @@ class CoalesceExecutor:
                 settings=settings,
                 node_id=node_id,
                 pending=pending,
-                step=step,
                 key=key,
                 coalesce_name=coalesce_name,
             )
@@ -1451,7 +1440,6 @@ class CoalesceExecutor:
             return self._fail_pending(
                 settings,
                 key,
-                step,
                 failure_reason=decision.require_failure_reason(),
                 is_timeout=is_timeout,
                 coordination_token=coordination_token,
@@ -1485,7 +1473,6 @@ class CoalesceExecutor:
 
         settings = self._settings[coalesce_name]
         node_id = self._node_ids[coalesce_name]
-        step = self._step_resolver(node_id)
 
         if settings.timeout_seconds is None:
             return []
@@ -1510,7 +1497,6 @@ class CoalesceExecutor:
                     settings=settings,
                     node_id=node_id,
                     pending=self._pending[key],
-                    step=step,
                     key=key,
                     coalesce_name=coalesce_name,
                     is_timeout=True,
@@ -1544,7 +1530,6 @@ class CoalesceExecutor:
             settings = self._settings[coalesce_name]
             node_id = self._node_ids[coalesce_name]
             pending = self._pending[key]
-            step = self._step_resolver(node_id)
 
             # Flush-specific invariant: zero branches AND zero lost branches
             # means the pending entry should never have been created.
@@ -1562,7 +1547,6 @@ class CoalesceExecutor:
                     node_id=node_id,
                     pending=pending,
                     coordination_token=coordination_token,
-                    step=step,
                     key=key,
                     coalesce_name=coalesce_name,
                 )
@@ -1645,8 +1629,6 @@ class CoalesceExecutor:
             return None
 
         settings = self._settings[coalesce_name]
-        node_id = self._node_ids[coalesce_name]
-        step = self._step_resolver(node_id)
 
         # Validate branch is expected
         if lost_branch not in settings.branches:
@@ -1662,7 +1644,7 @@ class CoalesceExecutor:
                 first_arrival=self._clock.monotonic(),
                 lost_branches={lost_branch: reason},
             )
-            return self._evaluate_after_loss(settings, key, step, coordination_token=coordination_token)
+            return self._evaluate_after_loss(settings, key, coordination_token=coordination_token)
 
         pending = self._pending[key]
 
@@ -1683,13 +1665,12 @@ class CoalesceExecutor:
 
         # Record the loss and re-evaluate
         pending.lost_branches[lost_branch] = reason
-        return self._evaluate_after_loss(settings, key, step, coordination_token=coordination_token)
+        return self._evaluate_after_loss(settings, key, coordination_token=coordination_token)
 
     def _evaluate_after_loss(
         self,
         settings: CoalesceSettings,
         key: tuple[str, str],
-        step: int,
         *,
         coordination_token: CoordinationToken,
     ) -> CoalesceOutcome | None:
@@ -1704,7 +1685,6 @@ class CoalesceExecutor:
         Args:
             settings: Coalesce settings for the affected point
             key: (coalesce_name, fork_group_id) tuple
-            step: Resolved audit step index for the coalesce node
 
         Returns:
             CoalesceOutcome if merge/failure triggered, None if still waiting.
@@ -1719,12 +1699,11 @@ class CoalesceExecutor:
         )
         if decision.action is CoalesceAction.MERGE:
             node_id = self._node_ids[settings.name]
-            return self._execute_merge(settings, node_id, pending, step, key, settings.name, coordination_token=coordination_token)
+            return self._execute_merge(settings, node_id, pending, key, settings.name, coordination_token=coordination_token)
         if decision.action is CoalesceAction.FAIL:
             return self._fail_pending(
                 settings,
                 key,
-                step,
                 failure_reason=decision.require_failure_reason(),
                 coordination_token=coordination_token,
             )
