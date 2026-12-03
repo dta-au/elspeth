@@ -34,7 +34,6 @@ from elspeth.contracts.errors import (
     RunLeadershipLostError,
     RunMembershipLostError,
 )
-from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.node_state_context import AggregationBatchContext, AggregationFlushContext
 from elspeth.contracts.plugin_context import PluginContext, plugin_context_scope
 from elspeth.contracts.scheduler import TokenWorkItem
@@ -113,15 +112,8 @@ class _FlushInputSnapshot:
     """Immutable view of the rows consumed by one aggregation flush."""
 
     buffered_tokens: tuple[TokenInfo, ...]
-    buffered_rows: tuple[Mapping[str, Any], ...]
     pipeline_rows: tuple[PipelineRow, ...]
     representative_token: TokenInfo
-
-    def __post_init__(self) -> None:
-        # The row dicts arrive as fresh to_dict() copies; the PipelineRows in
-        # pipeline_rows were built from the originals before this snapshot is
-        # constructed, so deep-freezing here detaches without aliasing them.
-        freeze_fields(self, "buffered_rows")
 
 
 @dataclass(frozen=True, slots=True)
@@ -386,21 +378,18 @@ class AggregationExecutor:
         buffered_tokens = tuple(node.tokens)
         if not buffered_tokens:
             raise OrchestrationInvariantError(f"Cannot flush empty buffer for node {node_id}")
-        buffered_rows = tuple(token.row_data.to_dict() for token in buffered_tokens)
-
         pipeline_rows: list[PipelineRow] = []
-        for row_dict, token in zip(buffered_rows, buffered_tokens, strict=True):
+        for token in buffered_tokens:
             contract = token.row_data.contract
             if contract is None:
                 raise OrchestrationInvariantError(
                     f"Token {token.token_id} has no contract - cannot reconstruct PipelineRow. "
                     f"This indicates a bug in accept_adopted_row() or checkpoint restore."
                 )
-            pipeline_rows.append(PipelineRow(row_dict, contract))
+            pipeline_rows.append(PipelineRow(token.row_data.to_dict(), contract))
 
         return _FlushInputSnapshot(
             buffered_tokens=buffered_tokens,
-            buffered_rows=buffered_rows,
             pipeline_rows=tuple(pipeline_rows),
             representative_token=buffered_tokens[0],
         )
@@ -819,7 +808,7 @@ class AggregationExecutor:
             trigger_type=trigger_type,
         )
 
-        batch_input: dict[str, Any] = {"batch_rows": list(snapshot.buffered_rows)}
+        batch_input = {"batch_rows": [row.to_dict() for row in snapshot.pipeline_rows]}
         step = self._step_resolver(node_id)
 
         # NodeStateGuard guarantees the node state reaches terminal status.
@@ -831,7 +820,7 @@ class AggregationExecutor:
         # re-run (the original flush crashed and wrote a FAILED node_state at
         # the prior attempt) must not collide with audited history (F1).
         batch_token_ids = tuple(token.token_id for token in snapshot.buffered_tokens)
-        window = self._build_flush_window(node=node, batch_size=len(snapshot.buffered_rows), trigger_type=trigger_type)
+        window = self._build_flush_window(node=node, batch_size=len(snapshot.pipeline_rows), trigger_type=trigger_type)
         with (
             self._spans.aggregation_span(
                 transform.name,

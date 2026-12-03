@@ -254,8 +254,7 @@ files:
   src/elspeth/engine/coalesce_executor.py:
     dict[str, Any]: 4
   src/elspeth/engine/executors/aggregation.py:
-    Mapping[str, Any]: 1
-    dict[str, Any]: 4
+    dict[str, Any]: 3
   src/elspeth/engine/executors/batch_violation_outcomes.py:
     dict[str, object]: 1
   src/elspeth/engine/executors/replay_sink_effect.py:
@@ -1091,10 +1090,10 @@ files:
   src/elspeth/web/shareable_reviews/service.py:
     dict[str, object]: 1
 totals:
-  Mapping[str, Any]: 813
+  Mapping[str, Any]: 812
   Mapping[str, object]: 315
   MutableMapping[str, Any]: 9
   boundary: 70
-  dict[str, Any]: 1103
+  dict[str, Any]: 1102
   dict[str, object]: 391
-  soft: 2631
+  soft: 2629
