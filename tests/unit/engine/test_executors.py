@@ -2134,8 +2134,12 @@ class TestTransformExecutorTerminality:
         # still aborted the run — is a duplicate the audit store rejects.
         factory.data_flow.record_token_outcome.assert_not_called()
 
-    @pytest.mark.parametrize("declared", [True, False], ids=["declared-field", "undeclared-field"])
-    def test_non_canonical_output_violation_names_no_emitted_value(self, declared: bool) -> None:
+    @pytest.mark.parametrize(
+        ("declared", "invalid_name"),
+        [(True, False), (False, False), (False, True)],
+        ids=["declared-field", "undeclared-field", "invalid-key"],
+    )
+    def test_non_canonical_output_violation_names_no_emitted_value(self, declared: bool, invalid_name: bool) -> None:
         """An out-of-range integer is reported by type, row and declared field — never by value.
 
         ``rfc8785`` renders the value in its own error text; the violation is
@@ -2153,8 +2157,9 @@ class TestTransformExecutorTerminality:
         transform = _make_transform()
         if declared:
             transform.output_schema = DeclaredOutput
+        emitted = {"\ud800": 1} if invalid_name else {"value": bigint}
         transform.process.return_value = TransformResult.success(
-            make_row({"value": bigint}, contract=_make_contract()), success_reason={"action": "tested"}
+            make_row(emitted, contract=_make_contract()), success_reason={"action": "tested"}
         )
 
         with pytest.raises(PluginContractViolation) as excinfo:
