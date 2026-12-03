@@ -359,7 +359,6 @@ allowed_dict_patterns:
 
   # Result type serialization - to_dict() thaws MappingProxyType for JSON export
   - "src/elspeth/contracts/run_result.py:RunResult.to_dict:return"
-  - "src/elspeth/engine/orchestrator/types.py:AggregationFlushResult.to_dict:return"
 
   # JSON parsing - object_pairs_hook must return dict (json.loads contract)
   - "src/elspeth/contracts/json_parser.py:_reject_duplicate_keys:return"

@@ -50,7 +50,7 @@ class _RuntimePreflightRetryMetadata:
 
     def __init__(self) -> None:
         self._attempt_count = 0
-        self._retry_errors: list[dict[str, object]] = []
+        self._retry_errors: list[dict[str, int | str]] = []
 
     def record_attempt(self) -> None:
         self._attempt_count += 1
@@ -58,7 +58,7 @@ class _RuntimePreflightRetryMetadata:
     def record_retry(self, attempt: int, error: BaseException) -> None:
         self._retry_errors.append({"attempt": attempt, "error_type": type(error).__name__})
 
-    def output_data(self) -> dict[str, object]:
+    def output_data(self) -> dict[str, int | list[dict[str, int | str]]]:
         return {
             "attempt_count": self._attempt_count,
             "retry_count": len(self._retry_errors),

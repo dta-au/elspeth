@@ -289,10 +289,6 @@ files:
     dict[str, object]: 1
   src/elspeth/engine/orchestrator/preflight.py:
     Mapping[str, object]: 1
-  src/elspeth/engine/orchestrator/run_status.py:
-    dict[str, object]: 1
-  src/elspeth/engine/orchestrator/runtime_preflight.py:
-    dict[str, object]: 2
   src/elspeth/engine/orchestrator/schema_reconstruction.py:
     Mapping[str, object]: 5
     dict[str, Any]: 1
@@ -304,7 +300,6 @@ files:
     dict[str, object]: 2
   src/elspeth/engine/orchestrator/types.py:
     Mapping[str, Any]: 1
-    dict[str, Any]: 1
   src/elspeth/engine/orchestrator/validation.py:
     Mapping[str, Any]: 1
   src/elspeth/engine/processor.py:
@@ -1112,6 +1107,6 @@ totals:
   Mapping[str, object]: 317
   MutableMapping[str, Any]: 9
   boundary: 70
-  dict[str, Any]: 1111
-  dict[str, object]: 398
-  soft: 2652
+  dict[str, Any]: 1110
+  dict[str, object]: 395
+  soft: 2648

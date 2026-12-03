@@ -28,7 +28,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from elspeth.contracts import RunStatus
-from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.run_result import RunResult as RunResult  # re-exported
 from elspeth.contracts.sink_effects import SinkEffectRuntimeBinding
 from elspeth.engine.orchestrator.plugin_types import RowPlugin
@@ -159,7 +159,7 @@ class AggregationFlushResult:
     def __post_init__(self) -> None:
         freeze_fields(self, "routed_destinations")
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, int | dict[str, int]]:
         """Serialize to a plain dict for JSON export.
 
         Replaces ``dataclasses.asdict()`` which cannot deep-copy
@@ -176,7 +176,7 @@ class AggregationFlushResult:
             "rows_expanded": self.rows_expanded,
             "rows_buffered": self.rows_buffered,
             "rows_diverted": self.rows_diverted,
-            "routed_destinations": deep_thaw(self.routed_destinations),
+            "routed_destinations": dict(self.routed_destinations),
         }
 
     def __add__(self, other: AggregationFlushResult) -> AggregationFlushResult:
@@ -194,7 +194,7 @@ class AggregationFlushResult:
             rows_expanded=self.rows_expanded + other.rows_expanded,
             rows_buffered=self.rows_buffered + other.rows_buffered,
             rows_diverted=self.rows_diverted + other.rows_diverted,
-            routed_destinations=MappingProxyType(dict(combined_destinations)),
+            routed_destinations=dict(combined_destinations),
         )
 
 

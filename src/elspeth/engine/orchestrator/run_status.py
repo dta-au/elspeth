@@ -360,7 +360,7 @@ def assert_terminal_counter_parity(*, live: RunResult, audit: ExecutionCounters,
         ("rows_buffered", live.rows_buffered, audit.rows_buffered),
         ("rows_diverted", live.rows_diverted, audit.rows_diverted),
     )
-    mismatches: dict[str, dict[str, object]] = {
+    mismatches: dict[str, dict[str, int | dict[str, int]]] = {
         field_name: {"live": live_value, "audit": audit_value}
         for field_name, live_value, audit_value in strict_fields
         if live_value != audit_value
