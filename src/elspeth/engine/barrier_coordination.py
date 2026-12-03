@@ -1328,6 +1328,7 @@ class BarrierIntakeCoordinator:
             return dispositions
         coordination_token = self._require_coordination_token()
         collector_names = {str(name) for name in self._collector_node_ids}
+        row_union_names = {str(name) for name in self._row_union_node_ids}
         for loss in losses:
             if ctx is not None and shutdown_requested(ctx.shutdown_event):
                 return dispositions
@@ -1366,7 +1367,7 @@ class BarrierIntakeCoordinator:
                 if collector_disposition is not None:
                     dispositions.append(collector_disposition)
                 continue
-            if loss.closer_name in {str(name) for name in self._row_union_node_ids}:
+            if loss.closer_name in row_union_names:
                 if self._row_union_executor is None or self._complete_row_union_fire is None:
                     raise OrchestrationInvariantError(
                         f"Durable group loss {loss.loss_id!r} targets row_union {loss.closer_name!r}, "
@@ -2285,15 +2286,17 @@ class BarrierRecoveryCoordinator:
                     for item in released_candidates
                     if item.token_id in member_token_ids
                 }
-                for released_key in sorted(member_keys):
-                    row_union_released_groups.append(
-                        [
-                            item
-                            for item in row_union_items
-                            if (str(item.barrier_key), fork_group_id_by_token_id[item.token_id]) == released_key
-                            and item.token_id not in residual_token_ids
-                        ]
-                    )
+                released_members: dict[tuple[str, str], list[TokenWorkItem]] = {key: [] for key in member_keys}
+                surviving_row_union_items: list[TokenWorkItem] = []
+                for item in row_union_items:
+                    member_key = (str(item.barrier_key), fork_group_id_by_token_id[item.token_id])
+                    if member_key in released_members:
+                        if item.token_id not in residual_token_ids:
+                            released_members[member_key].append(item)
+                    elif item.token_id in row_union_state_ids:
+                        surviving_row_union_items.append(item)
+                row_union_released_groups.extend(released_members[key] for key in sorted(released_members))
+                row_union_items = surviving_row_union_items
                 # A residual without a recorded terminal outcome (crash before
                 # record_token_outcome, or adoption committed but accept()
                 # never ran) has an incomplete audit trail: reset it to
@@ -2305,12 +2308,6 @@ class BarrierRecoveryCoordinator:
                     for item in holdless
                     if (str(item.barrier_key), fork_group_id_by_token_id[item.token_id]) not in released_group_keys
                     or (item.token_id in residual_token_ids and item.token_id not in residual_terminal_ids)
-                ]
-                row_union_items = [
-                    item
-                    for item in row_union_items
-                    if item.token_id in row_union_state_ids
-                    and (str(item.barrier_key), fork_group_id_by_token_id[item.token_id]) not in member_keys
                 ]
 
             if row_union_holdless_items:
@@ -2391,29 +2388,27 @@ class BarrierRecoveryCoordinator:
         coalesce_holdless_items: list[TokenWorkItem] = []
         if coalesce_items:
             recovered_coalesce_member_ids: set[str] = set()
+            # Sibling forks may share a source row. Partition by the same
+            # closer and fork identity used by the durable receipt lookup.
+            groups_by_node: dict[str, dict[str, list[TokenWorkItem]]] = {str(name): {} for name in self._coalesce_node_ids}
+            coalesce_fork_group_id_by_token_id: dict[str, str] = {}
+            for item in coalesce_items:
+                group_id = path_fork_group_id(item.lineage_path)
+                if group_id is None:
+                    raise AuditIntegrityError(
+                        f"Restore reconcile: coalesce journal item for token {item.token_id!r} at "
+                        f"{item.barrier_key!r} (run {self._run_id!r}) has no innermost FORK frame — "
+                        "only forked branch tokens block at a coalesce barrier; journal corruption."
+                    )
+                coalesce_fork_group_id_by_token_id[item.token_id] = group_id
+                node_groups = groups_by_node[str(item.barrier_key)]
+                if group_id not in node_groups:
+                    node_groups[group_id] = []
+                node_groups[group_id].append(item)
             for coalesce_name, coalesce_node_id in self._coalesce_node_ids.items():
-                node_items = [item for item in coalesce_items if item.barrier_key == str(coalesce_name)]
-                # elspeth-8655045f98 (arch-M1 site #4): group identity, not
-                # row_id — two sibling fork groups can share row_id and each
-                # commit their own completed coalesce_effects row at this
-                # node; a row_id-keyed loop lumps their BLOCKED items
-                # together and asks get_committed_coalesce_residual a
-                # row-scoped question the durable ledger can no longer
-                # answer with one row. Same derivation shape as the
-                # holdless-reconcile classification below.
-                coalesce_residual_group_ids_by_token_id: dict[str, str] = {}
-                for item in node_items:
-                    group_id = path_fork_group_id(item.lineage_path)
-                    if group_id is None:
-                        raise AuditIntegrityError(
-                            f"Restore reconcile: coalesce journal item for token {item.token_id!r} at "
-                            f"{item.barrier_key!r} (run {self._run_id!r}) has no innermost FORK frame — "
-                            "only forked branch tokens block at a coalesce barrier; journal corruption."
-                        )
-                    coalesce_residual_group_ids_by_token_id[item.token_id] = group_id
-                group_ids = sorted(set(coalesce_residual_group_ids_by_token_id.values()))
-                for group_id in group_ids:
-                    group_items = tuple(item for item in node_items if coalesce_residual_group_ids_by_token_id[item.token_id] == group_id)
+                node_groups = groups_by_node[str(coalesce_name)]
+                for group_id in sorted(node_groups):
+                    group_items = node_groups[group_id]
                     coalesce_residual = self._barrier_restore_reads.get_committed_coalesce_residual(
                         self._run_id,
                         coalesce_node_id=str(coalesce_node_id),
@@ -2440,20 +2435,6 @@ class BarrierRecoveryCoordinator:
 
             holdless = [item for item in coalesce_items if item.token_id not in coalesce_state_ids]
             if holdless:
-                # Group identity for classification (F-1): derived from each
-                # item's innermost FORK frame, not row_id. scope_row_id below
-                # stays item.row_id deliberately — a different, row-scoped
-                # concept, same split as the coalesce/row_union live paths.
-                coalesce_fork_group_id_by_token_id: dict[str, str] = {}
-                for item in holdless:
-                    group_id = path_fork_group_id(item.lineage_path)
-                    if group_id is None:
-                        raise AuditIntegrityError(
-                            f"Restore reconcile: coalesce journal item for token {item.token_id!r} at "
-                            f"{item.barrier_key!r} (run {self._run_id!r}) has no innermost FORK frame — "
-                            "only forked branch tokens block at a coalesce barrier; journal corruption."
-                        )
-                    coalesce_fork_group_id_by_token_id[item.token_id] = group_id
                 # Resolve the Landscape completed set once for all holdless groups.
                 node_id_to_coalesce_name: dict[str, str] = {str(nid): str(name) for name, nid in self._coalesce_node_ids.items()}
                 completed_pairs = self._barrier_restore_reads.get_completed_group_ids_for_nodes(
