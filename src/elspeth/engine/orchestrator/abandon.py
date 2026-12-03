@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts import RunStatus
 from elspeth.contracts.checkpoint import ResumeCheck, ResumeRefusalCause
@@ -50,6 +51,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.schema import token_outcomes_table, token_work_items_table, tokens_table
+from elspeth.engine._best_effort import best_effort
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,10 +97,10 @@ class AbandonOutcome:
     run_status: RunStatus
     worker_id: str
     leader_epoch: int
-    abandoned_tokens: int
+    abandoned_tokens: int | None
 
 
-def _resume_verdict(db: LandscapeDB, run_id: str) -> ResumeCheck:
+def _resume_verdict(db: LandscapeDB, run_id: str, source_check: ResumeCheck) -> ResumeCheck:
     """The graph-independent slice of ``RecoveryManager.can_resume``.
 
     Status gate, then the shared source-lifecycle gate, then the resume
@@ -112,9 +114,8 @@ def _resume_verdict(db: LandscapeDB, run_id: str) -> ResumeCheck:
     version_check = check_run_canonical_version_resumable(db, run_id)
     if not version_check.can_resume:
         return version_check
-    lifecycle_gate = check_source_lifecycle_resumable(db, run_id)
-    if not lifecycle_gate.check.can_resume:
-        return lifecycle_gate.check
+    if not source_check.can_resume:
+        return source_check
     if CheckpointManager(db).get_latest_checkpoint(run_id) is None:
         return ResumeCheck(
             can_resume=False, reason="no resume baseline exists (checkpointing was disabled)", cause=ResumeRefusalCause.CHECKPOINT_MISSING
@@ -128,7 +129,6 @@ class _RunWorkSnapshot:
 
     work_item_counts: Mapping[str, int]
     undecided_tokens: int
-    abandoned_tokens: int
 
     def __post_init__(self) -> None:
         freeze_fields(self, "work_item_counts")
@@ -138,9 +138,7 @@ def _read_run_work(db: LandscapeDB, run_id: str) -> _RunWorkSnapshot:
     """Read-only facts about the run's work, taken on ONE connection.
 
     ``undecided_tokens`` counts tokens with no ``completed=1`` outcome row —
-    the ADR-038 sweep's candidates; ``abandoned_tokens`` counts the
-    ``(NULL, ABANDONED)`` rows that sweep has written. Read together so the
-    operator sees one consistent snapshot, not three.
+    the ADR-038 sweep's candidates.
     """
     decided = (
         select(token_outcomes_table.c.outcome_id)
@@ -159,16 +157,9 @@ def _read_run_work(db: LandscapeDB, run_id: str) -> _RunWorkSnapshot:
         undecided = conn.execute(
             select(func.count()).select_from(tokens_table).where(tokens_table.c.run_id == run_id).where(~decided)
         ).scalar_one()
-        abandoned = conn.execute(
-            select(func.count())
-            .select_from(token_outcomes_table)
-            .where(token_outcomes_table.c.run_id == run_id)
-            .where(token_outcomes_table.c.path == TerminalPath.ABANDONED.value)
-        ).scalar_one()
     return _RunWorkSnapshot(
         work_item_counts={str(row[0]): int(row[1]) for row in status_rows},
         undecided_tokens=int(undecided),
-        abandoned_tokens=int(abandoned),
     )
 
 
@@ -198,8 +189,8 @@ def inspect_leaderless_run(db: LandscapeDB, run_id: str) -> LeaderlessRunPreflig
         )
 
     leader = RunCoordinationRepository(db.engine).seat_holder(run_id=run_id)
-    source_lifecycle = check_source_lifecycle_resumable(db, run_id).lifecycle_by_source
-    resume_check = _resume_verdict(db, run_id)
+    source_gate = check_source_lifecycle_resumable(db, run_id)
+    resume_check = _resume_verdict(db, run_id, source_gate.check)
 
     refusal: str | None
     refusal_cause: ResumeRefusalCause | None
@@ -226,7 +217,7 @@ def inspect_leaderless_run(db: LandscapeDB, run_id: str) -> LeaderlessRunPreflig
         leader_worker_id=None if leader is None else leader.leader_worker_id,
         seat_expires_at=None if leader is None else leader.leader_heartbeat_expires_at,
         seat_live=leader is not None and leader.seat_live,
-        source_lifecycle=dict(source_lifecycle),
+        source_lifecycle=source_gate.lifecycle_by_source,
         resume_check=resume_check,
         work_item_counts=work.work_item_counts,
         undecided_tokens=work.undecided_tokens,
@@ -278,8 +269,19 @@ def abandon_leaderless_run(db: LandscapeDB, run_id: str) -> AbandonOutcome:
     factory = RecorderFactory(db)
     coordination_token = _acquire_leaderless_run_seat(factory, run_id=run_id)
     factory.run_lifecycle.complete_run(RunStatus.INTERRUPTED, coordination_token=coordination_token)
-    abandoned_tokens = _read_run_work(db, run_id).abandoned_tokens
-    factory.run_coordination.release_seat(token=coordination_token)
+    try:
+        with db.engine.connect() as conn:
+            abandoned_tokens = conn.execute(
+                select(func.count())
+                .select_from(token_outcomes_table)
+                .where(token_outcomes_table.c.run_id == run_id, token_outcomes_table.c.path == TerminalPath.ABANDONED.value)
+            ).scalar_one()
+    except SQLAlchemyError:
+        # Interruption is already durable. The operator can inspect the count later.
+        abandoned_tokens = None
+    finally:
+        with best_effort("Release seat after abandon", run_id=run_id):
+            factory.run_coordination.release_seat(token=coordination_token)
     return AbandonOutcome(
         run_id=run_id,
         run_status=RunStatus.INTERRUPTED,

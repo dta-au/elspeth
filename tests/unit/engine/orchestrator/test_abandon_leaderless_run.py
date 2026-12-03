@@ -15,9 +15,11 @@ seat.
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from unittest.mock import patch
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import event, select, update
+from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts import RunStatus
 from elspeth.contracts.checkpoint import CheckpointDraft, ResumeRefusalCause
@@ -34,6 +36,7 @@ from elspeth.core.landscape.schema import (
     runs_table,
     token_outcomes_table,
 )
+from elspeth.engine.orchestrator import abandon as abandon_module
 from elspeth.engine.orchestrator.abandon import abandon_leaderless_run, inspect_leaderless_run
 from tests.fixtures.landscape import (
     RecorderSetup,
@@ -119,7 +122,11 @@ class TestInspectLeaderlessRun:
     def test_dead_seat_loading_source_is_admissible_and_not_resumable(self) -> None:
         setup, token_ids = _leaderless_run()
 
-        preflight = inspect_leaderless_run(setup.db, setup.run_id)
+        with patch.object(
+            abandon_module, "check_source_lifecycle_resumable", wraps=abandon_module.check_source_lifecycle_resumable
+        ) as lifecycle:
+            preflight = inspect_leaderless_run(setup.db, setup.run_id)
+        lifecycle.assert_called_once_with(setup.db, setup.run_id)
 
         assert preflight.admissible
         assert preflight.refusal is None
@@ -185,6 +192,23 @@ class TestInspectLeaderlessRun:
 
 
 class TestAbandonLeaderlessRun:
+    def test_count_read_failure_reports_interruption_and_releases_seat(self) -> None:
+        setup, _ = _leaderless_run()
+
+        # Only the count query after the durable stamp has this shape.
+        def refuse_count(conn, cursor, statement, parameters, context, executemany):
+            if statement.startswith("SELECT count(*)") and "FROM token_outcomes " in statement and "token_outcomes.path =" in statement:
+                raise SQLAlchemyError("count unavailable")
+
+        event.listen(setup.db.engine, "before_cursor_execute", refuse_count)
+        try:
+            outcome = abandon_leaderless_run(setup.db, setup.run_id)
+        finally:
+            event.remove(setup.db.engine, "before_cursor_execute", refuse_count)
+        assert outcome.run_status is RunStatus.INTERRUPTED
+        assert outcome.abandoned_tokens is None
+        assert setup.factory.run_coordination.seat_holder(run_id=setup.run_id) is None
+
     def test_different_canonical_version_can_be_abandoned(self) -> None:
         setup, token_ids = _leaderless_run()
         with setup.db.engine.begin() as conn:

@@ -4391,7 +4391,7 @@ def abandon(
             typer.echo(
                 f"\nRun {outcome.run_id} finalized as {outcome.run_status.value} by {outcome.worker_id} (epoch {outcome.leader_epoch})."
             )
-            typer.echo(f"  Tokens abandoned: {outcome.abandoned_tokens}")
+            typer.echo(f"  Tokens abandoned: {outcome.abandoned_tokens if outcome.abandoned_tokens is not None else 'count unavailable'}")
             if outcome.abandoned_tokens:
                 typer.echo("Start a fresh run to reprocess the source; the abandoned work is recorded in the audit trail.")
     finally:
