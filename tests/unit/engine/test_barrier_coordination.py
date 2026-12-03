@@ -2308,7 +2308,6 @@ class TestRowUnionRecovery:
         assert entries[0].token.resume_attempt_offset == 1
         assert entries[0].state_id == "state-1"
         scheduler.list_group_losses.assert_not_called()
-        row_union.restore_branch_losses.assert_not_called()
 
     def test_fully_adopted_group_commits_released_continuations(self) -> None:
         rows = [

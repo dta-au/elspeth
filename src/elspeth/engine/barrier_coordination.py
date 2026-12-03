@@ -2524,8 +2524,6 @@ class BarrierRecoveryCoordinator:
         effective_coalesce_scalars: dict[tuple[str, str], CoalescePendingScalars] = dict(scalars.coalesce)
         if self._coalesce_executor is not None:
             for loss in durable_group_losses:
-                if loss.closer_name in row_union_keys:
-                    continue
                 # WS4 Task 9 (C-2): keyed directly on loss.group_id — the
                 # durable group_losses ledger already carries the group id
                 # (group_losses.py:51), so no row_id translation is needed

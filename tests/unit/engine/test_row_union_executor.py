@@ -657,14 +657,10 @@ class TestRestoreFromJournal:
         assert executor._pending == {}
 
     def test_reconcile_released_group_refuses_recorded_loss_key(self, coordination_token: CoordinationToken) -> None:
-        # Pins the pristine-group guard the coordination seam depends on: a
-        # replayed loss for the key makes the group non-pristine, so the
-        # restore path must filter stale losses BEFORE restore_branch_losses
-        # (barrier_coordination drops losses contradicted by durable release
-        # evidence) rather than expect reconcile to tolerate them.
+        # Isolate the recorded-loss check from the pending and completed keys.
         executor, _execution, _data_flow, _clock = _make_executor()
         _register(executor)
-        executor.restore_branch_losses((("variant_union", "fg-row-union-test", "branch_b"),))
+        executor._remember_branch_loss("variant_union", "fg-row-union-test", "branch_b")
 
         with pytest.raises(OrchestrationInvariantError, match="non-pristine"):
             executor.reconcile_released_group(

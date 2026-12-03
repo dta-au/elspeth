@@ -315,15 +315,6 @@ class RowUnionExecutor:
                 outcomes.append(self._execute_release(settings=settings, key=key, pending=pending, coordination_token=coordination_token))
         return tuple(outcomes)
 
-    def restore_branch_losses(self, losses: Sequence[tuple[str, str, str]]) -> None:
-        """Restore the durable lost-branch index before pending groups reopen."""
-        for row_union_name, fork_group_id, branch_name in losses:
-            if row_union_name not in self._settings:
-                raise OrchestrationInvariantError(f"Cannot restore loss for unknown row_union '{row_union_name}'")
-            if branch_name not in self._settings[row_union_name].branches:
-                raise OrchestrationInvariantError(f"Cannot restore loss for branch '{branch_name}' in row_union '{row_union_name}'")
-            self._remember_branch_loss(row_union_name, fork_group_id, branch_name)
-
     def reconcile_released_group(
         self,
         *,
