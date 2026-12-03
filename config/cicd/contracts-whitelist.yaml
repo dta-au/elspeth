@@ -683,18 +683,6 @@ allowed_dict_patterns:
   # Multi-query config base (JSON schema building for LLM structured output)
   - "src/elspeth/plugins/transforms/llm/multi_query.py:OutputFieldConfig.to_json_schema:return"
 
-  # ═══════════════════════════════════════════════════════════════════════════
-  # PRE-FLIGHT CONTEXT (COMMENCEMENT GATES)
-  # Gate evaluation context is a namespace dict assembled from heterogeneous
-  # probe results and dependency metadata. ExpressionParser already accepts
-  # dict[str, Any] (whitelisted above). These are the assembly and evaluation
-  # functions that build and consume the context.
-  # ═══════════════════════════════════════════════════════════════════════════
-  - "src/elspeth/engine/commencement.py:build_preflight_context:dependency_results"
-  - "src/elspeth/engine/commencement.py:build_preflight_context:collection_probes"
-  - "src/elspeth/engine/commencement.py:build_preflight_context:return"
-  - "src/elspeth/engine/commencement.py:evaluate_commencement_gates:context"
-
   # Serializer thaws MappingProxyType back to dict for Pydantic JSON round-trip
   - "src/elspeth/core/dependency_config.py:CollectionProbeConfig._serialize_provider_config:return"
 

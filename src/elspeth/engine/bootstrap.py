@@ -7,7 +7,9 @@ from pathlib import Path
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.pipeline_runner import PipelineRunner
 from elspeth.contracts.preflight import (
+    CollectionGateFields,
     CommencementGateResult,
+    DependencyGateFields,
     DependencyRunResult,
     PreflightResult,
 )
@@ -98,7 +100,7 @@ def resolve_preflight(
         from elspeth.engine.commencement import build_preflight_context, evaluate_commencement_gates
 
         # Execute probes (caller provides pre-built probes from L3)
-        probe_results = {}
+        probe_results: dict[str, CollectionGateFields] = {}
         for probe in gate_probes:
             result = probe.probe()
             if result.collection in probe_results:
@@ -113,7 +115,7 @@ def resolve_preflight(
             }
 
         # Convert dependency results to gate-accessible dict
-        dep_run_dict = {
+        dep_run_dict: dict[str, DependencyGateFields] = {
             r.name: {
                 "run_id": r.run_id,
                 "settings_hash": r.settings_hash,
