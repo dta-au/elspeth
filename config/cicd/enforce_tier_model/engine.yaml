@@ -1,17 +1,5 @@
 per_file_rules: []
 allow_hits:
-- key: engine/barrier_coordination.py:R1:BarrierRecoveryCoordinator:_derive_restored_batch_id:fp=00772dc6d65c4e7c
-  owner: john
-  reason: |-
-    This is a sparse internal remap lookup where absence is the intended identity case, not defensive masking of corrupt Tier-1 audit data. The enclosing function documents that BUFFERED token_outcomes carry original batch ids and must be "read through the ``handle_incomplete_batches`` old->retry remap" when a crash interrupted flush. The flagged line (`src/elspeth/engine/barrier_coordination.py:1119`), `resolved = restore.batch_id_remap.get(outcome.batch_id, outcome.batch_id)`, is the prescribed old->retry-or-original resolution: if `outcome.batch_id` was retried, use the remapped batch id; if it was not retried, keep the original batch id. The code does not silently trust the result: it immediately enforces audit invariants by requiring one resolved batch for the node and then crashes if the resolved batch row is missing or belongs to another aggregation node (the `get_batch` / `aggregation_node_id` checks at the end of `_derive_restored_batch_id`). A future drift that made `batch_id_remap` exhaustive, removed the fallback-valid DRAFT/original-batch case, or stopped the subsequent `get_batch` / `aggregation_node_id` checks would invalidate this suppression.
-  safety: |-
-    Pending cicd-judge re-justification: the barrier-subsystem extraction
-    (elspeth-e76a186916) moved this function unchanged from
-    RowProcessor to BarrierRecoveryCoordinator, so the prior ACCEPTED verdict
-    (which binds to the exact code and location the judge inspected) could not
-    be carried. The rationale above was re-verified against the current code
-    at this site.
-  expires: '2026-10-06'
 - key: engine/error_boundary.py:R5:reraise_if_engine_crash_through:fp=ebeeba143fd8094a
   owner: john
   reason: |-
@@ -88,29 +76,6 @@ allow_hits:
   judge_transport: openrouter
   ast_path: 'body[5]/body[4]/test'
   judge_metadata_signature: 'hmac-sha256:v2:7b8c23f3cee61a5c278b3c9f1f065c2f2d2097533edf9bd8dd85a3010128a31f'
-- key: engine/coalesce_executor.py:R5:CoalesceExecutor:_execute_merge:fp=f887492db2ec5254
-  owner: john
-  reason: |-
-    This is a prescribed exception-type boundary, not a defensive shape check over Tier-1 audit data. In `CoalesceExecutor._execute_merge`, the local `metadata_for_audit` is initialized to `None` specifically for failures before merge metadata exists (`src/elspeth/engine/coalesce_executor.py:1123-1128`). The flagged `isinstance` at `src/elspeth/engine/coalesce_executor.py:1221` narrows a caught exception to the internal exception type that is documented to carry collision provenance: `if metadata_for_audit is None and isinstance(merge_exc, CoalesceCollisionError):`, then reads `merge_exc.metadata` at line 1222. Other exceptions do not get coerced or masked; cleanup records the original `type(merge_exc).__name__` and re-raises. This suppression should drift-invalidates if the site stops being exception-type discrimination for `CoalesceCollisionError.metadata` during coalesce failure cleanup.
-  safety: |-
-    Suppression gated by cicd-judge; see judge_rationale below.
-  expires: '2026-11-28'
-  judge_verdict: ACCEPTED
-  judge_recorded_at: '2026-08-30T10:20:41.111216+00:00'
-  judge_model: gpt-5.6-sol
-  judge_policy_hash: 'sha256:f1b6f8bf56c4aca42b0a591ca75762788c727d9c7d023b4c036a774f86691ccb'
-  judge_confidence: 0.98
-  judge_rationale: |-
-    RULE MISFIRES — the flagged `isinstance` discriminates a caught exception so collision-specific provenance can be copied into the audit metadata; it is not revalidating or concealing malformed Tier-1/Tier-2 data. The visible code preserves the original exception text and concrete type in `ExecutionError`, while non-`CoalesceCollisionError` exceptions simply retain the already-valid `metadata_for_audit` value rather than being coerced or masked. The finding is not rooted in an external function parameter, so the `@trust_boundary` structural alternative does not apply.
-  judge_signature_version: 2
-  scope_fingerprint: ec8d3c650e40e1c13d49f2ae3ec1512ba31f70abb7ceadbb546af2afb11eb0e5
-  judge_transport: codex_cli
-  ast_path: 'body[40]/body[14]/body[6]/handlers[1]/body[0]/test/values[1]'
-  judge_metadata_signature: 'hmac-sha256:v2:3a23922e0b9815377cce1ef0a6ef921ebfd4c4382dbe564f07401eb7b333d815'
-  judge_excerpt_redactions:
-    - pattern: dotenv_secret_assignment
-      byte_count: 19
-      redacted_hash: 74133c53cc38b008
 - key: engine/_best_effort.py:R4:best_effort:fp=e8640302db5e0d86
   owner: john
   reason: |-
