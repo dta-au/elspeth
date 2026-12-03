@@ -5,8 +5,8 @@ Extracted from ``Orchestrator.run`` / ``Orchestrator._initialize_database_phase`
 facade keeps thin delegators; this coordinator owns the ordering.
 
 CRASH-BEHAVIOUR CONTRACT (do not reorder):
-- The heartbeat thread starts AFTER the seat is minted + token bound, BEFORE
-  the run body's try block (ADR-030 §A.3).
+- Startup and the run body share failure handling after the seat is minted.
+  The heartbeat starts before the first plugin effect (ADR-030 §A.3).
 - ``_heartbeat.stop()`` is the FIRST statement of every except arm that
   releases the seat, and runs just before ``release_seat`` on the success
   path; the ``finally`` stop is the idempotent safety net.
@@ -272,24 +272,24 @@ class RunLifecycleCoordinator:
                     factory.run_coordination.release_seat(token=coordination_token)
                     raise
 
-            # Record secret resolutions in audit trail (deferred from pre-run loading)
-            # Resolutions already contain pre-computed fingerprints (no plaintext values)
-            self._record_deferred_secret_resolutions(factory, secret_resolutions, coordination_token=coordination_token)
-
-            # Emit telemetry AFTER Landscape succeeds - Landscape is the legal record
-            self._ceremony.emit_telemetry(
-                RunStarted(
-                    # Bind telemetry identity to the timestamp committed with
-                    # the Landscape run, not a later process-local clock read.
-                    timestamp=run.started_at,
-                    run_id=run.run_id,
-                    config_hash=run.config_hash,
-                    source_plugin=first_source.name,
+            # Until the caller receives the token this phase owns the seat.
+            try:
+                self._record_deferred_secret_resolutions(factory, secret_resolutions, coordination_token=coordination_token)
+                self._ceremony.emit_telemetry(
+                    RunStarted(
+                        timestamp=run.started_at,
+                        run_id=run.run_id,
+                        config_hash=run.config_hash,
+                        source_plugin=first_source.name,
+                    )
                 )
-            )
-
-            self._events.emit(PhaseCompleted(phase=PipelinePhase.DATABASE, duration_seconds=time.perf_counter() - phase_start))
-        except Exception as e:
+                self._events.emit(PhaseCompleted(phase=PipelinePhase.DATABASE, duration_seconds=time.perf_counter() - phase_start))
+            except BaseException:
+                with best_effort("Finalize failed database initialization", run_id=run.run_id):
+                    self._ceremony.emit_failed_ceremony(run.run_id, factory, phase_start, coordination_token=coordination_token)
+                    factory.run_coordination.release_seat(token=coordination_token)
+                raise
+        except BaseException as e:
             self._ceremony.emit_phase_error(PipelinePhase.DATABASE, e)
             raise  # CRITICAL: Always re-raise - database connection failure is fatal
 
@@ -401,7 +401,7 @@ class RunLifecycleCoordinator:
 
             factory.run_lifecycle.set_export_status(status=ExportStatus.COMPLETED, coordination_token=coordination_token)
             self._events.emit(PhaseCompleted(phase=PipelinePhase.EXPORT, duration_seconds=time.perf_counter() - phase_start))
-        except Exception as export_error:
+        except BaseException as export_error:
             self._ceremony.emit_phase_error(PipelinePhase.EXPORT, export_error, target=export_config.sink)
             with best_effort(
                 "Export status FAILED recording",
@@ -553,49 +553,26 @@ class RunLifecycleCoordinator:
             except BaseException:
                 factory.run_coordination.release_seat(token=coordination_token)
                 raise
-        self._record_preflight_results(factory, preflight_results, coordination_token=coordination_token)
-
-        # The token reaches every fenced collaborator (checkpoint writes,
-        # finalize, ceremonies) as a parameter of the call that performs the
-        # write — carried by value, never re-read mid-run (ADR-048 §3).
-
-        # Option-c design §A.3 (slice 4), see
-        # docs/architecture/design-notes/option-c-multi-worker-coordination-design-2026-06-11.md:
-        # start the dedicated heartbeat thread AFTER the seat is minted and the
-        # token is bound, BEFORE the run body's try/except block.  The thread
-        # beats both the run_workers row and the run_coordination seat in ONE
-        # BEGIN IMMEDIATE transaction so the two liveness clocks can never skew.
-        #
-        # Sequencing invariant (option-c design §A.3): the thread must be joined
-        # before release_seat vacates the seat, and must NOT beat it after — a beat
-        # on a vacant seat would re-set leader_heartbeat_expires_at and fool
-        # the entry guard's liveness check.  So stop() is called as the FIRST
-        # statement of every except arm that calls release_seat and in the
-        # success path just before release_seat; the finally block calls stop()
-        # again as an idempotent safety net for any path that exits without an
-        # explicit stop.
-        _heartbeat = RunHeartbeatThread(
-            factory.run_coordination,
-            member_token=coordination_token.membership,
-        )
-        _heartbeat.start()
-
+        _heartbeat: RunHeartbeatThread | None = None
         caller_authority = CallerAuthorityGuard(check_coordination_latch)
-
-        def _check_combined_coordination_latch() -> None:
-            """Require both the engine seat and optional caller authority."""
-            _heartbeat.check_and_raise()
-            caller_authority.check()
-
-        def begin_plugin_effects() -> None:
-            _check_combined_coordination_latch()
-            if run_start_permit is not None:
-                RunStartAdmissionRepository(self._db).mark_executing(run_start_permit, coordination_token=coordination_token)
-
         run_completed = False
         run_start_time = time.perf_counter()
         run_span_stack = ExitStack()
         try:
+            self._record_preflight_results(factory, preflight_results, coordination_token=coordination_token)
+            _heartbeat = RunHeartbeatThread(factory.run_coordination, member_token=coordination_token.membership)
+            _heartbeat.start()
+
+            def _check_combined_coordination_latch() -> None:
+                """Require both the engine seat and optional caller authority."""
+                _heartbeat.check_and_raise()
+                caller_authority.check()
+
+            def begin_plugin_effects() -> None:
+                _check_combined_coordination_latch()
+                if run_start_permit is not None:
+                    RunStartAdmissionRepository(self._db).mark_executing(run_start_permit, coordination_token=coordination_token)
+
             _check_combined_coordination_latch()
             run_span_stack.enter_context(
                 self._span_factory.run_span(
@@ -737,7 +714,8 @@ class RunLifecycleCoordinator:
 
         except GracefulShutdownError as shutdown_exc:
             # ADR-030 §A.3: stop the heartbeat thread before the seat is released.
-            _heartbeat.stop()
+            if _heartbeat is not None:
+                _heartbeat.stop()
             caller_authority.release_on_loss(lambda: factory.run_coordination.release_seat(token=coordination_token))
             with best_effort("Interrupted ceremony on graceful shutdown", run_id=run.run_id):
                 self._ceremony.emit_interrupted_ceremony(
@@ -751,7 +729,8 @@ class RunLifecycleCoordinator:
             raise  # Propagate to CLI
         except _RunFailedWithPartialResultError as failed_exc:
             # ADR-030 §A.3: stop the heartbeat thread before the seat is released.
-            _heartbeat.stop()
+            if _heartbeat is not None:
+                _heartbeat.stop()
             caller_authority.release_on_loss(lambda: factory.run_coordination.release_seat(token=coordination_token))
             with best_effort(
                 "Failed/partial-result ceremony on run failure",
@@ -776,12 +755,13 @@ class RunLifecycleCoordinator:
                     # Seat hygiene: after the FAILED finalize succeeded.
                     factory.run_coordination.release_seat(token=coordination_token)
             raise failed_exc.original_error.with_traceback(failed_exc.original_traceback) from None
-        except Exception:
+        except BaseException:
             # Outer broad-except: any unhandled exception type is a run failure
             # requiring a RunSummary. The inner ceremony is best-effort and must
             # not mask the original; the outer catch re-raises after.
             # ADR-030 §A.3: stop the heartbeat thread before the seat is released.
-            _heartbeat.stop()
+            if _heartbeat is not None:
+                _heartbeat.stop()
             caller_authority.release_on_loss(lambda: factory.run_coordination.release_seat(token=coordination_token))
             with best_effort(
                 "Generic failure ceremony on run failure",
@@ -804,11 +784,13 @@ class RunLifecycleCoordinator:
             # ADR-030 §A.3: safety-net stop (idempotent) — covers any exit
             # path that did not already stop the thread (e.g. an exception
             # raised before any except handler ran release_seat).
-            _heartbeat.stop()
+            if _heartbeat is not None:
+                _heartbeat.stop()
             try:
                 run_span_stack.__exit__(*sys.exc_info())
             finally:
                 try:
                     self._ceremony.safe_flush_telemetry()
                 finally:
-                    _heartbeat.raise_fatal_failure()
+                    if _heartbeat is not None:
+                        _heartbeat.raise_fatal_failure()

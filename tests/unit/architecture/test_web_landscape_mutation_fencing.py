@@ -1139,8 +1139,8 @@ _EXPECTED_SUBORDINATE_EDGE_SHA256 = "014d2579afb509b993713522977c473c3ee66599de8
 # each departing the follower: depart_worker ordinals 2 and 3 in join_run arrive.
 # Measured by scripts/fencing_inventory.py --baseline against a git archive of
 # 398655945: 44/a980dd0f… -> 46/d7f7be08…; arrived 2, departed 0, moved 0.
-_EXPECTED_COORDINATION_CALL_COUNT = 46
-_EXPECTED_COORDINATION_CALL_SHA256 = "d7f7be08c9f2c7b6460235c5d9268d5203df0beb93f25afb3b2c852a4508bd20"
+_EXPECTED_COORDINATION_CALL_COUNT = 47
+_EXPECTED_COORDINATION_CALL_SHA256 = "f6d6dd752ac30bf4a3a0076fcb381b850324b9328b8428a65920e834414f2e77"
 _EXPECTED_INTERNAL_EDGE_COUNT = 93
 # QR (lane 5887): d1af3e66… -> the value below, 92 -> 93: the internal
 # insert_row_with_token_on edge moves from DataFlowRepository.create_quarantine_row_with_token
@@ -27028,7 +27028,7 @@ def test_actual_lifecycle_release_calls_have_proven_authority():
         if isinstance(part, ast.Call) and isinstance(part.func, ast.Attribute) and part.func.attr == "release_seat"
     ]
     assert Counter(_symbol(call) for call in calls) == {
-        "RunLifecycleCoordinator.initialize_database_phase": 1,
+        "RunLifecycleCoordinator.initialize_database_phase": 2,
         "RunLifecycleCoordinator.run": 10,
     }
     proof = _AuthorityProof(units)
