@@ -374,6 +374,37 @@ class TestFlushPending:
 
 
 class TestBranchLoss:
+    def test_arrival_between_durable_loss_and_replay_settles_all_held_siblings(self, coordination_token: CoordinationToken) -> None:
+        executor, execution, data_flow, _clock = _make_executor()
+        _register(executor, _make_settings(branches=["branch_a", "branch_b", "branch_c"]))
+        first = _make_token(token_id="tok_a", branch_name="branch_a")
+        second = _make_token(token_id="tok_b", branch_name="branch_b")
+        assert executor.accept(first, "variant_union", coordination_token=coordination_token).held
+
+        # The follower has committed C's loss. Intake adopts B before replaying C.
+        execution.has_group_loss.return_value = True
+        assert executor.accept(second, "variant_union", coordination_token=coordination_token).held
+        data_flow.record_token_outcome_leader.assert_not_called()
+        failed = executor.notify_branch_lost(
+            "variant_union", "fg-row-union-test", "branch_c", "error_routed", coordination_token=coordination_token
+        )
+        assert failed is not None
+        assert failed.failure_reason == "row_union_branch_lost"
+        assert failed.consumed_tokens == (first, second)
+        assert data_flow.record_token_outcome_leader.call_count == 2
+        assert executor.flush_pending(coordination_token=coordination_token) == []
+
+    def test_first_arrival_after_durable_loss_counts_the_group_once(self, coordination_token: CoordinationToken) -> None:
+        executor, execution, _data_flow, _clock = _make_executor()
+        _register(executor, _make_settings(branches=["branch_a", "branch_b", "branch_c"]))
+        execution.has_group_loss.return_value = True
+        for branch, expected_first in (("branch_a", True), ("branch_b", False)):
+            outcome = executor.accept(
+                _make_token(token_id=branch, branch_name=branch), "variant_union", coordination_token=coordination_token
+            )
+            assert outcome.failure_reason == "row_union_branch_lost"
+            assert outcome.first_failure_evidence is expected_first
+
     def test_lost_branch_fails_arrived_siblings(self, coordination_token: CoordinationToken) -> None:
         executor, _execution, data_flow, _clock = _make_executor()
         _register(executor)

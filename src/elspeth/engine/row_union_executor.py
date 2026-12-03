@@ -448,10 +448,12 @@ class RowUnionExecutor:
                 closed_reason=self._completed_keys[key],
                 coordination_token=coordination_token,
             )
-        if key in self._recorded_loss_groups or self._barrier_restore_reads.has_group_loss(
+        loss_recorded = key in self._recorded_loss_groups or self._barrier_restore_reads.has_group_loss(
             run_id=self._run_id, closer_name=row_union_name, group_id=fork_group_id
-        ):
+        )
+        if loss_recorded and key not in self._pending:
             self._mark_completed(key, _CLOSED_BY_BRANCH_LOSS)
+            self._failed_without_member_state.add(key)
             return self._fail_late_arrival(
                 token,
                 settings,
@@ -490,7 +492,10 @@ class RowUnionExecutor:
         )
         pending.branches[token.branch_name] = _BranchEntry(token=token, arrival_time=now, state_id=state.state_id)
 
-        if set(pending.branches.keys()) == set(settings.branches.keys()):
+        # A follower can commit a loss while this group already has holds.
+        # Keep this arrival with its siblings until the leader replays the loss
+        # and terminalizes the whole group in one disposition.
+        if not loss_recorded and set(pending.branches.keys()) == set(settings.branches.keys()):
             return self._execute_release(settings=settings, key=key, pending=pending, coordination_token=coordination_token)
 
         return RowUnionOutcome(held=True, row_union_name=row_union_name)
