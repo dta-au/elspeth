@@ -744,6 +744,13 @@ class RowUnionExecutor:
         key = (row_union_name, fork_group_id)
         if key in self._completed_keys or self._check_landscape_for_completion(row_union_name, fork_group_id):
             return None
+        settings = self._settings[row_union_name]
+        if lost_branch not in settings.branches:
+            raise OrchestrationInvariantError(f"Lost branch '{lost_branch}' is outside the roster for row_union '{row_union_name}'")
+        if key in self._pending and lost_branch in self._pending[key].branches:
+            raise OrchestrationInvariantError(
+                f"Branch '{lost_branch}' already arrived at row_union '{row_union_name}' for group '{fork_group_id}'"
+            )
         self._remember_branch_loss(row_union_name, fork_group_id, lost_branch)
         if key not in self._pending:
             # Nothing held yet: mark the group dead so future arrivals
@@ -758,7 +765,6 @@ class RowUnionExecutor:
                 reason=reason,
             )
             return None
-        settings = self._settings[row_union_name]
         return self._fail_pending(settings, key, "row_union_branch_lost", coordination_token=coordination_token)
 
     # ------------------------------------------------------------------

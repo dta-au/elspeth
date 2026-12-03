@@ -425,6 +425,23 @@ class TestBranchLoss:
         data_flow.record_token_outcome_leader.assert_called_once()
         assert executor.has_recorded_branch_loss("variant_union", "fg-row-union-test", "branch_b") is True
 
+    @pytest.mark.parametrize("lost_branch", ["unknown", "branch_a"])
+    def test_inconsistent_branch_loss_preserves_held_group(self, lost_branch: str, coordination_token: CoordinationToken) -> None:
+        executor, _execution, data_flow, _clock = _make_executor()
+        _register(executor)
+        first = _make_token(token_id="tok_a", branch_name="branch_a")
+        assert executor.accept(first, "variant_union", coordination_token=coordination_token).held
+        with pytest.raises(OrchestrationInvariantError, match=lost_branch):
+            executor.notify_branch_lost(
+                "variant_union", "fg-row-union-test", lost_branch, "error_routed", coordination_token=coordination_token
+            )
+        assert not executor.has_recorded_branch_loss("variant_union", "fg-row-union-test", lost_branch)
+        data_flow.record_token_outcome_leader.assert_not_called()
+        outcome = executor.accept(
+            _make_token(token_id="tok_b", branch_name="branch_b"), "variant_union", coordination_token=coordination_token
+        )
+        assert [token.token_id for token in outcome.released_tokens] == ["tok_a", "tok_b"]
+
     def test_lost_branch_with_no_pending_marks_group_dead(self, coordination_token: CoordinationToken) -> None:
         executor, _execution, _data_flow, _clock = _make_executor()
         _register(executor)
