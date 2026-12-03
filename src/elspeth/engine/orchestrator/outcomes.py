@@ -323,6 +323,18 @@ def accumulate_row_outcomes(
         if source_quarantine_to_sink:
             error_hash = result.authoritative_error_hash
 
+        if effect.routes_to_sink or source_quarantine_to_sink:
+            _route_to_sink(
+                _require_sink_name(result),
+                pending_tokens,
+                result.token,
+                outcome=result.outcome,
+                path=result.path,
+                error_hash=error_hash,
+                scheduler_pending_sink=result.scheduler_pending_sink,
+                join_group_id=result.join_group_id,
+            )
+
         # Counter movement comes from the shared table (elspeth-feeb4482fc);
         # the audit derive and the sink-diversion reconciler consume the SAME
         # entries, so the three bookkeepers cannot drift pair-by-pair. Note
@@ -339,17 +351,6 @@ def accumulate_row_outcomes(
             counters.rows_coalesce_failed += 1
         if effect.counts_routed_destination:
             counters.routed_destinations[_require_sink_name(result)] += 1
-        if effect.routes_to_sink or source_quarantine_to_sink:
-            _route_to_sink(
-                _require_sink_name(result),
-                pending_tokens,
-                result.token,
-                outcome=result.outcome,
-                path=result.path,
-                error_hash=error_hash,
-                scheduler_pending_sink=result.scheduler_pending_sink,
-                join_group_id=result.join_group_id,
-            )
 
 
 def _validate_coalesce_outcome(outcome: CoalesceOutcome) -> bool:

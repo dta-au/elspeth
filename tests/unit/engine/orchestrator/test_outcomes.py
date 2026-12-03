@@ -663,16 +663,18 @@ class TestAccumulateSharedQuarantinePair:
         with pytest.raises(OrchestrationInvariantError, match="no durable PENDING_SINK scheduler handoff"):
             accumulate_row_outcomes([unparked], counters, pending)
         assert pending["output"] == []
+        assert counters == _make_counters()
 
     @pytest.mark.parametrize(
         ("sink_name", "scheduler_pending_sink", "authoritative_error_hash"),
         [
             ("bad", False, "0123456789abcdef"),
             ("bad", True, None),
+            ("bad", True, " "),
             (None, True, None),
             (None, False, "0123456789abcdef"),
         ],
-        ids=["sink_without_handoff", "sink_without_hash", "discard_with_handoff", "discard_with_hash"],
+        ids=["sink_without_handoff", "sink_without_hash", "sink_with_blank_hash", "discard_with_handoff", "discard_with_hash"],
     )
     def test_the_shared_pair_refuses_a_mixed_shape(
         self, sink_name: str | None, scheduler_pending_sink: bool, authoritative_error_hash: str | None

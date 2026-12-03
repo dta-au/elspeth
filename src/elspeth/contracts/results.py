@@ -592,7 +592,7 @@ class RowResult:
                 f"RowResult.scheduler_pending_sink must be bool, got {type(self.scheduler_pending_sink).__name__}"
             )
         if self.authoritative_error_hash is not None:
-            if type(self.authoritative_error_hash) is not str or not self.authoritative_error_hash:
+            if type(self.authoritative_error_hash) is not str or not self.authoritative_error_hash.strip():
                 raise OrchestrationInvariantError("RowResult.authoritative_error_hash must be a non-empty string when set")
             if self.path not in (TerminalPath.ON_ERROR_ROUTED, TerminalPath.QUARANTINED_AT_SOURCE):
                 raise OrchestrationInvariantError(
