@@ -49,19 +49,9 @@ class RetryShutdownRequestedError(WorkAdmissionRefused):
 class RetryManager:
     """Manages retry logic for transform execution.
 
-    Uses tenacity for exponential backoff with jitter.
-    Integrates with Landscape for attempt tracking.
-
-    Example:
-        from elspeth.contracts.config import RuntimeRetryConfig
-
-        manager = RetryManager(RuntimeRetryConfig(max_attempts=3, base_delay=1.0, max_delay=60.0, jitter=1.0, exponential_base=2.0))
-
-        result = manager.execute_with_retry(
-            operation=lambda: transform.process(row, ctx),
-            is_retryable=lambda e: e.retryable,
-            on_retry=lambda attempt, error: recorder.record_attempt(attempt, error),
-        )
+    Uses tenacity for exponential backoff with jitter. The transform executor
+    records each attempt in Landscape. Callers can observe scheduled retries by
+    passing an on_retry callback to execute_with_retry.
     """
 
     def __init__(self, config: RuntimeRetryProtocol) -> None:

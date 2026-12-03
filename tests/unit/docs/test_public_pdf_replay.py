@@ -2,10 +2,13 @@
 
 import json
 import runpy
+import stat
 import subprocess
+import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import create_autospec
 
 import pytest
 
@@ -19,8 +22,41 @@ def replay():
     return SimpleNamespace(**runpy.run_path(str(SCRIPT)))
 
 
+def test_replay_keeps_curl_header_in_private_temp_storage(tmp_path, monkeypatch):
+    working_dir = tmp_path / "client"
+    working_dir.mkdir()
+    monkeypatch.chdir(working_dir)
+    private_root = tmp_path / "temp"
+    private_root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(private_root))
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "https://example.invalid"])
+    monkeypatch.setattr("builtins.input", lambda _: "reader")
+    monkeypatch.setattr("getpass.getpass", lambda: "example")
+    headers = []
+
+    def transport(cmd, *, input):
+        if cmd[-1].endswith("/auth/login"):
+            return b'{"access_token":"example"}\n200'
+        header = Path(cmd[cmd.index("--header") + 1].removeprefix("@")).resolve()
+        headers.append(header)
+        assert header.is_relative_to(private_root)
+        assert stat.S_IMODE(header.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(header.stat().st_mode) == 0o600
+        assert header.read_text() == "Authorization: Bearer example\n"
+        if cmd[-1].endswith("/auth/me"):
+            return b'{"username":"different-user"}\n200'
+        assert cmd[-1].endswith("/auth/logout")
+        return b"\n204"
+
+    monkeypatch.setattr(subprocess, "check_output", transport)
+    with pytest.raises(RuntimeError, match="Principal mismatch"):
+        runpy.run_path(str(SCRIPT), run_name="__main__")
+    assert len(headers) == 2
+    assert not headers[0].parent.exists()
+
+
 def test_approval_supplies_the_only_executable_revision(replay, monkeypatch):
-    api = Mock()
+    api = create_autospec(replay.Client, instance=True, spec_set=True)
     api.request.side_effect = [
         {"events": [{"id": "card", "kind": "llm_prompt_template"}]},
         {"authored_surface": {}, "is_live_review": True, "node_id": "read_page", "anchor": "anchor"},
@@ -36,7 +72,7 @@ def test_approval_supplies_the_only_executable_revision(replay, monkeypatch):
 
 
 def test_head_change_during_fanout_confirmation_stops_the_acknowledged_launch(replay, monkeypatch):
-    api = Mock()
+    api = create_autospec(replay.Client, instance=True, spec_set=True)
     head = {"state_id": "approved"}
     api.request.side_effect = [
         head,
@@ -86,7 +122,7 @@ def test_head_change_during_fanout_confirmation_stops_the_acknowledged_launch(re
     ],
 )
 def test_ambiguous_admission_points_to_the_original_session_runs(replay, tmp_path, monkeypatch, reply):
-    transport = Mock(side_effect=reply) if isinstance(reply, Exception) else Mock(return_value=reply)
+    transport = create_autospec(subprocess.check_output, side_effect=[reply])
     monkeypatch.setattr(subprocess, "check_output", transport)
     with pytest.raises(RuntimeError, match=r"Unknown execution outcome.*GET /api/sessions/session-1/runs"):
         replay.Client("https://example.invalid", tmp_path).request("POST", EXECUTE, expected=(202, 428))
@@ -116,6 +152,7 @@ def test_confirmed_admission_returns_a_pollable_uuid(replay, tmp_path, monkeypat
 
 @pytest.mark.parametrize("method,route,status", [("GET", SESSION + "/state", 502), ("POST", EXECUTE, 403), ("POST", EXECUTE, 409)])
 def test_other_requests_and_definitive_refusals_keep_the_http_status(replay, tmp_path, monkeypatch, method, route, status):
-    monkeypatch.setattr(subprocess, "check_output", Mock(return_value=f"error\n{status}".encode()))
+    transport = create_autospec(subprocess.check_output, return_value=f"error\n{status}".encode())
+    monkeypatch.setattr(subprocess, "check_output", transport)
     with pytest.raises(RuntimeError, match=f"Unexpected HTTP {status}"):
         replay.Client("https://example.invalid", tmp_path).request(method, route, expected=202)

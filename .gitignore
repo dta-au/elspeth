@@ -358,8 +358,8 @@ docs/composer
 docs/design
 docs/diagnostics
 docs/development
-!docs/operator/
 docs/operator/*
+# Keep migrations traversable for the .gitkeep rule below.
 !docs/operator/migrations/
 docs/operator/migrations/*
 docs/reviews

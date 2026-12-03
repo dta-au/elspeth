@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     from elspeth.web.coordination.identity_authority import IdentityRetired
 __all__ = [
     "app",
+    "bootstrap_and_run",
     "load_settings",  # Re-exported from config for convenience
 ]
 

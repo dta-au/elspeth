@@ -174,7 +174,7 @@ class SchemaCompatibilityError(Exception):
     pass
 
 
-ADR019_CUTOVER_GUIDE = "docs/operator/migrations/adr-019.md"
+STORE_COMPATIBILITY_GUIDE = "docs/runbooks/staging-session-db-recreation.md#current-procedure"
 
 _EPOCH_24_TOKEN_ROW_RUN_FK: tuple[str, tuple[str, ...], str, tuple[str, ...]] = (
     "tokens",
@@ -1819,7 +1819,7 @@ class LandscapeDB:
                 error_parts.append(
                     "ADR-019 changed token_outcomes from the old single-axis outcome/is_terminal to "
                     "(TerminalOutcome, TerminalPath, completed). See "
-                    f"{ADR019_CUTOVER_GUIDE}. Preserve the stale audit.db unchanged and select "
+                    f"{STORE_COMPATIBILITY_GUIDE}. Preserve the stale audit.db unchanged and select "
                     "an explicitly new database before starting this ELSPETH version."
                 )
 

@@ -882,7 +882,7 @@ class TestSchemaCompatibilityGuards:
         assert "token_outcomes.completed" in msg
         assert "token_outcomes.path" in msg
         assert "token_outcomes.is_terminal" in msg
-        assert "docs/operator/migrations/adr-019.md" in msg
+        assert "docs/runbooks/staging-session-db-recreation.md#current-procedure" in msg
 
     def test_validate_schema_rejects_token_outcomes_outcome_not_nullable(
         self,
@@ -928,7 +928,7 @@ class TestSchemaCompatibilityGuards:
 
         msg = str(exc_info.value)
         assert "token_outcomes.outcome nullable" in msg
-        assert "docs/operator/migrations/adr-019.md" in msg
+        assert "docs/runbooks/staging-session-db-recreation.md#current-procedure" in msg
         instance.close()
 
     def test_validate_schema_rejects_partial_manual_schema_with_stale_is_terminal(
@@ -976,7 +976,7 @@ class TestSchemaCompatibilityGuards:
 
         msg = str(exc_info.value)
         assert "token_outcomes.is_terminal" in msg
-        assert "docs/operator/migrations/adr-019.md" in msg
+        assert "docs/runbooks/staging-session-db-recreation.md#current-procedure" in msg
         instance.close()
 
     def test_validate_schema_rejects_stale_terminal_index_predicate(
@@ -1026,7 +1026,7 @@ class TestSchemaCompatibilityGuards:
         msg = str(exc_info.value)
         assert "stale terminal index predicate" in msg
         assert "is_terminal" in msg
-        assert "docs/operator/migrations/adr-019.md" in msg
+        assert "docs/runbooks/staging-session-db-recreation.md#current-procedure" in msg
         instance.close()
 
     def test_validate_schema_rejects_adr018_postgres_shape(
@@ -1081,7 +1081,7 @@ class TestSchemaCompatibilityGuards:
         assert "token_outcomes.path" in msg
         assert "token_outcomes.is_terminal" in msg
         assert "token_outcomes.outcome nullable" in msg
-        assert "docs/operator/migrations/adr-019.md" in msg
+        assert "docs/runbooks/staging-session-db-recreation.md#current-procedure" in msg
         instance.close()
 
     def test_validate_schema_reports_missing_tables_with_actionable_guidance(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

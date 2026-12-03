@@ -44,7 +44,7 @@ def display(text):
 class Client:
     def __init__(self, origin, directory):
         self.base = origin + "/api"
-        self.header = directory / "authorization"
+        self.header = directory / "authorization.bearer_token"
 
     def request(self, method, route, *, body=None, upload=None, expected=200, binary=False):
         cmd = ["curl", "-q", "-sS", "--max-time", "45", "--proto", "=https", "--request", method, "--write-out", "\n%{http_code}"]
@@ -251,7 +251,7 @@ def main():
         "Expected an HTTPS origin",
     )
     login = json.loads(args.login_file.read_text()) if args.login_file else {"username": input("Username: "), "password": getpass.getpass()}
-    with tempfile.TemporaryDirectory(dir=".") as private:
+    with tempfile.TemporaryDirectory() as private:
         api = Client(origin, Path(private))
         api.username = login["username"]
         token = api.request("POST", "/auth/login", body=login)["access_token"]
