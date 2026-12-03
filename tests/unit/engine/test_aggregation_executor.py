@@ -876,7 +876,8 @@ class TestAggregationExecutor:
 
         factory.execution.complete_aggregation_failure.assert_not_called()
 
-    def test_execute_flush_exception_marks_batch_failed_and_reraises(self) -> None:
+    @pytest.mark.parametrize("message", ["transform crash", ""])
+    def test_execute_flush_exception_marks_batch_failed_and_reraises(self, message: str) -> None:
         """Exception from transform marks batch as FAILED and re-raises."""
         executor, factory, nid = self._make_agg_executor(count=2)
         contract = _make_contract()
@@ -885,12 +886,16 @@ class TestAggregationExecutor:
         _accept_adopted_aggregation_row(executor, nid, _make_token(data={"value": "b"}, token_id="t2", contract=contract))
 
         transform = _make_aggregation_transform("agg_transform")
-        transform.process.side_effect = RuntimeError("transform crash")
+        failure = RuntimeError(message)
+        transform.process.side_effect = failure
         ctx = make_context()
 
-        with pytest.raises(RuntimeError, match="transform crash"):
+        with pytest.raises(RuntimeError) as caught:
             executor.execute_flush(nid, transform, ctx, TriggerType.COUNT)
 
+        assert caught.value is failure
+        recorded = _single_complete_node_state_kwargs(factory, status=NodeStateStatus.FAILED)["error"]
+        assert recorded.exception == (message or "RuntimeError")
         # Verify batch marked failed
         failed_calls = [c for c in factory.execution.complete_batch.call_args_list if c[1].get("status") == BatchStatus.FAILED]
         assert len(failed_calls) == 1

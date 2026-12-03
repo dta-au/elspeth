@@ -62,7 +62,7 @@ from elspeth.engine.executors.declaration_dispatch import (
 from elspeth.engine.executors.declared_input_miss import classify_declared_input_miss, declared_input_proof_entry
 from elspeth.engine.executors.declared_output_types import verify_produced_output_types
 from elspeth.engine.executors.non_canonical_output import non_canonical_output_violation, output_validation_violation
-from elspeth.engine.executors.state_guard import NodeStateGuard
+from elspeth.engine.executors.state_guard import NodeStateGuard, render_exception_message
 from elspeth.engine.spans import SpanFactory
 
 if TYPE_CHECKING:
@@ -963,12 +963,15 @@ class TransformExecutor:
                 except contract_errors.TIER_1_ERRORS:
                     self._verify_ownership_before_terminal_audit(guard)
                     raise  # Tier 1 errors must crash — never record as row FAILED
+                except PluginContractViolation:
+                    self._verify_ownership_before_terminal_audit(guard)
+                    raise  # The guard records the violation's structured evidence.
                 except Exception as e:
                     duration_ms = (time.perf_counter() - start) * 1000
                     self._verify_ownership_before_terminal_audit(guard)
                     # Record failure
                     error = ExecutionError(
-                        exception=str(e),
+                        exception=render_exception_message(e),
                         exception_type=type(e).__name__,
                     )
                     guard.complete(

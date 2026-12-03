@@ -1549,16 +1549,17 @@ class TestFlushContractPreflight:
         assert {error["context"]["failure_reason"] for error in member_errors} == {"collector_contract_violation"}
         assert str(_NON_CANONICAL_INT) not in repr([flush_error, *member_errors])
 
-    def test_a_contract_violation_raised_by_the_plugin_fails_the_group(self, collector_env: _CollectorEnv) -> None:
+    @pytest.mark.parametrize("message", ["plugin rejected row 0", ""])
+    def test_a_contract_violation_raised_by_the_plugin_fails_the_group(self, collector_env: _CollectorEnv, message: str) -> None:
         env = collector_env
-        env.transform.raise_on_process = PluginContractViolation("plugin rejected row 0")
+        env.transform.raise_on_process = PluginContractViolation(message)
         members, _group_id = env.seed_group(count=1)
 
         outcome = env.executor.accept(members[0], "stitch", ctx=env.ctx)
 
         assert outcome.failure_reason == "collector_contract_violation"
         [flush_error] = env.failed_flush_state_errors(node="stitch", member_token_ids={members[0].token_id})
-        assert flush_error["exception"] == "plugin rejected row 0"
+        assert flush_error["exception"] == (message or "PluginContractViolation")
 
     def test_a_tier_1_contract_violation_still_aborts(self, collector_env: _CollectorEnv) -> None:
         """``SinkTransactionalInvariantError`` is a PluginContractViolation AND Tier 1;

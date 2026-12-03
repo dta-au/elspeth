@@ -40,7 +40,7 @@ from elspeth.contracts.identity import innermost_own_frame
 from elspeth.contracts.node_state_context import SerializedCompletionMetadata
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import TokenWorkItem
-from elspeth.contracts.secret_scrub import scrub_text_for_audit, scrub_transform_error_reason
+from elspeth.contracts.secret_scrub import scrub_transform_error_reason
 from elspeth.contracts.types import NodeID, StepResolver
 from elspeth.core.canonical import stable_hash
 from elspeth.core.config import CollectorSettings, ScopeSettings
@@ -59,7 +59,7 @@ from elspeth.engine.executors.batch_contract_validation import (
 )
 from elspeth.engine.executors.batch_violation_outcomes import record_batch_violation_failures
 from elspeth.engine.executors.non_canonical_output import non_canonical_output_violation
-from elspeth.engine.executors.state_guard import NodeStateGuard
+from elspeth.engine.executors.state_guard import NodeStateGuard, render_exception_message
 from elspeth.engine.journal_restore import CollectorJournalRestorer
 from elspeth.engine.spans import SpanFactory
 
@@ -1285,7 +1285,7 @@ class CollectorExecutor:
                 # member recorded FAILED must not keep an open hold here.
                 hold_duration_ms = (self._clock.monotonic() - now) * 1000
                 hold_error = ExecutionError(
-                    exception=scrub_text_for_audit(str(input_violation)),
+                    exception=render_exception_message(input_violation),
                     exception_type=type(input_violation).__name__,
                     phase="collector_flush",
                     context=input_violation.to_audit_dict(),
@@ -1320,7 +1320,7 @@ class CollectorExecutor:
                     coordination_token=ctx.require_coordination_token(),
                     guard=guard,
                     flush_error=ExecutionError(
-                        exception=scrub_text_for_audit(str(violation)),
+                        exception=render_exception_message(violation),
                         exception_type=type(violation).__name__,
                         phase="collector_flush",
                         context=violation.to_audit_dict(),

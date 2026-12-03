@@ -112,8 +112,8 @@ def stamped_node_state_id(exc: BaseException) -> str | None:
     return stamped if type(stamped) is str else None
 
 
-def _render_exception_message(exc_type: type[BaseException], exc_val: BaseException | None) -> str:
-    """Render a guaranteed non-empty message for the auto-fail audit record.
+def render_exception_message(exc: BaseException) -> str:
+    """Render a non-empty message for an executor's failure record.
 
     ``ExecutionError`` rejects empty exception strings, and a hostile
     ``__str__`` can raise — either would abort the terminal FAILED write and
@@ -125,11 +125,9 @@ def _render_exception_message(exc_type: type[BaseException], exc_val: BaseExcept
     rendered by the one audit exception renderer (secret scrub, raising
     ``__str__`` and database-error text handled there).
     """
-    if exc_val is None:
-        return exc_type.__name__
-    message = _render_exception(exc_val)
+    message = _render_exception(exc)
     if not message.strip():
-        return exc_type.__name__
+        return type(exc).__name__
     return message
 
 
@@ -307,7 +305,7 @@ class NodeStateGuard:
         # was the reason we did not use a structural Protocol here).
         context, evidence_failure = self._extract_audit_evidence_context(exc_val)
 
-        exc_message = _render_exception_message(exc_type, exc_val)
+        exc_message = render_exception_message(exc_val) if exc_val is not None else exc_type.__name__
         exc_error = ExecutionError(
             exception=exc_message,
             exception_type=exc_type.__name__,

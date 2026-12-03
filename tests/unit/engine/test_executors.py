@@ -1747,6 +1747,20 @@ class TestTransformExecutor:
 
         assert stamped_node_state_id(_ForgedStampedException("boom")) is None
 
+    def test_plugin_contract_violation_keeps_structured_failure_evidence(self) -> None:
+        factory = _make_factory()
+        executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
+        transform = _make_transform()
+        violation = PluginContractViolation("plugin rejected row")
+        transform.process.side_effect = violation
+
+        with pytest.raises(PluginContractViolation) as caught:
+            executor.execute_transform(transform, _make_token(), make_context(), attempt=0)
+
+        assert caught.value is violation
+        failure = _single_complete_node_state_kwargs(factory, status=NodeStateStatus.FAILED)["error"]
+        assert failure.context == violation.to_audit_dict()
+
     def test_creates_pipeline_row_from_result(self) -> None:
         """Updated token should have PipelineRow with output contract."""
         factory = _make_factory()
@@ -2808,23 +2822,26 @@ class TestTransformExecutorBatchPath:
 
     # --- Timeout and eviction ---
 
-    def test_timeout_triggers_evict_submission(self) -> None:
+    @pytest.mark.parametrize("message", ["timed out", "", " "])
+    def test_timeout_triggers_evict_submission(self, message: str) -> None:
         """TimeoutError from waiter.wait() calls evict_submission() on the batch runtime."""
         factory = _make_factory()
         executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
         contract = _make_contract()
         transform = self._make_batch_transform()
 
-        mock_waiter = _BatchWaiterDouble(side_effect=TimeoutError("timed out"))
+        timeout = TimeoutError(message)
+        mock_waiter = _BatchWaiterDouble(side_effect=timeout)
         mock_adapter = _BatchAdapterDouble(mock_waiter)
         _install_batch_adapter(executor, mock_adapter)
 
         token = _make_token(contract=contract)
         ctx = make_context()
 
-        with pytest.raises(TimeoutError, match="timed out"):
+        with pytest.raises(TimeoutError) as caught:
             executor.execute_transform(transform, token, ctx, attempt=0)
 
+        assert caught.value is timeout
         # evict_submission called with (token_id, state_id)
         transform.evict_submission.assert_called_once_with(token.token_id, "state_001")
 
@@ -2832,6 +2849,7 @@ class TestTransformExecutorBatchPath:
         factory.execution.complete_node_state.assert_called_once()
         kwargs = factory.execution.complete_node_state.call_args[1]
         assert kwargs["status"] == NodeStateStatus.FAILED
+        assert kwargs["error"].exception == (message if message.strip() else "TimeoutError")
 
     def test_eviction_failure_wraps_in_runtime_error(self) -> None:
         """If evict_submission() fails, the error is wrapped in RuntimeError."""

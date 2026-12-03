@@ -52,7 +52,7 @@ from elspeth.engine.executors.batch_contract_validation import (
     validate_success_outputs,
 )
 from elspeth.engine.executors.non_canonical_output import non_canonical_output_violation
-from elspeth.engine.executors.state_guard import NodeStateGuard
+from elspeth.engine.executors.state_guard import NodeStateGuard, render_exception_message
 from elspeth.engine.journal_restore import AggregationJournalRestorer
 from elspeth.engine.spans import SpanFactory
 from elspeth.engine.triggers import TriggerEvaluator
@@ -471,7 +471,7 @@ class AggregationExecutor:
                 NodeStateStatus.FAILED,
                 duration_ms=duration_ms,
                 error=ExecutionError(
-                    exception=str(exc),
+                    exception=render_exception_message(exc),
                     exception_type=type(exc).__name__,
                 ),
             )
