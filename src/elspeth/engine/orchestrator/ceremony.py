@@ -12,8 +12,6 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-import structlog
-
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import GracefulShutdownError
 from elspeth.contracts.events import (
@@ -33,8 +31,6 @@ if TYPE_CHECKING:
     from elspeth.contracts.events import TelemetryEvent
     from elspeth.core.events import EventBusProtocol
     from elspeth.engine.orchestrator.ports import TelemetryManagerProtocol
-
-slog = structlog.get_logger(__name__)
 
 
 def _failed_result_from_audit(factory: RecorderFactory, run_id: str) -> RunResult | None:
