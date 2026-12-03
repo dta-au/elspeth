@@ -16,6 +16,7 @@ from sqlalchemy import Connection
 
 from elspeth.cli import _emit_interrupted_resume_guidance, _emit_interrupted_resume_guidance_from_url
 from elspeth.contracts import Determinism, NodeType, RunStatus
+from elspeth.contracts.enums import RunMode
 from elspeth.core.checkpoint import CheckpointManager
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
@@ -120,6 +121,22 @@ def test_missing_baseline_prints_refusal(db: LandscapeDB, capsys: pytest.Capture
 
     out = capsys.readouterr().out
     assert "no resume baseline exists" in out
+    assert "--execute" not in out
+
+
+@pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
+def test_nonlive_run_with_complete_source_never_suggests_execute(
+    db: LandscapeDB, capsys: pytest.CaptureFixture[str], mode: RunMode
+) -> None:
+    with db.write_connection() as conn:
+        _insert_interrupted_run(conn, "original", lifecycle_state="exhausted")
+        _insert_interrupted_run(conn, "attempt", lifecycle_state="exhausted")
+        conn.execute(runs_table.update().where(runs_table.c.run_id == "attempt").values(run_mode=mode.value, replay_from_run_id="original"))
+    _create_checkpoint(db, "attempt")
+
+    _emit_interrupted_resume_guidance(db, "attempt")
+    out = capsys.readouterr().out
+    assert f"Cannot resume {mode.value} run" in out
     assert "--execute" not in out
 
 

@@ -48,6 +48,7 @@ from elspeth.engine.orchestrator.preflight import SinkEffectCapabilityError
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Engine
+    from sqlalchemy.exc import SQLAlchemyError
 
     from elspeth.contracts import SinkProtocol
     from elspeth.contracts.coordination import WorkerMembershipToken
@@ -3195,12 +3196,16 @@ def _emit_interrupted_resume_guidance(db: LandscapeDB, run_id: str) -> None:
     with the failure surfaced.
     """
     from elspeth.core.checkpoint import CheckpointManager
-    from elspeth.core.checkpoint.recovery import check_source_lifecycle_resumable
+    from elspeth.core.checkpoint.recovery import check_run_status_resumable, check_source_lifecycle_resumable
 
     try:
         gate = check_source_lifecycle_resumable(db, run_id)
         if not gate.check.can_resume:
             typer.echo(f"This run cannot be resumed: {gate.check.reason}")
+            return
+        _status, check = check_run_status_resumable(db, run_id)
+        if not check.can_resume:
+            typer.echo(f"This run cannot be resumed: {check.reason}")
             return
         if CheckpointManager(db).get_latest_checkpoint(run_id) is None:
             typer.echo("This run cannot be resumed: no resume baseline exists (checkpointing was disabled). Start a fresh run.")
@@ -3483,10 +3488,10 @@ def resume(
     # Load settings with Key Vault secrets (same flow as 'run' command)
     # This ensures ${VAR} placeholders are resolved correctly for keyvault-backed configs
     try:
+        _refuse_cli_nonlive_resume(settings_path, run_id, database)
         if execute:
             from elspeth.engine.orchestrator.preflight import SinkEffectExecutionPurpose
 
-            _refuse_cli_nonlive_resume(settings_path, run_id, database)
             _preflight_raw_settings_sink_effects(settings_path, purpose=SinkEffectExecutionPurpose.RESUME)
         settings_config, _secret_resolutions = _load_settings_with_secrets(settings_path)
     except FileNotFoundError:
@@ -4353,8 +4358,26 @@ def abandon(
         if not execute:
             return
 
+        def report_seat_release_error(error: SQLAlchemyError) -> None:
+            message = f"Run {run_id} finalized as interrupted, but leader seat release failed"
+            if output_format == "json":
+                typer.echo(
+                    json.dumps(
+                        {
+                            "event": "abandon_seat_release_failed",
+                            "run_id": run_id,
+                            "run_status": RunStatus.INTERRUPTED.value,
+                            "message": message,
+                        }
+                    ),
+                    err=True,
+                )
+            else:
+                typer.echo(message, err=True)
+            raise typer.Exit(1) from error
+
         try:
-            outcome = abandon_leaderless_run(db, run_id)
+            outcome = abandon_leaderless_run(db, run_id, on_seat_release_error=report_seat_release_error)
         except WriteLockHeldError as e:
             _emit_write_lock_held(e, output_format)
             raise typer.Exit(1) from e

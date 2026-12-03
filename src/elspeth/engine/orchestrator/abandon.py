@@ -28,8 +28,9 @@ durable write rides the existing leader-fenced verbs.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+import logging
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
 from datetime import datetime
 
 from sqlalchemy import func, select
@@ -51,6 +52,8 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.schema import token_outcomes_table, token_work_items_table, tokens_table
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -241,7 +244,9 @@ def _acquire_leaderless_run_seat(factory: RecorderFactory, *, run_id: str) -> Co
     )
 
 
-def abandon_leaderless_run(db: LandscapeDB, run_id: str) -> AbandonOutcome:
+def abandon_leaderless_run(
+    db: LandscapeDB, run_id: str, *, on_seat_release_error: Callable[[SQLAlchemyError], None] | None = None
+) -> AbandonOutcome:
     """Take the dead leader's seat and finalize the run as INTERRUPTED.
 
     Three durable acts, each an existing leader-fenced verb:
@@ -259,6 +264,8 @@ def abandon_leaderless_run(db: LandscapeDB, run_id: str) -> AbandonOutcome:
             live-led run). Nothing was written.
         NonResumableRunError: The seat came back to life between the
             preflight and the CAS. Nothing was written.
+        SQLAlchemyError: A database operation failed. If releasing the seat
+            fails after the stamp, notify the caller before re-raising.
     """
     preflight = inspect_leaderless_run(db, run_id)
     if preflight.refusal is not None:
@@ -268,6 +275,13 @@ def abandon_leaderless_run(db: LandscapeDB, run_id: str) -> AbandonOutcome:
     factory = RecorderFactory(db)
     coordination_token = _acquire_leaderless_run_seat(factory, run_id=run_id)
     factory.run_lifecycle.complete_run(RunStatus.INTERRUPTED, coordination_token=coordination_token)
+    interrupted = AbandonOutcome(
+        run_id=run_id,
+        run_status=RunStatus.INTERRUPTED,
+        worker_id=coordination_token.worker_id,
+        leader_epoch=coordination_token.leader_epoch,
+        abandoned_tokens=None,
+    )
     try:
         with db.engine.connect() as conn:
             abandoned_tokens = conn.execute(
@@ -275,15 +289,15 @@ def abandon_leaderless_run(db: LandscapeDB, run_id: str) -> AbandonOutcome:
                 .select_from(token_outcomes_table)
                 .where(token_outcomes_table.c.run_id == run_id, token_outcomes_table.c.path == TerminalPath.ABANDONED.value)
             ).scalar_one()
-    except SQLAlchemyError:
+    except SQLAlchemyError as exc:
         # Interruption is already durable. The operator can inspect the count later.
-        abandoned_tokens = None
+        logger.warning("Could not read abandoned token count for interrupted run %r (%s)", run_id, type(exc).__name__)
+        return interrupted
     finally:
-        factory.run_coordination.release_seat(token=coordination_token)
-    return AbandonOutcome(
-        run_id=run_id,
-        run_status=RunStatus.INTERRUPTED,
-        worker_id=coordination_token.worker_id,
-        leader_epoch=coordination_token.leader_epoch,
-        abandoned_tokens=abandoned_tokens,
-    )
+        try:
+            factory.run_coordination.release_seat(token=coordination_token)
+        except SQLAlchemyError as exc:
+            if on_seat_release_error is not None:
+                on_seat_release_error(exc)
+            raise
+    return replace(interrupted, abandoned_tokens=abandoned_tokens)

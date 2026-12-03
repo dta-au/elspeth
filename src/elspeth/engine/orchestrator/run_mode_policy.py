@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from elspeth.contracts.call_mode import RuntimeRunMode as RuntimeRunMode
+from elspeth.contracts.checkpoint import check_stored_run_mode_resumable
 from elspeth.contracts.enums import RunMode, RunStatus
 from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.core.landscape.factory import RecorderFactory
@@ -120,5 +121,8 @@ def admit_source_run(db: LandscapeDB, runtime_mode: RuntimeRunMode, *, current_r
 def refuse_nonlive_resume(db: LandscapeDB, run_id: str) -> None:
     """Prevent a prior replay/verify attempt from resuming as live work."""
     source = RecorderFactory.read_only(db).run_lifecycle.get_run(run_id)
-    if source is not None and source.run_mode is not RunMode.LIVE:
-        raise OrchestrationInvariantError(f"Cannot resume {source.run_mode.value} run {run_id!r}: mode-aware resume is not implemented")
+    if source is not None:
+        check = check_stored_run_mode_resumable(run_id, source.run_mode)
+        if not check.can_resume:
+            assert check.reason is not None
+            raise OrchestrationInvariantError(check.reason)

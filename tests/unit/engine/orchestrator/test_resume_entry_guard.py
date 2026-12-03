@@ -53,7 +53,7 @@ from elspeth.engine.spans import SpanFactory
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import make_landscape_db
 from tests.fixtures.stores import MockPayloadStore
-from tests.helpers.run_coordination import register_run_leader
+from tests.helpers.run_coordination import make_worker_settings, register_run_leader
 
 
 @pytest.fixture
@@ -271,6 +271,19 @@ class TestCheckRunStatusResumable:
 
 class TestResumeEntryGuard:
     @pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
+    @pytest.mark.parametrize("agree", [True, False], ids=["nonlive", "conflicting-settings"])
+    def test_requested_nonlive_mode_refused_on_live_run(self, db: LandscapeDB, mode: RunMode, agree: bool) -> None:
+        _insert_run(db, "attempt", status=RunStatus.FAILED)
+        coordinator, checkpoints = _coordinator(db)
+        config = SimpleNamespace(config={"run_mode": mode.value, "replay_from": "source"})
+        settings = make_worker_settings(mode if agree else RunMode.LIVE)
+        with pytest.raises(OrchestrationInvariantError, match="Resume requires live mode" if agree else "disagree"):
+            coordinator.resume(
+                _resume_point_for("attempt"), cast(Any, config), cast(Any, None), payload_store=MockPayloadStore(), settings=settings
+            )
+        assert checkpoints.rebase_calls == []
+
+    @pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
     def test_stored_nonlive_run_refused_before_checkpoint_work(self, db: LandscapeDB, mode: RunMode) -> None:
         _insert_run(db, "source", status=RunStatus.COMPLETED)
         _insert_run(db, "attempt", status=RunStatus.FAILED)
@@ -312,7 +325,7 @@ class TestResumeEntryGuard:
         with pytest.raises(NonResumableRunError, match="canonical version") as exc_info:
             coordinator.resume(
                 _resume_point_for(run_id),
-                cast(Any, None),
+                cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
             )
@@ -345,7 +358,7 @@ class TestResumeEntryGuard:
         with pytest.raises(NonResumableRunError, match=r"in progress under live leader") as exc_info:
             coordinator.resume(
                 _resume_point_for("run-running"),
-                cast(Any, None),
+                cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
             )
@@ -380,7 +393,7 @@ class TestResumeEntryGuard:
         with pytest.raises(NonResumableRunError, match=r"in progress under live leader") as exc_info:
             coordinator.resume(
                 _resume_point_for("run-live-leader"),
-                cast(Any, None),
+                cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
             )
@@ -438,7 +451,7 @@ class TestResumeEntryGuard:
         with pytest.raises(OrchestrationInvariantError, match="CheckpointManager is required"):
             coordinator.resume(
                 _resume_point_for("run-dead-leader"),
-                cast(Any, None),
+                cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
             )
@@ -455,7 +468,7 @@ class TestResumeEntryGuard:
         with pytest.raises(NonResumableRunError, match=r"Run run-gone not found") as exc_info:
             coordinator.resume(
                 _resume_point_for("run-gone"),
-                cast(Any, None),
+                cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
             )
@@ -487,7 +500,7 @@ class TestResumeEntryGuard:
         with pytest.raises(NonResumableRunError, match=r"Run is terminal") as exc_info:
             coordinator.resume(
                 _resume_point_for(run_id),
-                cast(Any, None),
+                cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
             )
@@ -508,7 +521,7 @@ class TestResumeEntryGuard:
         with pytest.raises(OrchestrationInvariantError, match="CheckpointManager is required"):
             coordinator.resume(
                 _resume_point_for(run_id),
-                cast(Any, None),
+                cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
             )
@@ -550,7 +563,7 @@ class TestResumeCheckpointCurrencyGuard:
         ):
             coordinator.resume(
                 _full_resume_point(run_id, topology_hash=topology_hash),
-                cast(Any, object()),
+                cast(Any, SimpleNamespace(config={})),
                 graph,
                 payload_store=MockPayloadStore(),
             )
@@ -566,7 +579,7 @@ class TestResumeCheckpointCurrencyGuard:
         with pytest.raises(NonResumableRunError, match=r"no checkpoint") as exc_info:
             coordinator.resume(
                 _full_resume_point("run-no-cp"),
-                cast(Any, None),
+                cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
             )
@@ -586,7 +599,7 @@ class TestResumeCheckpointCurrencyGuard:
         with pytest.raises(NonResumableRunError, match=r"not the run's latest resume point") as exc_info:
             coordinator.resume(
                 _full_resume_point("run-stale-id", checkpoint_id="cp-old", sequence_number=9),
-                cast(Any, None),
+                cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
             )
@@ -612,7 +625,7 @@ class TestResumeCheckpointCurrencyGuard:
         with pytest.raises(NonResumableRunError, match=r"not the run's latest resume point") as exc_info:
             coordinator.resume(
                 _full_resume_point("run-stale-seq", checkpoint_id="cp-1", sequence_number=7),
-                cast(Any, None),
+                cast(Any, SimpleNamespace(config={})),
                 cast(Any, None),
                 payload_store=MockPayloadStore(),
             )

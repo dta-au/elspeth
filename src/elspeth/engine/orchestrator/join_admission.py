@@ -34,6 +34,7 @@ from elspeth.core.landscape.factory import LandscapeReadRepositories, RecorderFa
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.schema import RunSourceLifecycleState
 from elspeth.engine.orchestrator.implementation_compatibility import check_implementation_compatibility
+from elspeth.engine.orchestrator.run_mode_policy import configured_run_mode
 
 if TYPE_CHECKING:
     from elspeth.contracts.audit import Run
@@ -246,6 +247,10 @@ class JoinAdmissionService:
                 config hash mismatches, or no live leader seat.
             JoinNotReadyError: The leader is live but has not finished registering the graph.
         """
+
+        runtime_mode = configured_run_mode(config, settings)
+        if runtime_mode.mode is not RunMode.LIVE:
+            raise JoinRefusedError(run_id, f"{runtime_mode.mode.value} runs require a single worker")
 
         _window = window_seconds if window_seconds is not None else DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 

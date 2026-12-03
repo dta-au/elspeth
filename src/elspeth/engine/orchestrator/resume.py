@@ -94,7 +94,7 @@ from elspeth.engine.orchestrator.outcomes import (
     handle_row_union_timeouts,
 )
 from elspeth.engine.orchestrator.quarantine_router import QuarantineRouter
-from elspeth.engine.orchestrator.run_mode_policy import refuse_nonlive_resume
+from elspeth.engine.orchestrator.run_mode_policy import configured_run_mode
 from elspeth.engine.orchestrator.run_state import (
     GraphArtifacts,
     LoopContext,
@@ -870,13 +870,17 @@ class ResumeCoordinator:
         run_status, status_check = check_run_status_resumable(self._db, guarded_run_id)
         if not status_check.can_resume:
             assert status_check.reason is not None and status_check.cause is not None
+            if status_check.cause is ResumeRefusalCause.NON_LIVE_RUN:
+                raise OrchestrationInvariantError(status_check.reason)
             if run_status is not None and run_status in _IMMUTABLE_SUCCESS_RUN_STATUSES:
                 refusal_reason = f"Run is terminal (status {run_status.value!r}); successful terminal runs are immutable"
             else:
                 refusal_reason = status_check.reason
             raise NonResumableRunError(guarded_run_id, refusal_reason, cause=status_check.cause)
 
-        refuse_nonlive_resume(self._db, guarded_run_id)
+        runtime_mode = configured_run_mode(config, settings)
+        if runtime_mode.mode is not RunMode.LIVE:
+            raise OrchestrationInvariantError(f"Resume requires live mode, received {runtime_mode.mode.value}")
         version_check = check_run_canonical_version_resumable(self._db, guarded_run_id)
         if not version_check.can_resume:
             assert version_check.reason is not None and version_check.cause is not None

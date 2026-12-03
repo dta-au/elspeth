@@ -26,7 +26,7 @@ from elspeth.contracts import (
     hashing,
 )
 from elspeth.contracts.barrier_scalars import BarrierScalars
-from elspeth.contracts.checkpoint import ResumeRefusalCause
+from elspeth.contracts.checkpoint import ResumeRefusalCause, check_stored_run_mode_resumable
 from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.errors import AuditIntegrityError, EmptyResumeStateError
 from elspeth.contracts.freeze import freeze_fields
@@ -35,6 +35,7 @@ from elspeth.core.checkpoint.manager import CheckpointCorruptionError, Checkpoin
 from elspeth.core.checkpoint.serialization import checkpoint_loads
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.model_loaders import RunLoader
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.scheduler import BarrierJournalRepository, SchedulerEventStore, SchedulerReadModel
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
@@ -139,7 +140,7 @@ def _fetch_run(db: LandscapeDB, run_id: str) -> Row[Any] | None:
 
 
 def check_run_status_resumable(db: LandscapeDB, run_id: str) -> tuple[RunStatus | None, ResumeCheck]:
-    """Existence + run-status portion of :meth:`RecoveryManager.can_resume`.
+    """Existence, mode and run-status portion of :meth:`RecoveryManager.can_resume`.
 
     SINGLE shared implementation for the advisory ``can_resume`` surface and
     the enforcing entry guard in ``ResumeCoordinator.resume()`` — the two
@@ -167,6 +168,15 @@ def check_run_status_resumable(db: LandscapeDB, run_id: str) -> tuple[RunStatus 
     if run_status == RunStatus.COMPLETED:
         return run_status, ResumeCheck(can_resume=False, reason="Run already completed successfully", cause=ResumeRefusalCause.RUN_TERMINAL)
 
+    if run_status is not RunStatus.RUNNING and run_status not in _RESUMABLE_RUN_STATUSES:
+        return run_status, ResumeCheck(
+            can_resume=False, reason=f"Run status {run_status.value!r} is not resumable", cause=ResumeRefusalCause.RUN_TERMINAL
+        )
+
+    mode_check = check_stored_run_mode_resumable(run_id, RunLoader().load(run).run_mode)
+    if not mode_check.can_resume:
+        return run_status, mode_check
+
     if run_status == RunStatus.RUNNING:
         # §B.3 + §H test #2(c) (epoch 21, ADR-030, slice 4 flip):
         #
@@ -189,14 +199,6 @@ def check_run_status_resumable(db: LandscapeDB, run_id: str) -> tuple[RunStatus 
                 "use `elspeth join` to attach as a follower"
             )
             return run_status, ResumeCheck(can_resume=False, reason=reason, cause=ResumeRefusalCause.LEADER_LIVE)
-        # Seat is absent or expired: dead-leader takeover path → resumable.
-        return run_status, ResumeCheck(can_resume=True)
-
-    if run_status not in _RESUMABLE_RUN_STATUSES:
-        return run_status, ResumeCheck(
-            can_resume=False, reason=f"Run status {run_status.value!r} is not resumable", cause=ResumeRefusalCause.RUN_TERMINAL
-        )
-
     return run_status, ResumeCheck(can_resume=True)
 
 
@@ -621,7 +623,7 @@ class RecoveryManager:
 
         A run can be resumed if:
         - It exists in the database
-        - Its status is "failed" (not "completed" or "running")
+        - Its mode is live and its status admits recovery
         - At least one checkpoint exists for recovery
         - The checkpoint's upstream topology is compatible with current graph
         - Every declared source reached a complete lifecycle state
