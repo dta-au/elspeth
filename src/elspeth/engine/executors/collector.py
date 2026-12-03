@@ -1014,7 +1014,7 @@ class CollectorExecutor:
         records the failed group despite there being no hold. The plugin arms
         go through :meth:`_fail_group_after_flush`.
         """
-        member_holds, hold_error = self._group_failure_verdict(collector_name, key, pending, failure_reason=failure_reason)
+        member_holds, hold_error = self._group_failure_verdict(key[1], pending, failure_reason=failure_reason)
         self._execution.complete_collector_failure(
             coordination_token=coordination_token,
             group_id=key[1],
@@ -1062,7 +1062,7 @@ class CollectorExecutor:
         flush state only. The contract-violation arm has no plugin context and
         passes None.
         """
-        member_holds, hold_error = self._group_failure_verdict(collector_name, key, pending, failure_reason=failure_reason)
+        member_holds, hold_error = self._group_failure_verdict(key[1], pending, failure_reason=failure_reason)
         guard.complete_collector_failure(
             coordination_token=coordination_token,
             group_id=key[1],
@@ -1077,7 +1077,7 @@ class CollectorExecutor:
         return self._close_failed_group(collector_name, key, pending, failure_reason=failure_reason)
 
     def _group_failure_verdict(
-        self, collector_name: str, key: tuple[str, str], pending: _PendingGroup, *, failure_reason: CollectorGroupFailureReason
+        self, group_id: str, pending: _PendingGroup, *, failure_reason: CollectorGroupFailureReason
     ) -> tuple[tuple[tuple[TokenRef, str, float], ...], ExecutionError]:
         """The member holds a group failure closes, and the one error every one of them records."""
         now = self._clock.monotonic()
@@ -1092,7 +1092,7 @@ class CollectorExecutor:
         # settle seam writes the same disposition on the survivor's terminal.
         # The counting readers and resume parse it back with the one parser
         # beside this builder (collector_group_failure_holds).
-        hold_error = collector_group_failure_hold_error(group_id=key[1], failure_reason=failure_reason, lost_members=pending.lost)
+        hold_error = collector_group_failure_hold_error(group_id=group_id, failure_reason=failure_reason, lost_members=pending.lost)
         # Every member's own accept()-time hold (canon item 11) closes FAILED
         # in the verdict — an audit-trail bookkeeping concern, not a
         # terminal-disposition write; the terminals are the settle seam's.
