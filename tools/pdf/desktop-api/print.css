@@ -1,0 +1,48 @@
+@page {size: A4; margin: 0}
+* {box-sizing: border-box}
+body {margin:0; color:#172f3b; font:10pt/1.46 Inter,sans-serif}
+.sheet {width:210mm; height:296.8mm; padding:12mm 15mm 16mm; position:relative; break-after:page}
+.sheet:last-child {break-after:auto}
+header,footer {display:flex; justify-content:space-between; align-items:center; font-size:8pt; color:#49646a}
+header {border-bottom:1px solid #a2b7b7; padding-bottom:3mm; margin-bottom:6mm}
+header span:first-child,.brand,.release, footer span:last-child {font-family:"JetBrains Mono",monospace}
+header span:first-child {font-weight:650; letter-spacing:1px; color:#155b60}
+footer {position:absolute; left:15mm; right:15mm; bottom:8mm; border-top:1px solid #b4c4c4; padding-top:2mm}
+h1,h2,h3 {color:#0a2636; line-height:1.17; margin:0 0 3mm}
+h2 {font-size:22pt; margin-top:7mm}
+h3 {font-size:14.5pt}
+.content>:first-child {margin-top:0}
+p {margin:0 0 3mm}
+code,pre {font-family:"JetBrains Mono",monospace; font-variant-ligatures:none; font-size:.88em}
+a {color:#076468; text-decoration:underline; text-underline-offset:2px}
+.coverhead {background:#0a1d2e; color:#dff0ee; padding:8mm 9mm; border-left:5px solid #2b9996; margin:0 0 5mm}
+.brand {font-weight:700; letter-spacing:.18em; font-size:12pt}
+h1 {color:white; font-weight:620; font-size:34pt; margin:4mm 0 1mm}
+.release {font-size:9pt; color:#b9dedb}
+.cover h2 {font-size:16pt; margin:4mm 0 2mm}
+nav a {display:flex; justify-content:space-between; border-bottom:1px solid #cad8d8; padding:1.6mm 0; text-decoration:none}
+aside {margin-top:5mm; font-size:8.5pt}
+aside h3 {font-size:11pt; margin-bottom:1mm}
+aside p {margin-bottom:1mm}
+aside span {display:inline-block; width:40mm}
+.entry {border-top:1px solid #c7d4d3; margin-top:3.4mm; padding-top:3mm}
+.entry h3 {font-size:13pt; margin-bottom:1.3mm}
+.request, pre {background:#edf4f3; padding:2mm 3mm; color:#104e52; border-left:2px solid #368984; margin:0 0 2mm; overflow-wrap:anywhere}
+.entry p {margin:0}
+pre {white-space:pre-wrap; padding:4mm; line-height:1.65}
+pre code {font-size:8.3pt}
+table {border-collapse:collapse; width:100%; font-size:9pt}
+th {background:#e8f0f0; font-size:8pt; text-align:left; color:#234b50; font-weight:650}
+td,th {padding:1.6mm 2mm; border-bottom:1px solid #c9d6d6; vertical-align:top}
+.workflow th:first-child {width:46%}
+.workflow table {margin:4mm 0}
+.workflow td {overflow-wrap:anywhere}
+.index h2 {margin:0 0 1.5mm}
+.category {margin-top:5mm}
+.category h3 {color:#11585c; font-size:16pt; margin-bottom:1.8mm}
+.category p,.index .content>p {font-size:9pt; margin:0 0 2.5mm}
+.category td {padding:1.25mm 1.5mm; font-size:8.6pt; line-height:1.23}
+.category th {padding:1.4mm 1.5mm; font-size:7.8pt}
+.category td:first-child,.category th:first-child {width:66%}
+.category td:first-child code {font-size:8.15pt; letter-spacing:-.12px; white-space:nowrap}
+.params {margin-top:.6mm; color:#365b60; overflow-wrap:anywhere; font-size:8pt}

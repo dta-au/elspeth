@@ -1,0 +1,615 @@
+ELSPETH 0.8.20 remote desktop API
+
+Use the public API to build a desktop client that uploads files, reviews Composer proposals, runs workflows and retrieves results. The PDF workflow example uses 23 HTTP operations. The endpoint index lists the other 116 operations in the 0.8.20 OpenAPI schema, grouped by feature. The troubleshooting section also covers the run WebSocket and the operator metrics endpoint.
+
+Send requests to the deployment’s HTTPS origin. Read the request and response models at GET /openapi.json. For authenticated HTTP calls, send the access token in the Authorization header using the Bearer scheme. Keep the client-generated Composer operation ID to follow the authoring turn. Use the run ID returned by execution to follow the workflow. These IDs identify different processes and use different progress streams. Identity provider guide (../../../guides/identity-providers.md)
+
+Troubleshooting and live progress
+
+In this table, S stands for /api/sessions/{session_id}, O for S/operations/{operation_id}, and R for /api/runs/{run_id}.
+
+Check connectivity and availability
+  Request: GET /api/health, GET /api/ready, GET /api/system/status
+  What to display or do: Liveness, readiness with named checks (200 or 503), then Composer/provider, plugin-policy and tutorial status. These are public. A successful readiness probe alone does not establish that a particular model turn will succeed.
+
+Find work after reopening the app
+  Request: GET /api/sessions/_active, GET S/composer-progress, GET S/runs
+  What to display or do: The first lists the caller's in-flight Composer requests. The second gives the session's current phase and timestamp. The third lists execution attempts newest first. For a saved operation ID, read its snapshot directly.
+
+Observe an authoring turn
+  Request: GET O/stream, then GET O
+  What to display or do: Use bearer-authenticated HTTP with Accept: text/event-stream. Decode status, progress, heartbeat and terminal frames. Sequence numbers are local to the connection. Fetch the snapshot for the actual result or error. On a stream interruption, poll the same operation using poll_after_ms.
+
+Diagnose an authoring failure
+  Request: GET S/operations?limit=50 or GET S/operations?operation_id={id}
+  What to display or do: This collection contains retained failures. Follow next_cursor for another page. Exact-ID lookup takes neither limit nor cursor. Keep the snapshot's failure code, diagnostic ID and request ID when supplied.
+
+Inspect model and tool activity
+  Request: GET S/messages?include_llm_audit=true&include_tool_rows=true&limit=100&offset=0
+  What to display or do: Shows LLM-call metadata, planner attempts, tool rows and end-of-turn advisor review evidence alongside the conversation. Check the X-Elspeth-End-Review-Rows-Omitted header. For refused calls add include_rejection_reasons=true with tool rows enabled. include_raw_content=true opts into stored pre-synthesis assistant text. These flags trigger audited access.
+
+Inspect one tool call in detail
+  Request: GET S/diagnostic-evidence?limit=1&offset=0
+  What to display or do: Session-owner read with an access record. Page by offset, with 1–5 evidence records per request. Match operation_id, tool_call_id and evidence_id. Arguments, wire arguments and results have individual retention/filtering dispositions. Fetch this view on explicit inspection because it can include private workflow content.
+
+Explain card or review state
+  Request: GET S/proposal-events, GET S/interpretations, GET S/audit-readiness, GET S/audit-readiness/explain
+  What to display or do: Read proposal history, interpretation records, readiness checks and the narrative explaining them. The interpretation prompt endpoint returns the text for a specific review card.
+
+Watch execution live
+  Request: POST R/ws-ticket, then wss://{host}/ws/runs/{run_id}?ticket={ticket}&after_sequence=0
+  What to display or do: Send bearer auth to the ticket endpoint. URL-encode the one-use ticket. Handle progress and per-row error events while execution continues. Terminal events are completed, failed and cancelled. Retain the last processed event_sequence and get a fresh ticket on reconnect.
+
+Recover execution status
+  Request: GET R, then GET R/results once terminal
+  What to display or do: Status includes timestamps, cancellation state and error. Results give terminal accounting and discard summary. After an ambiguous execute response, inspect session runs before starting another execution.
+
+Investigate a failure, discard or stall
+  Request: GET R/diagnostics?limit=50
+  What to display or do: Bounded Landscape snapshot with node states by token, operation records, discard reasons, artifacts, latest activity and failure_detail when available. Limit is 1–100. Show preview_truncated, total token and discard counts. Tokens here track pipeline rows and lineage. A 503 with run_diagnostics_audit_unavailable means evidence could not be read.
+
+Ask for an explanation
+  Request: POST R/diagnostics/evaluate?limit=50
+  What to display or do: Optional, rate-limited model call on a bounded snapshot. No request body. Returns a timestamped explanation and a working view with headline, evidence, meaning and next steps. Invoke on user request.
+
+Verify what was written
+  Request: GET R/outputs, then GET R/outputs/{artifact_id}/preview or /content
+  What to display or do: The manifest includes the full list of sink artifacts, current availability and content hashes. The diagnostics artifact preview is capped at 20. Verify downloaded bytes against the manifest.
+
+Retrieve run provenance
+  Request: GET S/runs/{run_id}/audit-story
+  What to display or do: Read the source hash, plugin versions, LLM-call count and cache information for the selected run. For an authorized approver's cross-session view, use GET /api/workflow/audit-view and respect its scope and truncation flag.
+
+For support, capture the timestamp, method, path template, HTTP status, X-Request-ID, X-Elspeth-Instance and the applicable session, operation, revision or run IDs. Keep ticket URLs, credentials and private evidence out of routine client logs. On run-socket close 1006 or 4503, back off and reconnect with a new ticket and the last processed sequence. On 1000 or 1011 with no terminal event, read run status over HTTP. Surface 4001 as an authentication failure and 4004 as an unavailable run.
+
+Inspect an existing session
+
+Set BASE to the HTTPS origin, SID, OP and RUN to IDs belonging to the signed-in user, and AUTH_FILE to a private file containing their bearer authorization header. Each request below observes existing work.
+
+curl -fsS -H @"$AUTH_FILE" "$BASE/api/sessions/$SID/operations/$OP"
+curl -fsSN -H @"$AUTH_FILE" -H 'Accept: text/event-stream' "$BASE/api/sessions/$SID/operations/$OP/stream"
+curl -fsS -H @"$AUTH_FILE" "$BASE/api/sessions/$SID/messages?include_llm_audit=true&include_tool_rows=true"
+curl -fsS -H @"$AUTH_FILE" "$BASE/api/runs/$RUN/diagnostics?limit=5"
+curl -fsS -H @"$AUTH_FILE" "$BASE/api/sessions/$SID/runs/$RUN/audit-story"
+
+Deployment telemetry
+
+GET /metrics serves aggregate Prometheus text when the operator configures a dedicated scrape bearer. It returns 404 when unconfigured, 401 for a missing or invalid scrape credential when configured, and 503 on collection failure. Keep this credential in the monitoring service. An ordinary desktop user can retrieve their own run diagnostics with their existing login.
+
+Use the request ID to find service logs in the operator’s logging system. Query the deployment’s observability backend for exported traces, and use Landscape tooling for deeper audit inspection. Telemetry and audit guide (../../../guides/telemetry.md)
+
+PDF workflow example
+
+This example uses local sign-in, a PDF text extraction workflow and a model that summarizes each page. It requires a pipeline user, an available Composer provider and access to the required plugins. Expand S to /api/sessions/{session_id} and R to /api/runs/{run_id}.
+
+POST /api/auth/login, GET /api/auth/me, POST /api/sessions
+  Client action: Sign in with the user’s credentials, verify the returned identity and create a session. Keep the session ID.
+
+POST S/blobs, GET S/blobs/{blob_id}/content
+  Client action: Upload the PDF as the multipart part named file. Verify the downloaded bytes against the upload and its content_hash.
+
+POST S/state/yaml, PATCH S/composer/preferences
+  Client action: Import the PDF extraction workflow, bind its source to the uploaded blob and bind its output files. Select explicit_approve to review proposed changes.
+
+POST S/messages, GET S/operations/{operation_id}
+  Client action: Request the summarizer with the imported state ID and a fresh operation UUID. After HTTP 202, poll the operation until it completes or fails.
+
+GET S/proposals?status=pending, POST S/proposals/{proposal_id}/accept
+  Client action: Show the proposed model step, connections and failure handling. Accept the selected proposal after review.
+
+GET S/interpretations?status=pending, GET S/interpretations/{event_id}/prompt, POST S/interpretations/{event_id}/resolve
+  Client action: Display the prompt. When the user accepts it as drafted, send choice=accepted_as_drafted and the displayed snapshot’s anchor as reviewed_anchor.
+
+GET S/state/head, GET S/state, POST S/validate?state_id={state_id}, POST S/execute?state_id={state_id}
+  Client action: Validate and execute the reviewed revision. If HTTP 428 requests acknowledgement of model calls, display their scope and resubmit with the returned token only after confirmation. HTTP 202 supplies the run ID.
+
+GET R, GET R/results, GET R/outputs, GET R/outputs/{artifact_id}/content, POST /api/auth/logout
+  Client action: Poll for completion, inspect the terminal accounting and download the output listed in the manifest. Verify the content hash and summary before signing out.
+
+Additional HTTP calls
+
+These operations complement the PDF workflow example. Query parameters appear by name. Access depends on session ownership, role and deployment policy. Consult the deployment’s OpenAPI schema for request models and the troubleshooting section for streaming and download behavior.
+
+Connection, login and account recovery
+
+Check auth configuration at startup. Registration depends on server policy. For SSO, open the start URL in the browser, allow the identity provider to call the callback and exchange the returned handoff.
+
+POST /api/auth/register
+  Desktop action: Register
+  Query parameters: —
+
+POST /api/auth/verify-email
+  Desktop action: Verify an email address
+  Query parameters: —
+
+POST /api/auth/token
+  Desktop action: Refresh the access token
+  Query parameters: —
+
+GET /api/auth/config
+  Desktop action: Read sign-in settings
+  Query parameters: —
+
+GET /api/auth/sso/start
+  Desktop action: Start SSO
+  Query parameters: —
+
+GET /api/auth/sso/callback
+  Desktop action: Receive the SSO callback
+  Query parameters: —
+
+POST /api/auth/sso/complete
+  Desktop action: Complete SSO
+  Query parameters: —
+
+GET /api/health
+  Desktop action: Check service health
+  Query parameters: —
+
+GET /api/ready
+  Desktop action: Check service readiness
+  Query parameters: —
+
+GET /api/system/status
+  Desktop action: Read system status
+  Query parameters: —
+
+Catalog and plugin selection
+
+Fetch effective policy and plugin schemas when constructing an editor or explaining why a choice is unavailable.
+
+GET /api/catalog/sources
+  Desktop action: List sources
+  Query parameters: —
+
+GET /api/catalog/transforms
+  Desktop action: List transforms
+  Query parameters: —
+
+GET /api/catalog/sinks
+  Desktop action: List sinks
+  Query parameters: —
+
+GET /api/catalog/policy
+  Desktop action: Read the plugin policy
+  Query parameters: —
+
+GET /api/catalog/{plugin_type}/{name}/schema
+  Desktop action: Read a plugin schema
+  Query parameters: —
+
+Sessions, revisions and preferences
+
+Use session history for the workspace and revision history for undo or export. Deleting a session archives one with durable history and deletes an eligible empty-history session together with its files.
+
+GET /api/sessions
+  Desktop action: List sessions
+  Query parameters: limit, offset, include_archived
+
+GET /api/sessions/{session_id}
+  Desktop action: Read session details
+  Query parameters: —
+
+PATCH /api/sessions/{session_id}
+  Desktop action: Update session
+  Query parameters: —
+
+DELETE /api/sessions/{session_id}
+  Desktop action: Archive or delete session
+  Query parameters: —
+
+POST /api/sessions/{session_id}/fork
+  Desktop action: Fork from a message
+  Query parameters: —
+
+GET /api/sessions/{session_id}/composer/preferences
+  Desktop action: Get Composer preferences
+  Query parameters: —
+
+GET /api/sessions/{session_id}/state/versions
+  Desktop action: Get state versions
+  Query parameters: limit, offset
+
+POST /api/sessions/{session_id}/state/revert
+  Desktop action: Revert state
+  Query parameters: —
+
+GET /api/sessions/{session_id}/state/yaml
+  Desktop action: Export workflow YAML
+  Query parameters: —
+
+GET /api/composer-preferences
+  Desktop action: Read user preferences
+  Query parameters: —
+
+PATCH /api/composer-preferences
+  Desktop action: Update user preferences
+  Query parameters: —
+
+Composer, cards and authoring diagnostics
+
+Operation cancellation targets an authoring turn. A run has a separate cancellation endpoint.
+
+GET /api/sessions/_active
+  Desktop action: List active Composer requests
+  Query parameters: —
+
+GET /api/sessions/{session_id}/composer-progress
+  Desktop action: Get Composer progress
+  Query parameters: —
+
+GET /api/sessions/{session_id}/proposal-events
+  Desktop action: List proposal events
+  Query parameters: —
+
+POST /api/sessions/{session_id}/proposals/{proposal_id}/reject
+  Desktop action: Reject composition proposal
+  Query parameters: —
+
+POST /api/sessions/{session_id}/recompose
+  Desktop action: Recompose
+  Query parameters: —
+
+GET /api/sessions/{session_id}/operations
+  Desktop action: List retained Composer failures
+  Query parameters: limit, cursor, operation_id
+
+POST /api/sessions/{session_id}/operations/{operation_id}/cancel
+  Desktop action: Cancel Composer operation
+  Query parameters: —
+
+GET /api/sessions/{session_id}/operations/{operation_id}/stream
+  Desktop action: Stream Composer events (SSE)
+  Query parameters: —
+
+GET /api/sessions/{session_id}/diagnostic-evidence
+  Desktop action: Read diagnostic evidence
+  Query parameters: limit, offset
+
+GET /api/sessions/{session_id}/messages
+  Desktop action: Get messages
+  Query parameters: limit, offset, include_llm_audit, include_raw_content, include_tool_rows, include_rejection_reasons
+
+POST /api/sessions/{session_id}/interpretations/opt_out
+  Desktop action: Opt out of interpretations
+  Query parameters: —
+
+GET /api/sessions/{session_id}/interpretations/opt_out_summary
+  Desktop action: Read the opt-out summary
+  Query parameters: —
+
+Files and secrets
+
+Session blobs have metadata and content endpoints. The secrets list exposes metadata. Offer user-secret management according to the deployment setting.
+
+GET /api/sessions/{session_id}/blobs
+  Desktop action: List blobs
+  Query parameters: limit, offset
+
+POST /api/sessions/{session_id}/blobs/inline
+  Desktop action: Create inline blob
+  Query parameters: —
+
+GET /api/sessions/{session_id}/blobs/{blob_id}
+  Desktop action: Get blob metadata
+  Query parameters: —
+
+DELETE /api/sessions/{session_id}/blobs/{blob_id}
+  Desktop action: Delete blob
+  Query parameters: —
+
+GET /api/sessions/{session_id}/blobs/{blob_id}/preview
+  Desktop action: Preview blob content
+  Query parameters: limit
+
+PUT /api/sessions/{session_id}/blobs/{blob_id}/prompt-text
+  Desktop action: Save prompt text
+  Query parameters: —
+
+GET /api/secrets
+  Desktop action: List secrets
+  Query parameters: —
+
+POST /api/secrets
+  Desktop action: Store a secret
+  Query parameters: —
+
+DELETE /api/secrets/{name}
+  Desktop action: Delete secret
+  Query parameters: —
+
+POST /api/secrets/{name}/validate
+  Desktop action: Validate secret
+  Query parameters: —
+
+Execution, outputs and audit readiness
+
+Use the session run list to find the run ID and the output manifest to find an artifact ID.
+
+GET /api/sessions/{session_id}/runs
+  Desktop action: List session runs
+  Query parameters: —
+
+GET /api/sessions/{session_id}/runs/{run_id}/audit-story
+  Desktop action: Read the run audit story
+  Query parameters: —
+
+GET /api/runs/{run_id}/diagnostics
+  Desktop action: Get run diagnostics
+  Query parameters: limit
+
+POST /api/runs/{run_id}/diagnostics/evaluate
+  Desktop action: Evaluate run diagnostics
+  Query parameters: limit
+
+POST /api/runs/{run_id}/cancel
+  Desktop action: Cancel run
+  Query parameters: —
+
+GET /api/runs/{run_id}/outputs/{artifact_id}/preview
+  Desktop action: Preview an output artifact
+  Query parameters: —
+
+POST /api/runs/{run_id}/ws-ticket
+  Desktop action: Issue a WebSocket ticket
+  Query parameters: —
+
+GET /api/sessions/{session_id}/audit-readiness
+  Desktop action: Read audit readiness
+  Query parameters: —
+
+GET /api/sessions/{session_id}/audit-readiness/explain
+  Desktop action: Explain audit readiness
+  Query parameters: —
+
+Sharing and publication
+
+Shared links carry a capability. Use the response and file choices to determine what the recipient may inspect or import. Library curation actions require their respective permissions.
+
+POST /api/sessions/{session_id}/library/publish
+  Desktop action: Publish entry
+  Query parameters: —
+
+GET /api/library
+  Desktop action: List entries
+  Query parameters: view
+
+POST /api/library/{entry_id}/accept
+  Desktop action: Accept entry
+  Query parameters: —
+
+POST /api/library/{entry_id}/reject
+  Desktop action: Reject entry
+  Query parameters: —
+
+POST /api/library/{entry_id}/deprecate
+  Desktop action: Deprecate entry
+  Query parameters: —
+
+POST /api/library/{entry_id}/recall
+  Desktop action: Recall entry
+  Query parameters: —
+
+POST /api/library/{entry_id}/fork
+  Desktop action: Fork entry
+  Query parameters: —
+
+POST /api/sessions/{session_id}/mark-ready-for-review
+  Desktop action: Mark ready for review
+  Query parameters: —
+
+GET /api/sessions/{session_id}/shareable-link
+  Desktop action: Get a shareable link
+  Query parameters: —
+
+GET /api/sessions/{session_id}/shareable-files
+  Desktop action: Get shareable files
+  Query parameters: —
+
+GET /api/sessions/shared/{token}
+  Desktop action: Inspect shared snapshot
+  Query parameters: —
+
+POST /api/sessions/shared/{token}/import
+  Desktop action: Import shared pipeline
+  Query parameters: —
+
+Approvals, reviews, mailbox and quotas
+
+These actions depend on the signed-in identity, its workflow relationships and the revision under review.
+
+GET /api/workflow/quota/me
+  Desktop action: Read the current user’s quota
+  Query parameters: —
+
+GET /api/workflow/quota/identities/{identity_id}
+  Desktop action: Read an identity’s quota
+  Query parameters: —
+
+POST /api/workflow/quota/identities/{identity_id}
+  Desktop action: Set identity quota
+  Query parameters: —
+
+POST /api/workflow/quota/identities/{identity_id}/revoke
+  Desktop action: Revoke identity quota
+  Query parameters: —
+
+POST /api/sessions/{session_id}/approvals
+  Desktop action: Request approval
+  Query parameters: —
+
+GET /api/approvals/inbox
+  Desktop action: List incoming approvals
+  Query parameters: —
+
+GET /api/approvals/sent
+  Desktop action: List sent approvals
+  Query parameters: —
+
+POST /api/approvals/{approval_id}/decide
+  Desktop action: Decide an approval request
+  Query parameters: —
+
+POST /api/approvals/{approval_id}/withdraw
+  Desktop action: Withdraw an approval request
+  Query parameters: —
+
+GET /api/workflow/inspect/{session_id}/{state_id}
+  Desktop action: Inspect workflow state
+  Query parameters: —
+
+GET /api/workflow/audit-view
+  Desktop action: Workflow audit view
+  Query parameters: —
+
+POST /api/sessions/{session_id}/reviews
+  Desktop action: Request review
+  Query parameters: —
+
+GET /api/reviews/inbox
+  Desktop action: List incoming review requests
+  Query parameters: —
+
+POST /api/reviews/{request_id}/attest
+  Desktop action: Attest review
+  Query parameters: —
+
+POST /api/reviews/{request_id}/cancel
+  Desktop action: Cancel review
+  Query parameters: —
+
+GET /api/workflow/mailbox/summary
+  Desktop action: Mailbox summary
+  Query parameters: —
+
+GET /api/workflow/mailbox/inbox
+  Desktop action: Mailbox inbox
+  Query parameters: —
+
+GET /api/workflow/mailbox/sent
+  Desktop action: Mailbox sent
+  Query parameters: —
+
+GET /api/workflow/mailbox/approvers
+  Desktop action: Mailbox approvers
+  Query parameters: —
+
+POST /api/workflow/mailbox/{approval_id}/seen
+  Desktop action: Mark a mailbox item as seen
+  Query parameters: —
+
+People and identity administration
+
+A signed-in user can read their own people capabilities. Use those flags to decide which directory, local-account and identity-management actions to offer.
+
+GET /api/auth/admin/users
+  Desktop action: List users
+  Query parameters: —
+
+POST /api/auth/admin/users
+  Desktop action: Create user
+  Query parameters: —
+
+POST /api/auth/admin/users/{user_id}/reset-password
+  Desktop action: Reset password
+  Query parameters: —
+
+DELETE /api/auth/admin/users/{user_id}
+  Desktop action: Delete user
+  Query parameters: —
+
+GET /api/auth/admin/identities
+  Desktop action: List identities
+  Query parameters: access_state, limit, offset
+
+POST /api/auth/admin/identities
+  Desktop action: Pre-provision an identity
+  Query parameters: —
+
+POST /api/auth/admin/identities/purge-pending
+  Desktop action: Purge pending identities
+  Query parameters: —
+
+POST /api/auth/admin/identities/{identity_id}/activate
+  Desktop action: Activate identity
+  Query parameters: —
+
+POST /api/auth/admin/identities/{identity_id}/enable
+  Desktop action: Enable identity
+  Query parameters: —
+
+POST /api/auth/admin/identities/{identity_id}/disable
+  Desktop action: Disable identity
+  Query parameters: —
+
+GET /api/auth/admin/roles
+  Desktop action: List roles
+  Query parameters: identity_id, include_revoked, limit, offset
+
+POST /api/auth/admin/roles
+  Desktop action: Grant role
+  Query parameters: —
+
+POST /api/auth/admin/roles/{role_id}/revoke
+  Desktop action: Revoke role
+  Query parameters: —
+
+GET /api/auth/admin/relationships
+  Desktop action: List relationships
+  Query parameters: identity_id, include_revoked, limit, offset
+
+POST /api/auth/admin/relationships
+  Desktop action: Assert relationship
+  Query parameters: —
+
+POST /api/auth/admin/relationships/{relationship_id}/revoke
+  Desktop action: Revoke relationship
+  Query parameters: —
+
+GET /api/auth/admin/people/capabilities
+  Desktop action: Read capabilities
+  Query parameters: —
+
+GET /api/auth/admin/people/labels
+  Desktop action: Read labels
+  Query parameters: identity_id
+
+GET /api/auth/admin/people/identity/{identity_id}
+  Desktop action: Look up a person by identity
+  Query parameters: —
+
+GET /api/auth/admin/people/local/{username}
+  Desktop action: Look up a local account
+  Query parameters: —
+
+GET /api/auth/admin/people
+  Desktop action: List people
+  Query parameters: q, status, provider, type, limit, offset
+
+Tutorial
+
+These calls support clients that offer the guided tutorial.
+
+GET /api/tutorial/{session_id}/sample
+  Desktop action: Get tutorial sample
+  Query parameters: —
+
+GET /api/tutorial/{session_id}/readiness
+  Desktop action: Get readiness
+  Query parameters: —
+
+POST /api/tutorial/run
+  Desktop action: Run tutorial
+  Query parameters: —
+
+POST /api/tutorial/cancel
+  Desktop action: Cancel tutorial
+  Query parameters: —
+
+DELETE /api/tutorial/orphans
+  Desktop action: Delete abandoned tutorial sessions
+  Query parameters: —
+
+POST /api/tutorial/abandon
+  Desktop action: Report tutorial abandonment
+  Query parameters: —
