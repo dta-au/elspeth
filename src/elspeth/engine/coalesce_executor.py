@@ -399,15 +399,7 @@ def build_coalesce_merge(
             raise RuntimeError(
                 f"select_branch is None for select merge strategy at coalesce '{settings.name}'. This indicates a config validation bug."
             )
-        selected_entry = pending.branches[settings.select_branch]
-        selected_contract = selected_entry.token.row_data.contract
-        if selected_contract is None:
-            raise OrchestrationInvariantError(
-                f"Token {selected_entry.token.token_id} on branch '{settings.select_branch}' has no contract. "
-                f"Cannot coalesce without contracts on all parents. "
-                f"This indicates a bug in fork or transform execution."
-            )
-        merged_contract = selected_contract
+        merged_contract = branch_contracts[settings.select_branch]
 
     else:
         raise RuntimeError(f"Unknown merge strategy: {settings.merge}")
@@ -1039,47 +1031,6 @@ class CoalesceExecutor:
         )
         return decision.action is CoalesceAction.MERGE
 
-    def _get_lost_branch_expected_fields(
-        self,
-        coalesce_name: str,
-        lost_branches: dict[str, str],
-    ) -> dict[str, tuple[str, ...]] | None:
-        """Look up expected fields for lost branches.
-
-        Returns a mapping of branch name to the tuple of guaranteed field names
-        that branch would have contributed, or None in cases where field
-        information is unavailable.
-
-        Semantics of None:
-        - Branch schemas were not registered for this coalesce point (observed-mode)
-        - No branches were lost (nothing to report)
-        - Lost branches exist but none had registered schemas
-
-        An empty dict is never returned — it collapses to None for simpler
-        downstream handling (callers only need to check ``is not None``).
-
-        Args:
-            coalesce_name: Name of the coalesce configuration
-            lost_branches: Mapping of branch name to loss reason
-
-        Returns:
-            Mapping of lost branch name to its expected fields, or None if
-            field information is unavailable (see semantics above).
-        """
-        if not lost_branches:
-            return None
-
-        branch_fields = self._registered_branch_expected_fields(coalesce_name)
-        if branch_fields is None:
-            return None
-        result: dict[str, tuple[str, ...]] = {}
-        for branch_name in lost_branches:
-            if branch_name in branch_fields:
-                result[branch_name] = branch_fields[branch_name]
-            # If branch_name not in branch_fields, the branch used observed-mode
-            # schema with no declared fields — omit from result rather than crash.
-        return result if result else None
-
     def _registered_output_schema(self, coalesce_name: str) -> SchemaContract | None:
         try:
             return self._output_schemas[coalesce_name]
@@ -1186,7 +1137,9 @@ class CoalesceExecutor:
                 expected_branches=tuple(settings.branches),
                 branches_arrived=tuple(pending.branches.keys()),
                 branches_lost=pending.lost_branches,
-                lost_branch_expected_fields=self._get_lost_branch_expected_fields(coalesce_name, pending.lost_branches),
+                lost_branch_expected_fields=_lost_branch_expected_fields(
+                    self._registered_branch_expected_fields(coalesce_name), pending.lost_branches
+                ),
                 quorum_required=settings.quorum_count,
                 timeout_seconds=settings.timeout_seconds,
             )
