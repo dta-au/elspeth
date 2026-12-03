@@ -29,6 +29,7 @@ from elspeth.contracts.plugin_protocols import DisplayHeaderHost
 
 if TYPE_CHECKING:
     from elspeth.contracts.contexts import SinkContext
+    from elspeth.contracts.schema_contract import SchemaContract
 
 
 def init_display_headers(
@@ -131,16 +132,19 @@ def resolve_contract_from_context_if_needed(sink: DisplayHeaderHost, ctx: SinkCo
         sink: Sink instance with display header state.
         ctx: Plugin context with potential contract from orchestrator.
     """
-    if sink._headers_mode != HeaderMode.ORIGINAL:
-        return
-    if ctx.contract is None:
+    if ctx.contract is not None:
+        bind_original_header_contract(sink, ctx.contract)
+
+
+def bind_original_header_contract(sink: DisplayHeaderHost, incoming: SchemaContract) -> None:
+    """Preserve each original spelling before batch joins can discard disagreement."""
+    if sink._headers_mode != HeaderMode.ORIGINAL or sink._output_contract is incoming:
         return
     if sink._output_contract is None:
-        sink._output_contract = ctx.contract
+        sink._output_contract = incoming
         return
 
     existing = sink._output_contract
-    incoming = ctx.contract
 
     existing_original_by_normalized = {field.normalized_name: field.original_name for field in existing.fields}
     conflicts: list[str] = []

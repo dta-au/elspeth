@@ -1095,6 +1095,10 @@ class SinkProtocol(_PluginReferenceContent, _PluginAssistanceHooks, Protocol):
         """
         ...
 
+    def bind_original_header_contract(self, contract: "SchemaContract") -> None:
+        """Bind the original column spellings of a member about to be published."""
+        ...
+
     @classmethod
     def get_config_model(cls, config: dict[str, Any] | None = None) -> type[PluginConfigProtocol] | None:
         """Return the Pydantic config model for this plugin type.

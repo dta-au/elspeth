@@ -2465,6 +2465,16 @@ class BaseSink(ABC, SinkEffectContract):
         """
         self._output_contract = contract
 
+    def bind_original_header_contract(self, contract: SchemaContract) -> None:
+        """Accumulate this member's column spellings for original-header output."""
+        from elspeth.contracts.errors import PluginContractViolation
+        from elspeth.plugins.infrastructure.display_headers import bind_original_header_contract
+
+        try:
+            bind_original_header_contract(self, contract)
+        except ValueError as exc:
+            raise PluginContractViolation(str(exc)) from exc
+
     # === Diversion Infrastructure ===
 
     def _divert_row(self, row_data: dict[str, Any], *, row_index: int, reason: str) -> None:

@@ -536,6 +536,7 @@ class SinkExecutor:
         run_id: str,
         node_id: str,
         row_contracts: Sequence[SchemaContract | None] | None,
+        run_mode: RunMode,
     ) -> None:
         """Run Layer 1 boundary contracts once per row before sink validation.
 
@@ -576,6 +577,11 @@ class SinkExecutor:
                 ),
                 outputs=BoundaryOutputs(),
             )
+        # Batch joins can normalize disagreeing spellings. Bind each member's
+        # own contract, including only the diverted members for a failsink.
+        if run_mode is RunMode.LIVE and sink.needs_resume_field_resolution:
+            for token in tokens:
+                sink.bind_original_header_contract(token.row_data.contract)
 
     def _merge_batch_contract(self, tokens: list[TokenInfo]) -> SchemaContract:
         """Describe the sink-bound tokens' row contracts with one batch contract.
@@ -777,6 +783,7 @@ class SinkExecutor:
                 run_id=self._run_id,
                 node_id=sink_node_id,
                 row_contracts=row_contracts,
+                run_mode=ctx.run_mode,
             )
             self._validate_sink_input(sink, rows, contracts=row_contracts)
         except (DeclarationContractViolation, AggregateDeclarationContractViolation, PluginContractViolation) as violation:
@@ -1190,6 +1197,7 @@ class SinkExecutor:
                 run_id=self._run_id,
                 node_id=failsink_node_id,
                 row_contracts=None,
+                run_mode=ctx.run_mode,
             )
             self._validate_sink_input(failsink, enriched_rows, skip_schema=True)
         except (DeclarationContractViolation, AggregateDeclarationContractViolation, PluginContractViolation) as violation:
