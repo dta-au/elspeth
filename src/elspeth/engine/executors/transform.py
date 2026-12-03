@@ -828,7 +828,7 @@ class TransformExecutor:
         Error Routing:
         - TransformResult.error() is a LEGITIMATE processing failure
         - Routes to configured sink via transform.on_error
-        - RuntimeError if transform errors without on_error config
+        - OrchestrationInvariantError if transform errors without on_error config
         - A raised ``PluginContractViolation`` that is not registered Tier 1 —
           the preflight collision and input-schema checks, the output checks
           including the ADR-050 declared-type check, a plugin's own raise — is
@@ -861,7 +861,7 @@ class TransformExecutor:
 
         Raises:
             Exception: Re-raised from transform.process() after recording failure
-            RuntimeError: Transform returned error but has no on_error configured
+            OrchestrationInvariantError: Transform returned an error without on_error configured
         """
         permit = admit_work(ctx.shutdown_event)
         if permit is None:

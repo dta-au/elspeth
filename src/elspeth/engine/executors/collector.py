@@ -198,26 +198,10 @@ class CollectorExecutor:
         self._transforms: dict[str, BatchTransformProtocol] = {}
         # (collector_name, group_id) -> _PendingGroup
         self._pending: dict[tuple[str, str], _PendingGroup] = {}
-        # (collector_name, group_id) -> the settled member token_ids at
-        # closure time (I-3, fix round 2): lets accept() distinguish a
-        # same-token post-closure redelivery (CAS-fenced idempotent skip,
-        # spec §5) from a genuinely distinct post-closure arrival (engine
-        # bug). The settled set reads as empty in TWO cases (fix round 3,
-        # META-20b — documented rather than fixed in-memory): (1) closures
-        # this process only DISCOVERED durably (_check_landscape_for_completion)
-        # rather than performed itself, and (2) a closure THIS process DID
-        # perform, whose key was later evicted by the max_completed_keys
-        # FIFO below — the settled set lives INSIDE this same
-        # OrderedDict, so eviction discards it along with the key, and a
-        # legitimate same-token redelivery arriving after eviction falls
-        # through to the AuditIntegrityError exactly like the durable-
-        # discovery case. Both are the same class of gap and the honest
-        # fix is a durable one: a takeover has case (1) regardless, and
-        # Task 7's restore mechanism must already reconstruct this memory
-        # from durable state — a second in-memory structure with its own
-        # bound would close the eviction half while leaving the takeover
-        # half open, closing half the gap while appearing to close all of
-        # it. Deliberately not attempted here; carried into Task 7's scope.
+        # Live closure and journal restore record settled member token IDs so
+        # accept() can recognize a redelivery. After eviction or on first
+        # discovery by _check_landscape_for_completion, the completion lookup
+        # establishes only that the group closed and stores an empty set.
         self._completed_keys: OrderedDict[tuple[str, str], frozenset[str]] = OrderedDict()
         self._max_completed_keys = max_completed_keys
         # Groups restore_from_journal installed with an ALREADY-complete
@@ -295,18 +279,8 @@ class CollectorExecutor:
         # re-breaking the I-3 skip everywhere. Any future change to this
         # condition must preserve the short-circuit shape exactly.
         if key in self._completed_keys or self._check_landscape_for_completion(collector_name, group_id):
-            # I-3 (fix round 2): the old message claimed "the pending-entry
-            # check below" skips same-token redelivery, but closure DELETES
-            # the pending entry — that check is unreachable from here, so
-            # every post-closure arrival used to crash, contradicting spec
-            # §5's "duplicate arrival of the SAME token for a settled member
-            # is a CAS-fenced idempotent skip". settled_token_ids (recorded
-            # by every in-process close path) now makes that distinction
-            # directly: this exact token already settled here -> skip;
-            # anything else -> still a genuine engine bug. Empty when this
-            # process only DISCOVERED completion durably rather than
-            # performed it — that cross-process redelivery history belongs
-            # to Task 7's restore mechanism, not this executor.
+            # A live or restored settled set proves same-token redelivery.
+            # A completion discovered by the lookup alone has no token IDs.
             settled_token_ids = self._completed_keys[key] if key in self._completed_keys else frozenset()
             if token.token_id in settled_token_ids:
                 slog.info(
@@ -665,8 +639,7 @@ class CollectorExecutor:
         redelivery needs, META-20b — and M-4's open-hold cross-check) all
         live in :class:`CollectorJournalRestorer`. This method applies the
         result: completed groups seed ``self._completed_keys`` with their
-        REAL settled sets (not the empty default this class's other five
-        ``_mark_completed`` call sites use); pending groups rebuild through
+        settled token IDs. Pending groups rebuild through
         ``_open_group`` (I-6 — roster/ordinals re-derived from the durable
         authorities, never trusted from the journal) with a per-member
         roster/ordinal cross-check identical to ``accept()``'s own

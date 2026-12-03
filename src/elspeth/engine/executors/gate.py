@@ -267,7 +267,9 @@ class GateExecutor:
         Raises:
             MissingEdgeError: If routing refers to an unregistered edge
             ValueError: If condition result doesn't match any route label
-            RuntimeError: If fork destination without token_manager
+            OrchestrationInvariantError: If a fork lacks branches or a token manager
+            ExpressionEvaluationError: If evaluation fails and on_error is unset
+            TypeError: If the result is neither a bool nor a string
         """
         # Resolve step position from node_id (injected StepResolver)
         step = self._step_resolver(NodeID(node_id))
