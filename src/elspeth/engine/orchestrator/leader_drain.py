@@ -65,6 +65,7 @@ if TYPE_CHECKING:
     from elspeth.engine.orchestrator.checkpointing import CheckpointCoordinator
     from elspeth.engine.orchestrator.ports import EndOfInputBarrierProcessorPort, LateWorkDrainPort
     from elspeth.engine.orchestrator.run_context_factory import RunContextFactory
+    from elspeth.engine.orchestrator.run_mode_policy import AdmittedRun
     from elspeth.engine.orchestrator.run_state import (
         GraphArtifacts,
         PendingTokenMap,
@@ -108,6 +109,7 @@ class LeaderDrainCoordinator:
         graph: ExecutionGraph,
         settings: ElspethSettings | None = None,
         *,
+        admitted_run: AdmittedRun | None = None,
         payload_store: PayloadStore,
         shutdown_event: threading.Event | None = None,
         coordination_token: CoordinationToken,
@@ -159,6 +161,7 @@ class LeaderDrainCoordinator:
             settings,
             artifacts,
             payload_store,
+            admitted_run=admitted_run,
             shutdown_event=shutdown_event,
             coordination_token=coordination_token,
         )

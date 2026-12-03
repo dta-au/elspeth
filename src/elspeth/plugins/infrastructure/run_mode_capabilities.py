@@ -249,27 +249,35 @@ def admit_nonlive_plugin_classes(settings: ElspethSettings) -> None:
                 raise OrchestrationInvariantError(f"Replay/verify {kind} plugin {name!r} is not the reviewed built-in class")
 
 
-def admit_nonlive_runtime_plugin_instances(config: PipelineConfig, settings: ElspethSettings) -> None:
-    """Refuse unreviewed instances passed directly to the orchestrator."""
+def admit_nonlive_runtime_plugin_instances(config: PipelineConfig, settings: ElspethSettings) -> tuple[tuple[object, type], ...]:
+    """Bind each runtime instance to the canonical class that admitted it."""
     precheck_nonlive_plugin_names(settings)
     if set(config.sources) != set(settings.sources) or set(config.sinks) != set(settings.sinks):
         raise OrchestrationInvariantError("Replay/verify runtime plugin names disagree with settings")
+    bindings: list[tuple[object, type]] = []
     for name, source_instance in config.sources.items():
         module_name, class_name = _SOURCE_CLASSES[settings.sources[name].plugin]
-        if type(source_instance) is not vars(import_module(module_name))[class_name]:
+        expected = vars(import_module(module_name))[class_name]
+        if type(source_instance) is not expected:
             raise OrchestrationInvariantError(f"Replay/verify source {name!r} is not the reviewed built-in class")
+        bindings.append((source_instance, expected))
     for name, sink_instance in config.sinks.items():
         module_name, class_name = _SINK_CLASSES[settings.sinks[name].plugin]
-        if type(sink_instance) is not vars(import_module(module_name))[class_name]:
+        expected = vars(import_module(module_name))[class_name]
+        if type(sink_instance) is not expected:
             raise OrchestrationInvariantError(f"Replay/verify sink {name!r} is not the reviewed built-in class")
+        bindings.append((sink_instance, expected))
     requested_transform_names = {
         plugin.plugin for collection in (settings.transforms, settings.aggregations, settings.collectors) for plugin in collection
     }
-    approved_transform_types = {
+    approved_transform_types = tuple(
         vars(import_module(_TRANSFORM_CLASSES[name][0]))[_TRANSFORM_CLASSES[name][1]] for name in requested_transform_names
-    }
+    )
     for transform_instance in config.transforms:
-        if type(transform_instance) not in approved_transform_types:
+        transform_type = type(transform_instance)
+        if not any(transform_type is expected for expected in approved_transform_types):
             raise OrchestrationInvariantError(
                 f"Replay/verify transform class {type(transform_instance).__qualname__!r} is not a reviewed built-in class"
             )
+        bindings.append((transform_instance, transform_type))
+    return tuple(bindings)

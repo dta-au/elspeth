@@ -439,7 +439,7 @@ def test_nonlive_admission_refuses_every_unmodeled_side_channel(field: str, valu
 def test_live_admission_does_not_query_replay_evidence() -> None:
     db = Mock(spec=LandscapeDB)
     admit_nonlive_settings(_settings(RunMode.LIVE))
-    with patch("elspeth.engine.orchestrator.run_modes.RecorderFactory.read_only") as read_only:
+    with patch("elspeth.engine.orchestrator.run_mode_policy.RecorderFactory.read_only") as read_only:
         admit_source_run(db, RuntimeRunMode(mode=RunMode.LIVE, replay_from=None))
     read_only.assert_not_called()
 
@@ -450,7 +450,7 @@ def test_source_run_admission_refuses_mutable_or_uncommitted_history(failure: st
     settings = _settings(RunMode.REPLAY)
     mode = resolve_runtime_run_mode(_pipeline(settings), settings)
     source = SimpleNamespace(status=RunStatus.RUNNING if failure == "moving" else RunStatus.COMPLETED, completed_at=None)
-    with patch("elspeth.engine.orchestrator.run_modes.RecorderFactory.read_only") as read_only:
+    with patch("elspeth.engine.orchestrator.run_mode_policy.RecorderFactory.read_only") as read_only:
         read_only.return_value.run_lifecycle.get_run.return_value = source
         with pytest.raises(
             OrchestrationInvariantError,

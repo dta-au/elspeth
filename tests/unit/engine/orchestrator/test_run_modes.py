@@ -13,7 +13,8 @@ from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.core.config import ElspethSettings, resolve_config
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.engine.orchestrator import Orchestrator
-from elspeth.engine.orchestrator.run_modes import admit_source_run, resolve_runtime_run_mode
+from elspeth.engine.orchestrator.run_mode_policy import require_runtime_run_mode
+from elspeth.engine.orchestrator.run_modes import RunModeAdmissions, admit_source_run, resolve_runtime_run_mode
 from elspeth.engine.orchestrator.types import PipelineConfig
 from elspeth.plugins.sinks.csv_sink import CSVSink
 from elspeth.plugins.sources.csv_source import CSVSource
@@ -93,6 +94,45 @@ def test_nonlive_mode_refuses_caller_supplied_noop_validator() -> None:
             config=resolve_config(settings),
             nonlive_plugin_validator=lambda *_: None,
         )
+
+
+@pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
+def test_direct_python_run_checks_exact_instances_before_database_setup(tmp_path: Path, mode: RunMode) -> None:
+    settings = _settings(mode)
+    sink = CSVSink({"path": str(tmp_path / "output.csv"), "schema": {"mode": "observed"}})
+    config = replace(_pipeline(settings), sinks={"output": sink})
+    db = make_landscape_db()
+    try:
+        orchestrator = Orchestrator(db)
+        with patch.object(orchestrator, "_initialize_database_phase") as initialize:
+            with pytest.raises(OrchestrationInvariantError, match="does not exist"):
+                orchestrator.run(config, cast(Any, object()), settings, payload_store=MockPayloadStore())
+            other = replace(config, sources={"primary": cast(SourceProtocol, object())})
+            with pytest.raises(OrchestrationInvariantError, match="not the reviewed built-in class"):
+                orchestrator.run(other, cast(Any, object()), settings, payload_store=MockPayloadStore())
+            initialize.assert_not_called()
+    finally:
+        db.close()
+
+
+def test_nonlive_engine_check_requires_original_issued_bundle_and_inputs() -> None:
+    settings = _settings(RunMode.REPLAY)
+    config = _pipeline(settings)
+    owner = RunModeAdmissions()
+    mode, admission = owner.admit(config, settings)
+    assert admission is not None
+    settings.sources.clear()
+    assert "primary" in admission.settings.sources
+    assert require_runtime_run_mode(config, admission.settings, admission, owner.issued) == mode
+    for absent_or_copied in (None, replace(admission)):
+        with pytest.raises(OrchestrationInvariantError, match="requires application admission"):
+            require_runtime_run_mode(config, admission.settings, absent_or_copied, owner.issued)
+    with pytest.raises(OrchestrationInvariantError, match="requires application admission"):
+        require_runtime_run_mode(config, admission.settings, admission, RunModeAdmissions().issued)
+    with pytest.raises(OrchestrationInvariantError, match="different inputs"):
+        require_runtime_run_mode(replace(config), admission.settings, admission, owner.issued)
+    with pytest.raises(OrchestrationInvariantError, match="different inputs"):
+        require_runtime_run_mode(config, admission.settings.model_copy(), admission, owner.issued)
 
 
 @pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])

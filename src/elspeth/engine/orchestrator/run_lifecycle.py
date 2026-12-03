@@ -67,7 +67,7 @@ from elspeth.engine.orchestrator.export import (
     prepare_audit_export_binding,
 )
 from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
-from elspeth.engine.orchestrator.run_modes import admit_source_run, resolve_runtime_run_mode
+from elspeth.engine.orchestrator.run_mode_policy import AdmittedRun, admit_source_run, require_runtime_run_mode
 from elspeth.engine.orchestrator.run_state import _RunFailedWithPartialResultError
 from elspeth.engine.orchestrator.run_status import (
     assert_bound_groups_settled_from_audit,
@@ -133,6 +133,7 @@ class ExecuteRun(Protocol):
         graph: ExecutionGraph,
         settings: ElspethSettings | None = None,
         *,
+        admitted_run: AdmittedRun | None = None,
         payload_store: PayloadStore,
         shutdown_event: threading.Event | None = None,
         coordination_token: CoordinationToken,
@@ -153,7 +154,9 @@ class RunLifecycleCoordinator:
         checkpoints: CheckpointCoordinator,
         span_factory: SpanFactory,
         canonical_version: str,
+        issued_runs: Mapping[int, AdmittedRun] | None = None,
     ) -> None:
+        self._issued_runs = issued_runs if issued_runs is not None else {}
         self._db = db
         self._events = events
         self._ceremony = ceremony
@@ -429,6 +432,7 @@ class RunLifecycleCoordinator:
         graph: ExecutionGraph | None = None,
         settings: ElspethSettings | None = None,
         *,
+        admitted_run: AdmittedRun | None = None,
         payload_store: PayloadStore,
         audit_export_content_store: AuditExportContentStore | None = None,
         audit_export_content_store_resolver: AuditExportContentStoreResolver | None = None,
@@ -463,7 +467,7 @@ class RunLifecycleCoordinator:
         if payload_store is None:
             raise OrchestrationInvariantError("PayloadStore is required for audit compliance.")
 
-        runtime_mode = resolve_runtime_run_mode(config, settings)
+        runtime_mode = require_runtime_run_mode(config, settings, admitted_run, self._issued_runs)
         admit_source_run(self._db, runtime_mode, current_run_id=run_id)
         audited_sources: Mapping[str, AuditedSource] | None = None
         if runtime_mode.mode is not RunMode.LIVE:
@@ -596,6 +600,7 @@ class RunLifecycleCoordinator:
                     config,
                     graph,
                     settings,
+                    admitted_run=admitted_run,
                     payload_store=payload_store,
                     shutdown_event=active_event,
                     coordination_token=coordination_token,

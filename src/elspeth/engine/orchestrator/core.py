@@ -47,7 +47,7 @@ from elspeth.engine.orchestrator.processor_factory import ProcessorFactory
 from elspeth.engine.orchestrator.resume import ResumeCoordinator
 from elspeth.engine.orchestrator.run_context_factory import RunContextFactory
 from elspeth.engine.orchestrator.run_lifecycle import RunLifecycleCoordinator
-from elspeth.engine.orchestrator.run_modes import RuntimeRunMode, resolve_runtime_run_mode
+from elspeth.engine.orchestrator.run_modes import RunModeAdmissions, RuntimeRunMode, resolve_runtime_run_mode
 from elspeth.engine.orchestrator.run_state import (
     _RunFailedWithPartialResultError as _RunFailedWithPartialResultError,
 )
@@ -81,6 +81,7 @@ if TYPE_CHECKING:
     from elspeth.core.rate_limit import RateLimitRegistry
     from elspeth.engine.clock import Clock
     from elspeth.engine.orchestrator.ports import TelemetryManagerProtocol
+    from elspeth.engine.orchestrator.run_mode_policy import AdmittedRun
     from elspeth.engine.orchestrator.run_state import GraphArtifacts
     from elspeth.engine.orchestrator.types import (
         PipelineConfig,
@@ -145,7 +146,9 @@ class Orchestrator:
             telemetry=self._telemetry,
             coalesce_completed_keys_limit=self._coalesce_completed_keys_limit,
         )
+        self._run_mode_admissions = RunModeAdmissions()
         self._context_factory = RunContextFactory(
+            issued_runs=self._run_mode_admissions.issued,
             llm_call_governance=llm_call_governance,
             ceremony=self._ceremony,
             rate_limit_registry=self._rate_limit_registry,
@@ -180,6 +183,7 @@ class Orchestrator:
             source_driver=self._source_driver,
         )
         self._run_lifecycle = RunLifecycleCoordinator(
+            issued_runs=self._run_mode_admissions.issued,
             db=self._db,
             events=self._events,
             ceremony=self._ceremony,
@@ -281,7 +285,9 @@ class Orchestrator:
         Raises:
             OrchestrationInvariantError: If graph or payload_store is not provided
         """
-        runtime_mode = resolve_runtime_run_mode(config, settings)
+        runtime_mode, admitted_run = self._run_mode_admissions.admit(config, settings)
+        if admitted_run is not None:
+            settings = admitted_run.settings
 
         require_sink_effect_admission(
             config.sinks,
@@ -295,6 +301,7 @@ class Orchestrator:
             config,
             graph,
             settings,
+            admitted_run=admitted_run,
             payload_store=payload_store,
             audit_export_content_store=audit_export_content_store,
             audit_export_content_store_resolver=audit_export_content_store_resolver,
@@ -337,6 +344,7 @@ class Orchestrator:
         graph: ExecutionGraph,
         settings: ElspethSettings | None = None,
         *,
+        admitted_run: AdmittedRun | None = None,
         payload_store: PayloadStore,
         shutdown_event: threading.Event | None = None,
         coordination_token: CoordinationToken,
@@ -356,6 +364,7 @@ class Orchestrator:
                 config,
                 graph,
                 settings,
+                admitted_run=admitted_run,
                 payload_store=payload_store,
                 shutdown_event=shutdown_event,
                 coordination_token=coordination_token,

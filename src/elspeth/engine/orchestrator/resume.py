@@ -94,7 +94,7 @@ from elspeth.engine.orchestrator.outcomes import (
     handle_row_union_timeouts,
 )
 from elspeth.engine.orchestrator.quarantine_router import QuarantineRouter
-from elspeth.engine.orchestrator.run_modes import refuse_nonlive_resume
+from elspeth.engine.orchestrator.run_mode_policy import refuse_nonlive_resume
 from elspeth.engine.orchestrator.run_state import (
     GraphArtifacts,
     LoopContext,

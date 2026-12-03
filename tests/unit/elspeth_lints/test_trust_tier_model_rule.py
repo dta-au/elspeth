@@ -3681,6 +3681,21 @@ class TestLayerImportScanner:
         assert violations[0].file_fingerprint == self._file_fingerprint(source)
         assert tc == []
 
+    @pytest.mark.parametrize("prefix", ["", "elspeth/"])
+    def test_run_composition_boundary_in_both_directions(self, tmp_path: Path, prefix: str) -> None:
+        facade = prefix + "engine/orchestrator/core.py"
+        runtime = prefix + "engine/orchestrator/leader_drain.py"
+        policy = "from elspeth.plugins.infrastructure import run_mode_capabilities\n"
+        assert self._scan(tmp_path, facade, policy) == ([], [])
+        assert [item.rule_id for item in self._scan(tmp_path, runtime, policy)[0]] == ["L1"]
+        for statement in (
+            "from elspeth.engine.orchestrator import Orchestrator",
+            "from .core import Orchestrator",
+            "from . import core",
+        ):
+            assert [item.rule_id for item in self._scan(tmp_path, runtime, statement)[0]] == ["L1"]
+        assert self._scan(tmp_path, runtime, "from . import leader_drain") == ([], [])
+
     def test_directory_scan_excludes_nested_agent_worktrees(
         self,
         tmp_path: Path,
