@@ -13,7 +13,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC
+from datetime import UTC, datetime
 from hashlib import sha256
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
@@ -23,11 +23,14 @@ from rfc8785 import CanonicalizationError
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts import (
     AggregationMemberAction,
+    GateEvaluated,
     PayloadNotFoundError,
     RouteDestination,
     RowResult,
     SourceRow,
+    TokenCompleted,
     TokenInfo,
+    TransformCompleted,
     TransformResult,
 )
 from elspeth.contracts.audit import TokenRef
@@ -1028,11 +1031,6 @@ class RowProcessor:
         if self._telemetry_manager is None:
             return
 
-        from datetime import datetime
-
-        from elspeth.contracts import TransformCompleted
-        from elspeth.contracts.enums import NodeStateStatus
-
         status = NodeStateStatus.COMPLETED if transform_result.status == "success" else NodeStateStatus.FAILED
 
         # node_id is assigned during DAG construction in from_plugin_instances()
@@ -1075,10 +1073,6 @@ class RowProcessor:
         if self._telemetry_manager is None:
             return
 
-        from datetime import datetime
-
-        from elspeth.contracts import GateEvaluated
-
         self._emit_telemetry(
             GateEvaluated(
                 timestamp=datetime.now(UTC),
@@ -1112,10 +1106,6 @@ class RowProcessor:
         """
         if self._telemetry_manager is None:
             return
-
-        from datetime import datetime
-
-        from elspeth.contracts import TokenCompleted
 
         self._emit_telemetry(
             TokenCompleted(
@@ -2482,22 +2472,22 @@ class RowProcessor:
         # RetryManager (pre-attempt check or backoff wait — never crosses a
         # NodeStateGuard, so it carries no stamp) can still attribute its
         # DIVERT routing_event to the state that actually failed.
-        attempt_tracker = {"current": attempt_offset}
-        state_tracker: dict[str, str | None] = {"last_failed_state_id": None}
+        next_attempt = attempt_offset
+        last_failed_state_id: str | None = None
         operation_invoked = False
 
         def execute_attempt() -> tuple[TransformResult, TokenInfo, str | None]:
-            nonlocal operation_invoked
+            nonlocal last_failed_state_id, next_attempt, operation_invoked
             operation_invoked = True
-            attempt = attempt_tracker["current"]
-            attempt_tracker["current"] += 1
+            attempt = next_attempt
+            next_attempt += 1
             # The state id belongs to this attempt, never merely the most
             # recent stamped attempt. Keep it across RetryManager backoff so a
             # shutdown there can cite the attempt that just failed, but clear
             # it once the next plugin invocation actually begins. An
             # unstamped final failure must fail closed rather than attach its
             # DIVERT to an earlier attempt.
-            state_tracker["last_failed_state_id"] = None
+            last_failed_state_id = None
             try:
                 return self._transform_executor.execute_transform(
                     transform=transform,
@@ -2508,7 +2498,7 @@ class RowProcessor:
             except BaseException as e:
                 stamped = stamped_node_state_id(e)
                 if stamped is not None:
-                    state_tracker["last_failed_state_id"] = stamped
+                    last_failed_state_id = stamped
                 raise
 
         def is_retryable(e: BaseException) -> bool:
@@ -2534,24 +2524,24 @@ class RowProcessor:
             if (
                 allow_unstarted_shutdown
                 and isinstance(e, WorkAdmissionRefused)
-                and (not operation_invoked or attempt_tracker["current"] == attempt_offset + 1)
+                and (not operation_invoked or next_attempt == attempt_offset + 1)
                 and stamped_node_state_id(e) is None
-                and state_tracker["last_failed_state_id"] is None
+                and last_failed_state_id is None
             ):
                 raise UnstartedWorkInterrupted from e
             # An earlier attempt of this transform is partial work too: the
             # stop arrived in its backoff wait (unstamped, citing the failed
             # attempt) or at or inside a later attempt.
-            earlier_attempt_ran = attempt_tracker["current"] > attempt_offset + 1 or (
-                stamped_node_state_id(e) is None and state_tracker["last_failed_state_id"] is not None
+            earlier_attempt_ran = next_attempt > attempt_offset + 1 or (
+                stamped_node_state_id(e) is None and last_failed_state_id is not None
             )
-            state_id = stamped_node_state_id(e) or state_tracker["last_failed_state_id"]
+            state_id = stamped_node_state_id(e) or last_failed_state_id
             if state_id is None:
                 state_id = self._record_pre_attempt_shutdown_state(
                     exc=e,
                     transform=transform,
                     token=token,
-                    attempt=attempt_tracker["current"],
+                    attempt=next_attempt,
                 )
             return self._convert_retryable_to_error_result(
                 e,
@@ -2572,7 +2562,7 @@ class RowProcessor:
                 token,
                 ctx,
                 reason="retry_exhausted",
-                state_id=state_tracker["last_failed_state_id"],
+                state_id=last_failed_state_id,
                 retryable=False,
                 attempts=e.attempts,
             )
@@ -2587,7 +2577,7 @@ class RowProcessor:
                 transform,
                 token,
                 ctx,
-                state_id=state_tracker["last_failed_state_id"],
+                state_id=last_failed_state_id,
             )
 
     def _record_source_node_state(
