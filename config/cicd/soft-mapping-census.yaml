@@ -297,10 +297,6 @@ files:
     Mapping[str, Any]: 1
   src/elspeth/engine/orchestrator/types.py:
     Mapping[str, Any]: 1
-  src/elspeth/engine/processor.py:
-    Mapping[str, object]: 1
-    dict[str, Any]: 1
-    dict[str, object]: 2
   src/elspeth/engine/spans.py:
     Mapping[str, Any]: 1
     dict[str, Any]: 5
@@ -1099,9 +1095,9 @@ files:
     dict[str, object]: 1
 totals:
   Mapping[str, Any]: 816
-  Mapping[str, object]: 316
+  Mapping[str, object]: 315
   MutableMapping[str, Any]: 9
   boundary: 70
-  dict[str, Any]: 1109
-  dict[str, object]: 393
-  soft: 2643
+  dict[str, Any]: 1108
+  dict[str, object]: 391
+  soft: 2639

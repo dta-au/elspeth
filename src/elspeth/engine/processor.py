@@ -143,6 +143,7 @@ from elspeth.contracts.errors import (
     PluginRetryableError,
     TransformErrorCategory,
     TransformErrorReason,
+    TransformSuccessReason,
 )
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.results import FailureInfo, failed_barrier_group_results
@@ -2580,55 +2581,11 @@ class RowProcessor:
                 state_id=last_failed_state_id,
             )
 
-    def _record_source_node_state(
-        self,
-        *,
-        token: TokenInfo,
-        input_data: dict[str, object],
-        status: NodeStateStatus,
-        source_node_id: NodeID | None = None,
-        error: ExecutionError | None = None,
-    ) -> None:
-        """Record the source node state for a token.
-
-        Source "processing" already happened in the plugin iterator, so the
-        state is recorded immediately as COMPLETED or FAILED with duration 0.
-        """
-        effective_source_node_id = source_node_id or self._source_node_id
-        if status == NodeStateStatus.COMPLETED:
-            self._execution.record_completed_node_state(
-                token_id=token.token_id,
-                node_id=effective_source_node_id,
-                coordination_token=self._require_coordination_token(),
-                step_index=0,
-                input_data=input_data,
-                output_data=input_data,
-                duration_ms=0,
-            )
-            return
-        source_state = self._execution.begin_node_state(
-            token_id=token.token_id,
-            node_id=effective_source_node_id,
-            member_token=self._require_member_token(),
-            step_index=0,
-            input_data=input_data,
-        )
-        if status == NodeStateStatus.FAILED:
-            self._execution.complete_node_state(
-                member_token=self._require_member_token(),
-                state_id=source_state.state_id,
-                status=NodeStateStatus.FAILED,
-                duration_ms=0,
-                error=error,
-            )
-            return
-        raise OrchestrationInvariantError(f"Source node states may only be recorded as COMPLETED or FAILED, not {status!r}.")
-
     def _record_source_boundary_failure(
         self,
         *,
         token: TokenInfo,
-        input_data: dict[str, object],
+        source_row: SourceRow,
         failure: _SourceBoundaryFailure,
         source_node_id: NodeID | None = None,
     ) -> None:
@@ -2681,17 +2638,25 @@ class RowProcessor:
                 f"{type(record_failure).__name__}: {record_failure}. Original {original_label}: {failure!s}"
             ) from record_failure
         try:
-            self._record_source_node_state(
-                token=token,
-                input_data=input_data,
+            error = ExecutionError(
+                exception=str(failure),
+                exception_type=type(failure).__name__,
+                phase="source_boundary_check",
+                context=audit_context,
+            )
+            source_state = self._execution.begin_node_state(
+                token_id=token.token_id,
+                node_id=effective_source_node_id,
+                member_token=self._require_member_token(),
+                step_index=0,
+                input_data=source_row.row,
+            )
+            self._execution.complete_node_state(
+                member_token=self._require_member_token(),
+                state_id=source_state.state_id,
                 status=NodeStateStatus.FAILED,
-                source_node_id=effective_source_node_id,
-                error=ExecutionError(
-                    exception=str(failure),
-                    exception_type=type(failure).__name__,
-                    phase="source_boundary_check",
-                    context=audit_context,
-                ),
+                duration_ms=0,
+                error=error,
             )
         except LandscapeRecordError as record_failure:
             raise AuditIntegrityError(
@@ -2753,7 +2718,6 @@ class RowProcessor:
         row_index: int,
         source_row_index: int,
         ingest_sequence: int,
-        data: Mapping[str, object],
         source_contract_json: str,
     ) -> TokenWorkItem:
         """Drive the fenced leader INGEST verb for one source row (§C.4 row 9).
@@ -2773,7 +2737,7 @@ class RowProcessor:
             source=SourceIngestSpec(
                 source_node_id=str(source_node_id),
                 row_index=row_index,
-                data=data,
+                data=item.token.row_data.to_dict(),
                 source_contract_json=source_contract_json,
                 source_row_index=source_row_index,
                 ingest_sequence=fields.ingest_sequence,
@@ -2947,7 +2911,7 @@ class RowProcessor:
                 )
                 self._record_source_boundary_failure(
                     token=token,
-                    input_data=source_input,
+                    source_row=source_row,
                     failure=failure,
                     source_node_id=effective_source_node_id,
                 )
@@ -2971,7 +2935,6 @@ class RowProcessor:
                 row_index=row_index,
                 source_row_index=source_row_index,
                 ingest_sequence=ingest_sequence,
-                data=pipeline_row.to_dict(),
                 source_contract_json=self._source_contract_json(source_row.contract),
             )
         except CanonicalizationError as exc:
@@ -4430,15 +4393,15 @@ class RowProcessor:
             except KeyError as exc:
                 raise AuditIntegrityError(f"Committed aggregation output {receipt.batch_id!r} has unknown expansion parent") from exc
         quarantined_indices = [index for index, member in enumerate(receipt.members) if member.action is AggregationMemberAction.QUARANTINE]
-        success_reason: dict[str, Any] = {"action": "recovered_aggregation_result"}
+        success_reason: TransformSuccessReason = {"action": "aggregated"}
         if quarantined_indices:
             success_reason["metadata"] = {"quarantined_indices": quarantined_indices}
         if receipt.output_shape == "empty":
-            recovered_result = TransformResult.success_empty(success_reason=cast(Any, success_reason))
+            recovered_result = TransformResult.success_empty(success_reason=success_reason)
         elif receipt.output_shape == "single":
-            recovered_result = TransformResult.success(output_rows[0], success_reason=cast(Any, success_reason))
+            recovered_result = TransformResult.success(output_rows[0], success_reason=success_reason)
         else:
-            recovered_result = TransformResult.success_multi(tuple(output_rows), success_reason=cast(Any, success_reason))
+            recovered_result = TransformResult.success_multi(tuple(output_rows), success_reason=success_reason)
         coalesce_node_id, coalesce_name = self._derive_coalesce_from_tokens(buffered_tokens)
         row_union_node_id, row_union_name = self._derive_row_union_from_scheduler(node_id, buffered_tokens)
         return (
