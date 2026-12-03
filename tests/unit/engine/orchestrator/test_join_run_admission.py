@@ -36,7 +36,7 @@ from sqlalchemy import insert, select, update
 from elspeth.contracts import ResumeCheck, RoutingMode
 from elspeth.contracts.audit import Edge
 from elspeth.contracts.coordination import WorkerMembershipToken, mint_worker_id
-from elspeth.contracts.enums import NodeType
+from elspeth.contracts.enums import NodeType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, JoinNotReadyError, JoinRefusedError
 from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.routing import EdgeInfo
@@ -328,6 +328,19 @@ class TestJoinAdmissionHappyPath:
 class TestJoinAdmissionRefusals:
     """Four refusal arms: terminal run, config_hash mismatch, dead/vacant seat,
     filesystem permission failure."""
+
+    @pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
+    def test_nonlive_run_is_single_worker(self, mode: RunMode) -> None:
+        db = make_landscape_db()
+        _begin_run_with_leader(db, run_id="source")
+        _begin_run_with_leader(db)
+        with db.write_connection() as conn:
+            conn.execute(update(runs_table).where(runs_table.c.run_id == RUN_ID).values(run_mode=mode.value, replay_from_run_id="source"))
+
+        with _PATCH_RESOLVE, _PATCH_HASH_SENTINEL, pytest.raises(JoinRefusedError, match="single worker"):
+            _orchestrator(db).join_run(RUN_ID, types.SimpleNamespace(), **_JOIN_INPUTS)
+        assert [worker["role"] for worker in _worker_rows(db)] == ["leader"]
+        assert _coord_events(db) == []
 
     def test_terminal_run_refused(self) -> None:
         """A COMPLETED run cannot be joined."""

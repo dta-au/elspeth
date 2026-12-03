@@ -26,7 +26,7 @@ from elspeth.contracts.coordination import (
     WorkerMembershipToken,
     mint_worker_id,
 )
-from elspeth.contracts.enums import NodeType
+from elspeth.contracts.enums import NodeType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, JoinNotReadyError, JoinRefusedError
 from elspeth.core.canonical import stable_hash
 from elspeth.core.config import resolve_config
@@ -73,6 +73,8 @@ class JoinAdmissionService:
         *,
         defer_to_admission_on_dead_leader: bool = True,
     ) -> None:
+        if run.run_mode is not RunMode.LIVE:
+            raise JoinRefusedError(run_id, f"{run.run_mode.value} runs require a single worker")
         if run.canonical_version != hashing.CANONICAL_VERSION:
             raise JoinRefusedError(
                 run_id,
