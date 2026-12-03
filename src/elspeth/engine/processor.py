@@ -900,7 +900,6 @@ class RowProcessor:
             run_id=run_id,
             scheduler=scheduler,
             work_codec=self._work_codec,
-            execution=execution,
             barrier_restore_reads=restore_reads,
             clock=self._clock,
             span_factory=self._spans,

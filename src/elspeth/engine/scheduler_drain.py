@@ -302,8 +302,6 @@ class SchedulerDrainHost(Protocol):
 
     def resolve_sink_step(self) -> int: ...
 
-    def _require_coordination_token(self) -> CoordinationToken: ...
-
     def _queue_key_for_blocked_item(self, item: WorkItem) -> str | None: ...
 
 
@@ -318,7 +316,6 @@ class SchedulerDrainCoordinator:
         run_id: str,
         scheduler: TokenSchedulerRepository,
         work_codec: SchedulerWorkCodec,
-        execution: ExecutionRepository,
         barrier_restore_reads: BarrierRestoreReadModel | ExecutionRepository,
         clock: Clock,
         span_factory: SpanFactory,
@@ -342,7 +339,6 @@ class SchedulerDrainCoordinator:
         self._run_id = run_id
         self._scheduler = scheduler
         self._work_codec = work_codec
-        self._execution = execution
         self._barrier_restore_reads = barrier_restore_reads
         self._clock = clock
         self._spans = span_factory
