@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import traceback
 from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -173,6 +174,16 @@ def _quarantine_audit(*, original: object = "bad") -> tuple[MagicMock, SimpleNam
     return factory, source, row
 
 
+def test_replay_classifies_schema_failure_without_rendering_row_payload() -> None:
+    factory, source, _row = _source_audit(payload={"value": "private row content"})
+
+    with pytest.raises(AuditIntegrityError, match=r"row-1.*stored schema") as failure:
+        prepare_audited_sources(factory, "previous-run", {"primary": source})
+
+    assert "private row content" not in "".join(traceback.format_exception(failure.value))
+    source.load.assert_not_called()
+
+
 def test_generic_source_preserves_mapping_quarantine_without_validation_ledger() -> None:
     """SourceRow permits a source's own quarantine decision without a ledger ID."""
     original = {"value": "bad"}
@@ -195,6 +206,7 @@ def test_generic_source_preserves_mapping_quarantine_without_validation_ledger()
         ("missing-error", "source validation error evidence missing"),
         ("duplicate-outcome", "ambiguous quarantine outcomes"),
         ("missing-sink", "quarantine destination missing"),
+        ("invalid-json", "malformed source validation error evidence"),
         ("envelope", "malformed source validation error evidence"),
         ("missing-exception", "malformed source validation error evidence"),
         ("exception-type", "malformed source validation error evidence"),
@@ -219,8 +231,9 @@ def test_quarantine_admission_requires_one_complete_original_decision(corruption
         factory.data_flow.get_token_outcomes_for_row.return_value.append(copy.copy(outcome))
     elif corruption == "missing-sink":
         outcome.sink_name = None
-    elif corruption in {"envelope", "missing-exception", "exception-type", "exception-empty"}:
+    elif corruption in {"invalid-json", "envelope", "missing-exception", "exception-type", "exception-empty"}:
         envelopes = {
+            "invalid-json": "{",
             "envelope": "[]",
             "missing-exception": "{}",
             "exception-type": '{"exception":7}',
