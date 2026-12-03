@@ -15,9 +15,7 @@ directory is not an importable package, so it is loaded from its file path.
 from __future__ import annotations
 
 import copy
-import json
 import os
-import stat
 from pathlib import Path
 from typing import Any
 
@@ -343,95 +341,22 @@ def test_redact_evidence_strips_secrets_then_accepts(tmp_path: Path) -> None:
     assert report.checks
 
 
-# --------------------------------------------------------------------------- #
-# The `run` machinery is offline-testable via an injected collector; the live
-# collector default declines rather than fabricate provider evidence.
-# --------------------------------------------------------------------------- #
+def test_export_refuses_an_existing_revision(tmp_path: Path) -> None:
+    doc = build_valid_evidence()
+    revision_dir = la.export_evidence(tmp_path, REVISION, doc)
+    original = (revision_dir / la.MANIFEST_FILE).read_bytes()
+    doc[la.MANIFEST_FILE]["revision"] = "other"
+
+    with pytest.raises(FileExistsError):
+        la.export_evidence(tmp_path, REVISION, doc)
+    assert (revision_dir / la.MANIFEST_FILE).read_bytes() == original
 
 
-def test_run_live_with_injected_collector_writes_redacted_and_verifies(tmp_path: Path) -> None:
-    captured: dict[str, Any] = {}
-
-    def collector(*, base_url: str, api_key: str, surface: str, fixture: Path, intent: Path, revision: str) -> dict[str, Any]:
-        captured["base_url"] = base_url
-        doc = build_valid_evidence(surface=surface, revision=revision)
-        # A collector that failed to sanitize: the export path must redact it.
-        doc[la.MANIFEST_FILE]["provider"]["authorization"] = "Bearer sk-leaked"
-        return doc
-
-    report = la.run_live(
-        base_url="https://staging.example",
-        api_key="dummy-not-a-real-key",
-        surface="freeform",
-        fixture=tmp_path / "colours.csv",
-        intent=tmp_path / "request.txt",
-        revision=REVISION,
-        evidence_dir=tmp_path / "evidence",
-        collector=collector,
-    )
-    assert report.surface == "freeform"
-    assert captured["base_url"] == "https://staging.example"
-    # The written manifest was redacted on export.
-    written = json.loads((tmp_path / "evidence" / REVISION / la.MANIFEST_FILE).read_text(encoding="utf-8"))
-    assert "authorization" not in written["provider"]
-    # Files are written with restrictive permissions.
-    mode = stat.S_IMODE((tmp_path / "evidence" / REVISION / la.MANIFEST_FILE).lstat().st_mode)
-    assert mode & (stat.S_IWGRP | stat.S_IWOTH) == 0
-
-
-def test_run_live_rejects_fake_collector_evidence(tmp_path: Path) -> None:
-    def collector(*, base_url: str, api_key: str, surface: str, fixture: Path, intent: Path, revision: str) -> dict[str, Any]:
-        doc = build_valid_evidence(surface=surface, revision=revision)
-        doc[la.RUN_LLM_CALLS_FILE][0]["provider_request_id"] = "mock-0"
-        return doc
-
-    with pytest.raises(la.AcceptanceError) as excinfo:
-        la.run_live(
-            base_url="https://staging.example",
-            api_key="dummy",
-            surface="freeform",
-            fixture=tmp_path / "c.csv",
-            intent=tmp_path / "r.txt",
-            revision=REVISION,
-            evidence_dir=tmp_path / "evidence",
-            collector=collector,
-        )
-    assert excinfo.value.code == "fake_provider"
-
-
-def test_default_live_collector_declines(tmp_path: Path) -> None:
-    with pytest.raises(la.LiveCollectionUnavailable):
-        la.run_live(
-            base_url="https://staging.example",
-            api_key="dummy",
-            surface="freeform",
-            fixture=tmp_path / "c.csv",
-            intent=tmp_path / "r.txt",
-            revision=REVISION,
-            evidence_dir=tmp_path / "evidence",
-        )
-
-
-def test_cli_run_requires_credentials(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.delenv("ELSPETH_EVAL_API_KEY", raising=False)
-    monkeypatch.delenv("ELSPETH_EVAL_BASE_URL", raising=False)
-    argv = [
-        "run",
-        "--surface",
-        "freeform",
-        "--base-url",
-        "https://staging.example",
-        "--fixture",
-        str(tmp_path / "c.csv"),
-        "--intent",
-        str(tmp_path / "r.txt"),
-        "--revision",
-        REVISION,
-        "--evidence-dir",
-        str(tmp_path / "evidence"),
-    ]
-    with pytest.raises(SystemExit):
-        la.main(argv)
+@pytest.mark.parametrize("revision", ["", ".", "..", "../escape"])
+def test_export_rejects_invalid_revision_name(tmp_path: Path, revision: str) -> None:
+    with pytest.raises(la.EvidenceHygieneError) as excinfo:
+        la.export_evidence(tmp_path, revision, build_valid_evidence())
+    assert excinfo.value.code == "bad_revision_token"
 
 
 def test_deepcopy_isolation_between_negatives() -> None:

@@ -1,10 +1,4 @@
-"""Composer path-quality battery — live driver (spec §4).
-
-Login only (never register). Captures runs into runs/<round>/<case>/<n>/;
-never scores for measurement (report.py does) — it consults the scorer's
-exclusion verdict only for the abort rules. Compose + validate only; never
-/execute.
-"""
+"""Run the live planner tripwires or clean up sessions from a captured battery round."""
 
 from __future__ import annotations
 
@@ -16,7 +10,7 @@ import json
 import os
 import sys
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
@@ -27,8 +21,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
 from evals.lib.battery_capture import Instrument  # noqa: E402
-from evals.lib.battery_corpus import CorpusCase, load_corpus  # noqa: E402
-from evals.lib.battery_score import INSTRUMENT_KINDS, path_from_disk  # noqa: E402
+from evals.lib.battery_score import path_from_disk  # noqa: E402
 
 CLIENT_TIMEOUT_S = 620.0
 PAGE = 500
@@ -37,18 +30,10 @@ MAX_PAGES = 40
 MAX_REVIEW_ROUNDS = 5
 SETTLE_POLLS = 12
 SETTLE_INTERVAL_S = 5.0
-CANARY_N = 10
-MIN_RUN_SPACING_S = 7.0  # per-user compose rate limit is 10/min (deploy/elspeth-web.env); never let fast failures amplify into 429s
 PINNED_PREFERENCES = {
     "trust_mode": "auto_commit",
     "density_default": "high",
 }  # the product defaults (sessions/models.py), pinned per session for comparability
-# composer-progress `reason` → the terminal budget it reports (contracts/composer_progress.py convergence set).
-PROGRESS_BUDGETS: dict[str, str] = {
-    "convergence_wall_clock_timeout": "timeout",
-    "convergence_composition_budget": "composition",
-    "convergence_discovery_budget": "discovery",
-}
 
 
 # ── HTTP seam ──────────────────────────────────────────────────────────────
@@ -66,7 +51,7 @@ class HttpTimeout(Exception):
 
 
 class HttpTransportError(Exception):
-    """Connection-level failure (refused/reset/DNS) — degrades one run, never the round."""
+    """Connection-level failure during a capture or session cleanup."""
 
 
 class HttpClient(Protocol):
@@ -104,23 +89,7 @@ class RequestsClient:
 
 
 class UnixSocketClient:
-    """Address the origin directly over its uvicorn unix socket, bypassing every proxy.
-
-    The public hostname sits behind Cloudflare, whose origin read timeout cuts any
-    response slower than a measured ~125s and synthesizes a 524 — against the origin's
-    own 600s composer budget (elspeth-ad5628ecda). Three of the first five corpus cases
-    exceed that, so the corpus cannot be measured through the hostname at all.
-
-    This is a property of the free-tier edge in front of the development substrate, not
-    of the product: the ECS deployment derives its transport ceiling from
-    ``var.alb_idle_timeout_seconds``. Talking to the socket removes the edge, TLS and
-    Caddy as confounds and leaves exactly the application under test.
-
-    The socket path is carried in the ``--base`` URL (``unix:///run/elspeth/uvicorn.sock``)
-    so it lands verbatim in the firing record's ``base`` field: a round measured off the
-    edge must be distinguishable from one measured through it, or the two are silently
-    compared.
-    """
+    """Address uvicorn over its Unix socket and record that substrate in capture metadata."""
 
     def __init__(self, base: str) -> None:
         import httpx
@@ -218,17 +187,6 @@ def _local_skill_hash() -> str | None:
         return None
 
 
-def _is_instrument(verdict: str | None) -> bool:
-    return verdict in INSTRUMENT_KINDS
-
-
-def should_abort(verdicts: Sequence[str | None]) -> str | None:
-    """Three consecutive INSTRUMENT exclusions ⇒ abort reason; measurement kinds (surface/no_calls) never count."""
-    if len(verdicts) >= 3 and all(_is_instrument(v) for v in verdicts[-3:]):
-        return "3 consecutive instrument_error"
-    return None
-
-
 def _write_operation_capture(path: Path, value: dict[str, Any]) -> None:
     temporary = path.with_name(path.name + "." + str(uuid4()) + ".tmp")
     temporary.write_text(json.dumps(value, indent=2))
@@ -260,9 +218,8 @@ class Battery:
         base: str,
         round_name: str,
         runs_dir: Path,
-        corpus_version: int,
+        corpus_version: int | None,
         env_budgets: Mapping[str, Any],
-        repeats: int = 5,
         resume: bool = False,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
@@ -270,28 +227,15 @@ class Battery:
         self.client = client
         self.base = base
         self.round = round_name
-        self.runs_dir = Path(runs_dir)
-        self.round_dir = self.runs_dir / round_name
+        self.round_dir = Path(runs_dir) / round_name
         self.corpus_version = corpus_version
         self.env = dict(env_budgets)
-        self.repeats = repeats
         self.resume = resume
         self._sleep = sleep
         self._clock = clock
         self._status: dict[str, Any] | None = None
         self.env_file_sha256: str | None = self.env.get("_env_file_sha256")
         self.local_skill_hash: str | None = _local_skill_hash()
-        self._fired_any = False
-        self._firing: dict[str, Any] = {
-            "round": round_name,
-            "base": base,
-            "started_at": None,
-            "completed": [],
-            "aborted": False,
-            "abort_reason": None,
-            "tripwire_error": None,
-            "case_flags": {},
-        }
 
     # -- auth / identity --
     def login(self, username: str, password: str) -> None:
@@ -317,11 +261,7 @@ class Battery:
         return self._status
 
     def _prime_status(self) -> None:
-        """Best-effort ``system_status()`` warm-up: swallow any failure so a status outage degrades
-        ``_identity``'s binding fields to ``None`` rather than escaping into a caller that cannot
-        afford to raise (``fire()``'s top-of-round call, and ``run_prompt``'s own entry so a direct
-        caller — a test, ``planner_probe`` — still gets real identity data whenever the status
-        endpoint is actually reachable). Idempotent: a no-op once ``self._status`` is cached."""
+        """Use server identity when available to direct capture callers."""
         if self._status is None:
             with contextlib.suppress(Exception):
                 self.system_status()
@@ -360,6 +300,8 @@ class Battery:
         # An interrupted submitted action resumes its original session and body.
         request_capture = run_dir / "composer_request.json"
         retained = json.loads(request_capture.read_text()) if request_capture.exists() else None
+        if retained is not None and not self.resume:
+            raise ValueError("Retained Composer action requires an explicit resume")
         if retained is not None and (retained["base"] != self.base or retained["request"]["content"] != prompt):
             raise ValueError("Retained Composer action differs from this substrate or prompt")
         # 1. session: the local carrier avoids fabricating a second HTTP creation.
@@ -385,7 +327,7 @@ class Battery:
                 messages=[],
             )
             (run_dir / "messages.json").write_text("[]")
-            return self._verdict(run_dir, case)
+            return path_from_disk(run_dir).excluded
         sid = str(r.body["id"])
         # 2. title BEFORE any message — suppresses the unaudited auto-title provider call
         tr = step("patch_title", "PATCH", f"/api/sessions/{sid}", json={"title": label}, timeout=30)
@@ -583,7 +525,7 @@ class Battery:
             last_full = True  # MAX_PAGES exhausted with full pages
         instrument["truncated"] = last_full
         (run_dir / "messages.json").write_text(json.dumps(messages, indent=2))
-        # 7. proposals (tripwire/probe need them; harmless otherwise)
+        # 7. The planner tripwires also inspect pending proposals.
         if capture_proposals:
             p1 = step("get_proposals", "GET", f"/api/sessions/{sid}/proposals", timeout=30)
             p2 = step("get_proposal_events", "GET", f"/api/sessions/{sid}/proposal-events", timeout=30)
@@ -612,11 +554,11 @@ class Battery:
             preferences=preferences,
             reviews=reviews,
         )
-        return self._verdict(run_dir, case)
+        return path_from_disk(run_dir).excluded
 
     def _settle(self, sid: str, step: Callable[..., HttpResponse | None]) -> None:
         """After a non-200 compose response server writes may still be in flight; wait for the audit-row count to hold
-        across two reads. Goes through ``step`` so a timeout/transport error here degrades the run, never the round."""
+        across two reads. Record transport failures alongside the other capture steps."""
         prev = -1
         for _ in range(SETTLE_POLLS):
             r = step("settle", "GET", f"/api/sessions/{sid}/messages", params={"include_llm_audit": "true", "limit": PAGE}, timeout=60)
@@ -627,10 +569,7 @@ class Battery:
             self._sleep(SETTLE_INTERVAL_S)
 
     def _identity(self, messages: list[dict[str, Any]], reviews: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-        """Never performs I/O: reads the ALREADY-CACHED status (primed by ``fire()``/``main()`` via
-        ``system_status()``). Called from exception-containment paths (``_contained`` → ``_write_meta``),
-        so a live request here could itself fail and escape containment — an unprimed cache degrades the
-        binding fields to ``None`` instead, which the report already treats as an incomparable run."""
+        """Use the cached status so writing metadata works during a status outage."""
         st = self._status or {}
         review_hash = next(
             (
@@ -710,133 +649,9 @@ class Battery:
         }
         (run_dir / "meta.json").write_text(json.dumps(meta, indent=2))
 
-    def _verdict(self, run_dir: Path, case: str) -> str | None:  # case kept for log lines
-        return path_from_disk(run_dir).excluded  # scenario-free: the driver never loads a scenario
-
-    # -- the firing --
-    def _label(self, case: str, repeat: int) -> str:
-        return f"battery/{self.round}/{case}/{repeat}"
-
-    def _record(self, case: str, repeat: int, label: str, excluded: str | None) -> None:
-        self._firing["completed"].append({"case": case, "repeat": repeat, "label": label, "session_id": None, "excluded": excluded})
-        self.round_dir.mkdir(parents=True, exist_ok=True)
-        (self.round_dir / "firing.json").write_text(json.dumps(self._firing, indent=2))
-
     def resume_skip(self, run_dir: Path) -> bool:
-        """True when ``--resume`` is on and this run's capture is already complete (spec §4: a resume never
-        re-fetches or overwrites a captured page). Public so the tripwire/probe wrappers honour --resume too."""
-        return self.resume and run_dir_is_complete(Path(run_dir))
-
-    def _run_or_resume(self, case: str, repeat: int, prompt: str) -> str | None:
-        run_dir = self.round_dir / case / str(repeat)
-        label = self._label(case, repeat)
-        if self.resume_skip(run_dir):
-            return self._verdict(run_dir, case)
-        if self._fired_any:
-            self._sleep(MIN_RUN_SPACING_S)
-        self._fired_any = True
-        return self.run_prompt(label=label, prompt=prompt, run_dir=run_dir, case=case, repeat=repeat)
-
-    def _contained(self, case: str, repeat: int, prompt: str) -> str | None:
-        """Run one prompt; an unexpected exception is recorded as an http instrument fault, never propagated."""
-        run_dir = self.round_dir / case / str(repeat)
-        try:
-            return self._run_or_resume(case, repeat, prompt)
-        except Exception as exc:  # containment is the point
-            try:
-                run_dir.mkdir(parents=True, exist_ok=True)
-                for name, body in (("messages.json", "[]"), ("reviews.json", "[]")):
-                    if not (run_dir / name).exists():
-                        (run_dir / name).write_text(body)
-                if not (run_dir / "meta.json").exists():
-                    self._write_meta(
-                        run_dir,
-                        case=case,
-                        repeat=repeat,
-                        label=self._label(case, repeat),
-                        prompt=prompt,
-                        session_id=None,
-                        state_id=None,
-                        http=[],
-                        terminal={"budget_exhausted": None, "reason": None, "source": "none"},
-                        instrument={
-                            "truncated": False,
-                            "read_integrity": None,
-                            "http_unrecovered": f"driver exception: {exc!r}",
-                            "auth_failed": False,
-                            "review_rounds_exhausted": False,
-                        },
-                        messages=[],
-                    )
-                return path_from_disk(run_dir).excluded
-            except Exception:
-                # a SECOND failure inside the handler (an unwritable dir, a partial capture the scorer cannot
-                # even reach a CaptureError on) must not escape either: fall back to the capture verdict
-                # without re-scoring. The round survives; the run is excluded and visible.
-                return "capture"
-
-    def fire(
-        self,
-        cases: Mapping[str, CorpusCase],
-        *,
-        tripwire: Callable[[Battery], None] | None,
-        preflight: Callable[[], None] | None = None,
-        only: set[str] | None = None,
-    ) -> dict[str, Any]:
-        self._firing["started_at"] = self._firing["started_at"] or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        # The classifier-drift check runs BEFORE the canary: it is a config failure, and discovering it after
-        # ten canary runs (once the tripwire fires) would spend the canary to learn the round cannot be read.
-        if preflight is not None:
-            preflight()
-        self._prime_status()  # once up front; main() already primes too (idempotent) and surfaces a hard failure separately
-        selected = {n: c for n, c in cases.items() if only is None or n in only}
-        streak: list[str | None] = []  # shared across canary AND corpus runs: instrument failures don't reset at the seam
-        if "canary" in selected:
-            for rep in range(1, CANARY_N + 1):
-                verdict = self._contained("canary", rep, selected["canary"].prompt)
-                self._record("canary", rep, self._label("canary", rep), verdict)
-                streak.append(verdict)
-                reason = should_abort(streak)
-                if reason:
-                    self._firing["aborted"] = True
-                    self._firing["abort_reason"] = reason
-                    self._record_flush()
-                    return self._firing
-        if tripwire is not None:
-            try:
-                tripwire(self)
-            except Exception as exc:  # same containment a run gets: a multi-hour round never dies on one traceback
-                self._firing["tripwire_error"] = repr(exc)
-                self._record_flush()
-        corpus_names = sorted(n for n in selected if n != "canary")
-        per_case: dict[str, list[str | None]] = {n: [] for n in corpus_names}
-        total = excluded_n = 0
-        for rep in range(1, self.repeats + 1):
-            for name in corpus_names:
-                verdict = self._contained(name, rep, selected[name].prompt)
-                self._record(name, rep, self._label(name, rep), verdict)
-                streak.append(verdict)
-                per_case[name].append(verdict)
-                total += 1
-                excluded_n += _is_instrument(verdict)
-                if len(per_case[name]) >= 2 and _is_instrument(per_case[name][-1]) and _is_instrument(per_case[name][-2]):
-                    flags = self._firing["case_flags"].setdefault(name, [])
-                    if "instrument_error on two consecutive repeats" not in flags:
-                        flags.append("instrument_error on two consecutive repeats")
-                if total >= 10 and excluded_n / total > 0.15:
-                    self._firing["case_flags"]["_round"] = ["exclusions above 15%"]
-                reason = should_abort(streak)
-                if reason:
-                    self._firing["aborted"] = True
-                    self._firing["abort_reason"] = reason
-                    self._record_flush()
-                    return self._firing
-        self._record_flush()
-        return self._firing
-
-    def _record_flush(self) -> None:
-        self.round_dir.mkdir(parents=True, exist_ok=True)
-        (self.round_dir / "firing.json").write_text(json.dumps(self._firing, indent=2))
+        """Preserve complete tripwire captures when resuming."""
+        return self.resume and run_dir_is_complete(run_dir)
 
     def _safe_request(self, method: str, path: str, **kw: Any) -> HttpResponse | None:
         """The step/error seam without a run to attach to: a timeout or transport failure is None, never a raise."""
@@ -885,9 +700,7 @@ class Battery:
 
 
 def _load_credentials(state_dir: Path) -> tuple[str, str]:
-    """Raises ``ValueError`` for any credentials-file config problem (bad mode, unparseable, missing key) —
-    a config/usage failure (exit 64), never the bare ``SystemExit``/``KeyError`` that would otherwise land
-    on the exit-1 "aborted by the instrument rules" code."""
+    """Read operator credentials and report file configuration problems as ValueError."""
     p = state_dir / "credentials.json"
     if p.exists():
         if p.stat().st_mode & 0o077:
@@ -903,59 +716,53 @@ def _load_credentials(state_dir: Path) -> tuple[str, str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    modes = ap.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--tripwire", action="store_true", help="capture and score the three planner tripwires")
+    modes.add_argument("--cleanup-only", action="store_true", help="delete this round's sessions with complete captures")
+    ap.add_argument("--round", required=True)
     ap.add_argument(
         "--base",
         default=os.environ.get("ELSPETH_EVAL_BASE_URL"),
-        help="substrate URL (default $ELSPETH_EVAL_BASE_URL; no built-in host); use "
-        "unix:///run/elspeth/uvicorn.sock to address the origin directly and bypass the edge "
-        "read timeout (elspeth-ad5628ecda)",
+        help="substrate URL or unix:///absolute/socket/path (default $ELSPETH_EVAL_BASE_URL)",
     )
-    ap.add_argument("--round", required=True)
-    ap.add_argument("--repeats", type=int, default=5)
-    ap.add_argument("--cases", default=None, help="comma-separated case names; omit for all")
-    ap.add_argument("--resume", action="store_true")
-    ap.add_argument("--cleanup", action="store_true", help="after firing, delete this round's sessions whose capture is complete")
-    ap.add_argument("--cleanup-only", action="store_true", help="do not fire; only run the cleanup for --round")
-    ap.add_argument("--probe", action="store_true", help="run the §7 paired planner probe (calibration only)")
-    ap.add_argument("--no-tripwire", action="store_true")
+    ap.add_argument("--resume", action="store_true", help="skip complete captures when running the tripwires")
     ap.add_argument("--env-file", default=str(REPO / "deploy/elspeth-web.env"))
     ap.add_argument("--state-dir", default=str(Path.home() / ".elspeth-battery"))
     ap.add_argument("--runs-dir", default=str(REPO / "evals/composer-battery/runs"))
     ns = ap.parse_args(argv)
 
-    from evals.lib.battery_planner import ProbeUnpaired
-    from planner_probe import run_probe, run_tripwire, tripwire_preflight  # local import: same directory
-
+    if ns.resume and not ns.tripwire:
+        ap.error("--resume requires --tripwire")
+    if ns.round in ("", ".", "..") or Path(ns.round).name != ns.round:
+        ap.error("--round must be one directory name")
     if not ns.base:
         print("config: --base or $ELSPETH_EVAL_BASE_URL is required (there is no default substrate)", file=sys.stderr)
         return 64
-    version, cases = load_corpus()
     try:
+        if ns.tripwire:
+            from planner_probe import check_tripwire_directory
+
+            check_tripwire_directory(Path(ns.runs_dir) / ns.round / "_tripwire", base=ns.base, resume=ns.resume)
         user, pw = _load_credentials(Path(ns.state_dir))
-        env_budgets = read_env_budgets(Path(ns.env_file))
+        env_budgets = read_env_budgets(Path(ns.env_file)) if ns.tripwire else {}
     except (OSError, ValueError) as exc:
         print(f"config: {exc}", file=sys.stderr)
         return 64
-    only = set(ns.cases.split(",")) if ns.cases else None
-    if only is not None:
-        # before the network: a typo'd case name used to fire nothing and exit 0 — a silently empty round
-        unknown = sorted(only - set(cases))
-        if unknown:
-            print(f"config: unknown --cases: {', '.join(unknown)}", file=sys.stderr)
-            return 64
     battery = Battery(
         build_client(ns.base),
         base=ns.base,
         round_name=ns.round,
         runs_dir=Path(ns.runs_dir),
-        corpus_version=version,
+        corpus_version=None,  # standalone tripwires use the parity fixtures
         env_budgets=env_budgets,
-        repeats=ns.repeats,
         resume=ns.resume,
     )
     try:
         battery.login(user, pw)
+        if ns.cleanup_only:
+            print(f"cleanup deleted {len(battery.cleanup())} sessions", file=sys.stderr)
+            return 0
         status = battery.system_status()
     except BatteryAuthError as exc:
         print(f"auth: {exc}", file=sys.stderr)
@@ -964,40 +771,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"identity: {exc}", file=sys.stderr)
         return 64
     print(json.dumps({k: status.get(k) for k in ("composer_model", "composer_timeout_seconds", "frontend_build")}), file=sys.stderr)
-    if ns.cleanup_only:
-        print(f"cleanup deleted {len(battery.cleanup())} sessions", file=sys.stderr)
-        return 0
-    if ns.probe:
-        try:
-            run_probe(battery)
-        except ProbeUnpaired as exc:
-            print(f"probe pairing: {exc}", file=sys.stderr)
-            return 64
-        return 0
+    from planner_probe import run_tripwire
+
     try:
-        doc = battery.fire(
-            cases,
-            tripwire=None if ns.no_tripwire else run_tripwire,
-            preflight=None if ns.no_tripwire else tripwire_preflight,
-            only=only,
-        )
-    except ProbeUnpaired as exc:
-        print(f"tripwire preflight: {exc}", file=sys.stderr)
+        table = run_tripwire(battery)
+    except FileExistsError as exc:
+        print(f"config: tripwire directory already exists: {exc.filename}", file=sys.stderr)
         return 64
-    if ns.cleanup:
-        print(f"cleanup deleted {len(battery.cleanup())} sessions", file=sys.stderr)
-    print(
-        json.dumps(
-            {
-                "aborted": doc["aborted"],
-                "abort_reason": doc["abort_reason"],
-                "tripwire_error": doc["tripwire_error"],
-                "completed": len(doc["completed"]),
-                "case_flags": doc["case_flags"],
-            }
-        )
-    )
-    return 1 if doc["aborted"] else 0
+    print(json.dumps(table, indent=2))
+    return 0 if all(row["pass"] for row in table) else 1
 
 
 if __name__ == "__main__":

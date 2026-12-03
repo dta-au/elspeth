@@ -1,147 +1,107 @@
-"""The thin live wrapper: fires each arm through the Battery with proposal capture, then scores offline via evals.lib.battery_planner."""
+"""Exercise the standalone planner tripwires through the public CLI."""
 
 from __future__ import annotations
 
-import copy
+import hashlib
 import json
 from pathlib import Path
-from typing import ClassVar
 
-import planner_probe as pp  # evals/composer-battery/planner_probe.py via conftest sys.path
+import drive_battery as db
 import pytest
 from evals.lib import battery_planner as bp
 
 from elspeth.web.composer.protocol import PIPELINE_STAGED_AUTO_COMMIT_MESSAGE
 from tests.unit.evals.composer_battery import threadgen as tg
-
-FC = bp.load_fixture("fork_coalesce")
-ARGS = FC["canonical_arguments"]
+from tests.unit.evals.composer_battery.fake_http import FakeClient, happy_responders
 
 
-def _write(run_dir: Path, messages: list[dict], *, state: dict | None) -> None:
+def _write_planner_capture(run_dir: Path, fixture: str) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
-    (run_dir / "messages.json").write_text(json.dumps(messages))
-    if state is not None:
-        (run_dir / "state.json").write_text(json.dumps(state))
-        (run_dir / "validate.json").write_text(
-            json.dumps({"is_valid": True, "checks": [], "errors": [], "warnings": [], "readiness": "ready"})
-        )
-    (run_dir / "reviews.json").write_text("[]")
-    (run_dir / "meta.json").write_text(json.dumps(tg.meta(case="_probe")))
-
-
-def _planner_thread() -> list[dict]:
-    return [
+    state = {"id": "s", "version": 2, **bp.load_fixture(fixture)["canonical_arguments"]}
+    messages = [
         tg.user_row(1),
         tg.audit_row(2, planner_ordinal=1),
         tg.planner_attempt_row(3, ordinal=1, outcome="accepted", led_to="done", new_information=("plugin.schema",)),
         tg.assistant_row(4, content=PIPELINE_STAGED_AUTO_COMMIT_MESSAGE),
     ]
+    (run_dir / "messages.json").write_text(json.dumps(messages))
+    (run_dir / "state.json").write_text(json.dumps(state))
+    (run_dir / "reviews.json").write_text("[]")
+    meta = tg.meta(case="_tripwire")
+    meta["identity"]["binding"]["substrate"] = "https://example.invalid"
+    meta["prompt_sha256"] = hashlib.sha256(bp.load_fixture(fixture)["intent"].encode()).hexdigest()
+    (run_dir / "meta.json").write_text(json.dumps(meta))
 
 
-def test_tripwire_captures_proposals_and_unpaired_probe_refuses_before_firing(tmp_path: Path) -> None:
-    class StubBattery:
-        round = "r1"
-        round_dir = tmp_path / "runs" / "r1"
-        runs_dir = tmp_path / "runs"
-        resume = False
-        calls: ClassVar[list[dict]] = []
+@pytest.mark.parametrize("outcome", ["pass", "mismatched_topology", "capture_exception", "resume"])
+def test_tripwire_cli_scores_each_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
+    client = FakeClient(happy_responders([], state=None))
+    monkeypatch.setattr(db, "build_client", lambda base: client)
+    monkeypatch.setattr(db, "_load_credentials", lambda path: ("operator", "pw"))
+    monkeypatch.setattr(db, "read_env_budgets", lambda path: {"advisor_model": tg.ADVISOR, "composition_turns": 30, "discovery_turns": 10})
+    captured = []
+    first, *remaining = bp.TRIPWIRE_FIXTURES
 
-        def resume_skip(self, run_dir: Path) -> bool:
-            return self.resume and (run_dir / "messages.json").exists()
+    def capture(self, *, label, prompt, run_dir, case, repeat, capture_proposals):
+        fixture = run_dir.parent.name
+        captured.append(fixture)
+        assert label == f"battery/r1/_tripwire/{fixture}/1"
+        assert prompt == bp.load_fixture(fixture)["intent"]
+        assert case == "_tripwire" and repeat == 1 and capture_proposals
+        if outcome == "capture_exception" and fixture == first:
+            raise OSError("capture interrupted")
+        _write_planner_capture(run_dir, remaining[0] if outcome == "mismatched_topology" and fixture == first else fixture)
 
-        def run_prompt(self, **kw):
-            self.calls.append(kw)
-            _write(
-                kw["run_dir"],
-                _planner_thread() if not kw["prompt"].startswith("Hi. ") else tg.ideal_thread(ARGS),
-                state={"id": "s", "version": 2, **copy.deepcopy(ARGS)},
-            )
-            return None
-
-    b = StubBattery()
-    pp.run_tripwire(b)  # type: ignore[arg-type]
-    assert [c["label"] for c in b.calls] == [f"battery/r1/_tripwire/{f}/1" for f in bp.TRIPWIRE_FIXTURES]
-    assert all(c["capture_proposals"] for c in b.calls) and all(c["case"] == "_tripwire" for c in b.calls)
-    assert (tmp_path / "runs/r1/_tripwire/tripwire.json").exists()
-    b.calls.clear()
-    with pytest.raises(bp.ProbeUnpaired, match="wording no longer selects"):
-        pp.run_probe(b)  # type: ignore[arg-type]
-    assert b.calls == []
-    assert not (tmp_path / "runs/r1/_probe").exists()
-
-
-def test_resume_never_refires_a_complete_tripwire_capture(tmp_path: Path) -> None:
-    """spec §4: `--resume` never re-fetches or overwrites a captured page. The tripwire fired unconditionally,
-    so resuming an interrupted round overwrote `_tripwire/<fixture>/1`."""
-
-    class StubBattery:
-        round = "r1"
-        round_dir = tmp_path / "runs" / "r1"
-        runs_dir = tmp_path / "runs"
-        resume = True
-        calls: ClassVar[list[dict]] = []
-
-        def resume_skip(self, run_dir: Path) -> bool:
-            return self.resume and (run_dir / "messages.json").exists()
-
-        def run_prompt(self, **kw):
-            self.calls.append(kw)
-            _write(kw["run_dir"], _planner_thread(), state={"id": "s", "version": 2, **copy.deepcopy(ARGS)})
-            return None
-
-    done = bp.TRIPWIRE_FIXTURES[0]
-    _write(tmp_path / "runs/r1/_tripwire" / done / "1", _planner_thread(), state={"id": "s", "version": 2, **copy.deepcopy(ARGS)})
-    stamp = (tmp_path / "runs/r1/_tripwire" / done / "1" / "messages.json").read_text()
-    b = StubBattery()
-    pp.run_tripwire(b)  # type: ignore[arg-type]
-    assert [c["run_dir"].parent.name for c in b.calls] == list(bp.TRIPWIRE_FIXTURES[1:])
-    assert (tmp_path / "runs/r1/_tripwire" / done / "1" / "messages.json").read_text() == stamp
+    monkeypatch.setattr(db.Battery, "run_prompt", capture)
+    flags = ["--tripwire", "--round", "r1", "--base", "https://example.invalid", "--runs-dir", str(tmp_path)]
+    tripwire_dir = tmp_path / "r1" / "_tripwire"
+    if outcome == "resume":
+        _write_planner_capture(tripwire_dir / first / "1", first)
+        flags.append("--resume")
+    exit_code = db.main(flags)
+    assert captured == (remaining if outcome == "resume" else list(bp.TRIPWIRE_FIXTURES))
+    assert client.steps() == ["POST /api/auth/login", "GET /api/system/status"]
+    table = json.loads((tripwire_dir / "tripwire.json").read_text())
+    assert [row["fixture"] for row in table] == list(bp.TRIPWIRE_FIXTURES)
+    assert all(row["pass"] for row in table[1:])
+    if outcome in ("pass", "resume"):
+        assert exit_code == 0 and table[0]["pass"] is True
+    else:
+        assert exit_code == 1 and table[0]["pass"] is False
+        if outcome == "capture_exception":
+            assert table[0]["excluded"] == "capture" and "capture interrupted" in table[0]["reason"]
+        else:
+            assert "topology" in table[0]["reason"]
 
 
-def test_a_crashing_arm_never_stops_the_remaining_fixtures(tmp_path: Path) -> None:
-    class StubBattery:
-        round = "r1"
-        round_dir = tmp_path / "runs" / "r1"
-        runs_dir = tmp_path / "runs"
-        resume = False
-        calls: ClassVar[list[dict]] = []
+@pytest.mark.parametrize("mode", ["fresh", "different_base", "different_prompt", "partial_request", "missing_identity"])
+def test_cli_refuses_conflicting_evidence_before_io(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    directory = tmp_path / "r1" / "_tripwire"
+    fixture = bp.TRIPWIRE_FIXTURES[-1]
+    run_dir = directory / fixture / "1"
+    _write_planner_capture(run_dir, fixture)
+    (directory / "tripwire.json").write_text("existing report")
+    flags = ["--tripwire", "--round", "r1", "--base", "https://example.invalid", "--runs-dir", str(tmp_path)]
+    if mode != "fresh":
+        flags.append("--resume")
+    if mode == "different_base":
+        flags[flags.index("--base") + 1] = "https://other.invalid"
+    elif mode == "different_prompt":
+        meta_path = run_dir / "meta.json"
+        meta = json.loads(meta_path.read_text())
+        meta["prompt_sha256"] = "0" * 64
+        meta_path.write_text(json.dumps(meta))
+    elif mode in ("partial_request", "missing_identity"):
+        (run_dir / "meta.json").unlink()
+        if mode == "partial_request":
+            (run_dir / "composer_request.json").write_text(json.dumps({"base": "https://other.invalid", "request": {"content": "old"}}))
+    before = {path: path.read_bytes() for path in directory.rglob("*") if path.is_file()}
 
-        def resume_skip(self, run_dir: Path) -> bool:
-            return False
+    def unexpected(*args):
+        pytest.fail("conflicting captures must be rejected before credentials, config or transport")
 
-        def run_prompt(self, **kw):
-            self.calls.append(kw)
-            fixture = kw["run_dir"].parent.name
-            if fixture == bp.TRIPWIRE_FIXTURES[0]:
-                raise RuntimeError("substrate refused the connection")
-            args = bp.load_fixture(fixture)["canonical_arguments"]
-            _write(kw["run_dir"], _planner_thread(), state={"id": "s", "version": 2, **copy.deepcopy(args)})
-            return None
-
-    b = StubBattery()
-    pp.run_tripwire(b)  # type: ignore[arg-type]
-    assert len(b.calls) == len(bp.TRIPWIRE_FIXTURES)  # every fixture was still attempted
-    table = {t["fixture"]: t for t in json.loads((tmp_path / "runs/r1/_tripwire/tripwire.json").read_text())}
-    assert table[bp.TRIPWIRE_FIXTURES[0]] == {
-        "fixture": bp.TRIPWIRE_FIXTURES[0],
-        "pass": False,
-        "staged_variant": None,
-        "planner_calls": 0,
-        "planner_codes": {},
-        "surface": "undetermined",
-        "reason": "not fired",
-        "excluded": "capture",
-    }
-    assert table[bp.TRIPWIRE_FIXTURES[1]]["pass"] is True
-
-
-def test_tripwire_preflight_does_not_classify_request_wording() -> None:
-    calls: list[str] = []
-    original = pp.assert_pair_routes
-    try:
-        pp.assert_pair_routes = lambda intent: calls.append(intent)  # type: ignore[assignment]
-        pp.tripwire_preflight()
-    finally:
-        pp.assert_pair_routes = original  # type: ignore[assignment]
-    assert calls == []
+    monkeypatch.setattr(db, "_load_credentials", unexpected)
+    monkeypatch.setattr(db, "build_client", unexpected)
+    monkeypatch.setattr(db, "read_env_budgets", unexpected)
+    assert db.main(flags) == 64
+    assert {path: path.read_bytes() for path in directory.rglob("*") if path.is_file()} == before

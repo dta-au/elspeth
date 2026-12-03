@@ -1,12 +1,4 @@
-"""The battery's HTTP seam: selecting and driving the direct-to-origin transport.
-
-`elspeth-ad5628ecda` — the public hostname sits behind an edge whose origin read
-timeout cuts responses at a measured ~125s, well inside the origin's own 600s
-composer budget, so slow corpus cases cannot be measured through it at all. The
-driver can address the uvicorn unix socket instead. These tests drive a real
-socket rather than asserting the client was constructed: a client that is built
-correctly and cannot speak is exactly the failure worth catching.
-"""
+"""Exercise the live capture and cleanup clients against a local Unix-socket HTTP server."""
 
 from __future__ import annotations
 

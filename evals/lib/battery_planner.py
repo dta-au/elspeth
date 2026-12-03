@@ -1,9 +1,4 @@
-"""§7 planner probe (paired, calibration only) and tripwire (standing, every round) — the OFFLINE half.
-
-Both reuse the parity fixtures verbatim; scoring is over captured run directories only. Nothing here
-enters a pooled rate. The live wrapper (``evals/composer-battery/planner_probe.py``) fires the arms
-through the Battery and calls into this module; all logic lives here.
-"""
+"""Score live planner tripwires and historical paired captures from their saved artifacts."""
 
 from __future__ import annotations
 
@@ -75,11 +70,6 @@ TRIAGE_BY_CODE: dict[str, str] = {
     PC.PROSE_REPLY.value: "model",
     PC.RESPONSE_TRUNCATED.value: "model",
 }
-LOOP_PREFIX = "Hi. "
-
-
-class ProbeUnpaired(RuntimeError):
-    pass
 
 
 def load_fixture(name: str) -> dict[str, Any]:
@@ -96,15 +86,6 @@ def classifier_fingerprint() -> str:
     taken against it.
     """
     return hashlib.sha256((REPO / "src/elspeth/web/composer/service.py").read_bytes()).hexdigest()
-
-
-def assert_pair_routes(intent: str) -> None:
-    """Refuse the retired greeting-prefix probe before spending provider calls."""
-    raise ProbeUnpaired(
-        "wording no longer selects the authoring surface; the greeting-prefix "
-        "P/L probe cannot establish different surfaces. Existing captures can "
-        "still be scored offline."
-    )
 
 
 def required_information(args: dict[str, Any]) -> frozenset[str]:
@@ -298,12 +279,13 @@ def score_arm(run_dir: Path, fixture: str, arm: str) -> ArmResult:
     )
 
 
-def score_tripwire_dir(round_dir: Path) -> list[dict[str, Any]]:
+def score_tripwire_dir(round_dir: Path, *, capture_errors: dict[str, str] | None = None) -> list[dict[str, Any]]:
     tw = Path(round_dir) / "_tripwire"
     table: list[dict[str, Any]] = []
     for fixture in TRIPWIRE_FIXTURES:
         run_dir = tw / fixture / "1"
-        if not run_dir.exists():
+        error = (capture_errors or {}).get(fixture)
+        if error is not None or not run_dir.exists():
             table.append(
                 {
                     "fixture": fixture,
@@ -312,7 +294,7 @@ def score_tripwire_dir(round_dir: Path) -> list[dict[str, Any]]:
                     "planner_calls": 0,
                     "planner_codes": {},
                     "surface": "undetermined",
-                    "reason": "not fired",
+                    "reason": error or "not fired",
                     "excluded": "capture",
                 }
             )
@@ -426,7 +408,6 @@ def score_probe_dir(round_dir: Path) -> dict[str, Any]:
 
 
 __all__ = [
-    "LOOP_PREFIX",
     "LOOP_TOOL_TO_INFO",
     "PARITY_DIR",
     "PROBE_FIXTURES",
@@ -434,8 +415,6 @@ __all__ = [
     "TRIAGE_BY_CODE",
     "TRIPWIRE_FIXTURES",
     "ArmResult",
-    "ProbeUnpaired",
-    "assert_pair_routes",
     "classifier_fingerprint",
     "load_fixture",
     "required_information",

@@ -1,18 +1,7 @@
-"""Server-side deterministic integration for the live-acceptance oracle.
+"""Verify exported Composer parity evidence through the CLI and filesystem.
 
-"Server-side" here is the *deployed-invocation boundary*: the oracle is driven
-through its CLI entrypoint (:func:`la.main`) against a real on-disk evidence
-directory with real permissions, symlinks, and process exit codes — the shape a
-staging deployment uses when it runs
-``live_acceptance.py verify`` on exported evidence, and the collect -> redact ->
-persist -> verify shape ``run`` uses. It deliberately does NOT spin up an
-elspeth web server, execute the engine, or perform a provider network call.
-
-The env-gated live test re-verifies operator-exported REAL evidence and SKIPS
-when the gate env is absent, mirroring
-``tests/integration/web/composer/test_bedrock_live_smoke.py``: real provider
-runs are produced separately by the operator / main loop; this test only
-re-verifies their exported evidence with the same oracle.
+The deterministic cases use local evidence fixtures. The opt-in case reads
+evidence collected by an operator from a deployed revision.
 """
 
 from __future__ import annotations
@@ -21,7 +10,6 @@ import json
 import os
 import stat
 from pathlib import Path
-from typing import Any
 
 import pytest
 
@@ -55,6 +43,12 @@ def test_cli_accepts_exported_evidence_dir(tmp_path: Path) -> None:
 def test_cli_accepts_with_matching_surface(tmp_path: Path) -> None:
     write_evidence(tmp_path, REVISION, build_valid_evidence(surface="freeform"))
     assert _cli_verify(tmp_path, REVISION, surface="freeform") == 0
+
+
+def test_cli_rejects_run_subcommand() -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        la.main(["run", "--help"])
+    assert excinfo.value.code == 2
 
 
 def test_cli_rejects_unknown_surface(tmp_path: Path) -> None:
@@ -95,31 +89,15 @@ def test_cli_rejects_sensitive_content(tmp_path: Path) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Deterministic offline: run -> redact -> persist -> CLI verify (no provider)
+# Offline export, redaction, and CLI verification
 # --------------------------------------------------------------------------- #
 
 
-def test_run_collect_redact_persist_then_cli_verify(tmp_path: Path) -> None:
+def test_export_redacts_and_verifies_through_cli(tmp_path: Path) -> None:
     evidence_dir = tmp_path / "output" / "composer-parity"
-
-    def collector(*, base_url: str, api_key: str, surface: str, fixture: Path, intent: Path, revision: str) -> dict[str, Any]:
-        doc = build_valid_evidence(surface=surface, revision=revision)
-        # A collector that failed to strip a credential at the source: the
-        # export path must redact it before it ever lands on disk.
-        doc[la.RUN_LLM_CALLS_FILE][0]["authorization"] = "Bearer sk-secret"
-        return doc
-
-    report = la.run_live(
-        base_url="https://staging.example",
-        api_key="dummy-not-a-real-key",
-        surface="freeform",
-        fixture=tmp_path / "colours.csv",
-        intent=tmp_path / "request.txt",
-        revision=REVISION,
-        evidence_dir=evidence_dir,
-        collector=collector,
-    )
-    assert report.surface == "freeform"
+    doc = build_valid_evidence()
+    doc[la.RUN_LLM_CALLS_FILE][0]["authorization"] = "Bearer sk-secret"
+    la.export_evidence(evidence_dir, REVISION, doc)
 
     persisted = evidence_dir / REVISION / la.RUN_LLM_CALLS_FILE
     calls = json.loads(persisted.read_text(encoding="utf-8"))
@@ -145,8 +123,6 @@ def test_live_acceptance_reverifies_operator_exported_evidence() -> None:
     if not evidence_dir or not revision:
         pytest.fail("ELSPETH_EVAL_EVIDENCE_DIR and ELSPETH_EVAL_REVISION are required for the live re-verify")
 
-    # No provider call here: the operator/main loop produced this evidence from a
-    # REAL run; the oracle proves liveness from intrinsic per-call evidence.
     report = la.verify_evidence_dir(evidence_dir, revision)
     assert report.checks
     assert "live_provider" in report.checks
