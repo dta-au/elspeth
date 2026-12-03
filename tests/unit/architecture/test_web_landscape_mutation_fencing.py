@@ -1240,6 +1240,28 @@ def _lexical_scope(node: ast.AST) -> ast.AST:
         current = parent
 
 
+def _reserve_annotation_reference(node: ast.AST, *, deferred_annotations: bool) -> bool:
+    for ancestor in _ancestors(node):
+        if isinstance(ancestor, ast.AnnAssign):
+            if node not in ast.walk(ancestor.annotation):
+                return False
+            # Function-local attribute annotations never execute, even without a future import.
+            return deferred_annotations or (
+                isinstance(ancestor.target, ast.Attribute) and isinstance(_lexical_scope(ancestor), (ast.FunctionDef, ast.AsyncFunctionDef))
+            )
+        if isinstance(ancestor, ast.arg) and ancestor.annotation is not None and node in ast.walk(ancestor.annotation):
+            return deferred_annotations
+        if (
+            isinstance(ancestor, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and ancestor.returns is not None
+            and node in ast.walk(ancestor.returns)
+        ):
+            return deferred_annotations
+        if isinstance(ancestor, ast.stmt):
+            return False
+    return False
+
+
 def _resolver_for_node(node: ast.AST) -> _Resolver:
     current = node
     while not isinstance(current, ast.Module):
@@ -12190,22 +12212,6 @@ class _reserve_ReserveProof:
                 for n in unit.tree.body
             )
 
-            def annotation_reference(node, deferred_annotations=deferred_annotations):
-                if not deferred_annotations:
-                    return False
-                for ancestor in _ancestors(node):
-                    if isinstance(ancestor, ast.arg) and ancestor.annotation is not None and (node in ast.walk(ancestor.annotation)):
-                        return True
-                    if isinstance(ancestor, ast.AnnAssign) and node in ast.walk(ancestor.annotation):
-                        return True
-                    if (
-                        isinstance(ancestor, (ast.FunctionDef, ast.AsyncFunctionDef))
-                        and ancestor.returns is not None
-                        and (node in ast.walk(ancestor.returns))
-                    ):
-                        return True
-                return False
-
             quota_scope = any(isinstance(n, ast.ClassDef) and n.name == "ProviderCallCustody" for n in ast.walk(unit.tree)) or any(
                 isinstance(n, ast.ImportFrom)
                 and n.module == "elspeth.web.composer.provider_quota"
@@ -12886,7 +12892,9 @@ class _reserve_ReserveProof:
                             and isinstance(transport.args[0].value.args[0], ast.Name)
                             and transport.args[0].value.args[0].id == "request"
                         )
-                    if not (direct_call or cancelled_handoff or annotation_reference(n)):
+                    if not (
+                        direct_call or cancelled_handoff or _reserve_annotation_reference(n, deferred_annotations=deferred_annotations)
+                    ):
                         failures.append("protected supplier callable/namespace escape " + unit.path)
                 if (
                     isinstance(n, (ast.Name, ast.Attribute))
@@ -12968,7 +12976,7 @@ class _reserve_ReserveProof:
                         and parent.attr == "model_validate_json"
                     )
                     if not (
-                        annotation_reference(n)
+                        _reserve_annotation_reference(n, deferred_annotations=deferred_annotations)
                         or direct_constructor
                         or direct_type_check
                         or tuple_type_check
@@ -12986,7 +12994,7 @@ class _reserve_ReserveProof:
                     parent = getattr(n, "_landscape_parent", None)
                     if (
                         not isinstance(parent, ast.Attribute) or parent.value is not n or parent.attr in {"__dict__", "__getattribute__"}
-                    ) and not annotation_reference(n):
+                    ) and not _reserve_annotation_reference(n, deferred_annotations=deferred_annotations):
                         failures.append("protected supplier module namespace escape " + unit.path)
                 if isinstance(n, ast.Attribute) and r.qualified_name(n, use=n) in data_reader_symbols:
                     parent = getattr(n, "_landscape_parent", None)
@@ -13070,7 +13078,7 @@ class _reserve_ReserveProof:
                         )
                         if (
                             isinstance(parent, (ast.Dict, ast.List, ast.Tuple, ast.Set))
-                            and (not annotation_reference(n))
+                            and (not _reserve_annotation_reference(n, deferred_annotations=deferred_annotations))
                             and (not guard_tuple)
                             and (not exception_tuple)
                         ):
@@ -25629,6 +25637,34 @@ def test_landscape_subordinate_helper_edge_set_is_frozen() -> None:
         f"actual={len(edges)}/{_canonical_digest(edges)}\n"
         + "\n".join(f"  {edge.helper_path}:{edge.helper_symbol} -> {edge.caller_path}:{edge.caller_symbol}" for edge in edges)
     )
+
+
+@pytest.mark.parametrize("deferred_annotations", [False, True])
+def test_reserve_annotation_reference_keeps_runtime_expressions(deferred_annotations: bool) -> None:
+    unit = _parse_source(
+        "annotations.py",
+        textwrap.dedent(
+            """\
+            module_receiver.field: ModuleType = None
+            def update(param: ParameterType = default_value) -> ReturnType:
+                receiver().field: dict[str, FieldType] = supplied_value()
+                ordinary = [runtime_item]
+                class Nested:
+                    class_receiver.field: ClassType = None
+            async def async_update():
+                self.field: AsyncFieldType = None
+            """
+        ),
+    )
+    names = {
+        node.id
+        for node in ast.walk(unit.tree)
+        if isinstance(node, ast.Name) and _reserve_annotation_reference(node, deferred_annotations=deferred_annotations)
+    }
+    expected = {"dict", "str", "FieldType", "AsyncFieldType"}
+    if deferred_annotations:
+        expected.update({"ModuleType", "ParameterType", "ReturnType", "ClassType"})
+    assert names == expected
 
 
 @pytest.mark.landscape_long_run
