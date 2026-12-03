@@ -608,7 +608,7 @@ class AuditedCallModeSession:
         if len(candidates) != 1:
             raise AuditIntegrityError("Managed-identity source request is missing or ambiguous before token acquisition")
         url = request_data["url"] if "url" in request_data else None
-        if type(url) is not str:
+        if type(url) is not str or not url:
             raise AuditIntegrityError("Managed-identity HTTP preflight requires a URL")
         self._mi_preflights[(current_state_id, current_operation_id, url)] = candidates[0].source_call_id
         return candidates[0]
@@ -844,7 +844,7 @@ class AuditedCallModeSession:
         )
 
     def assert_complete(self) -> None:
-        """Require every state call and runtime-preflight call to be consumed."""
+        """Require all audited calls and admissions to settle with successful verification decisions."""
         missing = self._required - self._consumed
         if missing or self._verify_admissions:
             raise AuditIntegrityError(

@@ -316,6 +316,15 @@ def test_managed_identity_preflight_refuses_retention_loss(operation: bool) -> N
             session.preflight_verify_http_managed_identity(request_data=request, **_PARENT)
 
 
+def test_managed_identity_requires_nonempty_url_even_when_archive_matches() -> None:
+    factory, _, request = _http_factory()
+    session = _session(factory)
+    request["url"] = ""
+    factory.execution.get_call_request_data.return_value = CallDataResult(state=CallDataState.AVAILABLE, data=request)
+    with pytest.raises(AuditIntegrityError, match="requires a URL"):
+        session.preflight_verify_http_managed_identity(request_data=request, **_PARENT)
+
+
 def test_operation_managed_identity_refuses_dns_pins_and_missing_url_before_tokens() -> None:
     factory, _, request = _http_factory(operation=True)
     session = _session(factory)
