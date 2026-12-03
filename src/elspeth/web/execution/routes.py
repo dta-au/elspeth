@@ -126,7 +126,6 @@ from elspeth.web.sessions.protocol import (
     RunDiagnosticsAuditAuthority,
     RunDiagnosticsAuthorityLostError,
     RunEventRecord,
-    RunNotFoundError,
     RunRecord,
     SessionServiceProtocol,
     TerminalSessionRunStatus,
@@ -591,9 +590,8 @@ async def _existing_keyed_execution(
 ) -> dict[str, str] | None:
     if run_id is None:
         return None
-    try:
-        run = await service.get_run(run_id)
-    except RunNotFoundError:
+    run = await service.find_run(run_id)
+    if run is None:
         return None
     if run.session_id != session_id or run.id != run_id:
         raise contract_errors.AuditIntegrityError("Keyed run does not belong to its derived session identity")

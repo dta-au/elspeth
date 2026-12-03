@@ -864,13 +864,16 @@ class TestGetRun:
         created = await service.create_run(session.id, state.id)
         fetched = await service.get_run(created.id)
         assert isinstance(fetched, RunRecord)
+        assert await service.find_run(created.id) == fetched
         assert fetched.id == created.id
         assert fetched.status == "pending"
 
     @pytest.mark.asyncio
     async def test_get_run_not_found_raises(self, service) -> None:
+        run_id = uuid.uuid4()
+        assert await service.find_run(run_id) is None
         with pytest.raises(ValueError, match="not found"):
-            await service.get_run(uuid.uuid4())
+            await service.get_run(run_id)
 
 
 class TestGetActiveRun:

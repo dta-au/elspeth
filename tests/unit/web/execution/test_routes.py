@@ -60,7 +60,6 @@ from elspeth.web.sessions.protocol import (
     RunAlreadyActiveError,
     RunDiagnosticsAuditAuthority,
     RunDiagnosticsAuthorityLostError,
-    RunNotFoundError,
     RunRecord,
     SessionRecord,
     SessionServiceProtocol,
@@ -735,10 +734,10 @@ class TestExecuteEndpoint:
         session_id, state_id, key = app.state.execute_session_id, uuid4(), uuid4()
         seen: list[UUID] = []
 
-        def read_run(run_id: UUID) -> RunRecord:
+        def read_run(run_id: UUID) -> RunRecord | None:
             seen.append(run_id)
             if len(seen) == 1:
-                raise RunNotFoundError("No admission yet")
+                return None
             return _run_record(
                 run_id=run_id,
                 session_id=session_id,
@@ -747,7 +746,7 @@ class TestExecuteEndpoint:
                 error="execution failed" if terminal_status == "failed" else None,
             )
 
-        app.state.session_service.get_run.side_effect = read_run
+        app.state.session_service.find_run.side_effect = read_run
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.post(
                 f"/api/sessions/{session_id}/execute", params={"state_id": str(state_id)}, json={"execution_key": str(key)}
@@ -863,7 +862,7 @@ class TestExecuteEndpoint:
 
         svc.execute = AsyncMock(spec=ExecutionService.execute, side_effect=guarded_execute)
         app = _create_test_app(execution_service=svc, execution_fixture=execution_fixture)
-        app.state.session_service.get_run.side_effect = RunNotFoundError("No prior admission")
+        app.state.session_service.find_run.return_value = None
         key = str(uuid4())
         path = f"/api/sessions/{app.state.execute_session_id}/execute?state_id={uuid4()}"
 

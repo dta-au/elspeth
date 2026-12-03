@@ -8147,19 +8147,22 @@ class SessionServiceImpl:
 
         return cast("RunExecutionInput | None", await self._run_sync(_sync))
 
-    async def get_run(self, run_id: UUID) -> RunRecord:
-        """Fetch a run by ID. Raises ValueError if not found."""
+    async def find_run(self, run_id: UUID) -> RunRecord | None:
+        """Look up a durable run, including terminal attempts."""
 
         def _sync() -> Any:
             with self._engine.begin() as conn:
                 return conn.execute(select(runs_table).where(runs_table.c.id == str(run_id))).fetchone()
 
         row = await self._run_sync(_sync)
+        return self._row_to_run_record(row) if row is not None else None
 
-        if row is None:
+    async def get_run(self, run_id: UUID) -> RunRecord:
+        """Fetch a run by ID. Raises RunNotFoundError if not found."""
+        run = await self.find_run(run_id)
+        if run is None:
             raise RunNotFoundError(f"Run not found: {run_id}")
-
-        return self._row_to_run_record(row)
+        return run
 
     async def list_runs_for_session(self, session_id: UUID) -> list[RunRecord]:
         """List all runs for a session, newest first."""
