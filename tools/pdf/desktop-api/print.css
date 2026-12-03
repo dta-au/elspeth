@@ -46,3 +46,11 @@ td,th {padding:1.6mm 2mm; border-bottom:1px solid #c9d6d6; vertical-align:top}
 .category td:first-child,.category th:first-child {width:66%}
 .category td:first-child code {font-size:8.15pt; letter-spacing:-.12px; white-space:nowrap}
 .params {margin-top:.6mm; color:#365b60; overflow-wrap:anywhere; font-size:8pt}
+.index td a {text-decoration:none}
+.contracts .content {font-size:9.5pt; line-height:1.38}
+.contracts h3 {font-size:15pt; color:#11585c; margin:4mm 0 2mm}
+.contracts .content > h3:first-child {margin-top:0}
+.contract {border-top:1px solid #bdd1d0; padding:2.7mm 0 1mm}
+.contract h4 {font-size:11pt; color:#123d49; margin:0 0 1.8mm}
+.contract p {margin:1mm 0; overflow-wrap:anywhere}
+.contract strong {color:#204e55}

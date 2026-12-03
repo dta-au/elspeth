@@ -19,8 +19,9 @@ const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH
 try {
   const page = await browser.newPage();
   await page.setContent(`<!doctype html><html lang="en"><meta charset="utf-8"><title>ELSPETH 0.8.20 · Remote desktop API</title><style>${fonts}${style}</style><body><main>${marked.parse(source)}</main></body></html>`);
-  const plain = await page.evaluate(() => {
+  const plain = await page.evaluate(async () => {
     const main = document.querySelector("main");
+    await document.fonts.ready;
     const textCopy = main.cloneNode(true);
     for (const link of textCopy.querySelectorAll("a")) {
       const target = link.getAttribute("href");
@@ -44,6 +45,9 @@ try {
       link.href = "#companion-files";
     }
     const blocks = Array.from(main.children);
+    const appendixStart = blocks.findIndex(node => node.tagName === "H2" && node.textContent === "Call reference");
+    if (appendixStart < 0) throw Error("Missing call reference");
+    const appendix = blocks.splice(appendixStart);
     const groups = [];
     for (const block of blocks) {
       if (/^H[1-3]$/.test(block.tagName)) groups.push({name:block.textContent, items:[]});
@@ -61,7 +65,8 @@ try {
       ["diagnostics", "Troubleshooting and live progress"],
       ["requests", "Manual requests and deployment telemetry"],
       ["pdf-workflow-example", "PDF workflow example"],
-      ["additional-http-calls", "Endpoint index by feature"]
+      ["additional-http-calls", "Endpoint index by feature"],
+      ["call-reference", "Call reference · behaviour, arguments and return values"]
     ];
     sheet("Integration reference", `<div class="coverhead"><div class="brand">ELSPETH</div><h1>Remote desktop API</h1><div class="release">Integration reference &nbsp; / &nbsp; 0.8.20</div></div>
       <div class="intro">${html(intro.items)}</div><h2>Contents</h2><nav></nav>
@@ -82,12 +87,13 @@ try {
     sheet("Request examples", section(samples) + section(telemetry) + "<h2>Support and reconnects</h2>" + html(diagnose.items.slice(2)), "requests");
     sheet("Workflow example", section(workflow), "pdf-workflow-example","workflow");
 
+    const callAnchor = call => "call-" + call.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/-$/, "");
     function category(group) {
       const table = group.items.find(n => n.tagName==="TABLE");
       const rows = Array.from(table.tBodies[0].rows, row => {
         const [call,action,args] = row.cells;
         const params = args.textContent==="—" ? "" : `<div class="params">Query · ${args.innerHTML}</div>`;
-        return `<tr><td>${call.innerHTML}</td><td>${action.innerHTML}${params}</td></tr>`;
+        return `<tr><td><a href="#${callAnchor(call.textContent)}">${call.innerHTML}</a></td><td>${action.innerHTML}${params}</td></tr>`;
       }).join("");
       return `<section class="category"><h3>${group.name}</h3>${html(group.items.filter(n=>n!==table))}<table><thead><tr><th scope="col">Method and path</th><th scope="col">Desktop action / query parameters</th></tr></thead><tbody>${rows}</tbody></table></section>`;
     }
@@ -96,6 +102,49 @@ try {
       const heading=i===0 ? `<h2>${index.name}</h2>${html(index.items)}` : "";
       sheet("Endpoint index", heading + ids.map(id=>category(categories[id])).join(""), i===0?"additional-http-calls":"category-"+i,"index");
     }
+    // Measure complete entries using the final page width and loaded print fonts.
+    // Keeping each contract together also keeps the PDF bookmarks on its first line.
+    const probe = document.createElement("article");
+    probe.className = "sheet contracts";
+    probe.innerHTML = '<header>Call reference</header><div class="content"></div><footer>Remote desktop API</footer>';
+    document.body.append(probe);
+    const content = probe.querySelector(".content");
+    function fits(markup) {
+      content.innerHTML = markup;
+      return content.getBoundingClientRect().bottom < probe.querySelector("footer").getBoundingClientRect().top - 10;
+    }
+    const referenceTitle = appendix.shift();
+    let markup = referenceTitle.outerHTML;
+    while (appendix[0]?.tagName === "P") markup += appendix.shift().outerHTML;
+    let subject = "";
+    let pageId = "call-reference";
+    function finishPage() {
+      sheet("Call reference", markup, pageId, "contracts");
+      pageId = "";
+      markup = "";
+    }
+    while (appendix.length) {
+      let subjectHeading = "";
+      if (appendix[0].tagName === "H3") {
+        const heading = appendix.shift();
+        subject = heading.textContent;
+        subjectHeading = heading.outerHTML;
+      }
+      const heading = appendix.shift();
+      if (heading.tagName !== "H4") throw Error("Expected a method and path");
+      heading.id = callAnchor(heading.textContent);
+      let entry = heading.outerHTML;
+      while (appendix[0]?.tagName === "P") entry += appendix.shift().outerHTML;
+      entry = '<section class="contract">' + entry + '</section>';
+      if (!fits(markup + subjectHeading + entry)) {
+        finishPage();
+        subjectHeading ||= "<h3>" + subject + "</h3>";
+      }
+      markup += subjectHeading + entry;
+      if (!fits(markup)) throw Error("Call exceeds page height: " + heading.textContent);
+    }
+    finishPage();
+    probe.remove();
     main.innerHTML=pages.map(({label,body,id,extra},i)=>`<article class="sheet ${extra}" id="${id || "page-"+(i+1)}">
       <header aria-hidden="true"><span>ELSPETH &nbsp;/&nbsp; 0.8.20</span><span>${label}</span></header><div class="content">${body}</div>
       <footer aria-hidden="true"><span>Remote desktop API</span><span>${String(i+1).padStart(2,"0")} &nbsp;/&nbsp; ${pages.length}</span></footer></article>`).join("");
