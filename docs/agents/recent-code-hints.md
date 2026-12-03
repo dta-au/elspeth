@@ -1569,8 +1569,8 @@ the same commit; the rules live there, the history lives here.
      stopped-on-BLOCK transaction (resumable with `--continue-on-block`) and an all-blocked run that signed
      nothing (terminal). A terminal outcome offered the paste-ready `--resume` command, which reproduced the
      same code and guidance forever. Any new return site must answer `resumable` honestly rather than defaulting
-     it, and the docs state the same rule (`docs/judge-signature-handoff.md`, the `judge-signature-workflow`
-     skill) — update both with the code.
+     it. Keep the [judge-signature workflow](../../.agents/skills/judge-signature-workflow/SKILL.md)
+     consistent with the code.
   5. Testing that guidance: `--resume` appears in stderr on the SUCCESS path too (`_run_sign_bundle` announces
      the freshly created transaction with "if interrupted, resume with"), so asserting on the flag name cannot
      discriminate and `_recovery_path()` matches that line as well. Assert on `_emit_sign_bundle_recovery`'s own

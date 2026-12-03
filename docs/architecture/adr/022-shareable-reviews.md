@@ -171,7 +171,7 @@ The capability resolves its snapshot from the share namespace with the D4 legacy
 
 **Amends D4's retention bullet:** nothing in the web app reclaims share content, so snapshots and frozen files stay stored after a link expires. Reclamation is tracked in [#356](https://github.com/dta-au/elspeth/issues/356).
 
-**Design record:** [docs/superpowers/specs/2026-11-09-shared-graph-import-design.md](../../superpowers/specs/2026-11-09-shared-graph-import-design.md).
+**Design record:** [Shared graph import design](https://github.com/dta-au/elspeth/blob/02c8f9a6305347f837e6c067f6a53b99292c7b01/docs/superpowers/specs/2026-11-09-shared-graph-import-design.md).
 
 ## Consequences
 

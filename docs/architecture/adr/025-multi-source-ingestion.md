@@ -324,8 +324,7 @@ by code**. The singular `source` surface is deleted, not deprecated.
 - **Every engine call site that reads `config.source.*` is touched
   in one commit.** Roughly 26 sites; the change is mechanical but
   large. The CICD allowlist will see a corresponding shift
-  and may require the judge-signature workflow documented in
-  `docs/judge-signature-handoff.md`.
+  and may require the [judge-signature workflow](../../../.agents/skills/judge-signature-workflow/SKILL.md).
 - **The composer LLM must be retaught.** Until the composer skill
   update (G16) lands, the composer authors a YAML the engine
   rejects. This is a load-bearing dependency between this ADR and

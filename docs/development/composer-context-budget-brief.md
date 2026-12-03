@@ -8,7 +8,7 @@ so the per-component request byte split from fix 4A is being recorded.
 ## Design, as built
 
 The design that answers Phase 2 is
-[`docs/superpowers/specs/2026-11-09-composer-context-budget-design.md`](../superpowers/specs/2026-11-09-composer-context-budget-design.md),
+[the Composer context budget design](https://github.com/dta-au/elspeth/blob/1d8a1e0defa7bfb95927cda0c940351f9598ca1c/docs/superpowers/specs/2026-11-09-composer-context-budget-design.md),
 built for 0.8.13. Before each compose-loop and planner provider call (the
 escape hatch included), a pure budgeter in
 `src/elspeth/web/composer/context_budget.py` sheds context to fit two

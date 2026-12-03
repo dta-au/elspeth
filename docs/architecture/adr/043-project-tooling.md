@@ -72,7 +72,7 @@ is mandatory and `--fail-on-inert` guards against a scan that checked
 nothing). Its judge-signature stage is exposed to agents as the
 `elspeth-judge` MCP server in `.mcp.json` and to the operator as
 `elspeth-lints sign-bundle` / `rekey`, across the two-actor seam described in
-`docs/judge-signature-handoff.md` and the `judge-signature-workflow` skill.
+the [judge-signature workflow](../../../.agents/skills/judge-signature-workflow/SKILL.md).
 The first-party elspeth-lints package is *product-grade*
 under [ADR-046](046-audit-grade-is-a-product-characteristic.md): its gates,
 allowlists and signatures protect code and releases. Reference material:

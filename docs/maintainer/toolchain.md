@@ -85,7 +85,7 @@ Optimization priorities when choosing how to work, in order:
 ## Judge-signature seam: how the maintainer's agents use it
 
 The seam itself is product and is specified in `AGENTS.md` and
-[`docs/judge-signature-handoff.md`](../judge-signature-handoff.md). The
+[the judge-signature workflow](../../.agents/skills/judge-signature-workflow/SKILL.md). The
 maintainer's convention on top of it: judging — including the final signature
 verdict — runs on the Codex CLI harness with read-only tool access
 (`--judge-transport codex-cli --judge-tools readonly`), so the judge explores
