@@ -211,7 +211,7 @@ def prepare_verified_sources(
                 node_id=source_id,
                 operation_type="source_load",
                 ctx=ctx,
-                input_data=source_load_input_data(source),
+                input_data=dict(source_load_input_data(source)),
             ) as operation:
                 ctx.operation_id = operation.operation.operation_id
                 policy_scope: AbstractContextManager[None] = nullcontext()

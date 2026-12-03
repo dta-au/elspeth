@@ -648,7 +648,7 @@ class SourceIterationDriver:
                         node_id=source_id,
                         operation_type="source_load",
                         ctx=ctx,
-                        input_data=source_load_input_data(active_source),
+                        input_data=dict(source_load_input_data(active_source)),
                     ) as snapshot_operation,
                     managed_source_rows(self.load_source_with_events(run_id, ctx, active_source=active_source)) as snapshot_stream,
                 ):
@@ -726,7 +726,7 @@ class SourceIterationDriver:
                 node_id=source_id,
                 operation_type="source_load",
                 ctx=ctx,
-                input_data=source_load_input_data(active_source),
+                input_data=dict(source_load_input_data(active_source)),
             )
         )
         with (
