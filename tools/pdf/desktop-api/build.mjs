@@ -57,7 +57,7 @@ try {
       if (/^H[1-3]$/.test(block.tagName)) groups.push({name:block.textContent, items:[]});
       else groups.at(-1).items.push(block);
     }
-    const [intro, diagnose, samples, telemetry, workflow, index, ...categories] = groups;
+    const [intro, diagnose, samples, telemetry, workflow, replay, index, ...categories] = groups;
     if (categories.length !== 10 || diagnose.items[1].rows.length !== 14) throw Error("Review pagination for the revised guide");
     const html = nodes => nodes.map(node => node.outerHTML).join("\n");
     const section = (group, level=2) => `<h${level}>${group.name}</h${level}>${html(group.items)}`;
@@ -92,6 +92,7 @@ try {
       cell.replaceChildren(...cell.querySelectorAll("a"));
     }
     sheet("Workflow example", section(workflow), "pdf-workflow-example","workflow");
+    sheet("Workflow example", section(replay), "run-the-example");
     const rows = Array.from(diagnose.items[1].tBodies[0].rows);
     const ranges = [[0,4,"Connection and operation status"],[4,8,"Composer evidence and live execution"],[8,13,"Run diagnostics and provenance"]];
     for (const [start,end,title] of ranges) {

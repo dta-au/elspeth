@@ -90,6 +90,15 @@ describe("api/client execution state binding", () => {
     );
   });
 
+  it("sends the same execution key alongside acknowledgement tokens and pins the revision", async () => {
+    const key = crypto.randomUUID();
+    fetchSpy.mockResolvedValue(new Response(JSON.stringify({ run_id: "run-1" }), { status: 202 }));
+    await executePipeline("session-1", { accepted: true, token: "fanout" }, { accepted: true, token: "secret" }, "state-1", key);
+    const [url, init] = fetchSpy.mock.calls[0];
+    expect(url).toBe("/api/sessions/session-1/execute?state_id=state-1");
+    expect(JSON.parse(init.body)).toEqual({ execution_key: key, fanout_ack_token: "fanout", secret_ack_token: "secret" });
+  });
+
   it.each([undefined, 7, {}, true])("rejects malformed live blocker suggestion %s", async (suggestion) => {
     fetchSpy.mockResolvedValue(new Response(JSON.stringify({
       is_valid: true, checks: [], errors: [],

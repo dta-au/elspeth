@@ -18,7 +18,7 @@ In this table, `S` stands for `/api/sessions/{session_id}`, `O` for `S/operation
 | Inspect one tool call in detail | `GET S/diagnostic-evidence?limit=1&offset=0` | Session-owner read with an access record. Page by offset, with 1–5 evidence records per request. Match `operation_id`, `tool_call_id` and `evidence_id`. Arguments, wire arguments and results have individual retention/filtering dispositions. Fetch this view on explicit inspection because it can include private workflow content. |
 | Explain card or review state | `GET S/proposal-events`, `GET S/interpretations`, `GET S/audit-readiness`, `GET S/audit-readiness/explain` | Read proposal history, interpretation records, readiness checks and the narrative explaining them. The interpretation prompt endpoint returns the text for a specific review card. |
 | Watch execution live | `POST R/ws-ticket`, then `wss://{host}/ws/runs/{run_id}?ticket={ticket}&after_sequence=0` | Send bearer auth to the ticket endpoint. URL-encode the one-use ticket. Handle `progress` and per-row `error` events while execution continues. Terminal events are `completed`, `failed` and `cancelled`. Retain the last processed `event_sequence` and get a fresh ticket on reconnect. |
-| Recover execution status | `GET R`, then `GET R/results` once terminal | Status includes timestamps, cancellation state and error. Results give terminal accounting and discard summary. After an ambiguous execute response, inspect session runs before starting another execution. |
+| Recover execution status | `GET R`, then `GET R/results` once terminal | Results give terminal accounting and discard summary. If the launch response is lost, mark its outcome unknown. Inspect session runs. Two launches of the same revision can look alike. Automatic resubmission can start a second run. |
 | Investigate a failure, discard or stall | `GET R/diagnostics?limit=50` | Bounded Landscape snapshot with node states by token, operation records, discard reasons, artifacts, latest activity and `failure_detail` when available. Limit is 1–100. Show `preview_truncated`, total token and discard counts. Tokens here track pipeline rows and lineage. A 503 with `run_diagnostics_audit_unavailable` means evidence could not be read. |
 | Ask for an explanation | `POST R/diagnostics/evaluate?limit=50` | Optional, rate-limited **model call** on a bounded snapshot. No request body. Returns a timestamped explanation and a working view with headline, evidence, meaning and next steps. Invoke on user request. |
 | Verify what was written | `GET R/outputs`, then `GET R/outputs/{artifact_id}/preview` or `/content` | The manifest includes the full list of sink artifacts, current availability and content hashes. The diagnostics artifact preview is capped at 20. Verify downloaded bytes against the manifest. |
@@ -58,6 +58,39 @@ This example uses local sign-in, a PDF text extraction workflow and a model that
 | `GET S/interpretations?status=pending`, `GET S/interpretations/{event_id}/prompt`, `POST S/interpretations/{event_id}/resolve` | Display the prompt. When the user accepts it as drafted, send `choice=accepted_as_drafted` and the displayed snapshot’s `anchor` as `reviewed_anchor`. |
 | `GET S/state/head`, `GET S/state`, `POST S/validate?state_id={state_id}`, `POST S/execute?state_id={state_id}` | Validate and execute the reviewed revision. If HTTP 428 requests acknowledgement of model calls, display their scope and resubmit with the returned token only after confirmation. HTTP 202 supplies the run ID. |
 | `GET R`, `GET R/results`, `GET R/outputs`, `GET R/outputs/{artifact_id}/content`, `POST /api/auth/logout` | Poll for completion, inspect the terminal accounting and download the output listed in the manifest. Verify the content hash and summary before signing out. |
+
+### Run the example
+
+The [runnable example](pdf-workflow/README.md) includes a one-page PDF, the starting workflow and a Python client that sends requests with curl. From the guide directory, run the command below with the deployment’s HTTPS origin. Enter local credentials at the prompts.
+
+```sh
+python3 pdf-workflow/replay.py "$ELSPETH_ORIGIN"
+```
+
+The starting YAML defines the source named `documents` and the sinks named `results` and `failures`. Construct the body for `POST S/state/yaml` by substituting the YAML file contents and the ID from the upload response.
+
+```json
+{
+  "yaml": "<contents of input-workflow.yaml>",
+  "source_blob_rows": {"documents": {"blob_ids": ["<uploaded blob id>"]}},
+  "sink_path_bindings": {
+    "results": {"path": {"folder": "outputs", "relative_path": "results.jsonl"}},
+    "failures": {"path": {"folder": "outputs", "relative_path": "failures.jsonl"}}
+  }
+}
+```
+
+The client asks Composer to add a page summarizer and waits for the operation to complete. Present each pending decision to the user before submitting its body. Substitute values from the exact revision, proposal or prompt snapshot on display.
+
+| Request | JSON body |
+| --- | --- |
+| Submit a Composer message | `{"operation_id":"<fresh UUID>","state_id":"<imported state id>","content":"<instruction from replay.py>"}` |
+| Accept an incremental proposal | `{}` |
+| Accept a canonical pipeline draft | `{"draft_hash":"<pipeline_metadata.draft_hash>"}` |
+| Accept a live prompt as drafted | `{"choice":"accepted_as_drafted","reviewed_anchor":"<snapshot anchor>"}` |
+| Acknowledge the displayed fanout after HTTP 428 | `{"fanout_ack_token":"<detail.fanout_guard.ack_token>"}` |
+
+After execution the client checks that the JSONL row refers to the uploaded PDF, reproduces its page text and summarizes the kickoff as Thursday at 10 AM. The exact sentence can vary.
 
 ## Additional HTTP calls
 
@@ -1603,7 +1636,7 @@ No path or query parameters, or request body.
 
 #### `POST /api/sessions/{session_id}/proposals/{proposal_id}/accept`
 
-**Behaviour.** Apply the selected proposal after review. For a pipeline draft, bind acceptance to the displayed draft hash. Refresh the head after the decision.
+**Behaviour.** Display the pending proposal’s summary, rationale and changes. For a canonical pipeline proposal, retain the draft hash from the version shown to the user. After a successful decision, refresh the head.
 
 **Arguments.**
 
@@ -1611,9 +1644,9 @@ No path or query parameters, or request body.
 | --- | --- | --- |
 | Path | `session_id` | UUID |
 | Path | `proposal_id` | UUID |
-| JSON body (optional) | `draft_hash` | string or null, optional |
+| JSON body | `draft_hash` | Required for a canonical pipeline proposal. Copy `pipeline_metadata.draft_hash` from the reviewed proposal. For an incremental proposal without `pipeline_metadata`, send an empty object or omit the body. |
 
-**Return values.** HTTP 200 · JSON object. The response uses the [`CompositionProposalResponse`](#compositionproposalresponse) fields.
+**Return values.** HTTP 200 · JSON object. The response uses the [`CompositionProposalResponse`](#compositionproposalresponse) fields. A missing canonical draft hash returns 422. A mismatched hash or changed base can return 409. Refresh the proposal list and revision, then request a fresh review if the change is still needed.
 
 #### `POST /api/sessions/{session_id}/proposals/{proposal_id}/reject`
 
@@ -1839,10 +1872,10 @@ Send a bearer Authorization header and request `text/event-stream`.
 | Path | `session_id` | UUID |
 | Path | `event_id` | UUID |
 | JSON body | `choice` | `accepted_as_drafted` / `amended` |
-| JSON body | `amended_value` | string or null, optional |
-| JSON body | `reviewed_anchor` | string or null, optional |
+| JSON body | `amended_value` | Required nonempty string for `amended` where supported. Omit for `accepted_as_drafted`. |
+| JSON body | `reviewed_anchor` | Required for `llm_prompt_template`. Copy `anchor` from the live prompt snapshot shown to the user. Omit for other event kinds. |
 
-**Return values.** HTTP 200 · JSON object.
+**Return values.** HTTP 200 · JSON object with the resolved event and revision. A missing prompt anchor or an anchor for another card kind returns 422. A stale prompt returns 409. Reload the event and its snapshot and request a new decision. If there is no stored snapshot, ask Composer to surface the prompt again.
 
 | Response field | Type or allowed values |
 | --- | --- |
@@ -2258,7 +2291,7 @@ No path or query parameters, or request body.
 | JSON body (optional) | `fanout_ack_token` | string or null, optional |
 | JSON body (optional) | `secret_ack_token` | string or null, optional |
 
-**Return values.** HTTP 202 JSON with `run_id` (string). Poll the run using this ID. HTTP 428 includes the acknowledgement details in `detail`.
+**Return values.** HTTP 202 JSON with `run_id` (string). Poll the run using this ID. HTTP 428 includes the acknowledgement details in `detail`. Release 0.8.20 has no client-supplied execution key. If the connection closes before receipt of a run ID, mark the outcome unknown and inspect `GET /api/sessions/{session_id}/runs`. Revision and timestamps alone cannot distinguish repeated launches. Require an explicit decision before launching again.
 
 #### `GET /api/runs/{run_id}`
 

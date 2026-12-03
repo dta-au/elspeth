@@ -327,6 +327,9 @@ class TestDownloadBlob:
         cd = resp.headers.get("content-disposition", "")
         assert "attachment" in cd
         assert "data.csv" in cd
+        response = app.openapi()["paths"]["/api/sessions/{session_id}/blobs/{blob_id}/content"]["get"]["responses"]["200"]
+        assert resp.headers["content-type"].split(";")[0] in response["content"]
+        assert all(name in resp.headers for name in response["headers"])
 
 
 # ---------------------------------------------------------------------------

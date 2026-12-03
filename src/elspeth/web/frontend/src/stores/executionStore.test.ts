@@ -3,6 +3,7 @@ import { createElement } from "react";
 import { render, screen } from "@testing-library/react";
 import { ProgressView } from "@/components/execution/ProgressView";
 import { useExecutionStore } from "./executionStore";
+import { authenticateComposerCustody, purgeComposerCustody } from "./composerOperationCustody";
 import { useInterpretationEventsStore } from "./interpretationEventsStore";
 import { useSessionStore } from "./sessionStore";
 import { connectToRun } from "@/api/websocket";
@@ -53,6 +54,12 @@ const BLOCKED_READINESS = {
 function resetInterpretationStore(): void {
   resetStore(useInterpretationEventsStore);
 }
+
+beforeEach(() => {
+  sessionStorage.clear();
+  authenticateComposerCustody({ principalId: "execution-user", authProvider: "local" });
+});
+afterEach(() => purgeComposerCustody());
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -366,6 +373,55 @@ describe("executionStore.execute", () => {
     } as never);
   });
 
+  it("recovers a lost admission by key after reactivation and uses a fresh key for a subsequent launch", async () => {
+    authenticateComposerCustody({ principalId: "first-user", authProvider: "local" });
+    const { executePipeline } = await import("@/api/client");
+    vi.mocked(executePipeline).mockRejectedValueOnce(new TypeError("connection lost"))
+      .mockResolvedValue({ run_id: "run-1" });
+    try {
+      await useExecutionStore.getState().execute("session-1");
+      const args = vi.mocked(executePipeline).mock.calls[0];
+      expect(args[4]).toMatch(/^[a-f0-9-]{36}$/);
+      useExecutionStore.getState().reset();
+      await useExecutionStore.getState().execute("session-1");
+      expect(vi.mocked(executePipeline).mock.calls[1][4]).toBe(args[4]);
+      await useExecutionStore.getState().execute("session-1");
+      expect(vi.mocked(executePipeline).mock.calls[2][4]).not.toBe(args[4]);
+    } finally {
+      purgeComposerCustody();
+    }
+  });
+
+  it("holds the request when tab storage cannot retain a key", async () => {
+    const { executePipeline } = await import("@/api/client");
+    const failure = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new DOMException("Full", "QuotaExceededError"); });
+    try {
+      expect(await useExecutionStore.getState().execute("session-1")).toBeNull();
+      expect(executePipeline).not.toHaveBeenCalled();
+      expect(useExecutionStore.getState().error).toMatch(/browser session storage/i);
+    } finally {
+      failure.mockRestore();
+    }
+  });
+
+  it("holds a gateway failure for replay and isolates other revisions and principals", async () => {
+    const { executePipeline } = await import("@/api/client");
+    const send = vi.mocked(executePipeline).mockRejectedValue({ status: 502, detail: "Bad gateway" });
+    const first = useSessionStore.getState().compositionState!;
+    await useExecutionStore.getState().execute("session-1");
+    expect(useExecutionStore.getState().error).toMatch(/retry this revision/i);
+    useSessionStore.setState({ compositionState: { ...first, id: "state-2" } });
+    await useExecutionStore.getState().execute("session-1");
+    expect(send.mock.calls[1][4]).not.toBe(send.mock.calls[0][4]);
+    useSessionStore.setState({ compositionState: first });
+    authenticateComposerCustody({ principalId: "second-user", authProvider: "local" });
+    await useExecutionStore.getState().execute("session-1");
+    expect(send.mock.calls[2][4]).not.toBe(send.mock.calls[0][4]);
+    authenticateComposerCustody({ principalId: "execution-user", authProvider: "local" });
+    await useExecutionStore.getState().execute("session-1");
+    expect(send.mock.calls[3][4]).toBe(send.mock.calls[0][4]);
+  });
+
   it("shows queued progress after execute resolves while the run row is pending", async () => {
     const { executePipeline, fetchRuns } = await import("@/api/client");
     vi.mocked(executePipeline).mockResolvedValue({ run_id: "run-1" });
@@ -607,7 +663,7 @@ describe("executionStore.execute", () => {
     expect(await useExecutionStore.getState().execute("session-1")).toBeNull();
     const state = useExecutionStore.getState();
     expect(state.error).toBe(
-      "Could not confirm whether the run started. Check Run history before you run it again.",
+      "Could not confirm whether the run started. Retry this revision in this tab to recover the run.",
     );
     expect(state.activeRunId).toBeNull();
     expect(state.isExecuting).toBe(false);
@@ -826,6 +882,7 @@ describe("executionStore fanout guard", () => {
       undefined,
       undefined,
       "state-1",
+      expect.any(String),
     );
     expect(state.pendingFanoutGuard).toEqual(guard);
     expect(state.pendingFanoutSessionId).toBe("session-1");
@@ -858,10 +915,24 @@ describe("executionStore fanout guard", () => {
       },
       undefined,
       "state-1",
+      vi.mocked(executePipeline).mock.calls[0][4],
     );
     expect(state.pendingFanoutGuard).toBeNull();
     expect(state.pendingFanoutSessionId).toBeNull();
     expect(state.activeRunId).toBe("run-1");
+  });
+
+  it("requires a fresh review if the revision changes before fanout confirmation", async () => {
+    const { executePipeline } = await import("@/api/client");
+    vi.mocked(executePipeline).mockRejectedValueOnce({
+      status: 428, error_type: "execution_fanout_ack_required", fanout_guard: guard,
+    });
+    useExecutionStore.setState({ validationResult: makeValidationResult() });
+    await useExecutionStore.getState().execute("session-1");
+    const state = useSessionStore.getState().compositionState!;
+    useSessionStore.setState({ compositionState: { ...state, id: "changed-state" } });
+    expect(await useExecutionStore.getState().confirmFanoutExecution()).toBeNull();
+    expect(executePipeline).toHaveBeenCalledTimes(1);
   });
 
   it("settles a stale fanout guard without executing when live readiness is false", async () => {
@@ -1070,6 +1141,7 @@ describe("executionStore secret guard", () => {
       undefined,
       undefined,
       "state-1",
+      expect.any(String),
     );
     expect(state.pendingSecretGuard).toEqual(secretGuard);
     expect(state.pendingSecretSessionId).toBe("session-1");
@@ -1102,6 +1174,7 @@ describe("executionStore secret guard", () => {
         token: "secret-ack-1",
       },
       "state-1",
+      vi.mocked(executePipeline).mock.calls[0][4],
     );
     expect(state.pendingSecretGuard).toBeNull();
     expect(state.pendingSecretSessionId).toBeNull();
@@ -1155,6 +1228,7 @@ describe("executionStore secret guard", () => {
         token: "secret-ack-1",
       },
       "state-1",
+      vi.mocked(executePipeline).mock.calls[0][4],
     );
     expect(state.pendingFanoutGuard).toBeNull();
     expect(state.pendingFanoutSessionId).toBeNull();

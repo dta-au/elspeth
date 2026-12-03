@@ -235,6 +235,7 @@ class TestExecutionFlow:
             "state_id": state_record.id,
             "pipeline_yaml": _RESOLVED_TEST_PIPELINE_YAML,
             "execution_input": execution_input,
+            "requested_run_id": None,
             # The exact context of the EXECUTE lease execute() was handed.
             "session_operation_context": acquired[0],
         }

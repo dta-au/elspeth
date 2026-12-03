@@ -6,9 +6,10 @@ import asyncio
 import shutil
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
+from httpx import ReadError, Response
 
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.sessions.protocol import CompositionStateData
@@ -62,7 +63,7 @@ async def test_queued_run_routes_advance_only_after_the_single_worker_starts(tmp
             metadata=PipelineMetadata(name="Next run", description="CSV passthrough"),
             version=1,
         ).to_dict()
-        await _save_composition_state_with_compose_authority(
+        revision = await _save_composition_state_with_compose_authority(
             first.app.state.session_service,
             UUID(session_id),
             CompositionStateData(
@@ -76,17 +77,58 @@ async def test_queued_run_routes_advance_only_after_the_single_worker_starts(tmp
             ),
             provenance="session_seed",
         )
-        started = await first.client.post(f"/api/sessions/{session_id}/execute", headers=first.headers)
-        assert started.status_code == 202, started.text
-        run_id = started.json()["run_id"]
+        endpoint = f"/api/sessions/{session_id}/execute"
+        body = {"execution_key": str(uuid4())}
+        unpinned = await first.client.post(endpoint, headers=first.headers, json=body)
+        assert unpinned.status_code == 422
+        assert unpinned.json()["detail"]["error_type"] == "execution_key_requires_state_id"
+
+        async def submit(state_id: UUID = revision.id) -> Response:
+            return await first.client.post(endpoint, params={"state_id": str(state_id)}, headers=first.headers, json=body)
+
+        before_insert = asyncio.Event()
+        continue_insert = asyncio.Event()
+        session_service = first.app.state.session_service
+        create_run = session_service.create_run
+
+        async def pause_insert(**kwargs: Any):
+            before_insert.set()
+            await continue_insert.wait()
+            return await create_run(**kwargs)
+
+        async def lose_accepted_response(response: Response) -> None:
+            if response.status_code == 202:
+                raise ReadError("connection lost after admission", request=response.request)
+
+        with monkeypatch.context() as pause:
+            pause.setattr(session_service, "create_run", pause_insert)
+            pause.setitem(first.client.event_hooks, "response", [*first.client.event_hooks["response"], lose_accepted_response])
+            launch = asyncio.create_task(submit())
+            try:
+                await asyncio.wait_for(before_insert.wait(), 30)
+                competing = await submit()
+            finally:
+                continue_insert.set()
+                with pytest.raises(ReadError, match="connection lost after admission"):
+                    await launch
+        assert competing.status_code == 409, competing.text
+        assert competing.json()["detail"]["error_type"] == "execution_admission_busy"
+        # Neither retry knows the run ID. Both clients recover the same
+        # admission while its physical worker still owns the session lease.
+        recovered, replay = await asyncio.gather(submit(), submit())
+        assert recovered.status_code == replay.status_code == 202
+        run_id = recovered.json()["run_id"]
+        assert replay.json() == {"run_id": run_id}
         assert await _route_statuses(first, session_id, run_id) == ("pending", "pending")
+        conflict = await submit(uuid4())
+        assert conflict.status_code == 409
+        assert conflict.json()["detail"]["error_type"] == "execution_key_conflict"
 
         # The first worker is still held on its terminal write. Once released,
         # hold the second worker just after it writes running so both routes can
         # be observed before the short CSV pipeline completes.
         running_written = asyncio.Event()
         release_second = asyncio.Event()
-        session_service = first.app.state.session_service
         original_update = session_service.update_run_status
 
         async def observe_worker_start(updated_run_id: UUID, status: str, *args: Any, **kwargs: Any) -> None:
@@ -102,3 +144,11 @@ async def test_queued_run_routes_advance_only_after_the_single_worker_starts(tmp
             assert await _route_statuses(first, session_id, run_id) == ("running", "running")
         finally:
             release_second.set()
+        async with asyncio.timeout(30):
+            while (await _route_statuses(first, session_id, run_id))[0] != "completed":
+                await asyncio.sleep(0.05)
+        finished_replay = await submit()
+        assert finished_replay.status_code == 202, finished_replay.text
+        assert finished_replay.json() == {"run_id": run_id}
+        attempts = await first.client.get(f"/api/sessions/{session_id}/runs", headers=first.headers)
+        assert [row["id"] for row in attempts.json()] == [run_id]

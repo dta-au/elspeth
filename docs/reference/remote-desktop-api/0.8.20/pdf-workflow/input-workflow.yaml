@@ -1,0 +1,26 @@
+sources:
+  documents:
+    plugin: blob_rows
+    on_success: uploaded
+    on_validation_failure: discard
+    options:
+      schema: {mode: observed}
+transforms:
+  - name: extract_pages
+    plugin: pdf_rasterize
+    input: uploaded
+    on_success: pages
+    on_error: failures
+    options:
+      blob_ref_field: blob_ref
+      extract_text: true
+      schema: {mode: observed}
+sinks:
+  results:
+    plugin: json
+    on_write_failure: discard
+    options: {format: jsonl, schema: {mode: observed}}
+  failures:
+    plugin: json
+    on_write_failure: discard
+    options: {format: jsonl, schema: {mode: observed}}

@@ -1429,7 +1429,9 @@ export async function executePipeline(
   fanoutAck?: ExecutionFanoutAck,
   secretAck?: ExecutionSecretAck,
   stateId?: string,
+  executionKey?: string,
 ): Promise<{ run_id: string }> {
+  if (executionKey && !stateId) throw new Error("A keyed execution requires a reviewed state ID.");
   const params = new URLSearchParams();
   if (stateId) {
     params.set("state_id", stateId);
@@ -1439,10 +1441,11 @@ export async function executePipeline(
     method: "POST",
     headers: authHeaders("application/json"),
   };
-  if (fanoutAck || secretAck) {
+  if (fanoutAck || secretAck || executionKey) {
     // Both guards can fire on one run; an acknowledged re-send must carry
     // every token acquired so far, never just the most recent one.
     const body: Record<string, string> = {};
+    if (executionKey) body.execution_key = executionKey;
     if (fanoutAck) {
       body.fanout_ack_token = fanoutAck.token;
     }
@@ -1452,7 +1455,9 @@ export async function executePipeline(
     init.body = JSON.stringify(body);
   }
   const response = await authFetch(`/api/sessions/${sessionId}/execute${query}`, init);
-  return parseResponse<{ run_id: string }>(response);
+  const run = await parseResponse<{ run_id: string } | null>(response);
+  if (!run || typeof run.run_id !== "string" || !run.run_id) throw new Error("Execution response is missing the run ID.");
+  return run;
 }
 
 /** Get the status of a specific run. */

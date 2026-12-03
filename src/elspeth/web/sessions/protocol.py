@@ -1775,6 +1775,10 @@ class RecoverySettlementSupersededError(Exception):
         super().__init__(f"User cancellation superseded the recovery settlement of run {run_id}")
 
 
+class RunNotFoundError(ValueError):
+    """The requested run ID has no durable run row."""
+
+
 class RunAlreadyActiveError(Exception):
     """Raised when attempting to create a run while one is already active.
 
@@ -3457,6 +3461,7 @@ class SessionServiceProtocol(Protocol):
         *,
         session_operation_context: SessionOperationContext,
         execution_input: RunExecutionInput | None = None,
+        requested_run_id: UUID | None = None,
     ) -> RunRecord: ...
 
     async def check_approval_binding(

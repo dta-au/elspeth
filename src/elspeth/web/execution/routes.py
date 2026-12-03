@@ -24,11 +24,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, cast
 from urllib.parse import quote
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 import structlog
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.types import Receive, Scope, Send
@@ -51,6 +51,7 @@ from elspeth.web.config import WebSettings
 from elspeth.web.coordination.contracts import SessionOperationKind
 from elspeth.web.coordination.identity_authority import RepositoryIdentityAuthority
 from elspeth.web.coordination.lifecycle import SessionOperationLease
+from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.coordination.websocket_ticket_authority import RepositorySessionWebsocketTicketAuthority
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.execution.accounting import load_run_accounting_for_settings
@@ -72,7 +73,7 @@ from elspeth.web.execution.errors import (
     UnresolvedInterpretationPlaceholderError,
 )
 from elspeth.web.execution.fanout_guard import FANOUT_GUARD_ERROR_TYPE, ExecutionFanoutGuardRequired
-from elspeth.web.execution.http_errors import pipeline_validation_http_exception
+from elspeth.web.execution.http_errors import ExecutionAcknowledgementRequired, pipeline_validation_http_exception
 from elspeth.web.execution.outputs import (
     RunOutputsAuditUnavailableError,
     filesystem_path_candidates,
@@ -88,6 +89,7 @@ from elspeth.web.execution.schemas import (
     CancelledData,
     CompletedData,
     ExecuteRequest,
+    ExecuteResponse,
     FailedData,
     RunDiagnosticsEvaluationResponse,
     RunDiagnosticsResponse,
@@ -124,6 +126,7 @@ from elspeth.web.sessions.protocol import (
     RunDiagnosticsAuditAuthority,
     RunDiagnosticsAuthorityLostError,
     RunEventRecord,
+    RunNotFoundError,
     RunRecord,
     SessionServiceProtocol,
     TerminalSessionRunStatus,
@@ -136,6 +139,12 @@ from elspeth.web.sessions.routes._helpers import (
 
 slog = structlog.get_logger()
 _ARTIFACT_SNAPSHOT_CHUNK_SIZE = 1024 * 1024
+_ARTIFACT_BYTES_CONTENT = {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}
+_ARTIFACT_DOWNLOAD_HEADERS = {
+    "Content-Disposition": {"schema": {"type": "string"}},
+    "Accept-Ranges": {"schema": {"type": "string", "enum": ["bytes"]}},
+    "Content-Length": {"schema": {"type": "integer"}},
+}
 
 
 # ── Dependency providers (using app.state, matching existing pattern) ──
@@ -577,6 +586,25 @@ async def _verified_artifact_preview_head_from_candidates(
 # Run-ownership verification remains here — only execution/ runs care.
 
 
+async def _existing_keyed_execution(
+    service: SessionServiceProtocol, session_id: UUID, state_id: UUID | None, run_id: UUID | None
+) -> dict[str, str] | None:
+    if run_id is None:
+        return None
+    try:
+        run = await service.get_run(run_id)
+    except RunNotFoundError:
+        return None
+    if run.session_id != session_id or run.id != run_id:
+        raise contract_errors.AuditIntegrityError("Keyed run does not belong to its derived session identity")
+    if run.state_id != state_id:
+        raise HTTPException(
+            status_code=409,
+            detail={"error_type": "execution_key_conflict", "detail": "This execution key already identifies a different revision."},
+        )
+    return {"run_id": str(run.id)}
+
+
 async def _verify_run_ownership(run_id: UUID, user: UserIdentity, request: Request) -> RunRecord:
     """Verify the run exists and belongs to the current user's session.
 
@@ -991,6 +1019,47 @@ def create_execution_router() -> APIRouter:
     @router.post(
         "/api/sessions/{session_id}/execute",
         status_code=202,
+        response_model=ExecuteResponse,
+        responses={
+            409: {
+                "description": (
+                    "Execution conflicts with current state. For execution_admission_busy, retry the same key and revision. "
+                    "execution_key_conflict means the key already identifies a different revision."
+                ),
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["detail"],
+                            "properties": {
+                                "detail": {"anyOf": [{"type": "object"}, {"type": "string"}]},
+                                "error_type": {"type": "string"},
+                            },
+                        }
+                    }
+                },
+            },
+            422: {
+                "description": "The request or workflow is invalid. execution_key_requires_state_id requires a pinned state_id.",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["detail"],
+                            "properties": {
+                                "detail": {
+                                    "anyOf": [{"type": "array", "items": {"type": "object"}}, {"type": "object"}, {"type": "string"}]
+                                },
+                            },
+                        }
+                    }
+                },
+            },
+            428: {
+                "model": ExecutionAcknowledgementRequired,
+                "description": "Display the indicated risk and resubmit the reviewed revision with its acknowledgement token.",
+            },
+        },
     )
     async def execute_pipeline(
         session_id: UUID,
@@ -1011,15 +1080,46 @@ def create_execution_router() -> APIRouter:
         settings: WebSettings = request.app.state.settings
         fanout_ack_token = execute_request.fanout_ack_token if execute_request is not None else None
         secret_ack_token = execute_request.secret_ack_token if execute_request is not None else None
-        obligation, lease = await acquire_execute_lease(
-            session_service,
-            request.app.state.execution_lease_release_registry,
-            session_id=session_id,
-        )
+        key = execute_request.execution_key if execute_request is not None else None
+        requested_run_id = None
+        if key is not None:
+            if state_id is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"error_type": "execution_key_requires_state_id", "detail": "Pin state_id when using an execution key."},
+                )
+            # Unkeyed runs use UUIDv4. The v5 ID and its pinned revision commit
+            # together in the existing fenced run admission transaction.
+            requested_run_id = uuid5(session_id, f"elspeth:execute:v1:{key}")
+            replay = await _existing_keyed_execution(session_service, session_id, state_id, requested_run_id)
+            if replay is not None:
+                return replay
+        try:
+            obligation, lease = await acquire_execute_lease(
+                session_service,
+                request.app.state.execution_lease_release_registry,
+                session_id=session_id,
+            )
+        except SessionOperationConflictError:
+            # The owner may have admitted our run between the read and claim.
+            replay = await _existing_keyed_execution(session_service, session_id, state_id, requested_run_id)
+            if replay is not None:
+                return replay
+            if requested_run_id is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"error_type": "execution_admission_busy", "detail": "Session busy. Retry with the same key and revision."},
+                ) from None
+            raise
         transferred = False
         request_cancellation: asyncio.CancelledError | None = None
         try:
             obligation.assert_business_dispatch(lease.context)
+            # A previous holder may already have completed and released the
+            # fence after our first read. Recheck under the acquired fence.
+            replay = await _existing_keyed_execution(session_service, session_id, state_id, requested_run_id)
+            if replay is not None:
+                return replay
             run_id = await service.execute(
                 session_id,
                 state_id,
@@ -1028,6 +1128,7 @@ def create_execution_router() -> APIRouter:
                 auth_provider_type=settings.auth_provider,
                 fanout_ack_token=fanout_ack_token,
                 secret_ack_token=secret_ack_token,
+                requested_run_id=requested_run_id,
             )
             transferred = True
         except asyncio.CancelledError as error:
@@ -1908,7 +2009,30 @@ def create_execution_router() -> APIRouter:
                 },
             ) from exc
 
-    @router.get("/api/runs/{run_id}/outputs/{artifact_id}/content")
+    @router.get(
+        "/api/runs/{run_id}/outputs/{artifact_id}/content",
+        response_class=Response,
+        openapi_extra={
+            "parameters": [
+                {
+                    "name": "Range",
+                    "in": "header",
+                    "required": False,
+                    "description": "Request one byte range, e.g. bytes=0-1023.",
+                    "schema": {"type": "string"},
+                }
+            ]
+        },
+        responses={
+            200: {"description": "Complete artifact bytes.", "content": _ARTIFACT_BYTES_CONTENT, "headers": _ARTIFACT_DOWNLOAD_HEADERS},
+            206: {
+                "description": "Requested byte range.",
+                "content": _ARTIFACT_BYTES_CONTENT,
+                "headers": {**_ARTIFACT_DOWNLOAD_HEADERS, "Content-Range": {"schema": {"type": "string"}}},
+            },
+            416: {"description": "Invalid or unsatisfiable byte range.", "headers": {"Content-Range": {"schema": {"type": "string"}}}},
+        },
+    )
     async def get_run_output_content(
         run_id: UUID,
         artifact_id: str,

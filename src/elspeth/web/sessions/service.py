@@ -386,6 +386,7 @@ from elspeth.web.sessions.protocol import (
     RunDiagnosticsAuditDraft,
     RunDiagnosticsAuditMutationAuthority,
     RunEventRecord,
+    RunNotFoundError,
     RunRecord,
     RunStartPermitRecord,
     SessionArchiveDisposition,
@@ -7598,6 +7599,7 @@ class SessionServiceImpl:
         *,
         session_operation_context: SessionOperationContext,
         execution_input: RunExecutionInput | None = None,
+        requested_run_id: UUID | None = None,
     ) -> RunRecord:
         """Create a new pending run, enforcing one active run per session (B6).
 
@@ -7615,7 +7617,7 @@ class SessionServiceImpl:
         only because its ``engine.begin()`` issues ``BEGIN IMMEDIATE``
         (elspeth-3d1d1fcb6c).
         """
-        run_id = uuid.uuid4()
+        run_id = requested_run_id if requested_run_id is not None else uuid.uuid4()
         now = self._now()
         return cast(
             "RunRecord",
@@ -8155,7 +8157,7 @@ class SessionServiceImpl:
         row = await self._run_sync(_sync)
 
         if row is None:
-            raise ValueError(f"Run not found: {run_id}")
+            raise RunNotFoundError(f"Run not found: {run_id}")
 
         return self._row_to_run_record(row)
 

@@ -151,6 +151,7 @@ class ExecutionService(Protocol):
         auth_provider_type: str | None = None,
         fanout_ack_token: str | None = None,
         secret_ack_token: str | None = None,
+        requested_run_id: UUID | None = None,
     ) -> UUID:
         """Start a background pipeline run.
 

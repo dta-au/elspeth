@@ -42,7 +42,7 @@ Watch execution live
 
 Recover execution status
   Request: GET R, then GET R/results once terminal
-  What to display or do: Status includes timestamps, cancellation state and error. Results give terminal accounting and discard summary. After an ambiguous execute response, inspect session runs before starting another execution.
+  What to display or do: Results give terminal accounting and discard summary. If the launch response is lost, mark its outcome unknown. Inspect session runs. Two launches of the same revision can look alike. Automatic resubmission can start a second run.
 
 Investigate a failure, discard or stall
   Request: GET R/diagnostics?limit=50
@@ -105,6 +105,42 @@ GET S/state/head, GET S/state, POST S/validate?state_id={state_id}, POST S/execu
 
 GET R, GET R/results, GET R/outputs, GET R/outputs/{artifact_id}/content, POST /api/auth/logout
   Client action: Poll for completion, inspect the terminal accounting and download the output listed in the manifest. Verify the content hash and summary before signing out.
+
+Run the example
+
+The runnable example (pdf-workflow/README.md) includes a one-page PDF, the starting workflow and a Python client that sends requests with curl. From the guide directory, run the command below with the deployment’s HTTPS origin. Enter local credentials at the prompts.
+
+python3 pdf-workflow/replay.py "$ELSPETH_ORIGIN"
+
+The starting YAML defines the source named documents and the sinks named results and failures. Construct the body for POST S/state/yaml by substituting the YAML file contents and the ID from the upload response.
+
+{
+  "yaml": "<contents of input-workflow.yaml>",
+  "source_blob_rows": {"documents": {"blob_ids": ["<uploaded blob id>"]}},
+  "sink_path_bindings": {
+    "results": {"path": {"folder": "outputs", "relative_path": "results.jsonl"}},
+    "failures": {"path": {"folder": "outputs", "relative_path": "failures.jsonl"}}
+  }
+}
+
+The client asks Composer to add a page summarizer and waits for the operation to complete. Present each pending decision to the user before submitting its body. Substitute values from the exact revision, proposal or prompt snapshot on display.
+
+Submit a Composer message
+  JSON body: {"operation_id":"<fresh UUID>","state_id":"<imported state id>","content":"<instruction from replay.py>"}
+
+Accept an incremental proposal
+  JSON body: {}
+
+Accept a canonical pipeline draft
+  JSON body: {"draft_hash":"<pipeline_metadata.draft_hash>"}
+
+Accept a live prompt as drafted
+  JSON body: {"choice":"accepted_as_drafted","reviewed_anchor":"<snapshot anchor>"}
+
+Acknowledge the displayed fanout after HTTP 428
+  JSON body: {"fanout_ack_token":"<detail.fanout_guard.ack_token>"}
+
+After execution the client checks that the JSONL row refers to the uploaded PDF, reproduces its page text and summarizes the kickoff as Thursday at 10 AM. The exact sentence can vary.
 
 Additional HTTP calls
 
@@ -1868,16 +1904,16 @@ created_at  |  timestamp
 
 POST /api/sessions/{session_id}/proposals/{proposal_id}/accept
 
-Behaviour. Apply the selected proposal after review. For a pipeline draft, bind acceptance to the displayed draft hash. Refresh the head after the decision.
+Behaviour. Display the pending proposal’s summary, rationale and changes. For a canonical pipeline proposal, retain the draft hash from the version shown to the user. After a successful decision, refresh the head.
 
 Arguments.
 
 Location  |  Argument  |  Type and constraints
 Path  |  session_id  |  UUID
 Path  |  proposal_id  |  UUID
-JSON body (optional)  |  draft_hash  |  string or null, optional
+JSON body  |  draft_hash  |  Required for a canonical pipeline proposal. Copy pipeline_metadata.draft_hash from the reviewed proposal. For an incremental proposal without pipeline_metadata, send an empty object or omit the body.
 
-Return values. HTTP 200 · JSON object. The response uses the CompositionProposalResponse fields.
+Return values. HTTP 200 · JSON object. The response uses the CompositionProposalResponse fields. A missing canonical draft hash returns 422. A mismatched hash or changed base can return 409. Refresh the proposal list and revision, then request a fresh review if the change is still needed.
 
 POST /api/sessions/{session_id}/proposals/{proposal_id}/reject
 
@@ -2086,10 +2122,10 @@ Location  |  Argument  |  Type and constraints
 Path  |  session_id  |  UUID
 Path  |  event_id  |  UUID
 JSON body  |  choice  |  accepted_as_drafted / amended
-JSON body  |  amended_value  |  string or null, optional
-JSON body  |  reviewed_anchor  |  string or null, optional
+JSON body  |  amended_value  |  Required nonempty string for amended where supported. Omit for accepted_as_drafted.
+JSON body  |  reviewed_anchor  |  Required for llm_prompt_template. Copy anchor from the live prompt snapshot shown to the user. Omit for other event kinds.
 
-Return values. HTTP 200 · JSON object.
+Return values. HTTP 200 · JSON object with the resolved event and revision. A missing prompt anchor or an anchor for another card kind returns 422. A stale prompt returns 409. Reload the event and its snapshot and request a new decision. If there is no stored snapshot, ask Composer to surface the prompt again.
 
 Response field  |  Type or allowed values
 event  |  InterpretationEventResponse
@@ -2469,7 +2505,7 @@ Query  |  state_id  |  UUID or null, optional
 JSON body (optional)  |  fanout_ack_token  |  string or null, optional
 JSON body (optional)  |  secret_ack_token  |  string or null, optional
 
-Return values. HTTP 202 JSON with run_id (string). Poll the run using this ID. HTTP 428 includes the acknowledgement details in detail.
+Return values. HTTP 202 JSON with run_id (string). Poll the run using this ID. HTTP 428 includes the acknowledgement details in detail. Release 0.8.20 has no client-supplied execution key. If the connection closes before receipt of a run ID, mark the outcome unknown and inspect GET /api/sessions/{session_id}/runs. Revision and timestamps alone cannot distinguish repeated launches. Require an explicit decision before launching again.
 
 GET /api/runs/{run_id}
 

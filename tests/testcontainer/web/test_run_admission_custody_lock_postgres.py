@@ -445,6 +445,27 @@ def test_update_blob_past_its_guard_excludes_run_admission_on_another_replica(
     assert active.status == "pending"
 
 
+def test_keyed_run_admission_is_visible_to_another_replica_while_fence_is_held(
+    postgres_engine: Engine,
+    postgres_service: SessionServiceImpl,
+    second_service: SessionServiceImpl,
+    blob_service: BlobServiceImpl,
+) -> None:
+    async def exercise() -> None:
+        session, state, _ = await _seed_session_with_blob(postgres_service, blob_service, postgres_engine, reference_blob=False)
+        requested_id = uuid.uuid5(session.id, f"elspeth:execute:v1:{uuid.uuid4()}")
+        async with _operation(postgres_service, session.id, SessionOperationKind.EXECUTE) as context:
+            admitted = await postgres_service.create_run(
+                session.id, state.id, session_operation_context=context, requested_run_id=requested_id
+            )
+            observed = await second_service.get_run(requested_id)
+            assert admitted.id == observed.id == requested_id
+            assert observed.session_id == session.id and observed.state_id == state.id
+            assert observed.status == "pending"
+
+    asyncio.run(exercise())
+
+
 def test_run_admitted_first_is_observed_by_blob_delete_and_update(
     postgres_engine: Engine,
     postgres_service: SessionServiceImpl,

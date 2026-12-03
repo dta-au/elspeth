@@ -2076,6 +2076,20 @@ def _create_app(
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=[
+            "Accept-Ranges",
+            "Content-Disposition",
+            "Content-Range",
+            "Retry-After",
+            "WWW-Authenticate",
+            "X-Content-SHA256",
+            "X-Elspeth-End-Review-Rows-Omitted",
+            "X-Elspeth-Instance",
+            "X-ELSPETH-Plugin-Snapshot",
+            "X-Preview-Limit",
+            "X-Preview-Truncated",
+            "X-Request-ID",
+        ],
     )
 
     # Request-id middleware registered AFTER CORS so it runs outermost

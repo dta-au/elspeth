@@ -2529,6 +2529,7 @@ class ExecutionServiceImpl:
         auth_provider_type: str | None = None,
         fanout_ack_token: str | None = None,
         secret_ack_token: str | None = None,
+        requested_run_id: UUID | None = None,
     ) -> UUID:
         """Start a background pipeline run.
 
@@ -2574,6 +2575,7 @@ class ExecutionServiceImpl:
                 auth_provider_type=auth_provider_type,
                 fanout_ack_token=fanout_ack_token,
                 secret_ack_token=secret_ack_token,
+                requested_run_id=requested_run_id,
             )
             loss_watcher = self._create_loss_watcher(
                 session_operation_lease,
@@ -2625,6 +2627,7 @@ class ExecutionServiceImpl:
         auth_provider_type: str | None = None,
         fanout_ack_token: str | None = None,
         secret_ack_token: str | None = None,
+        requested_run_id: UUID | None = None,
     ) -> _PreparedPipelineExecution:
         """Inner execute — runs under the per-session asyncio.Lock."""
         session_operation_context = session_operation_lease.context
@@ -3151,9 +3154,6 @@ class ExecutionServiceImpl:
         )
         execution_input = build_run_execution_input(envelope, frozen_run_settings, implementation, implementation, retained_inputs)
 
-        # B9 fix: create_run() generates its own UUID internally and returns
-        # a RunRecord. Read the run_id back from the returned record so our
-        # _shutdown_events key matches the DB record.
         await run_sync_in_worker(session_operation_lease.guard_external_effect)
         run_record = await self._session_service.create_run(
             session_id=session_id,
@@ -3161,8 +3161,9 @@ class ExecutionServiceImpl:
             pipeline_yaml=pipeline_yaml,
             session_operation_context=session_operation_context,
             execution_input=execution_input,
+            requested_run_id=requested_run_id,
         )
-        run_id = run_record.id  # Use the DB-generated UUID as canonical
+        run_id = run_record.id
 
         # Register shutdown event immediately so cancel() always finds it.
         # Without this, cancel() firing between create_run() and registration
