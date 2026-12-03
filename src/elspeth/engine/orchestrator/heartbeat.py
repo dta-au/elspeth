@@ -1,8 +1,8 @@
 """Dedicated run-level heartbeat thread (ADR-030 §A.3, slice 4).
 
-Each run worker (currently only the N=1 leader) starts one
-:class:`RunHeartbeatThread` after the coordination seat is minted and joins
-it (via :meth:`RunHeartbeatThread.stop`) before every ``release_seat`` call.
+Each leader and follower starts a :class:`RunHeartbeatThread` after admission.
+The leader stops it before releasing the seat. A follower stops it before
+departing its membership.
 The thread shares ZERO Python state with the ``RowProcessor`` — it
 communicates through :class:`threading.Event` flags:
 
