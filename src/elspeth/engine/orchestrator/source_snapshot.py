@@ -51,7 +51,7 @@ def load_committed_source_snapshot(
         raise AuditIntegrityError(f"Source {source_name!r} snapshot metadata exceeds its bound")
     try:
         metadata = canonical_json_loads(metadata_bytes)
-    except json.JSONDecodeError as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise AuditIntegrityError("Source snapshot metadata is invalid") from exc
     if type(metadata) is not dict or set(metadata) != {"source_snapshot_ref", "source_snapshot_version"}:
         raise AuditIntegrityError("Source snapshot metadata has an invalid shape")

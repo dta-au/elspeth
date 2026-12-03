@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -102,6 +103,26 @@ def test_snapshot_header_requires_exact_integer_version(version: object) -> None
     else:
         with pytest.raises(AuditIntegrityError, match="identity or version"):
             decode_source_snapshot(content, source_name="primary")
+
+
+def test_snapshot_metadata_requires_decodable_json(tmp_path: Path) -> None:
+    store = FilesystemPayloadStore(tmp_path / "payloads")
+    setup = make_recorder_with_run(payload_store=store)
+    operation = setup.factory.execution.begin_operation(setup.source_node_id, "source_load", coordination_token=setup.coordination_token)
+    setup.factory.execution.complete_operation(
+        operation.operation_id,
+        "completed",
+        coordination_token=setup.coordination_token,
+        output_data={"source_snapshot_version": 1, "source_snapshot_ref": "snapshot-ref"},
+        duration_ms=0,
+    )
+    record = setup.factory.execution.get_operations_for_run(setup.run_id)[0]
+    factory = MagicMock(spec=RecorderFactory)
+    factory.execution = MagicMock(spec=ExecutionRepository)
+    factory.execution.get_operations_for_run.return_value = [replace(record, output_data_ref=store.store(b"\xff"))]
+
+    with pytest.raises(AuditIntegrityError, match="snapshot metadata is invalid"):
+        load_committed_source_snapshot(factory, store, run_id=setup.run_id, source_id=setup.source_node_id, source_name="primary")
 
 
 @pytest.mark.parametrize("version", [True, 1.0, 1])
