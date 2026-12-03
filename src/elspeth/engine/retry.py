@@ -108,14 +108,14 @@ class RetryManager:
 
         def raise_if_shutdown_requested(when: str) -> None:
             if admit_work(shutdown_event) is None:
-                raise RetryShutdownRequestedError(f"shutdown requested {when}")
+                raise RetryShutdownRequestedError(f"shutdown requested {when}") from last_error
 
         def interruptible_sleep(seconds: float) -> None:
             if shutdown_event is None:
                 time.sleep(seconds)
                 return
             if shutdown_event.wait(timeout=seconds):
-                raise RetryShutdownRequestedError("shutdown requested during retry wait")
+                raise RetryShutdownRequestedError("shutdown requested during retry wait") from last_error
 
         # Use tenacity's before_sleep hook to invoke on_retry callback.
         # This ensures callback fires ONLY when a retry is actually scheduled,
@@ -154,7 +154,7 @@ class RetryManager:
         except RetryError as e:
             # Retries exhausted - wrap in MaxRetriesExceeded
             # last_error is always set because RetryError means at least one attempt failed
-            final_error = last_error or e.last_attempt.exception()
+            final_error = last_error if last_error is not None else e.last_attempt.exception()
             if final_error is None:
                 raise RuntimeError("RetryError raised without captured exception") from e
             raise MaxRetriesExceeded(attempt, final_error) from e
