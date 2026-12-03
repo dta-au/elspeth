@@ -79,6 +79,7 @@ docs-archive/
 # .agents/; only the machine-local subpaths named here are ignored.
 # ---------------------------------------------------------------------------
 .claude/settings.local.json
+/.claude/hooks/session-start-integration-book.sh
 .claude/scheduled_tasks.lock
 .claude/worktrees/
 .claude/plans/
@@ -368,6 +369,7 @@ docs/github-issues
 docs/plans
 docs/specs
 docs/quality-audit
+docs/development/public-pdf-api-*/*
 
 # ---------------------------------------------------------------------------
 # OS
