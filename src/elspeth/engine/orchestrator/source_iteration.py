@@ -355,7 +355,6 @@ class SourceIterationDriver:
         self,
         loop_ctx: LoopContext,
         factory: RecorderFactory,
-        run_id: str,
         source_id: NodeID,
         active_source_name: str,
         source_operation_id: str | None,
@@ -1050,7 +1049,6 @@ class SourceIterationDriver:
                     self.finalize_source_iteration(
                         loop_ctx,
                         factory,
-                        run_id,
                         source_id,
                         active_source_name,
                         source_operation_id,
