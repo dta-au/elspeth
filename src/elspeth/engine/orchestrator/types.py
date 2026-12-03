@@ -198,6 +198,9 @@ class AggregationFlushResult:
         )
 
 
+EMPTY_AGGREGATION_FLUSH_RESULT = AggregationFlushResult()
+
+
 @dataclass
 class ExecutionCounters:
     """Mutable counters accumulated during pipeline execution.
@@ -231,6 +234,8 @@ class ExecutionCounters:
         Replaces the manual per-counter additions that appeared after every
         check_aggregation_timeouts() and flush_remaining_aggregation_buffers() call.
         """
+        if result is EMPTY_AGGREGATION_FLUSH_RESULT:
+            return
         self.rows_succeeded += result.rows_succeeded
         self.rows_failed += result.rows_failed
         self.rows_routed_success += result.rows_routed_success

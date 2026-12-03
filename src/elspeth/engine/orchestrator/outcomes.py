@@ -32,6 +32,8 @@ from elspeth.engine.orchestrator.run_state import PendingTokenMap
 from elspeth.engine.orchestrator.types import ExecutionCounters
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from elspeth.contracts.plugin_context import PluginContext
     from elspeth.contracts.results import RowResult
     from elspeth.engine.coalesce_executor import CoalesceExecutor, CoalesceOutcome
@@ -376,7 +378,7 @@ def _validate_coalesce_outcome(outcome: CoalesceOutcome) -> bool:
 def _process_merged_coalesce_outcome(
     outcome: CoalesceOutcome,
     coalesce_name: CoalesceName,
-    coalesce_node_map: dict[CoalesceName, NodeID],
+    coalesce_node_map: Mapping[CoalesceName, NodeID],
     processor: CoalesceCompletionPort,
     ctx: PluginContext,
     counters: ExecutionCounters,
@@ -428,7 +430,7 @@ def _process_merged_coalesce_outcome(
 
 def handle_coalesce_timeouts(
     coalesce_executor: CoalesceExecutor,
-    coalesce_node_map: dict[CoalesceName, NodeID],
+    coalesce_node_map: Mapping[CoalesceName, NodeID],
     processor: CoalesceCompletionPort,
     ctx: PluginContext,
     counters: ExecutionCounters,
@@ -543,7 +545,7 @@ def flush_row_union_pending(
 
 def flush_coalesce_pending(
     coalesce_executor: CoalesceExecutor,
-    coalesce_node_map: dict[CoalesceName, NodeID],
+    coalesce_node_map: Mapping[CoalesceName, NodeID],
     processor: CoalesceCompletionPort,
     ctx: PluginContext,
     counters: ExecutionCounters,

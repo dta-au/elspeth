@@ -200,14 +200,14 @@ class SourceIterationDriver:
             processor=loop_ctx.processor,
             ctx=ctx,
             pending_tokens=loop_ctx.pending_tokens,
-            agg_transform_lookup=dict(agg_transform_lookup),
+            agg_transform_lookup=agg_transform_lookup,
         )
         loop_ctx.counters.accumulate_flush_result(timeout_result)
 
         if loop_ctx.coalesce_executor is not None:
             handle_coalesce_timeouts(
                 coalesce_executor=loop_ctx.coalesce_executor,
-                coalesce_node_map=dict(coalesce_node_map),
+                coalesce_node_map=coalesce_node_map,
                 processor=loop_ctx.processor,
                 ctx=ctx,
                 counters=loop_ctx.counters,
@@ -385,7 +385,7 @@ class SourceIterationDriver:
         counters = loop_ctx.counters
         pending_tokens = loop_ctx.pending_tokens
         coalesce_executor = loop_ctx.coalesce_executor
-        coalesce_node_map = dict(loop_ctx.coalesce_node_map)
+        coalesce_node_map = loop_ctx.coalesce_node_map
 
         # CRITICAL: Restore source-scoped identity before post-loop flushes.
         # On normal loop exit, the restore at end-of-iteration ensures
@@ -581,8 +581,8 @@ class SourceIterationDriver:
         counters = loop_ctx.counters
         pending_tokens = loop_ctx.pending_tokens
         coalesce_executor = loop_ctx.coalesce_executor
-        coalesce_node_map = dict(loop_ctx.coalesce_node_map)
-        agg_transform_lookup = dict(loop_ctx.agg_transform_lookup)
+        coalesce_node_map = loop_ctx.coalesce_node_map
+        agg_transform_lookup = loop_ctx.agg_transform_lookup
         row_union_executor = processor.row_union_executor
 
         # This loop's own shutdown_event and latch are the one authority for
