@@ -48,6 +48,7 @@ from elspeth.engine.orchestrator.preflight import (
     validate_sink_effect_capability,
     validate_sink_effect_type_capability,
 )
+from tests.fixtures.landscape import make_landscape_db
 
 
 class LegacyObservableSink:
@@ -804,21 +805,24 @@ def test_non_run_pipeline_assembly_does_not_enforce_effect_capability(
 @pytest.mark.parametrize("operation", ["run", "resume"])
 def test_direct_orchestrator_entry_rejects_before_fresh_or_resume_coordinator(operation: str) -> None:
     sink = LegacyObservableSink()
-    orchestrator = object.__new__(Orchestrator)
-    orchestrator._run_lifecycle = MagicMock(spec=["run"])
-    orchestrator._resume_coordinator = MagicMock(spec=["resume"])
     config = SimpleNamespace(config={}, sinks={"output": sink}, sink_effect_modes={}, sink_effect_admission=None, sink_effect_bindings={})
 
-    with pytest.raises(SinkEffectCapabilityError, match="effect protocol"):
-        if operation == "run":
-            orchestrator.run(config, payload_store=object())  # type: ignore[arg-type]
-        else:
-            orchestrator.resume(object(), config, object(), payload_store=object())  # type: ignore[arg-type]
+    with make_landscape_db() as db:
+        orchestrator = Orchestrator(db)
+        with (
+            patch.object(orchestrator._run_lifecycle, "run") as fresh,
+            patch.object(orchestrator._resume_coordinator, "resume") as resume,
+            pytest.raises(SinkEffectCapabilityError, match="effect protocol"),
+        ):
+            if operation == "run":
+                orchestrator.run(config, payload_store=object())  # type: ignore[arg-type]
+            else:
+                orchestrator.resume(object(), config, object(), payload_store=object())  # type: ignore[arg-type]
 
     assert sink.on_start_calls == 0
     assert sink.write_calls == 0
-    orchestrator._run_lifecycle.run.assert_not_called()
-    orchestrator._resume_coordinator.resume.assert_not_called()
+    fresh.assert_not_called()
+    resume.assert_not_called()
 
 
 def test_follower_preflight_rejects_before_plugin_lifecycle_or_io() -> None:
