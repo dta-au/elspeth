@@ -14,9 +14,8 @@ timeout / sleep loops:
    in-flight lease and no undrained PENDING_SINK row remains.
 
 Both are now ``wait_for_peer_leases()`` and ``drain_pending_sink_work()`` here.
-The node_states-UNIQUE-constraint-critical coupling (clear pending_tokens →
-accumulate → flush) stays in the caller's ``drain_and_flush`` closure; this
-coordinator owns only the bounded-poll mechanics.
+The caller's ``drain_and_flush`` closure accumulates results in pending_tokens
+and consumes each group after its sink write. This coordinator owns polling.
 
 Behaviour-preserving. Invariants held exactly:
   - per-iteration order: shutdown → latch → (drain) → reap → recheck → timeout → sleep;
@@ -135,8 +134,8 @@ class LeaderFollowerDrain:
     def drain_pending_sink_work(self, drain_and_flush: Callable[[], bool]) -> None:
         """Re-drain follower PENDING_SINK rows until both conditions are false.
 
-        ``drain_and_flush`` performs the caller-owned drain→clear→accumulate→flush
-        block and returns True when it made progress (follower results were
+        ``drain_and_flush`` drains, accumulates and flushes follower results.
+        It returns True when it made progress (follower results were
         drained and flushed) so the loop re-checks immediately without sleeping.
         Bounded by ``3 x DEFAULT_RUN_LIVENESS_WINDOW_SECONDS``; on timeout it warns
         and returns, relying on complete_run's quiescence backstop (a residual
