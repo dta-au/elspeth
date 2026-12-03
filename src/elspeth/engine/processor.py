@@ -2211,44 +2211,9 @@ class RowProcessor:
         self,
         transform: TransformProtocol,
         current_token: TokenInfo,
-        ctx: PluginContext,
         child_items: list[WorkItem],
-        coalesce_node_id: NodeID | None = None,
-        coalesce_name: CoalesceName | None = None,
-    ) -> tuple[RowResult | tuple[RowResult, ...], list[WorkItem]]:
-        """Process a row at an aggregation node using engine buffering.
-
-        Engine buffers rows and calls transform.process(rows: list[dict])
-        when the trigger fires. Flush handling is delegated to shared helpers
-        (_dispose_failed_flush, _route_passthrough_results,
-        _route_transform_results).
-
-        TEMPORAL DECOUPLING:
-
-        Both modes now record BUFFERED (non-terminal) at buffer time, with
-        terminal outcomes deferred to flush time. This enables per-token
-        QUARANTINED recording when batch transforms quarantine individual rows.
-
-        - **Landscape (audit trail)**: Records BUFFERED at buffer time.
-          Terminal outcome (CONSUMED_IN_BATCH, QUARANTINED, FAILED) at flush.
-
-        - **Telemetry (observability)**: Emits TokenCompleted at flush time.
-          Deferred to maintain ordering invariant (TransformCompleted before
-          TokenCompleted for each token).
-
-        Args:
-            transform: The batch-aware transform
-            current_token: Current row token
-            ctx: Plugin context
-            child_items: Work items to return with result
-            coalesce_node_id: Node ID at which fork children should coalesce (optional)
-            coalesce_name: Name of the coalesce point for merging (optional)
-
-        Returns:
-            (RowResult or list[RowResult], child_items) tuple
-            - Single RowResult for non-flush buffering
-            - List of RowResults for flush (passthrough or transform mode)
-        """
+    ) -> tuple[RowResult, list[WorkItem]]:
+        """Stash the arriving token for journal intake and return its buffered result."""
         raw_node_id = transform.node_id
         if raw_node_id is None:
             raise OrchestrationInvariantError("Node ID is None during edge resolution")

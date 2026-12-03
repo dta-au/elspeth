@@ -1254,10 +1254,7 @@ class TokenTraversalEngine:
                     return self._processor._process_batch_aggregation_node(
                         transform=row_transform,
                         current_token=current_token,
-                        ctx=ctx,
                         child_items=child_items,
-                        coalesce_node_id=coalesce_node_id,
-                        coalesce_name=coalesce_name,
                     )
 
                 # ADR-030 §B (slice 5, follower aggregation barrier hand-off):
