@@ -941,7 +941,11 @@ class MaxRetriesExceeded(Exception):
     def __init__(self, attempts: int, last_error: BaseException) -> None:
         self.attempts = attempts
         self.last_error = last_error
-        super().__init__(f"Max retries ({attempts}) exceeded: {render_exception_for_audit(last_error)}")
+        message = render_exception_for_audit(last_error)
+        # Audit readers recognize the whole-message redaction sentinel.
+        if message != _REDACTED_SECRET:
+            message = f"Max retries ({attempts}) exceeded: {message}"
+        super().__init__(message)
 
 
 # TIER-2: Control-flow signal for interrupted runs (SIGINT/SIGTERM) — not a system corruption or framework bug.

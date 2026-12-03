@@ -25,7 +25,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import Any
+from typing import Any, Protocol
 
 from sqlalchemy import and_, func, select
 
@@ -46,7 +46,7 @@ from elspeth.contracts.coalesce_enums import MergeStrategy
 from elspeth.contracts.enums import BatchStatus, FrameKind, GroupSettlementReason, OutputMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json_loads
-from elspeth.contracts.identity import LineageFrame, path_branch_name
+from elspeth.contracts.identity import LineageFrame, innermost_own_frame
 from elspeth.contracts.scheduler import CollectorGroupAwaitingVerdict, TokenWorkItem
 from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape._database_ops import DatabaseOps
@@ -197,6 +197,10 @@ def collector_scoped_completion_conflict(
     return None
 
 
+class _ReleaseGroupLookup(Protocol):
+    def __call__(self, *, run_id: str, group_id: str) -> bool: ...
+
+
 class BarrierRestoreReadModel:
     """Read-only audit queries used by barrier journal restore."""
 
@@ -205,9 +209,11 @@ class BarrierRestoreReadModel:
         ops: DatabaseOps,
         *,
         token_outcome_loader: TokenOutcomeLoader,
+        is_release_group: _ReleaseGroupLookup,
     ) -> None:
         self._ops = ops
         self._token_outcome_loader = token_outcome_loader
+        self._is_release_group = is_release_group
 
     def _load_lineage_paths(self, run_id: str, token_ids: Sequence[str]) -> dict[str, tuple[LineageFrame, ...]]:
         """Batch-load lineage paths from token_lineage_frames (outermost first)."""
@@ -1122,8 +1128,13 @@ class BarrierRestoreReadModel:
                 if verdict is None:
                     continue
                 reason, branches = verdict
-                branch = path_branch_name(by_token[row.token_id].lineage_path)
-                if branch is None or branch in members or (cause is not None and verdict != (cause, expected)):
+                own = innermost_own_frame(
+                    by_token[row.token_id].lineage_path, is_release_group=lambda gid: self._is_release_group(run_id=run_id, group_id=gid)
+                )
+                if own is None or own[1].kind is not FrameKind.FORK:
+                    raise AuditIntegrityError(f"Failed coalesce hold for token {row.token_id!r} has no owning FORK frame")
+                branch = own[1].member_key
+                if branch in members or (cause is not None and verdict != (cause, expected)):
                     raise AuditIntegrityError(f"Failed coalesce holds at {node_id!r} disagree on their roster or cause")
                 cause, expected = reason, branches
                 members[branch] = by_token[row.token_id]

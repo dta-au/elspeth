@@ -1025,19 +1025,23 @@ class TestBranchLossReplay:
                 raise RuntimeError("fault during group disposition")
 
             with monkeypatch.context() as patch:
-                if disposition_fault in ("first-hold", "first-terminal"):
-                    owner, method = (
-                        (factory.execution.node_states, "complete_node_state_on")
-                        if disposition_fault == "first-hold"
-                        else (factory.data_flow, "record_token_outcome_leader")
-                    )
-                    original = owner.complete_node_state_on if disposition_fault == "first-hold" else owner.record_token_outcome_leader
+                if disposition_fault == "first-hold":
+                    complete_many = factory.execution.node_states.complete_node_states_failed_many
 
-                    def interrupt_after_write(*args: Any, **kwargs: Any) -> None:
-                        original(*args, **kwargs)
+                    def interrupt_after_first_hold(failures: Any, **kwargs: Any) -> None:
+                        assert len(failures) == 2
+                        complete_many(failures[:1], **kwargs)
                         interrupt()
 
-                    patch.setattr(owner, method, interrupt_after_write)
+                    patch.setattr(factory.execution.node_states, "complete_node_states_failed_many", interrupt_after_first_hold)
+                elif disposition_fault == "first-terminal":
+                    record_terminal = factory.data_flow.record_token_outcome_leader
+
+                    def interrupt_after_first_terminal(*args: Any, **kwargs: Any) -> None:
+                        record_terminal(*args, **kwargs)
+                        interrupt()
+
+                    patch.setattr(factory.data_flow, "record_token_outcome_leader", interrupt_after_first_terminal)
                 else:
                     patch.setattr(processor_b._barrier_intake, "_settle_failed_coalesce_group", interrupt)
                 with pytest.raises(RuntimeError, match="fault during group disposition"):

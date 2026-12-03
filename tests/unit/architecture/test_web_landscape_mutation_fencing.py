@@ -1138,7 +1138,7 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 155
 # metadata_by_state (9e5ea854d66cd366 -> 1ba889449a0b3026). 154 edges remain.
 # Measured by scripts/fencing_inventory.py --baseline against a git archive of
 # 47ce88025: two moved, no arrivals/departures.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "8364cd49b82c04b2dacecd86883142513778dd011a157b6b0f177ef3915ce3c0"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "93fdb50f664aef4267e29a3d7d14608fade4408c954ae7d4e8a14c8441ca0b03"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -9984,11 +9984,11 @@ def _reserve_sink_effect_disjoint_receipts(units):
     this receipt can establish disjointness from Web required work.
     """
     classes = (
-        ("src/elspeth/core/landscape/factory.py", "RecorderFactory", "44c1659a1db50ef011fd74a4277b33ab40f6f1dda75e517203de8c77462f5340"),
+        ("src/elspeth/core/landscape/factory.py", "RecorderFactory", "a3425f28f0225c1c17f833058136ae48a3f4cf12f78ac635c81774393afbf26e"),
         (
             "src/elspeth/core/landscape/execution_repository.py",
             "ExecutionRepository",
-            "77a146305911944790b3459062026d7b335807909b3c01fa61ae52d82613fb89",
+            "9ae1c0ee4af214bbcb5238331a309afe31d927cf06a8f2de4d1becbfd8770daf",
         ),
         (
             "src/elspeth/core/landscape/execution/sink_effects.py",

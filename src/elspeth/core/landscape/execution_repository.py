@@ -84,6 +84,7 @@ from elspeth.core.landscape.execution import (
     SinkEffectRepository,
     SourceCompletionReconciler,
 )
+from elspeth.core.landscape.execution.node_states import serialize_completion_metadata
 from elspeth.core.landscape.model_loaders import (
     ArtifactLoader,
     BatchLoader,
@@ -1390,21 +1391,22 @@ class ExecutionRepository:
             window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
             verb="complete_coalesce_failure",
         ) as conn:
+            if len({state_id for _, state_id, _ in member_holds}) != len(member_holds):
+                raise AuditIntegrityError("Coalesce failure verdict requires distinct member hold states")
+            failures = []
             for token_id, state_id, duration_ms in sorted(member_holds, key=lambda hold: hold[1]):
                 status, owner = self._lock_verdict_state_on(
                     conn, run_id=coordination_token.run_id, state_id=state_id, node_id=node_id, subject="coalesce failure verdict"
                 )
                 if owner != token_id or status != NodeStateStatus.OPEN.value:
                     raise AuditIntegrityError("Coalesce failure verdict requires each member's own OPEN hold")
-                self.node_states.complete_node_state_on(
-                    state_id,
-                    NodeStateStatus.FAILED,
-                    conn=conn,
-                    run_id=coordination_token.run_id,
-                    duration_ms=duration_ms,
-                    error=error,
-                    context_after=context_after,
-                )
+                failures.append((state_id, duration_ms, error))
+            metadata = (
+                serialize_completion_metadata(success_reason=None, context_after=context_after) if context_after is not None else None
+            )
+            self.node_states.complete_node_states_failed_many(
+                failures, conn=conn, metadata_by_state={state_id: metadata for state_id, _, _ in failures} if metadata is not None else None
+            )
 
     def complete_collector_failure(
         self,
