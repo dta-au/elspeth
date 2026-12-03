@@ -188,7 +188,6 @@ class CollectorExecutor:
         # flush's input check classifies a required-field miss by this node's entry.
         self._declared_input_proof = declared_input_proof
         self._data_flow = data_flow
-        self._spans = span_factory
         self._token_manager = token_manager
         self._run_id = run_id
         self._step_resolver = step_resolver

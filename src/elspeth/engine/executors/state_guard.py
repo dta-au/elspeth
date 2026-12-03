@@ -173,7 +173,6 @@ class NodeStateGuard:
         "_member_token",
         "_node_id",
         "_resume_checkpoint_id",
-        "_run_id",
         "_state",
         "_step_index",
         "_terminal_persisted",
@@ -197,7 +196,6 @@ class NodeStateGuard:
         self._execution = execution
         self._token_id = token_id
         self._node_id = node_id
-        self._run_id = member_token.run_id
         self._member_token = member_token
         self._step_index = step_index
         self._input_data = input_data

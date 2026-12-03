@@ -1,13 +1,10 @@
 """GateExecutor - wraps config-driven gates with audit recording and routing."""
 
-import logging
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING
-
-import structlog
 
 from elspeth.contracts import (
     ConfigGateErrorReason,
@@ -36,8 +33,6 @@ from elspeth.core.expression_parser import (
     ExpressionEvaluationError,
     ExpressionEvaluationKind,
     ExpressionParser,
-    ExpressionSecurityError,
-    ExpressionSyntaxError,
 )
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.engine.executors.state_guard import NodeStateGuard
@@ -46,10 +41,6 @@ from elspeth.engine.spans import SpanFactory
 
 if TYPE_CHECKING:
     from elspeth.engine.tokens import TokenManager
-
-logger = logging.getLogger(__name__)
-slog = structlog.get_logger(__name__)
-
 
 _HANDLED_GATE_EVALUATION_ERRORS: Mapping[ExpressionEvaluationKind, str] = MappingProxyType(
     {
@@ -381,9 +372,6 @@ class GateExecutor:
                     discarded=on_error == "discard",
                     error=failure,
                 )
-            except (ExpressionSecurityError, ExpressionSyntaxError):
-                duration_ms = (time.perf_counter() - start) * 1000
-                raise
 
             # Convert evaluation result to route label
             if isinstance(eval_result, bool):
