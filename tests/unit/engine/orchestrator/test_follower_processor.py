@@ -389,6 +389,21 @@ def _ctx() -> PluginContext:
     return PluginContext(run_id=RUN_ID, config={}, landscape=None)
 
 
+def test_heartbeat_start_failure_departs_admitted_follower() -> None:
+    follower, processor, coord_repo, _, heartbeat = _make_follower()
+    failure = RuntimeError("could not start heartbeat")
+    with (
+        patch("elspeth.engine.orchestrator.follower.RunHeartbeatThread", return_value=heartbeat),
+        patch.object(heartbeat, "start", side_effect=failure),
+        pytest.raises(RuntimeError) as raised,
+    ):
+        follower.run(_ctx())
+
+    assert raised.value is failure
+    assert coord_repo.depart_calls == [{"worker_id": WORKER_ID}]
+    assert processor.drain_calls == []
+
+
 # ---------------------------------------------------------------------------
 # Tests: stop condition — run terminal
 # ---------------------------------------------------------------------------

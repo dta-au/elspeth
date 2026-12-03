@@ -275,32 +275,35 @@ class FollowerProcessor:
         Any other exception stops the heartbeat, departs the worker, and
         propagates unchanged through the common teardown seam.
         """
-        if self._trace_started_at is None:
-            # Direct test construction predates telemetry-backed spans. The
-            # production builder always supplies the durable run start below.
-            return self._run_bound(ctx)
+        heartbeat: RunHeartbeatThread | None = None
+        try:
+            heartbeat = RunHeartbeatThread(
+                self._run_coordination,
+                member_token=self._token,
+                heartbeat_seconds=self._heartbeat_seconds,
+                window_seconds=self._window_seconds,
+            )
+            if self._trace_started_at is None:
+                return self._run_bound(ctx, heartbeat)
+            with self._span_factory.trace_scope(self._token.run_id, self._trace_started_at):
+                return self._run_bound(ctx, heartbeat)
+        finally:
+            # Admission predates trace binding and heartbeat startup.
+            try:
+                self._best_effort_depart()
+            finally:
+                if heartbeat is not None:
+                    heartbeat.raise_fatal_failure()
 
-        # Followers do not fabricate a leader/run parent. The scope binds the
-        # joined run's durable trace identity so follower row spans are honest
-        # roots in the same trace even though they execute in another process.
-        with self._span_factory.trace_scope(self._token.run_id, self._trace_started_at):
-            return self._run_bound(ctx)
-
-    def _run_bound(self, ctx: PluginContext) -> RunStatus | None:
+    def _run_bound(self, ctx: PluginContext, heartbeat: RunHeartbeatThread) -> RunStatus | None:
         """Drive the follower while any production trace scope is active."""
-        heartbeat = RunHeartbeatThread(
-            self._run_coordination,
-            member_token=self._token,
-            heartbeat_seconds=self._heartbeat_seconds,
-            window_seconds=self._window_seconds,
-        )
-        heartbeat.start()
         terminal_exit = False
         # A Tier-1 error found inside a membership loss, and its own cause,
         # context and suppression flag as the processing raised it.
         tier_1_error: BaseException | None = None
         tier_1_links: tuple[BaseException | None, BaseException | None, bool] = (None, None, False)
         try:
+            heartbeat.start()
             self._drain_loop(ctx, heartbeat)
         except RunMembershipLostError as exc:
             # A drain pass can lose membership mid-pass when the leader's
@@ -389,20 +392,10 @@ class FollowerProcessor:
                 # processing raised it, and a cleanup failure below that
                 # supersedes it still carries it, chain and all, as context.
                 tier_1_error.__cause__, tier_1_error.__context__, tier_1_error.__suppress_context__ = tier_1_links
-            try:
-                if terminal_exit:
-                    heartbeat.stop(final_beat=False)
-                else:
-                    heartbeat.stop()
-            finally:
-                # Every exit abandons this single-use worker identity. The
-                # named exception arms above deliberately do not depart on
-                # their own: one teardown seam keeps expected and unexpected
-                # traversal failures from leaving an ACTIVE registry row.
-                try:
-                    self._best_effort_depart()
-                finally:
-                    heartbeat.raise_fatal_failure()
+            if terminal_exit:
+                heartbeat.stop(final_beat=False)
+            else:
+                heartbeat.stop()
 
     def _tier_1_error_noting_membership_loss(self, membership_loss: BaseException) -> BaseException | None:
         """Return a Tier-1 error from the membership loss's chain, noted with the loss, or None."""
