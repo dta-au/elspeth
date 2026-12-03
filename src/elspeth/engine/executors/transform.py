@@ -233,7 +233,7 @@ class TransformExecutor:
         # Adapter storage keyed by node_id — one SharedBatchAdapter per
         # row-pipelined batch transform, owned by the executor (not monkey-patched
         # onto the transform instance).
-        self._batch_adapters: dict[str, "SharedBatchAdapter"] = {}  # noqa: UP037 — forward ref, no __future__ annotations
+        self._batch_adapters: dict[str, SharedBatchAdapter] = {}
         # The field-name spelling rule's per-node surface, keyed by node_id and
         # computed on a node's first row: its declarations are a pure function
         # of the transform's config, fixed once construction finishes, so the
