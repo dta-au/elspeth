@@ -576,6 +576,7 @@ class RowProcessor:
         self._source_on_success: str = source_on_success
         self._traversal = traversal
         self._node_step_map: Mapping[NodeID, int] = traversal.node_step_map
+        self._terminal_step_index = max(self._node_step_map.values(), default=0) + 1
         self._step_resolver: StepResolver = make_step_resolver(traversal.node_step_map, source_node_id)
         self._node_to_plugin: Mapping[NodeID, RowPlugin | GateSettings] = traversal.node_to_plugin
         # Traversal metadata intentionally excludes the source node. Callers
@@ -1003,7 +1004,7 @@ class RowProcessor:
             raise OrchestrationInvariantError(
                 "Cannot resolve sink step: node step map is empty. Pipeline must have at least one processing node."
             )
-        return max(self._node_step_map.values()) + 1
+        return self._terminal_step_index
 
     def _resolve_audit_step_for_node(self, node_id: NodeID) -> int:
         """Resolve 1-indexed audit step for a processing node.
@@ -5491,7 +5492,7 @@ class RowProcessor:
     def _scheduler_step_index(self, node_id: NodeID | None) -> int:
         """Return the durable scheduler ordering step for a work item."""
         if node_id is None:
-            return max(self._node_step_map.values(), default=0) + 1
+            return self._terminal_step_index
         if node_id in self._node_step_map:
             return self._node_step_map[node_id]
         if node_id == self._source_node_id:
