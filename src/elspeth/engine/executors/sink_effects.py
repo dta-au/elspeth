@@ -43,6 +43,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectAttemptRequest,
     SinkEffectAttemptResult,
     SinkEffectAttemptState,
+    SinkEffectAuditExportSnapshotInput,
     SinkEffectCommitResult,
     SinkEffectDescriptorMode,
     SinkEffectFinalizationMember,
@@ -294,12 +295,10 @@ class SinkEffectExecutionRequest:
     """Complete caller-owned input needed to execute and finalize one effect."""
 
     reservation: SinkEffectReservationRequest
-    effect_input: object
+    effect_input: SinkEffectPipelineMembersInput | SinkEffectAuditExportSnapshotInput
     finalization_members: Sequence[SinkEffectFinalizationMember]
 
     def __post_init__(self) -> None:
-        from elspeth.contracts.sink_effects import SinkEffectAuditExportSnapshotInput, SinkEffectPipelineMembersInput
-
         if type(self.reservation) is not SinkEffectReservationRequest:
             raise TypeError("reservation must be exact SinkEffectReservationRequest")
         if not isinstance(self.effect_input, (SinkEffectPipelineMembersInput, SinkEffectAuditExportSnapshotInput)):
@@ -1560,7 +1559,7 @@ class SinkEffectCoordinator:
             heartbeat.refresh_and_check(coordination_token=coordination_token)
             prepare_request = SinkEffectPrepareRequest(
                 effect_id=effect.effect_id,
-                effect_input=request.effect_input,  # type: ignore[arg-type]
+                effect_input=request.effect_input,
                 inspection=inspection,
             )
             self._guard_external_effect()
@@ -1936,7 +1935,7 @@ class SinkEffectCoordinator:
         accepted_ordinals: tuple[int, ...],
         diverted_ordinals: tuple[int, ...],
         attempt_id: str,
-        evidence_kind: str,
+        evidence_kind: Literal["returned", "reconciled"],
         reconcile_kind: SinkEffectReconcileKind | None,
         coordination_token: CoordinationToken,
     ) -> SinkEffectFinalizationResult:
@@ -1959,7 +1958,7 @@ class SinkEffectCoordinator:
                 generation=lease.generation,
                 descriptor=descriptor,
                 publication_performed=True,
-                publication_evidence_kind=evidence_kind,  # type: ignore[arg-type]
+                publication_evidence_kind=evidence_kind,
                 accepted_ordinals=accepted_ordinals,
                 diverted_ordinals=diverted_ordinals,
                 evidence=evidence,
