@@ -271,6 +271,21 @@ class TestErrorPropagation:
 
 
 class TestLifecycleInvariants:
+    @pytest.mark.parametrize("interval", [0, -1, float("nan"), float("inf"), threading.TIMEOUT_MAX * 2])
+    def test_interval_must_support_a_positive_timed_wait(self, interval: float) -> None:
+        with pytest.raises(ValueError, match="poll_interval"):
+            IdleTimeoutPump(flush=lambda: None, poll_interval=interval)
+
+    def test_failed_thread_start_can_be_cleaned_up(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def fail_start(thread: threading.Thread) -> None:
+            raise RuntimeError("thread unavailable")
+
+        monkeypatch.setattr(threading.Thread, "start", fail_start)
+        pump = IdleTimeoutPump(flush=lambda: None, poll_interval=_FAST)
+        with pytest.raises(RuntimeError, match="thread unavailable"):
+            pump.start()
+        pump.stop()
+
     def test_stop_is_idempotent_and_joins_worker(self) -> None:
         pump = IdleTimeoutPump(flush=lambda: None, poll_interval=_FAST)
         pump.start()

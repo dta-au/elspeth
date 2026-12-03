@@ -67,6 +67,8 @@ class IdleTimeoutPump:
     """
 
     def __init__(self, *, flush: Callable[[], None], poll_interval: float) -> None:
+        if not 0 < poll_interval <= threading.TIMEOUT_MAX:
+            raise ValueError("poll_interval must be positive and within the threading timeout limit")
         self._flush = flush
         self._poll_interval = poll_interval
         self._cond = threading.Condition()
@@ -93,7 +95,7 @@ class IdleTimeoutPump:
         with self._cond:
             self._stopped = True
             self._cond.notify_all()
-        if self._worker is not None:
+        if self._worker is not None and self._worker.ident is not None:
             self._worker.join()
 
     def fetch(self, fn: Callable[[], _T]) -> _T:
