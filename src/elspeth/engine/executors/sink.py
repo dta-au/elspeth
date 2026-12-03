@@ -8,6 +8,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC
+from functools import reduce
 from types import MappingProxyType
 from typing import TYPE_CHECKING, cast
 
@@ -604,9 +605,7 @@ class SinkExecutor:
         if run_mode is RunMode.LIVE and sink.needs_resume_field_resolution:
             try:
                 descriptions = (with_rendered_headers(token.row_data.contract, row) for token, row in zip(tokens, rows, strict=True))
-                candidate = next(descriptions)
-                for description in descriptions:
-                    candidate = merge_original_header_contracts(candidate, description)
+                candidate = reduce(merge_original_header_contracts, descriptions)
             except ValueError as conflict:
                 raise PluginContractViolation(str(conflict)) from conflict
             durable = self._data_flow.update_node_output_contract(
