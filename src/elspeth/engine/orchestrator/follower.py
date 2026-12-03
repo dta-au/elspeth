@@ -131,10 +131,6 @@ logger = logging.getLogger(__name__)
 # How long to wait between idle polls (no READY work found).
 _IDLE_POLL_SECONDS: float = 2.0
 
-# After no live leader is detected, allow up to this many seconds for the
-# current claim to complete before taking no further claims.
-_SEAT_DEAD_GRACE_SECONDS: float = 5.0
-
 
 class FollowerWorkSource(Protocol):
     """The narrow processor surface the follower drain loop drives (duck-typed).
@@ -188,8 +184,6 @@ class FollowerProcessor:
         polling.
     factory:
         :class:`RecorderFactory` for run-status read-backs.
-    clock:
-        Optional clock injection for tests.
     heartbeat_seconds:
         Beat cadence for the heartbeat thread (default 15 s).
     window_seconds:
@@ -213,7 +207,6 @@ class FollowerProcessor:
         member_token: WorkerMembershipToken,
         run_coordination: RunCoordinationRepository,
         factory: RecorderFactory,
-        clock: Clock | None = None,
         heartbeat_seconds: float = DEFAULT_RUN_HEARTBEAT_SECONDS,
         window_seconds: float = DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
         idle_poll_seconds: float = _IDLE_POLL_SECONDS,
@@ -229,10 +222,8 @@ class FollowerProcessor:
         self._window_seconds = window_seconds
         self._idle_poll_seconds = idle_poll_seconds
         self._wait_fn: Callable[[float], None] = wait_fn if wait_fn is not None else time.sleep
-        from elspeth.engine.clock import DEFAULT_CLOCK
         from elspeth.engine.spans import SpanFactory
 
-        self._clock = clock if clock is not None else DEFAULT_CLOCK
         self._span_factory = span_factory if span_factory is not None else SpanFactory()
         self._trace_started_at = trace_started_at
         # The terminal status the last _run_is_terminal() read; None until a
@@ -715,7 +706,6 @@ def build_follower_processor(
         member_token=member_token,
         run_coordination=factory.run_coordination,
         factory=factory,
-        clock=clock,
         span_factory=span_factory,
         trace_started_at=durable_run.started_at,
     )
