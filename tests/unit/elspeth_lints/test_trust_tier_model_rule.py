@@ -3696,6 +3696,29 @@ class TestLayerImportScanner:
             assert [item.rule_id for item in self._scan(tmp_path, runtime, statement)[0]] == ["L1"]
         assert self._scan(tmp_path, runtime, "from . import leader_drain") == ([], [])
 
+    @pytest.mark.parametrize("prefix", ["", "elspeth/"])
+    @pytest.mark.parametrize(
+        "rel",
+        ["engine/__init__.py", "engine/orchestrator/__init__.py", "engine/orchestrator/core.py", "engine/orchestrator/run_modes.py"],
+    )
+    def test_engine_composition_outgoing_imports(self, tmp_path: Path, prefix: str, rel: str) -> None:
+        source = """
+            from typing import TYPE_CHECKING
+            import elspeth.web
+            from elspeth.engine.clock import Clock
+            import elspeth.plugins.infrastructure
+            from elspeth.engine.orchestrator.core import Orchestrator
+            if TYPE_CHECKING:
+                import elspeth.cli
+                from elspeth.engine.orchestrator.core import Orchestrator
+        """
+        violations, warnings = self._scan(tmp_path, prefix + rel, source)
+        expected = ["import:elspeth.web"]
+        if rel.endswith("__init__.py"):
+            expected.extend(["import:elspeth.plugins.infrastructure", "import:elspeth.engine.orchestrator.core"])
+        assert [item.ast_path for item in violations] == expected
+        assert [item.ast_path for item in warnings] == ["import:elspeth.cli"]
+
     def test_directory_scan_excludes_nested_agent_worktrees(
         self,
         tmp_path: Path,

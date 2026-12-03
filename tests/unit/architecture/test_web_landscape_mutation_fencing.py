@@ -1341,14 +1341,10 @@ class _Resolver:
                 if isinstance(node.target, ast.Name):
                     key = (id(scope), node.target.id)
                     self.annotation_assignments.setdefault(key, []).append(node)
-                value = node.value
-                if value is None:
-                    continue
-                for name in self._target_names(node.target):
                     if not isinstance(scope, ast.Module):
-                        self.local_names.setdefault(id(scope), set()).add(name)
-                if isinstance(node.target, ast.Name):
-                    self.assignments.setdefault(key, []).append((node.lineno, value))
+                        self.local_names.setdefault(id(scope), set()).add(node.target.id)
+                    if node.value is not None:
+                        self.assignments.setdefault(key, []).append((node.lineno, node.value))
             elif isinstance(node, ast.Assign):
                 value = node.value
                 for target in node.targets:
@@ -1375,9 +1371,16 @@ class _Resolver:
                 if not isinstance(scope, ast.Module):
                     self.local_names.setdefault(id(scope), set()).add(node.name)
 
-    @staticmethod
-    def _target_names(target: ast.AST) -> set[str]:
-        return {child.id for child in ast.walk(target) if isinstance(child, ast.Name)}
+    @classmethod
+    def _target_names(cls, target: ast.AST) -> set[str]:
+        """Names bound by a target, excluding expressions evaluated to locate it."""
+        if isinstance(target, ast.Name):
+            return {target.id}
+        if isinstance(target, ast.Starred):
+            return cls._target_names(target.value)
+        if isinstance(target, (ast.List, ast.Tuple)):
+            return {name for element in target.elts for name in cls._target_names(element)}
+        return set()
 
     def _absolute_import_module(self, node: ast.ImportFrom) -> str:
         module = node.module or ""
@@ -23177,6 +23180,27 @@ def test_statement_walkers_key_their_cycle_guard_on_the_binding_site_not_the_nam
     cyclic_resolver = _resolver_for_unit(cyclic)
     cyclic_call = next(node for node in ast.walk(cyclic.tree) if isinstance(node, ast.Call) and _call_name(node) == "execute")
     assert _statement_contains_dml(cyclic_call.args[0], cyclic_resolver, use=cyclic_call)
+
+
+@pytest.mark.parametrize(
+    ("assignment", "qualified"),
+    [
+        ("items[marker] = 1", "pathlib.Path"),
+        ("marker.label: str = 'name'", "pathlib.Path"),
+        ("items[tuple(marker for marker in items)] = 1", "pathlib.Path"),
+        ("(items[marker], *rest) = values", "pathlib.Path"),
+        ("(first, *marker) = values", None),
+        ("marker: str", None),
+    ],
+)
+def test_resolver_assignment_target_bindings(assignment: str, qualified: str | None) -> None:
+    unit = _parse_source(
+        "example.py",
+        f"from pathlib import Path as marker\ndef example(items, values):\n    {assignment}\n    return marker\n",
+    )
+    returned = next(node for node in ast.walk(unit.tree) if isinstance(node, ast.Return))
+    assert isinstance(returned.value, ast.Name)
+    assert _resolver_for_unit(unit).qualified_name(returned.value) == qualified
 
 
 def test_resolver_cycle_guard_survives_the_callable_name_hop() -> None:

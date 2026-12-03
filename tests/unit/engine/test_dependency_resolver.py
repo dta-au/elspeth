@@ -253,6 +253,19 @@ class TestCycleDetection:
         # Should not raise — diamond is not a cycle
         detect_cycles(a)
 
+    def test_shared_dependency_reached_again_with_less_depth_remaining(self, tmp_path: Path) -> None:
+        root = tmp_path / "root.yaml"
+        root.write_text(
+            "depends_on:\n  - {name: shared, settings: shared.yaml}\n  - {name: detour, settings: detour.yaml}\n", encoding="utf-8"
+        )
+        (tmp_path / "detour.yaml").write_text("depends_on:\n  - {name: shared, settings: shared.yaml}\n", encoding="utf-8")
+        (tmp_path / "shared.yaml").write_text("depends_on:\n  - {name: leaf, settings: leaf.yaml}\n", encoding="utf-8")
+        (tmp_path / "leaf.yaml").write_text("depends_on: []\n", encoding="utf-8")
+
+        detect_cycles(root, max_depth=4)
+        with pytest.raises(ValueError, match=r"^Dependency depth limit exceeded \(3\).*detour\.yaml.*shared\.yaml.*leaf\.yaml"):
+            detect_cycles(root, max_depth=3)
+
 
 class TestResolveDependencies:
     def test_absolute_dependency_path_rejected_before_runner(self, tmp_path: Path) -> None:

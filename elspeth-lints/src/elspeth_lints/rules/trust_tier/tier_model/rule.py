@@ -2302,7 +2302,11 @@ def scan_layer_imports_file(
     relative_path = str(file_path.relative_to(root))
     source_lines = source.splitlines()
     file_fingerprint = hashlib.sha256(source_bytes).hexdigest()
-    file_layer = _get_file_layer(relative_path)
+    source_module = _qualified_file_module(relative_path)
+    is_composition = source_module in ENGINE_COMPOSITION_MODULES
+    # Public composition exports are L3 import targets, but their outgoing
+    # dependencies still follow engine rules apart from the edges below.
+    file_layer = LAYER_HIERARCHY["engine"] if is_composition else _get_file_layer(relative_path)
 
     # L3 files (plugins, mcp, tui, etc.) can import anything — skip
     if file_layer >= 3:
@@ -2350,6 +2354,15 @@ def scan_layer_imports_file(
             target_layer = _get_import_target_layer(module_name)
             if target_layer is None or target_layer <= file_layer:
                 continue
+            if is_composition:
+                peer = module_name in ENGINE_COMPOSITION_MODULES
+                if source_module in ENGINE_COMPOSITION_PACKAGES:
+                    # Initializers declare the lazy public exports for type checkers.
+                    if peer and line in tc_lines:
+                        continue
+                elif peer or module_name == "elspeth.plugins" or module_name.startswith("elspeth.plugins."):
+                    # The facade and run-mode adapter compose engine and plugin code.
+                    continue
 
             snippet = source_lines[line - 1].strip() if line <= len(source_lines) else "<source unavailable>"
             from_name = LAYER_NAMES[file_layer]
