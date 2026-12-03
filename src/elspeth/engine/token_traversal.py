@@ -124,7 +124,6 @@ class TokenTraversalEngine:
         ctx: PluginContext,
         node_id: NodeID,
         child_items: list[WorkItem],
-        coalesce_node_id: NodeID | None,
         coalesce_name: CoalesceName | None,
         current_on_success_sink: str,
         *,
@@ -141,7 +140,6 @@ class TokenTraversalEngine:
             node_id: Current DAG node ID (needed for deaggregation expand_token() and
                 child work item creation via WorkItemFactory.create_continuation()).
             child_items: Mutable list — deaggregation appends child work items here.
-            coalesce_node_id: Coalesce barrier node for fork branches (or None).
             coalesce_name: Coalesce point name for fork branches (or None).
             current_on_success_sink: Current sink name, may be updated by transform.on_success.
 
@@ -1287,7 +1285,6 @@ class TokenTraversalEngine:
                     ctx,
                     node_id,
                     child_items,
-                    coalesce_node_id,
                     coalesce_name,
                     last_on_success_sink,
                     attempt_offset=attempt_offset,
