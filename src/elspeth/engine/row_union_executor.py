@@ -214,12 +214,6 @@ class RowUnionExecutor:
         """Return whether any registered row_union needs wall-clock polling."""
         return any(settings.timeout_seconds is not None for settings in self._settings.values())
 
-    def node_id_for(self, row_union_name: str) -> NodeID:
-        """Graph node id for a registered row_union barrier."""
-        if row_union_name not in self._node_ids:
-            raise OrchestrationInvariantError(f"row_union '{row_union_name}' not registered")
-        return self._node_ids[row_union_name]
-
     def restore_from_journal(
         self,
         *,
