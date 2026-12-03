@@ -748,23 +748,6 @@ class TokenTraversalEngine:
             #     test_collector_region_gate_leg_without_path_to_closer_rejected
             #     and its _control_builds sibling.
             #
-            # SCOPE LIMITATION — everything above is a claim about THIS
-            # BARRIER TUPLE's reachability, and about nothing else in this
-            # function. It must NOT be read as "collector is handled
-            # correctly nearby". A DIFFERENT missing collector arm sits
-            # EARLIER in this same function on the JUMP path — the
-            # resolve_jump_target_sink call above, in
-            # engine/dag_navigator.py, a module in which the string
-            # "collector" does not appear at all. As filed 2026-08-26 that
-            # arm was reachable and fatal: a gate inside a collector-bound
-            # scope WHOSE COLLECTOR CLOSES TO A SINK validates clean and
-            # then aborts the run on the first good row. Filed as
-            # elspeth-b6a0a85a15 (P0) — read the ticket for its current
-            # state rather than trusting this line. A collector that is NOT
-            # terminal runs clean, so the trigger is not the loose "gate in
-            # a collector scope" shape; hunting for that one searches the
-            # wrong pipelines.
-            #
             # BREAKAGE TRIGGER — widen this tuple to three-way if ANY of these
             # stops holding: (a) rule 4's no-path-to-closer limb is narrowed or
             # made conditional; (b) a collector becomes authorable without a
@@ -926,7 +909,6 @@ class TokenTraversalEngine:
             elif cfg_branch_name and BranchName(cfg_branch_name) in self._processor._branch_to_row_union:
                 cfg_row_union_name = self._processor._branch_to_row_union[BranchName(cfg_branch_name)]
 
-            # See config gate fork handler above for routing logic.
             # Children born during a re-drive get fresh token_ids with no prior node_states,
             # so they use the default resume_attempt_offset=0 / resume_checkpoint_id=None.
             if (
@@ -1084,15 +1066,15 @@ class TokenTraversalEngine:
                 (inherited on_success_sink or branch_to_sink mapping).
             coalesce_node_id: Node ID at which fork children should coalesce
             coalesce_name: Name of the coalesce point for merging
+            row_union_node_id: Node ID for the pending row union
+            row_union_name: Name of the pending row union
+            collector_name: Name of the collector for a bound expansion
             on_success_sink: Inherited sink from parent (e.g. terminal deagg parent's on_success)
             attempt_offset: Starting audit attempt offset for lease-recovered work
 
         Returns:
-            Tuple of (RowResult or list of RowResults or None if held for coalesce,
-                      list of child WorkItems to queue)
-            - Single RowResult for most operations
-            - List of RowResults for passthrough aggregation mode
-            - None for held coalesce tokens
+            The outcome and child work items. Settling sibling losses can return
+            a tuple of outcomes. A journal-held token can return no outcome.
         """
         current_token = token
         # MUTATION CONTRACT: child_items is passed by reference to _handle_transform_node(),

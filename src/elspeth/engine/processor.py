@@ -973,7 +973,7 @@ class RowProcessor:
         return self._run_id
 
     def resolve_node_step(self, node_id: NodeID) -> int:
-        """Resolve a node ID to processor step index (0-indexed)."""
+        """Return the audit step. Sources are step zero and processing nodes start at one."""
         if node_id not in self._node_step_map:
             raise OrchestrationInvariantError(f"Node ID '{node_id}' missing from traversal step map")
         return self._node_step_map[node_id]
