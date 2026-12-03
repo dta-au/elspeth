@@ -7,14 +7,15 @@ a runtime leaf while call sites can depend on focused capability slices.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from elspeth.contracts import RowResult, TokenInfo
+    from elspeth.contracts import RowResult, SourceProtocol, SourceRow, TokenInfo, TransformProtocol
     from elspeth.contracts.barrier_scalars import BarrierScalars
     from elspeth.contracts.coordination import CoordinationToken
+    from elspeth.contracts.enums import TriggerType
     from elspeth.contracts.events import TelemetryEvent
     from elspeth.contracts.plugin_context import PluginContext
     from elspeth.contracts.scheduler import GroupLossSpec
@@ -73,7 +74,21 @@ class TokenCreationPort(RunIdentityPort, Protocol):
 class RowProcessingPort(Protocol):
     """Processor surface for source row execution."""
 
-    def process_row(self, *args: Any, **kwargs: Any) -> Any:
+    def process_row(
+        self,
+        row_index: int,
+        source_row: SourceRow,
+        transforms: Sequence[TransformProtocol],
+        ctx: PluginContext,
+        *,
+        coalesce_node_id: NodeID | None = None,
+        coalesce_name: CoalesceName | None = None,
+        source_node_id: NodeID | None = None,
+        source_plugin: SourceProtocol | None = None,
+        source_on_success: str | None = None,
+        source_row_index: int,
+        ingest_sequence: int,
+    ) -> list[RowResult]:
         raise NotImplementedError
 
 
@@ -84,13 +99,15 @@ class AggregationProcessorPort(Protocol):
         """Advance every continuation of one out-of-claim flush in one drain."""
         ...
 
-    def check_aggregation_timeout(self, *args: Any, **kwargs: Any) -> Any:
+    def check_aggregation_timeout(self, node_id: NodeID) -> tuple[bool, TriggerType | None]:
         raise NotImplementedError
 
-    def get_aggregation_buffer_count(self, *args: Any, **kwargs: Any) -> int:
+    def get_aggregation_buffer_count(self, node_id: NodeID) -> int:
         raise NotImplementedError
 
-    def handle_timeout_flush(self, *args: Any, **kwargs: Any) -> Any:
+    def handle_timeout_flush(
+        self, node_id: NodeID, transform: TransformProtocol, ctx: PluginContext, trigger_type: TriggerType
+    ) -> tuple[tuple[RowResult, ...], list[WorkItem]]:
         raise NotImplementedError
 
 
@@ -103,10 +120,6 @@ class SchedulerDrainPort(Protocol):
 
     def has_scheduled_work(self) -> bool:
         """Return whether the durable scheduler has active non-terminal work."""
-        ...
-
-    def summarize_scheduled_work(self) -> tuple[str, ...]:
-        """Return grouped active scheduler work for invariant diagnostics."""
         ...
 
 
@@ -238,14 +251,6 @@ class SchedulerTerminalizer(Protocol):
         ...
 
 
-class SinkTerminalizationPort(SchedulerTerminalizer, Protocol):
-    """Full processor surface for sink-bound scheduler terminalization."""
-
-    def mark_sink_bound_scheduler_terminal(self, token_id: str) -> None:
-        """Mark one scheduler sink handoff complete after sink outcome durability."""
-        ...
-
-
 class BarrierScalarsSource(Protocol):
     """Narrow processor surface the checkpoint-progress callback needs."""
 
@@ -304,7 +309,7 @@ class RowProcessorHandle(
     CoalesceCompletionPort,
     RowUnionExecutorSource,
     CollectorExecutorSource,
-    SinkTerminalizationPort,
+    SchedulerTerminalizer,
     BarrierScalarsSource,
     SinkStepResolver,
     WorkPreventedSource,
