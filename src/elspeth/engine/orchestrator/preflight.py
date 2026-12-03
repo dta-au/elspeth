@@ -547,14 +547,10 @@ def _build_sink_effect_admission_authority() -> tuple[
             return False
         for binding, (sink_name, sink) in zip(record.bindings, sinks.items(), strict=True):
             http_factory = _http_factory_for_admission(sink_name, sink, runtime_bindings, run_mode)
-            if sink_name in configured_modes:
-                mode = configured_modes[sink_name]
-            else:
-                mode = ""
             if (
                 binding.name != sink_name
                 or binding.sink is not sink
-                or binding.mode != mode
+                or binding.mode != configured_modes[sink_name]
                 or binding.capability_fingerprint != _capability_fingerprint(sink)
                 or binding.http_factory is not http_factory
                 or binding.http_config_fingerprint != (http_factory.safe_config_fingerprint if http_factory is not None else None)
@@ -813,21 +809,7 @@ def _plugin_value_source_findings(
     config = find_value_source_config(plugin)
     if config is None:
         return ()
-    config_cls = type(config)
-    declarations: tuple[ValueSource, ...] = config_cls.VALUE_SOURCES  # type: ignore[attr-defined]
-    return tuple(
-        finding
-        for declaration in declarations
-        if (
-            finding := _check_value_source(
-                declaration,
-                config,
-                component_id,
-                component_type=component_type,
-            )
-        )
-        is not None
-    )
+    return check_config_value_sources(config, component_id=component_id, component_type=component_type)
 
 
 def check_config_value_sources(
@@ -999,11 +981,13 @@ __all__ = [
     "SinkEffectRuntimeBinding",
     "UnknownCatalogIdError",
     "assemble_and_validate_pipeline_config",
+    "check_config_value_sources",
     "execution_sink_bindings_for_runtime",
     "execution_sink_modes_for_runtime",
     "execution_sinks_for_runtime",
     "require_sink_effect_admission",
     "sink_effect_modes_from_runtime_bindings",
+    "validate_audit_export_sink_type_capability",
     "validate_pipeline_sink_effect_capabilities",
     "validate_sink_effect_capability",
     "validate_sink_effect_type_capability",
