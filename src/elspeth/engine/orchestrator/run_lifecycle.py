@@ -61,6 +61,7 @@ from elspeth.engine._best_effort import best_effort
 from elspeth.engine.orchestrator.authority_guard import CallerAuthorityGuard
 from elspeth.engine.orchestrator.bootstrap import prepare_for_run
 from elspeth.engine.orchestrator.export import (
+    _close_failed_export_binding,
     _validate_audit_export_binding_provenance,
     export_landscape,
     prepare_audit_export_binding,
@@ -363,59 +364,63 @@ class RunLifecycleCoordinator:
 
         export_config = settings.landscape.export
         binding, sink_effect_admission = prepare_audit_export_binding(settings, sink_factory)
-        _validate_audit_export_binding_provenance(settings, binding)
-        factory.run_lifecycle.set_export_status(
-            status=ExportStatus.PENDING,
-            export_format=export_config.format,
-            export_sink=export_config.sink,
-            coordination_token=coordination_token,
-        )
-
-        phase_start = time.perf_counter()
-        try:
-            self._events.emit(PhaseStarted(phase=PipelinePhase.EXPORT, action=PhaseAction.EXPORTING, target=export_config.sink))
-
-            # Emit telemetry PhaseChanged for EXPORT
-            self._ceremony.emit_telemetry(
-                PhaseChanged(
-                    timestamp=datetime.now(UTC),
-                    run_id=run_id,
-                    phase=PipelinePhase.EXPORT,
-                    action=PhaseAction.EXPORTING,
-                )
-            )
-
-            export_landscape(
-                self._db,
-                run_id,
-                settings,
-                sink_factory,
-                prepared_binding=binding,
-                sink_effect_admission=sink_effect_admission,
-                payload_store=payload_store,
-                audit_export_content_store=audit_export_content_store,
-                audit_export_content_store_resolver=audit_export_content_store_resolver,
-                worker_id=worker_id,
+        with ExitStack() as prepared_sink:
+            prepared_sink.callback(_close_failed_export_binding, binding)
+            _validate_audit_export_binding_provenance(settings, binding)
+            factory.run_lifecycle.set_export_status(
+                status=ExportStatus.PENDING,
+                export_format=export_config.format,
+                export_sink=export_config.sink,
                 coordination_token=coordination_token,
             )
 
-            factory.run_lifecycle.set_export_status(status=ExportStatus.COMPLETED, coordination_token=coordination_token)
-            self._events.emit(PhaseCompleted(phase=PipelinePhase.EXPORT, duration_seconds=time.perf_counter() - phase_start))
-        except BaseException as export_error:
-            self._ceremony.emit_phase_error(PipelinePhase.EXPORT, export_error, target=export_config.sink)
-            with best_effort(
-                "Export status FAILED recording",
-                run_id=run_id,
-                original_error=type(export_error).__name__,
-            ):
-                factory.run_lifecycle.set_export_status(
-                    status=ExportStatus.FAILED,
-                    error=str(export_error),
+            phase_start = time.perf_counter()
+            try:
+                self._events.emit(PhaseStarted(phase=PipelinePhase.EXPORT, action=PhaseAction.EXPORTING, target=export_config.sink))
+
+                # Emit telemetry PhaseChanged for EXPORT
+                self._ceremony.emit_telemetry(
+                    PhaseChanged(
+                        timestamp=datetime.now(UTC),
+                        run_id=run_id,
+                        phase=PipelinePhase.EXPORT,
+                        action=PhaseAction.EXPORTING,
+                    )
+                )
+
+                # From this call onwards the export operation owns sink teardown.
+                prepared_sink.pop_all()
+                export_landscape(
+                    self._db,
+                    run_id,
+                    settings,
+                    sink_factory,
+                    prepared_binding=binding,
+                    sink_effect_admission=sink_effect_admission,
+                    payload_store=payload_store,
+                    audit_export_content_store=audit_export_content_store,
+                    audit_export_content_store_resolver=audit_export_content_store_resolver,
+                    worker_id=worker_id,
                     coordination_token=coordination_token,
                 )
-            # Re-raise so caller knows export failed
-            # (run is still "completed" in Landscape)
-            raise
+
+                factory.run_lifecycle.set_export_status(status=ExportStatus.COMPLETED, coordination_token=coordination_token)
+                self._events.emit(PhaseCompleted(phase=PipelinePhase.EXPORT, duration_seconds=time.perf_counter() - phase_start))
+            except BaseException as export_error:
+                self._ceremony.emit_phase_error(PipelinePhase.EXPORT, export_error, target=export_config.sink)
+                with best_effort(
+                    "Export status FAILED recording",
+                    run_id=run_id,
+                    original_error=type(export_error).__name__,
+                ):
+                    factory.run_lifecycle.set_export_status(
+                        status=ExportStatus.FAILED,
+                        error=str(export_error),
+                        coordination_token=coordination_token,
+                    )
+                # Re-raise so caller knows export failed
+                # (run is still "completed" in Landscape)
+                raise
 
     def run(
         self,
