@@ -171,7 +171,11 @@ def test_parent_scoped_admission_requires_a_unique_unsettled_source_occurrence()
     call.request_hash = stable_hash(_REQUEST)
     factory.execution.list_source_calls_for_current_parent.return_value = [call]
     session = _session(factory)
-    assert session.admit_verify_call(call_type=CallType.HTTP, request_data=_REQUEST, current_call_index=None, **_PARENT) == call.call_id
+    different = SimpleNamespace(request_hash=stable_hash({"other": 1}))
+    factory.execution.list_source_calls_for_current_parent.return_value = [different, call]
+    with patch("elspeth.engine.orchestrator.call_mode_session.stable_hash", wraps=stable_hash) as hash_spy:
+        assert session.admit_verify_call(call_type=CallType.HTTP, request_data=_REQUEST, current_call_index=None, **_PARENT) == call.call_id
+    hash_spy.assert_called_once_with(_REQUEST)
     with pytest.raises(AuditIntegrityError, match="missing or ambiguous"):
         session.admit_verify_call(call_type=CallType.HTTP, request_data=_REQUEST, current_call_index=None, **_PARENT)
     with pytest.raises(AuditIntegrityError, match="unsettled admissions"):

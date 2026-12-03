@@ -517,6 +517,8 @@ class AuditedCallModeSession:
         if self._mode is not RunMode.VERIFY:
             raise AuditIntegrityError("Verification admission requested outside verify mode")
         if current_call_index is None:
+            request_hash = stable_hash(request_data)
+            admitted_ids = set(self._verify_admissions.values())
             candidates = [
                 candidate
                 for candidate in self._factory.execution.list_source_calls_for_current_parent(
@@ -525,9 +527,9 @@ class AuditedCallModeSession:
                     current_state_id=current_state_id,
                     current_operation_id=current_operation_id,
                 )
-                if candidate.request_hash == stable_hash(request_data)
+                if candidate.request_hash == request_hash
                 and candidate.call_id not in self._consumed
-                and candidate.call_id not in self._verify_admissions.values()
+                and candidate.call_id not in admitted_ids
             ]
             if len(candidates) != 1:
                 raise AuditIntegrityError("Verification source request is missing or ambiguous before live dispatch")
@@ -557,6 +559,7 @@ class AuditedCallModeSession:
         """Find one semantic source request without allocating a current call index."""
         if self._mode is not RunMode.VERIFY:
             raise AuditIntegrityError("Verification preflight requested outside verify mode")
+        request_hash = stable_hash(request_data)
         candidates = [
             call
             for call in self._factory.execution.list_source_calls_for_current_parent(
@@ -565,7 +568,7 @@ class AuditedCallModeSession:
                 current_state_id=current_state_id,
                 current_operation_id=current_operation_id,
             )
-            if call.request_hash == stable_hash(request_data) and call.call_id not in self._consumed
+            if call.request_hash == request_hash and call.call_id not in self._consumed
         ]
         if len(candidates) != 1:
             raise AuditIntegrityError("Verification source request is missing or ambiguous before nested transport")
@@ -573,7 +576,7 @@ class AuditedCallModeSession:
         archived = self._factory.execution.get_call_request_data(candidate.call_id)
         if archived.state is not CallDataState.AVAILABLE or archived.data is None:
             raise AuditIntegrityError("Verification source request payload is unavailable before nested transport")
-        if stable_hash(archived.data) != stable_hash(request_data):
+        if stable_hash(archived.data) != request_hash:
             raise AuditIntegrityError("Verification source request payload disagrees with current request")
         return candidate.call_id
 
@@ -815,16 +818,15 @@ class AuditedCallModeSession:
                         live_comparison = canonical_source_read_response(live_response_data, max_body_bytes=bound)
                     except AuditIntegrityError:
                         differences["canonical_response"] = "invalid_evidence"
-                if "canonical_response" not in differences and stable_hash(recorded_comparison) != stable_hash(live_comparison):
-                    differences["response_hash"] = {
-                        "source": stable_hash(recorded_comparison),
-                        "current": stable_hash(live_comparison),
-                    }
-                if stable_hash(recorded_error) != stable_hash(live_error_data):
-                    differences["error_hash"] = {
-                        "source": stable_hash(recorded_error),
-                        "current": stable_hash(live_error_data),
-                    }
+                if "canonical_response" not in differences:
+                    source_hash = stable_hash(recorded_comparison)
+                    current_hash = stable_hash(live_comparison)
+                    if source_hash != current_hash:
+                        differences["response_hash"] = {"source": source_hash, "current": current_hash}
+                source_error_hash = stable_hash(recorded_error)
+                current_error_hash = stable_hash(live_error_data)
+                if source_error_hash != current_error_hash:
+                    differences["error_hash"] = {"source": source_error_hash, "current": current_error_hash}
                 is_match = not differences
             self._consumed.add(call.call_id)
         self._factory.execution.record_verification_decision(
