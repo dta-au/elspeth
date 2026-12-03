@@ -1,4 +1,7 @@
-"""Programmatic pipeline bootstrap — resolve_preflight for dependency resolution and gates."""
+"""Resolve operator-configured dependencies and commencement gates.
+
+The orchestrator's bootstrap module prepares and freezes framework registries.
+"""
 
 from __future__ import annotations
 
@@ -74,13 +77,13 @@ def resolve_preflight(
         # Validate dependency name uniqueness BEFORE any execution.
         dep_names = [dep.name for dep in config.depends_on]
         seen: set[str] = set()
-        duplicates: list[str] = []
+        duplicates: set[str] = set()
         for name in dep_names:
             if name in seen:
-                duplicates.append(name)
+                duplicates.add(name)
             seen.add(name)
         if duplicates:
-            raise ValueError(f"Duplicate dependency names: {duplicates}. Each depends_on entry must have a unique name.")
+            raise ValueError(f"Duplicate dependency names: {sorted(duplicates)}. Each depends_on entry must have a unique name.")
 
         detect_cycles(settings_path)
 
