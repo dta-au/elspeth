@@ -1043,11 +1043,17 @@ class TestAggregationExecutor:
         transform = _make_aggregation_transform("agg")
         transform.process.side_effect = RuntimeError("boom")
         ctx = make_context()
+        ctx.node_id = "outer_node"
+        ctx.state_id = "outer_state"
+        ctx.batch_token_ids = ("outer_token",)
 
         with pytest.raises(RuntimeError, match="boom"):
             executor.execute_flush(nid, transform, ctx, TriggerType.COUNT)
 
         assert ctx.aggregation_batch is None
+        assert ctx.node_id == "outer_node"
+        assert ctx.state_id == "outer_state"
+        assert ctx.batch_token_ids == ("outer_token",)
 
     def test_aggregation_batch_context_resumes_pagination_after_journal_restore(self) -> None:
         """After restore, the next flush emits flush_index = M+1 and rows_seen_total = N + new_rows.

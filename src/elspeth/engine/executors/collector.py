@@ -38,7 +38,7 @@ from elspeth.contracts.errors import (
 )
 from elspeth.contracts.identity import innermost_own_frame
 from elspeth.contracts.node_state_context import SerializedCompletionMetadata
-from elspeth.contracts.plugin_context import PluginContext
+from elspeth.contracts.plugin_context import PluginContext, plugin_context_scope
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.secret_scrub import scrub_transform_error_reason
 from elspeth.contracts.types import NodeID, StepResolver
@@ -1244,8 +1244,15 @@ class CollectorExecutor:
                         self._declared_input_proof, node_id=node_id, transform=transform, node_kind="Collector"
                     ),
                 )
-                permit.consume()
-                result = transform.process(pipeline_rows, ctx)
+                with plugin_context_scope(
+                    ctx,
+                    state_id=guard.state_id,
+                    node_id=node_id,
+                    batch_token_ids=tuple(member.token_id for member in members),
+                    aggregation_batch=None,
+                ):
+                    permit.consume()
+                    result = transform.process(pipeline_rows, ctx)
                 if result.status == "success":
                     if result.row is None and result.rows is None:
                         raise PluginContractViolation(

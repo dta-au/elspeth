@@ -254,8 +254,11 @@ class TestGateExecutor:
             resume_checkpoint_id="cp-recovery",
         )
 
-        outcome = executor.execute_config_gate(config, "cg_1", token, make_context(), attempt_offset=0)
+        ctx = make_context()
+        previous_contract = ctx.contract
+        outcome = executor.execute_config_gate(config, "cg_1", token, ctx, attempt_offset=0)
 
+        assert ctx.contract is previous_contract
         assert outcome.updated_token is token
         assert outcome.updated_token.resume_attempt_offset == 3
         assert outcome.updated_token.resume_checkpoint_id == "cp-recovery"

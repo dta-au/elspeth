@@ -877,6 +877,28 @@ class TestLosses:
 
 
 class TestFlush:
+    def test_flush_scopes_member_ids_and_state_to_plugin_call(self, collector_env: _CollectorEnv, monkeypatch: pytest.MonkeyPatch) -> None:
+        env = collector_env
+        members, _ = env.seed_group(count=2)
+        env.ctx.node_id = "outer_node"
+        env.ctx.state_id = "outer_state"
+        env.ctx.batch_token_ids = ("outer_token",)
+        process = env.transform.process
+
+        def check_context(rows: list[PipelineRow], ctx: PluginContext) -> Any:
+            assert ctx.node_id == env.node_id
+            assert ctx.batch_token_ids == tuple(member.token_id for member in members)
+            assert ctx.state_id is not None and ctx.state_id != "outer_state"
+            assert env.factory.execution.get_node_state(ctx.state_id).node_id == env.node_id
+            return process(rows, ctx)
+
+        monkeypatch.setattr(env.transform, "process", check_context)
+        env.executor.accept(members[1], "stitch", ctx=env.ctx)
+        env.executor.accept(members[0], "stitch", ctx=env.ctx)
+        assert env.ctx.node_id == "outer_node"
+        assert env.ctx.state_id == "outer_state"
+        assert env.ctx.batch_token_ids == ("outer_token",)
+
     def test_flush_orders_members_by_opener_ordinal_not_arrival_order(self, collector_env: _CollectorEnv) -> None:
         env = collector_env
         members, _group_id = env.seed_group(count=3)  # ordinals 0,1,2

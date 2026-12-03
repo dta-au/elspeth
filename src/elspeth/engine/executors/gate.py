@@ -29,7 +29,7 @@ from elspeth.contracts.enums import (
 )
 from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.node_state_context import GateEvaluationContext
-from elspeth.contracts.plugin_context import PluginContext
+from elspeth.contracts.plugin_context import PluginContext, plugin_context_scope
 from elspeth.contracts.types import NodeID, StepResolver
 from elspeth.core.config import GateSettings
 from elspeth.core.expression_parser import (
@@ -285,13 +285,11 @@ class GateExecutor:
         # Landscape stores raw dicts, not PipelineRow objects
         input_dict = token.row_data.to_dict()
 
-        # Set ctx.contract for plugins that use fallback access (dual-name resolution)
-        ctx.contract = token.row_data.contract
-
         # NodeStateGuard guarantees the node state reaches terminal status.
         # If any unhandled exception occurs before guard.complete() is called,
         # the guard auto-completes the state as FAILED in __exit__.
         with (
+            plugin_context_scope(ctx, contract=token.row_data.contract),
             self._spans.gate_span(
                 gate_config.name,
                 node_id=node_id,
