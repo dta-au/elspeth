@@ -252,7 +252,7 @@ files:
     Mapping[str, object]: 1
     dict[str, Any]: 4
   src/elspeth/engine/coalesce_executor.py:
-    dict[str, Any]: 5
+    dict[str, Any]: 4
   src/elspeth/engine/commencement.py:
     Mapping[str, Any]: 3
     dict[str, Any]: 4
@@ -1098,6 +1098,6 @@ totals:
   Mapping[str, object]: 315
   MutableMapping[str, Any]: 9
   boundary: 70
-  dict[str, Any]: 1108
+  dict[str, Any]: 1107
   dict[str, object]: 391
-  soft: 2639
+  soft: 2638

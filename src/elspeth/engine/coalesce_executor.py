@@ -7,7 +7,7 @@ not the row id — is the collision-free key).
 """
 
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -168,21 +168,6 @@ def _resolve_first_wins(
     return new_merged, new_origins
 
 
-_MergeDataFn = Callable[
-    [CoalesceSettings, dict[str, _BranchEntry]],
-    tuple[
-        dict[str, Any],
-        dict[str, list[str]],
-        dict[str, str],
-        dict[str, list[tuple[str, Any]]],
-    ],
-]
-_MergeWithOriginalNamesFn = Callable[
-    [SchemaContract, dict[str, SchemaContract], dict[str, str]],
-    SchemaContract,
-]
-
-
 @dataclass(frozen=True, slots=True)
 class CoalesceMergePlan:
     """Pure merge plan produced before token or audit side effects."""
@@ -327,14 +312,9 @@ def build_coalesce_merge(
     now: float,
     output_schema: SchemaContract | None,
     branch_expected_fields: Mapping[str, tuple[str, ...]] | None,
-    merge_data: _MergeDataFn | None = None,
-    merge_with_original_names: _MergeWithOriginalNamesFn | None = None,
 ) -> CoalesceMergePlan:
     """Build the pure merge plan; callers apply token and audit side effects."""
-    merge_data_fn = merge_data or _merge_data
-    merge_with_original_names_fn = merge_with_original_names or _merge_with_original_names
-
-    merged_data_dict, union_collisions, field_origins, collision_values = merge_data_fn(settings, pending.branches)
+    merged_data_dict, union_collisions, field_origins, collision_values = _merge_data(settings, pending.branches)
 
     branch_contracts: dict[str, SchemaContract] = {}
     for branch_name, entry in pending.branches.items():
@@ -367,7 +347,7 @@ def build_coalesce_merge(
 
         if use_precomputed:
             assert precomputed is not None
-            merged_contract = merge_with_original_names_fn(precomputed, branch_contracts, field_origins)
+            merged_contract = _merge_with_original_names(precomputed, branch_contracts, field_origins)
         else:
             merged_contract = merge_union_contracts(
                 branch_contracts,
@@ -438,7 +418,7 @@ def build_coalesce_merge(
                 merged_data_dict, first_wins_origins = _resolve_first_wins(merged_data_dict, field_origins, collision_values)
                 if use_precomputed:
                     assert precomputed is not None
-                    merged_contract = merge_with_original_names_fn(precomputed, branch_contracts, first_wins_origins)
+                    merged_contract = _merge_with_original_names(precomputed, branch_contracts, first_wins_origins)
                 coalesce_metadata = replace(
                     coalesce_metadata,
                     union_field_origins=first_wins_origins,
@@ -1211,8 +1191,6 @@ class CoalesceExecutor:
                     now=now,
                     output_schema=self._registered_output_schema(settings.name),
                     branch_expected_fields=self._registered_branch_expected_fields(coalesce_name),
-                    merge_data=self._merge_data,
-                    merge_with_original_names=self._merge_with_original_names,
                 )
             except ContractMergeError as e:
                 # Type conflict between branches -- fail this row gracefully.
@@ -1367,28 +1345,6 @@ class CoalesceExecutor:
             self._mark_completed(key, merged=False)
 
             raise
-
-    def _merge_with_original_names(
-        self,
-        precomputed: SchemaContract,
-        branch_contracts: dict[str, SchemaContract],
-        field_origins: dict[str, str],
-    ) -> SchemaContract:
-        """Compatibility adapter for tests that patch executor internals."""
-        return _merge_with_original_names(precomputed, branch_contracts, field_origins)
-
-    def _merge_data(
-        self,
-        settings: CoalesceSettings,
-        branches: dict[str, _BranchEntry],
-    ) -> tuple[
-        dict[str, Any],
-        dict[str, list[str]],
-        dict[str, str],
-        dict[str, list[tuple[str, Any]]],
-    ]:
-        """Compatibility adapter for tests that patch executor internals."""
-        return _merge_data(settings, branches)
 
     def _resolve_pending(
         self,

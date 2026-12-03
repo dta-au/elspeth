@@ -211,7 +211,7 @@ def make_mock_executor(clock: MockClock | None = None) -> _TestCoalesceExecutor:
 
 
 class TestCoalesceAuditCleanupFailures:
-    def test_merge_failure_cleanup_audit_error_leaves_pending_for_recovery(self) -> None:
+    def test_merge_failure_cleanup_audit_error_leaves_pending_for_recovery(self, monkeypatch: pytest.MonkeyPatch) -> None:
         executor = make_mock_executor()
         assert executor._data_flow is not None
         assert isinstance(executor._data_flow, _FakeDataFlowRepository)
@@ -231,7 +231,7 @@ class TestCoalesceAuditCleanupFailures:
             del args, kwargs
             raise RuntimeError("merge blew up")
 
-        executor._merge_data = fail_merge_data
+        monkeypatch.setattr("elspeth.engine.coalesce_executor._merge_data", fail_merge_data)
 
         token_a = make_token(
             token_id="token-a",

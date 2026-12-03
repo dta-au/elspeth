@@ -1386,7 +1386,7 @@ class TestUnionMerge:
         assert data_flow.record_token_outcome_leader.call_args_list == []
         assert {token.token_id for token in outcome.consumed_tokens} == {"t1", "t2"}
 
-    def test_merge_exception_cleanup_records_every_consumed_terminal_and_still_raises(self):
+    def test_merge_exception_cleanup_records_every_consumed_terminal_and_still_raises(self, monkeypatch: pytest.MonkeyPatch):
         """WS3 Task 6, Ruling 36: the merge-exception cleanup arm is the ONE
         direct-write site kept (crash-path cleanup ahead of a re-raise nothing
         catches). This pins BOTH halves in ONE test, as the ruling requires:
@@ -1402,7 +1402,7 @@ class TestUnionMerge:
             del args, kwargs
             raise RuntimeError("merge blew up")
 
-        executor._merge_data = fail_merge_data
+        monkeypatch.setattr("elspeth.engine.coalesce_executor._merge_data", fail_merge_data)
         t1 = _make_token(branch_name="a", token_id="t1", data={"x": 1})
         t2 = _make_token(branch_name="b", token_id="t2", data={"y": 2})
         executor.accept(t1, "merge", coordination_token=_COORDINATION_TOKEN)
@@ -1450,7 +1450,7 @@ class TestUnionMerge:
         # Key should be in completed set (rejects late arrivals)
         assert key in executor._completed_keys, "key should be marked completed to reject late arrivals"
 
-    def test_merge_audit_integrity_error_propagates_without_recording_failed(self):
+    def test_merge_audit_integrity_error_propagates_without_recording_failed(self, monkeypatch: pytest.MonkeyPatch):
         """An AuditIntegrityError raised during merge must re-raise WITHOUT writing
         any further audit records.
 
@@ -1470,7 +1470,7 @@ class TestUnionMerge:
             del args, kwargs
             raise AuditIntegrityError("audit DB unreadable mid-merge")
 
-        executor._merge_data = fail_merge_data
+        monkeypatch.setattr("elspeth.engine.coalesce_executor._merge_data", fail_merge_data)
 
         t1 = _make_token(branch_name="a", token_id="t1", data={"x": 1})
         t2 = _make_token(branch_name="b", token_id="t2", data={"y": 2})
