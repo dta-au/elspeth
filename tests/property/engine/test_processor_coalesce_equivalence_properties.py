@@ -157,7 +157,6 @@ class TestCoalesceTriggerEquivalence:
             current_node_id=current_node_id,
             coalesce_node_id=coalesce_node_id,
             coalesce_name=coalesce_name,
-            child_items=[],
         )
 
         legacy_should_handle = has_executor and has_branch and has_coalesce_name and current_step >= coalesce_step

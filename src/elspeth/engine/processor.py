@@ -3044,7 +3044,6 @@ class RowProcessor:
         current_node_id: NodeID,
         coalesce_node_id: NodeID | None,
         coalesce_name: CoalesceName | None,
-        child_items: list[WorkItem],
     ) -> tuple[bool, RowResult | None]:
         # Structural guard: only handle when we're actually at the coalesce node
         # for this branch token's assigned coalesce point.

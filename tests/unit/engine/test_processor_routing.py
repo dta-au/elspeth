@@ -703,7 +703,6 @@ class TestMaybeCoalesceToken:
             current_node_id=NodeID("coalesce::merge"),
             coalesce_node_id=NodeID("coalesce::merge"),
             coalesce_name=CoalesceName("merge"),
-            child_items=[],
         )
 
         assert handled is False
@@ -732,7 +731,6 @@ class TestMaybeCoalesceToken:
             current_node_id=NodeID("coalesce::merge"),
             coalesce_node_id=NodeID("coalesce::merge"),
             coalesce_name=CoalesceName("merge"),
-            child_items=[],
         )
 
         assert handled is False
@@ -759,7 +757,6 @@ class TestMaybeCoalesceToken:
             current_node_id=NodeID("transform-3"),
             coalesce_node_id=NodeID("coalesce::merge"),
             coalesce_name=CoalesceName("merge"),
-            child_items=[],
         )
 
         assert handled is False
@@ -787,7 +784,6 @@ class TestMaybeCoalesceToken:
             current_node_id=NodeID("coalesce::merge"),
             coalesce_node_id=NodeID("coalesce::merge"),
             coalesce_name=CoalesceName("merge"),
-            child_items=[],
         )
 
         assert handled is True

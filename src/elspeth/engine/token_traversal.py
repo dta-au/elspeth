@@ -1108,7 +1108,7 @@ class TokenTraversalEngine:
         """
         current_token = token
         # MUTATION CONTRACT: child_items is passed by reference to _handle_transform_node(),
-        # _handle_gate_node(), _settle_member_losses(), and _maybe_coalesce_token().
+        # _handle_gate_node() and _settle_member_losses().
         # These methods append child WorkItems (fork paths, deaggregation, coalesce merges)
         # directly into this list. The caller returns child_items alongside the RowResult.
         # Do NOT replace with return-value-based patterns without updating all call sites.
@@ -1171,7 +1171,6 @@ class TokenTraversalEngine:
                 current_node_id=node_id,
                 coalesce_node_id=coalesce_node_id,
                 coalesce_name=coalesce_name,
-                child_items=child_items,
             )
             if handled:
                 return (result, child_items)
