@@ -63,6 +63,7 @@ from elspeth.core.landscape.schema import (
 from elspeth.engine.clock import MockClock
 from elspeth.engine.coalesce_executor import CoalesceExecutor
 from elspeth.engine.orchestrator.leader_drain import run_end_of_input_barrier_flush
+from elspeth.engine.orchestrator.outcomes import accumulate_row_outcomes
 from elspeth.engine.orchestrator.types import ExecutionCounters, PipelineConfig
 from elspeth.engine.processor import BarrierJournalRestoreContext, _LiveBarrierHold
 from elspeth.engine.spans import SpanFactory
@@ -1002,9 +1003,8 @@ class TestBranchLossReplay:
         assert dict(pending.lost_branches) == {"b": "quarantined:boom"}
         assert set(pending.branches) == {"a"}
 
-        # §D EOF arm: intake (stamps the replay cursor; the restored loss is
-        # already in memory, so replay dedups — no duplicate-notify crash),
-        # then the coalesce flush resolves the must-fail group.
+        # Resolve the restored loss during intake, before EOF could classify
+        # the group as incomplete and replace the loss-specific verdict.
         config = MagicMock(spec=PipelineConfig)
         config.aggregation_settings = {}
         ctx = make_context(
@@ -1012,7 +1012,11 @@ class TestBranchLossReplay:
             coordination_token=processor_b._require_coordination_token(),
             member_token=processor_b._require_member_token(),
         )
+        (failed,) = processor_b.run_barrier_intake(ctx)
+        assert failed.error is not None
+        assert failed.error.message == "branch_lost:b"
         counters = ExecutionCounters()
+        accumulate_row_outcomes([failed], counters, {})
         run_end_of_input_barrier_flush(
             config=config,
             processor=processor_b,

@@ -744,6 +744,29 @@ class CoalesceExecutor:
             resume_checkpoint_id=resume_checkpoint_id,
         )
 
+    def pending_group_keys(self) -> tuple[tuple[str, str], ...]:
+        """Snapshot pending keys for the first intake after journal restore."""
+        return tuple(self._pending)
+
+    def resolve_restored_group(self, key: tuple[str, str], *, coordination_token: CoordinationToken) -> CoalesceOutcome | None:
+        """Finish the arrival or loss decision interrupted after its durable hold."""
+        if key not in self._pending:
+            # Settling an inner group earlier in this sweep can settle its
+            # enclosing group while propagating the loss.
+            return None
+        coalesce_name, _ = key
+        settings = self._settings[coalesce_name]
+        pending = self._pending[key]
+        node_id = self._node_ids[coalesce_name]
+        step = self._step_resolver(node_id)
+        if pending.lost_branches:
+            outcome = self._evaluate_after_loss(settings, key, step, coordination_token=coordination_token)
+            if outcome is not None:
+                return outcome
+        if pending.branches and self._should_merge(settings, pending):
+            return self._execute_merge(settings, node_id, pending, step, key, coalesce_name, coordination_token=coordination_token)
+        return None
+
     def _check_landscape_for_completion(self, coalesce_name: str, fork_group_id: str) -> bool:
         """Check the Landscape for whether a coalesce key has completed.
 

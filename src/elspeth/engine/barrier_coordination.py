@@ -342,6 +342,7 @@ class BarrierIntakeCoordinator:
         # over by the executor remain held below until disposition succeeds,
         # independently of the restore flag (22ce94253 review I-1).
         self._collector_restore_sweep_owed: bool = resume_checkpoint_id is not None and collector_executor is not None
+        self._coalesce_restore_sweep_owed = resume_checkpoint_id is not None and coalesce_executor is not None
         # Aggregation nodes whose trigger must be observed again before
         # another arrival is adopted: every node after a restore (a restored
         # batch may already satisfy its trigger), and a node whose fire a
@@ -475,6 +476,17 @@ class BarrierIntakeCoordinator:
                 ready_disposition = self._fire_ready_aggregation(owed_node_id, ctx)
                 if ready_disposition is not None:
                     dispositions.append(ready_disposition)
+
+        # A restored hold can already complete its group. Publish that group's
+        # verdict before a later intake-pending member can change its roster.
+        if self._coalesce_restore_sweep_owed and self._coalesce_executor is not None:
+            for key in self._coalesce_executor.pending_group_keys():
+                if shutdown_requested(ctx.shutdown_event):
+                    return self._finish_intake_pass(dispositions, ctx)
+                outcome = self._coalesce_executor.resolve_restored_group(key, coordination_token=self._require_coordination_token())
+                if outcome is not None:
+                    dispositions.append(self._dispose_coalesce_verdict(CoalesceName(key[0]), key[1], outcome))
+            self._coalesce_restore_sweep_owed = False
 
         # ADR-030 §E.2 intake scan shape: only intake-pending rows
         # (barrier_adopted_epoch IS NULL).  The SQL predicate avoids
@@ -1408,42 +1420,26 @@ class BarrierIntakeCoordinator:
             )
             if outcome is None:
                 continue
-            coalesce_name = CoalesceName(loss.closer_name)
-            if outcome.merged_token is not None:
-                dispositions.append(self._fire_coalesce_merge(coalesce_name, outcome, scope_row_id=row_id))
-                continue
-            if outcome.failure_reason:
-                # Replayed must-fail (§6.2: a must-fail group fails within one
-                # drain iteration of the loss becoming visible): the SAME
-                # failed-group seam as the live notification and the intake
-                # arm — one result per consumed held sibling. Out-of-claim
-                # (Ruling 43): an escalated loss the settlement walk stages is
-                # drained into this release's transaction. loss.group_id IS
-                # the failed group's own id — no need to re-derive it from a
-                # consumed token's lineage.
-                self.note_group_failed(closer_name=loss.closer_name, group_id=loss.group_id, reason=outcome.failure_reason)
-                replay_child_items: list[WorkItem] = []
-                replay_results = self._settle_failed_coalesce_group(
-                    tuple(outcome.consumed_tokens),
-                    coalesce_name=coalesce_name,
-                    group_id=loss.group_id,
-                    failure_reason=outcome.failure_reason,
-                    child_items=replay_child_items,
-                    losses_ride_claim=False,
-                )
-                dispositions.append(
-                    BarrierIntakeDisposition(
-                        kind=BarrierIntakeDispositionKind.TERMINAL,
-                        results=tuple(replay_results),
-                        child_items=tuple(replay_child_items),
-                    )
-                )
-                continue
-            raise OrchestrationInvariantError(
-                f"Replayed group loss {loss.loss_id!r} ({loss.closer_name!r}/{row_id!r}/{loss.member_key!r}) "
-                f"produced an invalid CoalesceOutcome: held={outcome.held}, merged=None, failure_reason=None."
-            )
+            dispositions.append(self._dispose_coalesce_verdict(CoalesceName(loss.closer_name), loss.group_id, outcome))
         return dispositions
+
+    def _dispose_coalesce_verdict(self, coalesce_name: CoalesceName, group_id: str, outcome: CoalesceOutcome) -> BarrierIntakeDisposition:
+        """Publish one restored or loss-triggered group verdict through the normal settlement channel."""
+        if outcome.merged_token is not None:
+            return self._fire_coalesce_merge(coalesce_name, outcome, scope_row_id=outcome.merged_token.row_id)
+        if not outcome.failure_reason:
+            raise OrchestrationInvariantError(f"Coalesce {coalesce_name!r} group {group_id!r} produced no merge or failure verdict")
+        self.note_group_failed(closer_name=str(coalesce_name), group_id=group_id, reason=outcome.failure_reason)
+        child_items: list[WorkItem] = []
+        results = self._settle_failed_coalesce_group(
+            tuple(outcome.consumed_tokens),
+            coalesce_name=coalesce_name,
+            group_id=group_id,
+            failure_reason=outcome.failure_reason,
+            child_items=child_items,
+            losses_ride_claim=False,
+        )
+        return BarrierIntakeDisposition(kind=BarrierIntakeDispositionKind.TERMINAL, results=tuple(results), child_items=tuple(child_items))
 
     def replay_durable_group_losses(self, ctx: PluginContext | None = None) -> tuple[BarrierIntakeDisposition, ...]:
         """Replay committed loss-ledger entries after their producer commits.
