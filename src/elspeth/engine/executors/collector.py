@@ -1160,16 +1160,16 @@ class CollectorExecutor:
         step = self._step_resolver(node_id)
         entries = sorted(pending.arrived.values(), key=lambda e: e.ordinal)
         members = tuple(entry.token for entry in entries)
+        batch_rows = [member.row_data.to_dict() for member in members]
         pipeline_rows: list[PipelineRow] = []
-        for entry in entries:
-            contract = entry.token.row_data.contract
-            if contract is None:
+        for member, row in zip(members, batch_rows, strict=True):
+            if member.row_data.contract is None:
                 raise OrchestrationInvariantError(
-                    f"Token {entry.token.token_id} has no contract — cannot flush collector '{collector_name}' group {group_id!r}."
+                    f"Token {member.token_id} has no contract — cannot flush collector '{collector_name}' group {group_id!r}."
                 )
-            pipeline_rows.append(PipelineRow(entry.token.row_data.to_dict(), contract))
+            pipeline_rows.append(PipelineRow(row, member.row_data.contract))
 
-        batch_input = {"batch_rows": [row.to_dict() for row in pipeline_rows]}
+        batch_input = {"batch_rows": batch_rows}
         now = self._clock.monotonic()
 
         # The guard's own audit identity is anchored on the OPENER token, not
