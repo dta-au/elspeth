@@ -177,7 +177,7 @@ class SinkExecutor:
         Args:
             execution: Execution repository for node states, routing, artifacts
             data_flow: Data flow repository for token outcomes
-            span_factory: Span factory for tracing
+            span_factory: Retained for callers. SinkFlushCoordinator owns the sink span.
             run_id: Run identifier for artifact registration
             coordination_token: The run's current leader token (ADR-048).
                 Every durable sink effect this executor drives fences on it;
@@ -186,7 +186,6 @@ class SinkExecutor:
         """
         self._execution = execution
         self._data_flow = data_flow
-        self._spans = span_factory
         self._run_id = run_id
         self._factory = factory
         self._coordination_token = coordination_token
@@ -620,7 +619,6 @@ class SinkExecutor:
         rows: list[dict[str, object]],
         sink_node_id: str,
         step_in_pipeline: int,
-        ctx: PluginContext,
     ) -> list[tuple[TokenInfo, NodeStateOpen]]:
         """Open node_states for ALL tokens at the primary sink (PRE-PHASE).
 
@@ -683,7 +681,6 @@ class SinkExecutor:
         rows: list[dict[str, object]],
         sink_node_id: str,
         step_in_pipeline: int,
-        ctx: PluginContext,
         role: SinkEffectRole = SinkEffectRole.PRIMARY,
     ) -> tuple[list[tuple[TokenInfo, NodeState]], frozenset[str]]:
         """Reuse current states and return their durable sink-effect member IDs."""
@@ -710,7 +707,6 @@ class SinkExecutor:
                     rows=rows,
                     sink_node_id=sink_node_id,
                     step_in_pipeline=step_in_pipeline,
-                    ctx=ctx,
                 )
             ], durable_token_ids
         # A retry batch may mix interrupted members (durable membership or an
@@ -732,7 +728,6 @@ class SinkExecutor:
                 rows=fresh_rows,
                 sink_node_id=sink_node_id,
                 step_in_pipeline=step_in_pipeline,
-                ctx=ctx,
             ):
                 fresh_state_by_token[token.token_id] = opened
         states: list[tuple[TokenInfo, NodeState]] = []
@@ -1167,7 +1162,6 @@ class SinkExecutor:
             rows=enriched_rows,
             sink_node_id=failsink_node_id,
             step_in_pipeline=step_in_pipeline + 1,
-            ctx=ctx,
             role=SinkEffectRole.FAILSINK,
         )
         try:
@@ -1582,7 +1576,6 @@ class SinkExecutor:
             rows=rows,
             sink_node_id=sink_node_id,
             step_in_pipeline=step_in_pipeline,
-            ctx=primary_ctx,
         )
 
         # Index by token_id for O(1) lookup in Phases 2 and 3.
