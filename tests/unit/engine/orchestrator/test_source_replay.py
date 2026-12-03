@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
@@ -440,15 +441,24 @@ def test_verify_detects_source_row_drift_before_returning_snapshot() -> None:
     factory, source, _row = _source_audit()
     audited = prepare_audited_sources(factory, "previous-run", {"primary": source})["primary"]
     assert audited.schema_contract is not None
-    source.load = MagicMock(
-        spec=_bound_source_load, return_value=iter([SourceRow.valid({"value": 9}, contract=audited.schema_contract, source_row_index=5)])
-    )
+    stream_closed = False
+
+    def live_rows() -> Iterator[SourceRow]:
+        nonlocal stream_closed
+        assert audited.schema_contract is not None
+        try:
+            yield SourceRow.valid({"value": 9}, contract=audited.schema_contract, source_row_index=5)
+        finally:
+            stream_closed = True
+
+    source.load = MagicMock(spec=_bound_source_load, return_value=live_rows())
     ctx = PluginContext(run_id="verify-run", config={})
 
     with pytest.raises(VerificationMismatchError, match="differs from audited run"):
         _verified_rows(source, ctx, audited)
 
     source.load.assert_called_once_with(ctx)
+    assert stream_closed
 
 
 def test_verify_accepts_empty_and_quarantined_streams() -> None:

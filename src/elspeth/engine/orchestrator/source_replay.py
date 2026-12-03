@@ -43,6 +43,7 @@ from elspeth.core.operations import track_operation
 from elspeth.engine.orchestrator.quarantine_router import _bound_quarantine_error
 from elspeth.engine.orchestrator.schema_reconstruction import reconstruct_schema_from_json
 from elspeth.engine.orchestrator.source_read_verification import source_load_input_data, source_read_verification_policy
+from elspeth.engine.orchestrator.source_stream import managed_source_rows
 
 if TYPE_CHECKING:
     from elspeth.contracts import SourceProtocol
@@ -148,25 +149,27 @@ def _verified_rows(source: SourceProtocol, ctx: PluginContext, audited: AuditedS
     """Read one live source to EOF and reject every source-level difference."""
     rows: list[SourceRow] = []
     missing = object()
-    for ordinal, (live, recorded) in enumerate(itertools.zip_longest(source.load(ctx), audited.rows, fillvalue=missing)):
-        if live is missing or recorded is missing:
-            raise VerificationMismatchError(f"Verify source {audited.name!r}: row count differs at ordinal {ordinal}")
-        if type(live) is not SourceRow or type(recorded) is not SourceRow:
-            raise OrchestrationInvariantError(f"Verify source {audited.name!r}: source yielded a non-SourceRow value")
-        if (
-            live.source_row_index != recorded.source_row_index
-            or live.is_quarantined != recorded.is_quarantined
-            or stable_hash(sanitize_for_canonical(live.row) if live.is_quarantined else live.row) != stable_hash(recorded.row)
-            or (_bound_quarantine_error(live.quarantine_error) if live.quarantine_error is not None else None) != recorded.quarantine_error
-            or live.quarantine_destination != recorded.quarantine_destination
-            or (live.contract.version_hash() if live.contract is not None else None)
-            != (recorded.contract.version_hash() if recorded.contract is not None else None)
-        ):
-            raise VerificationMismatchError(f"Verify source {audited.name!r}: row {ordinal} differs from audited run")
-        # SourceRow is frozen, but its payload may be a mutable object reused
-        # by the source generator. Preserve the exact value we compared before
-        # advancing the generator to its next yield.
-        rows.append(replace(live, row=copy.deepcopy(live.row)))
+    with managed_source_rows(source.load(ctx)) as stream:
+        for ordinal, (live, recorded) in enumerate(itertools.zip_longest(stream, audited.rows, fillvalue=missing)):
+            if live is missing or recorded is missing:
+                raise VerificationMismatchError(f"Verify source {audited.name!r}: row count differs at ordinal {ordinal}")
+            if type(live) is not SourceRow or type(recorded) is not SourceRow:
+                raise OrchestrationInvariantError(f"Verify source {audited.name!r}: source yielded a non-SourceRow value")
+            if (
+                live.source_row_index != recorded.source_row_index
+                or live.is_quarantined != recorded.is_quarantined
+                or stable_hash(sanitize_for_canonical(live.row) if live.is_quarantined else live.row) != stable_hash(recorded.row)
+                or (_bound_quarantine_error(live.quarantine_error) if live.quarantine_error is not None else None)
+                != recorded.quarantine_error
+                or live.quarantine_destination != recorded.quarantine_destination
+                or (live.contract.version_hash() if live.contract is not None else None)
+                != (recorded.contract.version_hash() if recorded.contract is not None else None)
+            ):
+                raise VerificationMismatchError(f"Verify source {audited.name!r}: row {ordinal} differs from audited run")
+            # SourceRow is frozen, but its payload may be a mutable object reused
+            # by the source generator. Preserve the exact value we compared before
+            # advancing the generator to its next yield.
+            rows.append(replace(live, row=copy.deepcopy(live.row)))
     return tuple(rows)
 
 

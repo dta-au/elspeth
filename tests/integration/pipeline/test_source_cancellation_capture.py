@@ -1,6 +1,7 @@
 """Source admission and finite capture preserve incomplete input on cancellation."""
 
 import threading
+from inspect import GEN_CLOSED, getgeneratorstate
 from pathlib import Path
 from typing import Any
 
@@ -27,7 +28,7 @@ from tests.integration.pipeline.test_file_source_midstream_resume import _StopAf
 
 @pytest.mark.parametrize(
     "snapshot,preset,cancel_after,empty",
-    [(False, True, None, False), (True, True, None, False), (True, False, 1, False), (True, False, 0, True)],
+    [(False, True, None, False), (True, True, None, False), (False, False, 1, False), (True, False, 1, False), (True, False, 0, True)],
 )
 @pytest.mark.parametrize("idle_path", [False, True])
 def test_source_cancellation_does_not_advance_or_seal_an_incomplete_input(
@@ -86,7 +87,14 @@ def test_source_cancellation_does_not_advance_or_seal_an_incomplete_input(
             event.set()
         exhausted.append(True)
 
-    monkeypatch.setattr(JSONSource, "load", counted)
+    opened_streams = []
+
+    def track_stream(source: JSONSource, ctx: Any):
+        stream = counted(source, ctx)
+        opened_streams.append(stream)
+        return stream
+
+    monkeypatch.setattr(JSONSource, "load", track_stream)
     source = JSONSource(
         {"path": str(source_path), "snapshot_for_resume": snapshot, "schema": {"mode": "observed"}, "on_validation_failure": "discard"}
     )
@@ -107,6 +115,7 @@ def test_source_cancellation_does_not_advance_or_seal_an_incomplete_input(
         with pytest.raises(GracefulShutdownError) as error:
             orchestrator.run(config, graph=graph, payload_store=payloads, shutdown_event=event)
         run_id = error.value.run_id
+        assert [getgeneratorstate(stream) for stream in opened_streams] == [GEN_CLOSED] * len(entered)
         returned_ordinary_row = not snapshot and not preset
         assert error.value.rows_processed == int(returned_ordinary_row)
         assert len(entered) == (0 if preset else 1)

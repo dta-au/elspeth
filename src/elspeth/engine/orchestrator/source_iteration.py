@@ -26,7 +26,7 @@ import hashlib
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -76,6 +76,7 @@ from elspeth.engine.orchestrator.source_snapshot import (
     decode_source_snapshot,
     encode_source_snapshot,
 )
+from elspeth.engine.orchestrator.source_stream import managed_source_rows
 from elspeth.engine.orchestrator.types import (
     ExecutionCounters,
     PipelineConfig,
@@ -488,28 +489,31 @@ class SourceIterationDriver:
                 )
             )
 
-            try:
-                source_iterator = iter(active_source.load(ctx)) if source_rows is None else source_rows
+            with ExitStack() as resources:
                 try:
-                    first_row = _advance_for_context(ctx, source_iterator)
-                except StopIteration:
-                    self._events.emit(PhaseCompleted(phase=PipelinePhase.SOURCE, duration_seconds=time.perf_counter() - phase_start))
-                    return
-            except (WorkAdmissionRefused, SourceShutdownRequested):
-                # A cooperative stop is not a source load failure.
-                raise
-            except Exception as e:
-                self._ceremony.emit_phase_error(PipelinePhase.SOURCE, e, target=active_source.name)
-                raise
+                    source_iterator = resources.enter_context(
+                        managed_source_rows(iter(active_source.load(ctx)) if source_rows is None else source_rows)
+                    )
+                    try:
+                        first_row = _advance_for_context(ctx, source_iterator)
+                    except StopIteration:
+                        self._events.emit(PhaseCompleted(phase=PipelinePhase.SOURCE, duration_seconds=time.perf_counter() - phase_start))
+                        return
+                except (WorkAdmissionRefused, SourceShutdownRequested):
+                    # A cooperative stop is not a source load failure.
+                    raise
+                except Exception as e:
+                    self._ceremony.emit_phase_error(PipelinePhase.SOURCE, e, target=active_source.name)
+                    raise
 
-            self._events.emit(PhaseCompleted(phase=PipelinePhase.SOURCE, duration_seconds=time.perf_counter() - phase_start))
-            yield first_row
-            while True:
-                try:
-                    row = _advance_for_context(ctx, source_iterator)
-                except StopIteration:
-                    return
-                yield row
+                self._events.emit(PhaseCompleted(phase=PipelinePhase.SOURCE, duration_seconds=time.perf_counter() - phase_start))
+                yield first_row
+                while True:
+                    try:
+                        row = _advance_for_context(ctx, source_iterator)
+                    except StopIteration:
+                        return
+                    yield row
 
         return _source_iter()
 
@@ -647,10 +651,11 @@ class SourceIterationDriver:
                         ctx=ctx,
                         input_data={**source_load_input_data(active_source), "snapshot_for_resume": True},
                     ) as snapshot_operation,
+                    managed_source_rows(self.load_source_with_events(run_id, ctx, active_source=active_source)) as snapshot_stream,
                 ):
                     content = encode_source_snapshot(
                         capture_source_snapshot_rows(
-                            self.load_source_with_events(run_id, ctx, active_source=active_source),
+                            snapshot_stream,
                             ctx,
                             check_advance=check_snapshot_advance,
                         ),
@@ -728,6 +733,7 @@ class SourceIterationDriver:
         with (
             self._span_factory.source_span(active_source.name, run_id=run_id),
             source_operation as source_op_handle,
+            ExitStack() as source_resources,
         ):
             # Generator-based sources execute on next() — restore operation_id
             # before each iteration so external calls are attributed to source_load
@@ -753,6 +759,7 @@ class SourceIterationDriver:
                 source_iterator = self.load_source_with_events(run_id, ctx, active_source=active_source)
             else:
                 source_iterator = self.load_source_with_events(run_id, ctx, active_source=active_source, source_rows=source_rows)
+            source_resources.enter_context(managed_source_rows(source_iterator))
             use_idle_polling = self._requires_idle_aggregation_polling(
                 config,
                 row_union_executor=row_union_executor,
