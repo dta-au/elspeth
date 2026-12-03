@@ -88,14 +88,19 @@ class IdleTimeoutPump:
         if self._worker is not None:
             raise OrchestrationInvariantError("IdleTimeoutPump.start() called more than once.")
         self._worker = threading.Thread(target=self._run, name="idle-timeout-pump", daemon=True)
-        self._worker.start()
+        try:
+            self._worker.start()
+        except BaseException:
+            # Thread.start can be interrupted after launching the worker.
+            self.stop()
+            raise
 
     def stop(self) -> None:
         """Stop and join the worker. Idempotent; safe on a never-started pump."""
         with self._cond:
             self._stopped = True
             self._cond.notify_all()
-        if self._worker is not None and self._worker.ident is not None:
+        if self._worker is not None and self._worker.is_alive():
             self._worker.join()
 
     def fetch(self, fn: Callable[[], _T]) -> _T:

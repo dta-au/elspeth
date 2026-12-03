@@ -4630,9 +4630,16 @@ def join(
 
         # Admission: Orchestrator.join_run does the filesystem preflight and the
         # atomic BEGIN IMMEDIATE admission transaction (§B.1 steps 0-2).
+        from elspeth.core.landscape.factory import RecorderFactory
         from elspeth.engine import Orchestrator
 
         orchestrator = Orchestrator(db)
+        factory: RecorderFactory | None = None
+        ctx: PluginContext | None = None
+        follower_run_entered = False
+        started_follower_transforms: list[RowPlugin] = []
+        started_follower_sinks: dict[str, SinkProtocol] = {}
+        cleanup_pending_exc: BaseException | None = None
 
         try:
             member_token = orchestrator.join_run(run_id, settings_config, config=pipeline_config, graph=execution_graph)
@@ -4670,106 +4677,97 @@ def join(
         # The registered identity IS the membership token's worker_id (§A.1);
         # derive the per-worker hex suffix from it (format: worker:{run_id}:{HEX}).
         worker_id = member_token.worker_id
-        worker_hex = worker_id.split(":")[-1]
-
-        # Emit admission line.
-        if output_format == "json":
-            import json as json_mod
-
-            typer.echo(
-                json_mod.dumps(
-                    {
-                        "event": "joined",
-                        "run_id": run_id,
-                        "worker_id": worker_id,
-                    }
-                )
-            )
-        else:
-            typer.echo(f"Joined run {run_id} as follower {worker_id}")
-            typer.echo("Draining available work…")
-
-        # Get payload store.
-        from elspeth.core.payload_store import FilesystemPayloadStore
-
-        if settings_config.payload_store.backend != "filesystem":
-            typer.echo(
-                f"Error: Unsupported payload store backend '{settings_config.payload_store.backend}'. "
-                f"Only 'filesystem' is currently supported.",
-                err=True,
-            )
-            raise typer.Exit(1)
-
-        payload_path = settings_config.payload_store.base_path
-        if not payload_path.exists():
-            typer.echo(f"Error: Payload directory not found: {payload_path}", err=True)
-            raise typer.Exit(1)
-
-        payload_store = FilesystemPayloadStore(payload_path)
-
-        # Open a per-worker journal-enabled DB handle when JSONL journaling is
-        # configured.  We open a *second* handle (with the per-worker suffix) so
-        # the follower writes to its own distinct file alongside the leader.
-        if settings_config.landscape.dump_to_jsonl:
-            follower_db = LandscapeDB.from_url(
-                db_url,
-                passphrase=passphrase,
-                create_tables=False,
-                dump_to_jsonl=True,
-                dump_to_jsonl_path=settings_config.landscape.dump_to_jsonl_path,
-                dump_to_jsonl_fail_on_error=settings_config.landscape.dump_to_jsonl_fail_on_error,
-                dump_to_jsonl_include_payloads=settings_config.landscape.dump_to_jsonl_include_payloads,
-                dump_to_jsonl_payload_base_path=(
-                    str(settings_config.payload_store.base_path)
-                    if settings_config.landscape.dump_to_jsonl_payload_base_path is None
-                    else settings_config.landscape.dump_to_jsonl_payload_base_path
-                ),
-                dump_to_jsonl_worker_suffix=worker_hex,
-            )
-
-        active_db = follower_db if follower_db is not None else db
-
-        # Build and run the follower processor.
-        from elspeth.contracts.config import RuntimeRetryConfig
-        from elspeth.contracts.plugin_context import PluginContext
-        from elspeth.core.landscape.factory import RecorderFactory
-        from elspeth.engine.orchestrator.follower import build_follower_processor
-
-        factory = RecorderFactory(active_db, payload_store=payload_store)
-
-        follower_proc = build_follower_processor(
-            factory=factory,
-            member_token=member_token,
-            graph=execution_graph,
-            config=pipeline_config,
-            payload_store=payload_store,
-            concurrency_config=follower_concurrency_config,
-            telemetry=follower_telemetry_manager,
-            retry_config=RuntimeRetryConfig.from_settings(settings_config.retry),
-        )
-
-        ctx = PluginContext(
-            run_id=run_id,
-            config=resolve_config(settings_config),
-            landscape=factory.plugin_audit_writer(),
-            payload_store=payload_store,
-            rate_limit_registry=follower_rate_limit_registry,
-            concurrency_config=follower_concurrency_config,
-            shutdown_event=follower_shutdown_event,
-            telemetry_emit=emit_follower_telemetry,
-            member_token=member_token,
-        )
-
-        # Call on_start for all transforms and sinks — mirrors the leader's
-        # _build_run_context lifecycle.  Without this, plugins raise
-        # PluginContractViolation("Transform 'X' was called before on_start()")
-        # on the first process() call.
-        follower_run_entered = False
-        final_run_status: RunStatus | None = None
-        started_follower_transforms: list[RowPlugin] = []
-        started_follower_sinks: dict[str, SinkProtocol] = {}
-        cleanup_pending_exc: BaseException | None = None
         try:
+            worker_hex = worker_id.split(":")[-1]
+
+            # Emit admission line.
+            if output_format == "json":
+                import json as json_mod
+
+                typer.echo(
+                    json_mod.dumps(
+                        {
+                            "event": "joined",
+                            "run_id": run_id,
+                            "worker_id": worker_id,
+                        }
+                    )
+                )
+            else:
+                typer.echo(f"Joined run {run_id} as follower {worker_id}")
+                typer.echo("Draining available work…")
+
+            # Get payload store.
+            from elspeth.core.payload_store import FilesystemPayloadStore
+
+            if settings_config.payload_store.backend != "filesystem":
+                typer.echo(
+                    f"Error: Unsupported payload store backend '{settings_config.payload_store.backend}'. "
+                    f"Only 'filesystem' is currently supported.",
+                    err=True,
+                )
+                raise typer.Exit(1)
+
+            payload_path = settings_config.payload_store.base_path
+            if not payload_path.exists():
+                typer.echo(f"Error: Payload directory not found: {payload_path}", err=True)
+                raise typer.Exit(1)
+
+            payload_store = FilesystemPayloadStore(payload_path)
+
+            # Open a per-worker journal-enabled DB handle when JSONL journaling is
+            # configured.  We open a *second* handle (with the per-worker suffix) so
+            # the follower writes to its own distinct file alongside the leader.
+            if settings_config.landscape.dump_to_jsonl:
+                follower_db = LandscapeDB.from_url(
+                    db_url,
+                    passphrase=passphrase,
+                    create_tables=False,
+                    dump_to_jsonl=True,
+                    dump_to_jsonl_path=settings_config.landscape.dump_to_jsonl_path,
+                    dump_to_jsonl_fail_on_error=settings_config.landscape.dump_to_jsonl_fail_on_error,
+                    dump_to_jsonl_include_payloads=settings_config.landscape.dump_to_jsonl_include_payloads,
+                    dump_to_jsonl_payload_base_path=(
+                        str(settings_config.payload_store.base_path)
+                        if settings_config.landscape.dump_to_jsonl_payload_base_path is None
+                        else settings_config.landscape.dump_to_jsonl_payload_base_path
+                    ),
+                    dump_to_jsonl_worker_suffix=worker_hex,
+                )
+
+            active_db = follower_db if follower_db is not None else db
+
+            # Build and run the follower processor.
+            from elspeth.contracts.config import RuntimeRetryConfig
+            from elspeth.contracts.plugin_context import PluginContext
+            from elspeth.engine.orchestrator.follower import build_follower_processor
+
+            factory = RecorderFactory(active_db, payload_store=payload_store)
+
+            follower_proc = build_follower_processor(
+                factory=factory,
+                member_token=member_token,
+                graph=execution_graph,
+                config=pipeline_config,
+                payload_store=payload_store,
+                concurrency_config=follower_concurrency_config,
+                telemetry=follower_telemetry_manager,
+                retry_config=RuntimeRetryConfig.from_settings(settings_config.retry),
+            )
+
+            ctx = PluginContext(
+                run_id=run_id,
+                config=resolve_config(settings_config),
+                landscape=factory.plugin_audit_writer(),
+                payload_store=payload_store,
+                rate_limit_registry=follower_rate_limit_registry,
+                concurrency_config=follower_concurrency_config,
+                shutdown_event=follower_shutdown_event,
+                telemetry_emit=emit_follower_telemetry,
+                member_token=member_token,
+            )
+
+            # Start only transforms and sinks. The follower never opens sources.
             _start_follower_plugin_lifecycle(
                 transforms=follower_transforms,
                 sinks=execution_sinks,
@@ -4782,7 +4780,7 @@ def join(
             )
 
             follower_run_entered = True
-            final_run_status = follower_proc.run(ctx)
+            final_run_status: RunStatus | None = follower_proc.run(ctx)
         except RunWorkerEvictedError as e:
             try:
                 _emit_worker_evicted_event(e, output_format)
@@ -4850,6 +4848,9 @@ def join(
                 from elspeth.engine._best_effort import best_effort
 
                 with best_effort("Follower depart after startup failure", run_id=run_id, worker_id=worker_id):
+                    if factory is None:
+                        # Early setup can fail before the payload store or journal opens.
+                        factory = RecorderFactory(follower_db if follower_db is not None else db, payload_store=None)
                     factory.run_coordination.depart_worker(member_token=member_token)
 
             # Mirror the leader's teardown via the canonical cleanup_plugins:
@@ -4867,14 +4868,15 @@ def join(
             # (mirrors the resume path's include_source=False).
             from elspeth.engine.orchestrator.cleanup import cleanup_plugins as _cleanup_plugins
 
-            _cleanup_plugins(
-                pipeline_config,
-                ctx,
-                include_source=False,
-                pending_exc=cleanup_pending_exc,
-                started_transforms=started_follower_transforms,
-                started_sinks=started_follower_sinks,
-            )
+            if ctx is not None:
+                _cleanup_plugins(
+                    pipeline_config,
+                    ctx,
+                    include_source=False,
+                    pending_exc=cleanup_pending_exc,
+                    started_transforms=started_follower_transforms,
+                    started_sinks=started_follower_sinks,
+                )
 
         # Clean departure: the follower left a run it read as terminal. Exit 0
         # reports the departure, not the run's outcome, so name the status read.

@@ -311,9 +311,12 @@ def prepare_audited_sources(
         node = nodes[record.source_node_id]
         if node.plugin_name != source.name:
             raise AuditIntegrityError(f"Source replay run {replay_from}: source {name!r} plugin identity differs")
-        audited_config = canonical_json_loads(node.config_json)
-        if type(audited_config) is not dict or stable_hash(audited_config) != node.config_hash:
-            raise AuditIntegrityError(f"Source replay run {replay_from}: source {name!r} audited config is corrupt")
+        try:
+            audited_config = canonical_json_loads(node.config_json)
+            if type(audited_config) is not dict or stable_hash(audited_config) != node.config_hash:
+                raise AuditIntegrityError(f"Source replay run {replay_from}: source {name!r} audited config is corrupt")
+        except (TypeError, ValueError):
+            raise AuditIntegrityError(f"Source replay run {replay_from}: source {name!r} audited config is corrupt") from None
         if "source_name" not in audited_config:
             raise AuditIntegrityError(f"Source replay run {replay_from}: source {name!r} audited name is missing")
         audited_name = audited_config.pop("source_name")
@@ -441,11 +444,11 @@ def prepare_audited_sources(
                     raise AuditIntegrityError(f"Source replay row {row.row_id}: source contract missing")
                 try:
                     contract_data = checkpoint_loads(row.source_contract_json)
-                except (UnicodeDecodeError, ValueError) as exc:
-                    raise AuditIntegrityError(f"Source replay row {row.row_id}: malformed source contract") from exc
-                if type(contract_data) is not dict:
-                    raise AuditIntegrityError(f"Source replay row {row.row_id}: malformed source contract")
-                contract = SchemaContract.from_checkpoint(contract_data)
+                    if type(contract_data) is not dict:
+                        raise AuditIntegrityError(f"Source replay row {row.row_id}: malformed source contract")
+                    contract = SchemaContract.from_checkpoint(contract_data)
+                except (TypeError, ValueError):
+                    raise AuditIntegrityError(f"Source replay row {row.row_id}: malformed source contract") from None
                 try:
                     restored = schema_by_source[row_source_name].model_validate(data)
                 except ValidationError:

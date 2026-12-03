@@ -284,7 +284,28 @@ class TestLifecycleInvariants:
         pump = IdleTimeoutPump(flush=lambda: None, poll_interval=_FAST)
         with pytest.raises(RuntimeError, match="thread unavailable"):
             pump.start()
+        with pytest.raises(OrchestrationInvariantError):
+            pump.fetch(lambda: pytest.fail("a failed pump must not fetch"))
         pump.stop()
+
+    def test_interrupted_start_releases_worker(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        workers = []
+        start = threading.Thread.start
+
+        def interrupt_after_launch(worker: threading.Thread) -> None:
+            start(worker)
+            workers.append(worker)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(threading.Thread, "start", interrupt_after_launch)
+        pump = IdleTimeoutPump(flush=lambda: None, poll_interval=_FAST)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                pump.start()
+            assert len(workers) == 1
+            assert not workers[0].is_alive()
+        finally:
+            pump.stop()
 
     def test_stop_is_idempotent_and_joins_worker(self) -> None:
         pump = IdleTimeoutPump(flush=lambda: None, poll_interval=_FAST)

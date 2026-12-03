@@ -1213,7 +1213,10 @@ class CollectorExecutor:
                 with plugin_context_scope(
                     ctx,
                     state_id=guard.state_id,
+                    operation_id=None,
                     node_id=node_id,
+                    token=None,
+                    contract=None,
                     batch_token_ids=tuple(member.token_id for member in members),
                     aggregation_batch=None,
                 ):

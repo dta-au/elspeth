@@ -293,8 +293,8 @@ class SourceIterationDriver:
                 agg_transform_lookup=agg_transform_lookup,
                 coalesce_node_map=coalesce_node_map,
             )
-            one_shot.start()
             try:
+                one_shot.start()
                 source_row = one_shot.fetch(lambda: advance_source(permit, source_iterator))
             finally:
                 one_shot.stop()
@@ -387,14 +387,9 @@ class SourceIterationDriver:
         coalesce_executor = loop_ctx.coalesce_executor
         coalesce_node_map = loop_ctx.coalesce_node_map
 
-        # CRITICAL: Restore source-scoped identity before post-loop flushes.
-        # On normal loop exit, the restore at end-of-iteration ensures
-        # node_id == source_id and operation_id == source_operation_id.
-        # On shutdown break, that restore is SKIPPED — both fields still
-        # hold transform-scoped values. Aggregation and coalesce flushes
-        # can trigger transforms that make external calls — those must be
-        # attributed to source_load, not orphaned or misattributed.
-        # Idempotent on normal exit; essential on shutdown-break path.
+        # A shutdown break can skip the end-of-iteration restore. Attribute
+        # deferred source metadata to the source. Transforms invoked by an
+        # EOF flush record their own calls under their node states.
         self.restore_source_iteration_context(
             ctx,
             source_id=source_id,
@@ -759,23 +754,25 @@ class SourceIterationDriver:
             else:
                 source_iterator = self.load_source_with_events(run_id, ctx, active_source=active_source, source_rows=source_rows)
             source_resources.enter_context(managed_source_rows(source_iterator))
+            # Plugin iterator teardown can record source calls even when row
+            # processing raises halfway through an iteration.
+            source_resources.callback(
+                self.restore_source_iteration_context, ctx, source_id=source_id, source_operation_id=source_operation_id
+            )
             use_idle_polling = self._requires_idle_aggregation_polling(
                 config,
                 row_union_executor=row_union_executor,
             )
             idle_pump: IdleTimeoutPump | None = None
-            if use_idle_polling:
-                # ONE persistent idle-flush worker for the whole run; the two
-                # fetch call sites below hand it each per-row next() and its
-                # stop() is guaranteed on every exit path by the finally
-                # bracketing the loop (elspeth-735df9576d).
-                idle_pump = self._build_idle_timeout_pump(
-                    loop_ctx,
-                    agg_transform_lookup=agg_transform_lookup,
-                    coalesce_node_map=coalesce_node_map,
-                )
-                idle_pump.start()
             try:
+                if use_idle_polling:
+                    # One worker serves every fetch, including the prefetch.
+                    idle_pump = self._build_idle_timeout_pump(
+                        loop_ctx,
+                        agg_transform_lookup=agg_transform_lookup,
+                        coalesce_node_map=coalesce_node_map,
+                    )
+                    idle_pump.start()
                 source_exhausted = False
                 interrupted_by_shutdown = False
                 pending_source_item: SourceRow | None = None

@@ -479,6 +479,11 @@ def test_class_capability_requires_nominal_input_kind(kind: str) -> None:
         validate_sink_effect_type_capability(EffectCapableSink, "write", cast(SinkEffectInputKind, kind))
 
 
+@pytest.mark.parametrize("kind", list(SinkEffectInputKind))
+def test_class_capability_accepts_declared_input_kinds(kind: SinkEffectInputKind) -> None:
+    validate_sink_effect_type_capability(EffectCapableSink, "write", kind)
+
+
 def test_audit_export_type_capability_rejects_non_frozenset_declaration() -> None:
     sink_type = type(
         "SetDeclaredAuditExportSink",

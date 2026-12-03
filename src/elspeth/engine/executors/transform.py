@@ -934,6 +934,7 @@ class TransformExecutor:
             with plugin_context_scope(
                 ctx,
                 state_id=guard.state_id,
+                operation_id=None,
                 node_id=node_id,
                 contract=token.row_data.contract,
                 token=token,

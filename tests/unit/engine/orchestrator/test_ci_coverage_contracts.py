@@ -68,9 +68,9 @@ def test_call_session_rejects_live_mode_and_foreign_fencing_token_before_archive
 @pytest.mark.parametrize(
     ("error_json", "call_type", "reason"),
     [
-        (None, CallType.HTTP, "structured error evidence"),
-        ("{", CallType.HTTP, "structured error evidence"),
-        ("[]", CallType.HTTP, "structured error evidence"),
+        (None, CallType.HTTP, "no reconstructable error evidence"),
+        ("{", CallType.HTTP, "error evidence is malformed"),
+        ("[]", CallType.HTTP, "error evidence is malformed"),
         ('{"message":"provider failed"}', CallType.LLM, "owned error category"),
         ('{"category":"invented"}', CallType.LLM, "owned error category"),
     ],
@@ -316,13 +316,44 @@ def test_managed_identity_preflight_refuses_retention_loss(operation: bool) -> N
             session.preflight_verify_http_managed_identity(request_data=request, **_PARENT)
 
 
-def test_managed_identity_requires_nonempty_url_even_when_archive_matches() -> None:
-    factory, _, request = _http_factory()
+@pytest.mark.parametrize("url", ["", " \t\n", None, 19])
+@pytest.mark.parametrize("operation", [False, True])
+def test_managed_identity_requires_nonblank_url_before_candidate_lookup(operation: bool, url: object) -> None:
+    factory, _, request = _http_factory(operation=operation)
     session = _session(factory)
-    request["url"] = ""
+    request["url"] = url
     factory.execution.get_call_request_data.return_value = CallDataResult(state=CallDataState.AVAILABLE, data=request)
     with pytest.raises(AuditIntegrityError, match="requires a URL"):
+        if operation:
+            session.preflight_verify_operation_http_managed_identity(request_data=request, current_operation_id="current-operation")
+        else:
+            session.preflight_verify_http_managed_identity(request_data=request, **_PARENT)
+    factory.execution.list_source_calls_for_current_parent.assert_not_called()
+
+
+@pytest.mark.parametrize("operation", [False, True])
+def test_verify_requires_managed_identity_preflight_to_settle_even_after_exact_verdict(operation: bool) -> None:
+    factory, call, request = _http_factory(operation=operation)
+    session = _session(factory)
+    if operation:
+        session.preflight_verify_operation_http_managed_identity(request_data=request, current_operation_id="current-operation")
+    else:
         session.preflight_verify_http_managed_identity(request_data=request, **_PARENT)
+    parent = {"current_state_id": None, "current_operation_id": "current-operation"} if operation else _PARENT
+    assert session.admit_verify_call(call_type=CallType.HTTP, request_data=request, current_call_index=0, **parent) == call.call_id
+    decision = session.verify_call(
+        call_type=CallType.HTTP,
+        request_data=request,
+        current_call_index=0,
+        current_call_id="current-call",
+        live_status=CallStatus.SUCCESS,
+        live_response_data={"status_code": 200, "transport": {"body_b64": ""}},
+        live_error_data=None,
+        **parent,
+    )
+    assert decision.is_match is True
+    with pytest.raises(AuditIntegrityError, match=r"0 unconsumed source calls.*1 unsettled managed-identity preflights"):
+        session.assert_complete()
 
 
 def test_operation_managed_identity_refuses_dns_pins_and_missing_url_before_tokens() -> None:

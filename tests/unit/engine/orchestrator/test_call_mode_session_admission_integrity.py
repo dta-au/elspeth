@@ -122,7 +122,7 @@ def test_error_archive_requires_retained_response_or_genuine_absence(state: Call
 def test_preflight_requires_structured_error_envelope(error_json: str | None) -> None:
     factory, call = _archive(status=CallStatus.ERROR, error_json=error_json)
     factory.execution.get_call_response_data.return_value = CallDataResult(state=CallDataState.NEVER_STORED, data=None)
-    with pytest.raises(AuditIntegrityError, match="structured error evidence"):
+    with pytest.raises(AuditIntegrityError, match="error evidence"):
         _session(factory)
     factory.execution.find_call_for_current_parent.assert_not_called()
     factory.execution.record_verification_decision.assert_not_called()
@@ -140,6 +140,15 @@ def test_llm_preflight_requires_owned_error_category(error: dict) -> None:
     factory.execution.find_call_for_current_parent.assert_not_called()
     factory.execution.record_verification_decision.assert_not_called()
     assert factory.query.get_all_calls_for_run.return_value == [call]
+
+
+@pytest.mark.parametrize("error", [None, {"context": "retained"}])
+def test_verify_preserves_optional_structured_evidence_on_success(error: dict | None) -> None:
+    factory, call = _archive(error_json=None if error is None else canonical_json(error))
+    session = _session(factory, RunMode.VERIFY)
+    assert _admit(session) == call.call_id
+    assert _verify(session, error=error).is_match is True
+    session.assert_complete()
 
 
 @pytest.mark.parametrize("call_type", [CallType.HTTP, CallType.LLM])

@@ -15,6 +15,7 @@ import ast
 import hashlib
 import hmac
 import json
+import sys
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
@@ -322,6 +323,18 @@ def test_export_closes_the_owned_sink_on_early_failure(stage: str) -> None:
             with patch("elspeth.engine.orchestrator.audit_export_effects.prepare_audit_export_snapshot", side_effect=failure):
                 export_landscape(object(), "run-1", settings, factory)
     assert caught.value is failure
+    sink.close.assert_called_once()
+
+
+def test_export_closes_prepared_sink_if_import_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = _make_settings()
+    sink, factory = _make_sink_and_factory()
+    binding, admission = prepare_audit_export_binding(settings, factory)
+    monkeypatch.setitem(sys.modules, "elspeth.engine.orchestrator.audit_export_effects", None)
+
+    with pytest.raises(ModuleNotFoundError, match="audit_export_effects"):
+        export_landscape(object(), "run-1", settings, factory, prepared_binding=binding, sink_effect_admission=admission)
+
     sink.close.assert_called_once()
 
 

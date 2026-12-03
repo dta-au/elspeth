@@ -17,6 +17,7 @@ from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import RunMode, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
 from elspeth.contracts.plugin_context import PluginContext
+from elspeth.contracts.schema_contract import FieldContract
 from elspeth.core.canonical import stable_hash
 from elspeth.core.checkpoint.serialization import checkpoint_dumps
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
@@ -32,6 +33,8 @@ from tests.unit.engine.orchestrator.test_source_replay import _failed_source_sta
         ("incomplete", "was not exhausted"),
         ("missing-node", "node is missing"),
         ("plugin", "plugin identity differs"),
+        ("config-json", "audited config is corrupt"),
+        ("config-number", "audited config is corrupt"),
         ("config-shape", "audited config is corrupt"),
         ("config-hash", "audited config is corrupt"),
         ("missing-name", "audited name is missing"),
@@ -46,6 +49,8 @@ from tests.unit.engine.orchestrator.test_source_replay import _failed_source_sta
         ("missing-contract", "source contract missing"),
         ("contract-json", "malformed source contract"),
         ("contract-shape", "malformed source contract"),
+        ("contract-fields", "malformed source contract"),
+        ("duplicate-contract-fields", "malformed source contract"),
         ("restored-hash", "restored payload hash mismatch"),
     ],
 )
@@ -64,6 +69,10 @@ def test_admission_refuses_corrupt_source_identity_and_rows(corruption: str, rea
         factory.data_flow.get_nodes.return_value = []
     elif corruption == "plugin":
         node.plugin_name = "other"
+    elif corruption == "config-json":
+        node.config_json = "{"
+    elif corruption == "config-number":
+        node.config_json = '{"threshold":1e999}'
     elif corruption == "config-shape":
         node.config_json = "[]"
     elif corruption == "config-hash":
@@ -95,6 +104,14 @@ def test_admission_refuses_corrupt_source_identity_and_rows(corruption: str, rea
         row.source_contract_json = "{"
     elif corruption == "contract-shape":
         row.source_contract_json = checkpoint_dumps([])
+    elif corruption == "contract-fields":
+        row.source_contract_json = checkpoint_dumps({"fields": 1})
+    elif corruption == "duplicate-contract-fields":
+        _, original = factory.data_flow.get_node_contracts.return_value
+        field = FieldContract.inferred("value", "value", 7)
+        checkpoint = replace(original, fields=(field,)).to_checkpoint_format()
+        checkpoint["fields"] *= 2
+        row.source_contract_json = checkpoint_dumps(checkpoint)
     else:
         assert corruption == "restored-hash"
         row.source_data_hash = "f" * 64

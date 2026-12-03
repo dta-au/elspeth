@@ -1620,7 +1620,8 @@ class TestTransformExecutor:
 
         assert captured_contract is contract
 
-    def test_restores_ctx_execution_metadata_after_success(self) -> None:
+    @pytest.mark.parametrize(("outer_state", "outer_operation"), [("previous_state", None), (None, "source_load")])
+    def test_restores_ctx_execution_metadata_after_success(self, outer_state: str | None, outer_operation: str | None) -> None:
         """Per-token execution metadata must not leak after a successful transform."""
         factory = _make_factory()
         executor = TransformExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), data_flow=factory.data_flow)
@@ -1632,6 +1633,7 @@ class TestTransformExecutor:
 
         def capture_ctx(row_data: Any, call_ctx: Any) -> TransformResult:
             seen["state_id"] = call_ctx.state_id
+            seen["operation_id"] = call_ctx.operation_id
             seen["node_id"] = call_ctx.node_id
             seen["contract"] = call_ctx.contract
             seen["token"] = call_ctx.token
@@ -1643,7 +1645,8 @@ class TestTransformExecutor:
         transform = _make_transform()
         transform.process = capture_ctx
         ctx = make_context()
-        ctx.state_id = "previous_state"
+        ctx.state_id = outer_state
+        ctx.operation_id = outer_operation
         ctx.node_id = "previous_node"
         ctx.contract = previous_contract
         ctx.token = previous_token
@@ -1651,10 +1654,12 @@ class TestTransformExecutor:
         executor.execute_transform(transform, token, ctx, attempt=0)
 
         assert seen["state_id"] == "state_001"
+        assert seen["operation_id"] is None
         assert seen["node_id"] == "node_1"
         assert seen["contract"] is input_contract
         assert seen["token"] is token
-        assert ctx.state_id == "previous_state"
+        assert ctx.state_id == outer_state
+        assert ctx.operation_id == outer_operation
         assert ctx.node_id == "previous_node"
         assert ctx.contract is previous_contract
         assert ctx.token is previous_token

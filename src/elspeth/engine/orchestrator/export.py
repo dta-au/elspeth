@@ -178,11 +178,11 @@ def export_landscape(
         ValueError: If signing requested but ELSPETH_SIGNING_KEY not set,
                    or if sink_factory raises for the configured sink name
     """
-    from elspeth.contracts.audit_export import AuditExportContentStoreResolver
-    from elspeth.core.landscape.factory import RecorderFactory
-    from elspeth.engine.orchestrator.audit_export_effects import execute_audit_export_effect, prepare_audit_export_snapshot
-
     try:
+        from elspeth.contracts.audit_export import AuditExportContentStoreResolver
+        from elspeth.core.landscape.factory import RecorderFactory
+        from elspeth.engine.orchestrator.audit_export_effects import execute_audit_export_effect, prepare_audit_export_snapshot
+
         export_config = settings.landscape.export
         if not export_config.enabled:
             raise ValueError("audit export is not enabled in settings")

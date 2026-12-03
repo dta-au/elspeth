@@ -97,7 +97,8 @@ import time
 from datetime import datetime
 from typing import TYPE_CHECKING, Protocol
 
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DisconnectionError, InterfaceError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from elspeth.contracts.coordination import (
     DEFAULT_RUN_HEARTBEAT_SECONDS,
@@ -526,11 +527,9 @@ class FollowerProcessor:
         ``depart_worker`` is atomic (one membership-fenced transaction: fence,
         departure CAS, event insert) and reifies the benign "finalize already
         departed this row" race as a normal return (the fence's refusal is the
-        verb's declared no-op), so the only residual failure it is entitled to
-        contain is an ``OperationalError`` (including lock contention and
-        connection loss; the class does not prove transience). It is recorded at
-        WARNING and contained: coordination-event writes are loss-tolerant, and
-        a worker whose depart did not persist is reclaimed by lease expiry.
+        verb's declared no-op). Operational, driver connection, and pool
+        failures are recorded at WARNING. Lease expiry reclaims a worker
+        whose departure could not persist.
         Anything else — an ``IntegrityError`` (the CAS and audit-event insert
         share one transaction, so a constraint failure there is corruption
         evidence, not an established race), Tier-1 audit-integrity errors,
@@ -538,7 +537,7 @@ class FollowerProcessor:
         """
         try:
             self._run_coordination.depart_worker(member_token=self._token)
-        except OperationalError:
+        except (OperationalError, InterfaceError, DisconnectionError, PoolTimeoutError):
             logger.warning(
                 "follower %r: depart_worker hit an operational DB failure; lease expiry will reclaim the seat",
                 self._token.worker_id,

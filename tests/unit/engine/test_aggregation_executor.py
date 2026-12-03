@@ -980,6 +980,10 @@ class TestAggregationExecutor:
 
             def process(self, rows: list[PipelineRow], ctx: PluginContext) -> TransformResult:
                 # ctx.aggregation_batch must be set by AggregationExecutor before process()
+                assert ctx.state_id is not None
+                assert ctx.operation_id is None
+                assert ctx.token is None
+                assert ctx.contract is None
                 if ctx.aggregation_batch is None:
                     raise AssertionError("ctx.aggregation_batch was None during transform.process()")
                 captured.append(ctx.aggregation_batch)
@@ -992,6 +996,11 @@ class TestAggregationExecutor:
         contract = _make_contract()
 
         ctx = make_context()
+        outer_token = _make_token(contract=contract)
+        ctx.state_id = None
+        ctx.operation_id = "source_load"
+        ctx.token = outer_token
+        ctx.contract = contract
 
         # === First flush: 3 rows ===
         for i, label in enumerate(("a", "b", "c"), start=1):
@@ -1002,6 +1011,10 @@ class TestAggregationExecutor:
 
         # ctx must be cleared after success
         assert ctx.aggregation_batch is None
+        assert ctx.state_id is None
+        assert ctx.operation_id == "source_load"
+        assert ctx.token is outer_token
+        assert ctx.contract is contract
 
         assert len(captured) == 1
         first = captured[0]

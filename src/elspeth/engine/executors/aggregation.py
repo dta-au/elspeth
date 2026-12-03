@@ -823,7 +823,10 @@ class AggregationExecutor:
             plugin_context_scope(
                 ctx,
                 state_id=guard.state_id,
+                operation_id=None,
                 node_id=node_id,
+                token=None,
+                contract=None,
                 batch_token_ids=batch_token_ids,
                 aggregation_batch=window.batch_context(batch_id=batch_id, trigger_type=trigger_type),
             ),

@@ -233,6 +233,7 @@ def build_row_processor(
     coalesce_node_map: dict[CoalesceName, NodeID] = graph.get_coalesce_id_map()
     branch_to_row_union: dict[BranchName, RowUnionName] = graph.get_branch_to_row_union_map()
     row_union_node_map: dict[RowUnionName, NodeID] = graph.get_row_union_id_map()
+    collector_node_map: dict[CollectorName, NodeID] = graph.get_collector_id_map()
     if coalesce_id_map != coalesce_node_map:
         raise OrchestrationInvariantError("Registered coalesce node IDs differ from the execution graph")
     if mode is not ProcessorMode.FOLLOWER and settings is not None:
@@ -245,6 +246,11 @@ def build_row_processor(
         if configured_unions != row_union_node_map.keys():
             raise OrchestrationInvariantError(
                 f"Row-union names differ between settings {sorted(configured_unions)} and graph {sorted(row_union_node_map)}"
+            )
+        configured_collectors = {CollectorName(entry.name) for entry in settings.collectors}
+        if configured_collectors != collector_node_map.keys():
+            raise OrchestrationInvariantError(
+                f"Collector names differ between settings {sorted(configured_collectors)} and graph {sorted(collector_node_map)}"
             )
     # THE settle-member walk's frame resolver (spec §6.1) — stored by
     # reference on the graph (graph.py:877's docstring), never copied, so
@@ -351,11 +357,10 @@ def build_row_processor(
     # ElspethSettings — never a PipelineConfig field (META-29). The transform
     # instance rides the graph's own accessor beside the id map.
     collector_executor: CollectorExecutor | None = None
-    collector_node_map: dict[CollectorName, NodeID] = graph.get_collector_id_map()
     if collector_node_map and mode is not ProcessorMode.FOLLOWER:
         from elspeth.engine.executors.collector import CollectorExecutor
 
-        if settings is None or not settings.collectors:
+        if settings is None:
             raise OrchestrationInvariantError(
                 "Graph contains collector nodes but settings.collectors is missing. "
                 "Collector settings are required when a scope's members close through a collector barrier."
@@ -379,11 +384,6 @@ def build_row_processor(
         )
         for collector_settings_entry in settings.collectors:
             collector_name = CollectorName(collector_settings_entry.name)
-            if collector_name not in collector_node_map:
-                raise OrchestrationInvariantError(
-                    f"settings.collectors names {collector_settings_entry.name!r} but the graph has no such collector node "
-                    f"(graph collectors: {sorted(str(name) for name in collector_node_map)})."
-                )
             if collector_settings_entry.name not in scopes_by_closer:
                 raise OrchestrationInvariantError(
                     f"Collector {collector_settings_entry.name!r} has no scopes: entry naming it as closer; "
@@ -403,18 +403,6 @@ def build_row_processor(
                 # same narrowing _process_batch_aggregation_node applies to an
                 # aggregation transform after its own is_batch_aware check.
                 cast(BatchTransformProtocol, collector_transform_map[collector_name]),
-            )
-        # The row_union precedent stops at "settings present". The per-entry
-        # raise above already guarantees registered ⊆ graph; this equality
-        # covers the OTHER direction — a settings list naming only SOME of
-        # the graph's collectors would register that subset and silently
-        # strand every group bound to the rest. Both guards are load-bearing.
-        registered = {CollectorName(name) for name in collector_executor.get_registered_names()}
-        if registered != set(collector_node_map):
-            raise OrchestrationInvariantError(
-                f"settings.collectors registered {sorted(str(name) for name in registered)} but the graph's collector "
-                f"nodes are {sorted(str(name) for name in collector_node_map)}; every graph collector needs exactly "
-                "one settings entry."
             )
 
     # Derive coalesce on_success from graph's terminal sink map (graph-authoritative),

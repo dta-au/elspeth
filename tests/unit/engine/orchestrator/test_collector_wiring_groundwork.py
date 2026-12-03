@@ -332,7 +332,7 @@ class TestFactoryWiring:
         # The cursor map still exists on a follower — arrival routing keys on it.
         assert processor._collector_node_ids == graph.get_collector_id_map()
 
-    def test_pipeline_without_collectors_leaves_the_executor_none(self) -> None:
+    def test_collector_free_graph_accepts_only_collector_free_settings(self) -> None:
         plain_yaml = _ONE_COLLECTOR_YAML.split("collectors:")[0] + "sinks:" + _ONE_COLLECTOR_YAML.split("sinks:")[1]
         plain_yaml = plain_yaml.replace("on_success: pages", "on_success: out")
         settings, _bundle, graph, config = _build(plain_yaml)
@@ -340,16 +340,22 @@ class TestFactoryWiring:
         assert processor.collector_executor is None
         assert processor._collector_node_ids == {}
 
+        configured = load_settings_from_yaml_string(_ONE_COLLECTOR_YAML)
+        with pytest.raises(OrchestrationInvariantError, match=r"Collector names differ between settings.*page_stitcher.*and graph \[\]"):
+            _build_processor(graph, config, configured, mode=ProcessorMode.LEADER)
+
     def test_missing_collector_settings_fails_closed(self) -> None:
         settings, _bundle, graph, config = _build(_ONE_COLLECTOR_YAML)
-        stripped = settings.model_copy(update={"collectors": [], "scopes": []})
         with pytest.raises(OrchestrationInvariantError, match=r"settings\.collectors is missing"):
+            _build_processor(graph, config, None, mode=ProcessorMode.LEADER)
+        stripped = settings.model_copy(update={"collectors": [], "scopes": []})
+        with pytest.raises(OrchestrationInvariantError, match=r"Collector names differ between settings \[\] and graph.*page_stitcher"):
             _build_processor(graph, config, stripped, mode=ProcessorMode.LEADER)
 
     def test_settings_naming_a_subset_of_the_graphs_collectors_fails_closed(self) -> None:
         settings, _bundle, graph, config = _build(_TWO_COLLECTOR_YAML)
         subset = settings.model_copy(update={"collectors": [settings.collectors[0]]})
-        with pytest.raises(OrchestrationInvariantError, match="every graph collector needs exactly one settings entry"):
+        with pytest.raises(OrchestrationInvariantError, match=r"Collector names differ between settings.*stitch_a.*and graph.*stitch_b"):
             _build_processor(graph, config, subset, mode=ProcessorMode.LEADER)
 
     def test_settings_naming_a_collector_the_graph_lacks_fails_closed(self) -> None:
@@ -357,7 +363,7 @@ class TestFactoryWiring:
         foreign = settings.collectors[0].model_copy(update={"name": "ghost"})
         scope = settings.scopes[0].model_copy(update={"closer": "ghost"})
         renamed = settings.model_copy(update={"collectors": [foreign], "scopes": [scope]})
-        with pytest.raises(OrchestrationInvariantError, match="no such collector node"):
+        with pytest.raises(OrchestrationInvariantError, match=r"Collector names differ between settings.*ghost.*and graph.*page_stitcher"):
             _build_processor(graph, config, renamed, mode=ProcessorMode.LEADER)
 
     def test_collector_without_a_scope_entry_fails_closed(self) -> None:

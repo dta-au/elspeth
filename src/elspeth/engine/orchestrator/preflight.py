@@ -263,7 +263,7 @@ def validate_sink_effect_type_capability(
     required_input_kind: SinkEffectInputKind,
 ) -> None:
     """Validate an adapter class without constructing it or reading secrets."""
-    if not isinstance(required_input_kind, SinkEffectInputKind):
+    if type(required_input_kind) is not SinkEffectInputKind:
         raise SinkEffectCapabilityError("Sink effect required input kind must be an exact SinkEffectInputKind")
     if not issubclass(sink_type, SinkEffectContract):
         raise SinkEffectCapabilityError(
