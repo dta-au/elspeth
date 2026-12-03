@@ -110,14 +110,18 @@ class SourceGuaranteedFieldsContract(DeclarationContract):
         inputs: BoundaryInputs,
         outputs: BoundaryOutputs,
     ) -> None:
-        declared_guaranteed_fields = inputs.plugin.declared_guaranteed_fields
         source_node_id = inputs.plugin.node_id
         if source_node_id is None:
             raise OrchestrationInvariantError(
                 f"Source {inputs.plugin.name!r} has no node_id set at source-guaranteed-fields boundary check time."
             )
+        if inputs.node_id != source_node_id:
+            raise OrchestrationInvariantError(
+                f"Source {inputs.plugin.name!r} node_id drift at source-guaranteed-fields boundary check time: "
+                f"dispatcher passed {inputs.node_id!r}, plugin has {source_node_id!r}."
+            )
         verify_source_guaranteed_fields(
-            declared_guaranteed_fields=declared_guaranteed_fields,
+            declared_guaranteed_fields=inputs.static_contract,
             row_data=cast(Mapping[str, object], inputs.row_data),
             row_contract=cast(SchemaContract | None, inputs.row_contract),
             plugin_name=inputs.plugin.name,
