@@ -361,15 +361,12 @@ class TokenTraversalEngine:
             # expanding transform's sink instead of defaulting to source_on_success.
             # Children born during a re-drive get fresh token_ids with no prior node_states,
             # so they use the default resume_attempt_offset=0 / resume_checkpoint_id=None.
+            # Expansion only appends an EXPAND frame, so every child inherits
+            # the parent's fork-branch membership and pending barrier.
+            on_branch = current_token.branch_name is not None
+            child_coalesce_name = coalesce_name if on_branch else None
+            child_row_union_name = row_union_name if on_branch else None
             for child_token in child_tokens:
-                on_branch = child_token.branch_name is not None
-                child_coalesce_name = coalesce_name if coalesce_name is not None and on_branch else None
-                # The barrier binding must survive expansion, exactly as the
-                # coalesce binding does. Dropping it lets the children walk
-                # through the structural barrier node and split their group
-                # silently; carrying it makes an unsatisfiable expansion
-                # (N children sharing one row_id) fail closed at the barrier.
-                child_row_union_name = row_union_name if row_union_name is not None and on_branch else None
                 child_items.append(
                     self._processor._work_items.create_continuation(
                         token=child_token,
@@ -899,55 +896,33 @@ class TokenTraversalEngine:
             _GateTerminal with FORKED outcome for the parent token.
         """
         for child_token in outcome.child_tokens:
-            # Look up barrier info for this branch (coalesce or row_union)
-            cfg_branch_name = child_token.branch_name
-            cfg_coalesce_name: CoalesceName | None = None
-            cfg_row_union_name: RowUnionName | None = None
-
-            if cfg_branch_name and BranchName(cfg_branch_name) in self._processor._branch_to_coalesce:
-                cfg_coalesce_name = self._processor._branch_to_coalesce[BranchName(cfg_branch_name)]
-            elif cfg_branch_name and BranchName(cfg_branch_name) in self._processor._branch_to_row_union:
-                cfg_row_union_name = self._processor._branch_to_row_union[BranchName(cfg_branch_name)]
-
-            # Children born during a re-drive get fresh token_ids with no prior node_states,
-            # so they use the default resume_attempt_offset=0 / resume_checkpoint_id=None.
-            if (
-                cfg_coalesce_name is None
-                and cfg_row_union_name is None
-                and cfg_branch_name
-                and BranchName(cfg_branch_name) in self._processor._branch_to_sink
-            ):
+            name = child_token.branch_name
+            branch = BranchName(name) if name else None
+            coalesce_name = None
+            row_union_name = None
+            if branch and branch in self._processor._branch_to_coalesce:
+                coalesce_name = self._processor._branch_to_coalesce[branch]
+            elif branch and branch in self._processor._branch_to_row_union:
+                row_union_name = self._processor._branch_to_row_union[branch]
+            elif branch and branch in self._processor._branch_to_sink:
+                child_items.append(self._processor._work_items.create(token=child_token, current_node_id=None))
+                continue
+            elif branch and branch in self._processor._unbound_branch_first_node:
                 child_items.append(
                     self._processor._work_items.create(
-                        token=child_token,
-                        current_node_id=None,
+                        token=child_token, current_node_id=self._processor._unbound_branch_first_node[branch]
                     )
                 )
-            elif (
-                cfg_coalesce_name is None
-                and cfg_row_union_name is None
-                and cfg_branch_name
-                and BranchName(cfg_branch_name) in self._processor._unbound_branch_first_node
-            ):
-                # fork -> ordinary consumer, no barrier at all (spec §7 E2):
-                # dispatch straight to the branch's one consuming node.
-                # create_continuation's coalesce/row_union-only barrier path
-                # does not apply here — there is no barrier to restore.
-                child_items.append(
-                    self._processor._work_items.create(
-                        token=child_token,
-                        current_node_id=self._processor._unbound_branch_first_node[BranchName(cfg_branch_name)],
-                    )
+                continue
+
+            child_items.append(
+                self._processor._work_items.create_continuation(
+                    token=child_token,
+                    current_node_id=node_id,
+                    coalesce_name=coalesce_name,
+                    row_union_name=row_union_name,
                 )
-            else:
-                child_items.append(
-                    self._processor._work_items.create_continuation(
-                        token=child_token,
-                        current_node_id=node_id,
-                        coalesce_name=cfg_coalesce_name,
-                        row_union_name=cfg_row_union_name,
-                    )
-                )
+            )
 
         # NOTE: Parent FORKED outcome is now recorded atomically in fork_token()
         # to eliminate crash window between child creation and outcome recording.
