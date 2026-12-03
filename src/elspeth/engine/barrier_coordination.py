@@ -1332,6 +1332,16 @@ class BarrierIntakeCoordinator:
         for loss in losses:
             if ctx is not None and shutdown_requested(ctx.shutdown_event):
                 return dispositions
+            # An intake-staged escalation is replayed after sibling arrivals. A
+            # takeover may have interrupted the claim that would have parked a
+            # sibling already at this closer. Let that claim reach intake first.
+            coalesce_name = CoalesceName(loss.closer_name)
+            if (
+                loss.reason == GROUP_FAILED_REASON
+                and coalesce_name in self._coalesce_node_ids
+                and self._scheduler.group_losses.has_pending_coalesce_sibling(loss, node_id=self._coalesce_node_ids[coalesce_name])
+            ):
+                continue
             # Mark only the loss this iteration will notify. Once the mark
             # commits, finish that notification even if shutdown arrived in
             # the transaction; collector close defers its fresh plugin arm.
@@ -2510,9 +2520,9 @@ class BarrierRecoveryCoordinator:
         # spec §6.2/§E.4: the durable group_losses ledger is the restore
         # source of truth for lost_branches across takeover — read the FULL
         # table regardless of adopted_epoch (stated requirement); the D3
-        # checkpoint scalar is retained as a cross-check only (union, table
-        # wins on a reason disagreement — the first durable record may
-        # already have fired a must-fail policy).
+        # checkpoint scalar is retained as a cross-check (the ledger wins
+        # on a reason disagreement). Intake owns delivery of an escalation
+        # whose adoption has not committed.
         durable_group_losses = (
             self._scheduler.list_group_losses(
                 run_id=self._run_id,
@@ -2524,6 +2534,10 @@ class BarrierRecoveryCoordinator:
         effective_coalesce_scalars: dict[tuple[str, str], CoalescePendingScalars] = dict(scalars.coalesce)
         if self._coalesce_executor is not None:
             for loss in durable_group_losses:
+                # Seeding an undelivered escalation could close the group in
+                # the restore sweep before intake adopts a scheduled sibling.
+                if loss.reason == GROUP_FAILED_REASON and loss.adopted_epoch is None:
+                    continue
                 # WS4 Task 9 (C-2): keyed directly on loss.group_id — the
                 # durable group_losses ledger already carries the group id
                 # (group_losses.py:51), so no row_id translation is needed

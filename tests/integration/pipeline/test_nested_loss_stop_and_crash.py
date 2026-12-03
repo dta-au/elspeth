@@ -21,6 +21,7 @@ import json
 import threading
 from collections import Counter
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -50,6 +51,7 @@ from elspeth.engine.orchestrator.preflight import (
 from elspeth.plugins.infrastructure.runtime_factory import instantiate_plugins_from_config
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from tests.fixtures.passthrough_batch_plugins import passthrough_batch_plugins
+from tests.helpers.postgres_target import postgres_test_target
 from tests.integration.pipeline.test_stop_probe_sweep import (
     Loses,
     _lose,
@@ -313,7 +315,9 @@ _REFUSED_STOPS = {_HELD_NOTHING: 1}
 _REFUSED_FAULTS = {_HELD_NOTHING: 5}
 
 
-def _build(root: Path, shape: str, *, purpose: SinkEffectExecutionPurpose = SinkEffectExecutionPurpose.FRESH) -> dict[str, Any]:
+def _build(
+    root: Path, shape: str, *, purpose: SinkEffectExecutionPurpose = SinkEffectExecutionPurpose.FRESH, database_url: str | None = None
+) -> dict[str, Any]:
     """Build the pipeline through the production path, with every object new."""
     settings_yaml, _loses = _SHAPES[shape]
     root.mkdir(parents=True, exist_ok=True)
@@ -361,7 +365,7 @@ def _build(root: Path, shape: str, *, purpose: SinkEffectExecutionPurpose = Sink
         sink_effect_modes=modes,
         sink_effect_admission=admission,
     )
-    db = LandscapeDB(f"sqlite:///{root / 'audit.db'}")
+    db = LandscapeDB.from_url(database_url or f"sqlite:///{root / 'audit.db'}")
     checkpoints = CheckpointManager(db)
     return {
         "db": db,
@@ -403,29 +407,6 @@ def _lost_branches_in(value: object) -> list[tuple[tuple[str, str], ...]]:
     return []
 
 
-# Shapes whose enclosing coalesce needs every branch. Once the lost branch has failed such
-# a group, the branch that arrives afterwards is recorded as failed by its group. After a
-# resume the restored group does not carry that failure, and the late branch is decided at
-# end of input with another cause. The flat form of the same difference is tracked by
-# ``test_branch_arriving_after_its_group_failed_is_decided_the_same_after_a_resume``. Here
-# it is allowed only as this exact exchange of one recorded cause, only at a fault that
-# found the loss already recorded with rows still undecided, and it is counted.
-# name -> (the cause the uninterrupted run records, the cause a resumed run records instead)
-_KNOWN_CAUSE_EXCHANGE = {
-    "coalesce-in-coalesce": ((("scope_group_failed", 1),), (("incomplete_branches", 1),)),
-    "collector-in-coalesce": ((("scope_group_failed", 1),), (("incomplete_branches", 1),)),
-    "coalesce-in-coalesce-losing-both": ((("branch_lost:outer_a", 1),), (("incomplete_branches", 1),)),
-}
-
-
-def _cause_exchange(control: tuple[Any, ...], seen: tuple[Any, ...]) -> tuple[Any, Any] | None:
-    """The causes only the control recorded and the causes only this run recorded, when nothing else differs."""
-    if seen[:-1] != control[:-1] or seen[-1] == control[-1]:
-        return None
-    expected, found = Counter(dict(control[-1])), Counter(dict(seen[-1]))
-    return tuple(sorted((expected - found).items())), tuple(sorted((found - expected).items()))
-
-
 def _record(env: dict[str, Any], root: Path, shape: str) -> tuple[Any, ...]:
     """The run as a reader sees it, with the lost branches each merge recorded and why each group failed.
 
@@ -435,7 +416,11 @@ def _record(env: dict[str, Any], root: Path, shape: str) -> tuple[Any, ...]:
         contexts = [json.loads(text) for (text,) in conn.execute(select(node_states_table.c.context_after_json)).all() if text]
         errors = [json.loads(text) for (text,) in conn.execute(select(node_states_table.c.error_json)).all() if text]
     lost = Counter(record for context in contexts for record in _lost_branches_in(context))
-    causes = Counter(str(error["failure_reason"]) for error in errors if isinstance(error, dict) and "failure_reason" in error)
+    causes = Counter(
+        (error["failure_reason"], tuple(sorted(error.get("branches_arrived", ()))))
+        for error in errors
+        if isinstance(error, dict) and "failure_reason" in error
+    )
     return (*_signature(env, root), tuple(sorted(lost.items())), tuple(sorted(causes.items())))
 
 
@@ -507,6 +492,50 @@ class _ProcessFault(RuntimeError):
     """Stands in for the process dying at a point where the engine reads the stop signal."""
 
 
+@pytest.mark.testcontainer
+def test_postgres_resumes_after_staging_loss_with_sibling_queued_at_closer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ValueTransform, "process", _lose(_SHAPES[_HELD_NOTHING][1], ValueTransform.process))
+    stage = TokenSchedulerRepository.stage_escalation_loss
+
+    def interrupt_after_stage(scheduler: TokenSchedulerRepository, **kwargs: Any) -> bool:
+        assert stage(scheduler, **kwargs)
+        raise _ProcessFault("enclosing loss committed")
+
+    with postgres_test_target(driver="psycopg") as url:
+        env = _build(tmp_path, _HELD_NOTHING, database_url=url)
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(TokenSchedulerRepository, "stage_escalation_loss", interrupt_after_stage)
+                with pytest.raises(_ProcessFault, match="enclosing loss committed"):
+                    _run(env, threading.Event())
+            db = env["db"]
+            with db.connection() as conn:
+                run_id, node_id = conn.execute(
+                    select(token_work_items_table.c.run_id, token_work_items_table.c.node_id).where(
+                        token_work_items_table.c.status == "ready"
+                    )
+                ).one()
+            scheduler = TokenSchedulerRepository(db.engine)
+            (loss,) = scheduler.list_unadopted_group_losses(run_id=run_id)
+            assert loss.member_key == "outer_a"
+            has_sibling = scheduler.group_losses.has_pending_coalesce_sibling
+            assert has_sibling(loss, node_id=node_id)
+            assert not has_sibling(replace(loss, group_id="another-group"), node_id=node_id)
+            assert not has_sibling(replace(loss, member_key="outer_b"), node_id=node_id)
+            assert not has_sibling(loss, node_id="another-closer")
+        finally:
+            env["db"].close()
+
+        fresh = _build(tmp_path, _HELD_NOTHING, purpose=SinkEffectExecutionPurpose.RESUME, database_url=url)
+        try:
+            assert _resume(fresh) is None
+            failure_causes = _record(fresh, tmp_path, _HELD_NOTHING)[-1]
+            assert (("branch_lost:outer_a", ("outer_b",)), 1) in failure_causes, failure_causes
+            assert _undecided_tokens(fresh) == []
+        finally:
+            fresh["db"].close()
+
+
 class _FaultAtRead(threading.Event):
     """A stop signal that is never set and raises at its n-th read; with no n it only counts."""
 
@@ -533,6 +562,8 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
     _run(control_env, counting)
     reads = counting.reads
     control = _record(control_env, control_root, shape)
+    if shape == _HELD_NOTHING:
+        assert (("branch_lost:outer_a", ("outer_b",)), 1) in control[-1]
     assert bool(control[-2]) == (shape in _MERGES_WHAT_IT_HAS), "a merge of what arrived must name the lost branch"
     control_escalated = _escalated_losses(control_env)
 
@@ -543,7 +574,6 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
     applied_with_work_left = 0
     leased_at_fault = 0
     recorded_with_work_left = 0
-    known_cause_points: list[int] = []
     for fault_at in range(1, reads + 1):
         root = tmp_path / f"fault-{fault_at}"
         env = _build(root, shape)
@@ -594,16 +624,11 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
             continue
         finally:
             fresh["db"].close()
-        exchange = _cause_exchange(control, seen)
-        if exchange is not None and exchange == _KNOWN_CAUSE_EXCHANGE.get(shape) and loss_recorded_with_work_left:
-            classes["resumed-equal-but-for-the-known-cause"] += 1
-            known_cause_points.append(fault_at)
-            continue
         classes["resumed-equal" if seen == control else "resumed-different"] += 1
         if seen != control:
             different.append((fault_at, f"{first_status} after {raised}; saw {seen}; control {control}"))
 
-    summary = f"fault sweep [{shape}]: reads={reads} classes={dict(sorted(classes.items()))} applied_with_work_left={applied_with_work_left} leased_at_fault={leased_at_fault} recorded_with_work_left={recorded_with_work_left} known_cause_points={known_cause_points}"
+    summary = f"fault sweep [{shape}]: reads={reads} classes={dict(sorted(classes.items()))} applied_with_work_left={applied_with_work_left} leased_at_fault={leased_at_fault} recorded_with_work_left={recorded_with_work_left}"
     print(summary)
     for line in different:
         print(line)
@@ -613,9 +638,8 @@ def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_resul
     assert classes["resumed-equal"] > 0
     assert classes["refused-member-cannot-settle"] == _REFUSED_FAULTS.get(shape, 0)
     assert leased_at_fault > 0
-    # The known exchange happens at every fault that found the loss recorded with rows
-    # still undecided, and nowhere else.
-    assert len(known_cause_points) == (recorded_with_work_left if shape in _KNOWN_CAUSE_EXCHANGE else 0)
+    if shape == _HELD_NOTHING:
+        assert recorded_with_work_left > 0
     if shape in _OPEN_ENCLOSING_GROUP:
         assert all(epoch is not None for epoch in control_escalated)
         assert applied_with_work_left > 0
