@@ -1088,13 +1088,14 @@ class SchedulerDrainCoordinator:
             resume_attempt_offset=attempt_offset,
             resume_checkpoint_id=self._resume_checkpoint_id if attempt_offset > 0 else None,
         )
-        is_on_error_routed = scheduled.pending_path == TerminalPath.ON_ERROR_ROUTED.value
+        path = TerminalPath(scheduled.pending_path)
+        is_on_error_routed = path is TerminalPath.ON_ERROR_ROUTED
         # Error-carrying handoffs: a routed transform failure and a source
         # quarantine. Both were parked with the error hash the audit recorded
         # when the failure happened, and both replay THAT hash — never a
         # recomputed one (archived issue elspeth-d74d19f901). A source
         # quarantine carries no FailureInfo, live or replayed.
-        carries_error = is_on_error_routed or scheduled.pending_path == TerminalPath.QUARANTINED_AT_SOURCE.value
+        carries_error = is_on_error_routed or path is TerminalPath.QUARANTINED_AT_SOURCE
         if carries_error and not scheduled.pending_error_hash:
             # The parking writers always persist the originating error hash
             # for these paths, so its absence is audit corruption.
@@ -1106,14 +1107,15 @@ class SchedulerDrainCoordinator:
             token=token,
             final_data=token.row_data,
             outcome=TerminalOutcome(scheduled.pending_outcome),
-            path=TerminalPath(scheduled.pending_path),
+            path=path,
             sink_name=scheduled.pending_sink_name,
             error=FailureInfo(exception_type="ResumedPendingSink", message=scheduled.pending_error_message or "")
             if is_on_error_routed
             else None,
             scheduler_pending_sink=True,
             authoritative_error_hash=scheduled.pending_error_hash if carries_error else None,
-            join_group_id=scheduled.join_group_id,
+            # A merged token keeps its merge identity even if a later node chose the sink.
+            join_group_id=scheduled.join_group_id if path is TerminalPath.COALESCED else None,
         )
 
     # ─────────────────────────────────────────────────────────────────────────

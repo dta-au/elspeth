@@ -36,7 +36,14 @@ from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.config import CheckpointSettings
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
-from elspeth.core.landscape.schema import group_losses_table, node_states_table, runs_table, token_outcomes_table, token_work_items_table
+from elspeth.core.landscape.schema import (
+    coalesce_effects_table,
+    group_losses_table,
+    node_states_table,
+    runs_table,
+    token_outcomes_table,
+    token_work_items_table,
+)
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.coalesce_executor import CoalesceExecutor, CoalesceOutcome
 from elspeth.engine.orchestrator import Orchestrator
@@ -384,6 +391,19 @@ def test_timeout_fired_merge_reaches_the_coalesce_sink(tmp_path: Path, monkeypat
     assert [row for row in out if "inner_a1" in row or "inner_a2" in row] == []
     assert len(merged) == 1
     assert len(set(merged[0]) & {"inner_a1", "inner_a2"}) == 1
+    with env["db"].connection() as conn:
+        effect = conn.execute(select(coalesce_effects_table.c.result_token_id, coalesce_effects_table.c.result_join_group_id)).one()
+        work = token_work_items_table.c
+        terminal = token_outcomes_table.c
+        journal = conn.execute(
+            select(work.status, work.pending_path, work.join_group_id).where(work.token_id == effect.result_token_id)
+        ).one()
+        outcome = conn.execute(
+            select(terminal.outcome, terminal.path, terminal.sink_name).where(terminal.token_id == effect.result_token_id)
+        ).one()
+    expected_path = "default_flow" if shape == "flat-continuing" else "coalesced"
+    assert journal == ("terminal", expected_path, effect.result_join_group_id)
+    assert outcome == ("success", expected_path, "merged")
 
 
 _FAILURE_REASONS = ("scope_group_failed", "incomplete_branches", "late_arrival_after_merge", "deliberate_failure")
