@@ -76,6 +76,7 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_lifecycle_repository import _IMMUTABLE_SUCCESS_RUN_STATUSES
 from elspeth.core.landscape.schema import SOURCE_COMPLETE_LIFECYCLE_STATES, rows_table
 from elspeth.engine._best_effort import best_effort
+from elspeth.engine._tier_1_chain import raise_keeping_own_links
 from elspeth.engine.admission import record_work_prevented, shutdown_requested, work_was_prevented
 from elspeth.engine.barrier_coordination import BarrierJournalRestoreContext
 from elspeth.engine.executors.replay_sink_effect import verify_virtual_sink_members
@@ -1216,7 +1217,7 @@ class ResumeCoordinator:
                 # Seat hygiene: after the FAILED finalize succeeded.
                 if coordination_token is not None:
                     factory.run_coordination.release_seat(token=coordination_token)
-            raise failed_exc.original_error.with_traceback(failed_exc.original_traceback) from None
+            raise_keeping_own_links(failed_exc.original_error.with_traceback(failed_exc.original_traceback))
         except BaseException:
             # Finalize as FAILED to prevent the run from being stuck in RUNNING
             # permanently (which blocks future resume attempts). The outer broad-except

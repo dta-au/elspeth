@@ -636,6 +636,8 @@ class TestResumeFinalizesAsFailed:
         )
         baseline_counters.routed_destinations.update({"default": 2, "failsink": 1})
         failure = RuntimeError("resume sweep failed")
+        cause = ValueError("underlying sweep failure")
+        failure.__cause__ = cause
         # The post-stamp summary derive runs for real over these audit records.
         # Its counts differ from the resume-start baseline (routed default 2)
         # and from the merged live result (succeeded 3), so the assertions
@@ -677,7 +679,7 @@ class TestResumeFinalizesAsFailed:
                 "elspeth.engine.orchestrator.resume.derive_resume_terminal_status_from_audit",
                 return_value=(RunStatus.COMPLETED_WITH_FAILURES, baseline_counters),
             ),
-            pytest.raises(RuntimeError, match="resume sweep failed"),
+            pytest.raises(RuntimeError, match="resume sweep failed") as raised,
         ):
             orch.resume(
                 resume_point,
@@ -686,6 +688,8 @@ class TestResumeFinalizesAsFailed:
                 payload_store=MockPayloadStore(),
             )
 
+        assert raised.value is failure
+        assert raised.value.__cause__ is cause
         summaries = [event for event in emitted_events if isinstance(event, RunSummary)]
         assert len(summaries) == 1
         summary = summaries[0]
