@@ -12,6 +12,7 @@ Used by:
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Protocol
 
@@ -46,6 +47,14 @@ class DAGTraversalSnapshot(Protocol):
 
     @property
     def structural_node_ids(self) -> frozenset[NodeID]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _JumpPath:
+    start: NodeID
+    plugins: tuple[RowPlugin, ...]
+    contains_gate: bool
+    closer_sink: str | None
 
 
 class DAGNavigator:
@@ -85,6 +94,7 @@ class DAGNavigator:
         self._coalesce_name_by_node_id: Mapping[NodeID, CoalesceName] = MappingProxyType(dict(coalesce_name_by_node_id))
         self._coalesce_on_success_map: Mapping[CoalesceName, str] = MappingProxyType(dict(coalesce_on_success_map))
         self._sink_names = sink_names
+        self._last_jump_path: _JumpPath | None = None
         self._branch_first_node: Mapping[str, NodeID] = MappingProxyType(dict(branch_first_node or {}))
         self._row_union_node_ids: Mapping[RowUnionName, NodeID] = MappingProxyType(dict(row_union_node_ids or {}))
         self._row_union_name_by_node_id: Mapping[NodeID, RowUnionName] = MappingProxyType(
@@ -280,8 +290,34 @@ class DAGNavigator:
         at execution time (gates determine sink destinations dynamically via
         their routes config, so no static on_success resolution is needed).
         """
+        path = self._last_jump_path
+        if path is None or path.start != start_node_id:
+            path = self._walk_jump_path(start_node_id)
+            self._last_jump_path = path
+        if path.contains_gate:
+            return None
+        if path.closer_sink is not None:
+            if self._sink_names and path.closer_sink not in self._sink_names:
+                raise OrchestrationInvariantError(
+                    f"Jump-target sink resolution returned '{path.closer_sink}' which is not a configured sink. "
+                    f"Available sinks: {sorted(self._sink_names)}. Walk started at node '{start_node_id}'."
+                )
+            return path.closer_sink
+        # Plugin objects can change their routing value. Only the topology is cached.
+        for plugin in reversed(path.plugins):
+            candidate_sink = plugin.on_success
+            if candidate_sink is not None and (not self._sink_names or candidate_sink in self._sink_names):
+                return candidate_sink
+        raise OrchestrationInvariantError(
+            f"Jump-target sink resolution reached terminal path with no sink from node '{start_node_id}'. "
+            "A gate route jump must resolve to a terminal sink to avoid stale routing state."
+        )
+
+    def _walk_jump_path(self, start_node_id: NodeID) -> _JumpPath:
+        """Cache at most one path so overlapping jump targets cannot grow storage quadratically."""
         node_id: NodeID | None = start_node_id
-        resolved_sink: str | None = None
+        plugins: list[RowPlugin] = []
+        closer_sink: str | None = None
         encountered_gate = False
         iterations = 0
         max_iterations = len(self._node_to_next) + 1
@@ -301,10 +337,8 @@ class DAGNavigator:
             # non-conforming transforms and mis-resolved the jump-target sink.
             if isinstance(plugin, GateSettings):
                 encountered_gate = True
-            elif plugin is not None and plugin.on_success is not None:
-                candidate_sink = plugin.on_success
-                if not self._sink_names or candidate_sink in self._sink_names:
-                    resolved_sink = candidate_sink
+            elif plugin is not None:
+                plugins.append(plugin)
 
             next_node_id = self.resolve_next_node(node_id)
             if next_node_id is None:
@@ -316,26 +350,10 @@ class DAGNavigator:
                     node_id,
                     context=f"walk started at node '{start_node_id}'",
                 )
-                if closer_sink is not None:
-                    resolved_sink = closer_sink
 
             node_id = next_node_id
 
-        if encountered_gate:
-            return None
-
-        if resolved_sink is None:
-            raise OrchestrationInvariantError(
-                f"Jump-target sink resolution reached terminal path with no sink from node '{start_node_id}'. "
-                "A gate route jump must resolve to a terminal sink to avoid stale routing state."
-            )
-
-        if resolved_sink is not None and self._sink_names and resolved_sink not in self._sink_names:
-            raise OrchestrationInvariantError(
-                f"Jump-target sink resolution returned '{resolved_sink}' which is not a configured sink. "
-                f"Available sinks: {sorted(self._sink_names)}. Walk started at node '{start_node_id}'."
-            )
-        return resolved_sink
+        return _JumpPath(start_node_id, tuple(plugins), encountered_gate, closer_sink)
 
     def resolve_branch_first_node(self, branch_name: str) -> NodeID:
         """First processing node for a fork branch routed to a barrier.
