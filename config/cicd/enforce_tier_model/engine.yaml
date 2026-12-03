@@ -244,32 +244,6 @@ allow_hits:
   judge_transport: openrouter
   ast_path: 'body[7]/body[6]/body[0]/body[1]/handlers[0]'
   judge_metadata_signature: 'hmac-sha256:v2:df8bf956bb08daef944c9f02b4542d89e737b25835aad91faa5813b35de60239'
-- key: engine/orchestrator/quarantine_router.py:R5:QuarantineRouter:route:fp=0cae46d1a75f9edd
-  owner: john
-  reason: |-
-    This is a legitimate Tier-3 source-quarantine boundary. `QuarantineRouter.route` receives a `SourceRow` that already failed source validation (`src/elspeth/engine/orchestrator/quarantine_router.py:82-96`) and routes it as a quarantine failure, while explicitly crashing on plugin structural bugs such as missing or invalid quarantine destination (`src/elspeth/engine/orchestrator/quarantine_router.py:103-125`) and missing quarantine error (`src/elspeth/engine/orchestrator/quarantine_router.py:158-166`). The flagged `isinstance` at `src/elspeth/engine/orchestrator/quarantine_router.py:157` is not defending a Tier-1 audit read; it normalizes the rejected source payload for the audit `input_data` field immediately after the source boundary sanitization at `src/elspeth/engine/orchestrator/quarantine_router.py:132-137`: `source_item = replace(source_item, row=sanitize_for_canonical(source_item.row))` followed by `quarantine_data = source_item.row if isinstance(source_item.row, dict) else {"_raw": source_item.row}`. Future drift should invalidate this suppression if the line is moved to a Landscape/checkpoint read path, stops operating on `source_item.row`, or starts swallowing plugin-contract bugs instead of raising `RouteValidationError`.
-  safety: |-
-    Suppression gated by cicd-judge; see judge_rationale below.
-  expires: '2026-10-06'
-  judge_verdict: ACCEPTED
-  judge_recorded_at: '2026-07-08T13:16:10.585844+00:00'
-  judge_model: anthropic/claude-4.7-opus-20260416
-  judge_policy_hash: 'sha256:08052cb8f2c263c39dc61336444e6f2b2859292e283a902510827744f18d68da'
-  judge_confidence: 0.85
-  judge_rationale: |-
-    RULE MISFIRES / PRESCRIBED FORM. The isinstance guards `source_item.row`, which is Tier-3 external data that just failed source validation — the row's shape is explicitly not contractually guaranteed (that's WHY it's being quarantined). The code normalizes it into a dict for the audit `input_data` field, wrapping non-dict payloads as `{'_raw': ...}` rather than fabricating or swallowing — the quarantine_error separately records what was wrong. This is the prescribed Tier-3 boundary shape-normalization pattern, and the rationale correctly identifies the tier and the data flow (post-sanitization of a rejected SourceRow.row). The surrounding code also raises RouteValidationError on genuine plugin-contract bugs, confirming the offensive discipline elsewhere in the function.
-  judge_signature_version: 2
-  scope_fingerprint: 78d3ba0f128d3a868cc7ab5301600024c74a5b6ec77cef83b7d51837e5f716c1
-  judge_transport: openrouter
-  ast_path: 'body[19]/body[2]/body[13]/value/test'
-  judge_metadata_signature: 'hmac-sha256:v2:1003cd898662e1a0cd3cfcd0f0cf2c9a0b085fbc41c9f585195a5a2e63ab0222'
-  judge_excerpt_redactions:
-    - pattern: dotenv_secret_assignment
-      byte_count: 56
-      redacted_hash: 1151920f72b1da59
-    - pattern: dotenv_secret_assignment
-      byte_count: 35
-      redacted_hash: f7fc2e9027b7f24a
 - key: engine/executors/gate.py:R4:_describe_untrusted_gate_value:fp=78bc6ad6f3477dd3
   owner: john
   reason: |-
@@ -498,25 +472,6 @@ allow_hits:
   judge_transport: codex_cli
   ast_path: 'body[15]/body[5]/body[2]/value'
   judge_metadata_signature: 'hmac-sha256:v2:2dee5219a9fa895311e40d99d45f5767412892d028da6161fbd9be85442e5313'
-- key: engine/orchestrator/outcomes.py:R1:accumulate_row_outcomes:fp=1129defdd1dba9b7
-  owner: john
-  reason: |-
-    engine/orchestrator/outcomes.py:229 `effect = TERMINAL_PAIR_COUNTER_EFFECTS.get(pair)` uses .get() (no value default) purely to obtain a None sentinel that the very next statement converts into a hard failure: 230-234 `if effect is None: raise OrchestrationInvariantError('Unhandled (outcome, path) pair: ... Add it to TERMINAL_PAIR_COUNTER_EFFECTS; see ADR-019 mapping table')`. An unmapped engine-owned outcome pair therefore TERMINATES execution with a structured Tier-1 invariant error; it is never treated as 'no counter effect'. This is the doctrine-prescribed form (raise a structured error when absence is never correct); the .get()+`is None`+raise idiom is the intended alternative to dict[pair]'s bare KeyError. Termination path: engine/orchestrator/outcomes.py:231 raise OrchestrationInvariantError. INVALIDATED IF: the `if effect is None: raise` guard at 230-234 is removed or weakened to a default/continue.
-  safety: |-
-    Suppression gated by cicd-judge; see judge_rationale below.
-  expires: '2026-11-28'
-  judge_verdict: ACCEPTED
-  judge_recorded_at: '2026-08-30T10:29:57.860294+00:00'
-  judge_model: gpt-5.6-sol
-  judge_policy_hash: 'sha256:f1b6f8bf56c4aca42b0a591ca75762788c727d9c7d023b4c036a774f86691ccb'
-  judge_confidence: 0.99
-  judge_rationale: |-
-    PRESCRIBED FORM — the `.get(pair)` does not silently suppress or fabricate a missing mapping: the immediately adjacent guard raises `OrchestrationInvariantError` before any counter movement when no effect exists. The visible `accumulate_row_outcomes` code independently establishes the rationale’s claimed hard-failure control, while providing a more informative invariant failure than a bare `KeyError`. This R1 site is therefore offensive invariant enforcement over engine-owned data, not forbidden defensive recovery. The decorator is inapplicable because the lookup is rooted in the engine-owned `TERMINAL_PAIR_COUNTER_EFFECTS`, not an external function parameter.
-  judge_signature_version: 2
-  scope_fingerprint: fe71d1dd1e27b5c212746aaf27dd221ab994140319e8ff2a009e8fd4664a4c04
-  judge_transport: codex_cli
-  ast_path: 'body[22]/body[1]/body[1]/value'
-  judge_metadata_signature: 'hmac-sha256:v2:83201ec3c08f90e57306d6284127f6d8b0ffcf67133f400bdc579fa33d823fc7'
 - key: engine/orchestrator/landscape_registration.py:R1:resolve_node_audit_metadata:fp=1012ee2699596fd6
   owner: john
   reason: |-
