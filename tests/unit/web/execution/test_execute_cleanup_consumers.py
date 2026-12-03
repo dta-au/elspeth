@@ -749,7 +749,7 @@ def _hold_actual_run_read(monkeypatch, actual, fault=None):
     engine = actual.sessions._engine
     original = engine.begin
     original_run_sync = SessionServiceImpl._run_sync
-    read_codes = [code for code in SessionServiceImpl.get_run.__code__.co_consts if isinstance(code, CodeType) and code.co_name == "_sync"]
+    read_codes = [code for code in SessionServiceImpl.find_run.__code__.co_consts if isinstance(code, CodeType) and code.co_name == "_sync"]
     assert len(read_codes) == 1
     read_code = read_codes[0]
     in_run_read = ContextVar("execute_control_actual_run_read", default=False)
