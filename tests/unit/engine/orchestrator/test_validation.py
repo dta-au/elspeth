@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from elspeth.contracts import RouteDestination
+from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.types import GateName, NodeID, SinkName
 from elspeth.core.config import GateSettings
 from elspeth.engine.orchestrator.types import RouteValidationError
@@ -98,6 +99,10 @@ def _make_pipeline_config(
 
 class TestValidateRouteDestinations:
     """Tests for validate_route_destinations()."""
+
+    def test_explicit_empty_gate_map_refuses_configured_gate(self) -> None:
+        with pytest.raises(OrchestrationInvariantError, match="config_gate"):
+            validate_route_destinations({}, set(), {}, [FakeConfigGate(name="config_gate")])
 
     def test_config_gates_validated(self) -> None:
         """Config-driven gates are also validated via config_gate_id_map."""

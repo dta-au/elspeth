@@ -299,8 +299,6 @@ files:
     dict[str, object]: 2
   src/elspeth/engine/orchestrator/types.py:
     Mapping[str, Any]: 1
-  src/elspeth/engine/orchestrator/validation.py:
-    Mapping[str, Any]: 1
   src/elspeth/engine/processor.py:
     Mapping[str, object]: 1
     dict[str, Any]: 1
@@ -1102,10 +1100,10 @@ files:
   src/elspeth/web/shareable_reviews/service.py:
     dict[str, object]: 1
 totals:
-  Mapping[str, Any]: 817
+  Mapping[str, Any]: 816
   Mapping[str, object]: 317
   MutableMapping[str, Any]: 9
   boundary: 70
   dict[str, Any]: 1109
   dict[str, object]: 395
-  soft: 2647
+  soft: 2646
