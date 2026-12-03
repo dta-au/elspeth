@@ -9,7 +9,7 @@ import weakref
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -470,6 +470,12 @@ def test_nominal_member_capability_requires_concrete_methods() -> None:
             "write",
             SinkEffectInputKind.PIPELINE_MEMBERS,
         )
+
+
+@pytest.mark.parametrize("kind", ["pipeline_members", "unknown"])
+def test_class_capability_requires_nominal_input_kind(kind: str) -> None:
+    with pytest.raises(SinkEffectCapabilityError, match="exact SinkEffectInputKind"):
+        validate_sink_effect_type_capability(EffectCapableSink, "write", cast(SinkEffectInputKind, kind))
 
 
 def test_audit_export_type_capability_rejects_non_frozenset_declaration() -> None:
