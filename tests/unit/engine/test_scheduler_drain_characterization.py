@@ -214,6 +214,9 @@ class _RecordingScheduler:
     def list_blocked_barrier_items(self, *args: Any, **kwargs: Any) -> Any:
         return self._inner.list_blocked_barrier_items(*args, **kwargs)
 
+    def count_blocked_barrier_items(self, *, run_id: str) -> int:
+        return self._inner.count_blocked_barrier_items(run_id=run_id)
+
     def list_unadopted_group_losses(self, *args: Any, **kwargs: Any) -> Any:
         return self._inner.list_unadopted_group_losses(*args, **kwargs)
 

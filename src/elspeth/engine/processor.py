@@ -1235,7 +1235,7 @@ class RowProcessor:
 
     def _derive_coalesce_from_tokens(
         self,
-        buffered_tokens: list[TokenInfo],
+        buffered_tokens: Sequence[TokenInfo],
     ) -> tuple[NodeID | None, CoalesceName | None]:
         """Derive coalesce metadata from buffered tokens' branch_name.
 
@@ -1252,7 +1252,7 @@ class RowProcessor:
     def _derive_row_union_from_scheduler(
         self,
         node_id: NodeID,
-        buffered_tokens: list[TokenInfo],
+        buffered_tokens: Sequence[TokenInfo],
     ) -> tuple[NodeID | None, RowUnionName | None]:
         """Recover pending row_union context from the durable aggregation arrivals.
 
@@ -2101,8 +2101,8 @@ class RowProcessor:
         settings = self._aggregation_settings[node_id]
 
         def build_flush_context(buffered_tokens: Sequence[TokenInfo], batch_id: str) -> _FlushContext:
-            coalesce_node_id, coalesce_name = self._derive_coalesce_from_tokens(list(buffered_tokens))
-            row_union_node_id, row_union_name = self._derive_row_union_from_scheduler(node_id, list(buffered_tokens))
+            coalesce_node_id, coalesce_name = self._derive_coalesce_from_tokens(buffered_tokens)
+            row_union_node_id, row_union_name = self._derive_row_union_from_scheduler(node_id, buffered_tokens)
             return _FlushContext(
                 node_id=node_id,
                 transform=transform,
@@ -4494,8 +4494,8 @@ class RowProcessor:
             recovered_result = TransformResult.success(output_rows[0], success_reason=cast(Any, success_reason))
         else:
             recovered_result = TransformResult.success_multi(tuple(output_rows), success_reason=cast(Any, success_reason))
-        coalesce_node_id, coalesce_name = self._derive_coalesce_from_tokens(list(buffered_tokens))
-        row_union_node_id, row_union_name = self._derive_row_union_from_scheduler(node_id, list(buffered_tokens))
+        coalesce_node_id, coalesce_name = self._derive_coalesce_from_tokens(buffered_tokens)
+        row_union_node_id, row_union_name = self._derive_row_union_from_scheduler(node_id, buffered_tokens)
         return (
             _FlushContext(
                 node_id=node_id,
@@ -5281,7 +5281,7 @@ class RowProcessor:
         unsettled_group_losses, pending_empty_groups = self._barrier_intake.count_owed_group_work()
         return OwedWork(
             unquiesced_rows=self._scheduler.count_unquiesced_work(run_id=self._run_id),
-            blocked_holds=len(self._scheduler.list_blocked_barrier_items(run_id=self._run_id)),
+            blocked_holds=self._scheduler.count_blocked_barrier_items(run_id=self._run_id),
             buffered_aggregation_rows=sum(
                 self._aggregation_executor.get_buffer_count(NodeID(node_id)) for node_id in self._aggregation_settings
             ),
@@ -5336,7 +5336,7 @@ class RowProcessor:
 
     def has_blocked_barrier_work(self) -> bool:
         """Whether any durable BLOCKED barrier holds remain (§D step-3 loop condition)."""
-        return bool(self._scheduler.list_blocked_barrier_items(run_id=self._run_id))
+        return self._scheduler.count_blocked_barrier_items(run_id=self._run_id) > 0
 
     def count_unquiesced_scheduler_work(self) -> int:
         """§D step-2 journal quiescence: READY + LEASED (non-pending-sink) rows."""
