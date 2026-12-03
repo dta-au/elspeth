@@ -34,6 +34,8 @@ from typing import TYPE_CHECKING, Any
 import elspeth.engine.executors.declaration_contract_bootstrap  # noqa: F401
 from elspeth.contracts import hashing
 from elspeth.contracts.call_governance import LLMCallGovernance
+from elspeth.contracts.enums import RunMode
+from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.sink_effects import SinkEffectInputKind
 from elspeth.engine.orchestrator.bootstrap import prepare_for_run as prepare_for_run
 from elspeth.engine.orchestrator.ceremony import RunCeremony
@@ -384,13 +386,16 @@ class Orchestrator:
         throughout processing. Refusal releases the seat without declaring
         the pipeline failed.
         """
+        runtime_mode = resolve_runtime_run_mode(config, settings)
+        if runtime_mode.mode is not RunMode.LIVE:
+            raise OrchestrationInvariantError(f"Resume requires live mode, received {runtime_mode.mode.value}")
         require_sink_effect_admission(
             config.sinks,
             configured_modes=config.sink_effect_modes,
             required_input_kind=SinkEffectInputKind.PIPELINE_MEMBERS,
             admission=config.sink_effect_admission,
             runtime_bindings=config.sink_effect_bindings,
-            run_mode=resolve_runtime_run_mode(config, settings).mode,
+            run_mode=runtime_mode.mode,
         )
         return self._resume_coordinator.resume(
             resume_point,

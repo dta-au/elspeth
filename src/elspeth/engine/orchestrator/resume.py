@@ -93,6 +93,7 @@ from elspeth.engine.orchestrator.outcomes import (
     handle_row_union_timeouts,
 )
 from elspeth.engine.orchestrator.quarantine_router import QuarantineRouter
+from elspeth.engine.orchestrator.run_modes import refuse_nonlive_resume
 from elspeth.engine.orchestrator.run_state import (
     GraphArtifacts,
     LoopContext,
@@ -874,6 +875,7 @@ class ResumeCoordinator:
                 refusal_reason = status_check.reason
             raise NonResumableRunError(guarded_run_id, refusal_reason, cause=status_check.cause)
 
+        refuse_nonlive_resume(self._db, guarded_run_id)
         version_check = check_run_canonical_version_resumable(self._db, guarded_run_id)
         if not version_check.can_resume:
             assert version_check.reason is not None and version_check.cause is not None

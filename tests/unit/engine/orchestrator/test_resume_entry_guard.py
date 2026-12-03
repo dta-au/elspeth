@@ -41,6 +41,7 @@ from sqlalchemy import update
 
 from elspeth.contracts import Checkpoint, RunStatus
 from elspeth.contracts.checkpoint import ResumeRefusalCause
+from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.core.checkpoint.manager import CheckpointCorruptionError
@@ -269,6 +270,21 @@ class TestCheckRunStatusResumable:
 
 
 class TestResumeEntryGuard:
+    @pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
+    def test_stored_nonlive_run_refused_before_checkpoint_work(self, db: LandscapeDB, mode: RunMode) -> None:
+        _insert_run(db, "source", status=RunStatus.COMPLETED)
+        _insert_run(db, "attempt", status=RunStatus.FAILED)
+        with db.write_connection() as conn:
+            conn.execute(
+                update(runs_table).where(runs_table.c.run_id == "attempt").values(run_mode=mode.value, replay_from_run_id="source")
+            )
+        coordinator, checkpoints = _coordinator(db)
+
+        with pytest.raises(OrchestrationInvariantError, match=f"Cannot resume {mode.value} run"):
+            coordinator.resume(_resume_point_for("attempt"), cast(Any, None), cast(Any, None), payload_store=MockPayloadStore())
+
+        assert checkpoints.rebase_calls == []
+
     @pytest.mark.parametrize("stale_format", [False, True])
     def test_advisory_refuses_old_version_before_checkpoint_format(self, db: LandscapeDB, stale_format: bool) -> None:
         run_id = "run-advisory-canonical-version"
