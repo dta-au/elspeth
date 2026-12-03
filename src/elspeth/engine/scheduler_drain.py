@@ -86,8 +86,8 @@ logger = logging.getLogger(__name__)
 def _raise_tier_1_error_in_chain(coordination_signal: BaseException) -> None:
     """Raise a Tier-1 error carried in a coordination signal's chain as itself.
 
-    A lost claim lease, membership or leadership found while a processing
-    error propagates carries that error only in its cause or context chain.
+    A claim deadline refusal or loss of lease, membership or leadership
+    during processing can carry the original error in its cause or context chain.
     A Tier-1 error found there leaves with its own links, the signal noted on
     it. With none in the chain this returns and the caller handles the signal.
     """
@@ -95,8 +95,7 @@ def _raise_tier_1_error_in_chain(coordination_signal: BaseException) -> None:
     if tier_1_error is None:
         return
     tier_1_error.add_note(
-        "the claim's coordination was found lost while this error was propagating: "
-        f"{type(coordination_signal).__name__}: {coordination_signal}"
+        f"claim coordination raised while this error was propagating: {type(coordination_signal).__name__}: {coordination_signal}"
     )
     raise_keeping_own_links(tier_1_error)
 
@@ -774,6 +773,7 @@ class SchedulerDrainCoordinator:
                         # or a replay of the plugin's possible external effect.
                         self._pending_group_losses.clear()
                         exc.add_note("scheduler lease completion refused; in-flight token result was abandoned")
+                        _raise_tier_1_error_in_chain(exc)
                         raise
                     except UnstartedWorkInterrupted:
                         self._preserve_unstarted_claim(claimed)

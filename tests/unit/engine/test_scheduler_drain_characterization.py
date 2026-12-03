@@ -68,6 +68,7 @@ from elspeth.contracts.results import FailureInfo
 from elspeth.contracts.scheduler import GroupLossSpec, SchedulerEventType, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.types import CollectorName, NodeID, RowUnionName
+from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
     run_coordination_events_table,
@@ -1090,6 +1091,8 @@ def test_handled_scheduler_lease_loss_marks_row_span_error() -> None:
 
 
 def _coordination_signal(kind: str, *, work_item_id: str, run_id: str) -> Exception:
+    if kind == "deadline":
+        return LeaseDeadlineExpiredError("item lease has insufficient completion reserve")
     if kind == "lease":
         return SchedulerLeaseLostError(work_item_id=work_item_id, lease_owner=LEADER_OWNER, run_id=run_id)
     if kind == "eviction":
@@ -1138,12 +1141,12 @@ def _stage_group_loss(processor: RowProcessor, token: TokenInfo) -> None:
 
 @pytest.mark.parametrize("link", ["cause", "context", "from-none"])
 @pytest.mark.parametrize("arrives", ["post-error-heartbeat", "inside-processing"])
-@pytest.mark.parametrize("kind", ["lease", "eviction", "membership", "leadership"])
+@pytest.mark.parametrize("kind", ["lease", "eviction", "membership", "leadership", "deadline"])
 def test_tier_1_processing_error_leaves_the_drain_as_itself_after_a_coordination_signal(kind: str, arrives: str, link: str) -> None:
     """A Tier-1 error raised while processing a claimed token leaves the drain as itself.
 
-    It does so when the claim's lease, the worker's membership or the run's
-    leadership is found lost while that error is propagating, whether the
+    It does so when a completion deadline expires or the claim's lease, the worker's
+    membership or the run's leadership is found lost during propagation, whether the
     post-error claim heartbeat or a check inside processing finds it. The
     error keeps its own cause, context and suppression flag, the coordination
     signal is noted on it, no mark_* disposition is written for the claim, the
@@ -1175,7 +1178,7 @@ def test_tier_1_processing_error_leaves_the_drain_as_itself_after_a_coordination
     with (
         patch.object(processor, "_process_single_token", new=fail_with_tier_1),
         patch.object(processor._scheduler_drain, "heartbeat_active_claim", new=post_error_heartbeat),
-        pytest.raises(AuditIntegrityError) as exc_info,
+        pytest.raises((AuditIntegrityError, type(signal))) as exc_info,
     ):
         processor._drain_scheduler_claims(ctx=_ctx(setup), pending_items={}, recover_pending_sinks=False)
 
