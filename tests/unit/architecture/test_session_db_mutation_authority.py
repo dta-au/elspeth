@@ -1703,7 +1703,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         "d3d44124ea706a23",
         1,
         "SessionComposerMutationAuthority",
-        line=9604,
+        line=9609,
     ),
     WriterIdentity(
         "src/elspeth/web/sessions/service.py",
@@ -1713,7 +1713,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         "d3d44124ea706a23",
         1,
         "SessionComposerMutationAuthority",
-        line=9615,
+        line=9620,
     ),
     WriterIdentity(
         "src/elspeth/web/sessions/service.py",
@@ -1723,7 +1723,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         "31d3aae13a5ff8a2",
         1,
         "SessionComposerMutationAuthority",
-        line=9637,
+        line=9642,
     ),
     WriterIdentity(
         path="src/elspeth/web/sessions/service.py",
@@ -1733,7 +1733,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="15bc250bcfdb1eee",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=646,
+        line=647,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1744,7 +1744,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="8ba02e09ad3156f9",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=4036,
+        line=4037,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1755,7 +1755,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="8ba02e09ad3156f9",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=4047,
+        line=4048,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -1766,7 +1766,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="ebfdb28c357d5286",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=4300,
+        line=4301,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4816,7 +4816,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="53042278a36c4c3d",
         ordinal=1,
         authority="SessionMutationAuthority",
-        line=1697,
+        line=1698,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4827,7 +4827,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="cead0bcc3bfd62ba",
         ordinal=1,
         authority="SessionMutationAuthority",
-        line=1895,
+        line=1896,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4838,7 +4838,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="7bca5022ef616220",
         ordinal=1,
         authority="SessionMutationAuthority",
-        line=1734,
+        line=1735,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4849,7 +4849,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="67270dd69f914f16",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=8467,
+        line=8472,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4860,7 +4860,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="67270dd69f914f16",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=8456,
+        line=8461,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4871,7 +4871,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="c459564fff2f29ce",
         ordinal=1,
         authority="SessionForkAuthority",
-        line=9179,
+        line=9184,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4882,7 +4882,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="c459564fff2f29ce",
         ordinal=2,
         authority="SessionForkAuthority",
-        line=9210,
+        line=9215,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4893,7 +4893,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="c459564fff2f29ce",
         ordinal=1,
         authority="SessionForkAuthority",
-        line=9190,
+        line=9195,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4904,7 +4904,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="c459564fff2f29ce",
         ordinal=1,
         authority="SessionForkAuthority",
-        line=9222,
+        line=9227,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4915,7 +4915,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="473d58f284d34114",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=3116,
+        line=3117,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4926,7 +4926,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="473d58f284d34114",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=3131,
+        line=3132,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5882,13 +5882,13 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
     ),
     WriterIdentity(
         path="src/elspeth/web/sessions/service.py",
-        symbol="SessionServiceImpl.get_run._sync",
+        symbol="SessionServiceImpl.find_run._sync",
         table="<sessions-write-connection>",
         operation="write_connection",
         fingerprint="5bc478ef3c0f3159",
         ordinal=1,
         authority=None,
-        line=7978,
+        line=8154,
         connection_escape=False,
     ),
     WriterIdentity(

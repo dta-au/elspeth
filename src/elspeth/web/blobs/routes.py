@@ -21,7 +21,6 @@ from elspeth.contracts.binary_documents import (
     binary_document_signature_matches,
     detect_binary_document_signature,
 )
-from elspeth.contracts.blobs import STORAGE_MIME_TYPES
 from elspeth.web.auth.middleware import require_pipeline_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.blobs.protocol import (
@@ -40,7 +39,7 @@ from elspeth.web.blobs.protocol import (
     StorageAccountingUnavailableError,
     StorageMimeType,
 )
-from elspeth.web.blobs.schemas import BlobMetadataResponse, CreateInlineBlobRequest
+from elspeth.web.blobs.schemas import BLOB_DOWNLOAD_RESPONSE, BLOB_PREVIEW_RESPONSE, BlobMetadataResponse, CreateInlineBlobRequest
 from elspeth.web.blobs.service import BlobServiceImpl, content_hash, sanitize_filename
 from elspeth.web.blobs.sniff import detect_mime_type
 from elspeth.web.coordination.contracts import SessionOperationContext, SessionOperationKind
@@ -128,9 +127,6 @@ async def _get_owned_blob(
         raise HTTPException(status_code=404, detail="Blob not found")
 
     return blob
-
-
-_BLOB_BYTES_CONTENT = {mime: {"schema": {"type": "string", "format": "binary"}} for mime in sorted(STORAGE_MIME_TYPES)}
 
 
 def create_blobs_router() -> APIRouter:
@@ -402,17 +398,7 @@ def create_blobs_router() -> APIRouter:
         finally:
             await lease.close()
 
-    @router.get(
-        "/{blob_id}/content",
-        response_class=Response,
-        responses={
-            200: {
-                "description": "Stored file bytes, with the recorded media type.",
-                "content": _BLOB_BYTES_CONTENT,
-                "headers": {"Content-Disposition": {"schema": {"type": "string"}}, "X-Content-SHA256": {"schema": {"type": "string"}}},
-            }
-        },
-    )
+    @router.get("/{blob_id}/content", response_class=Response, responses={200: BLOB_DOWNLOAD_RESPONSE})
     async def download_blob_content(
         session_id: UUID,
         blob_id: UUID,
@@ -472,17 +458,7 @@ def create_blobs_router() -> APIRouter:
         finally:
             await lease.close()
 
-    @router.get(
-        "/{blob_id}/preview",
-        response_class=Response,
-        responses={
-            200: {
-                "description": "A bounded prefix, with the recorded media type.",
-                "content": _BLOB_BYTES_CONTENT,
-                "headers": {"X-Preview-Truncated": {"schema": {"type": "boolean"}}, "X-Preview-Limit": {"schema": {"type": "integer"}}},
-            }
-        },
-    )
+    @router.get("/{blob_id}/preview", response_class=Response, responses={200: BLOB_PREVIEW_RESPONSE})
     async def preview_blob_content(
         session_id: UUID,
         blob_id: UUID,

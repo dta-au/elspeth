@@ -235,8 +235,8 @@ _ENDPOINT_DECORATOR_AST_SHA256 = {
     "create_blob_upload": "70adccccda5fc5811fcd01e9f494fd659dedaefae4acd03867bea490c52a6391",
     "create_blob_inline": "53ec6496f26f9d5d5d20ef2b88465748f5533075e0224ff61b11ca363a4c5400",
     "get_blob_metadata": "54d077df6ef294179374cd903fa4837a31c53f5e1bdc9b86005efb00692d85cd",
-    "download_blob_content": "1436e1af30043dc2e7fee2ea29fa14ba02477ff94b492dc7d6b81c4087db7da2",
-    "preview_blob_content": "7531e417fcc8831507a4d29baa4ba3bf700d510dfec7eca930f18f3a602eb46c",
+    "download_blob_content": "574d53f70f171f37fbb64920f4f9bcae019a09d2e79ca1d32efedb306f3ca7aa",
+    "preview_blob_content": "c5897bd5a2da575273c9c73df0ae501968a318cb4bbd9a619a637a97bcfca192",
     "delete_blob": "38b47f8d4e607636275395970fd5db2094c5f38b30ea2d7f97bf5bf053bbeb69",
 }
 _CALLABLE_IMPORTS = {
@@ -314,7 +314,8 @@ _PRODUCTION_ENDPOINT_PREAMBLE_AST_SHA256 = {
     # delete_blob: the docstring names the idempotent, cleanup-capable contract.
     "delete_blob": "24bded45619a8b1ff30e436119136e59b1a8e8427fd205cac69cd09d3a96a04e",
 }
-_PRODUCTION_IMPORTS_AST_SHA256 = "dc6080dc2f01ef094b8da66bb1c6428bf46505dbcda91c86e248033b874fa85c"
+_PRODUCTION_IMPORTS_AST_SHA256 = "25877b524134859c5fb7062d4d069f2916def9ecd3394cff80061bb44fb11a8b"
+_DOWNLOAD_REGISTRATION = '@router.get("/{blob_id}/content", response_class=Response, responses={200: BLOB_DOWNLOAD_RESPONSE})'
 _SYNTHETIC_IMPORTS_AST_SHA256 = "94033e0618e2844484fe405c1390874e190827ea0928d790784c88ca22422c20"
 _SYNTHETIC_DELETE_IMPORTS_AST_SHA256 = "495d568047a365b64f2ea5b19dc4f628b0a881f9580b622a6b524913ed180b99"
 _ROUTER_FACTORY_SIGNATURE_AST_SHA256 = "6662cca5c620abce45dd4871654fd02fea18f10e2ebfcb15db05f466dd165115"
@@ -2859,7 +2860,7 @@ def test_route_gate_rejects_adversarial_decoys(mutation: str) -> None:
     source_lines = [
         "from elspeth.web.coordination.contracts import SessionOperationKind",
         "from elspeth.web.coordination.lifecycle import SessionOperationLease",
-        '@router.get("/{blob_id}/content")',
+        _DOWNLOAD_REGISTRATION,
         "async def download_blob_content(session_id, blob_id, request, user):",
         *(f"    {line}" for line in pre_initialization),
         "    session_service = request.app.state.session_service",
@@ -2896,8 +2897,8 @@ def test_route_gate_rejects_adversarial_decoys(mutation: str) -> None:
     source = "\n".join(source_lines)
     if mutation == "unfenced_endpoint_decorator":
         source = source.replace(
-            '@router.get("/{blob_id}/content")',
-            '@unfenced_wrapper\n@router.get("/{blob_id}/content")',
+            _DOWNLOAD_REGISTRATION,
+            f"@unfenced_wrapper\n{_DOWNLOAD_REGISTRATION}",
         )
     elif mutation == "duplicate_same_name_endpoint":
         source = f"{source}\n{source}"
@@ -3225,7 +3226,7 @@ def _blob_read_endpoint_source(*, annotated: bool = False, injected_services: bo
     )
     annotation = ": SessionOperationLease" if annotated else ""
     return f"""{_TRUSTED_IMPORT_SOURCE}
-@router.get("/{{blob_id}}/content")
+{_DOWNLOAD_REGISTRATION}
 async def download_blob_content({parameters}):
 {initializers}    lease{annotation} = await SessionOperationLease.acquire(
         session_service.session_operation_authority,
