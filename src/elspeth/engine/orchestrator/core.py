@@ -23,7 +23,7 @@ the corresponding phase.
 
 Re-exports for the stable legacy import path ``…orchestrator.core``:
 - prepare_for_run (bootstrap.py)
-- _RunFailedWithPartialResultError (types.py)
+- _RunFailedWithPartialResultError (run_state.py)
 """
 
 from __future__ import annotations

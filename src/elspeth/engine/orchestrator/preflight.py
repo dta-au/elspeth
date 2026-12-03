@@ -16,8 +16,8 @@ aggregations into the transforms list is the canonical wiring step. Reorder
 with care.
 
 **Idempotency note.** The four validators are pure (no I/O, no mutation of
-their inputs). The orchestrator runs them again at run-init
-(``core.py:1746-1777`` and the resume site at ``:1940-1967``). Calling them
+their inputs). Fresh graph registration and resume initialization both
+repeat these checks. Calling them
 here in the composer/service surfaces failures earlier with a cleaner error
 surface; the second call at run-init either passes again or raises the same
 error.
@@ -665,9 +665,8 @@ def assemble_and_validate_pipeline_config(
     """Fold aggregations into transforms, build :class:`PipelineConfig`, and
     run the four orchestrator route-target validators.
 
-    Mirrors the assembly logic in ``src/elspeth/web/execution/service.py`` and
-    the four-validator pre-init call site in
-    ``src/elspeth/engine/orchestrator/core.py``.
+    Fresh graph registration and resume initialization also validate the
+    assembled pipeline's route targets.
 
     Args:
         sources: Named source plugin instances (one or more) per ADR-025 §1.

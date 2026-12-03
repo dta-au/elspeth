@@ -2,7 +2,7 @@
 
 This module contains pure functions for:
 - Deriving the truthful terminal :class:`RunStatus` (and the matching
-  :class:`ExecutionCounters`) of a resumed run from the Landscape audit DB
+  :class:`ExecutionCounters`) of fresh and resumed runs from the Landscape audit DB
 - Mapping a terminal :class:`RunStatus` to the CLI ``RunCompletionStatus``
   and process exit code
 
@@ -79,7 +79,7 @@ def _require_routed_sink_name(outcome_record: TokenOutcome, pair: tuple[Terminal
     Tier-1 contract (``_TERMINAL_PAIR_FIELD_CONSTRAINTS`` in
     :mod:`elspeth.contracts.audit`) to carry a non-NULL ``sink_name``, and the
     read path enforces it (``model_loaders.py`` raises ``AuditIntegrityError``
-    on a NULL). A NULL reaching this resume aggregator is therefore a Tier-1
+    on a NULL). A NULL reaching terminal counter aggregation is therefore a Tier-1
     audit-integrity violation — our own data is corrupt — so we crash loudly
     rather than silently under-count ``routed_destinations`` in the legal
     record. This mirrors the live accumulator's ``_require_sink_name``
@@ -242,7 +242,7 @@ def derive_terminal_status_from_audit(
         effect = TERMINAL_PAIR_COUNTER_EFFECTS.get(pair)
         if effect is None:
             raise OrchestrationInvariantError(
-                f"Unhandled (outcome, path) pair in resume aggregation: {pair!r}. "
+                f"Unhandled (outcome, path) pair in terminal counter aggregation: {pair!r}. "
                 "Add it to TERMINAL_PAIR_COUNTER_EFFECTS; see ADR-019 mapping table."
             )
         if pair == (TerminalOutcome.SUCCESS, TerminalPath.COALESCED) and not is_counted_coalesced_output(outcome_record):
