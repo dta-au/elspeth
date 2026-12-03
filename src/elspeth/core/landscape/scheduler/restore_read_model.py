@@ -1187,6 +1187,7 @@ class BarrierRestoreReadModel:
             coalesce_name=coalesce_name,
             row_id=str(effect.row_id),
             result_token_id=str(token.token_id),
+            result_lineage_path=self._load_lineage_paths(run_id, [str(token.token_id)])[str(token.token_id)],
             result_join_group_id=str(token.join_group_id),
             token_data_ref=token.token_data_ref,
             step_in_pipeline=token.step_in_pipeline,

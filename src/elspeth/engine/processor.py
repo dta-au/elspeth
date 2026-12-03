@@ -4615,6 +4615,7 @@ class RowProcessor:
         token = TokenInfo(
             row_id=residual.row_id,
             token_id=residual.result_token_id,
+            lineage_path=residual.result_lineage_path,
             row_data=self._load_committed_barrier_payload(
                 token_id=residual.result_token_id,
                 token_data_ref=residual.token_data_ref,
@@ -4627,8 +4628,15 @@ class RowProcessor:
         merged_item = None
         merged_sink_result = None
         if next_node is not None:
-            merged_item = self._work_items.create_continuation(
-                token=token, current_node_id=node_id, join_group_id=residual.result_join_group_id
+            coalesce_cursor, row_union_cursor, collector_cursor = self._merged_continuation_cursor(token, coalesce_name)
+            merged_item = self._work_items.create(
+                token=token,
+                current_node_id=node_id,
+                coalesce_node_id=node_id if coalesce_cursor == coalesce_name else None,
+                coalesce_name=coalesce_cursor,
+                row_union_name=row_union_cursor,
+                collector_name=collector_cursor,
+                join_group_id=residual.result_join_group_id,
             )
         else:
             merged_sink_result = RowResult(
