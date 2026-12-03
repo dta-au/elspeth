@@ -10,6 +10,8 @@ __all__ = ["TokenInfo", "TokenManager"]
 
 import copy
 from collections.abc import Sequence
+from functools import partial
+from itertools import islice
 from typing import TYPE_CHECKING, Any
 
 from elspeth.contracts import AggregationParentDisposition, CoalesceParentCompletion, SourceRow, TokenInfo
@@ -33,6 +35,9 @@ if TYPE_CHECKING:
     from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 
 
+_QUARANTINE_CONTRACT = SchemaContract(mode="OBSERVED", fields=(), locked=False)
+
+
 def quarantine_pipeline_row(row: object) -> PipelineRow:
     """The audit row of a quarantined source row: the rejected data under an empty OBSERVED contract.
 
@@ -49,7 +54,7 @@ def quarantine_pipeline_row(row: object) -> PipelineRow:
         row_data = dict(row) if type(row) is not dict else row
     else:
         row_data = {"_raw": row}
-    return PipelineRow(row_data, SchemaContract(mode="OBSERVED", fields=(), locked=False))
+    return PipelineRow(row_data, _QUARANTINE_CONTRACT)
 
 
 def ingest_source_quarantine(
@@ -264,7 +269,7 @@ class TokenManager:
             TokenInfo with row and token IDs, row_data as PipelineRow
 
         Raises:
-            ValueError: If source_row has no contract
+            OrchestrationInvariantError: If source_row has no contract
 
         Note:
             Payload persistence is now handled by DataFlowRepository.create_row(),
@@ -418,7 +423,8 @@ class TokenManager:
         # Anchor (amendment 1 B): the first parent's OWN frame via the guarded
         # walk — never innermost_fork_frame, which would skip an unreleased
         # scope's EXPAND frame, exactly the shape the guard must reject.
-        own = innermost_own_frame(parents[0].lineage_path, is_release_group=lambda gid: self.is_release_group(run_id, gid))
+        is_release_group = partial(self.is_release_group, run_id)
+        own = innermost_own_frame(parents[0].lineage_path, is_release_group=is_release_group)
         if own is None or own[1].kind is not FrameKind.FORK:
             raise OrchestrationInvariantError(
                 f"coalesce_tokens: parent token {parents[0].token_id!r} has no innermost FORK frame to close "
@@ -430,7 +436,7 @@ class TokenManager:
                 parent.lineage_path,
                 kind=FrameKind.FORK,
                 group_id=shared_group_id,
-                is_release_group=lambda gid: self.is_release_group(run_id, gid),
+                is_release_group=is_release_group,
             )
             for parent in parents
         }
@@ -512,18 +518,19 @@ class TokenManager:
         # non-empty path, only release-group frames above); this method adds
         # only the cross-member consistency check, PER MEMBER after each
         # member's own truncation.
+        is_release_group = partial(self.is_release_group, run_id)
         base_path = truncate_at_closer_frame(
             members[0].lineage_path,
             kind=FrameKind.EXPAND,
             group_id=group_id,
-            is_release_group=lambda gid: self.is_release_group(run_id, gid),
+            is_release_group=is_release_group,
         )
-        for member in members[1:]:
+        for member in islice(members, 1, None):
             popped = truncate_at_closer_frame(
                 member.lineage_path,
                 kind=FrameKind.EXPAND,
                 group_id=group_id,
-                is_release_group=lambda gid: self.is_release_group(run_id, gid),
+                is_release_group=is_release_group,
             )
             if popped != base_path:
                 raise OrchestrationInvariantError(
