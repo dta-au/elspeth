@@ -290,7 +290,7 @@ class RunContextFactory:
                 barrier_restore=barrier_restore,
                 coordination_token=coordination_token,
             )
-        except Exception as pending_exc:
+        except BaseException as pending_exc:
             cleanup_plugins(
                 config,
                 ctx,
