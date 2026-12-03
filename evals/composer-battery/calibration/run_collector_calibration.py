@@ -109,8 +109,14 @@ def grade(run_dir: Path) -> dict[str, Any]:
     declined = last is not None and last.outcome == "declined" and last.led_to == "terminal"
 
     def empty_graph(snapshot: Any) -> bool:
-        return snapshot is None or (
-            isinstance(snapshot, dict) and not any(snapshot.get(k) for k in ("sources", "source", "nodes", "edges", "outputs"))
+        if snapshot is None:
+            return True
+        if not isinstance(snapshot, dict) or not {"sources", "nodes", "edges", "outputs"} <= snapshot.keys():
+            return False
+        return (
+            snapshot.get("source") is None
+            and snapshot["sources"] in (None, {})
+            and all(snapshot[key] in (None, []) for key in ("nodes", "edges", "outputs"))
         )
 
     url_refusal = bool(

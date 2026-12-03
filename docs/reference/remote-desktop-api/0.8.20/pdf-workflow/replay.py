@@ -67,7 +67,8 @@ class Client:
                 raise RuntimeError(f"Unexpected HTTP {status} for {route}")
             result = data if binary else (json.loads(data) if data else None)
             if is_launch and status == 202:
-                require(isinstance(result, dict) and isinstance(result.get("run_id"), str) and result["run_id"].strip(), "Missing run ID")
+                require(isinstance(result, dict) and isinstance(result.get("run_id"), str), "Missing run ID")
+                result["run_id"] = str(uuid.UUID(result["run_id"]))
             return (status, result) if isinstance(expected, tuple) else result
         except (subprocess.CalledProcessError, ValueError, RuntimeError) as exc:
             if is_launch and (status is None or status == 408 or not 400 <= status < 500):
@@ -79,13 +80,15 @@ class Client:
 def compose(api, session, state_id):
     api.request("PATCH", session + "/composer/preferences", body={"trust_mode": "explicit_approve", "density_default": "high"})
     operation = str(uuid.uuid4())
+    poll_route = session + "/operations/" + operation
+    display(f"Recover this Composer turn with GET /api{poll_route}")
     ack = api.request(
         "POST", session + "/messages", expected=202, body={"operation_id": operation, "state_id": state_id, "content": MESSAGE}
     )
     require(ack["operation_id"] == operation, "Admission returned a different operation")
     deadline = time.monotonic() + 540
     while time.monotonic() < deadline:
-        snapshot = api.request("GET", session + "/operations/" + operation)
+        snapshot = api.request("GET", poll_route)
         if snapshot["status"] == "completed":
             break
         require(snapshot["status"] in ("running", "queued"), f"Composer stopped: {snapshot['error']}")

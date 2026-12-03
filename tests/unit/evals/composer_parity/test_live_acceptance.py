@@ -352,6 +352,21 @@ def test_export_refuses_an_existing_revision(tmp_path: Path) -> None:
     assert (revision_dir / la.MANIFEST_FILE).read_bytes() == original
 
 
+@pytest.mark.parametrize("failure", ["missing", "unserializable"])
+def test_incomplete_export_leaves_revision_available_for_retry(tmp_path: Path, failure: str) -> None:
+    doc = build_valid_evidence()
+    last = la.EVIDENCE_FILES[-1]
+    if failure == "missing":
+        del doc[last]
+    else:
+        doc[last] = object()
+    with pytest.raises(KeyError if failure == "missing" else TypeError):
+        la.export_evidence(tmp_path, REVISION, doc)
+    assert list(tmp_path.iterdir()) == []
+    la.export_evidence(tmp_path, REVISION, build_valid_evidence())
+    assert la.verify_evidence_dir(tmp_path, REVISION).revision == REVISION
+
+
 @pytest.mark.parametrize("revision", ["", ".", "..", "../escape"])
 def test_export_rejects_invalid_revision_name(tmp_path: Path, revision: str) -> None:
     with pytest.raises(la.EvidenceHygieneError) as excinfo:

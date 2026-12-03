@@ -1,5 +1,6 @@
 """Run admission and recovery behavior of the downloadable curl client."""
 
+import json
 import runpy
 import subprocess
 from pathlib import Path
@@ -79,6 +80,8 @@ def test_head_change_during_fanout_confirmation_stops_the_acknowledged_launch(re
         b"null\n202",
         b"[]\n202",
         b'{"run_id":""}\n202',
+        b'{"run_id":"unusable"}\n202',
+        b'{"run_id":123}\n202',
         b"{}\n202",
     ],
 )
@@ -88,6 +91,27 @@ def test_ambiguous_admission_points_to_the_original_session_runs(replay, tmp_pat
     with pytest.raises(RuntimeError, match=r"Unknown execution outcome.*GET /api/sessions/session-1/runs"):
         replay.Client("https://example.invalid", tmp_path).request("POST", EXECUTE, expected=(202, 428))
     transport.assert_called_once()
+
+
+def test_compose_displays_the_poll_url_before_submitting(replay, tmp_path, monkeypatch, capsys):
+    def transport(cmd, *, input):
+        if cmd[-1].endswith("/composer/preferences"):
+            return b"{}\n200"
+        assert cmd[-1].endswith(SESSION + "/messages")
+        operation = json.loads(input)["operation_id"]
+        assert f"/api{SESSION}/operations/{operation}" in capsys.readouterr().out
+        raise subprocess.CalledProcessError(28, "curl")
+
+    monkeypatch.setattr(subprocess, "check_output", transport)
+    with pytest.raises(subprocess.CalledProcessError):
+        replay.compose(replay.Client("https://example.invalid", tmp_path), SESSION, "approved")
+
+
+def test_confirmed_admission_returns_a_pollable_uuid(replay, tmp_path, monkeypatch):
+    run_id = "67d2772e-32b7-47af-b7f2-9abf49a516ff"
+    monkeypatch.setattr(subprocess, "check_output", lambda *args, **kwargs: json.dumps({"run_id": run_id}).encode() + b"\n202")
+    client = replay.Client("https://example.invalid", tmp_path)
+    assert client.request("POST", EXECUTE, expected=(202, 428)) == (202, {"run_id": run_id})
 
 
 @pytest.mark.parametrize("method,route,status", [("GET", SESSION + "/state", 502), ("POST", EXECUTE, 403), ("POST", EXECUTE, 409)])

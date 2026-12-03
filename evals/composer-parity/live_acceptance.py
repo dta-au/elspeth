@@ -39,6 +39,7 @@ import os
 import re
 import stat
 import sys
+import tempfile
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -832,12 +833,18 @@ def export_evidence(evidence_dir: Path, revision: str, document: Mapping[str, An
     _check_revision_name(revision)
     evidence_dir.mkdir(parents=True, exist_ok=True)
     revision_dir = evidence_dir / revision
-    revision_dir.mkdir(mode=0o700)
-    for name in EVIDENCE_FILES:
-        payload = redact_evidence(document[name])
-        path = revision_dir / name
-        path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-        path.chmod(0o600)
+    if revision_dir.exists(follow_symlinks=False):
+        raise FileExistsError(revision_dir)
+    with tempfile.TemporaryDirectory(dir=evidence_dir) as staging:
+        bundle = Path(staging) / "bundle"
+        bundle.mkdir(mode=0o700)
+        for name in EVIDENCE_FILES:
+            payload = redact_evidence(document[name])
+            path = bundle / name
+            path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+            path.chmod(0o600)
+        # A competing completed export is nonempty, so rename cannot replace it.
+        bundle.rename(revision_dir)
     return revision_dir
 
 

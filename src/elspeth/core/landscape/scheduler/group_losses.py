@@ -26,7 +26,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.scheduler import GroupLossSpec, TokenWorkStatus
 from elspeth.core.ids import generate_id
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
-from elspeth.core.landscape.database import Tier1Engine
+from elspeth.core.landscape.database import Tier1Engine, _maybe_serialize_shared_connection
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
 from elspeth.core.landscape.schema import group_losses_table, token_lineage_frames_table, token_work_items_table
@@ -267,7 +267,7 @@ class GroupLossRepository:
                 ),
             )
         )
-        with self._engine.connect() as conn:
+        with _maybe_serialize_shared_connection(self._engine), self._engine.connect() as conn:
             return conn.execute(select(pending.exists())).scalar_one()
 
     def list_unadopted_group_losses(self, *, run_id: str) -> list[GroupLoss]:

@@ -6661,7 +6661,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "GroupLossRepository.has_pending_coalesce_sibling",
         "<non-session-write-connection>",
         "write_connection",
-        "05b4814987f53e8c",
+        "0d15699a049c73ff",
         1,
         None,
         line=270,

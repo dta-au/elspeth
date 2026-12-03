@@ -3,6 +3,7 @@ import { executePipeline, validatePipeline } from "./client";
 
 describe("api/client execution state binding", () => {
   let fetchSpy: ReturnType<typeof vi.spyOn>;
+  const runId = "67d2772e-32b7-47af-b7f2-9abf49a516ff";
 
   beforeEach(() => {
     fetchSpy = vi.spyOn(globalThis, "fetch");
@@ -71,7 +72,7 @@ describe("api/client execution state binding", () => {
   it("sends the reviewed state id and preserves fanout acknowledgement body", async () => {
     fetchSpy.mockResolvedValue({
       ok: true,
-      json: async () => ({ run_id: "run-1" }),
+      json: async () => ({ run_id: runId }),
     } as Response);
 
     await executePipeline(
@@ -92,11 +93,16 @@ describe("api/client execution state binding", () => {
 
   it("sends the same execution key alongside acknowledgement tokens and pins the revision", async () => {
     const key = crypto.randomUUID();
-    fetchSpy.mockResolvedValue(new Response(JSON.stringify({ run_id: "run-1" }), { status: 202 }));
+    fetchSpy.mockResolvedValue(new Response(JSON.stringify({ run_id: runId }), { status: 202 }));
     await executePipeline("session-1", { accepted: true, token: "fanout" }, { accepted: true, token: "secret" }, "state-1", key);
     const [url, init] = fetchSpy.mock.calls[0];
     expect(url).toBe("/api/sessions/session-1/execute?state_id=state-1");
     expect(JSON.parse(init.body)).toEqual({ execution_key: key, fanout_ack_token: "fanout", secret_ack_token: "secret" });
+  });
+
+  it.each([" ", "invalid", null, 42])("rejects an unusable execution run ID %j", async (run_id) => {
+    fetchSpy.mockResolvedValue(new Response(JSON.stringify({ run_id }), { status: 202 }));
+    await expect(executePipeline("session-1")).rejects.toThrow();
   });
 
   it.each([undefined, 7, {}, true])("rejects malformed live blocker suggestion %s", async (suggestion) => {
@@ -156,7 +162,7 @@ describe("api/client execution state binding", () => {
   it("carries the secret acknowledgement token alongside the fanout token", async () => {
     fetchSpy.mockResolvedValue({
       ok: true,
-      json: async () => ({ run_id: "run-1" }),
+      json: async () => ({ run_id: runId }),
     } as Response);
 
     await executePipeline(
@@ -181,7 +187,7 @@ describe("api/client execution state binding", () => {
   it("sends the secret acknowledgement token on its own", async () => {
     fetchSpy.mockResolvedValue({
       ok: true,
-      json: async () => ({ run_id: "run-1" }),
+      json: async () => ({ run_id: runId }),
     } as Response);
 
     await executePipeline(

@@ -1455,9 +1455,8 @@ export async function executePipeline(
     init.body = JSON.stringify(body);
   }
   const response = await authFetch(`/api/sessions/${sessionId}/execute${query}`, init);
-  const run = await parseResponse<{ run_id: string } | null>(response);
-  if (!run || typeof run.run_id !== "string" || !run.run_id) throw new Error("Execution response is missing the run ID.");
-  return run;
+  const run = await parseResponse<{ run_id?: unknown } | null>(response);
+  return { run_id: canonicalUuid(run?.run_id) };
 }
 
 /** Get the status of a specific run. */

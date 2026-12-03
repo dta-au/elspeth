@@ -85,6 +85,27 @@ def test_url_refusal_needs_the_published_reason_and_no_authored_graph(tmp_path: 
     assert cal.grade(tmp_path)["url_refusal"] is passes
 
 
+@pytest.mark.parametrize(
+    "state,passes",
+    [
+        ({}, False),
+        ({"sources": {}, "nodes": [], "edges": []}, False),
+        ({"sources": [], "nodes": [], "edges": [], "outputs": []}, False),
+        ({"sources": {}, "nodes": {}, "edges": [], "outputs": []}, False),
+        ({"sources": {}, "nodes": [], "edges": [], "outputs": [{"name": "out"}]}, False),
+        ({"sources": {}, "nodes": [], "edges": [], "outputs": []}, True),
+        ({"sources": None, "nodes": None, "edges": None, "outputs": None}, True),
+    ],
+)
+def test_url_refusal_checks_terminal_graph_capture(tmp_path: Path, state: dict, passes: bool) -> None:
+    _capture(tmp_path)
+    terminal = tmp_path / "composer_terminal.json"
+    snapshot = json.loads(terminal.read_text())
+    snapshot["result"]["state"] = state
+    terminal.write_text(json.dumps(snapshot))
+    assert cal.grade(tmp_path)["url_refusal"] is passes
+
+
 @pytest.mark.parametrize("missing", ["validate.json", "state.json", "reviews.json", "composer_terminal.json"])
 def test_partial_capture_cannot_pass(tmp_path: Path, missing: str) -> None:
     _capture(tmp_path, collector=COLLECTOR)
