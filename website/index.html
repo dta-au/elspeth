@@ -87,12 +87,12 @@
        Open source · Python · MIT licensed
       </p>
       <h1>
-       Build a workflow.
+       Run a data workflow.
        <br/>
-       Keep the evidence.
+       Trace each result.
       </h1>
       <p class="lead">
-       ELSPETH builds, validates, runs and audits data and LLM workflows. Use it when your team needs to review how information was processed and explain how an output was produced.
+       Define a workflow in YAML or build it in conversation with the Web Composer. Both use the same engine. For each output, you can trace the source row, the route it took and any model calls along the way.
       </p>
       <div class="cta-row">
        <a class="btn btn-primary" href="get-started.html">
@@ -102,22 +102,22 @@
         </span>
        </a>
        <a class="text-link" href="authoring.html">
-        Explore the workflow
+        Compare authoring options
        </a>
       </div>
      </div>
      <aside class="intro-note">
       <p class="eyebrow">
-       Before you begin
+       Project status
       </p>
       <h2>
-       A tool to evaluate carefully.
+       Evaluating ELSPETH
       </h2>
       <p>
        ELSPETH is a pre-release prototype with limited user testing. It is not ready for general production use.
       </p>
       <p>
-       Start with synthetic or public data. People remain responsible for the workflow, the evidence they retain and any decision informed by an output.
+       Start with synthetic or public data and a result you can check by hand. Compare your expected result with the output and its audit trail.
       </p>
       <a href="assurance.html#limits">
        Read the limits and responsibilities →
@@ -128,10 +128,10 @@
    <section class="">
     <div class="wrap">
      <h2>
-      From source data to a reviewable result.
+      How a workflow runs
      </h2>
      <p class="section-intro">
-      Define the processing steps, check their connections, then inspect what happened during a run.
+      A routing workflow can read transactions from a CSV file and send the largest amounts to a separate output. Follow one transaction through these steps.
      </p>
      <ol class="workflow">
       <li>
@@ -142,7 +142,7 @@
         Describe the work
        </h3>
        <p>
-        Write version-controlled YAML or use the Web Composer to propose a pipeline in conversation.
+        Specify the input columns, the amount that triggers review and where each group of transactions should go.
        </p>
        <a href="authoring.html">
         Authoring paths →
@@ -156,7 +156,7 @@
         Check the configuration
        </h3>
        <p>
-        Check settings, graph structure, route targets and compatible schemas before execution.
+        Validate the configuration before running it. Both destinations must exist and accept the fields the pipeline sends them.
        </p>
        <a href="authoring.html#validation">
         What validation checks →
@@ -170,7 +170,7 @@
         Follow the record
        </h3>
        <p>
-        Use the Landscape audit trail to inspect lineage, routing, external calls and terminal outcomes.
+        After execution, open the Landscape audit trail to see which route a transaction took and where the engine wrote it.
        </p>
        <a href="assurance.html">
         Evidence and recovery →
@@ -182,11 +182,11 @@
    <section class="">
     <div class="wrap">
      <h2>
-      See the working interface.
+      Follow the example in Composer.
      </h2>
      <div class="section-split">
       <p>
-       The Web Composer brings the conversation, pipeline graph and review controls into one workspace. Its planner requires configured model providers.
+       Open the Workflow tab to see where a row can go. In this example, a CSV source feeds a gate that sends each transaction to one of two files.
       </p>
       <a class="text-link" href="authoring.html#workspace">
        View the Composer walkthrough →
@@ -194,14 +194,10 @@
      </div>
      <figure class="product-shot">
       <a href="images/composer-workspace.webp">
-       <img alt="Composer graph with a CSV source, a review gate and two outputs, in an offline synthetic-data demonstration." height="960" loading="lazy" src="images/composer-workspace.webp" width="1440"/>
+       <img alt="The Workflow tab shows a CSV source connected to amount_threshold. The true branch leads to high_values and the false branch to output." height="916" loading="lazy" src="images/composer-workspace.webp" width="1440"/>
       </a>
       <figcaption>
-       Current Composer with an imported YAML pipeline and synthetic records. The example routes requests for review; it does not determine eligibility. No model authoring or pipeline execution was used.
-       <a href="authoring.html#workspace">
-        About this demonstration
-       </a>
-       .
+       The gate tests whether the amount exceeds 1,000. <a href="assurance.html#run-results">See the completed run and its two output files.</a>
       </figcaption>
      </figure>
     </div>

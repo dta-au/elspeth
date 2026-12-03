@@ -277,11 +277,26 @@ section {
   overflow: hidden;
   background: var(--color-surface-nav);
 }
-.product-shot a {
+.product-shot > a {
   display: block;
+  cursor: zoom-in;
 }
-.product-shot figcaption a {
-  display: inline;
+.product-shot > a:focus-visible {
+  /* Keep the image link's focus indicator inside the clipped frame. */
+  position: relative;
+  outline-offset: -3px;
+}
+.product-shot img {
+  width: 100%;
+}
+.product-shot > figcaption:first-child {
+  padding: 1.1rem clamp(1rem, 3vw, 2rem);
+  border-bottom: 1px solid var(--color-border-strong);
+  background: var(--color-surface-paper);
+  font-size: 1rem;
+}
+#workspace .product-shot + .product-shot {
+  margin-top: clamp(2rem, 5vw, 4rem);
 }
 figcaption {
   padding: 1rem 1.4rem;

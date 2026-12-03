@@ -91,7 +91,7 @@
       Inspect the result.
      </h1>
      <p class="lead">
-      Use a local source checkout and the tracked threshold-gate example to learn the CLI. The example needs no model-provider account. Composer setup is a separate path below.
+      Route a sample CSV and inspect the result on your own machine. The CLI example runs without a model-provider account. For browser authoring or a desktop integration, skip to <a href="#composer">Web Composer setup</a> or the <a href="#desktop-api">desktop API</a>.
      </p>
     </div>
    </header>
@@ -109,23 +109,22 @@
         Create an isolated Python environment
        </h3>
        <p>
-        You need Python 3.14 or newer, Git and uv. These commands install from your checkout; they do not select an immutable release.
+        Install Python 3.14, Git and uv. In a Bash shell, clone the project and install the dependencies pinned in its lockfile.
        </p>
        <pre class="copyable">git clone https://github.com/dta-au/elspeth.git
 cd elspeth
-uv venv
-source .venv/bin/activate
-uv pip install -e ".[dev]"</pre>
+uv sync --frozen
+source .venv/bin/activate</pre>
       </article>
       <article>
        <span class="step-label">
         02 / Validate and run
        </span>
        <h3>
-        Use the tracked example
+        Route the sample transactions
        </h3>
        <p>
-        From the repository root, validate the settings, then explicitly execute the pipeline. Output files and audit records are written below the example directory.
+        From the repository root, check the settings and then run the pipeline. The gate sends amounts above 1,000 to the high-value file.
        </p>
        <pre class="copyable">elspeth validate --settings examples/threshold_gate/settings.yaml
 elspeth run --settings examples/threshold_gate/settings.yaml --execute</pre>
@@ -135,16 +134,14 @@ elspeth run --settings examples/threshold_gate/settings.yaml --execute</pre>
         03 / Inspect
        </span>
        <h3>
-        Follow the output back to its input
+        Check the files and audit trail
        </h3>
        <p>
-        Use run and row identifiers from your run. The
-        <a href="https://github.com/dta-au/elspeth/blob/main/docs/guides/your-first-pipeline.md">
-         first-pipeline guide
-        </a>
-        explains the configuration and lineage inspection.
+        Open <code>examples/threshold_gate/output/</code>. Alice’s amount of 500 belongs in <code>normal.csv</code>. Bob’s 1,500 belongs in <code>high_values.csv</code>.
        </p>
-       <pre>elspeth explain --run &lt;run_id&gt; --row &lt;row_id&gt; --database examples/threshold_gate/runs/audit.db --no-tui</pre>
+       <p>Open the latest run in the terminal inspector. Select a node to see its details, then press <kbd>q</kbd> to exit.</p>
+       <pre class="copyable">elspeth explain --run latest --database examples/threshold_gate/runs/audit.db</pre>
+       <a href="assurance.html">Trace Bob’s row in the audit trail →</a>
       </article>
      </div>
     </div>
@@ -156,27 +153,18 @@ elspeth run --settings examples/threshold_gate/settings.yaml --execute</pre>
      </h2>
      <div id="composer">
       <p class="section-intro">
-       Composer adds a web service, local authentication and a React frontend. For LLM authoring, configure the primary planner and independent advisor models with their required provider credentials. A local login alone does not enable the planner.
+       Start with a new checkout or the one from the CLI example. You’ll need Node.js 24, npm 11 and OpenSSL, plus access to the model providers and prompt guards used by the planner and its independent advisor.
       </p>
       <h3>
        Install and build
       </h3>
       <p>
-       In your activated checkout, use Node.js 24 and npm 11. Use the lockfile for the frontend dependency install;
-       <code>
-        npm install
-       </code>
-       is for intentional dependency updates.
+       From the repository root, install the Web Composer dependencies and build the browser interface.
       </p>
-      <pre class="copyable">uv pip install -e ".[webui,dev]"
+      <pre class="copyable">uv sync --frozen --extra webui
+source .venv/bin/activate
 npm --prefix src/elspeth/web/frontend ci
 npm --prefix src/elspeth/web/frontend run build</pre>
-      <p>
-       <code>
-        npm run build
-       </code>
-       type-checks and builds the frontend.
-      </p>
       <h3>
        Configure a local instance
       </h3>
@@ -192,11 +180,7 @@ export ELSPETH_WEB__COMPOSER_MAX_DISCOVERY_TURNS=10
 export ELSPETH_WEB__COMPOSER_TIMEOUT_SECONDS=180.0
 export ELSPETH_WEB__COMPOSER_RATE_LIMIT_PER_MINUTE=60</pre>
       <p>
-       Then configure both models using the
-       <a href="https://github.com/dta-au/elspeth/blob/main/docs/reference/environment-variables.md#web-llm-configuration">
-        provider configuration reference
-       </a>
-       . Review which data each provider will receive.
+       Configure both models and their credentials before starting the service. Under the default policy, each also needs its own prompt guard. To run a workflow that calls an LLM, configure a pipeline model profile as well. See the <a href="https://github.com/dta-au/elspeth/blob/main/docs/reference/environment-variables.md#web-llm-configuration">model and profile settings</a> and <a href="https://github.com/dta-au/elspeth/blob/main/docs/reference/composer-prompt-guard.md">prompt guard setup</a>.
       </p>
       <h3>
        Create an account and start the service
@@ -233,28 +217,19 @@ elspeth web --host 127.0.0.1 --port 8451</pre>
        <code>
         demo-admin
        </code>
-       and use
-       <strong>
-        People &amp; access
-       </strong>
-       to grant
-       <code>
-        demo
-       </code>
-       the deployment-wide
-       <code>
-        user
-       </code>
-       role. Sign back in as
-       <code>
-        demo
-       </code>
-       to author pipelines. The administrator role alone does not permit pipeline work.
+       and open <strong>People &amp; access</strong> from the account menu. Select the demo user, choose <strong>Add role</strong>, select <strong>User</strong> and confirm with <strong>Grant role</strong>. Sign back in as <code>demo</code> to build and run pipelines.
       </p>
       <p>
        The bootstrap command is for a new local instance without an existing administrator. This setup binds to loopback for local development.
       </p>
      </div>
+    </div>
+   </section>
+   <section id="desktop-api">
+    <div class="wrap">
+     <h2>Connect a desktop client</h2>
+     <p>The web service also accepts authenticated API requests. A desktop client can upload a PDF, show the user a Composer proposal for review, execute the approved revision and download the output.</p>
+     <p>Keep the Composer operation ID to follow the authoring turn. When execution starts, use the returned run ID to follow the pipeline and retrieve its results. Read the request and response schemas at <code>GET /openapi.json</code> on your deployment. Source checkouts that include <code>docs/reference/remote-desktop-api/</code> also provide a versioned walkthrough of the PDF example.</p>
     </div>
    </section>
    <section class="dotgrid">
@@ -279,7 +254,7 @@ elspeth web --host 127.0.0.1 --port 8451</pre>
       Plan deployment separately.
      </h2>
      <p>
-      The AWS deployment profile uses one AWS ECS Fargate web task with Aurora PostgreSQL, EFS, task-role access to S3 and Bedrock, Cognito/OIDC, and CloudWatch/X-Ray. Deployments use planned downtime and zero overlap.
+      A hosted service needs persistent databases and storage for its payloads. Compare the Docker Compose, AWS ECS, Azure and native Linux profiles to choose the deployment and recovery procedure for your environment.
      </p>
      <p>
       Review the

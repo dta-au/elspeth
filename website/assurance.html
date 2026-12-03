@@ -86,12 +86,10 @@
       Review the evidence
      </p>
      <h1>
-      Understand what happened.
-      <br/>
-      Know what the record can establish.
+      Trace an output to its source.
      </h1>
      <p class="lead">
-      ELSPETH records processing evidence as a workflow runs. Use that record to investigate outputs and failures, alongside the source material, your evaluation criteria and human review.
+      When a result surprises you, start with the run that produced it. Landscape records the input, the processing steps and the route to the output. Use the source material to judge whether the result itself is right.
      </p>
     </div>
    </header>
@@ -106,24 +104,35 @@
         Follow a row through the workflow
        </h3>
        <p>
-        Landscape records source and token lineage, route decisions, external calls and terminal outcomes. This lets a reviewer trace how an output relates to its input and processing steps.
+        In the threshold-gate example, Bob’s transaction appears in the high-value file. Its lineage shows the source row and the gate that sent it there. For a workflow that calls a model, you can also inspect the call record.
        </p>
       </div>
       <div>
        <h3>
-        Keep operational logs in context
+        Check what evidence is still available
        </h3>
        <p>
-        Logs and telemetry help operators diagnose service behaviour. Landscape is the runtime evidence store; operational logs are not a substitute for the audit record.
+        Retention settings determine how long the underlying payloads remain available. After a payload is purged, Landscape keeps its hash and metadata. To review the original text later, plan to retain the content you need.
        </p>
       </div>
      </div>
+     <figure class="product-shot" id="run-results">
+      <figcaption>
+       In Composer, the <strong>Run</strong> tab accounts for all eight example rows and lists both CSV outputs. Open <strong>Preview</strong> beside a file to inspect its contents.
+      </figcaption>
+      <a href="images/composer-run.webp">
+       <img alt="Completed threshold-gate run with eight source rows, eight successful tokens and zero failed. Audit closure is complete. The output list contains high_values.csv and normal.csv." height="916" loading="lazy" src="images/composer-run.webp" width="1440"/>
+      </a>
+     </figure>
      <figure class="term">
       <figcaption>
-       CLI inspection command · replace the placeholders with identifiers from your own run.
+       After running the <a href="get-started.html#cli">CLI example</a>, use the SQLite command-line tool to list the audit IDs for its rows, in input order.
       </figcaption>
-      <pre class="copyable">elspeth explain --run &lt;run_id&gt; --row &lt;row_id&gt; --database examples/threshold_gate/runs/audit.db --no-tui</pre>
+      <pre class="copyable">sqlite3 -header examples/threshold_gate/runs/audit.db \
+  'SELECT run_id, row_index, row_id FROM rows ORDER BY run_id, row_index;'</pre>
      </figure>
+     <p>Bob is the second input row, with <code>row_index</code> 1. Replace both placeholders with the IDs from that row. In the report, look for <code>Path: GATE_ROUTED</code> and <code>Sink: high_values</code>.</p>
+     <pre>elspeth explain --run &lt;run_id&gt; --row &lt;row_id&gt; --database examples/threshold_gate/runs/audit.db --no-tui</pre>
     </div>
    </section>
    <section class="">
@@ -198,9 +207,10 @@
      </p>
      <figure class="term">
       <figcaption>
-       Resume an interrupted export · review the run and follow the recovery procedure before executing.
+       For an unfinished audit export on a finalized run, use the run’s settings and check eligibility before resuming publication.
       </figcaption>
-      <pre>elspeth export-resume &lt;run-id&gt; --execute</pre>
+      <pre>elspeth export-resume &lt;run-id&gt; --settings &lt;settings.yaml&gt;
+elspeth export-resume &lt;run-id&gt; --execute --settings &lt;settings.yaml&gt;</pre>
      </figure>
      <p>
       This is a bounded recovery mechanism. It does not promise exactly-once effects for every external system. Follow the

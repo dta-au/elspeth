@@ -3,7 +3,7 @@
  <head>
   <meta charset="utf-8"/>
   <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
-  <meta content="Compare YAML and the Web Composer, inspect the current interface and understand what validation establishes." name="description"/>
+  <meta content="Build a pipeline in YAML or the Web Composer. Follow a row through the workflow and check where it will go before you run it." name="description"/>
   <title>
    Build a workflow — ELSPETH
   </title>
@@ -86,19 +86,21 @@
       Build a workflow
      </p>
      <h1>
-      Two ways to author.
-      <br/>
-      One execution engine.
+      Build a pipeline in YAML or Composer
      </h1>
      <p class="lead">
-      Choose YAML for direct configuration and version control, or the Web Composer for LLM-assisted authoring. Both use the same plugin contracts, graph validation, executor and Landscape audit trail.
+      Both paths use the same plugin contracts and validation rules. When you run the pipeline, the same engine processes the rows and records their history in Landscape.
      </p>
+     <div class="cta-row">
+      <a class="btn btn-primary" href="#workspace">Explore the Composer workspace</a>
+      <a class="text-link" href="get-started.html#cli">Run the YAML example →</a>
+     </div>
     </div>
    </header>
-   <section class="">
+   <section>
     <div class="wrap">
      <h2>
-      Choose the path that fits your team.
+      Choose how to author
      </h2>
      <div class="two-col">
       <article>
@@ -106,13 +108,13 @@
         YAML + CLI
        </p>
        <h3>
-        Review the configuration as code.
+        Review the configuration as code
        </h3>
        <p>
-        Declare sources, processing steps, routes and output destinations. Keep the file in version control and review changes before running it.
+        Name the input source, the steps each row passes through and the sink that receives each result. Keep the YAML file in version control to review changes alongside the code that uses it.
        </p>
        <p>
-        The CLI provides validation, execution, explanation and documented recovery commands.
+        Validate the file with the CLI, then run it and use the run ID to inspect what happened.
        </p>
        <a href="get-started.html#cli">
         Run the tracked example →
@@ -123,13 +125,13 @@
         Web Composer · LLM-primary authoring
        </p>
        <h3>
-        Build and revise in conversation.
+        Build and revise in conversation
        </h3>
        <p>
-        The freeform Web Composer uses an LLM to propose pipeline changes. You inspect the graph, configuration and review results before execution.
+        The freeform Web Composer uses an LLM to propose pipeline changes. Describe your inputs, the rule you want to apply and where the results should go.
        </p>
        <p>
-        Freeform — one open conversation to build and revise the pipeline.
+        Freeform — one open conversation to build and revise the pipeline. You can export the resulting YAML for code review or use it with the CLI.
        </p>
        <a href="get-started.html#composer">
         Set up Composer →
@@ -138,73 +140,69 @@
      </div>
     </div>
    </section>
-   <section class="">
+   <section id="workspace">
     <div class="wrap">
      <h2>
-      Inspect the workspace.
+      Inspect the Composer workspace
      </h2>
-     <div id="workspace">
+     <div>
       <p class="section-intro">
-       This local Composer session uses three synthetic community-facility records and an imported YAML pipeline. It routes requests for standard or additional review; it does not determine funding eligibility. Model authoring is unavailable in this offline demonstration. No pipeline was executed.
+       This session imports the YAML and sample CSV from the <a href="get-started.html#cli">threshold-gate walkthrough</a>. You can inspect and run the imported workflow locally without calling a model.
       </p>
       <figure class="product-shot">
-       <a href="images/composer-workspace.webp">
-        <img alt="Composer graph with a CSV source, a review gate and standard and additional review outputs. An offline model-unavailable notice is visible." height="960" loading="lazy" src="images/composer-workspace.webp" width="1440"/>
-       </a>
        <figcaption>
-        Graph workspace: follow the source through a gate to its two output routes. Open the full-size image to inspect the labels and controls.
+        In <strong>Workflow</strong>, follow the CSV source to <code>amount_threshold</code>. Each transaction takes one of the two labelled branches. Open either screenshot at full size to read the controls.
        </figcaption>
+       <a href="images/composer-workspace.webp">
+        <img alt="Workflow tab with the conversation pane on the left and a graph on the right. The amount_threshold gate connects the source to the high_values and output CSV sinks." height="916" loading="lazy" src="images/composer-workspace.webp" width="1440"/>
+       </a>
       </figure>
       <figure class="product-shot">
-       <a href="images/composer-inspection.webp">
-        <img alt="Gate inspection shows the condition requested_amount greater than 50000, with true routed to additional_review and false to standard_review." height="960" loading="lazy" src="images/composer-inspection.webp" width="1440"/>
-       </a>
        <figcaption>
-        Gate inspection: the example threshold sends requests above 50,000 to additional review. This is an illustrative routing rule. Capture details are documented with the
-        <a href="https://github.com/dta-au/elspeth/blob/main/website/README.md">
-         site sources
-        </a>
-        .
+        Select the gate and expand <strong>Connections &amp; schema</strong>. Amounts above 1,000 go to <code>high_values</code>. Amounts of 1,000 or less go to <code>output</code>. <a href="assurance.html#run-results">See the run results.</a>
        </figcaption>
+       <a href="images/composer-inspection.webp">
+        <img alt="Gate inspector showing input gate_in, the condition row['amount'] &gt; 1000, and the true and false destinations high_values and output." height="916" loading="lazy" src="images/composer-inspection.webp" width="1440"/>
+       </a>
       </figure>
      </div>
     </div>
    </section>
-   <section class="paper">
+   <section class="paper" id="validation">
     <div class="wrap">
      <h2>
-      Review changes before execution.
+      Review changes before execution
      </h2>
-     <div class="two-col" id="validation">
+     <div class="two-col">
       <div>
        <h3>
-        Proposals and validation
+        Check what Composer changed
        </h3>
        <p>
-        A candidate remains separate from the active pipeline until the review and wiring steps are confirmed. Validation checks declared settings, connections and schema compatibility.
+        New sessions apply eligible changes automatically. The transcript records what Composer applied. When a proposal is pending, its candidate remains separate from the active pipeline. Review the change and choose <strong>Accept</strong> or <strong>Reject</strong>.
        </p>
        <p>
-        A passed check is evidence about the configuration. It does not establish that source material is accurate, an LLM answer is correct or the workflow is suitable for a decision.
+        Open <strong>Workflow</strong> to trace the routes between steps. Open <strong>YAML</strong> to read the configuration behind them.
        </p>
       </div>
       <div>
        <h3>
-        Data and provider access
+        Decide whether to run
        </h3>
        <p>
-        Operators configure the available plugins, model providers and permitted secret references. Authoring credentials and permission to execute are separate concerns.
+        Open <strong>Checks</strong> to review configuration errors, warnings and audit readiness. Check the destinations for errors as well as successful rows, and confirm which external services will receive data.
        </p>
        <p>
-        Inspect the data destinations, error routes and external services before you run a pipeline.
+        A passing configuration check still leaves two questions for the reviewer. Are the inputs accurate, and will the outputs support the intended decision?
        </p>
       </div>
      </div>
     </div>
    </section>
-   <section class="">
+   <section>
     <div class="wrap">
      <h2>
-      Compose explicit processing steps.
+      Read the steps in a pipeline
      </h2>
      <dl class="definition-list">
       <div>
@@ -212,7 +210,7 @@
         Sources and sinks
        </dt>
        <dd>
-        Read inputs and write outputs through declared plugins. A text source and text sink support text workflows alongside structured file formats.
+        A source reads the input rows. A sink writes the rows that reach it. For plain text, choose a text source and a text sink.
        </dd>
       </div>
       <div>
@@ -220,7 +218,7 @@
         Transforms and gates
        </dt>
        <dd>
-        Map fields, process content or call configured models. Gates route rows using configured expressions.
+        A transform changes row data, for example by mapping fields or calling a configured model. A gate evaluates an expression against a row and sends it along the matching route.
        </dd>
       </div>
       <div>
@@ -228,11 +226,7 @@
         Branching and joining
        </dt>
        <dd>
-        The graph supports structural queues, fork, and coalesce nodes. A structural queue brings routes to a common downstream node; it is not a human review queue. A fork creates branches; coalesce joins results according to its policy, including
-        <code>
-         require_all
-        </code>
-        .
+        The graph supports structural queues, fork, and coalesce nodes. A structural queue feeds several routes into one downstream step. A fork sends work down separate branches. A coalesce step with the <code>require_all</code> policy waits for every required branch before joining the results.
        </dd>
       </div>
      </dl>
