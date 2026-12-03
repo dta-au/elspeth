@@ -18,7 +18,9 @@ python evals/composer-battery/drive_battery.py --tripwire --round ROUND \
   --base unix:///run/elspeth/uvicorn.sock --env-file deploy/elspeth-web.env
 ```
 
-Read each fixture's result in `runs/ROUND/_tripwire/tripwire.json`. To continue an interrupted round, repeat the command with `--resume`. To delete this round's sessions that have complete local captures, use `--cleanup-only` in place of `--tripwire`. Use `--runs-dir` to select another capture root.
+Read each fixture's result in `runs/ROUND/_tripwire/tripwire.json`. To continue an interrupted round, repeat the command with `--resume`. Resume compares the saved Composer model and timeout with the live service, and checks the advisor model and both turn budgets against the supplied environment file. Choose a new round if a setting changed or an unfinished request lacks its saved configuration.
+
+To delete this round's sessions that have complete local captures, use `--cleanup-only` in place of `--tripwire`. Use `--runs-dir` to select another capture root.
 
 The [collector calibration](calibration/run_collector_calibration.py) separately checks the declared scope of a collector and the response to a URL-only request. Run the script with `--help` for its live configuration.
 

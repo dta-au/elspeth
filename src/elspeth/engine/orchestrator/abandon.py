@@ -51,7 +51,6 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.schema import token_outcomes_table, token_work_items_table, tokens_table
-from elspeth.engine._best_effort import best_effort
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,8 +279,7 @@ def abandon_leaderless_run(db: LandscapeDB, run_id: str) -> AbandonOutcome:
         # Interruption is already durable. The operator can inspect the count later.
         abandoned_tokens = None
     finally:
-        with best_effort("Release seat after abandon", run_id=run_id):
-            factory.run_coordination.release_seat(token=coordination_token)
+        factory.run_coordination.release_seat(token=coordination_token)
     return AbandonOutcome(
         run_id=run_id,
         run_status=RunStatus.INTERRUPTED,

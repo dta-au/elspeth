@@ -535,12 +535,12 @@ describe("executionStore.execute", () => {
     expect(useExecutionStore.getState().progress?.status).toBe("pending");
   });
 
-  it("drops a late start success after the active session changes", async () => {
+  it("retires a confirmed key after navigation and keeps the late success out of the active session", async () => {
     const { executePipeline, fetchRuns } = await import("@/api/client");
     const pendingExecute = deferred<{ run_id: string }>();
-    (executePipeline as ReturnType<typeof vi.fn>).mockReturnValue(
-      pendingExecute.promise,
-    );
+    const send = vi.mocked(executePipeline)
+      .mockReturnValueOnce(pendingExecute.promise)
+      .mockResolvedValueOnce({ run_id: "run-new" });
     (fetchRuns as ReturnType<typeof vi.fn>).mockResolvedValue([]);
 
     const executePromise = useExecutionStore.getState().execute("session-1");
@@ -555,6 +555,36 @@ describe("executionStore.execute", () => {
     expect(state.isExecuting).toBe(false);
     expect(fetchRuns).not.toHaveBeenCalled();
     expect(connectToRun).not.toHaveBeenCalled();
+
+    useSessionStore.setState({ activeSessionId: "session-1" });
+    expect(await useExecutionStore.getState().execute("session-1")).toBe("run-new");
+    expect(send.mock.calls[1][4]).not.toBe(send.mock.calls[0][4]);
+  });
+
+  it("preserves a newer launch key when a duplicate confirmation arrives late", async () => {
+    const { executePipeline } = await import("@/api/client");
+    const original = deferred<{ run_id: string }>();
+    const newer = deferred<{ run_id: string }>();
+    const send = vi.mocked(executePipeline)
+      .mockReturnValueOnce(original.promise)
+      .mockResolvedValueOnce({ run_id: "run-original" })
+      .mockReturnValueOnce(newer.promise)
+      .mockResolvedValueOnce({ run_id: "run-new" });
+
+    const first = useExecutionStore.getState().execute("session-1");
+    expect(await useExecutionStore.getState().execute("session-1")).toBe("run-original");
+    expect(send.mock.calls[1][4]).toBe(send.mock.calls[0][4]);
+    const replacement = useExecutionStore.getState().execute("session-1");
+    const replacementKey = send.mock.calls[2][4];
+    expect(replacementKey).not.toBe(send.mock.calls[0][4]);
+
+    original.resolve({ run_id: "run-original" });
+    expect(await first).toBeNull();
+    expect(useExecutionStore.getState().isExecuting).toBe(true);
+    newer.reject(new TypeError("connection lost"));
+    expect(await replacement).toBeNull();
+    expect(await useExecutionStore.getState().execute("session-1")).toBe("run-new");
+    expect(send.mock.calls[3][4]).toBe(replacementKey);
   });
 
   it("drops a late fanout guard after the active session changes", async () => {

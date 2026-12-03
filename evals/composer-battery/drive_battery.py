@@ -266,6 +266,22 @@ class Battery:
             with contextlib.suppress(Exception):
                 self.system_status()
 
+    def _planner_binding(self) -> dict[str, Any]:
+        status = self._status or {}
+        return {
+            "substrate": self.base,
+            "composer_model": status.get("composer_model"),
+            "composer_timeout_seconds": status.get("composer_timeout_seconds"),
+            "advisor_model": self.env["advisor_model"],
+            "budgets": {"composition_turns": self.env["composition_turns"], "discovery_turns": self.env["discovery_turns"]},
+        }
+
+    def check_planner_binding(self, path: Path, retained: object) -> None:
+        self.system_status()
+        expected = self._planner_binding()
+        if not isinstance(retained, dict) or any(retained.get(key) != value for key, value in expected.items()):
+            raise BatteryIdentityError(f"{path}: stored planner configuration differs or is incomplete; choose a new --round")
+
     # -- one run --
     def run_prompt(self, *, label: str, prompt: str, run_dir: Path, case: str, repeat: int, capture_proposals: bool = False) -> str | None:
         self._prime_status()
@@ -304,6 +320,8 @@ class Battery:
             raise ValueError("Retained Composer action requires an explicit resume")
         if retained is not None and (retained["base"] != self.base or retained["request"]["content"] != prompt):
             raise ValueError("Retained Composer action differs from this substrate or prompt")
+        if retained is not None:
+            self.check_planner_binding(request_capture, retained.get("binding"))
         # 1. session: the local carrier avoids fabricating a second HTTP creation.
         r = (
             HttpResponse(201, {"id": retained["session_id"]})
@@ -359,7 +377,9 @@ class Battery:
                 else {"content": prompt, "operation_id": operation_id, "state_id": head.body["id"] if head.body is not None else None}
             )
             if retained is None:
-                _write_operation_capture(request_capture, {"base": self.base, "session_id": sid, "request": request_body})
+                _write_operation_capture(
+                    request_capture, {"base": self.base, "session_id": sid, "request": request_body, "binding": self._planner_binding()}
+                )
             operation_path = f"/api/sessions/{sid}/operations/{operation_id}"
             r = (
                 None
@@ -593,12 +613,8 @@ class Battery:
         ft = first_tool or {}
         return {
             "binding": {
-                "substrate": self.base,
-                "composer_model": st.get("composer_model"),
-                "advisor_model": self.env["advisor_model"],
+                **self._planner_binding(),
                 "model_returned": ft.get("model_returned"),
-                "composer_timeout_seconds": st.get("composer_timeout_seconds"),
-                "budgets": {"composition_turns": self.env["composition_turns"], "discovery_turns": self.env["discovery_turns"]},
                 "tools_spec_hash": ft.get("tools_spec_hash"),
                 "temperature": ft.get("temperature"),
                 "seed": ft.get("seed"),
@@ -739,11 +755,12 @@ def main(argv: list[str] | None = None) -> int:
     if not ns.base:
         print("config: --base or $ELSPETH_EVAL_BASE_URL is required (there is no default substrate)", file=sys.stderr)
         return 64
+    retained_bindings: dict[Path, dict[str, Any]] = {}
     try:
         if ns.tripwire:
             from planner_probe import check_tripwire_directory
 
-            check_tripwire_directory(Path(ns.runs_dir) / ns.round / "_tripwire", base=ns.base, resume=ns.resume)
+            retained_bindings = check_tripwire_directory(Path(ns.runs_dir) / ns.round / "_tripwire", base=ns.base, resume=ns.resume)
         user, pw = _load_credentials(Path(ns.state_dir))
         env_budgets = read_env_budgets(Path(ns.env_file)) if ns.tripwire else {}
     except (OSError, ValueError) as exc:
@@ -764,6 +781,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"cleanup deleted {len(battery.cleanup())} sessions", file=sys.stderr)
             return 0
         status = battery.system_status()
+        for path, binding in retained_bindings.items():
+            battery.check_planner_binding(path, binding)
     except BatteryAuthError as exc:
         print(f"auth: {exc}", file=sys.stderr)
         return 70

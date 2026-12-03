@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from elspeth.contracts import (
     ExportStatus,
+    RunStatus,
     SecretResolutionInput,
 )
 from elspeth.contracts.checkpoint import ResumeRefusalCause
@@ -83,7 +84,6 @@ if TYPE_CHECKING:
     import threading
     from collections.abc import Callable
 
-    from elspeth.contracts import RunStatus
     from elspeth.contracts.audit_export import AuditExportContentStore, AuditExportContentStoreResolver
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
@@ -291,8 +291,12 @@ class RunLifecycleCoordinator:
                 self._events.emit(PhaseCompleted(phase=PipelinePhase.DATABASE, duration_seconds=time.perf_counter() - phase_start))
             except BaseException:
                 with best_effort("Finalize failed database initialization", run_id=run.run_id):
-                    self._ceremony.emit_failed_ceremony(run.run_id, factory, phase_start, coordination_token=coordination_token)
-                    factory.run_coordination.release_seat(token=coordination_token)
+                    self._finalize_led_run(factory, RunStatus.FAILED, coordination_token=coordination_token)
+                    try:
+                        self._ceremony.emit_failed_summary(run.run_id, factory, time.perf_counter() - phase_start)
+                    finally:
+                        with best_effort("Release seat after failed database initialization", run_id=run.run_id):
+                            factory.run_coordination.release_seat(token=coordination_token)
                 raise
         except BaseException as e:
             self._ceremony.emit_phase_error(PipelinePhase.DATABASE, e)

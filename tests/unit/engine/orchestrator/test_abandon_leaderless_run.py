@@ -192,6 +192,21 @@ class TestInspectLeaderlessRun:
 
 
 class TestAbandonLeaderlessRun:
+    def test_seat_release_error_surfaces_after_interruption(self) -> None:
+        setup, _ = _leaderless_run()
+        error = SQLAlchemyError("seat release unavailable")
+        with (
+            patch.object(RunCoordinationRepository, "release_seat", autospec=True, side_effect=error),
+            pytest.raises(SQLAlchemyError) as raised,
+        ):
+            abandon_leaderless_run(setup.db, setup.run_id)
+
+        assert raised.value is error
+        assert _run_status(setup) is RunStatus.INTERRUPTED
+        seat = setup.factory.run_coordination.seat_holder(run_id=setup.run_id)
+        assert seat is not None and seat.leader_epoch == 2
+        assert _worker_statuses(setup)[seat.leader_worker_id] == "active"
+
     def test_count_read_failure_reports_interruption_and_releases_seat(self) -> None:
         setup, _ = _leaderless_run()
 

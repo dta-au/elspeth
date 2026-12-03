@@ -8,6 +8,8 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from drive_battery import run_dir_is_complete
+
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
@@ -17,12 +19,13 @@ if TYPE_CHECKING:  # pragma: no cover
     from drive_battery import Battery
 
 
-def check_tripwire_directory(directory: Path, *, base: str, resume: bool) -> None:
-    """Check every retained fixture before any session is opened or result is written."""
+def check_tripwire_directory(directory: Path, *, base: str, resume: bool) -> dict[Path, dict[str, Any]]:
+    """Check local evidence and collect the configuration bindings for the live preflight."""
+    bindings: dict[Path, dict[str, Any]] = {}
     if not resume:
         if directory.exists():
             raise ValueError(f"{directory} already exists; choose a new --round or use --resume")
-        return
+        return bindings
     if not directory.is_dir():
         raise ValueError(f"{directory} has no tripwire captures to resume")
     for fixture in TRIPWIRE_FIXTURES:
@@ -37,17 +40,21 @@ def check_tripwire_directory(directory: Path, *, base: str, resume: bool) -> Non
         try:
             if meta.exists():
                 capture = json.loads(meta.read_text())
-                if (
-                    capture["identity"]["binding"]["substrate"] != base
-                    or capture["prompt_sha256"] != hashlib.sha256(prompt.encode()).hexdigest()
-                ):
+                bindings[meta] = capture["identity"]["binding"]
+                if bindings[meta]["substrate"] != base or capture["prompt_sha256"] != hashlib.sha256(prompt.encode()).hexdigest():
                     raise ValueError(f"{meta}: stored substrate or fixture prompt differs")
             if request.exists():
                 action = json.loads(request.read_text())
                 if action["base"] != base or action["request"]["content"] != prompt:
                     raise ValueError(f"{request}: stored substrate or fixture prompt differs")
+                # Complete captures are scored from their final metadata.
+                # A pending action will be polled or submitted again, so it
+                # must carry the configuration saved before its submission.
+                if not run_dir_is_complete(run_dir):
+                    bindings[request] = action["binding"]
         except (TypeError, KeyError, json.JSONDecodeError) as exc:
-            raise ValueError(f"{run_dir}: unreadable substrate or prompt identity for --resume") from exc
+            raise ValueError(f"{run_dir}: incomplete capture identity for --resume; choose a new --round") from exc
+    return bindings
 
 
 def run_tripwire(battery: Battery) -> list[dict[str, Any]]:

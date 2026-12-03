@@ -55,21 +55,25 @@ class Client:
         if upload is not None:
             cmd += ["--form", f"file=@{upload};type=application/pdf"]
         cmd.append(self.base + route)
+        is_launch = method == "POST" and route.partition("?")[0].endswith("/execute")
+        status = None
         try:
             raw = subprocess.check_output(cmd, input=json.dumps(body).encode() if body is not None else None)
-        except subprocess.CalledProcessError as exc:
-            if method == "POST" and "/execute?" in route:
-                session = route.partition("/execute?")[0]
+            data, code = raw.rsplit(b"\n", 1)
+            status = int(code)
+            display(f"{method} /api{route} -> {status}")
+            accepted = (expected,) if isinstance(expected, int) else expected
+            if status not in accepted:
+                raise RuntimeError(f"Unexpected HTTP {status} for {route}")
+            result = data if binary else (json.loads(data) if data else None)
+            if is_launch and status == 202:
+                require(isinstance(result, dict) and isinstance(result.get("run_id"), str) and result["run_id"].strip(), "Missing run ID")
+            return (status, result) if isinstance(expected, tuple) else result
+        except (subprocess.CalledProcessError, ValueError, RuntimeError) as exc:
+            if is_launch and (status is None or status == 408 or not 400 <= status < 500):
+                session = route.rpartition("/execute")[0]
                 raise RuntimeError(f"Unknown execution outcome. Inspect GET /api{session}/runs before another launch.") from exc
             raise
-        data, code = raw.rsplit(b"\n", 1)
-        status = int(code)
-        display(f"{method} /api{route} -> {status}")
-        accepted = (expected,) if isinstance(expected, int) else expected
-        if status not in accepted:
-            raise RuntimeError(f"Unexpected HTTP {status} for {route}")
-        result = data if binary else (json.loads(data) if data else None)
-        return (status, result) if isinstance(expected, tuple) else result
 
 
 def compose(api, session, state_id):
@@ -122,13 +126,20 @@ def review_prompt(api, session):
     display("Review this prompt before running the model:\n" + json.dumps(snapshot["authored_surface"], indent=2))
     require(snapshot["is_live_review"] and snapshot["node_id"] == "read_page", "Unexpected prompt card")
     confirm("Approve the displayed prompt and run it on the fixture page?")
-    api.request("POST", route + "/resolve", body={"choice": "accepted_as_drafted", "reviewed_anchor": snapshot["anchor"]})
+    resolved = api.request("POST", route + "/resolve", body={"choice": "accepted_as_drafted", "reviewed_anchor": snapshot["anchor"]})
+    return resolved["new_state"]["id"]
 
 
-def execute(api, session):
-    revision = api.request("GET", session + "/state/head")["state_id"]
+def execute(api, session, revision):
+    changed = "The session head has changed since approval. Stop and review the current workflow."
+
+    def check_head():
+        head = api.request("GET", session + "/state/head")
+        require(head["state_id"] == revision, changed)
+
+    check_head()
     state = api.request("GET", session + "/state")
-    require(state["id"] == revision, "Revision changed")
+    require(state["id"] == revision, changed)
     nodes = {n["id"]: n for n in state["nodes"]}
     require(
         set(nodes) == {"extract_pages", "read_page"} and nodes["read_page"]["options"]["profile"] == "standard",
@@ -137,6 +148,7 @@ def execute(api, session):
     validation = api.request("POST", session + "/validate?state_id=" + revision)
     require(validation["is_valid"] and validation["readiness"]["execution_ready"], f"Validation blocked: {validation['errors']}")
     route = session + "/execute?state_id=" + revision
+    check_head()
     status, response = api.request("POST", route, expected=(202, 428))
     if status == 428:
         detail = response["detail"]
@@ -149,6 +161,7 @@ def execute(api, session):
         )
         display("Model call scope: " + guard["summary"])
         confirm("Authorize the displayed model call scope?")
+        check_head()
         response = api.request("POST", route, expected=202, body={"fanout_ack_token": guard["ack_token"]})
     run = "/runs/" + response["run_id"]
     deadline = time.monotonic() + 300
@@ -163,7 +176,7 @@ def execute(api, session):
     result = api.request("GET", run + "/results")
     accounting = result["accounting"]
     require(accounting["source"]["rows_processed"] == 1 and accounting["tokens"]["failed"] == 0, "Unexpected run accounting")
-    return revision, run
+    return run
 
 
 def walkthrough(api):
@@ -185,8 +198,8 @@ def walkthrough(api):
         },
     )
     compose(api, session, state["id"])
-    review_prompt(api, session)
-    revision, run = execute(api, session)
+    revision = review_prompt(api, session)
+    run = execute(api, session, revision)
     manifest = api.request("GET", run + "/outputs")
     for artifact in manifest["artifacts"]:
         if not artifact["downloadable"]:

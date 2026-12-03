@@ -845,19 +845,22 @@ export const useExecutionStore = create<ExecutionState>((set, get) => ({
         fanoutAck === undefined && secretAck === undefined && stateId === undefined
           ? await api.executePipeline(sessionId)
           : await api.executePipeline(sessionId, fanoutAck, secretAck, stateId, executionKey);
+      let cleanupError: string | null = null;
+      if (storageKey) {
+        try {
+          // The launch can be confirmed after navigation or after a newer key was issued.
+          if (sessionStorage.getItem(storageKey) === executionKey) {
+            sessionStorage.removeItem(storageKey);
+          }
+        } catch {
+          cleanupError = "Run confirmed. Browser storage could not clear its execution key; another attempt in this tab may reopen this run.";
+        }
+      }
       if (!shouldApplyExecutionResult(sessionId, requestSeq, authGeneration)) {
         if (requestSeq === executionRequestSeq) {
           set({ isExecuting: false });
         }
         return null;
-      }
-      let cleanupError: string | null = null;
-      if (storageKey) {
-        try {
-          sessionStorage.removeItem(storageKey);
-        } catch {
-          cleanupError = "Run confirmed. Browser storage could not clear its execution key; another attempt in this tab may reopen this run.";
-        }
       }
       set({
         error: cleanupError,

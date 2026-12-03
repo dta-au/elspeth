@@ -304,13 +304,17 @@ class RunCeremony:
         before the raise propagates into ``best_effort``) is the audit trace.
         """
 
+        total_duration = time.perf_counter() - start_time
+        factory.run_lifecycle.finalize_run(RunStatus.FAILED, coordination_token=coordination_token)
+        self.emit_failed_summary(run_id, factory, total_duration, result)
+
+    def emit_failed_summary(self, run_id: str, factory: RecorderFactory, total_duration: float, result: RunResult | None = None) -> None:
+        """Publish RunFinished and RunSummary for a durably failed run."""
         # Rows processed: the live counter is the canonical per-source-row
         # figure (one per row pulled from the source). The audit's figure counts
         # only rows with a completed outcome, which a failed run's in-flight
         # rows lack, so it is used only when there is no live result.
         live_rows_processed = None if result is None else result.rows_processed
-        total_duration = time.perf_counter() - start_time
-        factory.run_lifecycle.finalize_run(RunStatus.FAILED, coordination_token=coordination_token)
         # A Tier-1 error from this derive ends the ceremony here, before
         # RunFinished, as a Tier-1 ``finalize_run`` error does.
         failed_result = _failed_result_from_audit(factory, run_id)
