@@ -9,9 +9,10 @@ is compared with the source run before the run can finish successfully.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from hashlib import sha256
 from types import MappingProxyType
+from typing import TypedDict
 
 from elspeth.contracts.enums import CallType, NodeType, RunMode, RunStatus
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError, VerificationMismatchError
@@ -39,6 +40,44 @@ from elspeth.contracts.sink_effects import (
 from elspeth.core.landscape.execution.sink_effect_attempt_results import decode_sink_effect_returned_result
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.engine.executors.sink_effects import SinkEffectCoordinator
+
+
+class _DiversionAttribution(TypedDict):
+    ordinal: int
+    reason_hash: str
+    error_hash: str
+
+
+def durable_diversion_attributions(raw: object) -> Iterator[tuple[int, str, str]]:
+    """Read the closed diversion entries from thawed plan or attempt evidence."""
+    if type(raw) is not list:
+        raise AuditIntegrityError("effect diversion attribution must be a list")
+    for item in raw:
+        if type(item) is not dict:
+            raise AuditIntegrityError("effect diversion attribution is not a mapping")
+        if set(item) != {"ordinal", "reason_hash", "error_hash"}:
+            raise AuditIntegrityError("effect diversion attribution has a divergent field set")
+        ordinal, reason_hash, error_hash = item["ordinal"], item["reason_hash"], item["error_hash"]
+        if (
+            type(ordinal) is not int
+            or ordinal < 0
+            or type(reason_hash) is not str
+            or len(reason_hash) != 64
+            or any(char not in "0123456789abcdef" for char in reason_hash)
+            or type(error_hash) is not str
+            or len(error_hash) != 16
+            or any(char not in "0123456789abcdef" for char in error_hash)
+        ):
+            raise AuditIntegrityError("effect diversion attribution is incomplete or invalid")
+        yield ordinal, reason_hash, error_hash
+
+
+def _merge_source_attribution(raw: object, attribution: dict[int, tuple[str, str]]) -> None:
+    for ordinal, reason_hash, error_hash in durable_diversion_attributions(deep_thaw(raw)):
+        value = (reason_hash, error_hash)
+        if ordinal in attribution and attribution[ordinal] != value:
+            raise AuditIntegrityError("source sink diversion attribution sources diverge")
+        attribution[ordinal] = value
 
 
 class VirtualReplaySinkEffect:
@@ -109,40 +148,18 @@ class VirtualReplaySinkEffect:
             dispositions = dispositions_by_scope[scope]
             attribution: dict[int, tuple[str, str]] = {}
 
-            def merge_attribution(evidence: Mapping[str, object], attribution: dict[int, tuple[str, str]]) -> None:
-                if "diversion_attribution" not in evidence:
-                    return
-                raw = deep_thaw(evidence["diversion_attribution"])
-                if type(raw) is not list:
-                    raise AuditIntegrityError("source sink diversion attribution must be a list")
-                for item in raw:
-                    if type(item) is not dict or set(item) != {"ordinal", "reason_hash", "error_hash"}:
-                        raise AuditIntegrityError("source sink diversion attribution has a divergent field set")
-                    ordinal, reason_hash, error_hash = item["ordinal"], item["reason_hash"], item["error_hash"]
-                    if (
-                        type(ordinal) is not int
-                        or ordinal < 0
-                        or type(reason_hash) is not str
-                        or len(reason_hash) != 64
-                        or any(char not in "0123456789abcdef" for char in reason_hash)
-                        or type(error_hash) is not str
-                        or len(error_hash) != 16
-                        or any(char not in "0123456789abcdef" for char in error_hash)
-                    ):
-                        raise AuditIntegrityError("source sink diversion attribution is invalid")
-                    value = (reason_hash, error_hash)
-                    if ordinal in attribution and attribution[ordinal] != value:
-                        raise AuditIntegrityError("source sink diversion attribution sources diverge")
-                    attribution[ordinal] = value
-
-            merge_attribution(SinkEffectCoordinator._load_plan(effect).safe_evidence, attribution)
+            plan_evidence = SinkEffectCoordinator._load_plan(effect).safe_evidence
+            if "diversion_attribution" in plan_evidence:
+                _merge_source_attribution(plan_evidence["diversion_attribution"], attribution)
             for attempt in repository.get_attempts(effect.effect_id):
                 if (
                     attempt.state is SinkEffectAttemptState.RETURNED
                     and attempt.action in (SinkEffectAttemptAction.COMMIT, SinkEffectAttemptAction.RECONCILE)
                     and attempt.evidence_json is not None
                 ):
-                    merge_attribution(decode_sink_effect_returned_result(attempt.action, attempt.evidence_json).evidence, attribution)
+                    evidence = decode_sink_effect_returned_result(attempt.action, attempt.evidence_json).evidence
+                    if "diversion_attribution" in evidence:
+                        _merge_source_attribution(evidence["diversion_attribution"], attribution)
             members = repository.get_members(effect.effect_id)
             if set(attribution) != {member.ordinal for member in members if member.prepared_disposition == "diverted"}:
                 raise AuditIntegrityError("source sink effect is missing durable diversion attribution")
@@ -176,7 +193,7 @@ class VirtualReplaySinkEffect:
         source_dispositions = self._source_dispositions()
         accepted: list[int] = []
         diverted: list[int] = []
-        attribution: list[dict[str, object]] = []
+        attribution: list[_DiversionAttribution] = []
         for member in members:
             key = (member.ingest_sequence, member.lineage_hash, member.payload_hash)
             if key not in source_dispositions:
@@ -188,6 +205,8 @@ class VirtualReplaySinkEffect:
             if disposition == "accepted":
                 accepted.append(member.ordinal)
             else:
+                if reason_hash is None or error_hash is None:
+                    raise AuditIntegrityError("source sink diversion is missing its recorded hashes")
                 diverted.append(member.ordinal)
                 attribution.append({"ordinal": member.ordinal, "reason_hash": reason_hash, "error_hash": error_hash})
         target = f"virtual-replay://{ctx.run_id}/{self._sink_node_id}"
