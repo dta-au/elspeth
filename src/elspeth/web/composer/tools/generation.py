@@ -2605,6 +2605,18 @@ _GET_AUDIT_INFO_DECLARATION = ToolDeclaration(
 )
 
 
+class _ModelListPayload(TypedDict):
+    models: list[str]
+    count: int
+    truncated: bool
+
+
+class _ModelProvidersPayload(TypedDict):
+    providers: dict[str, int]
+    total_models: int
+    hint: str
+
+
 def _execute_list_models(
     args: dict[str, Any],
     state: CompositionState,
@@ -2643,6 +2655,7 @@ def _execute_list_models(
     provider = validated.provider
     limit = validated.limit
 
+    data: _ModelListPayload | _ModelProvidersPayload
     if provider is not None and type(provider) is str:
         normalised = provider.rstrip("/")
         if normalised == OPENROUTER_LITELLM_PREFIX.rstrip("/"):
@@ -2660,7 +2673,7 @@ def _execute_list_models(
         else:
             filtered = [m for m in all_models if m.startswith(provider)]
         truncated = len(filtered) > limit
-        data: dict[str, Any] = {
+        data = {
             "models": filtered[:limit],
             "count": len(filtered),
             "truncated": truncated,

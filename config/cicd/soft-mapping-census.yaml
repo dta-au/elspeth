@@ -897,7 +897,7 @@ files:
   src/elspeth/web/composer/tools/generation.py:
     Mapping[str, Any]: 20
     boundary: 4
-    dict[str, Any]: 13
+    dict[str, Any]: 12
   src/elspeth/web/composer/tools/outputs.py:
     dict[str, Any]: 7
   src/elspeth/web/composer/tools/reports.py:
@@ -1083,6 +1083,6 @@ totals:
   Mapping[str, object]: 311
   MutableMapping[str, Any]: 9
   boundary: 70
-  dict[str, Any]: 1087
+  dict[str, Any]: 1086
   dict[str, object]: 389
-  soft: 2606
+  soft: 2605
