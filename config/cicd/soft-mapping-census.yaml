@@ -792,7 +792,7 @@ files:
     Mapping[str, object]: 1
   src/elspeth/web/composer/llm_response_parsing.py:
     Mapping[str, Any]: 2
-    dict[str, Any]: 9
+    dict[str, Any]: 8
   src/elspeth/web/composer/no_tool_policy.py:
     Mapping[str, Any]: 1
   src/elspeth/web/composer/path_canonicalization.py:
@@ -1083,6 +1083,6 @@ totals:
   Mapping[str, object]: 311
   MutableMapping[str, Any]: 9
   boundary: 70
-  dict[str, Any]: 1084
+  dict[str, Any]: 1083
   dict[str, object]: 389
-  soft: 2603
+  soft: 2602

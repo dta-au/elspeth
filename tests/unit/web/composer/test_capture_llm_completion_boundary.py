@@ -8,7 +8,9 @@ provider facts; nothing is coerced or fabricated.
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+import json
+from dataclasses import replace
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
@@ -16,6 +18,7 @@ from elspeth.web.composer.provider_gateway import (
     _capture_composer_llm_completion_fields,
     _MalformedLLMResponseError,
 )
+from elspeth.web.composer.provider_thinking import native_thinking_blocks
 
 
 def test_malformed_choices_raises_malformed_llm_response_error() -> None:
@@ -60,3 +63,38 @@ def test_well_formed_response_is_admitted() -> None:
     admitted, tool_calls, _metadata = _capture_composer_llm_completion_fields(response)
     assert admitted.content == "hello"
     assert tool_calls == ()
+
+
+def test_captured_diagnostics_and_native_replay_detach_in_their_own_shapes() -> None:
+    detail = {"nested": [1, None, {"selected": True}]}
+    block = {"type": "thinking", "thinking": "selected a tool", "signature": "opaque"}
+    message = SimpleNamespace(content="hello", tool_calls=None, reasoning_details=[detail], thinking_blocks=[block])
+    response = SimpleNamespace(choices=[SimpleNamespace(message=message)])
+
+    _, _, metadata = _capture_composer_llm_completion_fields(response)
+    detail["nested"].append("changed")
+    block["thinking"] = "changed"
+
+    details = metadata.reasoning_details
+    assert type(details) is tuple and type(details[0]) is MappingProxyType
+    assert details == ({"nested": (1, None, {"selected": True})},)
+    assert type(metadata.thinking_blocks) is tuple and type(metadata.thinking_blocks[0]) is MappingProxyType
+    assert json.dumps(native_thinking_blocks(metadata.thinking_blocks)) == (
+        '[{"type": "thinking", "thinking": "selected a tool", "signature": "opaque"}]'
+    )
+
+
+def test_replaced_metadata_still_detaches_caller_owned_mappings() -> None:
+    message = SimpleNamespace(content="hello", tool_calls=None)
+    response = SimpleNamespace(choices=[SimpleNamespace(message=message)])
+    _, _, metadata = _capture_composer_llm_completion_fields(response)
+    diagnostic = {"nested": {"selected": "original"}}
+    native = {"type": "thinking", "thinking": "original", "signature": "opaque"}
+
+    replaced = replace(metadata, reasoning_details=diagnostic, thinking_blocks=(MappingProxyType(native),))
+    diagnostic["nested"]["selected"] = "changed"
+    native["thinking"] = "changed"
+
+    assert type(replaced.reasoning_details) is MappingProxyType
+    assert replaced.reasoning_details == {"nested": {"selected": "original"}}
+    assert replaced.thinking_blocks == ({"type": "thinking", "thinking": "original", "signature": "opaque"},)
