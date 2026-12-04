@@ -8,7 +8,9 @@ from unittest.mock import create_autospec
 
 import pytest
 
+from elspeth.composer_mcp.server import _dispatch_tool
 from elspeth.contracts.composer_audit import ComposerToolStatus
+from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.discovery_cache import serialize_tool_result
@@ -41,6 +43,50 @@ def _options() -> dict[str, Any]:
         "mode": "write",
         "collision_policy": "auto_increment",
     }
+
+
+@pytest.mark.parametrize(
+    ("existing", "choice", "expected"),
+    [
+        pytest.param(False, {}, None, id="new-omitted"),
+        pytest.param(False, {"on_write_failure": None}, None, id="new-null"),
+        pytest.param(False, {"on_write_failure": "discard"}, "discard", id="new-explicit"),
+        pytest.param(True, {}, "failures", id="existing-omitted"),
+        pytest.param(True, {"on_write_failure": None}, None, id="existing-null"),
+        pytest.param(True, {"on_write_failure": "discard"}, "discard", id="existing-replaced"),
+    ],
+)
+def test_set_output_failure_choice_on_web_and_mcp(
+    tmp_path: Path, existing: bool, choice: dict[str, str | None], expected: str | None
+) -> None:
+    failure_sink = OutputSpec(
+        name="failures", plugin="json", options={**_options(), "path": "outputs/test-session/failures.json"}, on_write_failure="discard"
+    )
+    old_output = OutputSpec(name="main", plugin="json", options=_options(), on_write_failure="failures")
+    state = replace(_empty_state(), outputs=(old_output, failure_sink) if existing else (failure_sink,))
+    arguments = {"sink_name": "main", "plugin": "json", "options": _options(), **choice}
+    catalog = create_catalog_service()
+    context = _context()
+    real_web = execute_tool(
+        "set_output", arguments, state, context.catalog, plugin_snapshot=context.plugin_snapshot, validate_arguments=True
+    )
+    mcp = _dispatch_tool("set_output", arguments, state, catalog, tmp_path, mcp_root_authority=McpConfiguredRootAuthority(tmp_path))
+
+    assert real_web.success is mcp["success"] is (expected is not None)
+    assert mcp["state"] == real_web.updated_state.to_dict()
+    if expected is not None:
+        assert real_web.updated_state.version == state.version + 1
+        assert next(output for output in real_web.updated_state.outputs if output.name == "main").on_write_failure == expected
+    else:
+        assert real_web.updated_state is state
+        web_error = real_web.validation.errors[0]
+        assert web_error.error_code == "failure_route_required"
+        assert web_error.message == (
+            "on_write_failure requires an explicit non-empty failure choice for a new component. "
+            "Supply 'discard' or an eligible named route; null and empty values are not choices. "
+            "Omit the field only to preserve an existing component's choice."
+        )
+        assert mcp["validation"]["errors"][0] == web_error.to_dict()
 
 
 def _saved_state() -> CompositionState:

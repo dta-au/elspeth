@@ -67,7 +67,8 @@ def _handle_set_output(
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    return _execute_set_output(arguments, state, context)
+    validated = _validate_mutation_arguments(_SetOutputArgumentsModel, arguments, "set_output arguments")
+    return _execute_set_output(validated, state, context)
 
 
 _SET_OUTPUT_DECLARATION = ToolDeclaration(
@@ -137,12 +138,11 @@ _REMOVE_OUTPUT_DECLARATION = ToolDeclaration(
 
 
 def _execute_set_output(
-    args: dict[str, Any],
+    validated: _SetOutputArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
     """Add or replace a pipeline output (sink)."""
-    validated = _validate_mutation_arguments(_SetOutputArgumentsModel, args, "set_output arguments")
     existing = next((output for output in state.outputs if output.name == validated.sink_name), None)
     try:
         on_write_failure = resolve_failure_route_choice(

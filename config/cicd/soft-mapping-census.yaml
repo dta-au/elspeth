@@ -899,7 +899,7 @@ files:
     boundary: 4
     dict[str, Any]: 12
   src/elspeth/web/composer/tools/outputs.py:
-    dict[str, Any]: 7
+    dict[str, Any]: 6
   src/elspeth/web/composer/tools/reports.py:
     boundary: 1
   src/elspeth/web/composer/tools/schema_contract.py:
@@ -1083,6 +1083,6 @@ totals:
   Mapping[str, object]: 311
   MutableMapping[str, Any]: 9
   boundary: 70
-  dict[str, Any]: 1086
+  dict[str, Any]: 1085
   dict[str, object]: 389
-  soft: 2605
+  soft: 2604

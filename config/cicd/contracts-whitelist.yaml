@@ -870,7 +870,6 @@ allowed_dict_patterns:
   - "src/elspeth/web/composer/tools/transforms.py:_execute_remove_node:args"
   - "src/elspeth/web/composer/tools/transforms.py:_execute_remove_edge:args"
   - "src/elspeth/web/composer/tools/transforms.py:_execute_set_metadata:args"
-  - "src/elspeth/web/composer/tools/outputs.py:_execute_set_output:args"
   - "src/elspeth/web/composer/tools/outputs.py:_execute_remove_output:args"
   # Handler wrappers normalize signatures for the tool registry (Sub-4x).
   # Arguments are LLM-provided JSON dicts — inherently dynamic.
