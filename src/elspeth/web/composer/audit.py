@@ -55,6 +55,7 @@ import rfc8785
 from pydantic import BaseModel, ValidationError
 
 from elspeth.contracts.composer_audit import (
+    CanonicalValidationDiagnostic,
     ComposerToolInvocation,
     ComposerToolRecorder,
     ComposerToolStatus,
@@ -1418,7 +1419,7 @@ VALIDATION_ERROR_MESSAGES: Final[Mapping[str, str]] = MappingProxyType(
 )
 
 
-def canonicalize_pydantic_cause(exc: BaseException | None) -> list[dict[str, Any]] | None:
+def canonicalize_pydantic_cause(exc: BaseException | None) -> list[CanonicalValidationDiagnostic] | None:
     """Canonicalize a Pydantic ``ValidationError`` chained on ``__cause__``.
 
     F2 disposition (spec §4.2.6): promoted-handler ``ToolArgumentError``
@@ -1497,7 +1498,7 @@ def canonicalize_pydantic_cause(exc: BaseException | None) -> list[dict[str, Any
             return "invalid_value"
         return "invalid"
 
-    canonicalized: list[dict[str, Any]] = []
+    canonicalized: list[CanonicalValidationDiagnostic] = []
     for err in raw_errors[:_MAX_PYDANTIC_CAUSE_ERRORS]:
         code = error_code(err["type"])
         loc = [
@@ -1522,7 +1523,7 @@ def canonicalize_pydantic_cause(exc: BaseException | None) -> list[dict[str, Any
     return canonicalized
 
 
-def canonicalize_schema_violations(violations: tuple[SchemaViolation, ...]) -> list[dict[str, Any]] | None:
+def canonicalize_schema_violations(violations: tuple[SchemaViolation, ...]) -> list[CanonicalValidationDiagnostic] | None:
     """Render S-gate violations in the pydantic canonicaliser's shape (S1 T9).
 
     The violations are already closed (owned ``SchemaViolation``: declared

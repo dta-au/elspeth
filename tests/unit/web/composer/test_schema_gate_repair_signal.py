@@ -26,7 +26,7 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from elspeth.composer_mcp.server import create_server
-from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus
+from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
@@ -177,8 +177,8 @@ async def _run_schema_turn(
 
 async def _compose_arg_error(
     service: ComposerServiceImpl, session_id: str, *, name: str, arguments: object, current_state_id: str | None = None
-) -> tuple[dict[str, Any], str]:
-    """Run one compose-loop turn with one bad call; return (audited payload, LLM tool-message text)."""
+) -> tuple[dict[str, Any], str, ComposerToolInvocation]:
+    """Run one compose-loop turn with one bad call and return both wire outputs and the invocation."""
     llm = _raw_call_llm(name=name, raw_arguments=json.dumps(arguments))
     result = await _run_schema_turn(service, session_id, llm, current_state_id=current_state_id)
     assert len(result.tool_invocations) == 1
@@ -193,7 +193,7 @@ async def _compose_arg_error(
     assert type(content) is str
     # The model reads exactly what the audit row records.
     assert json.loads(content) == audited
-    return audited, content
+    return audited, content, invocation
 
 
 # ---------------------------------------------------------------------------
@@ -204,7 +204,7 @@ async def _compose_arg_error(
 @pytest.mark.asyncio
 async def test_out_of_bounds_limit_names_the_declared_field(fake_composer_service: ComposerServiceImpl, result_session_id: str) -> None:
     """RED premise (measured, ``t9-baseline-texts.log``): today the payload is the error text alone."""
-    audited, _ = await _compose_arg_error(fake_composer_service, result_session_id, name="list_models", arguments={"limit": 0})
+    audited, _, _ = await _compose_arg_error(fake_composer_service, result_session_id, name="list_models", arguments={"limit": 0})
 
     assert audited["validation_errors"] == [{"loc": ["limit"], "msg": _MSG_BOUNDS, "type": "out_of_bounds"}]
     assert "repair_instruction" not in audited
@@ -218,7 +218,7 @@ async def test_out_of_bounds_limit_names_the_declared_field(fake_composer_servic
 async def test_extra_key_is_unexpected_at_its_parent_and_never_echoed(
     fake_composer_service: ComposerServiceImpl, result_session_id: str
 ) -> None:
-    audited, content = await _compose_arg_error(
+    audited, content, _ = await _compose_arg_error(
         fake_composer_service, result_session_id, name="list_models", arguments={"limit": 5, _KEY_CANARY: 1}
     )
 
@@ -232,7 +232,7 @@ async def test_extra_key_is_unexpected_at_its_parent_and_never_echoed(
 async def test_zero_argument_tool_rejection_tells_planner_to_send_empty_object(
     fake_composer_service: ComposerServiceImpl, result_session_id: str, unexpected_key: str
 ) -> None:
-    audited, content = await _compose_arg_error(
+    audited, content, _ = await _compose_arg_error(
         fake_composer_service, result_session_id, name="preview_pipeline", arguments={unexpected_key: 1}
     )
 
@@ -245,12 +245,28 @@ async def test_zero_argument_tool_rejection_tells_planner_to_send_empty_object(
 async def test_root_extra_property_repair_names_only_declared_properties(
     fake_composer_service: ComposerServiceImpl, result_session_id: str
 ) -> None:
-    audited, content = await _compose_arg_error(
-        fake_composer_service, result_session_id, name="list_models", arguments={"limit": 5, _KEY_CANARY: 1}
+    audited, content, invocation = await _compose_arg_error(
+        fake_composer_service, result_session_id, name="list_models", arguments={"limit": 5, _KEY_CANARY: "rejected-schema-value"}
     )
 
     assert audited["repair_instruction"] == "Remove unsupported root properties. Allowed properties: limit, provider."
-    assert _KEY_CANARY not in content
+    # The release writes repair guidance last to the model and sorts keys for audit.
+    assert content == (
+        """{"error": "Tool 'list_models' failed: 'tool arguments' must be an object conforming to the declared argument schema, """
+        """got invalid_schema", "validation_errors": [{"loc": [], "msg": "Unexpected value", "type": "unexpected"}], """
+        """"repair_instruction": "Remove unsupported root properties. Allowed properties: limit, provider."}"""
+    )
+    assert invocation.result_canonical == (
+        """{"error":"Tool 'list_models' failed: 'tool arguments' must be an object conforming to the declared argument schema, """
+        """got invalid_schema","repair_instruction":"Remove unsupported root properties. Allowed properties: limit, provider.","""
+        """"validation_errors":[{"loc":[],"msg":"Unexpected value","type":"unexpected"}]}"""
+    )
+    assert invocation.result_hash == "8a114c148d85418879cdeeccdf5ba4840aa6c982d1164649addb714f2adc481c"
+    assert invocation.error_category is ToolArgumentErrorCategory.SCHEMA_SHAPE
+    assert invocation.version_after is None
+    for rejected in (_KEY_CANARY, "rejected-schema-value"):
+        assert rejected not in content
+        assert rejected not in invocation.result_canonical
 
 
 @pytest.mark.asyncio
@@ -269,7 +285,7 @@ async def test_strict_zero_argument_rejection_names_wire_marker(
     fake_composer_service: ComposerServiceImpl, result_session_id: str, arguments: dict[str, Any]
 ) -> None:
     fake_composer_service._planner_dialect = ToolContractDialect.OPENAI_STRICT
-    audited, content = await _compose_arg_error(fake_composer_service, result_session_id, name="preview_pipeline", arguments=arguments)
+    audited, content, _ = await _compose_arg_error(fake_composer_service, result_session_id, name="preview_pipeline", arguments=arguments)
 
     assert audited["error"] == (
         "Tool 'preview_pipeline' takes no semantic arguments. Call it with {\"_elspeth_no_arguments\": true} exactly."
@@ -361,15 +377,39 @@ def test_undeclared_path_segment_becomes_generic(source_key: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_more_than_eight_violations_collapse_to_one_truncated_entry(
-    fake_composer_service: ComposerServiceImpl, result_session_id: str
+@pytest.mark.parametrize("count", [8, 9])
+async def test_diagnostic_cap_preserves_eight_violations_and_truncates_nine(
+    fake_composer_service: ComposerServiceImpl, result_session_id: str, count: int
 ) -> None:
-    # Nine wrong-typed items: nine jsonschema errors, one past the cap.
-    arguments = {"blob_ids": list(range(9)), "on_success": "rows"}
+    canary = "rejected-blob-id-value"
+    arguments = {"blob_ids": [{"value": canary}] * count, "on_success": "rows"}
 
-    audited, _ = await _compose_arg_error(fake_composer_service, result_session_id, name="set_source_from_blobs", arguments=arguments)
+    audited, content, invocation = await _compose_arg_error(
+        fake_composer_service, result_session_id, name="set_source_from_blobs", arguments=arguments
+    )
 
-    assert audited["validation_errors"] == [{"loc": [], "msg": "Validation produced more than 8 errors", "type": "truncated"}]
+    release_error = (
+        "Tool 'set_source_from_blobs' failed: 'tool arguments' must be an object conforming to the declared argument schema. "
+        "Match the tool's declared JSON types. Supply object and array fields as actual JSON objects and arrays, not strings "
+        "containing JSON., got invalid_schema"
+    )
+    if count == 8:
+        assert audited["validation_errors"] == [{"loc": ["blob_ids", "index"], "msg": _MSG_TYPE, "type": "invalid_type"}] * 8
+        feedback_diagnostics = ", ".join(['{"loc": ["blob_ids", "index"], "msg": "Value has invalid type", "type": "invalid_type"}'] * 8)
+        audit_diagnostics = ",".join(['{"loc":["blob_ids","index"],"msg":"Value has invalid type","type":"invalid_type"}'] * 8)
+        result_hash = "103c16e51e0fd4ecc578d69464daac61271e31aadf4244cc5fc492293c7c44c5"
+    else:
+        assert audited["validation_errors"] == [{"loc": [], "msg": "Validation produced more than 8 errors", "type": "truncated"}]
+        feedback_diagnostics = '{"loc": [], "msg": "Validation produced more than 8 errors", "type": "truncated"}'
+        audit_diagnostics = '{"loc":[],"msg":"Validation produced more than 8 errors","type":"truncated"}'
+        result_hash = "e61a61a762326f59d21b4b8726f326368dc7f74144854ee997443f811e97516c"
+    assert content == f'{{"error": "{release_error}", "validation_errors": [{feedback_diagnostics}]}}'
+    assert invocation.result_canonical == f'{{"error":"{release_error}","validation_errors":[{audit_diagnostics}]}}'
+    assert invocation.result_hash == result_hash
+    assert invocation.error_category is ToolArgumentErrorCategory.SCHEMA_SHAPE
+    assert invocation.version_after is None
+    assert canary not in invocation.result_canonical
+    assert canary not in content
 
 
 # ---------------------------------------------------------------------------
@@ -398,12 +438,37 @@ async def test_interpretation_review_extra_key_is_unexpected_and_not_echoed(
     state_id = await _seed_state(fake_composer_service, result_session_id)
     arguments = {"affected_node_id": "n1", "kind": "vague_term", "user_term": "term", _KEY_CANARY: True}
 
-    audited, content = await _compose_arg_error(
+    audited, content, _ = await _compose_arg_error(
         fake_composer_service, result_session_id, name="request_interpretation_review", arguments=arguments, current_state_id=state_id
     )
 
     assert audited["validation_errors"] == [{"loc": [], "msg": _MSG_UNEXPECTED, "type": "unexpected"}]
     assert _KEY_CANARY not in content
+
+
+@pytest.mark.asyncio
+async def test_session_tool_argument_error_without_diagnostics_preserves_parent_outputs(
+    fake_composer_service: ComposerServiceImpl, result_session_id: str
+) -> None:
+    """A review request on a fresh session produces a plain ARG_ERROR."""
+    arguments = {"affected_node_id": "n1", "kind": "vague_term", "user_term": "private-review-term"}
+    audited, content, invocation = await _compose_arg_error(
+        fake_composer_service, result_session_id, name="request_interpretation_review", arguments=arguments
+    )
+
+    assert set(audited) == {"error"}
+    release_error = (
+        "Tool 'request_interpretation_review' failed: 'composition_state_id' must be a persisted composition state; "
+        "call set_pipeline or another state-staging tool successfully, wait for its tool result, "
+        "then call request_interpretation_review, got missing current_state_id"
+    )
+    assert content == f'{{"error": "{release_error}"}}'
+    assert invocation.result_canonical == f'{{"error":"{release_error}"}}'
+    assert invocation.result_hash == "30a86007825771a4d369e8f2a3d0f6000f513311939256206997acaa1f62dc2e"
+    assert invocation.error_category is ToolArgumentErrorCategory.SEMANTIC_RULE
+    assert invocation.version_after is None
+    assert "private-review-term" not in content
+    assert "private-review-term" not in invocation.result_canonical
 
 
 # ---------------------------------------------------------------------------

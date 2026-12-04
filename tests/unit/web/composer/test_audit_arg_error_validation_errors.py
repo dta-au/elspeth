@@ -30,7 +30,11 @@ from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.web.composer.audit import canonicalize_pydantic_cause
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.redaction import SetSourceArgumentsModel
+from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.tool_error_payloads import arg_error_payload
+from elspeth.web.composer.tools._dispatch import require_schema_valid_arguments
+
+from .test_schema_gate_repair_signal import _compose_arg_error
 
 
 class _IntFieldModel(BaseModel):
@@ -88,11 +92,11 @@ def _make_list_index_error() -> ValidationError:
     raise AssertionError("model_validate should have raised")
 
 
-def _make_hostile_validation_error() -> ValidationError:
+def _make_hostile_validation_error(item_errors: int = 4) -> ValidationError:
     try:
         _HostileValidationModel.model_validate(
             {
-                "items": {_PYDANTIC_LOC_CANARY: [[["bad"] * 4]]},
+                "items": {_PYDANTIC_LOC_CANARY: [[["bad"] * item_errors]]},
                 "secret": "trigger",
             }
         )
@@ -209,6 +213,23 @@ def test_canonicalize_pydantic_cause_is_closed_bounded_and_canary_free() -> None
         for entry in result
     )
     assert all(len(entry["msg"]) <= 64 for entry in result)
+
+
+@pytest.mark.parametrize("count", [8, 9])
+def test_canonicalize_pydantic_cause_preserves_eight_errors_and_truncates_nine(count: int) -> None:
+    cause = _make_hostile_validation_error(item_errors=count - 1)
+    assert cause.error_count() == count
+    assert len(cause.errors()[0]["loc"]) == 5
+
+    if count == 8:
+        assert canonicalize_pydantic_cause(cause) == [
+            *([{"loc": ["field", "item", "index", "index"], "msg": "Value has invalid type", "type": "invalid_type"}] * 7),
+            {"loc": ["field"], "msg": "Value is invalid", "type": "invalid_value"},
+        ]
+    else:
+        assert canonicalize_pydantic_cause(cause) == [
+            {"loc": [], "msg": "Validation produced more than 8 errors", "type": "truncated"},
+        ]
 
 
 def test_real_schema_fields_remain_distinguishable_in_payload() -> None:
@@ -335,6 +356,38 @@ def test_arg_error_payload_factory_strips_hostile_pydantic_loc_and_message() -> 
     serialized = json.dumps(arg_error_payload(arg_err, "set_metadata"), sort_keys=True)
     assert _PYDANTIC_LOC_CANARY not in serialized
     assert _PYDANTIC_MESSAGE_CANARY not in serialized
+
+
+@pytest.mark.asyncio
+async def test_promoted_handler_pydantic_rejection_preserves_parent_outputs(
+    fake_composer_service: ComposerServiceImpl, result_session_id: str
+) -> None:
+    # A whitespace-only name passes the declared schema before the handler's model rejects it.
+    rejected_name = "\t\u2003\n"
+    arguments = {"patch": {"name": rejected_name}}
+    require_schema_valid_arguments("set_metadata", arguments)
+
+    audited, content, invocation = await _compose_arg_error(
+        fake_composer_service, result_session_id, name="set_metadata", arguments=arguments
+    )
+
+    assert audited["validation_errors"] == [{"loc": ["patch", "name"], "msg": "Value is invalid", "type": "invalid_value"}]
+    assert "repair_instruction" not in audited
+    release_error = (
+        "Tool 'set_metadata' failed: 'set_metadata arguments' must be object conforming to _SetMetadataArgumentsModel, got ValidationError"
+    )
+    assert content == (
+        f'{{"error": "{release_error}", '
+        '"validation_errors": [{"loc": ["patch", "name"], "msg": "Value is invalid", "type": "invalid_value"}]}'
+    )
+    assert invocation.result_canonical == (
+        f'{{"error":"{release_error}","validation_errors":[{{"loc":["patch","name"],"msg":"Value is invalid","type":"invalid_value"}}]}}'
+    )
+    assert invocation.result_hash == "7845e40be0787e1ef70dc7220cf16214db814e5efbfc5a6ab17f8827c330b526"
+    assert invocation.error_category is ToolArgumentErrorCategory.MODEL_VALIDATION
+    assert invocation.version_after is None
+    assert json.dumps(rejected_name)[1:-1] not in content
+    assert json.dumps(rejected_name, ensure_ascii=False)[1:-1] not in invocation.result_canonical
 
 
 def test_tool_argument_error_code_still_reads_constructed_instances() -> None:

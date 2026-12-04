@@ -757,7 +757,7 @@ files:
     dict[str, Any]: 12
   src/elspeth/web/composer/audit.py:
     Mapping[str, Any]: 8
-    dict[str, Any]: 4
+    dict[str, Any]: 1
     dict[str, object]: 6
   src/elspeth/web/composer/audit_storage.py:
     dict[str, Any]: 1
@@ -805,7 +805,7 @@ files:
     Mapping[str, Any]: 6
   src/elspeth/web/composer/pipeline_planner.py:
     Mapping[str, Any]: 28
-    dict[str, Any]: 26
+    dict[str, Any]: 25
     dict[str, object]: 2
   src/elspeth/web/composer/pipeline_proposal.py:
     Mapping[str, Any]: 20
@@ -873,8 +873,7 @@ files:
     Mapping[str, Any]: 10
     dict[str, Any]: 7
   src/elspeth/web/composer/tool_error_payloads.py:
-    Mapping[str, Any]: 3
-    dict[str, Any]: 1
+    Mapping[str, Any]: 2
   src/elspeth/web/composer/tools/_common.py:
     Mapping[str, Any]: 41
     Mapping[str, object]: 5
@@ -1079,10 +1078,10 @@ files:
   src/elspeth/web/shareable_reviews/service.py:
     dict[str, object]: 1
 totals:
-  Mapping[str, Any]: 811
+  Mapping[str, Any]: 810
   Mapping[str, object]: 311
   MutableMapping[str, Any]: 9
   boundary: 70
-  dict[str, Any]: 1096
+  dict[str, Any]: 1091
   dict[str, object]: 388
-  soft: 2615
+  soft: 2609

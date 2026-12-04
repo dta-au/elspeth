@@ -30,7 +30,7 @@ from pydantic import BaseModel, ConfigDict
 from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import Engine
 
-from elspeth.contracts.composer_audit import PrivateReceivedDiagnostic, ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import CanonicalValidationDiagnostic, PrivateReceivedDiagnostic, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import (
     ComposerContextBudgetRecord,
     ComposerLLMCall,
@@ -2770,7 +2770,7 @@ class _PlannerFeedbackError(TypedDict):
     schema_violations: NotRequired[list[_SchemaViolation]]
     schema_violations_withheld: NotRequired[int]
     error_category: NotRequired[str]
-    validation_errors: NotRequired[list[dict[str, Any]]]
+    validation_errors: NotRequired[list[CanonicalValidationDiagnostic]]
 
 
 class _PlannerValidationFeedback(TypedDict):
