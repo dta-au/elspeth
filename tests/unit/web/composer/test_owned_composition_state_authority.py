@@ -289,6 +289,22 @@ def test_owned_state_authority_names_an_explicit_null_encoding_of_an_absent_fiel
         restore_owned_composition_state_authority(payload, version=1)
 
 
+def test_malformed_metadata_keeps_ordinary_and_strict_reader_errors() -> None:
+    raw = dict(_state().to_dict())
+    authority = _authority_payload()
+    del raw["metadata"]["description"]
+    del authority["metadata"]["description"]
+
+    with pytest.raises(KeyError) as ordinary:
+        CompositionState.from_dict(raw)
+    assert ordinary.value.args == ("description",)
+
+    with pytest.raises(AuditIntegrityError, match=r"^owned composition-state authority payload is malformed$") as strict:
+        restore_owned_composition_state_authority(authority, version=1)
+    assert type(strict.value.__cause__) is KeyError
+    assert strict.value.__cause__.args == ("description",)
+
+
 @pytest.mark.parametrize(
     "node",
     [

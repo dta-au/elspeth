@@ -16,6 +16,7 @@ from uuid import uuid4
 
 import pytest
 
+from elspeth.web.composer.state import CompositionState
 from elspeth.web.sessions.converters import pipeline_dict_from_record, state_from_record
 from elspeth.web.sessions.protocol import CompositionStateRecord
 
@@ -52,6 +53,49 @@ def _make_record(**overrides: Any) -> CompositionStateRecord:
     }
     defaults.update(overrides)
     return CompositionStateRecord(**defaults)
+
+
+@pytest.mark.parametrize(
+    ("plural", "has_legacy", "direct_names", "record_names"),
+    [
+        pytest.param("populated", False, ("primary",), ("primary",), id="plural-only"),
+        pytest.param("omitted", True, ("source",), ("source",), id="legacy-only"),
+        pytest.param("empty", True, ("source",), (), id="empty-plural-with-legacy"),
+        pytest.param("populated", True, ("primary",), ("primary",), id="conflicting-nonempty"),
+    ],
+)
+def test_state_readers_keep_their_own_plural_and_legacy_precedence(plural, has_legacy, direct_names, record_names) -> None:
+    legacy = {"plugin": "csv", "on_success": "old", "options": {"path": "old.csv"}, "on_validation_failure": "discard"}
+    named = {**legacy, "on_success": "new", "options": {"path": "new.csv"}}
+    sources = None if plural == "omitted" else {"primary": named} if plural == "populated" else {}
+    raw = {"version": 3, "nodes": [], "edges": [], "outputs": [], "metadata": {"name": "History", "description": ""}}
+    if sources is not None:
+        raw["sources"] = sources
+    if has_legacy:
+        raw["source"] = legacy
+    record = _make_record(
+        version=3,
+        sources=sources,
+        source=legacy if has_legacy else None,
+        nodes=None,
+        edges=None,
+        outputs=None,
+        metadata_=raw["metadata"],
+    )
+
+    for restored, names in ((CompositionState.from_dict(raw), direct_names), (state_from_record(record), record_names)):
+        written = restored.to_dict()
+        expected_sources = {name: legacy if name == "source" else named for name in names}
+        assert tuple(written["sources"]) == names
+        assert written == {
+            "version": 3,
+            "metadata": {"name": "History", "description": ""},
+            "sources": expected_sources,
+            "nodes": [],
+            "edges": [],
+            "outputs": [],
+        }
+        assert CompositionState.from_dict(written) == restored
 
 
 class TestStateFromRecord:
@@ -159,3 +203,14 @@ class TestTier1MetadataCrash:
         record = _make_record(metadata_=None)
         with pytest.raises(ValueError, match="None metadata_"):
             state_from_record(record)
+
+    def test_missing_metadata_field_keeps_the_reader_failure(self) -> None:
+        with pytest.raises(KeyError) as caught:
+            state_from_record(_make_record(metadata_={"name": "Missing description"}))
+
+        assert caught.value.args == ("description",)
+
+    def test_present_metadata_values_are_not_coerced_by_the_reader(self) -> None:
+        record = _make_record(metadata_={"name": 123, "description": None})
+
+        assert state_from_record(record).to_dict()["metadata"] == {"name": 123, "description": None}

@@ -146,11 +146,17 @@ async def test_e2e_state_seed_route_disabled_rejects_before_body_validation(tmp_
 
 
 @pytest.mark.asyncio
-async def test_e2e_state_seed_route_persists_canonical_state(tmp_path: Path) -> None:
+@pytest.mark.parametrize("legacy", [False, True], ids=["plural", "legacy-singular"])
+async def test_e2e_state_seed_route_persists_canonical_state(tmp_path: Path, legacy: bool) -> None:
     app, service = _make_app(tmp_path, e2e_state_seed_enabled=True)
     client = TestClient(app)
     session = await service.create_session("alice", "Seed", "local")
     seeded = _valid_state(tmp_path, session_id=str(session.id))
+    current_payload = seeded.to_dict()
+    payload = dict(current_payload)
+    if legacy:
+        del payload["sources"]
+        payload["source"] = current_payload["sources"]["source"]
 
     async def _pass_preflight(*_args, **_kwargs):
         return ValidationResult(is_valid=True, checks=[], errors=[], readiness=_ready_readiness())
@@ -158,7 +164,7 @@ async def test_e2e_state_seed_route_persists_canonical_state(tmp_path: Path) -> 
     with patch("elspeth.web.sessions.routes._helpers._runtime_preflight_for_state", side_effect=_pass_preflight):
         response = client.post(
             f"/api/sessions/{session.id}/state/e2e-seed",
-            json={"state": seeded.to_dict()},
+            json={"state": payload},
         )
 
     assert response.status_code == 200, response.text
@@ -256,14 +262,24 @@ async def test_e2e_state_seed_route_surfaces_pending_review_cards(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_e2e_state_seed_route_rejects_invalid_state_json(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "state",
+    [
+        pytest.param({"version": 1}, id="missing-sections"),
+        pytest.param(
+            {"version": 1, "nodes": [], "edges": [], "outputs": [], "metadata": {"name": "Missing description"}},
+            id="missing-metadata-field",
+        ),
+    ],
+)
+async def test_e2e_state_seed_route_rejects_invalid_state_json(tmp_path: Path, state: dict[str, object]) -> None:
     app, service = _make_app(tmp_path, e2e_state_seed_enabled=True)
     client = TestClient(app)
     session = await service.create_session("alice", "Seed", "local")
 
     response = client.post(
         f"/api/sessions/{session.id}/state/e2e-seed",
-        json={"state": {"version": 1}},
+        json={"state": state},
     )
 
     assert response.status_code == 400

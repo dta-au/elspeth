@@ -674,6 +674,13 @@ def _composer_source_name_validation_message(source_name: str) -> str | None:
     return None
 
 
+class _PipelineMetadataReadFields(TypedDict):
+    """The two observed keys, with the legacy reader's uncoerced values."""
+
+    name: Any
+    description: Any
+
+
 @dataclass(frozen=True, slots=True)
 class PipelineMetadata:
     """Pipeline-level metadata.
@@ -685,7 +692,7 @@ class PipelineMetadata:
     description: str = ""
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> Self:
+    def from_dict(cls, d: _PipelineMetadataReadFields) -> Self:
         """Reconstruct from a plain dict (inverse of to_dict serialisation)."""
         return cls(
             name=d["name"],
@@ -8956,12 +8963,22 @@ class CompositionState:
         if not raw_sources and "source" in d and d["source"] is not None:
             raw_sources = {"source": d["source"]}
         sources = {name: SourceSpec.from_dict(source) for name, source in raw_sources.items()}
+        nodes = tuple(NodeSpec.from_dict(node) for node in d["nodes"])
+        edges = tuple(EdgeSpec.from_dict(edge) for edge in d["edges"])
+        outputs = tuple(OutputSpec.from_dict(output) for output in d["outputs"])
+        raw_metadata = d["metadata"]
+        # Only the required keys are admitted here. Legacy values are not
+        # coerced to the writer's string type.
+        metadata_fields: _PipelineMetadataReadFields = {
+            "name": raw_metadata["name"],
+            "description": raw_metadata["description"],
+        }
         return cls(
             sources=sources,
-            nodes=tuple(NodeSpec.from_dict(n) for n in d["nodes"]),
-            edges=tuple(EdgeSpec.from_dict(e) for e in d["edges"]),
-            outputs=tuple(OutputSpec.from_dict(o) for o in d["outputs"]),
-            metadata=PipelineMetadata.from_dict(d["metadata"]),
+            nodes=nodes,
+            edges=edges,
+            outputs=outputs,
+            metadata=PipelineMetadata.from_dict(metadata_fields),
             version=d["version"],
         )
 
