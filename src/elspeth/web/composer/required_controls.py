@@ -927,13 +927,14 @@ def wire_required_controls_state(
     an internal integrity failure, never permission to publish the uncovered
     input state.
     """
-    candidate = state.to_dict()
+    stored = state.to_dict()
+    candidate = dict(stored)
     candidate["outputs"] = [
         {
             **{key: value for key, value in output.items() if key != "name"},
             "sink_name": output["name"],
         }
-        for output in candidate["outputs"]
+        for output in stored["outputs"]
     ]
     finalized = wire_required_controls(candidate, snapshot, catalog)
     if finalized is candidate:

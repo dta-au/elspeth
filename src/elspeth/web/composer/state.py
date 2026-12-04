@@ -21,6 +21,14 @@ from jinja2 import TemplateSyntaxError
 from pydantic import TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
 
+from elspeth.contracts.composer_state import (
+    CompositionNodePayload,
+    CompositionOutputPayload,
+    CompositionSourcePayload,
+    CompositionStatePayload,
+)
+from elspeth.contracts.composer_state import EdgeType as EdgeType
+from elspeth.contracts.composer_state import NodeType as NodeType
 from elspeth.contracts.enums import UNIQUE_NODE_NAMES_RULE, OutputMode
 from elspeth.contracts.enums import NodeType as RuntimeNodeType
 from elspeth.contracts.field_collision import can_overwrite_input_fields
@@ -130,11 +138,9 @@ if TYPE_CHECKING:
     # Runtime import would be circular: the resolver imports this module.
     from elspeth.web.composer._producer_resolver import ProducerEntry, ProducerResolver
 
-NodeType = Literal["transform", "gate", "aggregation", "coalesce", "row_union", "queue", "collector"]
-EdgeType = Literal["on_success", "on_error", "route_true", "route_false", "fork"]
 CoalesceBranches = tuple[str, ...] | Mapping[str, str]
 
-# DERIVED from the ``NodeType`` Literal above, never restated: this one
+# DERIVED from the shared ``NodeType`` Literal, never restated: this one
 # constant is an operand of BOTH node-kind drift guards (yaml_generator's
 # lowering guard and the capability-skill guidance pin), so deriving it here
 # re-points both at the authority ``NodeSpec.node_type`` is annotated
@@ -145,7 +151,7 @@ COMPOSER_NODE_TYPES: frozenset[str] = frozenset(get_args(NodeType))
 # The composer-authorable vocabulary is a PARTITION of the runtime graph
 # vocabulary (``contracts.enums.NodeType``, stored in ``nodes.node_type``):
 # every runtime kind except the two the composer authors as ``sources:`` and
-# ``outputs`` rather than as nodes. The Literal above stays hand-written
+# ``outputs`` rather than as nodes. The Literal stays hand-written
 # (it is the type ``NodeSpec.node_type`` carries); the enum is the derived
 # operand, so a kind added on either side without the other fails at import.
 _RUNTIME_KINDS_THE_COMPOSER_DOES_NOT_AUTHOR_AS_NODES: Final[frozenset[str]] = frozenset(
@@ -8828,14 +8834,14 @@ class CompositionState:
 
     # --- Serialization ---
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> CompositionStatePayload:
         """Recursively unwrap frozen containers to plain Python types.
 
         Converts MappingProxyType -> dict, tuple -> list recursively.
         The result is suitable for yaml.dump() and JSON serialization.
         """
 
-        result: dict[str, Any] = {
+        result: CompositionStatePayload = {
             "version": self.version,
             "metadata": {
                 "name": self.metadata.name,
@@ -8848,7 +8854,7 @@ class CompositionState:
         }
 
         for source_name, source in self.sources.items():
-            source_dict: dict[str, Any] = {
+            source_dict: CompositionSourcePayload = {
                 "plugin": source.plugin,
                 "on_success": source.on_success,
                 "options": deep_thaw(source.options),
@@ -8862,7 +8868,7 @@ class CompositionState:
             result["sources"][source_name] = source_dict
 
         for node in self.nodes:
-            node_dict: dict[str, Any] = {
+            node_dict: CompositionNodePayload = {
                 "id": node.id,
                 "node_type": node.node_type,
                 "plugin": node.plugin,
@@ -8913,7 +8919,7 @@ class CompositionState:
             )
 
         for output in self.outputs:
-            output_dict: dict[str, Any] = {
+            output_dict: CompositionOutputPayload = {
                 "name": output.name,
                 "plugin": output.plugin,
                 "options": deep_thaw(output.options),
@@ -8926,8 +8932,8 @@ class CompositionState:
         return result
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> Self:
-        """Reconstruct from a plain dict (inverse of to_dict serialisation).
+    def from_dict(cls, d: Mapping[str, Any]) -> Self:
+        """Reconstruct from a serialized mapping (inverse of to_dict serialisation).
 
         Calls from_dict() on each nested Spec type. This is the only way
         to construct CompositionState from deserialised JSON (Spec AC #18).

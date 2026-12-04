@@ -703,9 +703,7 @@ allowed_dict_patterns:
   - "src/elspeth/web/composer/state.py:NodeSpec.from_dict:d"
   - "src/elspeth/web/composer/state.py:EdgeSpec.from_dict:d"
   - "src/elspeth/web/composer/state.py:OutputSpec.from_dict:d"
-  - "src/elspeth/web/composer/state.py:CompositionState.from_dict:d"
   - "src/elspeth/web/composer/state.py:CompositionState.with_metadata:patch"
-  - "src/elspeth/web/composer/state.py:CompositionState.to_dict:return"
   - "src/elspeth/web/composer/yaml_generator.py:_source_entry:source"
   - "src/elspeth/web/composer/yaml_generator.py:_source_entry:return"
   # Reads a serialized node dict from the same CompositionState shape as
@@ -999,7 +997,6 @@ allowed_dict_patterns:
   - "src/elspeth/web/composer/redaction.py:redact_source_storage_path:return"
   # Planner-visible projection of a serialized CompositionState (elspeth-c67fbbbd83):
   # same serialized-state dict shape as redact_source_storage_path above.
-  - "src/elspeth/web/composer/prompts.py:project_server_owned_option_metadata:serialized"
   - "src/elspeth/web/composer/prompts.py:project_server_owned_option_metadata:return"
   - "src/elspeth/web/interpretation_state.py:project_planner_context_interpretation_requirement:return"
   - "src/elspeth/web/composer/tools/blobs.py:_execute_create_blob:arguments"

@@ -20,6 +20,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, Self, TypedDict, cast
 from uuid import UUID
 
+from elspeth.contracts.composer_state import CompositionContentPayload, CompositionGraphPayload
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import FrozenJsonArray, deep_thaw, freeze_fields
 from elspeth.core.canonical import canonical_json, stable_hash
@@ -99,15 +100,10 @@ class PipelineProposalData(TypedDict):
     skill_hash: str
 
 
-class OwnedCompositionStateAuthorityData(TypedDict):
+class OwnedCompositionStateAuthorityData(CompositionContentPayload):
     """Closed, version-free authored-state proposal authority."""
 
     authority_kind: Literal["owned_composition_state.v1"]
-    sources: dict[str, dict[str, Any]]
-    nodes: list[dict[str, Any]]
-    edges: list[dict[str, Any]]
-    outputs: list[dict[str, Any]]
-    metadata: dict[str, Any]
 
 
 class OwnedCompositionStateSections(TypedDict):
@@ -120,14 +116,10 @@ class OwnedCompositionStateSections(TypedDict):
     metadata: dict[str, Any]
 
 
-class OwnedCompositionStateSetPipelineArguments(TypedDict):
+class OwnedCompositionStateSetPipelineArguments(CompositionGraphPayload):
     """Internal lossless set_pipeline execution/review projection."""
 
-    sources: dict[str, dict[str, Any]]
-    nodes: list[dict[str, Any]]
-    edges: list[dict[str, Any]]
     outputs: list[dict[str, Any]]
-    metadata: dict[str, Any]
 
 
 def _require_hash(value: object, field_name: str) -> None:

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import json
 from dataclasses import fields as dataclass_fields
 from pathlib import Path
 from typing import Any
@@ -149,6 +150,64 @@ def _collector_node(**overrides: Any) -> dict[str, Any]:
     }
     node.update(overrides)
     return node
+
+
+def _ordered_writer_state() -> CompositionState:
+    payload = _state_payload(
+        [
+            _collector_node(description="Collect pages"),
+            _structural_node(id="union_rows", node_type="row_union", branches={"right": "right", "left": "left"}),
+        ]
+    )
+    source = payload["sources"]["source"]
+    payload["sources"] = {
+        "zeta": {**source, "options": {"path": "zeta.csv", "schema": {"fields": ["a"]}}, "description": "First source"},
+        "alpha": {**source, "options": {"path": "alpha.csv"}},
+    }
+    payload["edges"] = [{"id": "e1", "from_node": "zeta", "to_node": "page_stitcher", "edge_type": "on_success", "label": None}]
+    payload["outputs"][0]["description"] = "Write rows"
+    return CompositionState.from_dict(payload)
+
+
+def _writer_bytes(state: CompositionState) -> str:
+    return json.dumps(state.to_dict(), ensure_ascii=False, separators=(",", ":"))
+
+
+def test_empty_writer_retains_release_bytes_and_content_hash() -> None:
+    state = CompositionState(sources={}, nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1)
+    assert _writer_bytes(state) == (
+        '{"version":1,"metadata":{"name":"Untitled Pipeline","description":""},"sources":{},"nodes":[],"edges":[],"outputs":[]}'
+    )
+    assert composition_content_hash(state) == "c282c7c31fe2f874488ac9d3d17ef660133a627246a2ea5982cd93a09ede451f"
+
+
+def test_ordered_writer_retains_release_bytes_and_detaches_options() -> None:
+    state = _ordered_writer_state()
+    before = _writer_bytes(state)
+    assert before == (
+        '{"version":1,"metadata":{"name":"Pinned","description":"Serialisation contract"},"sources":'
+        '{"zeta":{"plugin":"csv","on_success":"rows","options":{"path":"zeta.csv","schema":{"fields":["a"]}},'
+        '"on_validation_failure":"discard","description":"First source"},"alpha":{"plugin":"csv","on_success":"rows",'
+        '"options":{"path":"alpha.csv"},"on_validation_failure":"discard"}},"nodes":[{"id":"page_stitcher","node_type":"collector",'
+        '"plugin":"batch_stats","input":"pages","on_success":"out","on_error":null,"options":{},"description":"Collect pages",'
+        '"scope_name":"document_pages","scope_opener":"explode","scope_policy":"require_all"},{"id":"union_rows","node_type":"row_union",'
+        '"plugin":null,"input":"rows","on_success":"out","on_error":null,"options":{},"branches":{"right":"right","left":"left"}}],'
+        '"edges":[{"id":"e1","from_node":"zeta","to_node":"page_stitcher","edge_type":"on_success","label":null}],'
+        '"outputs":[{"name":"out","plugin":"json","options":{},"on_write_failure":"discard","description":"Write rows"}]}'
+    )
+    assert composition_content_hash(state) == "943738920650f986d2df262bef7afec15a0fc855cc6063f53854a758b1b9d55f"
+
+    written = state.to_dict()
+    schema = written["sources"]["zeta"]["options"]["schema"]
+    assert type(schema) is dict and type(schema["fields"]) is list
+    schema["fields"].append("changed")
+    branches = written["nodes"][1]["branches"]
+    assert type(branches) is dict
+    branches["right"] = "changed"
+    written["outputs"][0]["options"]["path"] = "changed"
+
+    assert _writer_bytes(state) == before
+    assert CompositionState.from_dict(state.to_dict()) == state
 
 
 @pytest.mark.parametrize(
