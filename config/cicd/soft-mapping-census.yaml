@@ -50,8 +50,6 @@ files:
     dict[str, Any]: 2
   src/elspeth/contracts/composer_planner_audit.py:
     dict[str, Any]: 1
-  src/elspeth/contracts/composer_state.py:
-    dict[str, object]: 4
   src/elspeth/contracts/config/protocols.py:
     Mapping[str, Any]: 1
   src/elspeth/contracts/config/runtime.py:
@@ -811,7 +809,7 @@ files:
     dict[str, object]: 2
   src/elspeth/web/composer/pipeline_proposal.py:
     Mapping[str, Any]: 20
-    dict[str, Any]: 9
+    dict[str, Any]: 7
   src/elspeth/web/composer/planner_authoring_aids.py:
     Mapping[str, object]: 5
     dict[str, Any]: 8
@@ -1041,7 +1039,8 @@ files:
   src/elspeth/web/sessions/operation_receipts.py:
     dict[str, Any]: 1
   src/elspeth/web/sessions/pending_interpretation.py:
-    Mapping[str, Any]: 27
+    Mapping[str, Any]: 21
+    Mapping[str, object]: 2
     boundary: 1
     dict[str, Any]: 6
     dict[str, object]: 1
@@ -1058,7 +1057,7 @@ files:
   src/elspeth/web/sessions/proposal_decoder.py:
     Mapping[str, Any]: 2
   src/elspeth/web/sessions/protocol.py:
-    Mapping[str, Any]: 38
+    Mapping[str, Any]: 36
   src/elspeth/web/sessions/routes/_helpers.py:
     Mapping[str, Any]: 4
     dict[str, Any]: 1
@@ -1076,17 +1075,17 @@ files:
     Mapping[str, Any]: 1
     dict[str, Any]: 2
   src/elspeth/web/sessions/service.py:
-    Mapping[str, Any]: 17
+    Mapping[str, Any]: 16
     dict[str, Any]: 1
   src/elspeth/web/shareable_reviews/file_manifest.py:
     dict[str, object]: 1
   src/elspeth/web/shareable_reviews/service.py:
     dict[str, object]: 1
 totals:
-  Mapping[str, Any]: 812
-  Mapping[str, object]: 311
+  Mapping[str, Any]: 803
+  Mapping[str, object]: 313
   MutableMapping[str, Any]: 9
   boundary: 70
-  dict[str, Any]: 1067
-  dict[str, object]: 393
-  soft: 2592
+  dict[str, Any]: 1065
+  dict[str, object]: 389
+  soft: 2579

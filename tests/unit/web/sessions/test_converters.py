@@ -214,3 +214,11 @@ class TestTier1MetadataCrash:
         record = _make_record(metadata_={"name": 123, "description": None})
 
         assert state_from_record(record).to_dict()["metadata"] == {"name": 123, "description": None}
+
+    def test_present_source_values_are_not_coerced_by_the_reader(self) -> None:
+        sources = {42: {"plugin": 17, "on_success": False, "options": 2, "on_validation_failure": 3}}
+        record = _make_record(sources=sources, metadata_={"name": 123, "description": None})
+
+        restored = state_from_record(record).to_dict()
+        assert restored["sources"] == sources
+        assert restored["metadata"] == {"name": 123, "description": None}

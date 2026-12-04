@@ -47,6 +47,7 @@ from elspeth.contracts.composer_interpretation import (
     InterpretationSurfaceOrigin,
 )
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
+from elspeth.contracts.composer_state import CompositionSourcesColumn
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json, stable_hash
@@ -5583,7 +5584,7 @@ class SessionServiceImpl:
                         raise InterpretationPlaceholderConsumedError(
                             "resolve_interpretation_event: reviewed content no longer matches the event's surfacing state"
                         )
-                final_sources: Mapping[str, Mapping[str, Any]] | None
+                final_sources: CompositionSourcesColumn | None
                 final_nodes: list[Mapping[str, Any]]
                 approved_prompt_artifact_hash: str | None
                 if kind is InterpretationKind.VAGUE_TERM:

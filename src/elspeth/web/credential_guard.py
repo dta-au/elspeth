@@ -362,7 +362,9 @@ def credential_material_tool_arguments_projection(
         if len(matches) != 1 or matches[0].node_type != "transform" or matches[0].plugin != "field_mapper":
             return projected
         serialized_nodes = credential_state.to_dict()["nodes"]
-        stored = next(node["options"] for node in serialized_nodes if node["id"] == node_id)
+        # Historical options are unvalidated here. Keep dict() as the
+        # conversion boundary, including its acceptance of iterable pairs.
+        stored: Any = next(node["options"] for node in serialized_nodes if node["id"] == node_id)
         merged = dict(stored)
         for key, value in patch.items():
             if value is None:

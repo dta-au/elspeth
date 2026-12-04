@@ -17,10 +17,16 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from dataclasses import fields as dataclass_fields
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, Self, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, Self, TypedDict, TypeGuard, cast
 from uuid import UUID
 
-from elspeth.contracts.composer_state import CompositionContentPayload, CompositionGraphPayload
+from elspeth.contracts.composer_state import (
+    CompositionContentPayload,
+    CompositionGraphPayload,
+    CompositionOutputPayload,
+    CompositionSourcePayload,
+    CompositionStatePayload,
+)
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import FrozenJsonArray, deep_thaw, freeze_fields
 from elspeth.core.canonical import canonical_json, stable_hash
@@ -100,10 +106,14 @@ class PipelineProposalData(TypedDict):
     skill_hash: str
 
 
-class OwnedCompositionStateAuthorityData(CompositionContentPayload):
-    """Closed, version-free authored-state proposal authority."""
+class _CompositionStateAuthorityProjection[SourceName = object](CompositionContentPayload[SourceName]):
+    """Version-free projection, with string keys only after admission."""
 
     authority_kind: Literal["owned_composition_state.v1"]
+
+
+class OwnedCompositionStateAuthorityData(_CompositionStateAuthorityProjection[str]):
+    """Closed proposal authority after exact source-name and round-trip checks."""
 
 
 class OwnedCompositionStateSections(TypedDict):
@@ -116,10 +126,18 @@ class OwnedCompositionStateSections(TypedDict):
     metadata: dict[str, Any]
 
 
-class OwnedCompositionStateSetPipelineArguments(CompositionGraphPayload):
+class _OwnedCompositionExecutionOutput(TypedDict):
+    sink_name: object
+    plugin: object
+    options: object
+    on_write_failure: object
+    description: NotRequired[object]
+
+
+class OwnedCompositionStateSetPipelineArguments[SourceName = object](CompositionGraphPayload[SourceName]):
     """Internal lossless set_pipeline execution/review projection."""
 
-    outputs: list[dict[str, Any]]
+    outputs: list[_OwnedCompositionExecutionOutput]
 
 
 def _require_hash(value: object, field_name: str) -> None:
@@ -269,9 +287,9 @@ def is_owned_composition_state_authority(value: Mapping[str, Any]) -> bool:
     return value.get("authority_kind") == OWNED_COMPOSITION_STATE_AUTHORITY
 
 
-def _project_owned_composition_state(state: CompositionState) -> OwnedCompositionStateAuthorityData:
+def _project_owned_composition_state(state: CompositionState) -> _CompositionStateAuthorityProjection:
     payload = state.to_dict()
-    return OwnedCompositionStateAuthorityData(
+    return _CompositionStateAuthorityProjection(
         authority_kind=OWNED_COMPOSITION_STATE_AUTHORITY,
         sources=payload["sources"],
         nodes=payload["nodes"],
@@ -293,7 +311,23 @@ def owned_composition_state_authority(state: CompositionState) -> OwnedCompositi
     # Reuse the strict restore path here so construction and reload admit the
     # exact same closed shape.
     restore_owned_composition_state_authority(authority, version=1)
-    return authority
+    sources = authority["sources"]
+    # Restore checks the detached authority's keys. Keys themselves are not
+    # thawed, so this reuses the same predicate to expose that proof on the
+    # original, freshly projected map without altering what gets persisted.
+    assert _only_string_source_names(sources)
+    return OwnedCompositionStateAuthorityData(
+        authority_kind=authority["authority_kind"],
+        sources=sources,
+        nodes=authority["nodes"],
+        edges=authority["edges"],
+        outputs=authority["outputs"],
+        metadata=authority["metadata"],
+    )
+
+
+def _only_string_source_names[SourceValue](sources: dict[object, SourceValue]) -> TypeGuard[dict[str, SourceValue]]:
+    return all(type(source_name) is str for source_name in sources)
 
 
 def _owned_composition_state_spec_entries(payload: Mapping[str, Any]) -> tuple[tuple[Any, type], ...]:
@@ -312,7 +346,7 @@ def _owned_composition_state_spec_entries(payload: Mapping[str, Any]) -> tuple[t
 
     sources = payload["sources"]
     metadata = payload["metadata"]
-    if type(sources) is not dict or any(type(source_name) is not str for source_name in sources):
+    if type(sources) is not dict or not _only_string_source_names(sources):
         raise AuditIntegrityError("owned composition-state authority sections are malformed")
     entries: list[tuple[Any, type]] = [(source, SourceSpec) for source in sources.values()]
     for section_key, spec in (("nodes", NodeSpec), ("edges", EdgeSpec), ("outputs", OutputSpec)):
@@ -493,9 +527,37 @@ def owned_composition_state_execution_arguments(
     authority: Mapping[str, Any],
     *,
     version: int,
-) -> OwnedCompositionStateSetPipelineArguments:
+) -> OwnedCompositionStateSetPipelineArguments[str]:
     """Build private set-pipeline execution arguments without losing state."""
-    return owned_composition_state_execution_arguments_from_restored(restore_owned_composition_state_authority(authority, version=version))
+    state = restore_owned_composition_state_authority(authority, version=version)
+    payload = state.to_dict()
+    # The restore boundary checked each source key before construction.
+    return _execution_arguments(payload, {name: payload["sources"][name] for name in state.sources})
+
+
+def _execution_output_from_restored(output: CompositionOutputPayload) -> _OwnedCompositionExecutionOutput:
+    projected: _OwnedCompositionExecutionOutput = {
+        "sink_name": output["name"],
+        "plugin": output["plugin"],
+        "options": output["options"],
+        "on_write_failure": output["on_write_failure"],
+    }
+    if "description" in output:
+        projected["description"] = output["description"]
+    return projected
+
+
+def _execution_arguments[SourceName](
+    payload: CompositionStatePayload,
+    sources: dict[SourceName, CompositionSourcePayload],
+) -> OwnedCompositionStateSetPipelineArguments[SourceName]:
+    return OwnedCompositionStateSetPipelineArguments(
+        sources=sources,
+        nodes=payload["nodes"],
+        edges=payload["edges"],
+        outputs=[_execution_output_from_restored(output) for output in payload["outputs"]],
+        metadata=payload["metadata"],
+    )
 
 
 def owned_composition_state_execution_arguments_from_restored(state: CompositionState) -> OwnedCompositionStateSetPipelineArguments:
@@ -509,18 +571,10 @@ def owned_composition_state_execution_arguments_from_restored(state: Composition
     to what a second restore of the same authority would emit).
     """
     payload = state.to_dict()
-    return OwnedCompositionStateSetPipelineArguments(
-        sources=payload["sources"],
-        nodes=payload["nodes"],
-        edges=payload["edges"],
-        outputs=[
-            {"sink_name": output["name"], **{key: value for key, value in output.items() if key != "name"}} for output in payload["outputs"]
-        ],
-        metadata=payload["metadata"],
-    )
+    return _execution_arguments(payload, payload["sources"])
 
 
-def owned_composition_state_review_arguments(authority: Mapping[str, Any]) -> OwnedCompositionStateSetPipelineArguments:
+def owned_composition_state_review_arguments(authority: Mapping[str, Any]) -> OwnedCompositionStateSetPipelineArguments[str]:
     """Return the familiar, manifest-redactable review projection.
 
     Blob identities and resolver-owned paths never enter this projection. The
@@ -529,8 +583,8 @@ def owned_composition_state_review_arguments(authority: Mapping[str, Any]) -> Ow
     from elspeth.web.interpretation_state import SOURCE_AUTHORING_KEY
 
     state = restore_owned_composition_state_authority(authority, version=1)
-    payload = owned_composition_state_execution_arguments_from_restored(state)
-    safe_sources: dict[str, Any] = {}
+    payload = state.to_dict()
+    safe_sources: dict[str, CompositionSourcePayload] = {}
     for source_name, source in state.sources.items():
         options = deep_thaw(source.options)
         for key in ("blob_ref", "path", "file", SOURCE_AUTHORING_KEY):
@@ -549,8 +603,7 @@ def owned_composition_state_review_arguments(authority: Mapping[str, Any]) -> Ow
             "options": options,
             "on_validation_failure": source.on_validation_failure,
         }
-    payload["sources"] = safe_sources
-    return payload
+    return _execution_arguments(payload, safe_sources)
 
 
 def pipeline_draft_hash(

@@ -20,6 +20,7 @@ from elspeth.contracts.composer_interpretation import (
     InterpretationKind,
     InterpretationSource,
 )
+from elspeth.contracts.composer_state import CompositionSourcesColumn
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
@@ -1016,7 +1017,7 @@ def _resolve_vague_term(
     user_term: str,
     llm_draft: str,
     accepted_value: str,
-) -> tuple[Mapping[str, Mapping[str, Any]] | None, list[Mapping[str, Any]], str | None]:
+) -> tuple[CompositionSourcesColumn | None, list[Mapping[str, Any]], str | None]:
     live_node = _find_llm_transform_node(
         state_record,
         affected_node_id=affected_node_id,
@@ -1171,7 +1172,7 @@ def _resolve_prompt_template_review(
     accepted_value: str,
     surfacing_structure_hash: str | None,
     file_snapshot: PromptReviewSnapshot | None = None,
-) -> tuple[Mapping[str, Mapping[str, Any]] | None, list[Mapping[str, Any]], str | None]:
+) -> tuple[CompositionSourcesColumn | None, list[Mapping[str, Any]], str | None]:
     node = _find_llm_transform_node(
         state_record,
         affected_node_id=affected_node_id,
@@ -1310,7 +1311,7 @@ def _resolve_invented_source(
     user_term: str,
     llm_draft: str,
     accepted_value: str,
-) -> tuple[Mapping[str, Mapping[str, Any]], list[Mapping[str, Any]], None]:
+) -> tuple[CompositionSourcesColumn, list[Mapping[str, Any]], None]:
     source_name = source_name_from_component_id(affected_node_id)
     if source_name is None:
         raise InterpretationNodeMissingError(
@@ -1366,7 +1367,7 @@ def _resolve_invented_source(
     patched_source["options"] = patched_options
     # Splice only the reviewed source back into the sources map. Every sibling
     # source carries its own independent review authority and is left untouched.
-    patched_sources = dict(sources_map)
+    patched_sources: dict[object, Mapping[str, object]] = dict(sources_map.items())
     patched_sources[source_name] = patched_source
     return patched_sources, list(state_record.nodes or ()), None
 
@@ -1379,7 +1380,7 @@ def _resolve_pipeline_decision_review(
     user_term: str,
     llm_draft: str,
     accepted_value: str,
-) -> tuple[Mapping[str, Mapping[str, Any]] | None, list[Mapping[str, Any]], None]:
+) -> tuple[CompositionSourcesColumn | None, list[Mapping[str, Any]], None]:
     node = _find_interpretation_review_node(
         state_record,
         affected_node_id=affected_node_id,
@@ -1442,7 +1443,7 @@ def _resolve_model_choice_review(
     user_term: str,
     llm_draft: str,
     accepted_value: str,
-) -> tuple[Mapping[str, Mapping[str, Any]] | None, list[Mapping[str, Any]], None]:
+) -> tuple[CompositionSourcesColumn | None, list[Mapping[str, Any]], None]:
     """Resolve an ``llm_model_choice`` review on an LLM node.
 
     Parallel to :func:`_resolve_pipeline_decision_review`. The reviewed
@@ -1527,7 +1528,7 @@ def _resolve_source_data_contract(
     user_term: str,
     llm_draft: str,
     accepted_value: str,
-) -> tuple[Mapping[str, Mapping[str, Any]], list[Mapping[str, Any]], None]:
+) -> tuple[CompositionSourcesColumn, list[Mapping[str, Any]], None]:
     """Resolve a ``source_data_contract`` acknowledgement (elspeth-da68332faf).
 
     Mirrors :func:`_resolve_invented_source` structurally, with two deliberate
@@ -1617,7 +1618,7 @@ def _resolve_source_data_contract(
     patched_source["options"] = patched_options
     # Splice only the acknowledged source back; sibling sources keep their own
     # independent review authority.
-    patched_sources = dict(sources_map)
+    patched_sources: dict[object, Mapping[str, object]] = dict(sources_map.items())
     patched_sources[source_name] = patched_source
     return patched_sources, list(state_record.nodes or ()), None
 

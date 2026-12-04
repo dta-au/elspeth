@@ -1,77 +1,88 @@
-"""Closed writer records for stored Composer state and proposal authority."""
+"""Writer records for Composer state and its private proposal projections.
+
+The stored reader accepts historical field values without validating their
+types. The writer owns the keys and the containers it builds, not the types
+of the stored leaves. A proposal's exact round trip does not validate them.
+"""
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Literal, NotRequired, TypedDict
 
 NodeType = Literal["transform", "gate", "aggregation", "coalesce", "row_union", "queue", "collector"]
 EdgeType = Literal["on_success", "on_error", "route_true", "route_false", "fork"]
 
+# The session DTOs also pass in-memory snapshots through before any database
+# JSON decoding. Either source key type can reach those callers. Mapping's
+# key type is invariant, so keep the string-keyed storage path expressible.
+type CompositionSourcesColumn = Mapping[str, Mapping[str, object]] | Mapping[object, Mapping[str, object]]
+
 
 class CompositionMetadataPayload(TypedDict):
-    name: str
-    description: str
+    name: object
+    description: object
 
 
 class CompositionSourcePayload(TypedDict):
-    plugin: str
-    on_success: str
-    options: dict[str, object]
-    on_validation_failure: str
-    description: NotRequired[str]
+    plugin: object
+    on_success: object
+    options: object
+    on_validation_failure: object
+    description: NotRequired[object]
 
 
 class CompositionNodePayload(TypedDict):
-    id: str
-    node_type: NodeType
-    plugin: str | None
-    input: str
-    on_success: str | None
-    on_error: str | None
-    options: dict[str, object]
-    condition: NotRequired[str]
-    routes: NotRequired[dict[str, str]]
-    fork_to: NotRequired[list[str]]
-    branches: NotRequired[list[str] | dict[str, str]]
-    policy: NotRequired[str]
-    merge: NotRequired[str]
-    trigger: NotRequired[dict[str, object]]
-    output_mode: NotRequired[str]
-    expected_output_count: NotRequired[int]
-    timeout_seconds: NotRequired[float]
-    description: NotRequired[str]
-    scope_name: NotRequired[str]
-    scope_opener: NotRequired[str]
-    scope_policy: NotRequired[str]
+    id: object
+    node_type: object
+    plugin: object
+    input: object
+    on_success: object
+    on_error: object
+    options: object
+    condition: NotRequired[object]
+    routes: NotRequired[object]
+    fork_to: NotRequired[list[object]]
+    branches: NotRequired[list[object] | dict[object, object]]
+    policy: NotRequired[object]
+    merge: NotRequired[object]
+    trigger: NotRequired[object]
+    output_mode: NotRequired[object]
+    expected_output_count: NotRequired[object]
+    timeout_seconds: NotRequired[object]
+    description: NotRequired[object]
+    scope_name: NotRequired[object]
+    scope_opener: NotRequired[object]
+    scope_policy: NotRequired[object]
 
 
 class CompositionEdgePayload(TypedDict):
-    id: str
-    from_node: str
-    to_node: str
-    edge_type: EdgeType
-    label: str | None
+    id: object
+    from_node: object
+    to_node: object
+    edge_type: object
+    label: object
 
 
 class CompositionOutputPayload(TypedDict):
-    name: str
-    plugin: str
-    options: dict[str, object]
-    on_write_failure: str
-    description: NotRequired[str]
+    name: object
+    plugin: object
+    options: object
+    on_write_failure: object
+    description: NotRequired[object]
 
 
-class CompositionGraphPayload(TypedDict):
+class CompositionGraphPayload[SourceName = object](TypedDict):
     """The sections shared by stored state and internal execution arguments."""
 
     metadata: CompositionMetadataPayload
-    sources: dict[str, CompositionSourcePayload]
+    sources: dict[SourceName, CompositionSourcePayload]
     nodes: list[CompositionNodePayload]
     edges: list[CompositionEdgePayload]
 
 
-class CompositionContentPayload(CompositionGraphPayload):
-    """The authored sections shared by state and owned proposal authority."""
+class CompositionContentPayload[SourceName = object](CompositionGraphPayload[SourceName]):
+    """The content sections shared by state and owned proposal authority."""
 
     outputs: list[CompositionOutputPayload]
 
@@ -79,4 +90,4 @@ class CompositionContentPayload(CompositionGraphPayload):
 class CompositionStatePayload(CompositionContentPayload):
     """Exact fields emitted by the stored Composer state writer."""
 
-    version: int
+    version: object

@@ -967,7 +967,7 @@ def _connection_consumer_claims(nodes: Sequence[NodeSpec]) -> list[tuple[str, st
     return claims
 
 
-def _serialize_branches(branches: CoalesceBranches) -> list[str] | dict[str, str]:
+def _serialize_branches(branches: CoalesceBranches) -> list[object] | dict[object, object]:
     """Serialize coalesce branches preserving list-vs-mapping semantics."""
     if isinstance(branches, Mapping):
         return dict(deep_thaw(branches))
@@ -8845,7 +8845,7 @@ class CompositionState:
         """Recursively unwrap frozen containers to plain Python types.
 
         Converts MappingProxyType -> dict, tuple -> list recursively.
-        The result is suitable for yaml.dump() and JSON serialization.
+        The writer does not validate values retained from a historical read.
         """
 
         result: CompositionStatePayload = {
@@ -8968,7 +8968,7 @@ class CompositionState:
         outputs = tuple(OutputSpec.from_dict(output) for output in d["outputs"])
         raw_metadata = d["metadata"]
         # Only the required keys are admitted here. Legacy values are not
-        # coerced to the writer's string type.
+        # coerced, even when the authored metadata expects strings.
         metadata_fields: _PipelineMetadataReadFields = {
             "name": raw_metadata["name"],
             "description": raw_metadata["description"],

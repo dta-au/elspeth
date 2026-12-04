@@ -82,7 +82,6 @@ from elspeth.web.composer.state import (
     CompositionState,
     EdgeSpec,
     NodeSpec,
-    NodeType,
     OutputSpec,
     PipelineMetadata,
     SourceSpec,
@@ -646,8 +645,8 @@ class _SemanticEdgeContractPayload(TypedDict):
 class _FullPipelineStateMetadataPayload(TypedDict):
     """Metadata payload nested in full get_pipeline_state responses."""
 
-    name: str | None
-    description: str | None
+    name: object
+    description: object
 
 
 class _FullPipelineStateInspectionPayload(TypedDict):
@@ -661,7 +660,7 @@ class _FullPipelineStateInspectionPayload(TypedDict):
 class _FullPipelineStatePayload(TypedDict):
     """Full-state payload returned by get_pipeline_state."""
 
-    sources: dict[str, dict[str, Any]]
+    sources: dict[object, dict[str, Any]]
     nodes: list[dict[str, Any]]
     outputs: list[dict[str, Any]]
     edges: list[dict[str, Any]]
@@ -4052,29 +4051,29 @@ def normalize_tool_result_validation(
 
 
 class _SetPipelineNodePayload(TypedDict):
-    """Exact node shape reconstructed for a set_pipeline request."""
+    """Exact projection keys, with leaves that may come from a stored node."""
 
-    id: str
-    node_type: NodeType
-    plugin: str | None
-    input: str
-    on_success: str | None
-    on_error: str | None
-    options: dict[str, JsonValue]
-    condition: str | None
-    routes: dict[str, str] | None
-    fork_to: list[str] | None
-    branches: list[str] | dict[str, str] | None
-    policy: str | None
-    merge: str | None
-    trigger: dict[str, JsonValue] | None
-    output_mode: str | None
-    expected_output_count: int | None
-    timeout_seconds: float | None
-    description: str | None
-    scope_name: str | None
-    scope_opener: str | None
-    scope_policy: str | None
+    id: object
+    node_type: object
+    plugin: object
+    input: object
+    on_success: object
+    on_error: object
+    options: object
+    condition: object
+    routes: object
+    fork_to: list[object] | None
+    branches: list[object] | dict[object, object] | None
+    policy: object
+    merge: object
+    trigger: object
+    output_mode: object
+    expected_output_count: object
+    timeout_seconds: object
+    description: object
+    scope_name: object
+    scope_opener: object
+    scope_policy: object
 
 
 def _serialize_authoring_options(options: Mapping[str, Any]) -> dict[str, JsonValue]:

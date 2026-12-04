@@ -49,6 +49,7 @@ from elspeth.contracts.composer_interpretation import (
     validate_surface_provenance,
 )
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
+from elspeth.contracts.composer_state import CompositionSourcesColumn
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields, require_int
 from elspeth.contracts.hashing import canonical_json, is_lower_sha256_hex
@@ -1052,7 +1053,7 @@ class CompositionStateData:
     """
 
     source: InitVar[Mapping[str, Any] | None] = None
-    sources: Mapping[str, Mapping[str, Any]] | None = None
+    sources: CompositionSourcesColumn | None = None
     nodes: Sequence[Mapping[str, Any]] | None = None
     edges: Sequence[Mapping[str, Any]] | None = None
     outputs: Sequence[Mapping[str, Any]] | None = None
@@ -1156,7 +1157,7 @@ class CompositionStateRecord:
     # from ``metadata_`` which carries user-facing PipelineMetadata. ``None``
     # is honest for revert/fork paths and for non-compose write paths.
     composer_meta: Mapping[str, Any] | None = None
-    sources: Mapping[str, Mapping[str, Any]] | None = None
+    sources: CompositionSourcesColumn | None = None
     source: Mapping[str, Any] | None = None
     # Effective reads retain the actual immutable row separately. Historical
     # version-list reads leave this unset and return the original snapshot.

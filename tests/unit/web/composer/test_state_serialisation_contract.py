@@ -31,7 +31,17 @@ from typing import Any
 
 import pytest
 
-from elspeth.web.composer.pipeline_proposal import composition_content_hash
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.core.canonical import stable_hash
+from elspeth.web.composer.pipeline_proposal import (
+    AbsentBase,
+    PipelineProposal,
+    composition_content_hash,
+    owned_composition_state_authority,
+    owned_composition_state_execution_arguments_from_restored,
+    owned_composition_state_review_arguments,
+    restore_owned_composition_state_authority,
+)
 from elspeth.web.composer.state import (
     CompositionState,
     EdgeSpec,
@@ -40,6 +50,7 @@ from elspeth.web.composer.state import (
     PipelineMetadata,
     SourceSpec,
 )
+from elspeth.web.composer.tools._common import _serialize_full_pipeline_state, _serialize_node
 
 _OWNED_STATE_SPECS = (PipelineMetadata, SourceSpec, NodeSpec, EdgeSpec, OutputSpec)
 
@@ -208,6 +219,112 @@ def test_ordered_writer_retains_release_bytes_and_detaches_options() -> None:
 
     assert _writer_bytes(state) == before
     assert CompositionState.from_dict(state.to_dict()) == state
+
+
+def _historical_writer_payload() -> dict[str, Any]:
+    return {
+        "version": 1,
+        "metadata": {"name": 123, "description": None},
+        "sources": {
+            "source": {"plugin": 17, "on_success": False, "options": 2, "on_validation_failure": 3, "description": 4},
+        },
+        "nodes": [
+            {
+                "id": 5,
+                "node_type": 6,
+                "plugin": 7,
+                "input": 8,
+                "on_success": 9,
+                "on_error": None,
+                "options": 10,
+                "routes": 11,
+                "fork_to": [12, {"branch": True}],
+                "branches": [13, False],
+                "trigger": 14,
+            }
+        ],
+        "edges": [{"id": 15, "from_node": 16, "to_node": 17, "edge_type": 18, "label": None}],
+        "outputs": [{"name": 19, "plugin": 20, "options": 21, "on_write_failure": 22, "description": 23}],
+    }
+
+
+def test_historical_scalars_keep_state_and_proposal_bytes() -> None:
+    incoming = _historical_writer_payload()
+    state = CompositionState.from_dict(incoming)
+    before = json.dumps(incoming, ensure_ascii=False, separators=(",", ":"))
+
+    assert _writer_bytes(state) == before
+    assert composition_content_hash(state) == "f622112f5bbe32361754a6c7436837a7ae43a05c91232db972438526c233a7de"
+
+    authority = owned_composition_state_authority(state)
+    proposal = PipelineProposal.create(pipeline=authority, base=AbsentBase(), repair_count=0, skill_hash=stable_hash("composer-skill"))
+    assert proposal.draft_hash == "1c2146b8c7c3ab4a2ddf1a595640f805c86d1f6e1d45c80cdb2ed46c6488ce78"
+    recovered_proposal = PipelineProposal.from_dict(proposal.to_dict())
+    recovered = restore_owned_composition_state_authority(recovered_proposal.pipeline, version=1)
+    assert _writer_bytes(recovered) == before
+
+    # Execution changes the spelling of only the sink's name. Neither the
+    # exact proposal round trip nor the projection validates these leaves.
+    execution = owned_composition_state_execution_arguments_from_restored(recovered)
+    assert execution["outputs"][0] == {"sink_name": 19, "plugin": 20, "options": 21, "on_write_failure": 22, "description": 23}
+    assert list(execution["outputs"][0]) == ["sink_name", "plugin", "options", "on_write_failure", "description"]
+    assert execution["metadata"] == incoming["metadata"]
+    assert execution["sources"] == incoming["sources"]
+
+    # Review already has a separate redaction step and expects source option
+    # containers. That step is not evidence about the other authored values.
+    incoming["sources"]["source"]["options"] = {"path": "withheld.csv", "schema": {"fields": ["a"]}}
+    review = owned_composition_state_review_arguments(owned_composition_state_authority(CompositionState.from_dict(incoming)))
+    assert review["metadata"] == incoming["metadata"]
+    assert review["sources"]["source"] == {
+        "plugin": 17,
+        "on_success": False,
+        "options": {"schema": {"fields": ["a"]}},
+        "on_validation_failure": 3,
+    }
+    assert review["outputs"] == execution["outputs"]
+
+
+def test_full_state_tool_projection_keeps_unchecked_values() -> None:
+    incoming = _historical_writer_payload()
+    incoming["sources"][42] = incoming["sources"].pop("source")
+    state = CompositionState.from_dict(incoming)
+
+    projected = _serialize_full_pipeline_state(state, requested_component="full")
+    assert projected["metadata"] == {"name": 123, "description": None}
+    assert list(projected["sources"]) == [42]
+    assert projected["nodes"] == [_serialize_node(state.nodes[0])]
+    assert projected["nodes"][0]["id"] == 5
+    assert projected["nodes"][0]["node_type"] == 6
+    assert projected["nodes"][0]["options"] == 10
+    assert projected["nodes"][0]["routes"] == 11
+    assert projected["nodes"][0]["fork_to"] == [12, {"branch": True}]
+    assert projected["nodes"][0]["trigger"] == 14
+
+
+@pytest.mark.parametrize("direct_version", [True, 1.5])
+def test_direct_reader_keeps_opaque_values_while_authority_validates_its_own_boundary(direct_version: bool | float) -> None:
+    payload = _historical_writer_payload()
+    source = payload["sources"]["source"]
+    opaque = object()
+    payload["version"] = direct_version
+    payload["metadata"]["name"] = opaque
+    payload["sources"] = {42: source}
+    payload["nodes"][0]["fork_to"] = [opaque]
+    payload["nodes"][0]["branches"] = {43: opaque}
+
+    written = CompositionState.from_dict(payload).to_dict()
+    assert written["version"] is direct_version
+    assert written["metadata"]["name"] is opaque
+    assert list(written["sources"]) == [42]
+    assert written["nodes"][0]["fork_to"] == [opaque]
+    assert written["nodes"][0]["branches"] == {43: opaque}
+
+    valid_authority = owned_composition_state_authority(CompositionState.from_dict(_historical_writer_payload()))
+    with pytest.raises(AuditIntegrityError, match="version must be a positive exact integer"):
+        restore_owned_composition_state_authority(valid_authority, version=direct_version)
+    with pytest.raises(AuditIntegrityError, match="authority sections are malformed"):
+        owned_composition_state_authority(CompositionState.from_dict(payload))
 
 
 @pytest.mark.parametrize(
