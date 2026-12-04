@@ -123,6 +123,51 @@ def test_build_set_pipeline_candidate_constructs_without_publishing(tmp_path: Pa
     assert state == _empty_state()
 
 
+@pytest.mark.parametrize(
+    ("output_container", "supplied", "missing_hint"),
+    [
+        pytest.param(list, False, True, id="list-omitted"),
+        pytest.param(list, True, False, id="list-empty"),
+        pytest.param(tuple, False, True, id="tuple-omitted"),
+        pytest.param(tuple, True, True, id="tuple-empty"),
+    ],
+)
+def test_output_option_presence_keeps_release_repair_for_direct_containers(
+    tmp_path: Path, output_container: type[list] | type[tuple], supplied: bool, missing_hint: bool
+) -> None:
+    args = _linear_args(tmp_path)
+    if supplied:
+        args["outputs"][0]["options"] = {}
+    else:
+        del args["outputs"][0]["options"]
+    args["outputs"] = output_container(args["outputs"])
+    state = _empty_state()
+
+    candidate = build_set_pipeline_candidate(args, state, _trained_context(data_dir=tmp_path))
+
+    assert not candidate.acceptable
+    assert candidate.result.updated_state is state
+    assert candidate.prepared_inline_blob is None
+    assert candidate.prepared_prompt_blobs == ()
+    error = candidate.result.validation.errors[0]
+    assert (error.error_code, error.rejected_component, error.plugin_identity) == (
+        "plugin_options_invalid",
+        "output:main",
+        ("sink", "json"),
+    )
+    common = (
+        "Invalid options for sink 'json': schema: Field required. Use 'schema: {mode: observed}' to infer types from data, "
+        "or provide explicit field definitions with mode (fixed/flexible).\npath: Field required"
+    )
+    repair = (
+        "Missing options. For json file sinks, include an options object with path, schema, mode, collision_policy. "
+        'Use this runnable output object and adjust the path/schema if needed: {"sink_name": "main", "plugin": "json", '
+        '"options": {"path": "outputs/main.json", "schema": {"mode": "observed"}, "mode": "write", '
+        '"collision_policy": "auto_increment"}, "on_write_failure": "discard"}. Empty options were rejected: '
+    )
+    assert error.message == f"Output 'main': {repair if missing_hint else ''}{common}"
+
+
 def test_omitted_on_error_refuses_transform_and_aggregation_but_preserves_gate_fail_fast(
     tmp_path: Path,
 ) -> None:

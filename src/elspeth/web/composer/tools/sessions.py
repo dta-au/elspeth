@@ -1970,15 +1970,10 @@ def build_set_pipeline_candidate(
     # entirely" from "operator supplied options: {}".  Post-Pydantic the
     # default-factory replaces an absent key with ``{}`` on the model side,
     # so we look at the raw ``args`` dict to recover the operator's
-    # original intent for the repair-hint branch.  The semantic-validation
-    # branch (file-sink collision policy, path allowlist) still runs on
-    # the validated dict.
-    # ``args`` is typed ``dict[str, Any]`` per the function signature
-    # (raw LLM tool-call payload). The Tier-3 LLM-boundary read is
-    # ``args.get("outputs")`` — the value may be absent, present-as-list,
-    # or present-as-some-other-shape; downstream isinstance checks
-    # narrow the value. A pre-isinstance on ``args`` itself is
-    # redundant (the type system already proves it is a Mapping).
+    # original intent for the repair-hint branch. The raw presence check
+    # only inspects lists. Direct callers can pass a tuple that Pydantic
+    # admits as a list, but its entries retain the missing-options repair
+    # behavior even if they supplied an empty options object.
     raw_outputs = args.get("outputs")
     # Root bare relative sink paths in the managed outputs pool exactly as
     # the canonical sink form does: "write it to colours.json" is the natural authoring form, and the
@@ -1986,7 +1981,7 @@ def build_set_pipeline_candidate(
     # segments are rejected outright; absolutes pass through to the S2
     # allowlist below. The canonical dict feeds validation AND the stored
     # OutputSpec so one runnable value flows everywhere.
-    canonical_out_options: dict[int, dict[str, Any]] = {}
+    canonical_out_options: dict[int, dict[str, JsonValue]] = {}
     # An output whose paths would not canonicalize has no entry below, so its
     # remaining checks are skipped outright rather than reading a missing
     # canonical option dict.
