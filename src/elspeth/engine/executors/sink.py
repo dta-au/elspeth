@@ -34,7 +34,7 @@ from elspeth.contracts.declaration_contracts import (
     registered_declaration_contracts_for_site,
 )
 from elspeth.contracts.diversion import RowDiversion
-from elspeth.contracts.enums import NodeStateStatus, RoutingMode, RunMode, TerminalOutcome, TerminalPath
+from elspeth.contracts.enums import NodeStateStatus, NodeType, RoutingMode, RunMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import (
     AuditIntegrityError,
     FrameworkBugError,
@@ -96,23 +96,90 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     import threading
 
+    from elspeth.contracts.routing import EdgeInfo
+    from elspeth.core.dag import ExecutionGraph
     from elspeth.core.landscape.factory import RecorderFactory
 
 
-def validate_original_header_target(factory: RecorderFactory, run_id: str, node_id: str, sink: SinkProtocol) -> OutputValidationResult:
+def _resume_target_headers(
+    factory: RecorderFactory, run_id: str, graph: ExecutionGraph, node_id: str, fields: set[str], target_fields: tuple[str, ...]
+) -> dict[str, str]:
+    """Read each incoming producer's evidence; walk through single-input transforms for fields it hasn't recorded yet."""
+    sources = factory.run_lifecycle.get_source_field_resolutions(run_id)
+
+    def producer_headers(edge: EdgeInfo) -> dict[str, str]:
+        stages = []
+        while True:
+            producer = graph.get_node_info(edge.from_node)
+            observed: dict[str, str] = {}
+            if edge.mode is not RoutingMode.DIVERT or producer.node_type is NodeType.SOURCE:
+                _, output = factory.data_flow.get_node_contracts(run_id, producer.node_id)
+                if output is not None:
+                    observed = {field.normalized_name: field.original_name for field in output.fields}
+            if producer.node_type is NodeType.SOURCE:
+                record = sources.get(producer.node_id)
+                mapping = record.resolution_mapping if record is not None else None
+                if mapping is None and len(graph.get_sources()) == 1:
+                    mapping = factory.run_lifecycle.get_source_field_resolution(run_id)
+                if mapping is not None:
+                    if len(set(mapping.values())) != len(mapping):
+                        raise ValueError("Source field-resolution mapping has duplicate normalized names")
+                    observed.update((key, original) for original, key in mapping.items())
+                break
+            incoming = graph.get_incoming_edges(producer.node_id)
+            if producer.node_type not in (NodeType.TRANSFORM, NodeType.GATE, NodeType.QUEUE) or len(incoming) != 1:
+                break
+            if producer.node_type is NodeType.TRANSFORM and edge.mode is not RoutingMode.DIVERT:
+                stages.append((producer, observed))
+            # A failed transform forwards its input, before any successful rename.
+            edge = incoming[0]
+
+        for transform, durable in reversed(stages):
+            observed = transform.forwarded_original_headers(observed) | durable
+        return observed
+
+    candidates = [producer_headers(edge) for edge in graph.get_incoming_edges(node_id)]
+    known: dict[str, str] = {}
+    for key in fields:
+        names = {candidate.get(key) for candidate in candidates}
+        if len(names) == 1 and None not in names:
+            known[key] = candidates[0][key]
+        elif len(names) > 1 and (key in target_fields or names.intersection(target_fields)):
+            raise ValueError(f"Original header spelling for {key!r} is ambiguous across incoming routes")
+    return known
+
+
+def validate_original_header_target(
+    factory: RecorderFactory, run_id: str, node_id: str, sink: SinkProtocol, *, graph: ExecutionGraph
+) -> OutputValidationResult:
     """Restore this sink's post-transform names before inspecting its existing target."""
     _, contract = factory.data_flow.get_node_contracts(run_id, node_id)
     if contract is not None:
         sink.bind_original_header_contract(contract)
     result = sink.validate_output_target()
-    if contract is None and not result.valid:
-        # This run has never written the target. A pre-existing append target
-        # may still be validated against a unanimous source mapping.
-        resolution = factory.run_lifecycle.get_resume_field_resolution(run_id)
-        if resolution is not None:
-            sink.set_resume_field_resolution(resolution)
-            return sink.validate_output_target()
-    return result
+    if not result.target_fields or not sink.input_schema.model_fields:
+        return result
+    observed = {} if contract is None else {field.normalized_name: field.original_name for field in contract.fields}
+    fields = set(sink.input_schema.model_fields) - observed.keys()
+    if not fields or (result.valid and set(result.target_fields) <= set(observed.values())):
+        return result
+    # The target can predate the run. A sparse first append may have recorded
+    # only some of its fields; a default normalized spelling is no proof of identity.
+    known = _resume_target_headers(factory, run_id, graph, node_id, fields, result.target_fields)
+    if not known:
+        return result
+    # Once a rename has transferred a spelling, the old key cannot explain a
+    # second on-disk field through the renderer's identity fallback.
+    occupied = set(observed.values())
+    if any(
+        original in occupied and (key in result.target_fields or key in sink.declared_required_fields) for key, original in known.items()
+    ):
+        return OutputValidationResult.failure("Original header spelling is already owned by a different recorded sink field")
+    resolution = {original: key for key, original in known.items()}
+    if len(known) != len(resolution):
+        return OutputValidationResult.failure("Multiple declared fields map to the same original header")
+    sink.set_resume_field_resolution(resolution)
+    return sink.validate_output_target()
 
 
 @dataclass(frozen=True, slots=True)
