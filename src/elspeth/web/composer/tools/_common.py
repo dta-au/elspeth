@@ -45,6 +45,7 @@ from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.contracts.plugin_capabilities import PluginCapability
 from elspeth.contracts.plugin_protocols import PluginConfigProtocol
+from elspeth.contracts.plugin_semantics import SemanticEdgeContract
 from elspeth.contracts.secrets import WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.contracts.sink import FILE_SINK_PLUGINS, FILE_SINK_REPAIR_EXTENSIONS
@@ -86,6 +87,7 @@ from elspeth.web.composer.state import (
     PipelineMetadata,
     SourceSpec,
     ValidationEntry,
+    ValidationEntryDict,
     ValidationSummary,
     _coalesce_branch_connections,
     _coalesce_branch_names,
@@ -684,8 +686,28 @@ class _GraphRepairSuggestion(TypedDict):
     affected_consumers: list[_AffectedConsumer]
 
 
+class ToolValidationPayload(TypedDict):
+    """Displayed Stage 1 validation, possibly bounded for this response."""
+
+    is_valid: bool
+    errors: list[ValidationEntryDict]
+    warnings: list[ValidationEntryDict]
+    suggestions: list[ValidationEntryDict]
+    semantic_contracts: list[_SemanticEdgeContractPayload]
+    graph_repair_suggestions: list[_GraphRepairSuggestion]
+
+
+class _ValidationDeltaPayload(TypedDict):
+    """Changes against the full Stage 1 validation, not the bounded display."""
+
+    new_errors: list[ValidationEntryDict]
+    resolved_errors: list[ValidationEntryDict]
+    new_warnings: list[ValidationEntryDict]
+    resolved_warnings: list[ValidationEntryDict]
+
+
 def _semantic_contracts_payload(
-    contracts: tuple[Any, ...],
+    contracts: tuple[SemanticEdgeContract, ...],
 ) -> list[_SemanticEdgeContractPayload]:
     """Serialize a SemanticEdgeContract tuple to JSON-friendly dicts.
 
@@ -717,7 +739,7 @@ def _semantic_contracts_payload(
 def _compute_validation_delta(
     before: ValidationSummary,
     after: ValidationSummary,
-) -> dict[str, Any]:
+) -> _ValidationDeltaPayload:
     """Compute new/resolved entries between two validation states.
 
     Compares by (component, message) tuple since ValidationEntry
@@ -831,8 +853,7 @@ def _graph_repair_suggestions(
 
 
 ToolResultData = Mapping[str, object] | Sequence[object] | BaseModel
-"""The closed shapes a tool's ``data`` payload may take on the wire: a JSON object, a JSON array, or
-a pydantic model that ``serialize_tool_result`` dumps. Each tool's own TypedDict says which keys."""
+"""The admitted in-memory shapes, including containers frozen by ``ToolResult``."""
 
 _DATA_CONTAINER_TYPES: Final[tuple[type, ...]] = (dict, MappingProxyType, list, tuple)
 _MAPPING_TYPES: Final[tuple[type, ...]] = (dict, MappingProxyType)
@@ -850,6 +871,42 @@ class AppliedComponentEcho(TypedDict, total=False):
     nodes: list[_SetPipelineNodePayload]
     outputs: list[dict[str, JsonValue]]
     edges: list[dict[str, JsonValue]]
+
+
+type _RuntimePreflightValue = None | bool | str | tuple[str, ...] | list[_RuntimePreflightValue] | dict[str, _RuntimePreflightValue]
+"""Python-mode ``ValidationResult.model_dump()`` values, including check node tuples.
+
+``ValidationResult`` owns the nested keys and field omission rules.
+"""
+
+
+class _ToolResultFraming(TypedDict):
+    success: bool
+    validation: ToolValidationPayload
+    affected_nodes: list[str]
+    version: int
+
+
+class _ToolResultDataField(TypedDict):
+    # The thawed root is a plain dict, list, or a Pydantic model. Nested
+    # members may also be models or other opaque values. The declaration
+    # selects any tighter response admission separately.
+    data: NotRequired[dict[str, object] | list[object] | BaseModel]
+
+
+class ToolResultAugmentations(TypedDict):
+    """Optional observations and repair context forwarded after the data field."""
+
+    runtime_preflight: NotRequired[dict[str, _RuntimePreflightValue]]
+    validation_delta: NotRequired[_ValidationDeltaPayload]
+    post_call_hints: NotRequired[list[str]]
+    plugin_schemas: NotRequired[dict[str, dict[str, JsonValue]]]
+    validation_guidance: NotRequired[ValidationGuidance]
+    applied_component: NotRequired[AppliedComponentEcho]
+
+
+class ToolResultPayload(_ToolResultFraming, _ToolResultDataField, ToolResultAugmentations):
+    """The producer envelope, before admission, disclosure or audit projection."""
 
 
 def _require_tool_result_data(value: object) -> None:
@@ -991,7 +1048,7 @@ class ToolResult:
         if self.applied_component is not None:
             freeze_fields(self, "applied_component")
 
-    def to_dict(self, *, include_data: bool = True) -> dict[str, Any]:
+    def to_dict(self, *, include_data: bool = True) -> ToolResultPayload:
         """Serialize to a dict suitable for LLM tool response.
 
         Validation entries are serialized as structured dicts with
@@ -1004,7 +1061,7 @@ class ToolResult:
         """
 
         shown = self.validation if self._wire_validation is None else self._wire_validation
-        result: dict[str, Any] = {
+        result: ToolResultPayload = {
             "success": self.success,
             "validation": {
                 "is_valid": shown.is_valid,

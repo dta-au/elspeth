@@ -114,6 +114,7 @@ from elspeth.web.composer.context_budget_history import ContextBudgetHistory, re
 from elspeth.web.composer.diagnostic_evidence import diagnostic_evidence_identity
 from elspeth.web.composer.discovery_cache import serialize_tool_result, tool_result_content_parts
 from elspeth.web.composer.discovery_response import (
+    AdmittedDiscoveryPayload,
     AdmittedDiscoveryResult,
     admit_discovery_result,
     serialize_admitted_discovery_result,
@@ -201,6 +202,7 @@ from elspeth.web.composer.tools._common import (
     RuntimePreflight,
     ToolContext,
     ToolResult,
+    ToolResultPayload,
     _failure_result,
 )
 from elspeth.web.composer.tools._dispatch import _schema_violation_loc, execute_discovery_tool_with_context
@@ -1700,7 +1702,7 @@ class _AuditedDiscoveryResult:
     result: ToolResult
     admitted: AdmittedDiscoveryResult
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> AdmittedDiscoveryPayload:
         # Preserve required successful data and framing through the nominal
         # selected encoder. Original unadmitted discovery data is not traversed.
         return self.admitted.to_dict()
@@ -3094,6 +3096,10 @@ class _PlannerArgumentRejection:
     repair_message: str | None = None
 
 
+class _PlannerArgumentRejectionPayload(ToolResultPayload):
+    message: NotRequired[str]
+
+
 def _project_planner_plugin_contract(data: object) -> tuple[PlannerPluginContract | None, bool]:
     """Parse unowned schema data into one owned planner contract outcome."""
     if type(data) is not PluginSchemaInfo:
@@ -3125,9 +3131,10 @@ def _serialize_provider_discovery_result(
     if isinstance(result, _PlannerArgumentRejection):
         argument_payload = result.response.to_wire()
         assert isinstance(argument_payload, dict)
-        payload = replace(result.result, data=argument_payload).to_dict()
-        if result.repair_message is not None:
-            payload["message"] = result.repair_message
+        envelope = replace(result.result, data=argument_payload).to_dict()
+        if result.repair_message is None:
+            return json.dumps(envelope)
+        payload: _PlannerArgumentRejectionPayload = {**envelope, "message": result.repair_message}
         return json.dumps(payload)
     admitted = result if isinstance(result, AdmittedDiscoveryResult) else admit_discovery_result(call.name, result)
     result = admitted.result

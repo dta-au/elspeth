@@ -55,8 +55,9 @@ from scripts.cicd.composer_teaching import (
     validate_teaching_scopes,
 )
 
+from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.web.catalog.schemas import PluginSchemaInfo
-from elspeth.web.composer import provider_discovery_response, redaction, state, tool_batch
+from elspeth.web.composer import discovery_response, pipeline_commit, provider_discovery_response, redaction, state, tool_batch
 from elspeth.web.composer import tool_result_envelope as env
 from elspeth.web.composer.prompts import build_system_prompt
 from elspeth.web.composer.tools import _common as common
@@ -2706,6 +2707,21 @@ def test_envelope_sites_equal_the_registry_in_emission_order() -> None:
 def test_validation_literal_keys_equal_the_registry() -> None:
     nested = [k.key.removeprefix("validation.") for k in _envelope_sites() if k.surface == "validation"]
     assert tuple(nested) == env.VALIDATION_KEYS
+
+
+def test_producer_and_selected_payload_types_have_the_registered_keys_and_presence() -> None:
+    def keys_and_optional_fields(record: type) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        hints = typing.get_type_hints(record)
+        required, optional = resolve_payload_schema_key_sets(record)
+        assert set(hints) == required | optional
+        return tuple(hints), tuple(key for key in hints if key in optional)
+
+    keys = env.tool_result_keys(data=True)
+    assert keys_and_optional_fields(common.ToolResultPayload) == (keys, env.TOOL_RESULT_OPTIONAL_KEYS)
+    assert keys_and_optional_fields(discovery_response.AdmittedDiscoveryPayload) == (keys, ("validation", *env.TOOL_RESULT_OPTIONAL_KEYS))
+    assert keys_and_optional_fields(common.ToolValidationPayload) == (env.VALIDATION_KEYS, ())
+    assert keys_and_optional_fields(common._ValidationDeltaPayload) == (env.VALIDATION_DELTA_KEYS, ())
+    assert keys_and_optional_fields(pipeline_commit._PipelineContentHashExtension) == (env.TOOL_RESULT_POST_DISPATCH_KEYS, ())
 
 
 def test_delta_and_echo_literal_keys_equal_the_registry() -> None:

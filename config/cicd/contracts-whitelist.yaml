@@ -799,7 +799,6 @@ allowed_dict_patterns:
   # SetPipelineArgumentsModel validates it. This helper only rejects and
   # reports invalid structure; it never rewrites the candidate.
   - "src/elspeth/web/composer/pipeline_planner.py:_validate_terminal_payload:payload"
-  - "src/elspeth/web/composer/pipeline_planner.py:_AuditedDiscoveryResult.to_dict:return"
   # Public accessor returns a defensive copy of the registered dynamic JSON
   # Schema; a TypedDict would duplicate and drift from that authority.
   - "src/elspeth/web/composer/tools/schema_contract.py:canonical_set_pipeline_schema:return"
@@ -818,7 +817,6 @@ allowed_dict_patterns:
   # args dicts come from json.loads(tool_call.function.arguments) in the
   # LLM tool-use loop. Tool JSON schemas define optional fields.
   # ═══════════════════════════════════════════════════════════════════════════
-  - "src/elspeth/web/composer/tools/_common.py:ToolResult.to_dict:return"
   - "src/elspeth/web/composer/tools/_common.py:_secret_ref_placement_error:options"
   - "src/elspeth/web/composer/tools/_dispatch.py:get_tool_definitions:return (list)"
   - "src/elspeth/web/composer/tools/_dispatch.py:execute_tool:arguments"
@@ -1024,7 +1022,6 @@ allowed_dict_patterns:
   - "src/elspeth/web/composer/tools/_common.py:_serialize_edge:return"
   - "src/elspeth/web/composer/tools/generation.py:_serialize_plugin_assistance_example:return"
   # Prevalidation helpers — options dicts are user-authored plugin config (Tier 3)
-  - "src/elspeth/web/composer/tools/_common.py:_compute_validation_delta:return"
   - "src/elspeth/web/composer/tools/_common.py:_mask_pending_interpretation_placeholders_for_authoring_validation:options"
   - "src/elspeth/web/composer/tools/_common.py:_validate_sink_path:options"
   - "src/elspeth/web/composer/tools/_common.py:_prevalidate_plugin_options:options"
