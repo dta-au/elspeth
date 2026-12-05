@@ -1703,7 +1703,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         "d3d44124ea706a23",
         1,
         "SessionComposerMutationAuthority",
-        line=9610,
+        line=9628,
     ),
     WriterIdentity(
         "src/elspeth/web/sessions/service.py",
@@ -1713,7 +1713,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         "d3d44124ea706a23",
         1,
         "SessionComposerMutationAuthority",
-        line=9621,
+        line=9639,
     ),
     WriterIdentity(
         "src/elspeth/web/sessions/service.py",
@@ -1723,7 +1723,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         "31d3aae13a5ff8a2",
         1,
         "SessionComposerMutationAuthority",
-        line=9643,
+        line=9661,
     ),
     WriterIdentity(
         path="src/elspeth/web/sessions/service.py",
