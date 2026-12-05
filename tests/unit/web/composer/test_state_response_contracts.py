@@ -306,17 +306,30 @@ def test_actual_state_producer_preserves_legacy_wire(name):
     assert json.dumps(admitted.readmit(_contract()).to_wire()) == LEGACY_WIRES[name]
 
 
-def test_diagnostic_node_keeps_null_for_empty_stored_containers() -> None:
+def test_diagnostic_node_distinguishes_absent_optional_fields_from_falsey_scalars() -> None:
     from elspeth.web.composer.tools._common import _serialize_node
 
     state, _ = state_cases()["full"]
-    node = replace(state.nodes[0], condition="", routes={}, fork_to=(), branches=(), trigger={}, expected_output_count=0)
+    bare = state.nodes[0]
+    bare_saved = state.to_dict()["nodes"][0]
+    bare_wire = _serialize_node(bare)
+    for key in ("condition", "expected_output_count", "description"):
+        assert key not in bare_saved and key in bare_wire and bare_wire[key] is None
+
+    node = replace(bare, condition="", routes={}, fork_to=(), branches=(), trigger={}, expected_output_count=0, description="")
     saved = replace(state, nodes=(node,)).to_dict()["nodes"][0]
     emitted = _serialize_node(node)
     assert [saved[key] for key in ("routes", "fork_to", "branches", "trigger")] == [{}, [], [], {}]
     assert all(emitted[key] is None for key in ("routes", "fork_to", "branches", "trigger"))
     assert emitted["condition"] == "" and emitted["expected_output_count"] == 0
-    assert "description" not in saved and emitted["description"] is None
+    assert saved["description"] == emitted["description"] == ""
+    assert list(emitted) == list(bare_wire)
+    contract = _contract()
+    for payload in (bare_wire, emitted):
+        wire = {"node": payload}
+        admitted = contract.admit(wire)
+        assert json.dumps(admitted.to_wire()) == json.dumps(wire)
+        assert json.dumps(admitted.readmit(contract).to_wire()) == json.dumps(wire)
 
 
 def test_diagnostic_builder_uses_the_same_scalar_proof_as_the_current_writer() -> None:
