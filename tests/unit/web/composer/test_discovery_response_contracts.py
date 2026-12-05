@@ -19,6 +19,7 @@ from elspeth.web.composer.tools import ToolContext, ToolResult
 from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS
 from elspeth.web.composer.tools.declarations import ToolDeclaration, ToolKind
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.composer_tool_calls import call_declared_tool
 
 TOOLS = ("get_expression_grammar", "get_audit_info")
 GOLDEN = Path(__file__).parent / "fixtures" / "discovery_response_scaffold.json"
@@ -58,7 +59,7 @@ def _produce(tool_name: str) -> ToolResult:
         catalog=MagicMock(spec=CatalogService),
         plugin_snapshot=MagicMock(spec=PluginAvailabilitySnapshot),
     )
-    return _declaration(tool_name).handler({}, state, context)
+    return call_declared_tool(_declaration(tool_name).name, {}, state, context)
 
 
 @pytest.mark.parametrize("tool_name", TOOLS)
