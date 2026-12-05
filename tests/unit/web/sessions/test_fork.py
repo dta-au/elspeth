@@ -18,6 +18,7 @@ from sqlalchemy import func, select, text, update
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.blobs import StorageAccountingUnavailableError
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.auth.middleware import get_current_user
@@ -31,6 +32,7 @@ from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
     blobs_table,
     chat_messages_table,
+    composition_states_table,
     message_ingress_receipts_table,
     session_operation_fences_table,
     session_operation_receipts_table,
@@ -50,6 +52,7 @@ from elspeth.web.sessions.routes import create_session_router
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.schemas import ForkSessionResponse
 from elspeth.web.sessions.service import SessionServiceImpl
+from elspeth.web.sessions.state_envelope import envelope_state_column
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity, wire_test_pipeline_user_authority
 from tests.helpers.session_fences import create_blob_under_fence, read_blob_content_under_fence
@@ -150,6 +153,38 @@ class TestForkSession:
     """Tests for SessionServiceImpl.fork_session."""
 
     @pytest.mark.asyncio
+    async def test_fork_refuses_populated_singular_source_before_staging_a_child(self, service, engine) -> None:
+        session = await service.create_session("alice", "Parent", "local")
+        source = {"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard", "options": {}}
+        saved = await service.save_composition_state(
+            session.id,
+            CompositionStateData(sources={"primary": source}, metadata_={"name": "Parent", "description": ""}),
+            provenance="session_seed",
+        )
+        message = await service.add_message(
+            session.id, "user", "Read the CSV", composition_state_id=saved.id, writer_principal="route_user_message"
+        )
+        bad_column = envelope_state_column(source)
+        with engine.begin() as conn:
+            conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(saved.id)).values(source=bad_column))
+
+        with pytest.raises(AuditIntegrityError, match="populated singular source column"):
+            await _fork_session(
+                service,
+                source_session_id=session.id,
+                fork_message_id=message.id,
+                new_message_content="Read the CSV again",
+                user_id="alice",
+                auth_provider_type="local",
+            )
+
+        with engine.connect() as conn:
+            assert conn.execute(select(sessions_table.c.id)).scalars().all() == [str(session.id)]
+            assert conn.execute(select(composition_states_table.c.id, composition_states_table.c.source)).all() == [
+                (str(saved.id), bad_column)
+            ]
+
+    @pytest.mark.asyncio
     async def test_fork_does_not_copy_private_composer_evidence(self, service) -> None:
         session = await service.create_session("alice", "Private evidence", "local")
         await service.add_message(session.id, "user", "First", writer_principal="route_user_message")
@@ -241,7 +276,8 @@ class TestForkSession:
         state_v1 = await service.save_composition_state(
             session.id,
             CompositionStateData(
-                source={"plugin": "csv", "options": {"path": "data.csv"}},
+                source={"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard", "options": {"path": "data.csv"}},
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -260,8 +296,19 @@ class TestForkSession:
         state_v2 = await service.save_composition_state(
             session.id,
             CompositionStateData(
-                source={"plugin": "json", "options": {"path": "data.json"}},
-                nodes=[{"id": "n1", "plugin": "llm"}],
+                source={"plugin": "json", "on_success": "rows", "on_validation_failure": "discard", "options": {"path": "data.json"}},
+                nodes=[
+                    {
+                        "id": "n1",
+                        "node_type": "transform",
+                        "plugin": "llm",
+                        "input": "rows",
+                        "on_success": None,
+                        "on_error": "discard",
+                        "options": {},
+                    }
+                ],
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -303,7 +350,7 @@ class TestForkSession:
         }
         state = await service.save_composition_state(
             session.id,
-            CompositionStateData(sources=sources, is_valid=True),
+            CompositionStateData(sources=sources, metadata_={"name": "Draft", "description": ""}, is_valid=True),
             provenance="session_seed",
         )
         fork_msg = await service.add_message(
@@ -346,7 +393,8 @@ class TestForkSession:
         state_in_a = await service.save_composition_state(
             session_a.id,
             CompositionStateData(
-                source={"plugin": "csv", "options": {"path": "a.csv"}},
+                source={"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard", "options": {"path": "a.csv"}},
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -858,7 +906,8 @@ class TestForkSession:
         state = await service.save_composition_state(
             session.id,
             CompositionStateData(
-                source={"plugin": "csv", "options": {"path": "data.csv"}},
+                source={"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard", "options": {"path": "data.csv"}},
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -916,7 +965,8 @@ class TestForkSession:
         state = await service.save_composition_state(
             session.id,
             CompositionStateData(
-                sources={"s": {"plugin": "csv", "options": {"path": "x.csv"}}},
+                sources={"s": {"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard", "options": {"path": "x.csv"}}},
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
                 composer_meta={"repair_turns_used": 2},
             ),
@@ -1712,12 +1762,15 @@ class TestForkEndpoint:
                 sources={
                     "my_csv": {
                         "plugin": "csv",
+                        "on_success": "rows",
+                        "on_validation_failure": "discard",
                         "options": {
                             "blob_ref": str(blob.id),
                             "path": blob.storage_path,
                         },
                     }
                 },
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -1880,10 +1933,13 @@ class TestForkEndpoint:
             CompositionStateData(
                 source={
                     "plugin": "csv",
+                    "on_success": "rows",
+                    "on_validation_failure": "discard",
                     "options": {
                         source_key: original_blob.storage_path,
                     },
                 },
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -1945,6 +2001,8 @@ class TestForkEndpoint:
             CompositionStateData(
                 source={
                     "plugin": "csv",
+                    "on_success": "rows",
+                    "on_validation_failure": "discard",
                     "options": {
                         "path": original_blob.storage_path,
                     },
@@ -1954,6 +2012,9 @@ class TestForkEndpoint:
                         "id": "classify",
                         "node_type": "transform",
                         "plugin": "llm",
+                        "input": "rows",
+                        "on_success": "results",
+                        "on_error": "discard",
                         "options": {"prompt_template": marker},
                     }
                 ],
@@ -1961,9 +2022,11 @@ class TestForkEndpoint:
                     {
                         "name": "results",
                         "plugin": "json",
+                        "on_write_failure": "discard",
                         "options": {"header": marker},
                     }
                 ],
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -2003,7 +2066,7 @@ class TestForkEndpoint:
             "encoding": "utf-16",
         }
         assert copied_output_marker == copied_node_marker
-        state_blob_refs = repr((copied_state.source, copied_state.nodes, copied_state.outputs))
+        state_blob_refs = repr((copied_state.sources, copied_state.nodes, copied_state.outputs))
         assert str(original_blob.id) not in state_blob_refs
 
     @pytest.mark.asyncio
@@ -2021,6 +2084,9 @@ class TestForkEndpoint:
                         "id": "classify",
                         "node_type": "transform",
                         "plugin": "llm",
+                        "input": "rows",
+                        "on_success": "results",
+                        "on_error": "discard",
                         "options": {
                             "prompt_template": {
                                 "blob_ref": str(missing_blob_id),
@@ -2030,6 +2096,7 @@ class TestForkEndpoint:
                         },
                     }
                 ],
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -2235,8 +2302,11 @@ class TestForkEndpoint:
             CompositionStateData(
                 source={
                     "plugin": "csv",
+                    "on_success": "rows",
+                    "on_validation_failure": "discard",
                     "options": {"blob_ref": "not-a-valid-uuid", "path": "/data/x.csv"},
                 },
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -2290,8 +2360,11 @@ class TestForkEndpoint:
             CompositionStateData(
                 source={
                     "plugin": "csv",
+                    "on_success": "rows",
+                    "on_validation_failure": "discard",
                     "options": {"blob_ref": 123, "path": "/data/x.csv"},
                 },
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -2398,8 +2471,11 @@ class TestForkEndpoint:
             CompositionStateData(
                 source={
                     "plugin": "csv",
+                    "on_success": "rows",
+                    "on_validation_failure": "discard",
                     "options": {"blob_ref": str(blob.id), "path": blob.storage_path},
                 },
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -2583,12 +2659,15 @@ class TestForkEndpoint:
                 sources={
                     "my_csv": {
                         "plugin": "csv",
+                        "on_success": "rows",
+                        "on_validation_failure": "discard",
                         "options": {
                             "blob_ref": str(missing_blob_id),
                             "path": "/data/deleted.csv",
                         },
                     }
                 },
+                metadata_={"name": "Draft", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",

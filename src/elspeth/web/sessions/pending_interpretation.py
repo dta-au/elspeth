@@ -220,7 +220,7 @@ def _find_interpretation_review_node(
 def _node_specs_from_state_record(state_record: CompositionStateRecord) -> tuple[Any, ...]:
     from elspeth.web.composer.state import NodeSpec
 
-    return tuple(NodeSpec.from_dict(dict(n)) for n in state_record.nodes or ())
+    return tuple(NodeSpec.from_dict(deep_thaw(node)) for node in state_record.nodes or ())
 
 
 def _find_node_spec_from_state_record(

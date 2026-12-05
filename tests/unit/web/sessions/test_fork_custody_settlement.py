@@ -181,7 +181,14 @@ async def test_fork_validation_marker_tracks_content(engine, tmp_path: Path, sha
             }
         }
     if shape == "sink":
-        outputs = [{"name": "out", "plugin": "csv", "options": {"path": str(tmp_path / "outputs" / str(parent.id) / "out.csv")}}]
+        outputs = [
+            {
+                "name": "out",
+                "plugin": "csv",
+                "options": {"path": str(tmp_path / "outputs" / str(parent.id) / "out.csv")},
+                "on_write_failure": "discard",
+            }
+        ]
     composer_meta = {"validation_lane": "strict"}
     if shape == "disclosure_only":
         composer_meta["implicit_decisions"] = _stale_report([_entry("source.path", "stale")])
@@ -192,7 +199,7 @@ async def test_fork_validation_marker_tracks_content(engine, tmp_path: Path, sha
             nodes=[],
             edges=[],
             outputs=outputs,
-            metadata_={"name": "P", "description": None},
+            metadata_={"name": "P", "description": ""},
             is_valid=True,
             composer_meta=composer_meta,
         ),
@@ -277,7 +284,7 @@ async def test_incident_shaped_fork_settles_and_child_names_only_its_own_blob(en
                     "on_validation_failure": "quarantine",
                 }
             },
-            metadata_={"name": "P", "description": None},
+            metadata_={"name": "P", "description": ""},
             composer_meta={
                 "validation_lane": "strict",
                 "implicit_decisions": _stale_report(
@@ -358,7 +365,7 @@ async def test_settlement_rejects_rewritten_state_keyed_by_parent_blob(engine, t
                     "on_validation_failure": "quarantine",
                 }
             },
-            metadata_={"name": "P", "description": None},
+            metadata_={"name": "P", "description": ""},
             is_valid=True,
             composer_meta={"validation_lane": "strict"},
         ),
@@ -538,7 +545,7 @@ async def test_unrewritable_parent_custody_refuses_the_fork_before_any_child_row
     description = {
         "metadata": pending_blob.storage_path,
         "metadata_embedded": f"built from {pending_blob.storage_path} on Tuesday",
-    }.get(carrier)
+    }.get(carrier, "")
     expected_name = {
         "unknown_meta_value": "'some_future_subsystem'",
         "top_level_meta_key": f"'{pending_blob.id}'",
@@ -631,7 +638,7 @@ async def test_settlement_rejects_a_rewritten_state_whose_validation_errors_reta
                     "on_validation_failure": "quarantine",
                 }
             },
-            metadata_={"name": "P", "description": None},
+            metadata_={"name": "P", "description": ""},
         ),
         provenance="session_seed",
     )
@@ -682,7 +689,7 @@ async def test_settlement_rejects_a_staged_state_whose_validation_errors_retain_
         conn.execute(update(blobs_table).where(blobs_table.c.id == str(pending_blob.id)).values(status="pending"))
     state = await service.save_composition_state(
         parent.id,
-        CompositionStateData(sources={}, metadata_={"name": "P", "description": None}),
+        CompositionStateData(sources={}, metadata_={"name": "P", "description": ""}),
         provenance="session_seed",
     )
     message = await service.add_message(
@@ -740,7 +747,7 @@ async def test_forked_child_messages_never_serve_the_parent_blob_plan_row(tmp_pa
                     "on_validation_failure": "quarantine",
                 }
             },
-            metadata_={"name": "Parent pipeline", "description": None},
+            metadata_={"name": "Parent pipeline", "description": ""},
         ),
         provenance="session_seed",
     )

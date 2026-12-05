@@ -1057,7 +1057,7 @@ files:
   src/elspeth/web/sessions/proposal_decoder.py:
     Mapping[str, Any]: 2
   src/elspeth/web/sessions/protocol.py:
-    Mapping[str, Any]: 36
+    Mapping[str, Any]: 35
   src/elspeth/web/sessions/routes/_helpers.py:
     Mapping[str, Any]: 4
     dict[str, Any]: 1
@@ -1082,10 +1082,10 @@ files:
   src/elspeth/web/shareable_reviews/service.py:
     dict[str, object]: 1
 totals:
-  Mapping[str, Any]: 803
+  Mapping[str, Any]: 802
   Mapping[str, object]: 311
   MutableMapping[str, Any]: 9
   boundary: 70
   dict[str, Any]: 1056
   dict[str, object]: 391
-  soft: 2570
+  soft: 2569

@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from dataclasses import replace as _replace
 from datetime import UTC, datetime
 from enum import StrEnum
+from types import MappingProxyType
 from typing import Any, Final, Literal, cast, overload
 from uuid import UUID, uuid4
 from weakref import WeakValueDictionary
@@ -1044,25 +1045,17 @@ def _plugin_policy_findings(
 
     components: list[tuple[str, PluginId]] = []
 
-    # ``source`` is the documented bridge for rows written before the
-    # multi-source ``sources`` column. New writers always persist ``sources``;
-    # accepting both at once would make the source of truth ambiguous.
     sources = state.sources
-    if sources is None:
-        sources = {}
-        if state.source is not None:
-            sources = {"source": state.source}
-    elif state.source is not None:
-        raise AuditIntegrityError("persisted plugin policy source projection has both source and sources")
-    for source_name, source in sources.items():
+    if sources is not None and type(sources) is not MappingProxyType:
+        raise AuditIntegrityError("persisted plugin policy sources must be a mapping")
+    for source_name, source in sources.items() if sources is not None else ():
         if type(source_name) is not str or source_name == "":
             raise AuditIntegrityError("persisted plugin policy source name must be a non-empty string")
-        # Keep the existing membership and lookup on the unchecked stored
-        # entry. Only the selected plugin value is validated here.
-        legacy_source: Any = source
-        if "plugin" not in legacy_source:
+        if type(source) is not MappingProxyType:
+            raise AuditIntegrityError(f"persisted plugin policy source {source_name!r} must be a mapping")
+        if "plugin" not in source:
             raise AuditIntegrityError(f"persisted plugin policy source {source_name!r} has no plugin")
-        source_plugin_name: object = legacy_source["plugin"]
+        source_plugin_name: object = source["plugin"]
         if type(source_plugin_name) is not str or source_plugin_name == "":
             raise AuditIntegrityError(f"persisted plugin policy source {source_name!r} plugin must be a non-empty string")
         components.append((source_name, PluginId("source", source_plugin_name)))

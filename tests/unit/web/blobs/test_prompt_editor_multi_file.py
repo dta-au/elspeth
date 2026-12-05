@@ -325,11 +325,18 @@ def _unreviewed_two_file_node(tmp_path: Path) -> tuple[Any, Any, Any, str, dict[
             "id": "first",
             "node_type": "transform",
             "plugin": "llm",
+            "input": "rows",
+            "on_success": "output",
+            "on_error": "discard",
             "options": {"prompt_template": _marker(file_a), "system_prompt": _marker(file_b)},
         }
     ]
     asyncio.run(
-        service.save_composition_state(UUID(session_id), CompositionStateData(nodes=nodes, is_valid=True), provenance="session_seed")
+        service.save_composition_state(
+            UUID(session_id),
+            CompositionStateData(nodes=nodes, metadata_={"name": "Draft", "description": ""}, is_valid=True),
+            provenance="session_seed",
+        )
     )
     return client, service, blob_service, session_id, file_a, file_b
 

@@ -12,6 +12,7 @@ from a route module.
 
 from __future__ import annotations
 
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.yaml_generator import LoweredPipelineDocument, generate_pipeline_dict
@@ -32,10 +33,10 @@ def state_from_record(record: CompositionStateRecord) -> CompositionState:
         msg = f"CompositionStateRecord {record.id} has None metadata_ — database corruption or migration gap"
         raise ValueError(msg)
 
-    sources = deep_thaw(record.sources) if record.sources is not None else None
-    if sources is None and record.source is not None:
-        sources = {"source": deep_thaw(record.source)}
-    if sources is not None and type(sources) is not dict:
+    # SQL NULL means no sources have been authored. CompositionState's wire
+    # shape represents the same draft as an explicit empty mapping.
+    sources = deep_thaw(record.sources) if record.sources is not None else {}
+    if type(sources) is not dict:
         raise ValueError("Composition state sources must be a mapping")
 
     state_dict = {
@@ -50,6 +51,18 @@ def state_from_record(record: CompositionStateRecord) -> CompositionState:
         "metadata": deep_thaw(record.metadata_),
     }
     return CompositionState.from_dict(state_dict)
+
+
+def require_copyable_state(record: CompositionStateRecord) -> None:
+    """Check saved graph structure before copying its raw fields to a new row.
+
+    Retain the original column contents, including null collections. This is
+    a representation check, not plugin validation or execution approval.
+    """
+    try:
+        state_from_record(record)
+    except (ValueError, TypeError, KeyError, RecursionError) as exc:
+        raise AuditIntegrityError("Saved composition state cannot be copied") from exc
 
 
 def pipeline_dict_from_record(record: CompositionStateRecord) -> LoweredPipelineDocument:

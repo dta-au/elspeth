@@ -4,7 +4,7 @@ Verifies:
 - Round-trip: record → CompositionState preserves all fields
 - Tier 1 crash: None metadata_ raises ValueError (database corruption)
 - None nodes/edges/outputs → empty sequences (legitimate initial state)
-- Missing sources/source → empty sources mapping (no source configured yet)
+- SQL NULL sources → empty sources mapping (no source configured yet)
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from elspeth.web.interpretation_state import GATE_CONDITION_AUTHORED_USER_TERM, 
 from elspeth.web.sessions.converters import pipeline_dict_from_record, state_from_record
 from elspeth.web.sessions.pending_interpretation import _pipeline_decision_artifact_hash_from_state_record
 from elspeth.web.sessions.protocol import CompositionStateRecord
+from elspeth.web.sessions.routes.workflow.reviews import review_payload_digest
 
 
 def _make_record(**overrides: Any) -> CompositionStateRecord:
@@ -59,57 +60,34 @@ def _make_record(**overrides: Any) -> CompositionStateRecord:
 
 
 @pytest.mark.parametrize(
-    ("plural", "has_legacy", "direct_names", "record_names"),
+    "plural",
     [
-        pytest.param("populated", False, ("primary",), ("primary",), id="plural-only"),
-        pytest.param("omitted", False, (), (), id="neither"),
-        pytest.param("omitted", True, ("source",), ("source",), id="legacy-only"),
-        pytest.param("null", True, ("source",), ("source",), id="null-plural-with-legacy"),
-        pytest.param("empty", True, ("source",), (), id="empty-plural-with-legacy"),
-        pytest.param("populated", True, ("primary",), ("primary",), id="conflicting-nonempty"),
+        pytest.param("populated", id="named"),
+        pytest.param("null", id="initial-null"),
+        pytest.param("empty", id="explicit-empty"),
     ],
 )
-def test_state_readers_keep_their_own_plural_and_legacy_precedence(plural, has_legacy, direct_names, record_names) -> None:
-    legacy = {"plugin": "csv", "on_success": "old", "options": {"path": "old.csv"}, "on_validation_failure": "discard"}
-    named = {**legacy, "on_success": "new", "options": {"path": "new.csv"}}
-    sources = None if plural in ("omitted", "null") else {"primary": named} if plural == "populated" else {}
-    raw = {"version": 3, "nodes": [], "edges": [], "outputs": [], "metadata": {"name": "History", "description": ""}}
-    if plural != "omitted":
-        raw["sources"] = sources
-    if has_legacy:
-        raw["source"] = legacy
+def test_state_from_record_loads_current_source_columns(plural: str) -> None:
+    named = {"plugin": "csv", "on_success": "new", "options": {"path": "new.csv"}, "on_validation_failure": "discard"}
+    sources = None if plural == "null" else {"primary": named} if plural == "populated" else {}
+    metadata = {"name": "History", "description": ""}
     record = _make_record(
         version=3,
         sources=sources,
-        source=legacy if has_legacy else None,
         nodes=None,
         edges=None,
         outputs=None,
-        metadata_=raw["metadata"],
+        metadata_=metadata,
     )
 
-    for restored, names in ((CompositionState.from_dict(raw), direct_names), (state_from_record(record), record_names)):
-        written = restored.to_dict()
-        expected_sources = {name: legacy if name == "source" else named for name in names}
-        assert tuple(written["sources"]) == names
-        assert written == {
-            "version": 3,
-            "metadata": {"name": "History", "description": ""},
-            "sources": expected_sources,
-            "nodes": [],
-            "edges": [],
-            "outputs": [],
-        }
-        assert CompositionState.from_dict(written) == restored
+    restored = state_from_record(record)
+    written = restored.to_dict()
+    assert written == {"version": 3, "metadata": metadata, "sources": sources or {}, "nodes": [], "edges": [], "outputs": []}
+    assert CompositionState.from_dict(written) == restored
 
 
-def test_state_from_record_does_not_rescue_a_malformed_winning_source_with_legacy() -> None:
-    legacy = {"plugin": "csv", "on_success": "old", "options": {}, "on_validation_failure": "discard"}
-    record = _make_record(sources={"primary": {"plugin": None, "options": None}}, source=legacy, nodes=[None])
-
-    with pytest.raises(KeyError) as error:
-        state_from_record(record)
-    assert error.value.args == ("on_success",)
+def test_current_record_review_digest_stays_byte_exact() -> None:
+    assert review_payload_digest(_make_record()) == "sha256:cce2f6b09f62bbcd9ca14729536eaf3ca38a36f640595cb08940347922bb3b9c"
 
 
 def test_state_from_record_preserves_node_normalization_and_opaque_leaves() -> None:
@@ -201,7 +179,7 @@ class TestStateFromRecord:
         assert state.metadata.name == "Test Pipeline"
 
     def test_missing_sources_becomes_empty_mapping(self) -> None:
-        """Missing plural and legacy source columns → empty sources mapping."""
+        """A null plural SQL column represents an empty sources mapping."""
         record = _make_record(sources=None, source=None)
         state = state_from_record(record)
         assert state.sources == {}
