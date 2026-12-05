@@ -514,6 +514,14 @@ class TestCompositionStateRowUnion:
         with pytest.raises(ValueError, match=r"node\.branches must have text values"):
             CompositionState.from_dict(payload)
 
+    def test_in_memory_row_union_reports_non_text_branch_values_during_validation(self) -> None:
+        branches: Any = {"control_branch": 123, "treatment_branch": "treatment_done"}
+        row_union = replace(self._row_union(), branches=branches)
+
+        result = self._state(row_union=row_union).validate()
+
+        assert any(error.error_code == "row_union_branch_invalid" for error in result.errors), result.errors
+
     def test_row_union_rejects_branch_aliases_from_multiple_fork_gates(self) -> None:
         # Single-branch gates: the pre-rule-2 overflow filler branches were
         # independently mixed-closure-invalid and would drown the finding

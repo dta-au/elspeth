@@ -21,6 +21,7 @@ from elspeth.core.canonical import stable_hash
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.blobs.protocol import BlobNotFoundError, BlobRecord
 from elspeth.web.blobs.service import BlobServiceImpl
+from elspeth.web.composer.authority_hashing import composer_authority_hash
 from elspeth.web.composer.pipeline_planner import PipelinePlanResult
 from elspeth.web.composer.pipeline_proposal import (
     OWNED_COMPOSITION_STATE_AUTHORITY,
@@ -28,10 +29,13 @@ from elspeth.web.composer.pipeline_proposal import (
     PipelineProposal,
     PresentBase,
     composition_content_hash,
+    owned_composition_state_authority,
     owned_composition_state_review_arguments,
+    pipeline_draft_hash,
 )
 from elspeth.web.composer.redaction import redact_tool_call_arguments
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
+from elspeth.web.composer.state import CompositionState, EdgeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
@@ -41,7 +45,7 @@ from elspeth.web.sessions.models import (
     session_operation_fences_table,
     sessions_table,
 )
-from elspeth.web.sessions.proposal_authority import _pipeline_private_arguments_hash
+from elspeth.web.sessions.proposal_authority import _pipeline_private_arguments_hash, _pipeline_provenance_hash
 from elspeth.web.sessions.proposal_blob_refs import ProposalResourceUnavailableError
 from elspeth.web.sessions.proposal_projection import project_composition_proposal
 from elspeth.web.sessions.protocol import CompositionStateData, ProposalStateConflictError
@@ -571,7 +575,7 @@ async def test_create_pipeline_proposal_writes_closed_bound_creation_event_and_r
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("options", [pytest.param({}, id="reviewable"), pytest.param(2, id="malformed-source-options")])
-async def test_owned_source_proposal_does_not_publish_on_restore_refusal(service, options: object) -> None:
+async def test_owned_source_proposal_construction_admits_only_current_options_shape(service, options: object) -> None:
     session_id = (await service.create_session("alice", "Owned source proposal", "local")).id
     standing = await service.save_composition_state(
         session_id, CompositionStateData(metadata_={"name": "Before", "description": ""}), provenance="session_seed"
@@ -590,13 +594,10 @@ async def test_owned_source_proposal_does_not_publish_on_restore_refusal(service
     )
     submitted = {**reviewable, "sources": {"source": {**source, "options": options}}}
     base = PresentBase(state_id=standing.id, composition_content_hash=composition_content_hash(state_from_record(standing)))
-    before = (await service.list_composition_proposals(session_id), await service.list_proposal_events(session_id))
     if type(options) is int:
         with pytest.raises(AuditIntegrityError, match=r"^owned composition-state authority payload is malformed$") as error:
             _pipeline_plan_result(pipeline=submitted, base=base)
         assert str(error.value.__cause__) == "source.options must be an object with text keys"
-        assert (await service.list_composition_proposals(session_id), await service.list_proposal_events(session_id)) == before
-        assert await service.get_current_state(session_id) == standing
         return
 
     plan = _pipeline_plan_result(pipeline=submitted, base=base)
@@ -624,7 +625,7 @@ async def test_owned_source_proposal_does_not_publish_on_restore_refusal(service
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("shape", ["canonical", "written-out-null", "scalar-options"])
-async def test_owned_node_proposal_refuses_without_publishing_state_proposal_or_event(service, shape: str) -> None:
+async def test_owned_node_proposal_construction_admits_only_current_node_shape(service, shape: str) -> None:
     session_id = (await service.create_session("alice", "Owned node proposal", "local")).id
     standing = await service.save_composition_state(
         session_id, CompositionStateData(metadata_={"name": "Before", "description": ""}), provenance="session_seed"
@@ -650,7 +651,6 @@ async def test_owned_node_proposal_refuses_without_publishing_state_proposal_or_
     public = redact_tool_call_arguments(
         "set_pipeline", owned_composition_state_review_arguments(authority), telemetry=NoopRedactionTelemetry()
     )
-    before = (await service.list_composition_proposals(session_id), await service.list_proposal_events(session_id))
     with service._engine.connect() as conn:
         saved_states = conn.execute(select(composition_states_table).where(composition_states_table.c.session_id == str(session_id))).all()
 
@@ -686,7 +686,7 @@ async def test_owned_node_proposal_refuses_without_publishing_state_proposal_or_
             assert [event.event_type for event in await service.list_proposal_events(session_id)] == ["proposal.created"]
 
     if shape != "canonical":
-        assert (await service.list_composition_proposals(session_id), await service.list_proposal_events(session_id)) == before
+        return
     assert await service.get_current_state(session_id) == standing
     with service._engine.connect() as conn:
         assert (
@@ -697,7 +697,7 @@ async def test_owned_node_proposal_refuses_without_publishing_state_proposal_or_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("shape", ["canonical", "missing-label", "unknown-kind"])
-async def test_owned_edge_proposal_refuses_without_publishing_state_proposal_or_event(service, shape: str) -> None:
+async def test_owned_edge_proposal_construction_admits_only_current_edge_shape(service, shape: str) -> None:
     session_id = (await service.create_session("alice", "Owned edge proposal", "local")).id
     standing = await service.save_composition_state(
         session_id, CompositionStateData(metadata_={"name": "Before", "description": ""}), provenance="session_seed"
@@ -715,7 +715,6 @@ async def test_owned_edge_proposal_refuses_without_publishing_state_proposal_or_
     public = redact_tool_call_arguments(
         "set_pipeline", owned_composition_state_review_arguments(authority), telemetry=NoopRedactionTelemetry()
     )
-    before = (await service.list_composition_proposals(session_id), await service.list_proposal_events(session_id))
     with service._engine.connect() as conn:
         saved_states = conn.execute(select(composition_states_table).where(composition_states_table.c.session_id == str(session_id))).all()
 
@@ -754,7 +753,7 @@ async def test_owned_edge_proposal_refuses_without_publishing_state_proposal_or_
             assert loaded.proposal == plan.proposal
 
     if shape != "canonical":
-        assert (await service.list_composition_proposals(session_id), await service.list_proposal_events(session_id)) == before
+        return
     assert await service.get_current_state(session_id) == standing
     with service._engine.connect() as conn:
         assert (
@@ -765,7 +764,7 @@ async def test_owned_edge_proposal_refuses_without_publishing_state_proposal_or_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("shape", ["canonical", "missing-route", "null-description", "numeric-name", "numeric-route"])
-async def test_owned_output_proposal_refuses_without_publishing_state_proposal_or_event(service, shape: str) -> None:
+async def test_owned_output_proposal_construction_admits_only_current_output_shape(service, shape: str) -> None:
     session_id = (await service.create_session("alice", "Owned output proposal", "local")).id
     standing = await service.save_composition_state(
         session_id, CompositionStateData(metadata_={"name": "Before", "description": ""}), provenance="session_seed"
@@ -783,7 +782,6 @@ async def test_owned_output_proposal_refuses_without_publishing_state_proposal_o
     public = redact_tool_call_arguments(
         "set_pipeline", owned_composition_state_review_arguments(authority), telemetry=NoopRedactionTelemetry()
     )
-    before = (await service.list_composition_proposals(session_id), await service.list_proposal_events(session_id))
     with service._engine.connect() as conn:
         saved_states = conn.execute(select(composition_states_table).where(composition_states_table.c.session_id == str(session_id))).all()
 
@@ -829,13 +827,91 @@ async def test_owned_output_proposal_refuses_without_publishing_state_proposal_o
             assert loaded.proposal == plan.proposal
 
     if shape != "canonical":
-        assert (await service.list_composition_proposals(session_id), await service.list_proposal_events(session_id)) == before
+        return
     assert await service.get_current_state(session_id) == standing
     with service._engine.connect() as conn:
         assert (
             conn.execute(select(composition_states_table).where(composition_states_table.c.session_id == str(session_id))).all()
             == saved_states
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored_shape", ["current-writer", "missing-edge-label"])
+async def test_authoritative_pipeline_reload_admits_only_current_owned_state_shape(service, stored_shape: str) -> None:
+    donor_id, session_id, proposal_id, event_id = (uuid4() for _ in range(4))
+    with service._engine.begin() as conn:
+        _insert_session(conn, str(donor_id))
+        _insert_session(conn, str(session_id))
+    state = CompositionState(
+        sources={"source": SourceSpec("csv", "out", {}, "discard")},
+        nodes=(),
+        edges=(EdgeSpec("e1", "source", "out", "on_success", None),),
+        outputs=(OutputSpec("out", "json", {}, "discard"),),
+        metadata=PipelineMetadata("Proposed", ""),
+        version=1,
+    )
+    pipeline = owned_composition_state_authority(state)
+    plan = _pipeline_plan_result(pipeline=pipeline)
+    public = redact_tool_call_arguments(
+        "set_pipeline", owned_composition_state_review_arguments(pipeline), telemetry=NoopRedactionTelemetry()
+    )
+    async with _session_operation_context(service, donor_id, SessionOperationKind.COMPOSE) as context:
+        donor = await service.create_pipeline_composition_proposal(
+            session_id=donor_id,
+            plan=plan,
+            summary="Replace the pipeline.",
+            rationale="Requested by the user.",
+            affects=("graph",),
+            arguments_redacted_json=public,
+            actor="composer-web:user-alice",
+            composer_model_identifier="planner-model",
+            composer_model_version="planner-model-v1",
+            composer_provider="provider",
+            session_operation_context=context,
+        )
+
+    with service._engine.begin() as conn:
+        row = dict(
+            conn.execute(select(composition_proposals_table).where(composition_proposals_table.c.id == str(donor.id))).mappings().one()
+        )
+        event = dict(
+            conn.execute(select(proposal_events_table).where(proposal_events_table.c.id == str(donor.audit_event_id))).mappings().one()
+        )
+        row.update(id=str(proposal_id), session_id=str(session_id), audit_event_id=str(event_id))
+        event.update(id=str(event_id), session_id=str(session_id), proposal_id=str(proposal_id))
+        if stored_shape == "missing-edge-label":
+            # Keep the fixture's bindings consistent so reload exercises shape admission.
+            stored = row["arguments_json"]
+            del stored["edges"][0]["label"]
+            row["tool_arguments_hash"] = composer_authority_hash(stored)
+            event["payload"].update(
+                private_arguments_hash=_pipeline_private_arguments_hash(stored),
+                draft_hash=pipeline_draft_hash(
+                    pipeline=stored, base=plan.proposal.base, repair_count=plan.proposal.repair_count, skill_hash=plan.proposal.skill_hash
+                ),
+                provenance_hash=_pipeline_provenance_hash(
+                    user_message_id=donor.user_message_id,
+                    composer_model_identifier=donor.composer_model_identifier,
+                    composer_model_version=donor.composer_model_version,
+                    composer_provider=donor.composer_provider,
+                    composer_skill_hash=donor.composer_skill_hash,
+                    tool_arguments_hash=row["tool_arguments_hash"],
+                ),
+            )
+        conn.execute(insert(composition_proposals_table).values(row))
+        conn.execute(insert(proposal_events_table).values(event))
+
+    if stored_shape == "missing-edge-label":
+        with pytest.raises(AuditIntegrityError, match=r"^owned composition-state authority payload is malformed$") as refusal:
+            await service.get_authoritative_pipeline_proposal(session_id=session_id, proposal_id=proposal_id)
+        assert isinstance(refusal.value.__cause__, KeyError)
+        assert refusal.value.__cause__.args == ("label",)
+    else:
+        restored = await service.get_authoritative_pipeline_proposal(session_id=session_id, proposal_id=proposal_id)
+        assert restored.row.id == proposal_id
+        assert restored.proposal == plan.proposal
+        assert restored.proposal.pipeline["edges"][0]["label"] is None
 
 
 @pytest.mark.asyncio

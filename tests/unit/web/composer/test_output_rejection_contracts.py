@@ -22,7 +22,7 @@ from elspeth.web.composer.state import CompositionState, OutputSpec, ValidationS
 from elspeth.web.composer.tools import execute_tool, outputs
 from elspeth.web.composer.tools._common import ToolContext, ToolResult, _validate_sink_path, normalize_tool_result_validation
 from elspeth.web.composer.tools.generation import explain_validation_code
-from elspeth.web.composer.tools.wire_projection import decode_wire_arguments
+from elspeth.web.composer.tools.wire_projection import _WIRE_TOOL_DEFS, decode_wire_arguments
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from tests.unit.web.composer._helpers import _composer_service_with_session, _persisted_tool_responses
@@ -69,6 +69,10 @@ def _options() -> dict[str, Any]:
 def test_set_output_failure_choice_on_web_and_mcp(
     tmp_path: Path, prior: str | None, choice: dict[str, str | None], expected: str | None, dialect: ToolContractDialect
 ) -> None:
+    if dialect is ToolContractDialect.OPENAI_STRICT:
+        assert not _WIRE_TOOL_DEFS[dialect]["set_output"].strict_capable, (
+            "set_output now has a strict projection. Supply its strict wire arguments in this test."
+        )
     failure_sink = OutputSpec(
         name="failures", plugin="json", options={**_options(), "path": "outputs/test-session/failures.json"}, on_write_failure="discard"
     )
