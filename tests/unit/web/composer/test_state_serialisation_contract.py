@@ -120,7 +120,7 @@ def test_spec_from_dict_reads_exactly_its_dataclass_fields(spec: type) -> None:
     module = ast.parse(Path(state_source).read_text(encoding="utf-8"))
     class_def = next(node for node in module.body if type(node) is ast.ClassDef and node.name == spec.__name__)
 
-    _assert_from_dict_reads(class_def, {field.name for field in dataclass_fields(spec)}, pin_raw_references=spec is SourceSpec)
+    _assert_from_dict_reads(class_def, {field.name for field in dataclass_fields(spec)}, pin_raw_references=spec in (SourceSpec, NodeSpec))
 
 
 @pytest.mark.parametrize(
@@ -132,16 +132,17 @@ def test_spec_from_dict_reads_exactly_its_dataclass_fields(spec: type) -> None:
         pytest.param('del d["plugin"]', "Raw payload must stay", id="literal-key-delete"),
     ],
 )
-def test_source_read_key_gate_discriminates_mutations(mutation: str, diagnosis: str) -> None:
-    source = ast.parse(inspect.getsource(SourceSpec)).body[0]
-    assert type(source) is ast.ClassDef
-    declared = {field.name for field in dataclass_fields(SourceSpec)}
-    _assert_from_dict_reads(source, declared, pin_raw_references=True)
+@pytest.mark.parametrize("spec", (SourceSpec, NodeSpec), ids=lambda spec: spec.__name__)
+def test_strict_read_key_gate_discriminates_mutations(spec: type, mutation: str, diagnosis: str) -> None:
+    class_def = ast.parse(inspect.getsource(spec)).body[0]
+    assert type(class_def) is ast.ClassDef
+    declared = {field.name for field in dataclass_fields(spec)}
+    _assert_from_dict_reads(class_def, declared, pin_raw_references=True)
 
-    reader = next(node for node in source.body if type(node) is ast.FunctionDef and node.name == "from_dict")
+    reader = next(node for node in class_def.body if type(node) is ast.FunctionDef and node.name == "from_dict")
     reader.body.insert(1, ast.parse(mutation).body[0])
     with pytest.raises(AssertionError, match=diagnosis):
-        _assert_from_dict_reads(source, declared, pin_raw_references=True)
+        _assert_from_dict_reads(class_def, declared, pin_raw_references=True)
 
 
 def _state_payload(nodes: list[dict[str, Any]]) -> dict[str, Any]:

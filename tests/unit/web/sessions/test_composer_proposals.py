@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import structlog
+from pydantic import ValidationError
 from sqlalchemy import insert, inspect, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
@@ -36,6 +37,7 @@ from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
     composition_proposals_table,
+    composition_states_table,
     proposal_events_table,
     session_operation_fences_table,
     sessions_table,
@@ -623,6 +625,87 @@ async def test_owned_source_proposal_staging_does_not_publish_on_review_refusal(
             assert [event.event_type for event in await service.list_proposal_events(session_id)] == ["proposal.created"]
 
     assert await service.get_current_state(session_id) == standing
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["canonical", "written-out-null", "scalar-options"])
+async def test_owned_node_proposal_refuses_without_publishing_state_proposal_or_event(service, shape: str) -> None:
+    session_id = (await service.create_session("alice", "Owned node proposal", "local")).id
+    standing = await service.save_composition_state(
+        session_id, CompositionStateData(metadata_={"name": "Before", "description": ""}), provenance="session_seed"
+    )
+    base = PresentBase(state_id=standing.id, composition_content_hash=composition_content_hash(state_from_record(standing)))
+    node = {
+        "id": "map_rows",
+        "node_type": "transform",
+        "plugin": "field_mapper",
+        "input": "rows",
+        "on_success": "out",
+        "on_error": "discard",
+        "options": {},
+    }
+    authority = {
+        "authority_kind": OWNED_COMPOSITION_STATE_AUTHORITY,
+        "sources": {"source": {"plugin": "csv", "on_success": "rows", "options": {}, "on_validation_failure": "discard"}},
+        "nodes": [node],
+        "edges": [],
+        "outputs": [],
+        "metadata": {"name": "Proposed", "description": ""},
+    }
+    public = redact_tool_call_arguments(
+        "set_pipeline", owned_composition_state_review_arguments(authority), telemetry=NoopRedactionTelemetry()
+    )
+    before = (await service.list_composition_proposals(session_id), await service.list_proposal_events(session_id))
+    with service._engine.connect() as conn:
+        saved_states = conn.execute(select(composition_states_table).where(composition_states_table.c.session_id == str(session_id))).all()
+
+    if shape == "written-out-null":
+        # Construct from historical bytes, not an already-normalized state.
+        # The strict owned-state guard refuses this before any proposal can be staged.
+        with pytest.raises(
+            AuditIntegrityError, match=r"^owned composition-state authority encodes an absent optional field as an explicit null$"
+        ):
+            _pipeline_plan_result(pipeline={**authority, "nodes": [{**node, "condition": None}]}, base=base)
+    else:
+        options = 17 if shape == "scalar-options" else node["options"]
+        plan = _pipeline_plan_result(pipeline={**authority, "nodes": [{**node, "options": options}]}, base=base)
+        assert plan.proposal.pipeline["nodes"][0]["options"] == options
+        async with _session_operation_context(service, session_id, SessionOperationKind.COMPOSE) as context:
+
+            async def stage():
+                return await service.create_pipeline_composition_proposal(
+                    session_id=session_id,
+                    plan=plan,
+                    summary="Replace the pipeline.",
+                    rationale="Requested by the user.",
+                    affects=("graph",),
+                    arguments_redacted_json=public,
+                    actor="composer-web:user-alice",
+                    composer_model_identifier="planner-model",
+                    composer_model_version="planner-model-v1",
+                    composer_provider="provider",
+                    session_operation_context=context,
+                )
+
+            if shape == "scalar-options":
+                # A closed owned-state round trip did not establish a mapping.
+                # The manifest admission must still refuse this sealed plan.
+                with pytest.raises(ValidationError) as malformed:
+                    await stage()
+                assert [(error["loc"], error["type"]) for error in malformed.value.errors()] == [(("nodes", 0, "options"), "dict_type")]
+            else:
+                staged = await stage()
+                assert [row.id for row in await service.list_composition_proposals(session_id)] == [staged.id]
+                assert [event.event_type for event in await service.list_proposal_events(session_id)] == ["proposal.created"]
+
+    if shape != "canonical":
+        assert (await service.list_composition_proposals(session_id), await service.list_proposal_events(session_id)) == before
+    assert await service.get_current_state(session_id) == standing
+    with service._engine.connect() as conn:
+        assert (
+            conn.execute(select(composition_states_table).where(composition_states_table.c.session_id == str(session_id))).all()
+            == saved_states
+        )
 
 
 @pytest.mark.asyncio

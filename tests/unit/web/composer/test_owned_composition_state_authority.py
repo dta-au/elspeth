@@ -289,6 +289,17 @@ def test_owned_state_authority_names_an_explicit_null_encoding_of_an_absent_fiel
         restore_owned_composition_state_authority(payload, version=1)
 
 
+@pytest.mark.parametrize(("branches", "first"), [(None, "id"), (["z", "a"], "node_type")])
+def test_owned_state_authority_wraps_the_first_malformed_node_lookup(branches: object, first: str) -> None:
+    payload = _authority_payload()
+    payload["nodes"] = [{"branches": branches, "fork_to": 17}]
+
+    with pytest.raises(AuditIntegrityError, match=r"^owned composition-state authority payload is malformed$") as raised:
+        restore_owned_composition_state_authority(payload, version=1)
+    assert type(raised.value.__cause__) is KeyError
+    assert raised.value.__cause__.args == (first,)
+
+
 def test_malformed_metadata_keeps_ordinary_and_strict_reader_errors() -> None:
     raw = dict(_state().to_dict())
     authority = _authority_payload()

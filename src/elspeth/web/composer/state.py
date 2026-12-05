@@ -15,7 +15,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from math import isfinite
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, NotRequired, Self, TypedDict, cast, get_args
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, NotRequired, Self, TypedDict, cast, get_args, overload
 
 from jinja2 import TemplateSyntaxError
 from pydantic import TypeAdapter
@@ -219,18 +219,23 @@ _MIRRORED_COALESCE_MERGES: Final[frozenset[str]] = frozenset({"union", "nested"}
 _SCOPE_POLICY_VOCABULARY: Final[tuple[str, ...]] = get_args(ScopeSettings.model_fields["policy"].annotation)
 
 
-@observation_boundary(
-    tier=3,
-    source="a NodeSpec branches value re-read from a persisted session payload or authored by the web/LLM surface",
-    source_param="branches",
-    suppresses=("R5",),
-    invariant=(
-        "returns branches unchanged for non-row_union node types, for None, for mapping form, and for "
-        "duplicate-carrying lists (the invalid shape is preserved for validate() to reject); only a unique "
-        "row_union list normalizes to the runtime's ordered identity mapping; never raises"
-    ),
-)
-def _row_union_normalized_branches(node_type: str, branches: CoalesceBranches | None) -> CoalesceBranches | None:
+@overload
+def _row_union_normalized_branches[Branch](
+    node_type: object, branches: tuple[Branch, ...]
+) -> tuple[Branch, ...] | dict[Branch, Branch]: ...
+
+
+@overload
+def _row_union_normalized_branches[Key, Value](node_type: object, branches: Mapping[Key, Value]) -> Mapping[Key, Value]: ...
+
+
+@overload
+def _row_union_normalized_branches(node_type: object, branches: None) -> None: ...
+
+
+def _row_union_normalized_branches[Key, Value, Branch](
+    node_type: object, branches: tuple[Branch, ...] | Mapping[Key, Value] | None
+) -> tuple[Branch, ...] | dict[Branch, Branch] | Mapping[Key, Value] | None:
     """Return ``row_union`` list branches as the runtime's identity mapping.
 
     ``branches`` is returned unchanged for every other node type, for ``None``,
@@ -240,8 +245,9 @@ def _row_union_normalized_branches(node_type: str, branches: CoalesceBranches | 
     A list whose entries are NOT unique is returned as the tuple it was, not
     as a mapping: a dict comprehension would silently erase the duplicate and
     with it the authoring error, so the invalid shape is preserved long enough
-    for ``validate()`` to reject it. Unique lists normalize to the runtime's
-    ordered identity mapping.
+    for ``validate()`` to reject it. Unique hashable entries normalize to the
+    runtime's ordered identity mapping. Errors from equality, hashing, or
+    traversal propagate to the caller.
 
     This lives at module level, and takes ``node_type``/``branches`` as
     parameters rather than reading ``self``, so ``NodeSpec.__post_init__`` and
@@ -754,6 +760,32 @@ class SourceSpec:
         return legacy_constructor(**fields)
 
 
+class _NodeReadFields(TypedDict):
+    """Legacy node fields after the reader's lookups and container conversions."""
+
+    id: object
+    node_type: object
+    plugin: object
+    input: object
+    on_success: object
+    on_error: object
+    options: object
+    condition: object
+    routes: object
+    fork_to: tuple[object, ...] | None
+    branches: tuple[object, ...] | dict[object, object] | None
+    policy: object
+    merge: object
+    trigger: object
+    output_mode: object
+    expected_output_count: object
+    timeout_seconds: object
+    description: object
+    scope_name: object
+    scope_opener: object
+    scope_policy: object
+
+
 @dataclass(frozen=True, slots=True)
 class NodeSpec:
     """Transform, gate, aggregation, coalesce, row_union, or queue node.
@@ -885,36 +917,45 @@ class NodeSpec:
         # Mapping branches are defensively copied; list branches are coerced to
         # a tuple and then routed through the SHARED row_union normalisation
         # that ``__post_init__`` also applies, so the two can never drift.
-        normalized_branches: CoalesceBranches | None
+        normalized_branches: tuple[object, ...] | dict[object, object] | None
         if isinstance(branches, Mapping):
             normalized_branches = dict(branches)
         elif branches is None:
             normalized_branches = None
         else:
-            normalized_branches = _row_union_normalized_branches(d["node_type"], tuple(branches))
-        return cls(
-            id=d["id"],
-            node_type=d["node_type"],
-            plugin=d["plugin"],
-            input=d["input"],
-            on_success=d["on_success"],
-            on_error=d["on_error"],
-            options=d["options"],
-            condition=d["condition"] if "condition" in d else None,
-            routes=d["routes"] if "routes" in d else None,
-            fork_to=tuple(fork_to) if fork_to is not None else None,
-            branches=normalized_branches,
-            policy=d["policy"] if "policy" in d else None,
-            merge=d["merge"] if "merge" in d else None,
-            trigger=d["trigger"] if "trigger" in d else None,
-            output_mode=d["output_mode"] if "output_mode" in d else None,
-            expected_output_count=d["expected_output_count"] if "expected_output_count" in d else None,
-            timeout_seconds=d["timeout_seconds"] if "timeout_seconds" in d else None,
-            description=d["description"] if "description" in d else None,
-            scope_name=d["scope_name"] if "scope_name" in d else None,
-            scope_opener=d["scope_opener"] if "scope_opener" in d else None,
-            scope_policy=d["scope_policy"] if "scope_policy" in d else None,
-        )
+            # The legacy reader looks up the discriminator before iterating
+            # branches, then looks it up again for the constructor.
+            branch_node_type: object = d["node_type"]
+            branch_values: tuple[object, ...] = tuple(branches)
+            normalized_branches = _row_union_normalized_branches(branch_node_type, branch_values)
+        fields: _NodeReadFields = {
+            "id": d["id"],
+            "node_type": d["node_type"],
+            "plugin": d["plugin"],
+            "input": d["input"],
+            "on_success": d["on_success"],
+            "on_error": d["on_error"],
+            "options": d["options"],
+            "condition": d["condition"] if "condition" in d else None,
+            "routes": d["routes"] if "routes" in d else None,
+            # Read up front, but iteration can fail and must happen here.
+            "fork_to": tuple(fork_to) if fork_to is not None else None,
+            "branches": normalized_branches,
+            "policy": d["policy"] if "policy" in d else None,
+            "merge": d["merge"] if "merge" in d else None,
+            "trigger": d["trigger"] if "trigger" in d else None,
+            "output_mode": d["output_mode"] if "output_mode" in d else None,
+            "expected_output_count": d["expected_output_count"] if "expected_output_count" in d else None,
+            "timeout_seconds": d["timeout_seconds"] if "timeout_seconds" in d else None,
+            "description": d["description"] if "description" in d else None,
+            "scope_name": d["scope_name"] if "scope_name" in d else None,
+            "scope_opener": d["scope_opener"] if "scope_opener" in d else None,
+            "scope_policy": d["scope_policy"] if "scope_policy" in d else None,
+        }
+        # Only the branch/fork containers have been normalized. Preserve the
+        # legacy forwarding of unvalidated leaves into the actual class.
+        legacy_constructor: Callable[..., Self] = cls
+        return legacy_constructor(**fields)
 
 
 def _coalesce_branch_names(branches: CoalesceBranches | None) -> tuple[str, ...]:

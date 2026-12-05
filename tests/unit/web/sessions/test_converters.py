@@ -16,8 +16,10 @@ from uuid import uuid4
 
 import pytest
 
-from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.state import CompositionState, NodeSpec
+from elspeth.web.interpretation_state import GATE_CONDITION_AUTHORED_USER_TERM, pipeline_decision_artifact_hash
 from elspeth.web.sessions.converters import pipeline_dict_from_record, state_from_record
+from elspeth.web.sessions.pending_interpretation import _pipeline_decision_artifact_hash_from_state_record
 from elspeth.web.sessions.protocol import CompositionStateRecord
 
 
@@ -107,6 +109,81 @@ def test_state_from_record_does_not_rescue_a_malformed_winning_source_with_legac
     with pytest.raises(KeyError) as error:
         state_from_record(record)
     assert error.value.args == ("on_success",)
+
+
+def test_state_from_record_preserves_node_normalization_and_opaque_leaves() -> None:
+    node = {
+        "id": 5,
+        "node_type": "row_union",
+        "plugin": None,
+        "input": 8,
+        "on_success": 9,
+        "on_error": None,
+        "options": 10,
+        "routes": False,
+        "fork_to": [12, {"branch": True}],
+        "branches": ["z", "a"],
+        "trigger": 14,
+        "description": None,
+        "extra": 17,
+    }
+    record = _make_record(nodes=[node])
+
+    restored = state_from_record(record).to_dict()["nodes"][0]
+
+    assert restored == {
+        **{key: value for key, value in node.items() if key not in {"description", "extra"}},
+        "branches": {"z": "z", "a": "a"},
+    }
+    assert list(restored["branches"]) == ["z", "a"]
+
+
+def test_pending_interpretation_hash_reads_the_actual_frozen_node_row() -> None:
+    gate = NodeSpec(
+        id="score_gate",
+        node_type="gate",
+        plugin=None,
+        input="incoming",
+        on_success=None,
+        on_error=None,
+        options={},
+        condition="row.score > 80",
+        routes={"true": "approved", "false": "rejected"},
+        fork_to=("fast_path", "slow_path"),
+        branches=None,
+        policy=None,
+        merge=None,
+    )
+    record = _make_record(
+        nodes=[
+            {
+                "id": gate.id,
+                "node_type": "gate",
+                "plugin": None,
+                "input": "incoming",
+                "on_success": None,
+                "on_error": None,
+                "options": {},
+                "condition": "row.score > 80",
+                "routes": {"true": "approved", "false": "rejected"},
+                "fork_to": ["fast_path", "slow_path"],
+            }
+        ]
+    )
+    assert type(record.nodes[0]) is MappingProxyType
+
+    assert _pipeline_decision_artifact_hash_from_state_record(
+        record,
+        affected_node_id=gate.id,
+        user_term=GATE_CONDITION_AUTHORED_USER_TERM,
+    ) == pipeline_decision_artifact_hash(gate, (gate,), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
+
+
+@pytest.mark.parametrize(("branches", "first"), [(None, "id"), (["z", "a"], "node_type")])
+def test_state_from_record_keeps_first_malformed_node_field(branches: object, first: str) -> None:
+    with pytest.raises(KeyError) as error:
+        state_from_record(_make_record(nodes=[{"branches": branches, "fork_to": 17}]))
+    assert error.value.args == (first,)
 
 
 class TestStateFromRecord:
