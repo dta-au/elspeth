@@ -394,30 +394,16 @@ class TestGenerateYaml:
         assert pipeline_dict["sources"]["orders"]["options"]["on_validation_failure"] == "bad_orders"
         assert yaml.safe_load(generate_yaml(state)) == pipeline_dict
 
-    def test_generate_pipeline_dict_rejects_unknown_node_type(self) -> None:
-        """YAML export must not silently drop nodes outside the closed set."""
-        state = _make_linear_pipeline().with_node(
-            NodeSpec.from_dict(
-                {
-                    "id": "mystery",
-                    "node_type": "bogus",
-                    "plugin": "passthrough",
-                    "input": "source_out",
-                    "on_success": "main_output",
-                    "on_error": "discard",
-                    "options": {},
-                    "condition": None,
-                    "routes": None,
-                    "fork_to": None,
-                    "branches": None,
-                    "policy": None,
-                    "merge": None,
-                }
-            )
-        )
+    def test_pipeline_lowering_backstop_rejects_unknown_node_type_in_a_projection(self) -> None:
+        """Even an internally malformed public projection is refused, never dropped."""
+        from elspeth.web.composer.yaml_generator import _generate_pipeline_dict, generate_public_composition_dict
 
-        with pytest.raises(ValueError, match="Unknown node_type 'bogus' for node 'mystery'"):
-            generate_pipeline_dict(state)
+        state = _make_linear_pipeline()
+        projected = generate_public_composition_dict(state)
+        node = projected["nodes"][0]
+        node["node_type"] = "bogus"
+        with pytest.raises(ValueError, match=f"Unknown node_type 'bogus' for node '{node['id']}'"):
+            _generate_pipeline_dict(state, omit_source_paths=True, state_dict=projected)
 
     def test_linear_pipeline(self) -> None:
         state = _make_linear_pipeline()

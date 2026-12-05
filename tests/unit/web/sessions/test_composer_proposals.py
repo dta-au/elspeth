@@ -9,7 +9,6 @@ from uuid import UUID, uuid4
 
 import pytest
 import structlog
-from pydantic import ValidationError
 from sqlalchemy import insert, inspect, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import StaticPool
@@ -662,37 +661,29 @@ async def test_owned_node_proposal_refuses_without_publishing_state_proposal_or_
             AuditIntegrityError, match=r"^owned composition-state authority encodes an absent optional field as an explicit null$"
         ):
             _pipeline_plan_result(pipeline={**authority, "nodes": [{**node, "condition": None}]}, base=base)
+    elif shape == "scalar-options":
+        with pytest.raises(AuditIntegrityError, match="authority payload is malformed") as malformed:
+            _pipeline_plan_result(pipeline={**authority, "nodes": [{**node, "options": 17}]}, base=base)
+        assert str(malformed.value.__cause__) == "node.options must be an object with text keys"
     else:
-        options = 17 if shape == "scalar-options" else node["options"]
-        plan = _pipeline_plan_result(pipeline={**authority, "nodes": [{**node, "options": options}]}, base=base)
-        assert plan.proposal.pipeline["nodes"][0]["options"] == options
+        plan = _pipeline_plan_result(pipeline=authority, base=base)
+        assert plan.proposal.pipeline["nodes"][0]["options"] == node["options"]
         async with _session_operation_context(service, session_id, SessionOperationKind.COMPOSE) as context:
-
-            async def stage():
-                return await service.create_pipeline_composition_proposal(
-                    session_id=session_id,
-                    plan=plan,
-                    summary="Replace the pipeline.",
-                    rationale="Requested by the user.",
-                    affects=("graph",),
-                    arguments_redacted_json=public,
-                    actor="composer-web:user-alice",
-                    composer_model_identifier="planner-model",
-                    composer_model_version="planner-model-v1",
-                    composer_provider="provider",
-                    session_operation_context=context,
-                )
-
-            if shape == "scalar-options":
-                # A closed owned-state round trip did not establish a mapping.
-                # The manifest admission must still refuse this sealed plan.
-                with pytest.raises(ValidationError) as malformed:
-                    await stage()
-                assert [(error["loc"], error["type"]) for error in malformed.value.errors()] == [(("nodes", 0, "options"), "dict_type")]
-            else:
-                staged = await stage()
-                assert [row.id for row in await service.list_composition_proposals(session_id)] == [staged.id]
-                assert [event.event_type for event in await service.list_proposal_events(session_id)] == ["proposal.created"]
+            staged = await service.create_pipeline_composition_proposal(
+                session_id=session_id,
+                plan=plan,
+                summary="Replace the pipeline.",
+                rationale="Requested by the user.",
+                affects=("graph",),
+                arguments_redacted_json=public,
+                actor="composer-web:user-alice",
+                composer_model_identifier="planner-model",
+                composer_model_version="planner-model-v1",
+                composer_provider="provider",
+                session_operation_context=context,
+            )
+            assert [row.id for row in await service.list_composition_proposals(session_id)] == [staged.id]
+            assert [event.event_type for event in await service.list_proposal_events(session_id)] == ["proposal.created"]
 
     if shape != "canonical":
         assert (await service.list_composition_proposals(session_id), await service.list_proposal_events(session_id)) == before
@@ -735,42 +726,32 @@ async def test_owned_edge_proposal_refuses_without_publishing_state_proposal_or_
             _pipeline_plan_result(pipeline={**authority, "edges": [stored_edge]}, base=base)
         assert type(malformed.value.__cause__) is KeyError
         assert malformed.value.__cause__.args == ("label",)
+    elif shape == "unknown-kind":
+        with pytest.raises(AuditIntegrityError, match="authority payload is malformed") as malformed:
+            _pipeline_plan_result(pipeline={**authority, "edges": [{**edge, "edge_type": "legacy"}]}, base=base)
+        assert str(malformed.value.__cause__) == "edge.edge_type must be a known composer edge kind"
     else:
-        kind = "legacy" if shape == "unknown-kind" else "on_success"
-        plan = _pipeline_plan_result(pipeline={**authority, "edges": [{**edge, "edge_type": kind}]}, base=base)
-        assert plan.proposal.pipeline["edges"][0]["edge_type"] == kind
+        plan = _pipeline_plan_result(pipeline=authority, base=base)
+        assert plan.proposal.pipeline["edges"][0]["edge_type"] == "on_success"
         assert plan.proposal.pipeline["edges"][0]["label"] is None
         async with _session_operation_context(service, session_id, SessionOperationKind.COMPOSE) as context:
-
-            async def stage():
-                return await service.create_pipeline_composition_proposal(
-                    session_id=session_id,
-                    plan=plan,
-                    summary="Replace the pipeline.",
-                    rationale="Requested by the user.",
-                    affects=("graph",),
-                    arguments_redacted_json=public,
-                    actor="composer-web:user-alice",
-                    composer_model_identifier="planner-model",
-                    composer_model_version="planner-model-v1",
-                    composer_provider="provider",
-                    session_operation_context=context,
-                )
-
-            if shape == "unknown-kind":
-                # The sealed proposal remains replayable, but the real staging
-                # path re-admits the review projection against the manifest.
-                with pytest.raises(ValidationError) as invalid_kind:
-                    await stage()
-                assert [(error["loc"], error["type"]) for error in invalid_kind.value.errors()] == [
-                    (("edges", 0, "edge_type"), "literal_error")
-                ]
-            else:
-                staged = await stage()
-                assert [row.id for row in await service.list_composition_proposals(session_id)] == [staged.id]
-                assert [event.event_type for event in await service.list_proposal_events(session_id)] == ["proposal.created"]
-                loaded = await service.get_authoritative_pipeline_proposal(session_id=session_id, proposal_id=staged.id)
-                assert loaded.proposal == plan.proposal
+            staged = await service.create_pipeline_composition_proposal(
+                session_id=session_id,
+                plan=plan,
+                summary="Replace the pipeline.",
+                rationale="Requested by the user.",
+                affects=("graph",),
+                arguments_redacted_json=public,
+                actor="composer-web:user-alice",
+                composer_model_identifier="planner-model",
+                composer_model_version="planner-model-v1",
+                composer_provider="provider",
+                session_operation_context=context,
+            )
+            assert [row.id for row in await service.list_composition_proposals(session_id)] == [staged.id]
+            assert [event.event_type for event in await service.list_proposal_events(session_id)] == ["proposal.created"]
+            loaded = await service.get_authoritative_pipeline_proposal(session_id=session_id, proposal_id=staged.id)
+            assert loaded.proposal == plan.proposal
 
     if shape != "canonical":
         assert (await service.list_composition_proposals(session_id), await service.list_proposal_events(session_id)) == before
@@ -819,47 +800,33 @@ async def test_owned_output_proposal_refuses_without_publishing_state_proposal_o
             AuditIntegrityError, match=r"^owned composition-state authority encodes an absent optional field as an explicit null$"
         ):
             _pipeline_plan_result(pipeline={**authority, "outputs": [supplied]}, base=base)
+    elif shape in ("numeric-name", "numeric-route"):
+        field = "name" if shape == "numeric-name" else "on_write_failure"
+        supplied[field] = 17
+        with pytest.raises(AuditIntegrityError, match="authority payload is malformed") as malformed:
+            _pipeline_plan_result(pipeline={**authority, "outputs": [supplied]}, base=base)
+        assert str(malformed.value.__cause__) == f"output.{field} must be text"
     else:
-        rejected_field = None
-        if shape == "numeric-name":
-            supplied["name"] = 19
-            rejected_field = "sink_name"
-        if shape == "numeric-route":
-            supplied["on_write_failure"] = 22
-            rejected_field = "on_write_failure"
-        plan = _pipeline_plan_result(pipeline={**authority, "outputs": [supplied]}, base=base)
+        plan = _pipeline_plan_result(pipeline=authority, base=base)
         assert deep_thaw(plan.proposal.pipeline["outputs"]) == [supplied]
         async with _session_operation_context(service, session_id, SessionOperationKind.COMPOSE) as context:
-
-            async def stage():
-                return await service.create_pipeline_composition_proposal(
-                    session_id=session_id,
-                    plan=plan,
-                    summary="Replace the pipeline.",
-                    rationale="Requested by the user.",
-                    affects=("graph",),
-                    arguments_redacted_json=public,
-                    actor="composer-web:user-alice",
-                    composer_model_identifier="planner-model",
-                    composer_model_version="planner-model-v1",
-                    composer_provider="provider",
-                    session_operation_context=context,
-                )
-
-            if rejected_field is not None:
-                # Both numeric leaves survive the genuine historical round trip.
-                # The actual review manifest requires authored strings.
-                with pytest.raises(ValidationError) as invalid:
-                    await stage()
-                assert [(error["loc"], error["type"]) for error in invalid.value.errors()] == [
-                    (("outputs", 0, rejected_field), "string_type")
-                ]
-            else:
-                staged = await stage()
-                assert [row.id for row in await service.list_composition_proposals(session_id)] == [staged.id]
-                assert [event.event_type for event in await service.list_proposal_events(session_id)] == ["proposal.created"]
-                loaded = await service.get_authoritative_pipeline_proposal(session_id=session_id, proposal_id=staged.id)
-                assert loaded.proposal == plan.proposal
+            staged = await service.create_pipeline_composition_proposal(
+                session_id=session_id,
+                plan=plan,
+                summary="Replace the pipeline.",
+                rationale="Requested by the user.",
+                affects=("graph",),
+                arguments_redacted_json=public,
+                actor="composer-web:user-alice",
+                composer_model_identifier="planner-model",
+                composer_model_version="planner-model-v1",
+                composer_provider="provider",
+                session_operation_context=context,
+            )
+            assert [row.id for row in await service.list_composition_proposals(session_id)] == [staged.id]
+            assert [event.event_type for event in await service.list_proposal_events(session_id)] == ["proposal.created"]
+            loaded = await service.get_authoritative_pipeline_proposal(session_id=session_id, proposal_id=staged.id)
+            assert loaded.proposal == plan.proposal
 
     if shape != "canonical":
         assert (await service.list_composition_proposals(session_id), await service.list_proposal_events(session_id)) == before
