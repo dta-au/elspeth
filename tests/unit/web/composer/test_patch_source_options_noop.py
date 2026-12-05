@@ -13,7 +13,7 @@ from elspeth.contracts.hashing import stable_hash
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.discovery_cache import tool_result_mutated_composition_state
 from elspeth.web.composer.source_demand import SOURCE_DATA_CONTRACT_USER_TERM, build_source_data_contract_draft
-from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.state import CompositionRestoreError, CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tools import ToolContext, ToolResult, execute_tool
 from elspeth.web.composer.tools.sources import _handle_patch_source_options
 from elspeth.web.dependencies import create_catalog_service
@@ -222,17 +222,15 @@ def test_equal_numeric_values_keep_an_authored_type_change(surface: Surface, pre
 
 @pytest.mark.parametrize("surface", ["handler", "dispatch"])
 @pytest.mark.parametrize(
-    ("invalid_value", "error_type", "error_message"),
+    "invalid_value",
     [
-        pytest.param(object(), TypeError, "not JSON serializable", id="non-json-object"),
-        pytest.param(float("nan"), ValueError, "not JSON compliant", id="non-finite-number"),
+        pytest.param(object(), id="non-json-object"),
+        pytest.param(float("nan"), id="non-finite-number"),
     ],
 )
 def test_patch_propagates_owned_state_serialization_failure(
     surface: Surface,
     invalid_value: object,
-    error_type: type[Exception],
-    error_message: str,
 ) -> None:
     original = _state()
     original = replace(
@@ -240,7 +238,9 @@ def test_patch_propagates_owned_state_serialization_failure(
         outputs=(replace(original.outputs[0], options={**original.outputs[0].options, "invariant_violation": invalid_value}),),
     )
 
-    with pytest.raises(error_type, match=error_message):
+    # The options writer refuses invalid owned state before the no-op
+    # comparison's generic JSON encoder. Neither surface may swallow it.
+    with pytest.raises(CompositionRestoreError, match=r"^output\.options must contain only finite JSON values and text object keys$"):
         _patch(surface, {"patch": {}}, original, _context())
 
     assert original.version == 7
