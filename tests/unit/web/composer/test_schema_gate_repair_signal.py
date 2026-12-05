@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import tempfile
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, cast, get_type_hints
 from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
@@ -26,13 +26,20 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from elspeth.composer_mcp.server import create_server
-from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import (
+    CanonicalValidationCode,
+    CanonicalValidationDiagnostic,
+    ComposerToolInvocation,
+    ComposerToolStatus,
+    ToolArgumentErrorCategory,
+)
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointVerdict
 from elspeth.web.composer.advisor_decision import AdvisorBlockCause, AdvisorGateBlocked
-from elspeth.web.composer.audit import VALIDATION_ERROR_MESSAGES
+from elspeth.web.composer.audit import VALIDATION_ERROR_MESSAGES, canonicalize_schema_violations
 from elspeth.web.composer.protocol import SchemaViolation, SchemaViolationCode, ToolArgumentError
 from elspeth.web.composer.provider_discovery_response import argument_error_response
 from elspeth.web.composer.service import ComposeLoopTestResult, ComposerServiceImpl
@@ -648,21 +655,66 @@ def test_a_pydantic_cause_still_takes_precedence() -> None:
 
 
 def test_every_violation_code_has_a_fixed_message_shared_with_the_canonicaliser() -> None:
-    assert {code.value for code in SchemaViolationCode} == {
-        "missing",
-        "unexpected",
-        "invalid_choice",
-        "invalid_type",
-        "out_of_bounds",
-        "invalid",
-    }
-    assert {code.value for code in SchemaViolationCode} <= set(VALIDATION_ERROR_MESSAGES)
+    # Value errors belong to the model validator. Truncation describes the rendered batch.
+    assert {code.value for code in SchemaViolationCode} == set(literal_values(CanonicalValidationCode)) - {"invalid_value", "truncated"}
     assert VALIDATION_ERROR_MESSAGES["out_of_bounds"] == _MSG_BOUNDS
     assert VALIDATION_ERROR_MESSAGES["unexpected"] == _MSG_UNEXPECTED
     assert VALIDATION_ERROR_MESSAGES["missing"] == _MSG_MISSING
     assert VALIDATION_ERROR_MESSAGES["invalid_type"] == _MSG_TYPE
     assert VALIDATION_ERROR_MESSAGES["invalid_choice"] == _MSG_CHOICE
     assert VALIDATION_ERROR_MESSAGES["invalid"] == _MSG_INVALID
+
+
+def test_canonical_validation_code_annotation_and_message_table_cover_the_same_closed_domain() -> None:
+    assert get_type_hints(CanonicalValidationDiagnostic) == {
+        "loc": list[str],
+        "msg": str,
+        "type": CanonicalValidationCode,
+    }
+    assert set(VALIDATION_ERROR_MESSAGES) == set(literal_values(CanonicalValidationCode))
+
+
+@pytest.mark.parametrize(
+    ("code", "message"),
+    [
+        (SchemaViolationCode.MISSING, _MSG_MISSING),
+        (SchemaViolationCode.UNEXPECTED, _MSG_UNEXPECTED),
+        (SchemaViolationCode.INVALID_CHOICE, _MSG_CHOICE),
+        (SchemaViolationCode.INVALID_TYPE, _MSG_TYPE),
+        (SchemaViolationCode.OUT_OF_BOUNDS, _MSG_BOUNDS),
+        (SchemaViolationCode.INVALID, _MSG_INVALID),
+    ],
+)
+def test_schema_diagnostic_renders_owned_code(code: SchemaViolationCode, message: str) -> None:
+    diagnostics = canonicalize_schema_violations((SchemaViolation(loc=("name",), code=code),))
+    assert diagnostics is not None
+    assert diagnostics == [{"loc": ["name"], "msg": message, "type": code.value}]
+    diagnostic = diagnostics[0]
+    assert list(diagnostic) == ["loc", "msg", "type"]
+    assert type(diagnostic["type"]) is str
+
+
+def test_schema_diagnostics_return_none_for_no_violations() -> None:
+    assert canonicalize_schema_violations(()) is None
+
+
+def test_schema_diagnostics_remain_independent_at_the_cap() -> None:
+    violation = SchemaViolation(loc=("name",), code=SchemaViolationCode.INVALID_TYPE)
+    diagnostics = canonicalize_schema_violations((violation,) * 8)
+    assert diagnostics is not None
+    expected = {"loc": ["name"], "msg": _MSG_TYPE, "type": "invalid_type"}
+    assert diagnostics == [expected] * 8
+    assert diagnostics[0] is not diagnostics[1]
+    diagnostics[0]["loc"].clear()
+    assert diagnostics[1:] == [expected] * 7
+    assert violation.loc == ("name",)
+
+
+def test_schema_diagnostics_truncate_nine_violations() -> None:
+    violation = SchemaViolation(loc=("name",), code=SchemaViolationCode.INVALID_TYPE)
+    assert canonicalize_schema_violations((violation,) * 9) == [
+        {"loc": [], "msg": "Validation produced more than 8 errors", "type": "truncated"},
+    ]
 
 
 # ---------------------------------------------------------------------------

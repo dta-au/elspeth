@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import pytest
 
+from elspeth.contracts.composer_audit import ComposerToolStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory, AdvisorTranscriptOwner
 from elspeth.web.sessions.protocol import ChatMessageRecord
@@ -320,6 +321,33 @@ def test_legacy_audit_recovery_checks_canonical_hashes_before_disclosure(stored_
         AdvisorTranscriptHistory.from_records(
             session_id=str(sid), actor_user_id="actor", current_request_id=str(current.id), request="Continue", records=(tampered, current)
         )
+
+
+@pytest.mark.parametrize("status", [*(member.value for member in ComposerToolStatus), "unknown_status"])
+def test_legacy_audit_admits_owned_tool_statuses_and_refuses_unknown(status: str) -> None:
+    sid = uuid4()
+    arguments = "{}"
+    invocation = {
+        "tool_call_id": "legacy-tool",
+        "tool_name": "list_models",
+        "status": status,
+        "arguments_canonical": arguments,
+        "arguments_hash": hashlib.sha256(arguments.encode()).hexdigest(),
+    }
+    tool = _row(sid, "audit", "", sequence_no=1, tool_calls=[{"_kind": "audit", "invocation": invocation}])
+    current = _row(sid, "user", "Continue", writer="route_user_message", sequence_no=2)
+
+    def read_history() -> AdvisorTranscriptHistory:
+        return AdvisorTranscriptHistory.from_records(
+            session_id=str(sid), actor_user_id="actor", current_request_id=str(current.id), request="Continue", records=(tool, current)
+        )
+
+    if status == "unknown_status":
+        with pytest.raises(AuditIntegrityError, match="Historical tool audit"):
+            read_history()
+    else:
+        event = json.loads(read_history().events_json)[0]
+        assert event["legacy_invocations"] == [invocation]
 
 
 def test_withheld_visible_prose_is_recovered_without_replaying_private_provider_packets():

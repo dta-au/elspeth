@@ -45,17 +45,18 @@ import json
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, assert_never
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeIs, assert_never
 
 import rfc8785
 from pydantic import BaseModel, ValidationError
 
 from elspeth.contracts.composer_audit import (
+    CanonicalValidationCode,
     CanonicalValidationDiagnostic,
     ComposerToolInvocation,
     ComposerToolRecorder,
@@ -70,6 +71,7 @@ from elspeth.contracts.composer_llm_audit import (
 )
 from elspeth.contracts.composer_planner_audit import ComposerPlannerAttempt, ComposerPlannerAttemptRecorder
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.literal_values import literal_values
 from elspeth.web.composer.authority_hashing import canonical_json_and_hash, project_composer_authority_payload
 from elspeth.web.composer.protocol import SchemaViolation, ToolArgumentError
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
@@ -228,19 +230,36 @@ class PrivateCandidateStatus(StrEnum):
     ARG_ERROR = "arg_error"
 
 
+PrivateCandidateStatusWithoutResult = Literal[
+    PrivateCandidateStatus.RECEIVED_NOT_DISPATCHED,
+    PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED,
+    PrivateCandidateStatus.ACCEPTED,
+]
+PrivateCandidateStatusWithResult = Literal[PrivateCandidateStatus.REJECTED, PrivateCandidateStatus.ARG_ERROR]
+
+_PRIVATE_CANDIDATE_WITHOUT_RESULT_STATUSES: Final = frozenset(literal_values(PrivateCandidateStatusWithoutResult))
+_PRIVATE_CANDIDATE_WITH_RESULT_STATUSES: Final = frozenset(literal_values(PrivateCandidateStatusWithResult))
+
+
 @dataclass(frozen=True, slots=True)
 class PrivateCandidateWithoutResult:
-    status: Literal[
-        PrivateCandidateStatus.RECEIVED_NOT_DISPATCHED,
-        PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED,
-        PrivateCandidateStatus.ACCEPTED,
-    ]
+    status: PrivateCandidateStatusWithoutResult
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.status, PrivateCandidateStatus) or self.status not in _PRIVATE_CANDIDATE_WITHOUT_RESULT_STATUSES:
+            raise AuditIntegrityError("Private candidate disposition requires a status without a result")
 
 
 @dataclass(frozen=True, slots=True)
 class PrivateCandidateWithResult:
-    status: Literal[PrivateCandidateStatus.REJECTED, PrivateCandidateStatus.ARG_ERROR]
+    status: PrivateCandidateStatusWithResult
     result_canonical: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.status, PrivateCandidateStatus) or self.status not in _PRIVATE_CANDIDATE_WITH_RESULT_STATUSES:
+            raise AuditIntegrityError("Private candidate disposition requires a status with a result")
+        if type(self.result_canonical) is not str:
+            raise AuditIntegrityError("Private candidate disposition requires an exact string result")
 
 
 type PrivateCandidateDisposition = PrivateCandidateWithoutResult | PrivateCandidateWithResult
@@ -1463,7 +1482,7 @@ _SAFE_PYDANTIC_CAUSE_LOC_FIELDS = frozenset(
 # The fixed message per closed validation code. Shared by the pydantic
 # canonicaliser below and the S-gate violation renderer, so the model reads
 # one vocabulary whichever gate rejected the call.
-VALIDATION_ERROR_MESSAGES: Final[Mapping[str, str]] = MappingProxyType(
+VALIDATION_ERROR_MESSAGES: Final[Mapping[CanonicalValidationCode, str]] = MappingProxyType(
     {
         "invalid": "Validation failed",
         "invalid_choice": "Value is not an allowed choice",
@@ -1472,8 +1491,19 @@ VALIDATION_ERROR_MESSAGES: Final[Mapping[str, str]] = MappingProxyType(
         "missing": "Required value is missing",
         "out_of_bounds": "Value is outside allowed bounds",
         "unexpected": "Unexpected value",
+        "truncated": f"Validation produced more than {_MAX_PYDANTIC_CAUSE_ERRORS} errors",
     }
 )
+
+_CANONICAL_VALIDATION_CODES: Final = frozenset(literal_values(CanonicalValidationCode))
+
+
+def _is_canonical_validation_code(code: str) -> TypeIs[CanonicalValidationCode]:
+    return code in _CANONICAL_VALIDATION_CODES
+
+
+def _canonical_validation_diagnostic(loc: Iterable[str], code: CanonicalValidationCode) -> CanonicalValidationDiagnostic:
+    return {"loc": list(loc), "msg": VALIDATION_ERROR_MESSAGES[code], "type": code}
 
 
 def canonicalize_pydantic_cause(exc: BaseException | None) -> list[CanonicalValidationDiagnostic] | None:
@@ -1528,18 +1558,12 @@ def canonicalize_pydantic_cause(exc: BaseException | None) -> list[CanonicalVali
     if error_count == 0:
         return None
     if error_count > _MAX_PYDANTIC_CAUSE_ERRORS:
-        return [
-            {
-                "loc": [],
-                "msg": f"Validation produced more than {_MAX_PYDANTIC_CAUSE_ERRORS} errors",
-                "type": "truncated",
-            }
-        ]
+        return [_canonical_validation_diagnostic((), "truncated")]
     raw_errors = exc.errors()
     if not raw_errors:
         return None
 
-    def error_code(raw_type: object) -> str:
+    def error_code(raw_type: object) -> CanonicalValidationCode:
         value = raw_type if type(raw_type) is str and len(raw_type) <= 128 else ""
         if value == "missing":
             return "missing"
@@ -1558,7 +1582,7 @@ def canonicalize_pydantic_cause(exc: BaseException | None) -> list[CanonicalVali
     canonicalized: list[CanonicalValidationDiagnostic] = []
     for err in raw_errors[:_MAX_PYDANTIC_CAUSE_ERRORS]:
         code = error_code(err["type"])
-        loc = [
+        loc = (
             (
                 "index"
                 if type(piece) is int
@@ -1569,14 +1593,8 @@ def canonicalize_pydantic_cause(exc: BaseException | None) -> list[CanonicalVali
                 else "item"
             )
             for position, piece in enumerate(err["loc"][:_MAX_PYDANTIC_CAUSE_LOC_DEPTH])
-        ]
-        canonicalized.append(
-            {
-                "loc": loc,
-                "msg": VALIDATION_ERROR_MESSAGES[code],
-                "type": code,
-            }
         )
+        canonicalized.append(_canonical_validation_diagnostic(loc, code))
     return canonicalized
 
 
@@ -1591,18 +1609,11 @@ def canonicalize_schema_violations(violations: tuple[SchemaViolation, ...]) -> l
     if not violations:
         return None
     if len(violations) > _MAX_PYDANTIC_CAUSE_ERRORS:
-        return [
-            {
-                "loc": [],
-                "msg": f"Validation produced more than {_MAX_PYDANTIC_CAUSE_ERRORS} errors",
-                "type": "truncated",
-            }
-        ]
-    return [
-        {
-            "loc": list(violation.loc),
-            "msg": VALIDATION_ERROR_MESSAGES[violation.code.value],
-            "type": violation.code.value,
-        }
-        for violation in violations
-    ]
+        return [_canonical_validation_diagnostic((), "truncated")]
+    canonicalized: list[CanonicalValidationDiagnostic] = []
+    for violation in violations:
+        code = violation.code.value
+        if not _is_canonical_validation_code(code):
+            raise AuditIntegrityError("Schema violation code is outside the canonical validation vocabulary")
+        canonicalized.append(_canonical_validation_diagnostic(violation.loc, code))
+    return canonicalized
