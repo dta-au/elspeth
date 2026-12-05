@@ -4,6 +4,8 @@
 
 ## Execution order
 
+The saved-state contract changed during implementation under the pre-1.0 compatibility policy. The current writer defines the supported snapshot format. The earlier acceptance criteria for malformed and singular stored records in plans 07–09 are historical. The release notes describe the upgrade impact. [Remaining contracts](10-remaining-contracts.md) · [Upgrade notes](../../../CHANGELOG.md)
+
 1. [Argument-error payloads](01-argument-errors.md) — Both rejection sources produce typed diagnostics. For each source, the model feedback string, audit canonical JSON and result hash equal their respective parent fixtures.
 2. [ToolResult envelope](02-tool-result.md) — Every ToolResult emitted by the parent retains its required fields, conditional fields and order, including through planner and redaction consumers.
 3. [Read-only list_models pilot](03-list-models.md) — Filtered model lists and provider summaries have typed producer records, with identical bytes after admission and cache readmission.

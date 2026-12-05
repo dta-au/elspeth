@@ -8,6 +8,15 @@ The full history is in the repository's releases and commit history.
 
 ---
 
+## 0.8.21 (unreleased)
+
+### Upgrade notes
+
+- Composer reads saved graphs using the current snapshot format. Sources are stored in the plural `sources` object. The SQL column named `source` must be null. The single-source authoring form still writes a named entry in `sources`.
+- Restore checks the snapshot's fields and their types, including the positive integer version, text metadata, and component records. An optional field whose writer omits `None` must be absent when it has no value. Required nullable fields still accept `null`. Partially configured graphs can still be saved and reopened when their fields have the current shapes.
+- Inspect affected saved drafts and proposal snapshots before upgrading. Reconstruct records that use the retired singular storage form or malformed fields from their original authoring inputs. This release does not migrate stored graphs or refresh their hashes.
+- A shared import with a non-text pipeline name returns HTTP 422 before creating the recipient's session.
+
 ## 0.8.20 - 2026-12-01
 
 The Web Composer's per-row input cost estimate on LLM nodes, added in
