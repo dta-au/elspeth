@@ -241,13 +241,15 @@ repos:
         name: Check Contracts
         entry: .venv/bin/python -m scripts.check_contracts
         language: system
-        # Deliberately wider than the whole-repo-checks-defer-to-CI contract
-        # above: unpushed batch work let contract drift accumulate invisibly
-        # behind the old core/config.py-only trigger (elspeth-322b6c6f2a).
-        # This hook fires on any src/elspeth Python change and is EXPECTED to
-        # stay red until that drift is burned down — do not whitelist to
-        # silence it.
-        files: ^(src/elspeth/.*\.py|scripts/check_contracts\.py|config/cicd/contracts-whitelist\.yaml|config/cicd/soft-mapping-census\.yaml|tests/unit/core/test_config_alignment\.py)$
+        # Whole-repo check under the defer-to-CI contract above: it scans all of
+        # src/elspeth, but fires locally only when the contracts package, the
+        # settings model or the check's own whitelist, census or script change.
+        # An ordinary src edit that moves a soft-mapping count or adds a
+        # cross-boundary type is caught by CI's "Enforce contract alignment"
+        # step; run `.venv/bin/python -m scripts.check_contracts` before pushing
+        # a batch of src changes. The check is green; fix drift, never
+        # whitelist to silence it.
+        files: ^(src/elspeth/contracts/.*\.py|src/elspeth/core/config\.py|scripts/check_contracts\.py|config/cicd/contracts-whitelist\.yaml|config/cicd/soft-mapping-census\.yaml|tests/unit/core/test_config_alignment\.py)$
         pass_filenames: false
 
       # Composer skill tool-inventory generator drift gate.
