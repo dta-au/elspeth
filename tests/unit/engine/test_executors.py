@@ -2880,6 +2880,10 @@ class TestTransformExecutorBatchPath:
 
         with pytest.raises(RuntimeError, match="Failed to evict timed-out submission"):
             executor.execute_transform(transform, token, ctx, attempt=0)
+        factory.execution.complete_node_state.assert_called_once()
+        completion = factory.execution.complete_node_state.call_args.kwargs
+        assert completion["status"] is NodeStateStatus.FAILED
+        assert completion["error"].exception_type == "TimeoutError"
 
     def test_batch_waiter_deadline_refusal_keeps_open_attempt_and_submission(self) -> None:
         from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError

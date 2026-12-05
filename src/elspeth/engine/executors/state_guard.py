@@ -124,8 +124,8 @@ class NodeStateGuard:
     Opens a node state in ``__enter__`` and, if the caller has not explicitly
     completed it before an exception triggers ``__exit__``, auto-completes the
     state as FAILED with the exception details and the caller-supplied guarded
-    scope. A repository refusal of run authority or deadline completion leaves
-    the attempt OPEN, as does explicit abandonment after scheduler ownership loss.
+    scope. A refusal of run authority, item ownership or deadline completion
+    leaves the attempt OPEN.
 
     Usage::
 
@@ -149,7 +149,6 @@ class NodeStateGuard:
     """
 
     __slots__ = (
-        "_abandoned",
         "_attempt",
         "_auto_fail_phase",
         "_completed",
@@ -190,7 +189,6 @@ class NodeStateGuard:
         self._auto_fail_phase = validated_auto_fail_phase
         self._enter_time: float = 0.0
         self._state: NodeStateOpen | None = None
-        self._abandoned = False
         self._completed = False
         self._terminal_persisted = False
 
@@ -221,16 +219,12 @@ class NodeStateGuard:
             # caller's ctx.state_id is scope-restored during unwind.
             stamp_node_state_id(exc_val, self.state_id)
 
-        if isinstance(exc_val, (RunLeadershipLostError, RunMembershipLostError, LeaseDeadlineExpiredError)):
+        if isinstance(
+            exc_val,
+            (RunLeadershipLostError, RunMembershipLostError, SchedulerLeaseLostError, RunWorkerEvictedError, LeaseDeadlineExpiredError),
+        ):
             # The repository refused before mutation. Preserve that verdict;
             # a second write would use lost authority or mask the first refusal.
-            return
-
-        if self._abandoned:
-            if not isinstance(exc_val, (SchedulerLeaseLostError, RunWorkerEvictedError)):
-                raise OrchestrationInvariantError(
-                    f"NodeStateGuard for state {self.state_id} was abandoned without a nominal ownership-loss exception."
-                )
             return
 
         if self._completed:
@@ -357,21 +351,6 @@ class NodeStateGuard:
     def completed(self) -> bool:
         """Whether the caller has explicitly completed this state."""
         return self._completed
-
-    def abandon_open_state(self) -> None:
-        """Leave this attempt OPEN after an external ownership-loss verdict.
-
-        A recovered scheduler claim has moved to a new work-item generation.
-        Its old in-flight process must not forge COMPLETED or FAILED evidence
-        after that point; the OPEN attempt is the honest crash/abandonment
-        image. The caller must immediately propagate the ownership-loss
-        exception, which ``__exit__`` enforces.
-        """
-        if self._state is None:
-            raise OrchestrationInvariantError("Cannot abandon a NodeStateGuard before __enter__.")
-        if self._completed or self._terminal_persisted:
-            raise OrchestrationInvariantError(f"Cannot abandon terminal node state {self.state_id}.")
-        self._abandoned = True
 
     def complete(
         self,
