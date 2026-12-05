@@ -593,16 +593,13 @@ Six items. The lead's landing gates cover the whole tree on the merge
   local, unpushed merge (`git reset --keep`) and send the lane back for a fix
   round.
 - Evidence from a throwaway merge counts only after you have checked its HEAD
-  and tree are what you think they are.
-- **Moving a shared tip.** [I] Before the integration tip moves, message every
-  lead whose runs may read that worktree, name the commit, and wait until
-  each confirms no run is reading it. A `/proc/<pid>/cwd` check is not
-  enough: a harness can read a tree without its cwd there. Record whose
-  evidence ran on which identical tree, and what was not run.
-- **Keep the landing tree clean.** Peers and test agents never write into the
-  integrator's landing worktree. End-to-end configs and specs live in the
-  lane folder. Read-only checks on a peer's tree use
-  `git --no-optional-locks status`.
+  and tree are what you think they are. Record which evidence ran on which
+  tree, and what was not run.
+- **Keep the landing tree clean.** Lanes run only in their own worktrees.
+  Peers and test agents never run in or write into the integrator's landing
+  worktree, so the integrator moves its tip without asking anyone. End-to-end
+  configs and specs live in the lane folder. Read-only checks on a peer's
+  tree use `git --no-optional-locks status`.
 
 **Rebase hygiene**
 
@@ -1459,8 +1456,7 @@ and there are no tutorial-special paths. Read them there.
 - [ ] Confirm the scoped list was built on the current tip.
 - [ ] Check commit messages for public-text leaks.
 - [ ] `scripts/branch-safety-check.sh --intent merge` in the landing worktree.
-- [ ] Confirm with every lead that no run reads the tree; then
-      `git merge --no-ff <sha>`; run the landing gates on the merged tree.
+- [ ] `git merge --no-ff <sha>`; run the landing gates on the merged tree.
 - [ ] Record the merge SHA and what was not run on that head.
 - [ ] `scripts/branch-safety-check.sh --intent push`, then a plain push.
 - [ ] Update the queue file.
