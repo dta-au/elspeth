@@ -72,16 +72,16 @@ class CompositionOutputPayload(TypedDict):
     description: NotRequired[object]
 
 
-class CompositionGraphPayload[SourceName = object](TypedDict):
+class CompositionGraphPayload(TypedDict):
     """The sections shared by stored state and internal execution arguments."""
 
     metadata: CompositionMetadataPayload
-    sources: dict[SourceName, CompositionSourcePayload]
+    sources: dict[str, CompositionSourcePayload]
     nodes: list[CompositionNodePayload]
     edges: list[CompositionEdgePayload]
 
 
-class CompositionContentPayload[SourceName = object](CompositionGraphPayload[SourceName]):
+class CompositionContentPayload(CompositionGraphPayload):
     """The content sections shared by state and owned proposal authority."""
 
     outputs: list[CompositionOutputPayload]
@@ -90,4 +90,4 @@ class CompositionContentPayload[SourceName = object](CompositionGraphPayload[Sou
 class CompositionStatePayload(CompositionContentPayload):
     """Exact fields emitted by the stored Composer state writer."""
 
-    version: object
+    version: int

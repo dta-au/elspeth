@@ -9,7 +9,6 @@ from typing import Any
 import pytest
 
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
 from elspeth.web.composer.pipeline_proposal import (
     composition_content_hash,
     owned_composition_state_authority,
@@ -135,14 +134,14 @@ def test_ordinary_output_section_and_first_entry_errors() -> None:
     with pytest.raises(KeyError) as missing:
         CompositionState.from_dict(omitted)
     assert missing.value.args == ("outputs",)
-    with pytest.raises(TypeError, match=r"^'NoneType' object is not iterable$"):
+    with pytest.raises(ValueError, match=r"composition\.outputs must be an array"):
         CompositionState.from_dict(_state_payload(outputs=None))
-    with pytest.raises(TypeError, match=r"^'NoneType' object is not subscriptable$"):
-        CompositionState.from_dict(_state_payload(outputs=(None,)))
+    with pytest.raises(ValueError, match=r"output must be an object with text keys"):
+        CompositionState.from_dict(_state_payload(outputs=[None]))
 
     next_entry = _DuckOutput({}, contains_description=False)
     with pytest.raises(KeyError) as absent_route:
-        CompositionState.from_dict(_state_payload(outputs=(dict.fromkeys(_REQUIRED[:-1]), next_entry), metadata=None))
+        CompositionState.from_dict(_state_payload(outputs=[dict.fromkeys(_REQUIRED[:-1]), next_entry], metadata=None))
     assert absent_route.value.args == ("on_write_failure",)
     assert next_entry.reads == []
 
@@ -172,17 +171,12 @@ def test_authored_outputs_replay_writer_bytes_and_hash() -> None:
         assert composition_content_hash(restored) == composition_content_hash(state)
 
 
-def test_historical_output_leaves_and_renamed_sink_round_trip_without_admission() -> None:
-    unchecked = _output(name=19, plugin=False, options=21, on_write_failure=22, description=23)
-    all_null = dict.fromkeys(_REQUIRED)
+def test_current_output_routes_and_sink_rename_round_trip_without_graph_admission() -> None:
     routes = [_output(on_write_failure=route) for route in ("", "   ", " missing-destination ", "discard")]
-    state = CompositionState.from_dict(
-        _state_payload(outputs=({**unchecked, "undeclared": 24}, {**all_null, "description": None}, *routes))
-    )
-    assert state.to_dict()["outputs"] == [unchecked, all_null, *routes]
+    state = CompositionState.from_dict(_state_payload(outputs=routes))
     authority = owned_composition_state_authority(state)
     restored = restore_owned_composition_state_authority(authority, version=1)
-    assert restored.to_dict()["outputs"] == [unchecked, all_null, *routes]
+    assert restored.to_dict()["outputs"] == routes
     expected = [
         {"sink_name": entry["name"], **{key: value for key, value in entry.items() if key != "name"}}
         for entry in restored.to_dict()["outputs"]
@@ -193,7 +187,6 @@ def test_historical_output_leaves_and_renamed_sink_round_trip_without_admission(
         owned_composition_state_review_arguments(authority),
     ):
         assert json.dumps(projected["outputs"], separators=(",", ":")) == json.dumps(expected, separators=(",", ":"))
-    assert qualify_editable_checkpoint(restored).reason_codes == ("checkpoint_spec_malformed",)
 
 
 @pytest.mark.parametrize("bad_outputs", [None, [None]])

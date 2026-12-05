@@ -714,6 +714,18 @@ def _restore_text(value: object, field: str) -> str:
     return value
 
 
+def _restore_array(value: object, field: str) -> list[object]:
+    if type(value) is not list:
+        raise CompositionRestoreError(f"{field} must be an array")
+    return value
+
+
+def _restore_version(value: object) -> int:
+    if type(value) is not int or value < 1:
+        raise CompositionRestoreError("CompositionState.version must be a positive exact integer")
+    return value
+
+
 def _restore_omittable_text(value: object, field: str) -> str:
     if value is None:
         raise CompositionOptionalNullError(f"{field} must be omitted when absent")
@@ -8808,11 +8820,11 @@ class CompositionState:
         sources: Mapping[str, SourceSpec] | None = None,
         source: SourceSpec | None = None,
     ) -> None:
-        if version < 1:
-            raise ValueError(f"CompositionState.version must be >= 1, got {version}")
+        version = _restore_version(version)
         if source is not None and sources:
             raise ValueError("CompositionState accepts either source or sources, not both")
         source_map = {"source": source} if source is not None else dict(sources or {})
+        _restore_object(source_map, "composition.sources")
         object.__setattr__(self, "nodes", nodes)
         object.__setattr__(self, "edges", edges)
         object.__setattr__(self, "outputs", outputs)
@@ -9020,40 +9032,21 @@ class CompositionState:
         return result
 
     @classmethod
-    def from_dict(cls, d: Mapping[str, Any]) -> Self:
-        """Reconstruct from a serialized mapping (inverse of to_dict serialisation).
-
-        Calls from_dict() on each nested Spec type. This is the only way
-        to construct CompositionState from deserialised JSON (Spec AC #18).
-
-        The round-trip is CONTENT-exact, not identity-exact, in both directions,
-        and callers that need either property must say which:
-
-        * ``to_dict(from_dict(payload)) == payload`` fails for any payload the
-          spec constructors normalise (coalesce ``merge``/``policy`` defaults,
-          ``row_union`` list branches), for any key not declared by the spec
-          (silently dropped), and for an optional written out as an explicit
-          null (``to_dict`` encodes absence by omission).
-
-        The second direction is load-bearing for persisted authorities, whose
-        bytes are hash-bound and therefore cannot be re-normalised in place; see
-        ``pipeline_proposal.restore_owned_composition_state_authority``
-        (elspeth-da00e1c1cb).
-        """
-        raw_sources = d["sources"] if "sources" in d and d["sources"] is not None else {}
-        if not raw_sources and "source" in d and d["source"] is not None:
-            raw_sources = {"source": d["source"]}
+    def from_dict(cls, data: object) -> Self:
+        """Restore only the current stored composition envelope and its sections."""
+        d = _restore_object(data, "composition", allowed_fields={"version", "sources", "nodes", "edges", "outputs", "metadata"})
+        raw_sources = _restore_object(d["sources"], "composition.sources")
         sources = {name: SourceSpec.from_dict(source) for name, source in raw_sources.items()}
-        nodes = tuple(NodeSpec.from_dict(node) for node in d["nodes"])
-        edges = tuple(EdgeSpec.from_dict(edge) for edge in d["edges"])
-        outputs = tuple(OutputSpec.from_dict(output) for output in d["outputs"])
+        nodes = tuple(NodeSpec.from_dict(_restore_object(node, "node")) for node in _restore_array(d["nodes"], "composition.nodes"))
+        edges = tuple(EdgeSpec.from_dict(_restore_object(edge, "edge")) for edge in _restore_array(d["edges"], "composition.edges"))
+        outputs = tuple(OutputSpec.from_dict(_restore_object(row, "output")) for row in _restore_array(d["outputs"], "composition.outputs"))
         return cls(
             sources=sources,
             nodes=nodes,
             edges=edges,
             outputs=outputs,
             metadata=PipelineMetadata.from_dict(d["metadata"]),
-            version=d["version"],
+            version=_restore_version(d["version"]),
         )
 
     # --- Validation ---

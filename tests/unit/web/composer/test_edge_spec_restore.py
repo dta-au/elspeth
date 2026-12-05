@@ -102,20 +102,20 @@ def test_edge_lookup_exception_wins_over_later_absent_fields_and_constructor() -
     assert raw.reads == ["id", "from_node"]
 
 
-def test_ordinary_edge_section_requires_an_iterable_and_preserves_first_failure() -> None:
+def test_ordinary_edge_section_requires_an_array_of_objects() -> None:
     omitted = _state_payload()
     del omitted["edges"]
     with pytest.raises(KeyError) as missing:
         CompositionState.from_dict(omitted)
     assert missing.value.args == ("edges",)
-    with pytest.raises(TypeError, match=r"^'NoneType' object is not iterable$"):
+    with pytest.raises(ValueError, match=r"composition\.edges must be an array"):
         CompositionState.from_dict(_state_payload(edges=None))
-    with pytest.raises(TypeError, match=r"^'NoneType' object is not subscriptable$"):
-        CompositionState.from_dict(_state_payload(edges=(None,)))
+    with pytest.raises(ValueError, match=r"edge must be an object with text keys"):
+        CompositionState.from_dict(_state_payload(edges=[None]))
 
     later = _DuckEdge({})
     with pytest.raises(KeyError) as absent_label:
-        CompositionState.from_dict(_state_payload(edges=(dict.fromkeys(_KEYS[:-1]), later), outputs=None, metadata=None))
+        CompositionState.from_dict(_state_payload(edges=[dict.fromkeys(_KEYS[:-1]), later], outputs=None, metadata=None))
     assert absent_label.value.args == ("label",)
     assert later.reads == []
 
@@ -143,11 +143,9 @@ def test_authored_edges_replay_writer_bytes_hash_and_recovery_admission() -> Non
         assert qualify_editable_checkpoint(restored).eligible
 
 
-def test_historical_edge_leaves_round_trip_without_authored_admission() -> None:
-    unchecked = _edge(id=15, from_node=False, to_node=17, edge_type="legacy", label=18)
-    all_null = dict.fromkeys(_KEYS)
-    state = CompositionState.from_dict(_state_payload(edges=({**unchecked, "undeclared": 19}, all_null)))
-    assert state.to_dict()["edges"] == [unchecked, all_null]
+def test_admitted_edges_keep_order_in_each_authority_projection() -> None:
+    original = [_edge(id="first", label=""), _edge(id="second", label=None)]
+    state = CompositionState.from_dict(_state_payload(edges=original))
     authority = owned_composition_state_authority(state)
     restored = restore_owned_composition_state_authority(authority, version=1)
     for edges in (
@@ -155,8 +153,7 @@ def test_historical_edge_leaves_round_trip_without_authored_admission() -> None:
         owned_composition_state_execution_arguments_from_restored(restored)["edges"],
         owned_composition_state_review_arguments(authority)["edges"],
     ):
-        assert json.dumps(edges, separators=(",", ":")) == json.dumps([unchecked, all_null], separators=(",", ":"))
-    assert qualify_editable_checkpoint(restored).reason_codes == ("checkpoint_spec_malformed",)
+        assert json.dumps(edges, separators=(",", ":")) == json.dumps(original, separators=(",", ":"))
 
 
 @pytest.mark.parametrize("first_missing", ["id", "label"])
