@@ -246,6 +246,7 @@ def test_full_result_orders_the_bounded_display_and_full_delta_independently() -
         "applied_component": {"nodes": []},
     }
     raw = result.to_dict()
+    assert tuple(raw) == env.tool_result_keys(data=True)
     assert raw["data"]["rows"][0] is model
     assert raw["runtime_preflight"]["checks"][0]["affected_nodes"] == ("reader_b",)
     assert serialize_tool_result(result) == json.dumps(expected)
