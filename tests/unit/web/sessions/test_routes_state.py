@@ -1534,6 +1534,13 @@ sinks:
             ("missing_output", "sink:missing_sink", "plugin_not_installed"),
         ]
 
+        with pytest.raises(TypeError, match=r"argument of type 'int' is not .*iterable"):
+            _plugin_policy_findings(replace(state, source=None, sources={"legacy": 17}), catalog)
+        with pytest.raises(AuditIntegrityError, match="persisted plugin policy source 'legacy' has no plugin"):
+            _plugin_policy_findings(replace(state, source=None, sources={"legacy": []}), catalog)
+        with pytest.raises(TypeError, match="tuple indices must be integers or slices, not str"):
+            _plugin_policy_findings(replace(state, source=None, sources={"legacy": ["plugin"]}), catalog)
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize("invalid_component", ["source", "sink"])
     async def test_post_state_yaml_persists_aws_s3_endpoint_url_as_invalid(

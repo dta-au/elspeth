@@ -1041,7 +1041,6 @@ files:
     dict[str, Any]: 1
   src/elspeth/web/sessions/pending_interpretation.py:
     Mapping[str, Any]: 21
-    Mapping[str, object]: 2
     boundary: 1
     dict[str, Any]: 6
     dict[str, object]: 1
@@ -1084,9 +1083,9 @@ files:
     dict[str, object]: 1
 totals:
   Mapping[str, Any]: 803
-  Mapping[str, object]: 313
+  Mapping[str, object]: 311
   MutableMapping[str, Any]: 9
   boundary: 70
   dict[str, Any]: 1063
   dict[str, object]: 391
-  soft: 2579
+  soft: 2577

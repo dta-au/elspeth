@@ -1057,12 +1057,15 @@ def _plugin_policy_findings(
     for source_name, source in sources.items():
         if type(source_name) is not str or source_name == "":
             raise AuditIntegrityError("persisted plugin policy source name must be a non-empty string")
-        if "plugin" not in source:
+        # Keep the existing membership and lookup on the unchecked stored
+        # entry. Only the selected plugin value is validated here.
+        legacy_source: Any = source
+        if "plugin" not in legacy_source:
             raise AuditIntegrityError(f"persisted plugin policy source {source_name!r} has no plugin")
-        plugin_name = source["plugin"]
-        if type(plugin_name) is not str or plugin_name == "":
+        source_plugin_name: object = legacy_source["plugin"]
+        if type(source_plugin_name) is not str or source_plugin_name == "":
             raise AuditIntegrityError(f"persisted plugin policy source {source_name!r} plugin must be a non-empty string")
-        components.append((source_name, PluginId("source", plugin_name)))
+        components.append((source_name, PluginId("source", source_plugin_name)))
 
     nodes = state.nodes
     if nodes is None:

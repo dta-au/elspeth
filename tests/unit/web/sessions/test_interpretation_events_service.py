@@ -84,7 +84,7 @@ from elspeth.web.sessions.models import (
     session_operation_fences_table,
     sessions_table,
 )
-from elspeth.web.sessions.pending_interpretation import _SessionPendingInterpretationPlanner
+from elspeth.web.sessions.pending_interpretation import _resolve_invented_source, _SessionPendingInterpretationPlanner
 from elspeth.web.sessions.protocol import (
     CompositionStateData,
     CompositionStateProvenance,
@@ -2131,6 +2131,86 @@ async def test_resolve_invented_source_updates_authoring_metadata_without_mutati
     assert requirement["event_id"] == str(event.id)
     assert requirement["accepted_value"] == event.llm_draft
     assert requirement["accepted_artifact_hash"] == content_hash
+
+
+@pytest.mark.asyncio
+async def test_invented_source_splice_preserves_unchecked_stored_siblings(service: SessionServiceImpl) -> None:
+    session_id = uuid4()
+    with service._engine.begin() as conn:
+        _insert_session(conn, str(session_id))
+
+    affected_node_id = "source:primary"
+    user_term = "inline_source_url_list"
+    draft = "https://example.gov.au"
+    content_hash = stable_hash({"urls": [draft]})
+    written = await _save_composition_state(
+        service,
+        session_id,
+        CompositionStateData(
+            sources={
+                "z_sibling": _llm_generated_source(content_hash=stable_hash({"other": "source"})),
+                "primary": _llm_generated_source(content_hash=content_hash),
+                "legacy": 17,
+            },
+            nodes=[],
+            metadata_={"name": "Stored siblings", "description": ""},
+        ),
+        provenance="tool_call",
+    )
+    (restored,) = await service.get_state_versions(session_id)
+    assert restored == written
+    assert restored.sources is not None
+    assert list(restored.sources) == ["z_sibling", "primary", "legacy"]
+
+    event = await service.create_pending_interpretation_event(
+        session_id=session_id,
+        composition_state_id=restored.id,
+        affected_node_id=affected_node_id,
+        tool_call_id="call_source_review",
+        user_term=user_term,
+        kind=InterpretationKind.INVENTED_SOURCE,
+        llm_draft=draft,
+        model_identifier="anthropic/claude-opus-4-7",
+        model_version="2026-05-01",
+        provider="anthropic",
+        composer_skill_hash="a" * 64,
+    )
+    assert event.choice is InterpretationChoice.PENDING
+    patched_sources, nodes, prompt_hash = _resolve_invented_source(
+        restored,
+        event_id=str(event.id),
+        affected_node_id=affected_node_id,
+        user_term=user_term,
+        llm_draft=draft,
+        accepted_value=draft,
+    )
+
+    assert list(patched_sources) == list(restored.sources)
+    assert patched_sources["legacy"] == 17
+    assert patched_sources["legacy"] is restored.sources["legacy"]
+    assert patched_sources["z_sibling"] is restored.sources["z_sibling"]
+    assert patched_sources["primary"] is not restored.sources["primary"]
+    assert deep_thaw(restored.sources["primary"]) == _llm_generated_source(content_hash=content_hash)
+    patched_options = deep_thaw(patched_sources["primary"])["options"]
+    assert patched_options[SOURCE_AUTHORING_KEY]["review_event_id"] == str(event.id)
+    assert patched_options[INTERPRETATION_REQUIREMENTS_KEY][0]["accepted_artifact_hash"] == content_hash
+    assert nodes == []
+    assert prompt_hash is None
+
+    with pytest.raises(TypeError, match="'int' object is not subscriptable"):
+        state_from_record(replace(restored, sources=patched_sources))
+    async with _compose_operation(service, session_id) as context:
+        with pytest.raises(TypeError, match="'int' object is not subscriptable"):
+            await service.resolve_interpretation_event(
+                session_id=session_id,
+                event_id=event.id,
+                choice=InterpretationChoice.ACCEPTED_AS_DRAFTED,
+                amended_value=None,
+                actor="user:alice",
+                session_operation_context=context,
+            )
+    assert await service.get_state_versions(session_id) == [restored]
+    assert await service.list_interpretation_events(session_id) == [event]
 
 
 @pytest.mark.asyncio

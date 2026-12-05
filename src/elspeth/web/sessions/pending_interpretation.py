@@ -1318,7 +1318,7 @@ def _resolve_invented_source(
             "resolve_interpretation_event: invented_source must target a source component "
             f"({SOURCE_COMPONENT_ID!r} or {SOURCE_COMPONENT_ID!r}:<name>)"
         )
-    sources_map = _require_mapping(
+    sources_map: CompositionSourcesColumn = _require_mapping(
         state_record.sources,
         message="resolve_interpretation_event: invented_source requires a persisted sources mapping",
     )
@@ -1365,9 +1365,9 @@ def _resolve_invented_source(
     patched_options[INTERPRETATION_REQUIREMENTS_KEY] = requirements
     patched_source = dict(source)
     patched_source["options"] = patched_options
-    # Splice only the reviewed source back into the sources map. Every sibling
-    # source carries its own independent review authority and is left untouched.
-    patched_sources: dict[object, Mapping[str, object]] = dict(sources_map.items())
+    # Splice only the reviewed source back into the sources map. Preserve the
+    # unchecked sibling entries as held by the record.
+    patched_sources: dict[object, object] = dict(sources_map.items())
     patched_sources[source_name] = patched_source
     return patched_sources, list(state_record.nodes or ()), None
 
@@ -1557,7 +1557,7 @@ def _resolve_source_data_contract(
             "resolve_interpretation_event: source_data_contract must target a source component "
             f"({SOURCE_COMPONENT_ID!r} or {SOURCE_COMPONENT_ID!r}:<name>)"
         )
-    sources_map = _require_mapping(
+    sources_map: CompositionSourcesColumn = _require_mapping(
         state_record.sources,
         message="resolve_interpretation_event: source_data_contract requires a persisted sources mapping",
     )
@@ -1618,7 +1618,7 @@ def _resolve_source_data_contract(
     patched_source["options"] = patched_options
     # Splice only the acknowledged source back; sibling sources keep their own
     # independent review authority.
-    patched_sources: dict[object, Mapping[str, object]] = dict(sources_map.items())
+    patched_sources: dict[object, object] = dict(sources_map.items())
     patched_sources[source_name] = patched_source
     return patched_sources, list(state_record.nodes or ()), None
 

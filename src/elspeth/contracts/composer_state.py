@@ -13,10 +13,10 @@ from typing import Literal, NotRequired, TypedDict
 NodeType = Literal["transform", "gate", "aggregation", "coalesce", "row_union", "queue", "collector"]
 EdgeType = Literal["on_success", "on_error", "route_true", "route_false", "fork"]
 
-# The session DTOs also pass in-memory snapshots through before any database
-# JSON decoding. Either source key type can reach those callers. Mapping's
-# key type is invariant, so keep the string-keyed storage path expressible.
-type CompositionSourcesColumn = Mapping[str, Mapping[str, object]] | Mapping[object, Mapping[str, object]]
+# Session columns carry source entries without validating their shapes.
+# In-memory snapshots can also retain non-string keys, so keep both outer
+# key types expressible (Mapping's key type is invariant).
+type CompositionSourcesColumn = Mapping[str, object] | Mapping[object, object]
 
 
 class CompositionMetadataPayload(TypedDict):
