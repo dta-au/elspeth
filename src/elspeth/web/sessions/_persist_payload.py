@@ -165,7 +165,7 @@ class RejectionRecord:
 
     tool_call_id: str
     tool_name: str
-    error_code: str | None  # first coded validation entry, else failure class
+    error_code: str | None  # leading refusal's code (may be None), else first coded entry, else failure class
     message: str  # extracted human-readable reason
     planner_payload: str  # JSON-serialised unredacted response
 

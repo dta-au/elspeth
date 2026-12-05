@@ -1356,7 +1356,9 @@ Index(
 # ``chat_messages.raw_content`` (B2): the session store is the private
 # audit-attribution surface; redaction governs the public projections, not
 # this table. ``error_code`` / ``message`` are extracted columns for
-# queryability (first coded validation entry, else the failure class).
+# queryability: the leading refusal entry as its producer stamped it (its
+# code may be NULL), else the first coded validation entry, else the failure
+# class.
 #
 # ``composition_state_id`` is the state that was CURRENT when the tool was
 # refused — a rejection commits no state of its own, so the linkage names the
