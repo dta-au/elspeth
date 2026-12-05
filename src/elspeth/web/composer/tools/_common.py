@@ -92,6 +92,7 @@ from elspeth.web.composer.state import (
     _coalesce_branch_connections,
     _coalesce_branch_names,
     _connection_consumer_claims,
+    _restore_text,
     _serialize_composition_node,
     _serialize_composition_output,
     _serialize_composition_source,
@@ -1124,15 +1125,13 @@ class ToolResult:
 
 
 class _StateDiffCollectionChanges(TypedDict):
-    # Restored source names, node IDs, edge IDs and sink names may be unchecked.
-    added: list[object]
-    removed: list[object]
-    modified: list[object]
+    added: list[str]
+    removed: list[str]
+    modified: list[str]
 
 
 class _StateDiffBody(TypedDict):
-    # The historical reader does not guarantee an int for the saved version.
-    from_version: object
+    from_version: int
     sources_changed: bool
     metadata_changed: bool
     nodes: _StateDiffCollectionChanges
@@ -1187,20 +1186,20 @@ def diff_states(
         changes["sources_changed"] = True
         baseline_names = set(baseline.sources)
         current_names = set(current.sources)
-        # Keep the sorted results as plain lists whose historical names stay opaque.
         changes["sources"] = {
-            "added": [*sorted(current_names - baseline_names)],
-            "removed": [*sorted(baseline_names - current_names)],
-            "modified": [*sorted(name for name in baseline_names & current_names if baseline.sources[name] != current.sources[name])],
+            "added": sorted(current_names - baseline_names),
+            "removed": sorted(baseline_names - current_names),
+            "modified": sorted(name for name in baseline_names & current_names if baseline.sources[name] != current.sources[name]),
         }
 
     # Metadata
     if baseline.metadata != current.metadata:
         changes["metadata_changed"] = True
 
-    # Nodes
-    baseline_nodes = {n.id: n for n in baseline.nodes}
-    current_nodes = {n.id: n for n in current.nodes}
+    # Only identity leaves are needed here. Use the same text proof as the
+    # state writer without projecting the options of every component.
+    baseline_nodes = {_restore_text(n.id, "node.id"): n for n in baseline.nodes}
+    current_nodes = {_restore_text(n.id, "node.id"): n for n in current.nodes}
     for nid in current_nodes:
         if nid not in baseline_nodes:
             changes["nodes"]["added"].append(nid)
@@ -1211,8 +1210,8 @@ def diff_states(
             changes["nodes"]["removed"].append(nid)
 
     # Edges
-    baseline_edges = {e.id: e for e in baseline.edges}
-    current_edges = {e.id: e for e in current.edges}
+    baseline_edges = {_restore_text(e.id, "edge.id"): e for e in baseline.edges}
+    current_edges = {_restore_text(e.id, "edge.id"): e for e in current.edges}
     for eid in current_edges:
         if eid not in baseline_edges:
             changes["edges"]["added"].append(eid)
@@ -1223,8 +1222,8 @@ def diff_states(
             changes["edges"]["removed"].append(eid)
 
     # Outputs
-    baseline_outputs = {o.name: o for o in baseline.outputs}
-    current_outputs = {o.name: o for o in current.outputs}
+    baseline_outputs = {_restore_text(o.name, "output.name"): o for o in baseline.outputs}
+    current_outputs = {_restore_text(o.name, "output.name"): o for o in current.outputs}
     for name in current_outputs:
         if name not in baseline_outputs:
             changes["outputs"]["added"].append(name)

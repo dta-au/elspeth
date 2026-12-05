@@ -10,7 +10,7 @@ from pydantic import BaseModel, ValidationError
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_assistance import PluginAssistanceExample
-from elspeth.web.composer.state import CompositionState, SourceSpec, ValidationEntry, ValidationSummary
+from elspeth.web.composer.state import CompositionRestoreError, CompositionState, SourceSpec, ValidationEntry, ValidationSummary
 from elspeth.web.composer.tools import _generation_responses as responses
 from elspeth.web.composer.tools import generation
 from elspeth.web.composer.tools._common import diff_states
@@ -326,21 +326,23 @@ def test_revalidation_checks_nested_owned_values_and_nominal_subclasses(producer
         responses.EXPLAIN_VALIDATION_ERROR_RESPONSE_CONTRACT.admit(impostor)
 
 
-def test_raw_state_diff_keeps_historical_values_and_insertion_order() -> None:
+def test_raw_and_admitted_state_diff_keep_current_values_and_order() -> None:
     baseline = state_cases()["full"][0].to_dict()
     current = state_cases()["full"][0].to_dict()
-    baseline["version"] = 1.5
+    current["version"] = 8
     source = baseline["sources"]["source"]
-    baseline["sources"] = {41: source, 35: source, 21: source}
-    current["sources"] = {53: source, 29: source, 41: {**source, "description": "Edited source"}}
+    baseline["sources"] = {"west": source, "south": source, "east": source}
+    current["sources"] = {"north": source, "central": source, "west": {**source, "description": "Edited source"}}
     for family, identifier, changed_field in (
         ("nodes", "id", "description"),
         ("edges", "id", "label"),
         ("outputs", "name", "description"),
     ):
         record = baseline[family][0]
-        baseline[family] = [{**record, identifier: item} for item in (25, 20, 12)]
-        current[family] = [{**record, identifier: item} for item in (35, 30)] + [{**record, identifier: 12, changed_field: "Edited record"}]
+        baseline[family] = [{**record, identifier: item} for item in ("old_z", "old_a", "shared")]
+        current[family] = [{**record, identifier: item} for item in ("new_z", "new_a")] + [
+            {**record, identifier: "shared", changed_field: "Edited record"}
+        ]
 
     baseline_validation = ValidationSummary(
         True,
@@ -359,16 +361,16 @@ def test_raw_state_diff_keeps_historical_values_and_insertion_order() -> None:
         baseline_validation=baseline_validation,
         current_validation=current_validation,
     )
-    ordered = {"added": [35, 30], "removed": [25, 20], "modified": [12]}
+    ordered = {"added": ["new_z", "new_a"], "removed": ["old_z", "old_a"], "modified": ["shared"]}
     expected = {
-        "from_version": 1.5,
+        "from_version": 7,
         "sources_changed": True,
         "metadata_changed": False,
         "nodes": ordered,
         "edges": ordered,
         "outputs": ordered,
         "baseline_kind": "last_validated",
-        "sources": {"added": [29, 53], "removed": [21, 35], "modified": [41]},
+        "sources": {"added": ["central", "north"], "removed": ["east", "south"], "modified": ["west"]},
         "warnings_introduced": ["new a", "new z"],
         "warnings_resolved": ["old a", "old z"],
         "total_changes": 16,
@@ -377,7 +379,24 @@ def test_raw_state_diff_keeps_historical_values_and_insertion_order() -> None:
     for block in (raw["nodes"], raw["edges"], raw["outputs"], raw["sources"]):
         assert all(type(values) is list for values in block.values())
     assert raw["nodes"]["added"] is not raw["edges"]["added"]
-    # The raw reporter is not selected discovery admission. The latter
-    # already refuses these historically unchecked values rather than casting.
-    with pytest.raises(FrameworkBugError, match="Malformed generation discovery response"):
-        responses.DIFF_PIPELINE_RESPONSE_CONTRACT.admit(raw)
+    contract = responses.DIFF_PIPELINE_RESPONSE_CONTRACT
+    admitted = contract.admit(raw)
+    assert json.dumps(admitted.to_wire()) == json.dumps(expected)
+    assert json.dumps(admitted.readmit(contract).to_wire()) == json.dumps(expected)
+
+
+@pytest.mark.parametrize("identity", ["node.id", "edge.id", "output.name"])
+@pytest.mark.parametrize("bad_side", ["baseline", "current"])
+def test_raw_diff_refuses_unchecked_in_memory_component_identity(identity: str, bad_side: str) -> None:
+    state, _ = state_cases()["full"]
+    if identity == "node.id":
+        malformed = replace(state, nodes=(replace(state.nodes[0], id=42),))
+    elif identity == "edge.id":
+        malformed = replace(state, edges=(replace(state.edges[0], id=42),))
+    else:
+        malformed = replace(state, outputs=(replace(state.outputs[0], name=42),))
+    baseline, current = (malformed, state) if bad_side == "baseline" else (state, malformed)
+    field = identity.replace(".", r"\.")
+    validation = ValidationSummary(True, (), ())
+    with pytest.raises(CompositionRestoreError, match=rf"{field} must be text"):
+        diff_states(baseline, current, baseline_validation=validation, current_validation=validation)
