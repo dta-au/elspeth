@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Never
 
 from pydantic import BaseModel, ValidationError
 
@@ -31,6 +31,12 @@ class ReceivedToolArguments:
 type _Run = Callable[[CompositionState, ToolContext], ToolResult]
 type _Precondition = Callable[[CompositionState, ToolContext], ToolResult | None]
 type _Translate = Callable[[ReceivedToolArguments, ValidationError], ToolArgumentError]
+# The model/handler pairing is existential here. Only the generic binding
+# closure can supply the concrete model, so consumers may inspect but not call.
+type _TypedHandler = (
+    Callable[[Never, CompositionState, ToolContext], ToolResult]
+    | Callable[[Never, ReceivedToolArguments, CompositionState, ToolContext], ToolResult]
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,6 +61,8 @@ class ToolArgumentBinding:
     _bind: Callable[[str, ReceivedToolArguments, ToolEffects], BoundToolCall]
     _effects: Callable[[ReceivedToolArguments], ToolEffects] | None
     _precondition: _Precondition | None
+    typed_handler: _TypedHandler = field(repr=False)
+    takes_received: bool
 
     def admit(
         self,
@@ -93,7 +101,9 @@ def bind_arguments[M: BaseModel](
     def handle(admitted: M, _received: ReceivedToolArguments, state: CompositionState, context: ToolContext) -> ToolResult:
         return handler(admitted, state, context)
 
-    return _bind_arguments(model, handle, label, effects, precondition, semantic_refusal, translate)
+    return _bind_arguments(
+        model, handle, label, effects, precondition, semantic_refusal, translate, typed_handler=handler, takes_received=False
+    )
 
 
 def bind_arguments_with_received[M: BaseModel](
@@ -105,8 +115,8 @@ def bind_arguments_with_received[M: BaseModel](
     precondition: _Precondition | None = None,
     translate: _Translate | None = None,
 ) -> ToolArgumentBinding:
-    """Bind a handler that also needs the exact received dict as evidence."""
-    return _bind_arguments(model, handler, label, effects, precondition, None, translate)
+    """Bind a handler that also needs the received arguments as evidence."""
+    return _bind_arguments(model, handler, label, effects, precondition, None, translate, typed_handler=handler, takes_received=True)
 
 
 def _bind_arguments[M: BaseModel](
@@ -117,6 +127,9 @@ def _bind_arguments[M: BaseModel](
     precondition: _Precondition | None,
     semantic_refusal: Callable[[CompositionState], ToolResult] | None,
     translate: _Translate | None,
+    *,
+    typed_handler: _TypedHandler,
+    takes_received: bool,
 ) -> ToolArgumentBinding:
     def parse(received: ReceivedToolArguments) -> M | None:
         if semantic_refusal is None and translate is None:
@@ -148,4 +161,6 @@ def _bind_arguments[M: BaseModel](
         admitted = parse(received)
         return ToolEffects() if admitted is None else effects(admitted)
 
-    return ToolArgumentBinding(model, label, bind, effects_of_raw if effects is not None else None, precondition)
+    return ToolArgumentBinding(
+        model, label, bind, effects_of_raw if effects is not None else None, precondition, typed_handler, takes_received
+    )
