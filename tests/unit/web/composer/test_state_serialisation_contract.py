@@ -53,6 +53,7 @@ from elspeth.web.composer.state import (
 from elspeth.web.composer.tools._common import _serialize_full_pipeline_state, _serialize_node
 
 _OWNED_STATE_SPECS = (PipelineMetadata, SourceSpec, NodeSpec, EdgeSpec, OutputSpec)
+_STRICT_RAW_READ_SPECS = (SourceSpec, NodeSpec, EdgeSpec)
 
 
 _PAYLOAD_PARAMETER = "d"
@@ -120,7 +121,7 @@ def test_spec_from_dict_reads_exactly_its_dataclass_fields(spec: type) -> None:
     module = ast.parse(Path(state_source).read_text(encoding="utf-8"))
     class_def = next(node for node in module.body if type(node) is ast.ClassDef and node.name == spec.__name__)
 
-    _assert_from_dict_reads(class_def, {field.name for field in dataclass_fields(spec)}, pin_raw_references=spec in (SourceSpec, NodeSpec))
+    _assert_from_dict_reads(class_def, {field.name for field in dataclass_fields(spec)}, pin_raw_references=spec in _STRICT_RAW_READ_SPECS)
 
 
 @pytest.mark.parametrize(
@@ -132,7 +133,7 @@ def test_spec_from_dict_reads_exactly_its_dataclass_fields(spec: type) -> None:
         pytest.param('del d["plugin"]', "Raw payload must stay", id="literal-key-delete"),
     ],
 )
-@pytest.mark.parametrize("spec", (SourceSpec, NodeSpec), ids=lambda spec: spec.__name__)
+@pytest.mark.parametrize("spec", _STRICT_RAW_READ_SPECS, ids=lambda spec: spec.__name__)
 def test_strict_read_key_gate_discriminates_mutations(spec: type, mutation: str, diagnosis: str) -> None:
     class_def = ast.parse(inspect.getsource(spec)).body[0]
     assert type(class_def) is ast.ClassDef

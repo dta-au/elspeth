@@ -9,6 +9,7 @@ Verifies:
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Any
@@ -216,6 +217,25 @@ class TestStateFromRecord:
         record = _make_record(edges=None)
         state = state_from_record(record)
         assert state.edges == ()
+
+    def test_edge_values_thaw_and_emit_in_writer_order(self) -> None:
+        canonical = {"id": "z", "from_node": "primary", "to_node": "output", "edge_type": "on_success", "label": None}
+        unchecked = {"id": 7, "from_node": False, "to_node": None, "edge_type": "legacy", "label": ["display"]}
+        record = _make_record(edges=[canonical, {**unchecked, "undeclared": 9}])
+        assert record.edges is not None
+        assert type(record.edges[1]["label"]) is tuple
+
+        written = state_from_record(record).to_dict()
+        assert json.dumps(written["edges"], separators=(",", ":")) == json.dumps([canonical, unchecked], separators=(",", ":"))
+        assert json.dumps(CompositionState.from_dict(written).to_dict(), separators=(",", ":")) == json.dumps(
+            written, separators=(",", ":")
+        )
+
+    def test_missing_edge_label_fails_before_later_entries_and_outputs(self) -> None:
+        record = _make_record(edges=[{"id": None, "from_node": None, "to_node": None, "edge_type": None}, {}], outputs=[{}])
+        with pytest.raises(KeyError) as missing:
+            state_from_record(record)
+        assert missing.value.args == ("label",)
 
     def test_none_outputs_becomes_empty_tuple(self) -> None:
         """None outputs → empty tuple."""

@@ -22,6 +22,7 @@ from pydantic import TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
 
 from elspeth.contracts.composer_state import (
+    CompositionEdgePayload,
     CompositionNodePayload,
     CompositionOutputPayload,
     CompositionSourcePayload,
@@ -1411,14 +1412,18 @@ class EdgeSpec:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> Self:
-        """Reconstruct from a plain dict (inverse of to_dict serialisation)."""
-        return cls(
-            id=d["id"],
-            from_node=d["from_node"],
-            to_node=d["to_node"],
-            edge_type=d["edge_type"],
-            label=d["label"],
-        )
+        """Restore all five stored keys, including a possibly null label."""
+        fields: CompositionEdgePayload = {
+            "id": d["id"],
+            "from_node": d["from_node"],
+            "to_node": d["to_node"],
+            "edge_type": d["edge_type"],
+            "label": d["label"],
+        }
+        # Preserve the legacy constructor call without admitting these leaves
+        # as authored values or losing the dynamic class on inherited calls.
+        legacy_constructor: Callable[..., Self] = cls
+        return legacy_constructor(**fields)
 
 
 @dataclass(frozen=True, slots=True)
