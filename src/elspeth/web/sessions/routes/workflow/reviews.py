@@ -33,7 +33,7 @@ from elspeth.web.coordination.review_authority import (
     SessionNotOwnedByRequester,
     StateNotInSession,
 )
-from elspeth.web.sessions.protocol import CompositionStateRecord, SessionServiceProtocol
+from elspeth.web.sessions.protocol import CompositionStateNotFoundError, CompositionStateRecord, SessionServiceProtocol
 from elspeth.web.sessions.routes._helpers import _verify_session_ownership
 from elspeth.web.validation import reject_credential_material
 
@@ -266,8 +266,8 @@ def create_reviews_router() -> APIRouter:
             raise _refused(ReviewRequestNotFound("Review request not found"))
         service: SessionServiceProtocol = request.app.state.session_service
         try:
-            state = await service.get_state(UUID(pointer.state_id))
-        except ValueError as exc:
+            state = await service.get_state(UUID(pointer.state_id), visible_session_id=UUID(pointer.session_id))
+        except CompositionStateNotFoundError as exc:
             raise _refused(StateNotInSession("State not found")) from exc
         digest = review_payload_digest(state)
         recorder = _recorder(request)

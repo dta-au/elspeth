@@ -119,10 +119,11 @@ from elspeth.web.required_work import (
     RequiredWorkCoordinator,
     RequiredWorkRole,
 )
-from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.ownership import verify_session_ownership
 from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
 from elspeth.web.sessions.protocol import (
+    CompositionStateNotFoundError,
     RunDiagnosticsAuditAuthority,
     RunDiagnosticsAuthorityLostError,
     RunEventRecord,
@@ -976,7 +977,7 @@ def create_execution_router() -> APIRouter:
                 current_record = await session_service.get_current_state(session_id)
                 if current_record is not None:
                     await interpretation_surfacing.surface_pending_interpretation_reviews(
-                        state_from_record(current_record),
+                        state_from_committed_record(current_record),
                         session_id=str(session_id),
                         current_state_id=str(current_record.id),
                         only_missing_evidence=True,
@@ -987,16 +988,16 @@ def create_execution_router() -> APIRouter:
                     session_operation_context=lease.context,
                     user_id=user.user_id,
                 )
+            # Check ownership before reading a saved state; an unreadable owned
+            # row is an integrity failure, not a missing one.
             try:
-                state_record = await session_service.get_state(state_id)
-            except ValueError as exc:
+                state_record = await session_service.get_state(state_id, visible_session_id=session_id)
+            except CompositionStateNotFoundError as exc:
                 raise HTTPException(status_code=404, detail="State not found") from exc
-            if state_record.session_id != session_id:
-                raise HTTPException(status_code=404, detail="State not found")
             # The web UI always validates by explicit state_id (executionStore
             # passes the loaded head), so the requested snapshot gets the same
             # repair pass as the None arm above, under the same BLOB_READ lease.
-            composition_state = state_from_record(state_record)
+            composition_state = state_from_committed_record(state_record)
             await interpretation_surfacing.surface_pending_interpretation_reviews(
                 composition_state,
                 session_id=str(session_id),

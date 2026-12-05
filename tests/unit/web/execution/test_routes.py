@@ -56,6 +56,7 @@ from elspeth.web.execution.schemas import (
 )
 from elspeth.web.middleware.rate_limit import ComposerRateLimiter
 from elspeth.web.sessions.protocol import (
+    CompositionStateNotFoundError,
     CompositionStateRecord,
     RunAlreadyActiveError,
     RunDiagnosticsAuditAuthority,
@@ -646,7 +647,9 @@ class TestValidateEndpoint:
             spec=ExecutionService.validate_state,
         )
         app = _create_test_app(execution_service=svc)
-        app.state.session_service.get_state = AsyncMock(spec=SessionServiceProtocol.get_state, side_effect=ValueError("missing"))
+        app.state.session_service.get_state = AsyncMock(
+            spec=SessionServiceProtocol.get_state, side_effect=CompositionStateNotFoundError(state_id)
+        )
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             resp = await client.post(
@@ -656,6 +659,10 @@ class TestValidateEndpoint:
 
         assert resp.status_code == 404
         assert resp.json() == {"detail": "State not found"}
+        # The spec is an unbound protocol method, so compare the recorded await rather than binding against ``self``.
+        app.state.session_service.get_state.assert_awaited_once()
+        assert app.state.session_service.get_state.await_args.args == (state_id,)
+        assert app.state.session_service.get_state.await_args.kwargs == {"visible_session_id": session_id}
         svc.validate.assert_not_awaited()
         svc.validate_state.assert_not_awaited()
 
@@ -672,9 +679,17 @@ class TestValidateEndpoint:
             spec=ExecutionService.validate_state,
         )
         app = _create_test_app(execution_service=svc)
-        app.state.session_service.get_state = AsyncMock(
-            spec=SessionServiceProtocol.get_state, return_value=_composition_state_record(session_id=uuid4(), state_id=state_id)
-        )
+        foreign = _composition_state_record(session_id=uuid4(), state_id=state_id)
+
+        async def scoped_get_state(
+            requested: UUID, *, visible_session_id: UUID | None = None, required_work: object = None
+        ) -> CompositionStateRecord:
+            # The real reader treats a row outside the requested session scope as absent.
+            if requested != foreign.id or visible_session_id != foreign.session_id:
+                raise CompositionStateNotFoundError(requested)
+            return foreign
+
+        app.state.session_service.get_state = AsyncMock(spec=SessionServiceProtocol.get_state, side_effect=scoped_get_state)
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             resp = await client.post(
@@ -684,6 +699,10 @@ class TestValidateEndpoint:
 
         assert resp.status_code == 404
         assert resp.json() == {"detail": "State not found"}
+        # The spec is an unbound protocol method, so compare the recorded await rather than binding against ``self``.
+        app.state.session_service.get_state.assert_awaited_once()
+        assert app.state.session_service.get_state.await_args.args == (state_id,)
+        assert app.state.session_service.get_state.await_args.kwargs == {"visible_session_id": session_id}
         svc.validate.assert_not_awaited()
         svc.validate_state.assert_not_awaited()
 

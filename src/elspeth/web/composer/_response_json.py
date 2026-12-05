@@ -13,26 +13,26 @@ from elspeth.contracts.errors import FrameworkBugError
 type FrozenResponseJSON = None | bool | int | float | str | tuple[FrozenResponseJSON, ...] | Mapping[str, FrozenResponseJSON]
 
 
-def parse_response_json(value: object) -> FrozenResponseJSON:
+def parse_response_json(value: object, *, label: str) -> FrozenResponseJSON:
     """Admit JSON containers only; copy mutable inputs before retaining them."""
     try:
-        return _parse_response_json(value)
+        return _parse_response_json(value, label=label)
     except RecursionError:
-        raise FrameworkBugError("Discovery response JSON nesting is invalid") from None
+        raise FrameworkBugError(f"{label} JSON nesting is invalid") from None
 
 
-def _parse_response_json(value: object) -> FrozenResponseJSON:
+def _parse_response_json(value: object, *, label: str) -> FrozenResponseJSON:
     if value is None or type(value) is bool or type(value) is int or type(value) is str:
         return value
     if type(value) is float and math.isfinite(value):
         return value
     if type(value) is list or type(value) is tuple:
-        return tuple(_parse_response_json(item) for item in value)
+        return tuple(_parse_response_json(item, label=label) for item in value)
     if type(value) is dict or type(value) is MappingProxyType:
         if any(type(key) is not str for key in value):
-            raise FrameworkBugError("Discovery response JSON object has invalid keys")
-        return MappingProxyType({key: _parse_response_json(item) for key, item in value.items()})
-    raise FrameworkBugError("Discovery response contains a non-JSON value")
+            raise FrameworkBugError(f"{label} JSON object has invalid keys")
+        return MappingProxyType({key: _parse_response_json(item, label=label) for key, item in value.items()})
+    raise FrameworkBugError(f"{label} contains a non-JSON value")
 
 
 def encode_response_json(value: FrozenResponseJSON) -> JsonValue:
@@ -44,21 +44,21 @@ def encode_response_json(value: FrozenResponseJSON) -> JsonValue:
     return value
 
 
-def parse_frozen_response_json(value: object) -> FrozenResponseJSON:
+def parse_frozen_response_json(value: object, *, label: str) -> FrozenResponseJSON:
     """Recheck an owned cached leaf without repairing mutable corruption."""
     try:
-        return _parse_frozen_response_json(value)
+        return _parse_frozen_response_json(value, label=label)
     except RecursionError:
-        raise FrameworkBugError("Cached discovery response JSON nesting is invalid") from None
+        raise FrameworkBugError(f"{label} JSON nesting is invalid") from None
 
 
-def _parse_frozen_response_json(value: object) -> FrozenResponseJSON:
+def _parse_frozen_response_json(value: object, *, label: str) -> FrozenResponseJSON:
     if type(value) is list or type(value) is dict:
-        raise FrameworkBugError("Cached discovery response contains mutable JSON containers")
+        raise FrameworkBugError(f"{label} contains mutable JSON containers")
     if type(value) is tuple:
-        return tuple(_parse_frozen_response_json(item) for item in value)
+        return tuple(_parse_frozen_response_json(item, label=label) for item in value)
     if type(value) is MappingProxyType:
         if any(type(key) is not str for key in value):
-            raise FrameworkBugError("Cached discovery response JSON object has invalid keys")
-        return MappingProxyType({key: _parse_frozen_response_json(item) for key, item in value.items()})
-    return parse_response_json(value)
+            raise FrameworkBugError(f"{label} JSON object has invalid keys")
+        return MappingProxyType({key: _parse_frozen_response_json(item, label=label) for key, item in value.items()})
+    return parse_response_json(value, label=label)

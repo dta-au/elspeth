@@ -15,6 +15,7 @@ from collections.abc import Mapping
 from functools import lru_cache
 from typing import Any, Final
 
+from elspeth.contracts.composer_state import CompositionStatePayload
 from elspeth.contracts.prompt_guard import (
     PROMPT_GUARD_CONTENT_PARTS_KEY,
     PROMPT_GUARD_TRUST_KEY,
@@ -319,7 +320,7 @@ def _project_component_options(options: Any) -> Any:
     invariant="returns a projected copy; any component whose shape is not the expected mapping/list is "
     "carried through unprojected rather than dropped or coerced — never raises",
 )
-def project_server_owned_option_metadata(serialized: Mapping[str, Any]) -> dict[str, Any]:
+def project_server_owned_option_metadata(serialized: CompositionStatePayload) -> dict[str, Any]:
     """Project server-owned option metadata out of a serialized state dict.
 
     Applied between ``CompositionState.to_dict()`` and any planner-facing
@@ -348,8 +349,10 @@ def project_server_owned_option_metadata(serialized: Mapping[str, Any]) -> dict[
             )
             for name, source in sources.items()
         }
-    for component_key in ("nodes", "outputs"):
-        components = serialized[component_key] if component_key in serialized else None
+    for component_key, components in (
+        ("nodes", serialized["nodes"] if "nodes" in serialized else None),
+        ("outputs", serialized["outputs"] if "outputs" in serialized else None),
+    ):
         if isinstance(components, list):
             projected[component_key] = [
                 (

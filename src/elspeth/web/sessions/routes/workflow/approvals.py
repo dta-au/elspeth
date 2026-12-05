@@ -47,7 +47,7 @@ from elspeth.web.execution.errors import (
 from elspeth.web.execution.http_errors import pipeline_validation_http_exception
 from elspeth.web.execution.protocol import StateAccessError
 from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
-from elspeth.web.sessions.protocol import SessionServiceProtocol
+from elspeth.web.sessions.protocol import CompositionStateNotFoundError, SessionServiceProtocol
 from elspeth.web.sessions.routes._helpers import _verify_session_ownership
 from elspeth.web.validation import reject_credential_material
 
@@ -203,11 +203,9 @@ def create_approvals_router() -> APIRouter:
             state_id = current.id
         else:
             try:
-                state = await service.get_state(body.state_id)
-            except ValueError as exc:
+                state = await service.get_state(body.state_id, visible_session_id=session_id)
+            except CompositionStateNotFoundError as exc:
                 raise _state_not_found() from exc
-            if state.session_id != session_id:
-                raise _state_not_found()
             state_id = state.id
 
         lease = await SessionOperationLease.acquire(

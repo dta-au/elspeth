@@ -3395,7 +3395,6 @@ class SessionServiceProtocol(Protocol):
         self,
         session_id: UUID,
         *,
-        for_execution: bool = False,
         required_work: RequiredWorkTicket | None = None,
     ) -> CompositionStateRecord | None: ...
 
@@ -3404,10 +3403,13 @@ class SessionServiceProtocol(Protocol):
         state_id: UUID,
         *,
         visible_session_id: UUID | None = None,
-        for_execution: bool = False,
         required_work: RequiredWorkTicket | None = None,
     ) -> CompositionStateRecord:
-        """Read an effective checkpoint, treating rows outside an explicit session scope as absent."""
+        """Read an effective checkpoint, treating rows outside an explicit session scope as absent.
+
+        Raises ``CompositionStateNotFoundError`` only for absence; an unreadable
+        row raises ``AuditIntegrityError``, so callers map only the former to 404.
+        """
         ...
 
     async def get_state_in_session(

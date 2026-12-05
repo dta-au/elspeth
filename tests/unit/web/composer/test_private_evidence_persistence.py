@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import threading
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from uuid import UUID
 
@@ -29,6 +30,7 @@ from elspeth.web.composer.audit import (
 from elspeth.web.composer.audit_storage import private_tool_invocation_draft, redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.authority_hashing import composer_authority_canonical_json
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, build_private_tool_evidence
+from elspeth.web.composer.pipeline_planner import PlannerCustodyConfig, PlannerOriginatingMessage
 from elspeth.web.composer.protocol import ComposerRuntimePreflightError
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.turn_audit import persist_turn_audit
@@ -504,23 +506,50 @@ def planner_audit_composer(request, composer_service_with_real_sessions):
     return composer_service_with_real_sessions
 
 
-async def _persist_and_read_planner_evidence(composer, session_id, recorder):
-    service = composer._sessions_service
-    async with acquire_compose_context(service, UUID(session_id)) as context:
-        await composer._planning_application._persist_pipeline_planner_audit(
-            session_id=UUID(session_id),
-            current_state_id=None,
-            llm_calls=recorder.llm_calls,
-            planner_attempts=recorder.planner_attempts,
-            invocations=recorder.invocations,
-            withheld_replies=recorder.withheld_replies,
-            private_candidates=recorder.private_candidates,
+@asynccontextmanager
+async def _planner_cohort(composer, session_id, tmp_path):
+    sessions = composer._sessions_service
+    session = await sessions.get_session(UUID(session_id))
+    content = "Use this CSV: name,score\nada,42\n"
+    message = await sessions.add_message(session.id, "user", content, writer_principal="route_user_message")
+    origin = PlannerOriginatingMessage(
+        session_id=str(message.session_id), message_id=str(message.id), content=content, user_id=session.user_id
+    )
+    async with acquire_compose_context(sessions, session.id) as context:
+        custody = PlannerCustodyConfig(
+            data_dir=str(tmp_path),
+            session_engine=sessions._engine,
+            max_storage_per_session=1_000_000,
+            secret_service=None,
+            runtime_preflight=None,
             session_operation_context=context,
+            session_operation_authority=sessions.session_operation_authority,
         )
+        yield origin, custody, context
+
+
+async def _persist_and_read_planner_evidence(composer, origin, recorder, context):
+    service = composer._sessions_service
+    session_id = origin.session_id
+    assert context.fence.session_id == session_id, "planner evidence must be persisted in its originating session"
+    await composer._planning_application._persist_pipeline_planner_audit(
+        session_id=UUID(session_id),
+        current_state_id=None,
+        llm_calls=recorder.llm_calls,
+        planner_attempts=recorder.planner_attempts,
+        invocations=recorder.invocations,
+        withheld_replies=recorder.withheld_replies,
+        private_candidates=recorder.private_candidates,
+        session_operation_context=context,
+    )
     rows = _private_rows(await service.get_messages(UUID(session_id), limit=None))
     public_rows = await service.get_messages(UUID(session_id), limit=None, include_private_evidence=False)
     assert not _private_rows(public_rows)
-    return [ComposerDiagnosticEvidence.from_envelope(row.tool_calls[0], expected_session_id=session_id) for row in rows]
+    evidence = [ComposerDiagnosticEvidence.from_envelope(row.tool_calls[0], expected_session_id=session_id) for row in rows]
+    assert all(
+        (item.operation_id, item.operation_epoch) == (context.fence.operation_id, context.fence.operation_epoch) for item in evidence
+    )
+    return evidence
 
 
 @pytest.mark.asyncio
@@ -530,12 +559,21 @@ async def test_received_and_accepted_one_shot_candidates_settle_in_actual_planne
     from tests.unit.web.composer.test_pipeline_planner import _pipeline, _plan, _response, _ScriptedCompletion
 
     recorder = BufferingRecorder()
-    completion = _ScriptedCompletion(
-        _response(("list_sources", {}), ("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
-        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
-    )
-    await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
-    evidence = await _persist_and_read_planner_evidence(planner_audit_composer, result_session_id, recorder)
+    async with _planner_cohort(planner_audit_composer, result_session_id, tmp_path) as (origin, custody, context):
+        pipeline = _pipeline(tmp_path, session_id=origin.session_id)
+        completion = _ScriptedCompletion(
+            _response(("list_sources", {}), ("emit_pipeline_proposal", {"pipeline": pipeline})),
+            _response(("emit_pipeline_proposal", {"pipeline": pipeline})),
+        )
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            recorder=recorder,
+            originating_message=origin,
+            custody_config=custody,
+        )
+        evidence = await _persist_and_read_planner_evidence(planner_audit_composer, origin, recorder, context)
     received = [item for item in evidence if item.status == "received_response"]
     assert len(received) == 3
     requests = [item for item in evidence if item.status == "provider_request"]
@@ -552,27 +590,17 @@ async def test_received_and_accepted_one_shot_candidates_settle_in_actual_planne
 
 @pytest.mark.asyncio
 async def test_rejected_and_interrupted_one_shot_candidates_settle_in_actual_planner_cohort(
-    tmp_path, tool_context, planner_audit_composer, result_session_id, request
+    tmp_path, tool_context, planner_audit_composer, result_session_id
 ):
-    from elspeth.web.composer.pipeline_planner import PlannerCustodyConfig
     from tests.unit.web.composer.test_pipeline_planner import (
         _inline_pipeline,
         _pipeline,
         _plan,
         _response,
         _ScriptedCompletion,
-        _session_context,
     )
 
-    engine, origin = await _session_context()
-    request.addfinalizer(engine.dispose)
     raw_canary = "private_unknown_node_canary"
-    invalid_schema = json.dumps(_pipeline(tmp_path, session_id=origin.session_id))
-    invalid_graph = _pipeline(tmp_path, session_id=origin.session_id)
-    invalid_graph["edges"] = [{"id": "invalid_edge", "from_node": "source", "to_node": raw_canary, "edge_type": "on_success"}]
-    invalid_arg = _inline_pipeline(tmp_path)
-    invalid_arg["source"]["inline_blob"]["filename"] = ""
-    interrupted = _pipeline(tmp_path, session_id=origin.session_id)
     finalizer_calls = 0
 
     def finalize(candidate):
@@ -583,31 +611,31 @@ async def test_rejected_and_interrupted_one_shot_candidates_settle_in_actual_pla
         return candidate
 
     recorder = BufferingRecorder()
-    completion = _ScriptedCompletion(
-        *(
-            _response(("emit_pipeline_proposal", {"pipeline": pipeline}))
-            for pipeline in (invalid_schema, invalid_graph, invalid_arg, interrupted)
+    async with _planner_cohort(planner_audit_composer, result_session_id, tmp_path) as (origin, custody, context):
+        invalid_schema = json.dumps(_pipeline(tmp_path, session_id=origin.session_id))
+        invalid_graph = _pipeline(tmp_path, session_id=origin.session_id)
+        invalid_graph["edges"] = [{"id": "invalid_edge", "from_node": "source", "to_node": raw_canary, "edge_type": "on_success"}]
+        invalid_arg = _inline_pipeline(tmp_path)
+        invalid_arg["source"]["inline_blob"]["filename"] = ""
+        interrupted = _pipeline(tmp_path, session_id=origin.session_id)
+        completion = _ScriptedCompletion(
+            *(
+                _response(("emit_pipeline_proposal", {"pipeline": pipeline}))
+                for pipeline in (invalid_schema, invalid_graph, invalid_arg, interrupted)
+            )
         )
-    )
-    with pytest.raises(asyncio.CancelledError):
-        await _plan(
-            tmp_path=tmp_path,
-            tool_context=tool_context,
-            completion=completion,
-            recorder=recorder,
-            repair_budget=3,
-            candidate_finalizer=finalize,
-            originating_message=origin,
-            custody_config=PlannerCustodyConfig(
-                data_dir=str(tmp_path),
-                session_engine=engine,
-                max_storage_per_session=1_000_000,
-                secret_service=None,
-                runtime_preflight=None,
-            ),
-        )
-
-    evidence = await _persist_and_read_planner_evidence(planner_audit_composer, result_session_id, recorder)
+        with pytest.raises(asyncio.CancelledError):
+            await _plan(
+                tmp_path=tmp_path,
+                tool_context=tool_context,
+                completion=completion,
+                recorder=recorder,
+                repair_budget=3,
+                candidate_finalizer=finalize,
+                originating_message=origin,
+                custody_config=custody,
+            )
+        evidence = await _persist_and_read_planner_evidence(planner_audit_composer, origin, recorder, context)
     by_identity = {item.evidence_id: item for item in evidence}
     candidates = recorder.private_candidates
     stored = [by_identity[candidate.evidence_id] for candidate in candidates]

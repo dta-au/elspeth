@@ -24,7 +24,7 @@ GRAMMARS = {
 }
 # The saved-checkpoint read declarations now carry execution admission scope.
 # The three terminal SQL bodies and supplier grammars are unchanged.
-NAMESPACE_GRAMMAR = "7d2cb9794efa0a6105cbde06e55a6f14a50e45bda16027e8942eb4ae49970b39"
+NAMESPACE_GRAMMAR = "dbce48dbea2e686cb6e5fa5b9d2f9d6f4a3e0bb91969daa75a97d1dc01f70630"
 MASK = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR | inspect.CO_ITERABLE_COROUTINE
 SUPPLIERS = (
     ("RequiredWorkCoordinator", "elspeth.web.required_work", REQUIRED),

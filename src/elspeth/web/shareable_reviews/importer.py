@@ -53,7 +53,7 @@ from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.auth.models import UserIdentity
-from elspeth.web.composer.state import CompositionMetadataNameError, CompositionState
+from elspeth.web.composer.state import CompositionMetadataNameError, CompositionRestoreError, CompositionState
 from elspeth.web.composer.yaml_generator import generate_public_yaml
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.lifecycle import SessionOperationLease
@@ -280,6 +280,23 @@ async def _copy_files(
         await lease.close()
 
 
+def unreadable_shared_composition(exc: CompositionRestoreError) -> HTTPException:
+    """The one refusal for a shared snapshot whose composition cannot be restored.
+
+    The view and the import answer alike: a stable 422 that no retry can fix.
+    A non-text saved name keeps its own error type.
+    """
+    if type(exc) is CompositionMetadataNameError:
+        return HTTPException(
+            status_code=422,
+            detail={"error_type": "shared_pipeline_name_not_text", "detail": "The shared pipeline name must be text."},
+        )
+    return HTTPException(
+        status_code=422,
+        detail={"error_type": "shared_pipeline_unreadable", "detail": "The shared pipeline cannot be read."},
+    )
+
+
 async def import_shared_snapshot(*, token: str, request: Request, user: UserIdentity) -> SharedImportResponse:
     """Import the shared graph behind ``token`` into a new session owned by ``user``.
 
@@ -291,9 +308,10 @@ async def import_shared_snapshot(*, token: str, request: Request, user: UserIden
         IntegrityError: a frozen file's bytes no longer match its sha256.
         AuditIntegrityError: the snapshot's file or sink path manifest is
             inconsistent (raised before any session exists).
-        HTTPException: 422 for an oversized pipeline or a saved name that is
-            not text, 503 when seeding is unwired, the quota refusals of the
-            upload route, and every refusal the YAML seeder raises.
+        HTTPException: 422 for an oversized pipeline, a saved name that is
+            not text or any other composition the reader refuses, 503 when
+            seeding is unwired, the quota refusals of the upload route, and
+            every refusal the YAML seeder raises.
 
     Everything up to the session's creation only reads. Any failure after
     it archives the new session and re-raises the original failure, even
@@ -310,11 +328,8 @@ async def import_shared_snapshot(*, token: str, request: Request, user: UserIden
     plan = _plan_bindings(snapshot.files, snapshot.sink_paths)
     try:
         composition = CompositionState.from_dict(snapshot.blob["composition_snapshot"])
-    except CompositionMetadataNameError as exc:
-        raise HTTPException(
-            status_code=422,
-            detail={"error_type": "shared_pipeline_name_not_text", "detail": "The shared pipeline name must be text."},
-        ) from exc
+    except CompositionRestoreError as exc:
+        raise unreadable_shared_composition(exc) from exc
     public_yaml = generate_public_yaml(composition)
     # Validate the request shape that does not depend on the new blob ids
     # (the YAML length cap) before anything is created. 422 matches what

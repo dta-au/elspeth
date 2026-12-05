@@ -704,8 +704,47 @@ def test_import_non_text_pipeline_name_is_refused_without_creating_a_session(
     created_sessions.clear()
 
     response = _import(client, actor, token)
+    resolved = client.get(f"/api/sessions/shared/{token}")
 
     _assert_matches_frontend_fixture(response, "non_text_pipeline_name")
+    assert resolved.status_code == 422, resolved.text
+    assert resolved.json()["detail"]["error_type"] == "shared_pipeline_name_not_text"
+    assert created_sessions == []
+    assert _stored_session_ids(client, _CHRIS) == before
+
+
+@pytest.mark.parametrize("damage", ["missing-field", "non-text-plugin", "undeclared-field"])
+def test_unreadable_shared_composition_is_a_final_refusal_on_resolve_and_import(
+    client: SyncASGITestClient, actor: _Actor, created_sessions: list[UUID], damage: str
+) -> None:
+    """A stored snapshot the reader refuses is one stable 422 on both the view and the import, and creates nothing."""
+    shared = _tom_shares(client, actor)
+    store = client.app.state.share_payload_store
+    saved = json.loads(store.retrieve(shared.payload_digest.removeprefix("sha256:")))
+    composition = saved["composition_snapshot"]
+    source = next(iter(composition["sources"].values()))
+    if damage == "missing-field":
+        del composition["metadata"]["description"]
+    elif damage == "non-text-plugin":
+        source["plugin"] = ["STORED_PLUGIN_CANARY"]
+    else:
+        source["undeclared"] = True
+    digest = store.store(canonical_json(saved).encode("utf-8"))
+    signer = ShareTokenSigner(_TEST_SHARE_SIGNING_KEY)
+    token = signer.sign(replace(signer.verify(shared.token), payload_digest=f"sha256:{digest}"))
+    before = _stored_session_ids(client, _CHRIS)
+    created_sessions.clear()
+
+    actor.identity_id = _CHRIS
+    resolved = client.get(f"/api/sessions/shared/{token}")
+    imported = _import(client, actor, token)
+
+    _assert_matches_frontend_fixture(imported, "unreadable_composition")
+    assert resolved.status_code == 422, resolved.text
+    assert resolved.json()["detail"]["error_type"] == imported.json()["detail"]["error_type"]
+    assert resolved.json()["detail"]["detail"] == imported.json()["detail"]["detail"]
+    for response in (resolved, imported):
+        assert "STORED_PLUGIN_CANARY" not in response.text
     assert created_sessions == []
     assert _stored_session_ids(client, _CHRIS) == before
 

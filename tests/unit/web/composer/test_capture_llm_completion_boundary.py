@@ -14,11 +14,24 @@ from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
+from elspeth.contracts.errors import FrameworkBugError
+from elspeth.web.composer import llm_response_parsing
 from elspeth.web.composer.provider_gateway import (
     _capture_composer_llm_completion_fields,
     _MalformedLLMResponseError,
 )
 from elspeth.web.composer.provider_thinking import native_thinking_blocks
+
+
+def test_invalid_captured_reasoning_details_names_its_response_field(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        llm_response_parsing,
+        "_reasoning_metadata_from_message",
+        lambda message: {"reasoning_content": None, "reasoning_details": float("nan"), "thinking_blocks": None},
+    )
+
+    with pytest.raises(FrameworkBugError, match=r"^LLM reasoning_details contains a non-JSON value$"):
+        llm_response_parsing.admit_llm_provider_metadata(None, choice=None, message=None)
 
 
 def test_malformed_choices_raises_malformed_llm_response_error() -> None:
