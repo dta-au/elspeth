@@ -849,9 +849,6 @@ allowed_dict_patterns:
   - "src/elspeth/web/composer/tools/wire_projection.py:decode_wire_arguments:raw"
   - "src/elspeth/web/composer/tools/wire_projection.py:_strip_null:arguments"
   - "src/elspeth/web/composer/tools/wire_projection.py:encode_semantic_arguments:return"
-  # Handler wrappers normalize signatures for the tool registry (Sub-4x).
-  # Arguments are LLM-provided JSON dicts — inherently dynamic.
-  # Blob tool handlers — same pattern as above, LLM-provided arguments
   # Blob inline marker patching writes into dynamic plugin option dicts; the
   # validated marker grammar lives in contracts/blobs_inline.py.
   - "src/elspeth/web/composer/tools/blobs.py:_set_nested_option:container"
@@ -928,7 +925,6 @@ allowed_dict_patterns:
   # claim ownership of LiteLLM's open message schema.
   - "src/elspeth/web/composer/provider_thinking.py:attach_provider_thinking:message"
   - "src/elspeth/web/composer/provider_thinking.py:attach_provider_thinking:return"
-  # Secret tool handlers — same pattern as above, LLM-provided arguments
   # RFC 7386 merge-patch helper — patch dict is Tier 3 (LLM-provided)
   - "src/elspeth/web/composer/tools/_common.py:_apply_merge_patch:patch"
   - "src/elspeth/web/composer/tools/_common.py:_apply_merge_patch:return"
@@ -941,8 +937,6 @@ allowed_dict_patterns:
   # same serialized-state dict shape as redact_source_storage_path above.
   - "src/elspeth/web/composer/prompts.py:project_server_owned_option_metadata:return"
   - "src/elspeth/web/interpretation_state.py:project_planner_context_interpretation_requirement:return"
-  # Same LLM-owned arguments as the paged reader above; parsed immediately
-  # through ReadAttachmentArgumentsModel before any blob access.
   # Serialization helpers — produce JSON dicts for LLM tool responses.
   # ``_serialize_node`` left this list at elspeth-e405ad7cd2 (RED5-2): its return is now the
   # ``_SetPipelineNodePayload`` TypedDict the envelope census reads, so there is no bare dict
