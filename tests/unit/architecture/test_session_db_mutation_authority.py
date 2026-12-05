@@ -6797,7 +6797,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "7e1168bb961c9d7e",
         1,
         None,
-        line=738,
+        line=740,
     ),
     # ``with open_landscape_db(settings) as db, db.read_only_connection() as conn``:
     # the tutorial's live-run projection reads Landscape data and hands the
