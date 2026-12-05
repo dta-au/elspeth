@@ -886,7 +886,7 @@ files:
   src/elspeth/web/composer/tools/_registry.py:
     Mapping[str, Any]: 2
   src/elspeth/web/composer/tools/binding.py:
-    dict[str, Any]: 1
+    Mapping[str, Any]: 1
   src/elspeth/web/composer/tools/blobs.py:
     boundary: 4
     dict[str, Any]: 3
@@ -1077,10 +1077,10 @@ files:
   src/elspeth/web/shareable_reviews/service.py:
     dict[str, object]: 1
 totals:
-  Mapping[str, Any]: 793
+  Mapping[str, Any]: 794
   Mapping[str, object]: 311
   MutableMapping[str, Any]: 9
   boundary: 69
-  dict[str, Any]: 997
+  dict[str, Any]: 996
   dict[str, object]: 392
   soft: 2502

@@ -16,13 +16,13 @@ reasons:
   - file: src/elspeth/web/composer/tools/binding.py
     context: ReceivedToolArguments
     position: annassign:value
-    form: dict[str, Any]
+    form: Mapping[str, Any]
     boundary: false
     count: 1
     reason: >-
-      The one owned carrier for the exact received, unadmitted tool arguments (Tier-3 input). It feeds model
-      admission and the set_pipeline audit hash preimage, which must stay byte-identical; every other binding
-      signature takes the carrier instead of a mapping.
+      The one owned carrier for the received, unadmitted tool arguments (Tier-3 input), held deep-frozen. It feeds
+      model admission and the set_pipeline custody hash preimage, which must stay byte-identical; every other
+      binding signature takes the carrier instead of a mapping.
   - file: src/elspeth/web/composer/tools/sessions.py
     context: _build_set_pipeline_candidate
     position: annassign:canonical_node_options

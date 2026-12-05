@@ -2356,7 +2356,7 @@ def _execute_set_pipeline(
             error_code="source_binding_context_unavailable",
             rejected_component="source",
         )
-    original_arguments: dict[str, JsonValue] = received.value
+    original_arguments: dict[str, JsonValue] = deep_thaw(received.value)
     prompt_arguments_hash = (
         prompt_call_arguments_hash(original_arguments, prepared_inline_blob)
         if prepared_inline_blob is not None and candidate.prepared_prompt_blobs
