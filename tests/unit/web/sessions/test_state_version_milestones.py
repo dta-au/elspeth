@@ -3,17 +3,37 @@
 import importlib.util
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import patch
 from uuid import UUID
 
 import pytest
 from pydantic import create_model
 
+from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.sessions.operation_receipts import operation_receipt_response_hash
 from elspeth.web.sessions.protocol import CompositionStateData, CompositionStateRecord
 from elspeth.web.sessions.routes._helpers import _state_response
 from elspeth.web.sessions.schemas import CompositionStateResponse
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
 from tests.unit.web.sessions.test_routes import _make_app, _save_test_composition_state
+
+
+def _checkpoint(
+    *,
+    is_valid: bool,
+    composer_meta: dict[str, object] | None = None,
+    name: str = "Untitled Pipeline",
+) -> CompositionStateData:
+    draft = CompositionState(nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(name=name), version=1).to_dict()
+    return CompositionStateData(
+        sources=draft["sources"],
+        nodes=draft["nodes"],
+        edges=draft["edges"],
+        outputs=draft["outputs"],
+        metadata_=draft["metadata"],
+        is_valid=is_valid,
+        composer_meta=composer_meta,
+    )
 
 
 @pytest.mark.asyncio
@@ -25,7 +45,7 @@ async def test_milestone_agrees_with_baseline_and_versions(tmp_path: Path, valid
     app, service = _make_app(tmp_path)
     session = await service.create_session("alice", "Milestones", "local")
     row = await _save_test_composition_state(
-        service, session.id, CompositionStateData(is_valid=valid, composer_meta=meta), provenance="session_seed"
+        service, session.id, _checkpoint(is_valid=valid, composer_meta=meta), provenance="session_seed"
     )
     expected = valid and (meta is None or "validation_lane" not in meta or meta["validation_lane"] == "strict")
     baseline = await service.get_last_validated_state(session.id, through_version=1, exclude_version=2)
@@ -45,12 +65,12 @@ async def test_milestone_agrees_with_baseline_and_versions(tmp_path: Path, valid
 async def test_baseline_pages_past_non_milestones(tmp_path: Path) -> None:
     app, service = _make_app(tmp_path)
     session = await service.create_session("alice", "History", "local")
-    first = await _save_test_composition_state(service, session.id, CompositionStateData(is_valid=True), provenance="session_seed")
+    first = await _save_test_composition_state(service, session.id, _checkpoint(is_valid=True), provenance="session_seed")
     for _ in range(101):
         await _save_test_composition_state(
             service,
             session.id,
-            CompositionStateData(is_valid=True, composer_meta={"validation_lane": "authoring_only"}),
+            _checkpoint(is_valid=True, composer_meta={"validation_lane": "authoring_only"}),
             provenance="session_seed",
         )
     baseline = await service.get_last_validated_state(session.id, through_version=102, exclude_version=103)
@@ -69,7 +89,7 @@ async def test_newest_window_preserves_ascending_api_contract(tmp_path: Path) ->
         await _save_test_composition_state(
             service,
             session.id,
-            CompositionStateData(is_valid=True, composer_meta={"validation_lane": "strict" if version == 54 else "authoring_only"}),
+            _checkpoint(is_valid=True, composer_meta={"validation_lane": "strict" if version == 54 else "authoring_only"}),
             provenance="session_seed",
         )
     client = SyncASGITestClient(app)
@@ -110,16 +130,36 @@ async def test_revert_carries_saved_verdict_without_revalidation(tmp_path: Path,
     session = await service.create_session("alice", "Revert carry", "local")
     # An empty graph would fail fresh validation; revert copies its stored verdict.
     prior = await _save_test_composition_state(
-        service, session.id, CompositionStateData(is_valid=True, composer_meta=meta), provenance="session_seed"
+        service, session.id, _checkpoint(is_valid=True, composer_meta=meta, name="Saved draft"), provenance="session_seed"
     )
-    await _save_test_composition_state(service, session.id, CompositionStateData(is_valid=False), provenance="session_seed")
-    response = SyncASGITestClient(app).post(
-        f"/api/sessions/{session.id}/state/revert",
-        json={"operation_id": "00000000-0000-4000-8000-000000000003", "state_id": str(prior.id)},
+    head = await _save_test_composition_state(
+        service, session.id, _checkpoint(is_valid=False, name="Current draft"), provenance="session_seed"
     )
-    assert response.status_code == 200, response.text
+    client = SyncASGITestClient(app)
+    endpoint = f"/api/sessions/{session.id}/state/revert"
+    request = {"operation_id": "00000000-0000-4000-8000-000000000003", "state_id": str(prior.id)}
+    with (
+        patch.object(
+            CompositionState, "validate", side_effect=AssertionError("revert revalidated the saved graph")
+        ) as authoring_validation,
+        patch(
+            "elspeth.web.sessions.routes._helpers._runtime_preflight_for_state",
+            side_effect=AssertionError("revert ran runtime preflight"),
+        ) as runtime_preflight,
+    ):
+        response = client.post(endpoint, json=request)
+        assert response.status_code == 200, response.text
+        replay = client.post(endpoint, json=request)
+    authoring_validation.assert_not_called()
+    runtime_preflight.assert_not_called()
+
+    assert replay.status_code == 200, replay.text
+    assert replay.json() == response.json()
+    assert [version.version for version in await service.get_state_versions(session.id)] == [1, 2, 3]
     copied = await service.get_current_state(session.id)
     assert copied is not None
+    assert copied.version == head.version + 1
+    assert copied.derived_from_state_id == prior.id
     assert copied.is_valid is True
     assert copied.composer_meta == prior.composer_meta
     assert (copied.sources, copied.nodes, copied.edges, copied.outputs, copied.metadata_) == (
