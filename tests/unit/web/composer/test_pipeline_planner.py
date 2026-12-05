@@ -155,6 +155,7 @@ from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from elspeth.web.validation import _redact_sensitive_content
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.litellm_dispatch import Failure, Route, provider_failure
 from tests.helpers.prompt_guard_audit import (
     PROMPT_GUARD_AUDIT_SCHEMA_VERSION,
@@ -2671,7 +2672,6 @@ def test_admitted_state_projection_ignores_original_payload(
     component: str | None,
 ) -> None:
     from elspeth.web.composer.discovery_response import AdmittedDiscoveryResult
-    from elspeth.web.composer.tools.sessions import _execute_get_pipeline_state
     from elspeth.web.composer.tools.state_responses import PIPELINE_STATE_RESPONSE_CONTRACT
 
     state = _state_with_all_provider_disclosure_canaries(tmp_path)
@@ -2680,7 +2680,7 @@ def test_admitted_state_projection_ignores_original_payload(
     elif component == "output":
         component = state.outputs[0].name
     arguments = {} if component is None else {"component": component}
-    result = _execute_get_pipeline_state(arguments, state, tool_context)
+    result = call_declared_tool("get_pipeline_state", arguments, state, tool_context)
     assert result.success, [entry.error_code for entry in result.validation.errors]
     call = _ParsedToolCall(call_id="state", name="get_pipeline_state", raw_arguments=json.dumps(arguments), arguments=arguments)
     expected = _serialize_provider_discovery_result(

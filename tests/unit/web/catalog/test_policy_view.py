@@ -9,13 +9,13 @@ from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tools._common import ToolContext
-from elspeth.web.composer.tools.generation import _execute_get_plugin_assistance
 from elspeth.web.config import WebSettings
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.availability import build_plugin_snapshot
 from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
+from tests.helpers.composer_tool_calls import call_declared_tool
 
 
 @dataclass
@@ -225,7 +225,8 @@ def test_azure_ai_search_is_hidden_from_the_web_catalog_without_a_profile() -> N
 
 def test_azure_ai_search_web_assistance_uses_only_profile_guidance() -> None:
     view = _azure_search_view()
-    result = _execute_get_plugin_assistance(
+    result = call_declared_tool(
+        "get_plugin_assistance",
         {"plugin_type": "transform", "plugin_name": "azure_ai_search"},
         CompositionState(source=None, nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1),
         ToolContext(catalog=view, plugin_snapshot=view.snapshot),
@@ -258,7 +259,8 @@ def test_textract_web_assistance_uses_only_profile_guidance() -> None:
         deployment_aws_region="ap-southeast-1",
         aws_textract_profiles=({"alias": "acceptance-docs", "bucket": "operator-owned-docs", "key_prefix": "org/acme"},),
     )
-    result = _execute_get_plugin_assistance(
+    result = call_declared_tool(
+        "get_plugin_assistance",
         {"plugin_type": "transform", "plugin_name": "aws_textract_document_analysis"},
         CompositionState(source=None, nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1),
         ToolContext(catalog=view, plugin_snapshot=view.snapshot),
@@ -284,7 +286,8 @@ def test_trained_operator_textract_assistance_retains_raw_configuration_guidance
     catalog = create_catalog_service()
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
     trained = PolicyCatalogView.for_trained_operator(catalog, snapshot)
-    result = _execute_get_plugin_assistance(
+    result = call_declared_tool(
+        "get_plugin_assistance",
         {"plugin_type": "transform", "plugin_name": "aws_textract_document_analysis"},
         CompositionState(source=None, nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1),
         ToolContext(catalog=trained, plugin_snapshot=snapshot),
@@ -351,7 +354,8 @@ def test_s3_source_web_discovery_and_assistance_expose_only_profile_safe_authori
     assert digest_entry["profile_aliases"] == ["demo-input"]
     assert {"profile", "key", "schema"} <= set(digest_entry["required_options"])
 
-    result = _execute_get_plugin_assistance(
+    result = call_declared_tool(
+        "get_plugin_assistance",
         {"plugin_type": "source", "plugin_name": "aws_s3"},
         CompositionState(source=None, nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1),
         ToolContext(catalog=view, plugin_snapshot=view.snapshot),

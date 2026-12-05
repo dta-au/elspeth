@@ -89,7 +89,6 @@ from elspeth.web.composer.tools._common import (
     _saved_graph_plugin_policy_failure,
     _saved_graph_rejection_result,
     _source_options_for_prevalidation,
-    _validate_mutation_arguments,
     diff_states,
 )
 from elspeth.web.composer.tools._generation_responses import (
@@ -100,6 +99,7 @@ from elspeth.web.composer.tools._generation_responses import (
     PREVIEW_PIPELINE_RESPONSE_CONTRACT,
 )
 from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_RESPONSE_CONTRACT
+from elspeth.web.composer.tools.binding import bind_arguments
 from elspeth.web.composer.tools.blobs import (
     BlobToolRecord,
     _locked_read_ready_blob,
@@ -311,11 +311,10 @@ class ListModelsArgumentsModel(BaseModel):
 
 
 def _handle_get_plugin_schema(
-    arguments: dict[str, Any],
+    validated: GetPluginSchemaArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    validated = _validate_mutation_arguments(GetPluginSchemaArgumentsModel, arguments, "get_plugin_schema arguments")
     plugin_type = validated.plugin_type
     name = validated.name
     policy_error = _plugin_selection_violation(context, plugin_type, name)
@@ -328,7 +327,7 @@ def _handle_get_plugin_schema(
 _GET_PLUGIN_SCHEMA_DECLARATION = ToolDeclaration(
     response_contract=PLUGIN_SCHEMA_RESPONSE_CONTRACT,
     name="get_plugin_schema",
-    handler=_handle_get_plugin_schema,
+    binding=bind_arguments(GetPluginSchemaArgumentsModel, _handle_get_plugin_schema, label="get_plugin_schema arguments"),
     kind=ToolKind.DISCOVERY,
     description=(
         "Get the full configuration schema for a plugin. Result `data` carries `name`, `plugin_type`, "
@@ -383,11 +382,10 @@ EXPRESSION_GRAMMAR_RESPONSE_CONTRACT = SelectedResponseContract(_admit_expressio
 
 
 def _handle_get_expression_grammar(
-    arguments: dict[str, Any],
+    _validated: EmptyToolArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    _validate_mutation_arguments(EmptyToolArgumentsModel, arguments, "get_expression_grammar arguments")
     del context  # unused; signature uniformity with the other handlers.
     # A closed one-key payload, not the bare reference string: ``ToolResult``
     # admits only mapping / sequence / model payloads (elspeth-e405ad7cd2,
@@ -399,7 +397,7 @@ def _handle_get_expression_grammar(
 _GET_EXPRESSION_GRAMMAR_DECLARATION = ToolDeclaration(
     response_contract=EXPRESSION_GRAMMAR_RESPONSE_CONTRACT,
     name="get_expression_grammar",
-    handler=_handle_get_expression_grammar,
+    binding=bind_arguments(EmptyToolArgumentsModel, _handle_get_expression_grammar, label="get_expression_grammar arguments"),
     kind=ToolKind.DISCOVERY,
     description="Get the gate expression syntax reference. The result carries the full reference text under `grammar`.",
     json_schema={"type": "object", "properties": {}, "required": [], "additionalProperties": False},
@@ -2250,11 +2248,10 @@ def _explanation_with_code_payload(error_text: str, error_code: str, explanation
 
 
 def _execute_explain_validation_error(
-    args: dict[str, Any],
+    validated: ExplainValidationErrorArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    validated = _validate_mutation_arguments(ExplainValidationErrorArgumentsModel, args, "explain_validation_error arguments")
     """Explain a validation error with human-readable diagnosis and fix."""
     validation = context.catalog.validate_composition_state(state).validation
     error_text = validated.error_text
@@ -2350,7 +2347,9 @@ def _execute_explain_validation_error(
 _EXPLAIN_VALIDATION_ERROR_DECLARATION = ToolDeclaration(
     name="explain_validation_error",
     response_contract=EXPLAIN_VALIDATION_ERROR_RESPONSE_CONTRACT,
-    handler=_execute_explain_validation_error,
+    binding=bind_arguments(
+        ExplainValidationErrorArgumentsModel, _execute_explain_validation_error, label="explain_validation_error arguments"
+    ),
     kind=ToolKind.DISCOVERY,
     description="Get a human-readable explanation of a validation error "
     "with suggested fixes. Pass the entry's `message`, or its `error_code` when "
@@ -2405,7 +2404,7 @@ def _serialize_plugin_assistance_example(example: PluginAssistanceExample) -> _P
 
 
 def _execute_get_plugin_assistance(
-    args: dict[str, Any],
+    validated: GetPluginAssistanceArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
@@ -2434,7 +2433,6 @@ def _execute_get_plugin_assistance(
     arguments belong to the owned argument model; admitted catalog or
     manager inconsistencies propagate through their fault owners.
     """
-    validated = _validate_mutation_arguments(GetPluginAssistanceArgumentsModel, args, "get_plugin_assistance arguments")
     return _get_plugin_assistance_admitted(validated, state, context)
 
 
@@ -2492,7 +2490,7 @@ def _get_plugin_assistance_admitted(
 _GET_PLUGIN_ASSISTANCE_DECLARATION = ToolDeclaration(
     name="get_plugin_assistance",
     response_contract=PLUGIN_ASSISTANCE_RESPONSE_CONTRACT,
-    handler=_execute_get_plugin_assistance,
+    binding=bind_arguments(GetPluginAssistanceArgumentsModel, _execute_get_plugin_assistance, label="get_plugin_assistance arguments"),
     kind=ToolKind.DISCOVERY,
     description=(
         "Retrieve plugin-owned guidance for a source, transform, or sink. "
@@ -2586,11 +2584,10 @@ AUDIT_INFO_RESPONSE_CONTRACT = SelectedResponseContract(_admit_audit_info, _enco
 
 
 def _execute_get_audit_info(
-    args: dict[str, Any],
+    _validated: EmptyToolArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    _validate_mutation_arguments(EmptyToolArgumentsModel, args, "get_audit_info arguments")
     """Return constant facts about the Landscape audit trail.
 
     Audit is mandatory (`LandscapeSettings` rejects `enabled=false` at
@@ -2636,7 +2633,7 @@ def _execute_get_audit_info(
 _GET_AUDIT_INFO_DECLARATION = ToolDeclaration(
     response_contract=AUDIT_INFO_RESPONSE_CONTRACT,
     name="get_audit_info",
-    handler=_execute_get_audit_info,
+    binding=bind_arguments(EmptyToolArgumentsModel, _execute_get_audit_info, label="get_audit_info arguments"),
     kind=ToolKind.DISCOVERY,
     description=(
         "Return facts about ELSPETH's Landscape audit trail. Call this BEFORE "
@@ -2668,8 +2665,13 @@ class _ModelProvidersPayload(TypedDict):
     hint: str
 
 
+def _require_list_models_catalog(_state: CompositionState, _context: ToolContext) -> None:
+    """Surface catalog faults before admitting arguments, as on the raw path."""
+    read_litellm_model_list()
+
+
 def _execute_list_models(
-    args: dict[str, Any],
+    validated: ListModelsArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
@@ -2695,14 +2697,6 @@ def _execute_list_models(
     del context  # unused; signature uniformity with the other handlers.
     all_models: list[str] = list(read_litellm_model_list())
 
-    # ``args`` is LLM tool-call arguments (Tier 3). Both ``provider`` and
-    # ``limit`` are optional (json_schema ``required: []``). ``provider``
-    # absence is recorded honestly as ``None`` (membership form). ``limit``
-    # absence resolves to the documented default of 50 (the json_schema
-    # description states "default 50") — a meaning-preserving substitution, not
-    # fabrication. The scalar type checks use ``type() is`` so a bool ``limit``
-    # (``isinstance(True, int)`` is True) is correctly rejected at the boundary.
-    validated = _validate_mutation_arguments(ListModelsArgumentsModel, args, "list_models arguments")
     provider = validated.provider
     limit = validated.limit
 
@@ -2769,7 +2763,9 @@ def _execute_list_models(
 _LIST_MODELS_DECLARATION = ToolDeclaration(
     name="list_models",
     response_contract=LIST_MODELS_RESPONSE_CONTRACT,
-    handler=_execute_list_models,
+    binding=bind_arguments(
+        ListModelsArgumentsModel, _execute_list_models, label="list_models arguments", precondition=_require_list_models_catalog
+    ),
     kind=ToolKind.DISCOVERY,
     description="List available LLM model identifiers. Without a provider "
     "filter, returns provider names and counts. With a provider filter, "
@@ -4787,11 +4783,10 @@ def _structural_preview_block(state: CompositionState, tolerant_result: Validati
 
 
 def _execute_preview_pipeline(
-    args: dict[str, Any],
+    _validated: EmptyToolArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    _validate_mutation_arguments(EmptyToolArgumentsModel, args, "preview_pipeline arguments")
     """Preview pipeline configuration — dry-run validation with source summary.
 
     Three checks, each on its own surface: the authoring check rides on the
@@ -4924,7 +4919,7 @@ def _execute_preview_pipeline(
 _PREVIEW_PIPELINE_DECLARATION = ToolDeclaration(
     name="preview_pipeline",
     response_contract=PREVIEW_PIPELINE_RESPONSE_CONTRACT,
-    handler=_execute_preview_pipeline,
+    binding=bind_arguments(EmptyToolArgumentsModel, _execute_preview_pipeline, label="preview_pipeline arguments"),
     kind=ToolKind.DISCOVERY,
     description="Preview the current pipeline without executing it. The "
     "envelope's `validation` is the authoring check and `runtime_preflight` "
@@ -4954,11 +4949,10 @@ _PREVIEW_PIPELINE_DECLARATION = ToolDeclaration(
 
 
 def _execute_diff_pipeline(
-    args: dict[str, Any],
+    _validated: EmptyToolArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    _validate_mutation_arguments(EmptyToolArgumentsModel, args, "diff_pipeline arguments")
     """Compute a diff/change summary against a baseline state.
 
     The baseline is passed explicitly by the MCP server or web composer
@@ -5010,7 +5004,7 @@ def _execute_diff_pipeline(
 _DIFF_PIPELINE_DECLARATION = ToolDeclaration(
     name="diff_pipeline",
     response_contract=DIFF_PIPELINE_RESPONSE_CONTRACT,
-    handler=_execute_diff_pipeline,
+    binding=bind_arguments(EmptyToolArgumentsModel, _execute_diff_pipeline, label="diff_pipeline arguments"),
     kind=ToolKind.DISCOVERY,
     description="Compare with the newest validated state other than the working state. `baseline_kind`: `last_validated` "
     "or `request_start` if none is used. In-request edits can compare with request start; planner: `request_start`. "

@@ -862,8 +862,6 @@ allowed_dict_patterns:
   - "src/elspeth/web/composer/tools/sources.py:_handle_list_sources:arguments"
   - "src/elspeth/web/composer/tools/transforms.py:_handle_list_transforms:arguments"
   - "src/elspeth/web/composer/tools/transforms.py:_handle_list_sinks:arguments"
-  - "src/elspeth/web/composer/tools/generation.py:_handle_get_plugin_schema:arguments"
-  - "src/elspeth/web/composer/tools/generation.py:_handle_get_expression_grammar:arguments"
   - "src/elspeth/web/composer/tools/transforms.py:_handle_upsert_node:arguments"
   - "src/elspeth/web/composer/tools/transforms.py:_handle_upsert_edge:arguments"
   - "src/elspeth/web/composer/tools/transforms.py:_handle_remove_node:arguments"
@@ -962,8 +960,6 @@ allowed_dict_patterns:
   - "src/elspeth/web/composer/tools/_common.py:_apply_merge_patch:patch"
   - "src/elspeth/web/composer/tools/_common.py:_apply_merge_patch:return"
   # Pipeline-level set/patch tool handlers — same pattern as above
-  - "src/elspeth/web/composer/tools/sessions.py:_execute_set_pipeline:args"
-  - "src/elspeth/web/composer/tools/sessions.py:_handle_set_pipeline:arguments"
   - "src/elspeth/web/composer/tools/sources.py:_execute_patch_source_options:args"
   - "src/elspeth/web/composer/tools/sources.py:_handle_patch_source_options:arguments"
   - "src/elspeth/web/composer/tools/transforms.py:_execute_patch_node_options:args"
@@ -974,11 +970,6 @@ allowed_dict_patterns:
   # Wave 4 tool handlers — same pattern as above, LLM-provided arguments
   - "src/elspeth/web/composer/tools/sources.py:_execute_clear_source:args"
   - "src/elspeth/web/composer/tools/sources.py:_handle_clear_source:arguments"
-  - "src/elspeth/web/composer/tools/generation.py:_execute_explain_validation_error:args"
-  - "src/elspeth/web/composer/tools/generation.py:_execute_get_plugin_assistance:args"
-  - "src/elspeth/web/composer/tools/generation.py:_execute_list_models:args"
-  - "src/elspeth/web/composer/tools/generation.py:_execute_get_audit_info:args"
-  - "src/elspeth/web/composer/tools/generation.py:_execute_preview_pipeline:args"
   - "src/elspeth/web/composer/redaction.py:redact_source_storage_path:state_dict"
   - "src/elspeth/web/composer/redaction.py:redact_source_storage_path:return"
   # Planner-visible projection of a serialized CompositionState (elspeth-c67fbbbd83):
@@ -993,8 +984,6 @@ allowed_dict_patterns:
   # through ReadAttachmentArgumentsModel before any blob access.
   - "src/elspeth/web/composer/tools/blobs.py:_execute_read_attachment:arguments"
   - "src/elspeth/web/composer/tools/blobs.py:_execute_wire_blob_inline_ref:arguments"
-  - "src/elspeth/web/composer/tools/generation.py:_execute_diff_pipeline:args"
-  - "src/elspeth/web/composer/tools/sessions.py:_execute_get_pipeline_state:args"
   # Serialization helpers — produce JSON dicts for LLM tool responses.
   # ``_serialize_node`` left this list at elspeth-e405ad7cd2 (RED5-2): its return is now the
   # ``_SetPipelineNodePayload`` TypedDict the envelope census reads, so there is no bare dict

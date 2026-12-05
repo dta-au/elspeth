@@ -40,7 +40,6 @@ from elspeth.web.composer.state import CompositionState, PipelineMetadata, Sourc
 from elspeth.web.composer.tools import (
     SetPipelineCandidate,
     ToolContext,
-    _execute_set_pipeline,
     build_set_pipeline_candidate,
     execute_tool,
 )
@@ -78,6 +77,7 @@ from elspeth.web.sessions.models import blobs_table, chat_messages_table, sessio
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.composer_fences import fenced_tool_context
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.composer._probe_lifecycle_helpers import DelegatingPluginManagerDouble
 
@@ -95,7 +95,8 @@ def _empty_state() -> CompositionState:
 
 def test_set_pipeline_candidate_contract_is_frozen_and_slots_based() -> None:
     state = _empty_state()
-    result = _execute_set_pipeline(
+    result = call_declared_tool(
+        "set_pipeline",
         _linear_args(Path("/tmp/candidate-contract")),
         state,
         _trained_context(),
@@ -494,7 +495,8 @@ def test_postbuilder_inline_quota_refusal_has_no_candidate_effects(tmp_path: Pat
         tool_arguments_hash="b" * 64,
     )
     with fenced_operation_context(engine, session_id) as operation:
-        result = _execute_set_pipeline(
+        result = call_declared_tool(
+            "set_pipeline",
             args,
             state,
             replace(
@@ -1999,7 +2001,7 @@ def test_current_executor_normalizes_supported_pipeline_shapes(
     state = _empty_state()
     args = factory(tmp_path)
 
-    result = _execute_set_pipeline(args, state, _trained_context(data_dir=tmp_path))
+    result = call_declared_tool("set_pipeline", args, state, _trained_context(data_dir=tmp_path))
 
     assert result.success is True, (case, result.to_dict())
     assert result.updated_state.version == state.version + 1
@@ -2043,7 +2045,7 @@ def test_candidate_matches_executor_for_custody_safe_arguments(tmp_path: Path, f
     context = _trained_context(data_dir=tmp_path)
 
     candidate = build_set_pipeline_candidate(args, state, context)
-    executor_result = _execute_set_pipeline(args, state, context)
+    executor_result = call_declared_tool("set_pipeline", args, state, context)
 
     assert candidate.acceptable is True
     assert candidate.prepared_inline_blob is None
@@ -2186,7 +2188,7 @@ def test_current_executor_semantic_failures_are_atomic(tmp_path: Path, case_inde
     state = _empty_state()
     before = state.to_dict()
 
-    result = _execute_set_pipeline(args, state, context)
+    result = call_declared_tool("set_pipeline", args, state, context)
 
     assert result.success is False, (case, result.to_dict())
     assert result.updated_state is state
@@ -2207,7 +2209,7 @@ def test_candidate_matches_executor_semantic_failures_without_side_effects(tmp_p
     before = state.to_dict()
 
     candidate = build_set_pipeline_candidate(args, state, context)
-    executor_result = _execute_set_pipeline(args, state, context)
+    executor_result = call_declared_tool("set_pipeline", args, state, context)
 
     assert candidate.acceptable is False, case
     assert candidate.prepared_inline_blob is None
@@ -2221,7 +2223,7 @@ def test_set_pipeline_requires_source_validation_choice(tmp_path: Path) -> None:
     del args["source"]["on_validation_failure"]
 
     with pytest.raises(ToolArgumentError):
-        _execute_set_pipeline(args, _empty_state(), _trained_context(data_dir=tmp_path))
+        call_declared_tool("set_pipeline", args, _empty_state(), _trained_context(data_dir=tmp_path))
 
 
 def test_current_executor_can_return_success_with_invalid_graph_candidate(tmp_path: Path) -> None:
@@ -2235,7 +2237,7 @@ def test_current_executor_can_return_success_with_invalid_graph_candidate(tmp_pa
     args["outputs"] = []
     state = _empty_state()
 
-    result = _execute_set_pipeline(args, state, _trained_context(data_dir=tmp_path))
+    result = call_declared_tool("set_pipeline", args, state, _trained_context(data_dir=tmp_path))
 
     assert result.success is True
     assert result.updated_state.version == state.version + 1
@@ -2251,7 +2253,7 @@ def test_current_executor_can_return_success_with_invalid_graph_candidate(tmp_pa
 def test_current_executor_reopens_stale_authoritative_review(tmp_path: Path) -> None:
     """Changed reviewed content must not inherit a stale approval event."""
     original_args = _structured_llm_args(tmp_path)
-    first = _execute_set_pipeline(original_args, _empty_state(), _trained_context(data_dir=tmp_path))
+    first = call_declared_tool("set_pipeline", original_args, _empty_state(), _trained_context(data_dir=tmp_path))
     assert first.success and first.validation.is_valid
     original_node = first.updated_state.nodes[0]
     original_options = deep_thaw(original_node.options)
@@ -2277,7 +2279,7 @@ def test_current_executor_reopens_stale_authoritative_review(tmp_path: Path) -> 
     changed_args = _structured_llm_args(tmp_path)
     changed_args["nodes"][0]["options"]["prompt_template"] = "Reclassify {{ row.text }}"
 
-    result = _execute_set_pipeline(changed_args, previous, _trained_context(data_dir=tmp_path))
+    result = call_declared_tool("set_pipeline", changed_args, previous, _trained_context(data_dir=tmp_path))
 
     assert result.success and result.validation.is_valid
     reconciled = result.updated_state.nodes[0].options[INTERPRETATION_REQUIREMENTS_KEY]
@@ -2300,7 +2302,7 @@ def test_secret_bearing_structured_llm_probe_preserves_contract_and_authored_mar
     args = _secret_bearing_structured_fork_coalesce_args(tmp_path)
     original_marker = deepcopy(args["nodes"][2]["options"]["api_key"])
 
-    result = _execute_set_pipeline(args, _empty_state(), _trained_context(data_dir=tmp_path))
+    result = call_declared_tool("set_pipeline", args, _empty_state(), _trained_context(data_dir=tmp_path))
 
     assert result.success is True, result.to_dict()
     assert result.validation.is_valid, result.validation.errors
@@ -2339,7 +2341,7 @@ def test_structured_llm_probe_failure_abstains_and_blocks_downstream_field_mappe
         lambda: _FailingLlmProbeManager(original_manager),
     )
 
-    result = _execute_set_pipeline(args, _empty_state(), context)
+    result = call_declared_tool("set_pipeline", args, _empty_state(), context)
 
     assert result.success is True
     assert not result.validation.is_valid
@@ -2442,7 +2444,7 @@ def test_inline_blob_canonical_b_failure_precedes_blob_persistence(tmp_path: Pat
         tool_arguments_hash="b" * 64,
     )
 
-    result = _execute_set_pipeline(args, state, context)
+    result = call_declared_tool("set_pipeline", args, state, context)
 
     with engine.begin() as conn:
         blob_rows = conn.execute(select(func.count()).select_from(blobs_table)).scalar_one()
@@ -2476,7 +2478,7 @@ def test_later_path_refusal_does_not_persist_a_prepared_inline_source(tmp_path: 
         tool_arguments_hash="b" * 64,
     )
     state = _empty_state()
-    result = _execute_set_pipeline(args, state, context)
+    result = call_declared_tool("set_pipeline", args, state, context)
     assert result.success is False
     assert result.updated_state is state
     assert result.affected_nodes == ()
@@ -2558,7 +2560,8 @@ def test_inline_blob_replacement_preserves_trusted_existing_source_requirement_i
     )
 
     with fenced_operation_context(engine, session_id) as operation:
-        result = _execute_set_pipeline(
+        result = call_declared_tool(
+            "set_pipeline",
             args,
             state,
             replace(context, session_operation_context=operation, session_operation_authority=SQLiteLocalSessionOperationAuthority(engine)),
@@ -2572,7 +2575,6 @@ def test_inline_blob_replacement_preserves_trusted_existing_source_requirement_i
 @pytest.mark.parametrize("release_before_create", [False, True])
 def test_explicit_tool_context_keeps_real_authority_loss_observable(tmp_path: Path, release_before_create: bool) -> None:
     """A scoped producer succeeds only while its actual database fence is live."""
-    from elspeth.web.composer.tools import _execute_create_blob
 
     engine, session_id, message_id = _session_with_user_message()
     policy_context = _trained_context()
@@ -2591,9 +2593,9 @@ def test_explicit_tool_context_keeps_real_authority_loss_observable(tmp_path: Pa
         if release_before_create:
             context.session_operation_authority.release(context.session_operation_context)
             with pytest.raises(SessionOperationFenceLost):
-                _execute_create_blob(arguments, _empty_state(), context)
+                call_declared_tool("create_blob", arguments, _empty_state(), context)
         else:
-            result = _execute_create_blob(arguments, _empty_state(), context)
+            result = call_declared_tool("create_blob", arguments, _empty_state(), context)
             assert result.success is True
     with engine.connect() as conn:
         assert conn.execute(select(func.count()).select_from(blobs_table)).scalar_one() == (0 if release_before_create else 1)
@@ -2668,7 +2670,8 @@ async def test_current_executor_inline_blob_effects_are_single_settlement(tmp_pa
 
     async def _dispatch() -> Any:
         with fenced_operation_context(engine, session_id) as operation:
-            return _execute_set_pipeline(
+            return call_declared_tool(
+                "set_pipeline",
                 args,
                 state,
                 replace(
@@ -3430,7 +3433,7 @@ def test_component_rejection_carries_its_subject_structurally(tmp_path: Path, ca
     """
     case, args, context, _expected_error, _expected_error_code = _semantic_failure_cases(tmp_path)[case_index]
 
-    result = _execute_set_pipeline(args, _empty_state(), context)
+    result = call_declared_tool("set_pipeline", args, _empty_state(), context)
 
     entry = result.validation.errors[0]
     assert entry.component == "rejected_mutation"
@@ -3452,7 +3455,7 @@ def test_two_component_rejection_names_each_subject_structurally(tmp_path: Path)
     args["nodes"][0]["options"] = {}
     args["outputs"][0]["options"]["path"] = "/etc/candidate-escape.json"
 
-    result = _execute_set_pipeline(args, _empty_state(), _trained_context(data_dir=tmp_path))
+    result = call_declared_tool("set_pipeline", args, _empty_state(), _trained_context(data_dir=tmp_path))
 
     assert result.success is False
     rejections = [entry for entry in result.validation.errors if entry.component == "rejected_mutation"]
@@ -3472,7 +3475,7 @@ def test_rejection_outside_a_component_loop_is_not_stamped(tmp_path: Path) -> No
     args["sources"] = {}
     args.pop("source", None)
 
-    result = _execute_set_pipeline(args, _empty_state(), _trained_context(data_dir=tmp_path))
+    result = call_declared_tool("set_pipeline", args, _empty_state(), _trained_context(data_dir=tmp_path))
 
     assert result.success is False
     entry = result.validation.errors[0]
@@ -3572,7 +3575,7 @@ def _assert_required_choice_subjects(builder: ast.FunctionDef) -> None:
 )
 def test_required_choice_subject_proof_rejects_misattribution(mutation: str) -> None:
     tree = ast.parse(Path(sessions_tools.__file__).read_text(encoding="utf-8"))
-    builder = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "build_set_pipeline_candidate")
+    builder = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "_build_set_pipeline_candidate")
     _assert_required_choice_subjects(builder)
     helper = next(node for node in builder.body if isinstance(node, ast.FunctionDef) and node.name == "_required_choice")
     call = next(
@@ -3622,7 +3625,7 @@ def _builder_rejection_calls() -> list[tuple[str, ast.Call, bool]]:
     handler whose guarded component identity names the rejected node.
     """
     tree = ast.parse(Path(sessions_tools.__file__).read_text(encoding="utf-8"))
-    builder = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "build_set_pipeline_candidate")
+    builder = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "_build_set_pipeline_candidate")
     _assert_required_choice_subjects(builder)
     calls: list[tuple[str, ast.Call, bool]] = []
 
