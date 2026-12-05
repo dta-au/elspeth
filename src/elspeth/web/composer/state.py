@@ -25,6 +25,7 @@ from pydantic import ValidationError as PydanticValidationError
 from elspeth.contracts.composer_state import (
     CompositionEdgePayload,
     CompositionJsonObject,
+    CompositionMetadataPayload,
     CompositionNodePayload,
     CompositionObjectPayload,
     CompositionOutputPayload,
@@ -805,7 +806,7 @@ def _restore_integer(value: object, field: str) -> int:
     return value
 
 
-def _restore_finite_number(value: object, field: str) -> float:
+def _restore_finite_number(value: object, field: str) -> int | float:
     if type(value) is int:
         return value
     if type(value) is not float or not isfinite(value):
@@ -904,7 +905,7 @@ class NodeSpec:
     trigger: Mapping[str, Any] | None = None
     output_mode: str | None = None
     expected_output_count: int | None = None
-    timeout_seconds: float | None = None
+    timeout_seconds: int | float | None = None
     description: str | None = None
     scope_name: str | None = None
     scope_opener: str | None = None
@@ -8849,6 +8850,13 @@ def _deferred_sink_notice(output: OutputSpec) -> ValidationEntry:
     )
 
 
+def _serialize_composition_metadata(metadata: PipelineMetadata) -> CompositionMetadataPayload:
+    return {
+        "name": _restore_metadata_name(metadata.name),
+        "description": _restore_text(metadata.description, "metadata.description"),
+    }
+
+
 def _serialize_composition_source(source: SourceSpec) -> CompositionSourcePayload:
     source_dict: CompositionSourcePayload = {
         "plugin": _restore_text(source.plugin, "source.plugin"),
@@ -9098,10 +9106,7 @@ class CompositionState:
 
         return {
             "version": self.version,
-            "metadata": {
-                "name": _restore_metadata_name(self.metadata.name),
-                "description": _restore_text(self.metadata.description, "metadata.description"),
-            },
+            "metadata": _serialize_composition_metadata(self.metadata),
             "sources": {name: _serialize_composition_source(source) for name, source in self.sources.items()},
             "nodes": [_serialize_composition_node(node) for node in self.nodes],
             "edges": [_serialize_composition_edge(edge) for edge in self.edges],

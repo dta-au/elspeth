@@ -336,6 +336,25 @@ def test_diagnostic_builder_uses_the_same_scalar_proof_as_the_current_writer() -
             _serialize_full_pipeline_state(invalid, requested_component=None)
 
 
+def test_full_and_authoring_projections_use_the_writer_metadata_contract() -> None:
+    from elspeth.web.composer.tools._common import _serialize_full_pipeline_state, _serialize_set_pipeline_arguments
+
+    state, _ = state_cases()["full"]
+    expected = state.to_dict()["metadata"]
+    assert _serialize_full_pipeline_state(state, requested_component=None)["metadata"] == expected
+    authoring, error = _serialize_set_pipeline_arguments(state)
+    assert error is None and authoring is not None and authoring["metadata"] == expected
+
+    # PipelineMetadata already refuses this in construction and restore. Force
+    # the corruption to exercise the proof used by direct projection callers.
+    object.__setattr__(state.metadata, "description", None)
+    with pytest.raises(CompositionRestoreError, match=r"metadata\.description must be text"):
+        state.to_dict()
+    with pytest.raises(CompositionRestoreError, match=r"metadata\.description must be text"):
+        _serialize_full_pipeline_state(state, requested_component=None)
+    assert _serialize_set_pipeline_arguments(state) == (None, "resolved authoring review state is not safely reconstructible")
+
+
 @pytest.mark.parametrize(
     "case,path,bad",
     [
@@ -551,6 +570,51 @@ def test_real_coalesce_branch_variants_remain_precise(branches):
     result = execute_tool("get_pipeline_state", {"component": node.id}, state, _mock_catalog())
     assert result.success
     assert _contract().admit(result.data).to_wire() == deep_thaw(result.data)
+
+
+@pytest.mark.parametrize("timeout", [pytest.param(2, id="int"), pytest.param(2.0, id="whole-float"), 2.5])
+@pytest.mark.parametrize("trigger", [False, True], ids=["barrier", "trigger"])
+def test_timeout_number_retains_stored_diagnostic_and_cached_bytes(timeout: int | float, trigger: bool) -> None:
+    from elspeth.web.composer.discovery_response import admit_discovery_result
+    from elspeth.web.composer.pipeline_proposal import composition_content_hash
+    from elspeth.web.composer.tools.state_responses import AdmittedPipelineStateResponse, NodeStateResponse
+
+    state, _ = state_cases()["full"]
+    if trigger:
+        node = replace(state.nodes[1], trigger={"count": 2, "timeout_seconds": timeout})
+    else:
+        node = replace(
+            state.nodes[0],
+            node_type="coalesce",
+            plugin=None,
+            options={},
+            branches=("left", "right"),
+            timeout_seconds=timeout,
+        )
+    authored = replace(state, nodes=(node,))
+    written = authored.to_dict()
+    saved_node = written["nodes"][0]
+    stored_number = (saved_node["trigger"] if trigger else saved_node)["timeout_seconds"]
+    assert type(stored_number) is type(timeout) and stored_number == timeout
+    restored = CompositionState.from_dict(json.loads(json.dumps(written)))
+    assert json.dumps(restored.to_dict()) == json.dumps(written)
+    assert composition_content_hash(restored) == composition_content_hash(authored)
+
+    result = execute_tool("get_pipeline_state", {"component": node.id}, restored, _mock_catalog())
+    assert result.success
+    raw = deep_thaw(result.data)
+    raw_node = raw["node"]
+    wire_number = (raw_node["trigger"] if trigger else raw_node)["timeout_seconds"]
+    assert type(wire_number) is type(timeout) and wire_number == timeout
+    admitted = admit_discovery_result("get_pipeline_state", result)
+    response = admitted.response
+    assert type(response) is AdmittedPipelineStateResponse
+    for projected in (response, response.readmit(_contract())):
+        assert json.dumps(projected.to_wire()) == json.dumps(raw)
+        assert isinstance(projected.value, NodeStateResponse)
+        owned = projected.value.node
+        owned_number = owned.trigger["timeout_seconds"] if trigger else owned.timeout_seconds
+        assert type(owned_number) is type(timeout) and owned_number == timeout
 
 
 def test_real_gate_routes_and_forks_remain_precise():

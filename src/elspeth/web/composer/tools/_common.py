@@ -93,6 +93,7 @@ from elspeth.web.composer.state import (
     _coalesce_branch_names,
     _connection_consumer_claims,
     _restore_text,
+    _serialize_composition_metadata,
     _serialize_composition_node,
     _serialize_composition_output,
     _serialize_composition_source,
@@ -1920,7 +1921,7 @@ def _serialize_full_pipeline_state(state: CompositionState, *, requested_compone
         "nodes": [_serialize_node(node) for node in state.nodes],
         "outputs": [_serialize_output(o) for o in state.outputs],
         "edges": [_serialize_edge(e) for e in state.edges],
-        "metadata": {"name": state.metadata.name, "description": state.metadata.description},
+        "metadata": _serialize_composition_metadata(state.metadata),
         "inspection": {
             "requested_component": requested_component,
             "resolved_component": "full",
@@ -4160,7 +4161,7 @@ class _SetPipelineNodePayload(TypedDict):
     trigger: CompositionJsonObject | None
     output_mode: str | None
     expected_output_count: int | None
-    timeout_seconds: float | None
+    timeout_seconds: int | float | None
     description: str | None
     scope_name: str | None
     scope_opener: str | None
@@ -4359,10 +4360,7 @@ def _serialize_set_pipeline_arguments(state: CompositionState) -> tuple[dict[str
                 }
                 for output in state.outputs
             ],
-            "metadata": {
-                "name": state.metadata.name,
-                "description": state.metadata.description,
-            },
+            "metadata": _serialize_composition_metadata(state.metadata),
         }
     except (KeyError, TypeError, ValueError):
         return None, "resolved authoring review state is not safely reconstructible"

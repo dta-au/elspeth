@@ -186,7 +186,7 @@ def _integer(value: object) -> int:
     return value
 
 
-def _number(value: object) -> float:
+def _number(value: object) -> int | float:
     if not isinstance(value, int | float) or type(value) not in (int, float):
         raise FrameworkBugError(_ERROR)
     _require(type(value) is int or math.isfinite(value))
