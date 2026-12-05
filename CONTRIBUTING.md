@@ -443,8 +443,7 @@ JSON-escaped, so grep the bare hex token), then any
   `tests/unit/architecture/test_state_engine_catalog_contract.py::V2_CATALOG_SHA256`
   **last**.
 - `src/elspeth/web/audit_readiness/boundary_expectations.py`
-  (`EXPECTED_TRANSFORM_DETERMINISMS`); editing it requires the commit trailer
-  `telemetry-backfill: audit-readiness`.
+  (`EXPECTED_TRANSFORM_DETERMINISMS`).
 - The frontend plugin-display acronym list lives in
   `src/elspeth/web/frontend/src/components/catalog/pluginDisplayName.ts::ACRONYMS`.
 - Pin `source_file_hash` last.
