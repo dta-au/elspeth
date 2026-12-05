@@ -61,6 +61,7 @@ from elspeth.web.execution.diagnostics import (
     llm_safe_diagnostics_snapshot,
     load_run_diagnostics_for_settings,
 )
+from elspeth.web.execution.envelope import EnvironmentReferenceEnvelopeRefused, LiteralCredentialEnvelopeRefused
 from elspeth.web.execution.errors import (
     BlobSourcePathMismatchError,
     CompletionGateIntegrityError,
@@ -1357,6 +1358,14 @@ def create_execution_router() -> APIRouter:
                     "review_kind": exc.kind.value,
                 },
             ) from exc
+        except (LiteralCredentialEnvelopeRefused, EnvironmentReferenceEnvelopeRefused) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error_type": exc.reason.value,
+                    "detail": "The pipeline contains content that cannot be saved for execution.",
+                },
+            ) from None
         except ExecuteRequestValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
         except NoCompositionStateError:

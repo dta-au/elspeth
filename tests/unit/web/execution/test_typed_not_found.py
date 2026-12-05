@@ -139,5 +139,18 @@ def test_value_error_handler_inventory_detects_a_flag_form_not_found() -> None:
     assert _value_error_handlers(widened) == [("probe", "ValueError")]
 
 
+def test_value_error_handler_inventory_distinguishes_typed_and_generic_422() -> None:
+    source = dedent("""\
+        async def execute_pipeline():
+            try:
+                await execute()
+            except (LiteralCredentialEnvelopeRefused, EnvironmentReferenceEnvelopeRefused):
+                raise HTTPException(status_code=422)
+        """)
+    widened = source.replace("LiteralCredentialEnvelopeRefused", "ValueError")
+    assert _value_error_handlers(source) == []
+    assert _value_error_handlers(widened) == [("execute_pipeline", "(ValueError, EnvironmentReferenceEnvelopeRefused)")]
+
+
 def test_execution_route_value_error_handlers_are_the_reviewed_set() -> None:
     assert tuple(_value_error_handlers(_ROUTES.read_text(encoding="utf-8"))) == _REVIEWED_VALUE_ERROR_HANDLERS
