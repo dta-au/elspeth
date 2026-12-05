@@ -1,9 +1,9 @@
-"""Preserve the historical EdgeSpec reader separately from authored admission."""
+"""Current persisted edges have required typed leaves and a nullable label."""
 
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import assert_type
 
 import pytest
 
@@ -37,87 +37,42 @@ def _state_payload(**overrides: object) -> dict[str, object]:
     }
 
 
-class _LookupFailure(Exception):
-    pass
-
-
-class _DuckEdge:
-    """Intentionally not a Mapping or iterable of keys."""
-
-    def __init__(self, values: dict[str, object], *, failure: _LookupFailure | None = None) -> None:
-        self.values = values
-        self.failure = failure
-        self.reads: list[str] = []
-
-    def __getitem__(self, key: str) -> object:
-        self.reads.append(key)
-        if key == "from_node" and self.failure is not None:
-            raise self.failure
-        return self.values[key]
-
-
-def test_bare_edge_duck_preserves_read_order_unchecked_values_and_dynamic_constructor() -> None:
-    endpoint = object()
-    label: list[object] = [object()]
-    values = _edge(id=7, from_node=endpoint, to_node=None, edge_type="legacy", label=label, undeclared=object())
-    raw: Any = _DuckEdge(values)
-    calls: list[dict[str, object]] = []
-
-    class ObservedEdge(EdgeSpec):
-        def __init__(self, **fields: Any) -> None:
-            assert raw.reads == list(_KEYS)
-            calls.append(fields)
-            super().__init__(**fields)
-
-    edge = ObservedEdge.from_dict(raw)
-    assert type(edge) is ObservedEdge
-    assert len(calls) == 1
-    assert list(calls[0]) == list(_KEYS)
-    assert all(calls[0][key] is values[key] for key in _KEYS)
-    assert edge.from_node is endpoint
-    assert edge.label is label
-
-
-@pytest.mark.parametrize("first_missing", _KEYS)
-def test_edge_subscription_stops_at_first_missing_key(first_missing: str) -> None:
-    last = _KEYS.index(first_missing)
-    raw: Any = _DuckEdge(dict.fromkeys(_KEYS[:last]))
-    with pytest.raises(KeyError) as missing:
+@pytest.mark.parametrize("field", _KEYS)
+def test_edge_requires_each_field(field: str) -> None:
+    raw = _edge()
+    del raw[field]
+    with pytest.raises(KeyError) as error:
         EdgeSpec.from_dict(raw)
-    assert missing.value.args == (first_missing,)
-    assert raw.reads == list(_KEYS[: last + 1])
+    assert error.value.args == (field,)
 
 
-def test_edge_lookup_exception_wins_over_later_absent_fields_and_constructor() -> None:
-    sentinel = _LookupFailure("the from_node getter failed")
-    raw: Any = _DuckEdge({"id": None}, failure=sentinel)
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("id", 17, r"edge\.id must be text"),
+        ("from_node", False, r"edge\.from_node must be text"),
+        ("to_node", None, r"edge\.to_node must be text"),
+        ("edge_type", "not-an-edge-kind", r"edge\.edge_type must be a known composer edge kind"),
+        ("label", 15, r"edge\.label must be text"),
+        ("unknown", 1, r"edge contains undeclared fields"),
+    ],
+)
+def test_edge_refuses_invalid_raw_field(field: str, value: object, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        CompositionState.from_dict(_state_payload(edges=[_edge(**{field: value})]))
 
-    class UnreachedEdge(EdgeSpec):
-        def __init__(self, **fields: Any) -> None:
-            pytest.fail("construction must wait for all five reads")
 
-    with pytest.raises(_LookupFailure) as failure:
-        UnreachedEdge.from_dict(raw)
-    assert failure.value is sentinel
-    assert raw.reads == ["id", "from_node"]
+def test_edge_accepts_current_record_before_subclass_construction() -> None:
+    class DerivedEdge(EdgeSpec):
+        pass
 
-
-def test_ordinary_edge_section_requires_an_array_of_objects() -> None:
-    omitted = _state_payload()
-    del omitted["edges"]
-    with pytest.raises(KeyError) as missing:
-        CompositionState.from_dict(omitted)
-    assert missing.value.args == ("edges",)
-    with pytest.raises(ValueError, match=r"composition\.edges must be an array"):
-        CompositionState.from_dict(_state_payload(edges=None))
-    with pytest.raises(ValueError, match=r"edge must be an object with text keys"):
-        CompositionState.from_dict(_state_payload(edges=[None]))
-
-    later = _DuckEdge({})
-    with pytest.raises(KeyError) as absent_label:
-        CompositionState.from_dict(_state_payload(edges=[dict.fromkeys(_KEYS[:-1]), later], outputs=None, metadata=None))
-    assert absent_label.value.args == ("label",)
-    assert later.reads == []
+    edge = DerivedEdge.from_dict(_edge(label=None))
+    assert type(edge) is DerivedEdge
+    assert_type(edge.id, str)
+    assert edge.id.upper() == "E1"
+    assert edge.label is None
+    with pytest.raises(ValueError, match="edge must be an object with text keys"):
+        DerivedEdge.from_dict([])
 
 
 def test_authored_edges_replay_writer_bytes_hash_and_recovery_admission() -> None:
@@ -159,9 +114,8 @@ def test_admitted_edges_keep_order_in_each_authority_projection() -> None:
 @pytest.mark.parametrize("first_missing", ["id", "label"])
 def test_owned_authority_wraps_first_missing_required_edge_key(first_missing: str) -> None:
     authority = owned_composition_state_authority(CompositionState.from_dict(_state_payload()))
-    edge = dict.fromkeys(_KEYS[:-1])
-    if first_missing == "id":
-        del edge["id"]
+    edge = _edge()
+    del edge[first_missing]
     with pytest.raises(AuditIntegrityError, match=r"^owned composition-state authority payload is malformed$") as failure:
         restore_owned_composition_state_authority({**authority, "edges": [edge]}, version=1)
     assert type(failure.value.__cause__) is KeyError

@@ -26,6 +26,7 @@ import ast
 import inspect
 import json
 from dataclasses import fields as dataclass_fields
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -54,7 +55,7 @@ from elspeth.web.composer.tools._common import _serialize_full_pipeline_state, _
 
 _OWNED_STATE_SPECS = (PipelineMetadata, SourceSpec, NodeSpec, EdgeSpec, OutputSpec)
 _STRICT_RAW_READ_SPECS = _OWNED_STATE_SPECS
-_ADMITTED_READ_SPEC_NAMES = {"SourceSpec", "PipelineMetadata"}
+_ADMITTED_READ_SPEC_NAMES = {spec.__name__ for spec in _OWNED_STATE_SPECS}
 
 
 _PAYLOAD_PARAMETER = "d"
@@ -89,7 +90,8 @@ def _from_dict_payload_reads(from_dict: ast.FunctionDef) -> dict[ast.expr, str]:
             reads[node.value] = node.slice.value
         elif (
             type(node) is ast.Compare
-            and [type(op) for op in node.ops] == [ast.In]
+            and len(node.ops) == 1
+            and type(node.ops[0]) in (ast.In, ast.NotIn)
             and _reads_the_payload(node.comparators[0])
             and type(node.left) is ast.Constant
             and type(node.left.value) is str
@@ -166,7 +168,7 @@ def test_strict_read_key_gate_discriminates_mutations(spec: type, mutation: str,
 
 
 @pytest.mark.parametrize("mutation", ["raw-escape", "guard-widening", "admitted-rebinding", "renamed-input", "raw-rebinding"])
-@pytest.mark.parametrize("spec", (SourceSpec, PipelineMetadata), ids=lambda spec: spec.__name__)
+@pytest.mark.parametrize("spec", _OWNED_STATE_SPECS, ids=lambda spec: spec.__name__)
 def test_spec_admission_gate_rejects_bypasses(spec: type, mutation: str) -> None:
     class_def = ast.parse(inspect.getsource(spec)).body[0]
     assert type(class_def) is ast.ClassDef
@@ -374,14 +376,14 @@ def test_owned_authority_refuses_non_text_source_keys() -> None:
             id="no_structural_nodes",
         ),
         pytest.param(
-            [_structural_node()],
+            [_structural_node(merge="union", policy="require_all")],
             "df869bb9e5cf1d45e55d64da5172b1289edfc8f6b94e2422321f600cb5085b9c",
-            id="coalesce_without_merge_or_policy",
+            id="coalesce_with_current_defaults",
         ),
         pytest.param(
-            [_structural_node(id="union_rows", node_type="row_union")],
+            [_structural_node(id="union_rows", node_type="row_union", branches={"left": "left", "right": "right"})],
             "2d105f15533919a2b66fa1f0d3ac76d9445aa3b80890ffec0dee203c5b15e5f8",
-            id="row_union_with_list_branches",
+            id="row_union_canonical_branch_map",
         ),
         pytest.param(
             [_collector_node()],
@@ -408,7 +410,9 @@ def test_collector_scope_fields_round_trip_and_omit_when_none() -> None:
     keys appear on nodes that never carried them), and a collector's authored
     scope binding must survive ``from_dict(to_dict(state)) == state``.
     """
-    payload = _state_payload([_collector_node(), _structural_node(id="join_rows", branches=["left", "right"])])
+    payload = _state_payload(
+        [_collector_node(), _structural_node(id="join_rows", branches=["left", "right"], merge="union", policy="require_all")]
+    )
     state = CompositionState.from_dict(payload)
 
     serialized = state.to_dict()
@@ -423,7 +427,8 @@ def test_collector_scope_fields_round_trip_and_omit_when_none() -> None:
     assert "scope_on_group_failure" not in collector_dict
     # scope_policy is REQUIRED with no default: absent stays absent (None), so
     # a collector authored without it must serialise WITHOUT the key.
-    sparse = CompositionState.from_dict(_state_payload([_collector_node(scope_policy=None)]))
+    collector = next(node for node in state.nodes if node.id == "page_stitcher")
+    sparse = state.with_node(replace(collector, scope_policy=None))
     sparse_dict = next(n for n in sparse.to_dict()["nodes"] if n["id"] == "page_stitcher")
     assert "scope_policy" not in sparse_dict
 

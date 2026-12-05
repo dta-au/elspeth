@@ -10,19 +10,20 @@ Layer: L3 (application).
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Hashable, Mapping, Sequence
+from collections.abc import Hashable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from math import isfinite
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, NotRequired, Self, TypedDict, cast, get_args
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, NotRequired, Self, TypedDict, TypeGuard, cast, get_args
 
 from jinja2 import TemplateSyntaxError
 from pydantic import TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
 
 from elspeth.contracts.composer_state import (
-    CompositionEdgePayload,
+    CompositionJsonObject,
     CompositionNodePayload,
     CompositionObjectPayload,
     CompositionOutputPayload,
@@ -46,7 +47,7 @@ from elspeth.contracts.field_spelling import (
     keeps_input_field_contracts,
     unreachable_spelled_lookups,
 )
-from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.freeze import FrozenJsonArray, deep_thaw, freeze_fields
 from elspeth.contracts.guarantee_propagation import compose_propagation
 from elspeth.contracts.plugin_protocols import SourceProtocol, TransformProtocol
 from elspeth.contracts.plugin_semantics import SemanticEdgeContract
@@ -122,6 +123,7 @@ from elspeth.plugins.transforms.llm.multi_query import (
     resolve_queries,
     unique_query_generated_fields,
 )
+from elspeth.web.composer._state_json import admit_composition_json_object, project_composition_json_object
 from elspeth.web.composer._validation_probe import (
     DeferredBlobContractProbe,
     deferred_created_fields,
@@ -149,6 +151,7 @@ CoalesceBranches = tuple[str, ...] | Mapping[str, str]
 # against. Their OTHER operands stay hand-written on purpose — a guard with
 # both operands derived is ``x != x`` (elspeth-b3117ec3ac, comment 7980).
 COMPOSER_NODE_TYPES: frozenset[str] = frozenset(get_args(NodeType))
+_COMPOSER_EDGE_TYPES: frozenset[str] = frozenset(get_args(EdgeType))
 
 # The composer-authorable vocabulary is a PARTITION of the runtime graph
 # vocabulary (``contracts.enums.NodeType``, stored in ``nodes.node_type``):
@@ -221,7 +224,11 @@ _MIRRORED_COALESCE_MERGES: Final[frozenset[str]] = frozenset({"union", "nested"}
 _SCOPE_POLICY_VOCABULARY: Final[tuple[str, ...]] = get_args(ScopeSettings.model_fields["policy"].annotation)
 
 
-def _row_union_normalized_branches[Branch](branches: tuple[Branch, ...]) -> tuple[Branch, ...] | dict[Branch, Branch]:
+def _is_text_branch_tuple(value: tuple[object, ...]) -> TypeGuard[tuple[str, ...]]:
+    return all(type(branch) is str for branch in value)
+
+
+def _row_union_normalized_branches(branches: object) -> tuple[str, ...] | dict[str, str]:
     """Normalize sequence branches once the boundary has selected that arm.
 
     A list whose entries are NOT unique is returned as the tuple it was, not
@@ -231,10 +238,17 @@ def _row_union_normalized_branches[Branch](branches: tuple[Branch, ...]) -> tupl
     runtime's ordered identity mapping. Errors from equality, hashing, or
     traversal propagate to the caller.
 
-    Both construction paths share the conversion and duplicate check. Their
-    branch selection stays at the boundary, where the values were obtained.
+    The persisted reader requires the canonical form already written, while
+    ordinary authored construction provides the normalization.
     """
-    branch_tuple = tuple(branches)
+    if type(branches) is tuple:
+        if not _is_text_branch_tuple(branches):
+            raise CompositionRestoreError("node.branches entries must be text")
+        branch_tuple = branches
+    elif type(branches) is list or type(branches) is FrozenJsonArray:
+        branch_tuple = tuple(_restore_text(branch, "node.branches entry") for branch in branches)
+    else:
+        raise CompositionRestoreError("node.branches must be an array or object")
     if len(branch_tuple) != len(set(branch_tuple)):
         return branch_tuple
     return {branch: branch for branch in branch_tuple}
@@ -690,6 +704,10 @@ class CompositionOptionalNullError(CompositionRestoreError):
     """An absent optional field was written out instead of being omitted."""
 
 
+class CompositionNormalizationMismatchError(CompositionRestoreError):
+    """A stored shape would change if an authoring default were applied."""
+
+
 class CompositionMetadataNameError(CompositionRestoreError):
     """A saved pipeline name is not text."""
 
@@ -727,9 +745,71 @@ def _restore_version(value: object) -> int:
 
 
 def _restore_omittable_text(value: object, field: str) -> str:
+    return _restore_text(_require_present_optional(value, field), field)
+
+
+def _require_present_optional(value: object, field: str) -> object:
     if value is None:
         raise CompositionOptionalNullError(f"{field} must be omitted when absent")
-    return _restore_text(value, field)
+    return value
+
+
+def _restore_nullable_text(value: object, field: str) -> str | None:
+    return None if value is None else _restore_text(value, field)
+
+
+def _is_node_type(value: object) -> TypeGuard[NodeType]:
+    return type(value) is str and value in COMPOSER_NODE_TYPES
+
+
+def _is_edge_type(value: object) -> TypeGuard[EdgeType]:
+    return type(value) is str and value in _COMPOSER_EDGE_TYPES
+
+
+def _restore_node_type(value: object) -> NodeType:
+    if not _is_node_type(value):
+        raise CompositionRestoreError("node.node_type must be a known composer node kind")
+    return value
+
+
+def _restore_edge_type(value: object) -> EdgeType:
+    if not _is_edge_type(value):
+        raise CompositionRestoreError("edge.edge_type must be a known composer edge kind")
+    return value
+
+
+def _restore_config_object(value: object, field: str) -> CompositionJsonObject:
+    try:
+        return admit_composition_json_object(value, field)
+    except ValueError as exc:
+        raise CompositionRestoreError(str(exc)) from exc
+
+
+def _write_config_object(value: object, field: str) -> CompositionJsonObject:
+    try:
+        return project_composition_json_object(value, field)
+    except ValueError as exc:
+        raise CompositionRestoreError(str(exc)) from exc
+
+
+def _project_text_map(value: object, field: str) -> dict[str, str]:
+    if type(value) is not dict and type(value) is not MappingProxyType:
+        raise CompositionRestoreError(f"{field} must be an object with text keys")
+    return {_restore_text(key, f"{field} key"): _restore_text(child, f"{field} value") for key, child in value.items()}
+
+
+def _restore_integer(value: object, field: str) -> int:
+    if type(value) is not int:
+        raise CompositionRestoreError(f"{field} must be an integer")
+    return value
+
+
+def _restore_finite_number(value: object, field: str) -> float:
+    if type(value) is int:
+        return value
+    if type(value) is not float or not isfinite(value):
+        raise CompositionRestoreError(f"{field} must be a finite number")
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -762,36 +842,10 @@ class SourceSpec:
         return cls(
             plugin=_restore_text(d["plugin"], "source.plugin"),
             on_success=_restore_text(d["on_success"], "source.on_success"),
-            options=_restore_object(d["options"], "source.options"),
+            options=_restore_config_object(d["options"], "source.options"),
             on_validation_failure=_restore_text(d["on_validation_failure"], "source.on_validation_failure"),
             description=_restore_omittable_text(d["description"], "source.description") if "description" in d else None,
         )
-
-
-class _NodeReadFields(TypedDict):
-    """Legacy node fields after the reader's lookups and container conversions."""
-
-    id: object
-    node_type: object
-    plugin: object
-    input: object
-    on_success: object
-    on_error: object
-    options: object
-    condition: object
-    routes: object
-    fork_to: tuple[object, ...] | None
-    branches: tuple[object, ...] | dict[object, object] | None
-    policy: object
-    merge: object
-    trigger: object
-    output_mode: object
-    expected_output_count: object
-    timeout_seconds: object
-    description: object
-    scope_name: object
-    scope_opener: object
-    scope_policy: object
 
 
 @dataclass(frozen=True, slots=True)
@@ -892,19 +946,11 @@ class NodeSpec:
         # omission is fail-FAST, not discard. Stage 1 already does the right
         # thing by REJECTING an unset transform ``on_error``
         # (``transform_missing_on_error``); a default here would suppress that
-        # error, not complement it. Note ``from_dict`` reads
-        # ``on_error=d["on_error"]`` unnormalised, so a session persisted with
-        # ``on_error: null`` deserialises to None — contained, because Stage 1
-        # rejects it.
-        # Capture both fields before comparing the discriminator, as the old
-        # helper call did. An inherited getter can observe that order.
-        node_type = self.node_type
+        # error, not complement it. The reader keeps the required nullable
+        # ``on_error`` slot, so a saved null still reaches Stage 1 as None.
         branches = self.branches
-        if node_type != "row_union" or branches is None or isinstance(branches, Mapping):
-            normalized_branches = branches
-        else:
-            normalized_branches = _row_union_normalized_branches(branches)
-        object.__setattr__(self, "branches", normalized_branches)
+        if self.node_type == "row_union" and branches is not None and not isinstance(branches, Mapping):
+            object.__setattr__(self, "branches", _row_union_normalized_branches(branches))
         # Mapping fields must be deep-frozen. Scalar, enum, and tuple fields
         # are already immutable and need no guard.
         freeze_fields(self, "options")
@@ -916,65 +962,104 @@ class NodeSpec:
             freeze_fields(self, "trigger")
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> Self:
-        """Reconstruct from a plain dict (inverse of to_dict serialisation).
+    def from_dict(cls, data: object) -> Self:
+        """Restore a stored node without applying draft-authoring migrations."""
+        d = _restore_object(
+            data,
+            "node",
+            allowed_fields={
+                "id",
+                "node_type",
+                "plugin",
+                "input",
+                "on_success",
+                "on_error",
+                "options",
+                "condition",
+                "routes",
+                "fork_to",
+                "branches",
+                "policy",
+                "merge",
+                "trigger",
+                "output_mode",
+                "expected_output_count",
+                "timeout_seconds",
+                "description",
+                "scope_name",
+                "scope_opener",
+                "scope_policy",
+            },
+        )
+        node_type = _restore_node_type(d["node_type"])
+        if node_type == "coalesce" and ("policy" not in d or "merge" not in d):
+            raise CompositionNormalizationMismatchError("stored coalesce node must carry its explicit policy and merge")
+        return cls(
+            id=_restore_text(d["id"], "node.id"),
+            node_type=node_type,
+            plugin=_restore_nullable_text(d["plugin"], "node.plugin"),
+            input=_restore_text(d["input"], "node.input"),
+            on_success=_restore_nullable_text(d["on_success"], "node.on_success"),
+            on_error=_restore_nullable_text(d["on_error"], "node.on_error"),
+            options=_restore_config_object(d["options"], "node.options"),
+            condition=_restore_omittable_text(d["condition"], "node.condition") if "condition" in d else None,
+            routes=_restore_node_routes(d["routes"]) if "routes" in d else None,
+            fork_to=_restore_node_fork(d["fork_to"]) if "fork_to" in d else None,
+            branches=_restore_node_branches(d["branches"], node_type) if "branches" in d else None,
+            policy=_restore_omittable_text(d["policy"], "node.policy") if "policy" in d else None,
+            merge=_restore_omittable_text(d["merge"], "node.merge") if "merge" in d else None,
+            trigger=_restore_config_object(_require_present_optional(d["trigger"], "node.trigger"), "node.trigger")
+            if "trigger" in d
+            else None,
+            output_mode=_restore_omittable_text(d["output_mode"], "node.output_mode") if "output_mode" in d else None,
+            expected_output_count=_restore_integer(
+                _require_present_optional(d["expected_output_count"], "node.expected_output_count"), "node.expected_output_count"
+            )
+            if "expected_output_count" in d
+            else None,
+            timeout_seconds=_restore_finite_number(
+                _require_present_optional(d["timeout_seconds"], "node.timeout_seconds"), "node.timeout_seconds"
+            )
+            if "timeout_seconds" in d
+            else None,
+            description=_restore_omittable_text(d["description"], "node.description") if "description" in d else None,
+            scope_name=_restore_omittable_text(d["scope_name"], "node.scope_name") if "scope_name" in d else None,
+            scope_opener=_restore_omittable_text(d["scope_opener"], "node.scope_opener") if "scope_opener" in d else None,
+            scope_policy=_restore_omittable_text(d["scope_policy"], "node.scope_policy") if "scope_policy" in d else None,
+        )
 
-        Optional fields (condition, routes, fork_to, branches, policy, merge,
-        trigger, output_mode, expected_output_count, timeout_seconds) default to None when
-        absent from the dict. fork_to is converted from list to tuple since
-        to_dict() serialises tuples as lists. Coalesce branches preserve their
-        list-vs-mapping semantics; row_union list branches normalize to the
-        runtime's ordered identity mapping.
-        """
-        fork_to = d["fork_to"] if "fork_to" in d else None
-        branches = d["branches"] if "branches" in d else None
-        # Mapping branches are defensively copied; list branches are coerced to
-        # a tuple and then routed through the SHARED row_union normalisation
-        # that ``__post_init__`` also applies, so the two can never drift.
-        normalized_branches: tuple[object, ...] | dict[object, object] | None
-        if isinstance(branches, Mapping):
-            normalized_branches = dict(branches)
-        elif branches is None:
-            normalized_branches = None
-        else:
-            # The legacy reader looks up the discriminator before iterating
-            # branches, then looks it up again for the constructor.
-            branch_node_type: object = d["node_type"]
-            branch_values: tuple[object, ...] = tuple(branches)
-            # Preserve the check after comparison. A legacy discriminator can
-            # affect Mapping classification during that comparison.
-            if branch_node_type != "row_union" or isinstance(branch_values, Mapping):
-                normalized_branches = branch_values
-            else:
-                normalized_branches = _row_union_normalized_branches(branch_values)
-        fields: _NodeReadFields = {
-            "id": d["id"],
-            "node_type": d["node_type"],
-            "plugin": d["plugin"],
-            "input": d["input"],
-            "on_success": d["on_success"],
-            "on_error": d["on_error"],
-            "options": d["options"],
-            "condition": d["condition"] if "condition" in d else None,
-            "routes": d["routes"] if "routes" in d else None,
-            # Read up front, but iteration can fail and must happen here.
-            "fork_to": tuple(fork_to) if fork_to is not None else None,
-            "branches": normalized_branches,
-            "policy": d["policy"] if "policy" in d else None,
-            "merge": d["merge"] if "merge" in d else None,
-            "trigger": d["trigger"] if "trigger" in d else None,
-            "output_mode": d["output_mode"] if "output_mode" in d else None,
-            "expected_output_count": d["expected_output_count"] if "expected_output_count" in d else None,
-            "timeout_seconds": d["timeout_seconds"] if "timeout_seconds" in d else None,
-            "description": d["description"] if "description" in d else None,
-            "scope_name": d["scope_name"] if "scope_name" in d else None,
-            "scope_opener": d["scope_opener"] if "scope_opener" in d else None,
-            "scope_policy": d["scope_policy"] if "scope_policy" in d else None,
-        }
-        # Only the branch/fork containers have been normalized. Preserve the
-        # legacy forwarding of unvalidated leaves into the actual class.
-        legacy_constructor: Callable[..., Self] = cls
-        return legacy_constructor(**fields)
+
+def _has_text_values(value: dict[str, object]) -> TypeGuard[dict[str, str]]:
+    return all(type(child) is str for child in value.values())
+
+
+def _restore_text_map(value: object, field: str) -> dict[str, str]:
+    parsed = _restore_object(value, field)
+    if not _has_text_values(parsed):
+        raise CompositionRestoreError(f"{field} must have text values")
+    return parsed
+
+
+def _restore_node_routes(value: object) -> dict[str, str]:
+    return _restore_text_map(_require_present_optional(value, "node.routes"), "node.routes")
+
+
+def _restore_node_fork(value: object) -> tuple[str, ...]:
+    values = _restore_array(_require_present_optional(value, "node.fork_to"), "node.fork_to")
+    return tuple(_restore_text(item, "node.fork_to entry") for item in values)
+
+
+def _restore_node_branches(value: object, node_type: NodeType) -> CoalesceBranches:
+    _require_present_optional(value, "node.branches")
+    if type(value) is dict:
+        return _restore_text_map(value, "node.branches")
+    sequence = _restore_array(value, "node.branches")
+    branches = tuple(_restore_text(item, "node.branches entry") for item in sequence)
+    # Duplicate names are a present, unresolved draft error and are written as
+    # a list. Distinct row-union branches already went through normalization.
+    if node_type == "row_union" and len(branches) == len(set(branches)):
+        raise CompositionNormalizationMismatchError("stored distinct row-union branches must be an object")
+    return branches
 
 
 def _coalesce_branch_names(branches: CoalesceBranches | None) -> tuple[str, ...]:
@@ -1042,11 +1127,17 @@ def _connection_consumer_claims(nodes: Sequence[NodeSpec]) -> list[tuple[str, st
     return claims
 
 
-def _serialize_branches(branches: CoalesceBranches) -> list[object] | dict[object, object]:
-    """Serialize coalesce branches preserving list-vs-mapping semantics."""
-    if isinstance(branches, Mapping):
-        return dict(deep_thaw(branches))
-    return list(branches)
+def _serialize_branches(branches: CoalesceBranches) -> list[str] | dict[str, str]:
+    """Serialize branches preserving the current draft's list-vs-map distinction."""
+    if type(branches) is tuple or type(branches) is FrozenJsonArray:
+        return _project_text_array(branches, "node.branches")
+    return _project_text_map(branches, "node.branches")
+
+
+def _project_text_array(value: object, field: str) -> list[str]:
+    if type(value) is not list and type(value) is not tuple and type(value) is not FrozenJsonArray:
+        raise CompositionRestoreError(f"{field} must be an array")
+    return [_restore_text(item, f"{field} entry") for item in value]
 
 
 @observation_boundary(
@@ -1429,29 +1520,16 @@ class EdgeSpec:
     label: str | None
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> Self:
+    def from_dict(cls, data: object) -> Self:
         """Restore all five stored keys, including a possibly null label."""
-        fields: CompositionEdgePayload = {
-            "id": d["id"],
-            "from_node": d["from_node"],
-            "to_node": d["to_node"],
-            "edge_type": d["edge_type"],
-            "label": d["label"],
-        }
-        # Preserve the legacy constructor call without admitting these leaves
-        # as authored values or losing the dynamic class on inherited calls.
-        legacy_constructor: Callable[..., Self] = cls
-        return legacy_constructor(**fields)
-
-
-class _OutputReadFields(TypedDict):
-    """Selected output fields without authored sink or route admission."""
-
-    name: object
-    plugin: object
-    options: object
-    on_write_failure: object
-    description: object
+        d = _restore_object(data, "edge", allowed_fields={"id", "from_node", "to_node", "edge_type", "label"})
+        return cls(
+            id=_restore_text(d["id"], "edge.id"),
+            from_node=_restore_text(d["from_node"], "edge.from_node"),
+            to_node=_restore_text(d["to_node"], "edge.to_node"),
+            edge_type=_restore_edge_type(d["edge_type"]),
+            label=_restore_nullable_text(d["label"], "edge.label"),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1478,23 +1556,16 @@ class OutputSpec:
         freeze_fields(self, "options")
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> Self:
-        """Reconstruct from a plain dict (inverse of to_dict serialisation).
-
-        ``description`` defaults to None when absent so sessions persisted
-        before the field existed deserialise unchanged.
-        """
-        fields: _OutputReadFields = {
-            "name": d["name"],
-            "plugin": d["plugin"],
-            "options": d["options"],
-            "on_write_failure": d["on_write_failure"],
-            "description": d["description"] if "description" in d else None,
-        }
-        # Preserve the inherited constructor and its options freeze without
-        # granting historical values the authored sink and route types.
-        legacy_constructor: Callable[..., Self] = cls
-        return legacy_constructor(**fields)
+    def from_dict(cls, data: object) -> Self:
+        """Admit a current sink record without applying plugin schema rules."""
+        d = _restore_object(data, "output", allowed_fields={"name", "plugin", "options", "on_write_failure", "description"})
+        return cls(
+            name=_restore_text(d["name"], "output.name"),
+            plugin=_restore_text(d["plugin"], "output.plugin"),
+            options=_restore_config_object(d["options"], "output.options"),
+            on_write_failure=_restore_text(d["on_write_failure"], "output.on_write_failure"),
+            description=_restore_omittable_text(d["description"], "output.description") if "description" in d else None,
+        )
 
 
 Severity = Literal["high", "medium", "low"]
@@ -8937,8 +9008,8 @@ class CompositionState:
     def to_dict(self) -> CompositionStatePayload:
         """Recursively unwrap frozen containers to plain Python types.
 
-        Converts MappingProxyType -> dict, tuple -> list recursively.
-        The writer does not validate values retained from a historical read.
+        Validates the current stored shape and projects owned configuration
+        containers as plain JSON. Graph and plugin semantics are not checked.
         """
 
         result: CompositionStatePayload = {
@@ -8957,7 +9028,7 @@ class CompositionState:
             source_dict: CompositionSourcePayload = {
                 "plugin": _restore_text(source.plugin, "source.plugin"),
                 "on_success": _restore_text(source.on_success, "source.on_success"),
-                "options": _restore_object(deep_thaw(source.options), "source.options"),
+                "options": _write_config_object(source.options, "source.options"),
                 "on_validation_failure": _restore_text(source.on_validation_failure, "source.on_validation_failure"),
             }
             # Optional fields serialise only when present so states authored
@@ -8969,64 +9040,69 @@ class CompositionState:
 
         for node in self.nodes:
             node_dict: CompositionNodePayload = {
-                "id": node.id,
-                "node_type": node.node_type,
-                "plugin": node.plugin,
-                "input": node.input,
-                "on_success": node.on_success,
-                "on_error": node.on_error,
-                "options": deep_thaw(node.options),
+                "id": _restore_text(node.id, "node.id"),
+                "node_type": _restore_node_type(node.node_type),
+                "plugin": _restore_nullable_text(node.plugin, "node.plugin"),
+                "input": _restore_text(node.input, "node.input"),
+                "on_success": _restore_nullable_text(node.on_success, "node.on_success"),
+                "on_error": _restore_nullable_text(node.on_error, "node.on_error"),
+                "options": _write_config_object(node.options, "node.options"),
             }
+            if node_dict["node_type"] == "coalesce" and (node.policy is None or node.merge is None):
+                raise CompositionNormalizationMismatchError("stored coalesce node must carry its explicit policy and merge")
             if node.condition is not None:
-                node_dict["condition"] = node.condition
+                node_dict["condition"] = _restore_text(node.condition, "node.condition")
             if node.routes is not None:
-                node_dict["routes"] = deep_thaw(node.routes)
+                node_dict["routes"] = _project_text_map(node.routes, "node.routes")
             if node.fork_to is not None:
-                node_dict["fork_to"] = list(node.fork_to)
+                node_dict["fork_to"] = _project_text_array(node.fork_to, "node.fork_to")
             if node.branches is not None:
-                node_dict["branches"] = _serialize_branches(node.branches)
+                branches = _serialize_branches(node.branches)
+                if node_dict["node_type"] == "row_union" and type(branches) is list and len(branches) == len(set(branches)):
+                    raise CompositionNormalizationMismatchError("stored distinct row-union branches must be an object")
+                node_dict["branches"] = branches
             if node.policy is not None:
-                node_dict["policy"] = node.policy
+                node_dict["policy"] = _restore_text(node.policy, "node.policy")
             if node.merge is not None:
-                node_dict["merge"] = node.merge
+                node_dict["merge"] = _restore_text(node.merge, "node.merge")
             if node.trigger is not None:
-                node_dict["trigger"] = deep_thaw(node.trigger)
+                node_dict["trigger"] = _write_config_object(node.trigger, "node.trigger")
             if node.output_mode is not None:
-                node_dict["output_mode"] = node.output_mode
+                node_dict["output_mode"] = _restore_text(node.output_mode, "node.output_mode")
             if node.expected_output_count is not None:
-                node_dict["expected_output_count"] = node.expected_output_count
+                node_dict["expected_output_count"] = _restore_integer(node.expected_output_count, "node.expected_output_count")
             if node.timeout_seconds is not None:
-                node_dict["timeout_seconds"] = node.timeout_seconds
+                node_dict["timeout_seconds"] = _restore_finite_number(node.timeout_seconds, "node.timeout_seconds")
             if node.description is not None:
-                node_dict["description"] = node.description
+                node_dict["description"] = _restore_text(node.description, "node.description")
             if node.scope_name is not None:
-                node_dict["scope_name"] = node.scope_name
+                node_dict["scope_name"] = _restore_text(node.scope_name, "node.scope_name")
             if node.scope_opener is not None:
-                node_dict["scope_opener"] = node.scope_opener
+                node_dict["scope_opener"] = _restore_text(node.scope_opener, "node.scope_opener")
             if node.scope_policy is not None:
-                node_dict["scope_policy"] = node.scope_policy
+                node_dict["scope_policy"] = _restore_text(node.scope_policy, "node.scope_policy")
             result["nodes"].append(node_dict)
 
         for edge in self.edges:
             result["edges"].append(
                 {
-                    "id": edge.id,
-                    "from_node": edge.from_node,
-                    "to_node": edge.to_node,
-                    "edge_type": edge.edge_type,
-                    "label": edge.label,
+                    "id": _restore_text(edge.id, "edge.id"),
+                    "from_node": _restore_text(edge.from_node, "edge.from_node"),
+                    "to_node": _restore_text(edge.to_node, "edge.to_node"),
+                    "edge_type": _restore_edge_type(edge.edge_type),
+                    "label": _restore_nullable_text(edge.label, "edge.label"),
                 }
             )
 
         for output in self.outputs:
             output_dict: CompositionOutputPayload = {
-                "name": output.name,
-                "plugin": output.plugin,
-                "options": deep_thaw(output.options),
-                "on_write_failure": output.on_write_failure,
+                "name": _restore_text(output.name, "output.name"),
+                "plugin": _restore_text(output.plugin, "output.plugin"),
+                "options": _write_config_object(output.options, "output.options"),
+                "on_write_failure": _restore_text(output.on_write_failure, "output.on_write_failure"),
             }
             if output.description is not None:
-                output_dict["description"] = output.description
+                output_dict["description"] = _restore_text(output.description, "output.description")
             result["outputs"].append(output_dict)
 
         return result
@@ -9037,9 +9113,9 @@ class CompositionState:
         d = _restore_object(data, "composition", allowed_fields={"version", "sources", "nodes", "edges", "outputs", "metadata"})
         raw_sources = _restore_object(d["sources"], "composition.sources")
         sources = {name: SourceSpec.from_dict(source) for name, source in raw_sources.items()}
-        nodes = tuple(NodeSpec.from_dict(_restore_object(node, "node")) for node in _restore_array(d["nodes"], "composition.nodes"))
-        edges = tuple(EdgeSpec.from_dict(_restore_object(edge, "edge")) for edge in _restore_array(d["edges"], "composition.edges"))
-        outputs = tuple(OutputSpec.from_dict(_restore_object(row, "output")) for row in _restore_array(d["outputs"], "composition.outputs"))
+        nodes = tuple(NodeSpec.from_dict(node) for node in _restore_array(d["nodes"], "composition.nodes"))
+        edges = tuple(EdgeSpec.from_dict(edge) for edge in _restore_array(d["edges"], "composition.edges"))
+        outputs = tuple(OutputSpec.from_dict(row) for row in _restore_array(d["outputs"], "composition.outputs"))
         return cls(
             sources=sources,
             nodes=nodes,

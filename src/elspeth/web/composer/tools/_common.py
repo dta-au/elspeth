@@ -4166,7 +4166,7 @@ class _SetPipelineNodePayload(TypedDict):
     condition: object
     routes: object
     fork_to: list[object] | None
-    branches: list[object] | dict[object, object] | None
+    branches: list[str] | dict[str, str] | None
     policy: object
     merge: object
     trigger: object

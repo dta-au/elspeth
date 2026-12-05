@@ -1,10 +1,9 @@
-"""Preserve historical OutputSpec reads separately from authored admission."""
+"""The persisted output shape is admitted before building a sink spec."""
 
 from __future__ import annotations
 
 import json
-from types import MappingProxyType
-from typing import Any
+from typing import assert_type
 
 import pytest
 
@@ -18,9 +17,6 @@ from elspeth.web.composer.pipeline_proposal import (
     restore_owned_composition_state_authority,
 )
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
-
-_REQUIRED = ("name", "plugin", "options", "on_write_failure")
-_DESCRIPTION_CHECK = "contains:description"
 
 
 def _output(**overrides: object) -> dict[str, object]:
@@ -39,111 +35,43 @@ def _state_payload(**overrides: object) -> dict[str, object]:
     }
 
 
-class _ReadFailure(Exception):
-    pass
-
-
-class _DuckOutput:
-    """Intentionally has neither Mapping methods nor a key iterator."""
-
-    def __init__(self, values: dict[str, object], *, contains_description: bool | _ReadFailure) -> None:
-        self.values = values
-        self.contains_description = contains_description
-        self.reads: list[str] = []
-
-    def __getitem__(self, key: str) -> object:
-        self.reads.append(key)
-        value = self.values[key]
-        if isinstance(value, _ReadFailure):
-            raise value
-        return value
-
-    def __contains__(self, key: str) -> bool:
-        self.reads.append(f"contains:{key}")
-        assert key == "description"
-        if isinstance(self.contains_description, _ReadFailure):
-            raise self.contains_description
-        return self.contains_description
-
-
-@pytest.mark.parametrize("contains_description", [False, True])
-def test_duck_output_preserves_reads_dynamic_constructor_and_options_freeze(contains_description: bool) -> None:
-    opaque_name, opaque_route, opaque_description = object(), object(), object()
-    items = [1]
-    options = {"nested": {"items": items}}
-    values = _output(name=opaque_name, plugin=False, options=options, on_write_failure=opaque_route, description=opaque_description)
-    raw: Any = _DuckOutput(values, contains_description=contains_description)
-    expected_description = opaque_description if contains_description else None
-    calls: list[dict[str, object]] = []
-
-    class ObservedOutput(OutputSpec):
-        def __init__(self, **fields: Any) -> None:
-            assert raw.reads == [*_REQUIRED, _DESCRIPTION_CHECK] + (["description"] if contains_description else [])
-            calls.append(fields)
-            super().__init__(**fields)
-
-    restored = ObservedOutput.from_dict(raw)
-    assert type(restored) is ObservedOutput
-    assert len(calls) == 1
-    assert tuple(calls[0]) == (*_REQUIRED, "description")
-    assert all(calls[0][key] is values[key] for key in _REQUIRED)
-    assert calls[0]["description"] is expected_description
-    assert restored.name is opaque_name
-    assert restored.plugin is False
-    assert restored.on_write_failure is opaque_route
-    assert restored.description is expected_description
-    items.append(2)
-    assert type(restored.options) is MappingProxyType
-    assert type(restored.options["nested"]) is MappingProxyType
-    assert restored.options["nested"]["items"] == (1,)
-
-
-@pytest.mark.parametrize("first_missing", _REQUIRED)
-def test_output_required_lookup_wins_over_later_inputs(first_missing: str) -> None:
-    before = _REQUIRED.index(first_missing)
-    raw: Any = _DuckOutput(dict.fromkeys(_REQUIRED[:before]), contains_description=_ReadFailure("membership reached"))
-    with pytest.raises(KeyError) as missing:
+@pytest.mark.parametrize("field", ["name", "plugin", "options", "on_write_failure"])
+def test_output_requires_each_written_field(field: str) -> None:
+    raw = _output()
+    del raw[field]
+    with pytest.raises(KeyError) as error:
         OutputSpec.from_dict(raw)
-    assert missing.value.args == (first_missing,)
-    assert raw.reads == list(_REQUIRED[: before + 1])
+    assert error.value.args == (field,)
 
 
-@pytest.mark.parametrize("failure_phase", ["membership", "subscription", "freeze"])
-def test_description_access_precedes_options_freeze(failure_phase: str) -> None:
-    sentinel = _ReadFailure(failure_phase)
-
-    class UnfreezableOptions(dict[str, object]):
-        def items(self):
-            if failure_phase == "freeze":
-                raise sentinel
-            pytest.fail("options must not be frozen before description is extracted")
-
-    raw: Any = _DuckOutput(
-        _output(options=UnfreezableOptions(), description=sentinel if failure_phase == "subscription" else None),
-        contains_description=sentinel if failure_phase == "membership" else True,
-    )
-    with pytest.raises(_ReadFailure) as failure:
-        OutputSpec.from_dict(raw)
-    assert failure.value is sentinel
-    assert raw.reads == [*_REQUIRED, _DESCRIPTION_CHECK] + ([] if failure_phase == "membership" else ["description"])
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("name", 17, r"output\.name must be text"),
+        ("plugin", False, r"output\.plugin must be text"),
+        ("options", None, r"output\.options must be an object"),
+        ("on_write_failure", True, r"output\.on_write_failure must be text"),
+        ("description", 17, r"output\.description must be text"),
+        ("description", None, r"output\.description must be omitted"),
+        ("unknown", 1, r"output contains undeclared fields"),
+    ],
+)
+def test_output_refuses_invalid_stored_field(field: str, value: object, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        CompositionState.from_dict(_state_payload(outputs=[_output(**{field: value})]))
 
 
-def test_ordinary_output_section_and_first_entry_errors() -> None:
-    omitted = _state_payload()
-    del omitted["outputs"]
-    with pytest.raises(KeyError) as missing:
-        CompositionState.from_dict(omitted)
-    assert missing.value.args == ("outputs",)
-    with pytest.raises(ValueError, match=r"composition\.outputs must be an array"):
-        CompositionState.from_dict(_state_payload(outputs=None))
-    with pytest.raises(ValueError, match=r"output must be an object with text keys"):
-        CompositionState.from_dict(_state_payload(outputs=[None]))
+def test_current_output_constructs_the_subclass_and_preserves_open_options() -> None:
+    class DerivedOutput(OutputSpec):
+        pass
 
-    next_entry = _DuckOutput({}, contains_description=False)
-    with pytest.raises(KeyError) as absent_route:
-        CompositionState.from_dict(_state_payload(outputs=[dict.fromkeys(_REQUIRED[:-1]), next_entry], metadata=None))
-    assert absent_route.value.args == ("on_write_failure",)
-    assert next_entry.reads == []
+    output = DerivedOutput.from_dict(_output(options={"arbitrary_plugin_key": {"values": [1, 1.0, False]}}))
+    assert type(output) is DerivedOutput
+    assert_type(output.name, str)
+    assert output.name.upper() == "OUT"
+    assert output.options["arbitrary_plugin_key"]["values"] == (1, 1.0, False)
+    assert type(output.options["arbitrary_plugin_key"]["values"][1]) is float
+    assert output.description is None
 
 
 def test_authored_outputs_replay_writer_bytes_and_hash() -> None:
