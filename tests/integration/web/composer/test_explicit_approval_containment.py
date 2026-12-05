@@ -38,6 +38,7 @@ from tests.integration.web.composer.test_freeform_proposal_prevalidation import 
     _inline_pipeline_args,
     _persisted_tool_content,
     _ScriptedLLM,
+    _stored_pipeline_state,
     _tool_turn,
     _valid_pipeline_args,
 )
@@ -296,14 +297,7 @@ async def test_single_staged_edit_records_one_proposal_with_truthful_feedback(tm
 
 def _complete_state(tmp_path: Path) -> CompositionState:
     arguments = _valid_pipeline_args(tmp_path)
-    return CompositionState.from_dict(
-        {
-            **arguments,
-            "version": 7,
-            "metadata": {"description": "", **arguments["metadata"]},
-            "outputs": [{"name": output["sink_name"], **output} for output in arguments["outputs"]],
-        }
-    )
+    return _stored_pipeline_state(arguments, sources={"source": arguments["source"]}, version=7)
 
 
 def _composer_validation(harness: _Harness, state: CompositionState) -> ValidationSummary:
@@ -404,15 +398,8 @@ def _linear_state(tmp_path: Path, *, standing_error: bool) -> CompositionState:
                 "options": {"schema": {"mode": "observed"}},
             }
         )
-    return CompositionState.from_dict(
-        {
-            **arguments,
-            "nodes": nodes,
-            "version": 7,
-            "metadata": {"description": "", **arguments["metadata"]},
-            "outputs": [{"name": output["sink_name"], **output} for output in arguments["outputs"]],
-        }
-    )
+    arguments["nodes"] = nodes
+    return _stored_pipeline_state(arguments, sources={"source": arguments["source"]}, version=7)
 
 
 @pytest.mark.asyncio
