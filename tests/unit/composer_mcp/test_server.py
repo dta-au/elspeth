@@ -302,6 +302,59 @@ class TestBuildToolDefs:
 
 class TestDispatchTool:
     @pytest.mark.asyncio
+    async def test_list_sessions_preserves_mcp_envelope_bytes(self, scratch_dir: Path) -> None:
+        from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
+
+        manager = SessionManager(scratch_dir)
+        _, later = manager.new_session(name="Second")
+        _, earlier = manager.new_session(name="First")
+        manager.save("bbbbbbbbbbbb", later.with_metadata({"description": "Version two"}))
+        path = manager.save("aaaaaaaaaaaa", earlier)
+        (scratch_dir / "not-a-session.json").write_bytes(path.read_bytes())
+        (scratch_dir / "000000000000.json").mkdir()  # A matching path that cannot be read as a file.
+        server = create_server(_mock_catalog(), scratch_dir, runtime_preflight=None, runtime_preflight_settings_hash=None)
+        request = CallToolRequest(method="tools/call", params=CallToolRequestParams(name="list_sessions", arguments={}))
+
+        result = (await server.request_handlers[CallToolRequest](request)).root
+
+        assert isinstance(result, CallToolResult)
+        assert not result.isError
+        assert len(result.content) == 1
+        content = result.content[0]
+        assert isinstance(content, TextContent)
+        assert (
+            content.text.encode("utf-8")
+            == b"""{
+  "success": true,
+  "data": {
+    "sessions": [
+      {
+        "session_id": "aaaaaaaaaaaa",
+        "name": "First",
+        "version": 1
+      },
+      {
+        "session_id": "bbbbbbbbbbbb",
+        "name": "Second",
+        "version": 2
+      }
+    ]
+  },
+  "state": {
+    "version": 1,
+    "metadata": {
+      "name": "Untitled Pipeline",
+      "description": ""
+    },
+    "sources": {},
+    "nodes": [],
+    "edges": [],
+    "outputs": []
+  }
+}"""
+        )
+
+    @pytest.mark.asyncio
     async def test_live_session_manager_token_authorizes_save_after_mutation(self, scratch_dir: Path) -> None:
         recorder = MagicMock(spec_set=ComposerToolRecorder)
         server = create_server(

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Final, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Final, Literal, NotRequired, TypedDict
 
 from elspeth.contracts.composer_audit import CanonicalValidationDiagnostic
 from elspeth.web.composer.audit import canonicalize_pydantic_cause, canonicalize_schema_violations
@@ -14,7 +14,7 @@ from elspeth.web.composer.tools._dispatch import declared_argument_length_bounds
 from elspeth.web.composer.tools.wire_projection import EmptyArgumentsMarker, EnvelopeUnwrap, WireTool
 
 INVALID_TOOL_ARGUMENTS_REDACTION_STATUS: Final[str] = "invalid_tool_arguments"
-UNKNOWN_TOOL_REDACTION_STATUS: Final[str] = "unknown_tool"
+UNKNOWN_TOOL_REDACTION_STATUS: Final[Literal["unknown_tool"]] = "unknown_tool"
 
 if TYPE_CHECKING:
     from elspeth.web.composer.redaction_telemetry import RedactionTelemetry
@@ -36,6 +36,24 @@ class ComposerArgErrorPayload(TypedDict):
     repair_instruction: NotRequired[str]
 
 
+class UnknownToolArgumentsProjection(TypedDict):
+    """Value-free argument projection for an unknown tool."""
+
+    _redaction_status: Literal["unknown_tool"]
+
+
+class UnknownToolErrorData(TypedDict):
+    error: Literal["Unknown tool"]
+
+
+class UnknownToolResponseProjection(TypedDict):
+    """Semantic failure projection for an unknown tool."""
+
+    _redaction_status: Literal["unknown_tool"]
+    success: Literal[False]
+    data: UnknownToolErrorData
+
+
 def arg_error_arguments_projection(*, error_class: str | None, field_count: int) -> ArgErrorArgumentsProjection:
     """Return the value-free argument projection for an ARG_ERROR invocation."""
     return {
@@ -45,13 +63,13 @@ def arg_error_arguments_projection(*, error_class: str | None, field_count: int)
     }
 
 
-def unknown_tool_arguments_redaction(*, telemetry: RedactionTelemetry) -> Mapping[str, Any]:
+def unknown_tool_arguments_redaction(*, telemetry: RedactionTelemetry) -> UnknownToolArgumentsProjection:
     """Return the fixed value-free argument shape for an unknown tool."""
     telemetry.unknown_tool_redacted()
     return {"_redaction_status": UNKNOWN_TOOL_REDACTION_STATUS}
 
 
-def unknown_tool_response_redaction() -> Mapping[str, Any]:
+def unknown_tool_response_redaction() -> UnknownToolResponseProjection:
     """Preserve the semantic failure without retaining an unredactable payload."""
     return {
         "_redaction_status": UNKNOWN_TOOL_REDACTION_STATUS,

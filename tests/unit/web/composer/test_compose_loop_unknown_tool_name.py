@@ -45,6 +45,7 @@ from elspeth.web.composer.state import (
     CompositionState,
     PipelineMetadata,
 )
+from elspeth.web.composer.tool_error_payloads import unknown_tool_arguments_redaction
 from elspeth.web.config import WebSettings
 from tests.helpers.prompt_guard_audit import assert_prompt_guard_wire_payload
 from tests.unit.web.composer._helpers import _composer_service_with_session
@@ -471,12 +472,19 @@ def test_unknown_tool_audit_projection_uses_value_free_sentinels() -> None:
     assert canary not in persisted
     assert "password" not in persisted
     persisted_invocation = envelope["invocation"]
-    assert json.loads(persisted_invocation["arguments_canonical"]) == {"_redaction_status": "unknown_tool"}
-    assert json.loads(content) == {
-        "_redaction_status": "unknown_tool",
-        "success": False,
-        "data": {"error": "Unknown tool"},
-    }
+    assert isinstance(persisted_invocation, dict)
+    assert persisted_invocation["arguments_canonical"].encode("utf-8") == b'{"_redaction_status":"unknown_tool"}'
+    expected_response = b'{"_redaction_status":"unknown_tool","data":{"error":"Unknown tool"},"success":false}'
+    assert content.encode("utf-8") == expected_response
+    assert persisted_invocation["result_canonical"].encode("utf-8") == expected_response
+
+
+def test_unknown_tool_arguments_redaction_increments_telemetry() -> None:
+    telemetry = NoopRedactionTelemetry()
+    projected = unknown_tool_arguments_redaction(telemetry=telemetry)
+
+    assert canonical_json(projected).encode("utf-8") == b'{"_redaction_status":"unknown_tool"}'
+    assert telemetry.unknown_tool_redacted_count == 1
 
 
 def test_redact_tool_call_arguments_raises_for_unknown_tool() -> None:
