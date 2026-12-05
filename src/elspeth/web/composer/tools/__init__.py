@@ -74,13 +74,6 @@ from elspeth.web.composer.tools._registry import (
     _SECRET_DISCOVERY_TOOLS,
     _SECRET_MUTATION_TOOLS,
 )
-from elspeth.web.composer.tools.binding import (
-    BoundToolCall,
-    ReceivedToolArguments,
-    ToolArgumentBinding,
-    bind_arguments,
-    bind_arguments_with_received,
-)
 from elspeth.web.composer.tools.blobs import (
     _ALLOWED_BLOB_MIME_TYPES,
     _execute_create_blob,
@@ -99,11 +92,9 @@ from elspeth.web.composer.tools.discovery import (
 from elspeth.web.composer.tools.generation import (
     _BLOCKING_DIAGNOSTIC_CODES,
     _blocking_diagnostic,
-    _execute_preview_pipeline,
     compute_proof_diagnostics,
     get_expression_grammar,
 )
-from elspeth.web.composer.tools.outputs import _execute_patch_output_options
 from elspeth.web.composer.tools.sessions import (
     _SESSION_AWARE_TOOL_HANDLERS,
     ADVISOR_TRIGGER_DETERMINISTIC_EARLY,
@@ -114,18 +105,9 @@ from elspeth.web.composer.tools.sessions import (
     SetPipelineCandidate,
     _check_interpretation_rate_limits,
     _detect_unresolved_interpretation_placeholders_typed,
-    _execute_set_pipeline,
     _handle_request_interpretation_review,
     _utc_day_start,
     build_set_pipeline_candidate,
-)
-from elspeth.web.composer.tools.sources import (
-    _execute_patch_source_options,
-    _execute_set_source,
-    _execute_set_source_from_blob,
-)
-from elspeth.web.composer.tools.transforms import (
-    _execute_patch_node_options,
 )
 
 __all__ = [
@@ -144,11 +126,8 @@ __all__ = [
     "_SECRET_DISCOVERY_TOOLS",
     "_SECRET_MUTATION_TOOLS",
     "_SESSION_AWARE_TOOL_HANDLERS",
-    "BoundToolCall",
-    "ReceivedToolArguments",
     "RuntimePreflight",
     "SetPipelineCandidate",
-    "ToolArgumentBinding",
     "ToolContext",
     "ToolResult",
     "_apply_merge_patch",
@@ -159,13 +138,6 @@ __all__ = [
     "_credential_wiring_contract_failure",
     "_detect_unresolved_interpretation_placeholders_typed",
     "_execute_create_blob",
-    "_execute_patch_node_options",
-    "_execute_patch_output_options",
-    "_execute_patch_source_options",
-    "_execute_preview_pipeline",
-    "_execute_set_pipeline",
-    "_execute_set_source",
-    "_execute_set_source_from_blob",
     "_execute_update_blob",
     "_failure_result",
     "_handle_request_interpretation_review",
@@ -175,8 +147,6 @@ __all__ = [
     "_prepare_blob_create",
     "_prevalidate_plugin_options",
     "_utc_day_start",
-    "bind_arguments",
-    "bind_arguments_with_received",
     "build_set_pipeline_candidate",
     "compute_proof_diagnostics",
     "diff_states",
