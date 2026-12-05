@@ -180,6 +180,17 @@ def test_planner_attempts_are_buffered_as_immutable_ordered_snapshots() -> None:
 
 def test_private_candidate_settlement_replaces_by_identity_under_the_recorder_lock() -> None:
     recorder = BufferingRecorder()
+    replaced_indices: list[int] = []
+
+    class LockCheckedCandidates(list[PrivatePlannerCandidate]):
+        def __setitem__(self, index: int, candidate: PrivatePlannerCandidate, /) -> None:
+            # Lock.locked() is not an ownership check. Only the settling
+            # thread can hold this recorder's lock when a replacement runs.
+            assert recorder._lock.locked(), "private candidate replacement must hold the recorder lock"
+            super().__setitem__(index, candidate)
+            replaced_indices.append(index)
+
+    recorder._private_candidates = LockCheckedCandidates()
     arguments = '{"pipeline":{}}'
     first = PrivatePlannerCandidate("evidence-1", "shared-call", "emit_pipeline_proposal", arguments, arguments, arguments)
     second = PrivatePlannerCandidate("evidence-2", "shared-call", "emit_pipeline_proposal", arguments, arguments, arguments)
@@ -201,12 +212,15 @@ def test_private_candidate_settlement_replaces_by_identity_under_the_recorder_lo
     started = PrivateCandidateWithoutResult(PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED)
     recorder.settle_private_candidate(first.evidence_id, disposition=started)
     recorder.settle_private_candidate(second.evidence_id, disposition=started)
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    # Still exercise worker-thread settlement, but keep the caller out of
+    # the recorder and use one worker so no peer can mask an unlocked write.
+    with ThreadPoolExecutor(max_workers=1) as pool:
         second_update = pool.submit(recorder.settle_private_candidate, second.evidence_id, disposition=accepted)
         first_update = pool.submit(recorder.settle_private_candidate, first.evidence_id, disposition=rejected)
         first_update.result()
         second_update.result()
 
+    assert replaced_indices == [0, 1, 1, 0]
     assert snapshot == (first, second)
     settled = recorder.private_candidates
     assert settled == (replace(first, disposition=rejected), replace(second, disposition=accepted))
