@@ -318,6 +318,9 @@ def test_reviewed_source_guard_matches_live_source_and_refuses_changed_bytes(pat
         (PROTOCOL, "94f67d3422db11fec528296e7ff26be19412c9466ed0764a420748f2a5623219"),
         (SERVICE, "0f3c73376a723e845d1b941b179b1216b4eb2bf90795248bf047f31321fa453f"),
         (PROTOCOL, "beb1eb52fd86889a7be728c01c0ea81d18dfff18c5e2b3864472e04f805927c8"),
+        # Before execution reads scoped visibility and classified committed checkpoint damage.
+        (SERVICE, "a92eecc26e19614974cc3a94c26fc65b30df181e624febfa3cf1d3199b1b23fb"),
+        (PROTOCOL, "ab5014b5a0a68a0a29d742acfd72c3c1c56620d33d302f9307dce98cf7d4dfc4"),
         (
             "src/elspeth/web/coordination/composer_operation_authority.py",
             "21ce974db2b688f578141feb109a49abb96721deb9b7b1ba27111bbb4f09b66b",
