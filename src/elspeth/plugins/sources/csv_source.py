@@ -163,7 +163,7 @@ class CSVSource(BaseSource):
     name = "csv"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:a408025ca8530f3e"
+    source_file_hash: str | None = "sha256:1a3571e00c259f3e"
     # Structural observed-cell fact (elspeth-e6e552ce34): csv.reader yields
     # strings, and observed schemas preserve parsed cells untouched (module
     # docstring), so under mode: observed EVERY emitted cell is str by
@@ -743,7 +743,8 @@ class CSVSource(BaseSource):
                     "Then call request_interpretation_review with affected_node_id='source' and omit llm_draft; the server uses the exact staged source draft, avoiding newline or escaping drift.",
                     "For source-level interpretation reviews, source is not a transform node; do not search nodes[] for source before calling the review tool.",
                     "Excel-exported CSVs are often cp1252 or have a UTF-16 BOM — verify encoding before pinning schema.",
-                    "Set on_validation_failure deliberately: a sink name quarantines invalid rows; 'discard' drops them with audit. Raw CSV config requires it; set_pipeline and set_source_from_blob default to discard when it is omitted.",
+                    "Raw CSV config and set_pipeline require on_validation_failure (a quarantine sink name or 'discard' for audited drops). "
+                    "With set_source_from_blob, provide it for a new source or omit it to keep the existing source's route.",
                 ),
             )
         return None
