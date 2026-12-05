@@ -995,3 +995,19 @@ def test_an_unknown_end_block_reason_is_refused_not_relabelled() -> None:
         _unrendered_failure_class(unknown)
     with pytest.raises(AuditIntegrityError):
         advisor_signoff_blocked_wording(reason=unknown, findings="", draft_has_content=False)
+    with pytest.raises(AuditIntegrityError, match="Pending handoff has no wording"):
+        no_tool_policy.advisor_signoff_pending_handoff_wording(reason=unknown, findings="")
+
+
+def test_every_current_end_block_reason_has_both_signoff_wordings() -> None:
+    from typing import get_args
+
+    from elspeth.web.composer.advisor_audit import AdvisorTerminalBlockReason
+    from elspeth.web.composer.advisor_policy import advisor_signoff_blocked_wording
+
+    reasons = get_args(AdvisorTerminalBlockReason)
+    assert reasons
+    for reason in reasons:
+        detail, suggestion = advisor_signoff_blocked_wording(reason=reason, findings="", draft_has_content=False)
+        assert detail and suggestion
+        assert no_tool_policy.advisor_signoff_pending_handoff_wording(reason=reason, findings="")

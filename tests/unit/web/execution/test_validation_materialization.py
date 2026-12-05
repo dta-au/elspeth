@@ -449,17 +449,17 @@ def test_materialization_rejects_non_dict_yaml_as_an_uncaught_invariant() -> Non
 
 @pytest.mark.parametrize(
     ("source_name", "component_id"),
-    [("source", "source"), ("orders", "source:orders"), ("7", "source:7"), (7, "source:<invalid>"), (None, "source:<invalid>")],
+    [("source", "source"), ("orders", "source:orders"), ("7", "source:7")],
 )
 @pytest.mark.parametrize("policy_case", ["aws_endpoint", "aws_source", "llm_base_url"])
-def test_provider_policy_source_component_ids(source_name: object, component_id: str, policy_case: str) -> None:
+def test_provider_policy_source_component_ids(source_name: str, component_id: str, policy_case: str) -> None:
     source = (
         _source(plugin="llm", options={"base_url": "https://provider.example/v1"})
         if policy_case == "llm_base_url"
         else _source(plugin="aws_s3", options={"endpoint_url": "https://storage.example"})
     )
     state = CompositionState(
-        sources={cast(str, source_name): source},
+        sources={source_name: source},
         nodes=(),
         edges=(),
         outputs=(),

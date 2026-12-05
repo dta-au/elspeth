@@ -365,7 +365,7 @@ def test_textract_alias_as_literal_bucket_value_names_the_confusion() -> None:
     assert "profile" in finding.suggestion
 
 
-def test_plugin_policy_returns_typed_finding_for_malformed_rehydrated_source() -> None:
+def test_plugin_policy_returns_typed_finding_for_invalid_admitted_source_plugin_names() -> None:
     from typing import Any, cast
 
     from elspeth.web.catalog.protocol import CatalogService
@@ -373,21 +373,12 @@ def test_plugin_policy_returns_typed_finding_for_malformed_rehydrated_source() -
     from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
     from elspeth.web.plugin_policy.validation import validate_plugin_policy
 
-    malformed = SourceSpec(
-        plugin=[],  # type: ignore[arg-type]
-        on_success=[],  # type: ignore[arg-type]
-        options=[],  # type: ignore[arg-type]
-        on_validation_failure=[],  # type: ignore[arg-type]
-    )
-    state = CompositionState(
+    # These textual scalars are representable in a saved draft but are not
+    # valid plugin identifiers. They must reach the policy enablement check.
+    authored = CompositionState(
         sources={
-            "rows": SourceSpec(
-                plugin=[],  # type: ignore[arg-type]
-                on_success="unused",
-                options={},
-                on_validation_failure="discard",
-            ),
-            7: malformed,  # type: ignore[dict-item]
+            "rows": SourceSpec(plugin="", on_success="unused", options={}, on_validation_failure="discard"),
+            "7": SourceSpec(plugin="not a plugin id", on_success="unused", options={}, on_validation_failure="discard"),
         },
         nodes=(),
         edges=(),
@@ -395,6 +386,7 @@ def test_plugin_policy_returns_typed_finding_for_malformed_rehydrated_source() -
         metadata=PipelineMetadata(),
         version=1,
     )
+    state = CompositionState.from_dict(authored.to_dict())
     snapshot = PluginAvailabilitySnapshot.create(
         policy_hash="malformed-source-policy",
         principal_scope="local:test",
@@ -413,9 +405,9 @@ def test_plugin_policy_returns_typed_finding_for_malformed_rehydrated_source() -
         catalog=cast(CatalogService, cast(Any, object())),
     )
 
-    assert [(finding.component_id, finding.component_type, finding.stage) for finding in result.findings] == [
-        ("source:rows", "source", "plugin_enablement"),
-        ("source:<invalid>", "source", "plugin_enablement"),
+    assert [(finding.component_id, finding.component_type, finding.stage, finding.error_code) for finding in result.findings] == [
+        ("source:7", "source", "plugin_enablement", "plugin_unavailable"),
+        ("source:rows", "source", "plugin_enablement", "plugin_unavailable"),
     ]
 
 

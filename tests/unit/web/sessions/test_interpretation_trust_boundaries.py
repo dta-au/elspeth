@@ -10,18 +10,21 @@ these nodeids (and their AST fingerprints) to the decorated functions.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
 
 from elspeth.contracts.composer_interpretation import InterpretationKind, InterpretationSurfaceOrigin
+from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, SOURCE_AUTHORING_KEY
 from elspeth.web.sessions.pending_interpretation import (
     _has_matching_vague_term_requirement,
     _matching_pending_requirement_index,
     _patch_llm_transform_prompt,
     _patch_structured_interpretation_prompt,
     _require_mapping,
+    _resolve_invented_source,
     _reviewed_content_identity,
     _SessionPendingInterpretationPlanner,
 )
@@ -61,6 +64,34 @@ def _state_record(nodes: list[dict[str, object]]) -> CompositionStateRecord:
 def test_require_mapping_rejects_non_mapping() -> None:
     with pytest.raises(InterpretationPlaceholderConsumedError):
         _require_mapping(["not", "a", "mapping"], message="ctx: value is not a mapping")
+
+
+def test_invented_source_splice_leaves_unchecked_sibling_key_untouched() -> None:
+    source = {
+        "options": {
+            SOURCE_AUTHORING_KEY: {"content_hash": "a" * 64},
+            INTERPRETATION_REQUIREMENTS_KEY: [
+                {"kind": "invented_source", "user_term": "websites", "status": "pending", "draft": "example.org"},
+            ],
+        }
+    }
+    state = replace(_state_record([]), sources={"primary": source, 42: {"plugin": 17}})
+    sources, nodes, prompt_hash = _resolve_invented_source(
+        state,
+        event_id="review-one",
+        affected_node_id="source:primary",
+        user_term="websites",
+        llm_draft="example.org",
+        accepted_value="example.org",
+    )
+
+    assert state.sources is not None
+    assert list(sources) == ["primary", 42]
+    assert sources[42] == {"plugin": 17}
+    assert sources[42] is state.sources[42]
+    assert sources["primary"]["options"][SOURCE_AUTHORING_KEY]["review_event_id"] == "review-one"
+    assert nodes is state.nodes
+    assert prompt_hash is None
 
 
 def test_matching_pending_requirement_index_rejects_non_list() -> None:

@@ -57,7 +57,7 @@ CHECKPOINT_SCOPE_TEMPLATES: Final = (
 
 
 def authored_state_hash(state: CompositionState) -> str:
-    payload = state.to_dict()
+    payload = dict(state.to_dict())
     del payload["version"]
     return stable_hash(payload)
 
@@ -88,7 +88,7 @@ def _abandonment_decision_projection(
 
 def _changed_fields(before: CompositionState, after: CompositionState) -> tuple[str, ...]:
     """Compare owned states without exposing intermediate dynamic projections."""
-    projections = [state.to_dict() for state in (before, after)]
+    projections: list[dict[str, Any]] = [dict(state.to_dict()) for state in (before, after)]
     # Stable component names make changed fields meaningful across removals
     # and replacement. Preserve ordering separately instead of losing it.
     for payload in projections:

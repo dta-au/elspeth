@@ -258,8 +258,12 @@ def test_full_candidate_reports_ordered_bounded_defects_before_custody(
     assert "PRIVATE_INLINE_SENTINEL" not in json.dumps(envelope)
 
 
-def _historical_state(mode: str | None, count: int | None) -> CompositionState:
-    node = NodeSpec.from_dict(_node(output_mode=mode, expected_output_count=count))
+def _stored_count_state(mode: str | None, count: int | None) -> CompositionState:
+    payload = _node(output_mode=mode, expected_output_count=count)
+    for key in ("output_mode", "expected_output_count"):
+        if payload[key] is None:
+            del payload[key]
+    node = NodeSpec.from_dict(payload)
     return replace(_empty_state(), nodes=(node,))
 
 
@@ -298,8 +302,8 @@ def test_full_candidate_default_mode_preserves_authored_presence(authored_mode: 
     assert actual.expected_output_count == 1
 
 
-def test_historical_state_is_readable_repairable_and_cannot_export() -> None:
-    state = _historical_state("passthrough", 1)
+def test_stored_count_is_readable_repairable_and_cannot_export() -> None:
+    state = _stored_count_state("passthrough", 1)
     restored = CompositionState.from_dict(state.to_dict())
     assert restored.nodes[0].expected_output_count == 1
     assert CODE in {error.error_code for error in restored.validate().errors}
@@ -324,10 +328,11 @@ def test_historical_state_is_readable_repairable_and_cannot_export() -> None:
 @pytest.mark.parametrize("mode", [None, "transform", "passthrough"])
 def test_yaml_mode_count_applicability(mode: str | None) -> None:
     count = None if mode == "passthrough" else 2
-    state = _historical_state(mode, count)
+    state = _stored_count_state(mode, count)
     document = yaml.safe_load(generate_yaml(state))
     aggregation = document["aggregations"][0]
     assert ("output_mode" in aggregation) == (mode is not None)
+    assert ("expected_output_count" in aggregation) == (count is not None)
     imported = composition_state_from_runtime_yaml(yaml.safe_dump(document))
     assert imported.nodes[0].output_mode == mode
     assert imported.nodes[0].expected_output_count == count

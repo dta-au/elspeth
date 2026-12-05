@@ -183,7 +183,7 @@ def _composition_state_record(
         nodes=(),
         edges=(),
         outputs=(),
-        metadata_={"name": None, "description": None},
+        metadata_={"name": "Untitled Pipeline", "description": ""},
         is_valid=True,
         validation_errors=None,
         created_at=datetime.now(UTC),

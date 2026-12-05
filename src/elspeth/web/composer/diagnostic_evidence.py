@@ -10,7 +10,7 @@ import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, cast
+from typing import Final, Literal, cast
 
 from pydantic import JsonValue
 from rfc8785 import CanonicalizationError
@@ -437,7 +437,17 @@ def _canonical_payload(
     return _retained(_project(value, tool_name=tool_name, additional_fields=additional_fields, reasons=reasons, root=True), reasons)
 
 
-def diagnostic_evidence_identity(domain: str, correlation: str) -> str:
+type DiagnosticEvidenceDomain = Literal[
+    "tool-authoring",
+    "tool-failure",
+    "provider-failure",
+    "provider-request",
+    "planner-candidate",
+    "operation-failure",
+]
+
+
+def diagnostic_evidence_identity(domain: DiagnosticEvidenceDomain, correlation: str) -> str:
     """Keep owned evidence domains disjoint from arbitrary provider call IDs."""
     if domain not in {"tool-authoring", "tool-failure", "provider-failure", "provider-request", "planner-candidate", "operation-failure"}:
         raise AuditIntegrityError("Unknown private evidence identity domain")

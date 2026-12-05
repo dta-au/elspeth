@@ -48,6 +48,14 @@ class PipelineDispatchAuditPayload(TypedDict):
     result_hash: str
 
 
+class CanonicalValidationDiagnostic(TypedDict):
+    """Value-free diagnostic projected from a rejected Composer argument."""
+
+    loc: list[str]
+    msg: str
+    type: str
+
+
 class ComposerToolStatus(StrEnum):
     """Outcome of a single composer tool dispatch.
 

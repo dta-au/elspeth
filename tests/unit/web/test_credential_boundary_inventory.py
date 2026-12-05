@@ -615,6 +615,7 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     # Graph-review qualification compares the committed checkpoint's identity,
     # fingerprint and field bounds; neither hydration dispatches or publishes it.
     "src/elspeth/web/sessions/service.py:SessionServiceImpl._graph_review_on_connection.read_state.state_from_record": "committed_checkpoint_comparison",
+    "src/elspeth/web/sessions/service.py:SessionServiceImpl._graph_review_on_connection.read_state.state_from_committed_record": "committed_checkpoint_comparison",
     "src/elspeth/web/sessions/service.py:SessionServiceImpl._validate_terminal_graph_review.state_from_record": "committed_checkpoint_comparison",
     "src/elspeth/web/sessions/graph_recovery.py:read_editable_checkpoint.state_from_record": "recovery_checkpoint_guard",
     "src/elspeth/web/sessions/service.py:SessionServiceImpl.load_graph_recovery_context._sync.state_from_record": "recovery_checkpoint_guard",
@@ -623,12 +624,18 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     "src/elspeth/web/audit_readiness/service.py:ReadinessService.compute_snapshot._state_from_record": "read_only_diagnostics",
     "src/elspeth/web/composer/tutorial_service.py:_require_tutorial_launch_readiness.state_from_record": "validation_guard_downstream",
     "src/elspeth/web/execution/routes.py:create_execution_router.validate_session_pipeline.state_from_record": "validation_guard_downstream",
-    "src/elspeth/web/execution/service.py:ExecutionServiceImpl._execute_locked.state_from_record": "own_state_not_rescanned",
+    "src/elspeth/web/execution/service.py:ExecutionServiceImpl._execute_locked.state_from_committed_record": "own_state_not_rescanned",
     "src/elspeth/web/execution/service.py:ExecutionServiceImpl._run_pipeline.state_from_record": "prompt_file_approval_guard",
     "src/elspeth/web/execution/service.py:ExecutionServiceImpl._approval_inputs_from_frozen.state_from_record": "prompt_file_approval_guard",
     "src/elspeth/web/execution/service.py:ExecutionServiceImpl.compile_approval_binding.state_from_record": "own_state_not_rescanned",
     "src/elspeth/web/execution/service.py:ExecutionServiceImpl.validate.state_from_record": "own_state_not_rescanned",
     "src/elspeth/web/sessions/converters.py:pipeline_dict_from_record.state_from_record": "serialization_helper",
+    # The restore adapter translates failures for committed records; the caller
+    # still owns checkpoint comparison or execution admission.
+    "src/elspeth/web/sessions/converters.py:state_from_committed_record.state_from_record": "committed_restore_adapter",
+    # The copy guard checks an already-saved record's structure and discards the
+    # hydrated graph. It does not admit outside input or publish the graph.
+    "src/elspeth/web/sessions/converters.py:require_copyable_state.state_from_record": "copy_structure_check",
     "src/elspeth/web/sessions/composer_turn.py:_run_composer_turn._state_from_record": "provider_guard_downstream",
     "src/elspeth/web/sessions/service.py:SessionServiceImpl._read_pipeline_settlement_replay.state_from_record": "proposal_internal",
     "src/elspeth/web/sessions/mutation_capabilities.py:_SessionComposerMutations.create_pipeline_composition_proposal.state_from_record": "proposal_internal",
@@ -652,6 +659,9 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     "src/elspeth/web/shareable_reviews/service.py:ShareableReviewService.preview_shareable_files.state_from_record": "read_only_diagnostics",
     "src/elspeth/web/shareable_reviews/service.py:_build_snapshot.state_from_record": "validated_publication",
 }
+_STATE_MATERIALIZATION_NAMES = frozenset(
+    {"_state_from_record", "composition_state_from_runtime_yaml", "state_from_committed_record", "state_from_record"}
+)
 
 
 class _ExactCallSiteVisitor(ast.NodeVisitor):
@@ -690,12 +700,28 @@ def _call_sites(source: str, *, path: str, names: frozenset[str]) -> set[str]:
 
 def test_state_use_and_publication_inventory_discovers_new_materialization_sites() -> None:
     observed: set[str] = set()
-    names = frozenset({"_state_from_record", "composition_state_from_runtime_yaml", "state_from_record"})
     for parsed in iter_gate_sources(ROOT / "src/elspeth/web"):
         relative = parsed.path.relative_to(ROOT).as_posix()
-        observed.update(_call_sites(parsed.source, path=relative, names=names))
+        observed.update(_call_sites(parsed.source, path=relative, names=_STATE_MATERIALIZATION_NAMES))
 
     assert observed == set(_STATE_MATERIALIZATION_DISPOSITIONS)
+
+
+def test_state_materialization_inventory_detects_new_consumer_and_removed_copy_check() -> None:
+    path = "src/elspeth/web/sessions/converters.py"
+    source = (ROOT / path).read_text(encoding="utf-8")
+    expected = {site for site in _STATE_MATERIALIZATION_DISPOSITIONS if site.startswith(f"{path}:")}
+    names = _STATE_MATERIALIZATION_NAMES
+    assert _call_sites(source, path=path, names=names) == expected
+
+    for materialization in ("state_from_record", "state_from_committed_record"):
+        with_new_consumer = source + f"\n\ndef new_consumer(record):\n    return {materialization}(record)\n"
+        assert _call_sites(with_new_consumer, path=path, names=names) == expected | {f"{path}:new_consumer.{materialization}"}
+
+    copy_check = "        state_from_record(record)\n"
+    assert source.count(copy_check) == 1
+    without_copy_check = source.replace(copy_check, "        pass\n")
+    assert _call_sites(without_copy_check, path=path, names=names) == expected - {f"{path}:require_copyable_state.state_from_record"}
 
 
 def test_state_guard_inventory_and_removal_mutation_control() -> None:

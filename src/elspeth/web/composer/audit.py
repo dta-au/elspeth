@@ -48,13 +48,15 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from enum import StrEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, Literal, assert_never
 
 import rfc8785
 from pydantic import BaseModel, ValidationError
 
 from elspeth.contracts.composer_audit import (
+    CanonicalValidationDiagnostic,
     ComposerToolInvocation,
     ComposerToolRecorder,
     ComposerToolStatus,
@@ -216,6 +218,34 @@ def build_canonicalization_sentinel(
     return sentinel
 
 
+class PrivateCandidateStatus(StrEnum):
+    """Closed planner decisions, with the existing private evidence spellings."""
+
+    RECEIVED_NOT_DISPATCHED = "received_not_dispatched"
+    CANDIDATE_EVALUATION_STARTED = "candidate_evaluation_started"
+    ACCEPTED = "accepted"
+    REJECTED = "rejected"
+    ARG_ERROR = "arg_error"
+
+
+@dataclass(frozen=True, slots=True)
+class PrivateCandidateWithoutResult:
+    status: Literal[
+        PrivateCandidateStatus.RECEIVED_NOT_DISPATCHED,
+        PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED,
+        PrivateCandidateStatus.ACCEPTED,
+    ]
+
+
+@dataclass(frozen=True, slots=True)
+class PrivateCandidateWithResult:
+    status: Literal[PrivateCandidateStatus.REJECTED, PrivateCandidateStatus.ARG_ERROR]
+    result_canonical: str
+
+
+type PrivateCandidateDisposition = PrivateCandidateWithoutResult | PrivateCandidateWithResult
+
+
 @dataclass(frozen=True, slots=True)
 class PrivatePlannerCandidate:
     """Immutable received candidate; never a public audit or replay carrier."""
@@ -226,8 +256,22 @@ class PrivatePlannerCandidate:
     arguments_canonical: str
     authority_arguments_canonical: str
     raw_arguments: str
-    status: str = "received_not_dispatched"
-    result_canonical: str | None = None
+    disposition: PrivateCandidateDisposition = PrivateCandidateWithoutResult(PrivateCandidateStatus.RECEIVED_NOT_DISPATCHED)
+
+    @property
+    def status(self) -> str:
+        # Private diagnostic evidence requires an exact str, not a StrEnum.
+        return self.disposition.status.value
+
+    @property
+    def result_canonical(self) -> str | None:
+        match self.disposition:
+            case PrivateCandidateWithoutResult():
+                return None
+            case PrivateCandidateWithResult(result_canonical=result):
+                return result
+            case _ as unreachable:
+                assert_never(unreachable)
 
 
 class ComposerToolFailure(Exception):
@@ -320,11 +364,11 @@ class BufferingRecorder(
                 raise AuditIntegrityError("planner private candidate identity repeats")
             self._private_candidates.append(candidate)
 
-    def settle_private_candidate(self, evidence_id: str, *, status: str, result_canonical: str | None = None) -> None:
+    def settle_private_candidate(self, evidence_id: str, *, disposition: PrivateCandidateDisposition) -> None:
         with self._lock:
             for index, candidate in enumerate(self._private_candidates):
                 if candidate.evidence_id == evidence_id:
-                    self._private_candidates[index] = replace(candidate, status=status, result_canonical=result_canonical)
+                    self._private_candidates[index] = replace(candidate, disposition=disposition)
                     return
             raise AuditIntegrityError("planner private candidate identity is absent")
 
@@ -1418,7 +1462,7 @@ VALIDATION_ERROR_MESSAGES: Final[Mapping[str, str]] = MappingProxyType(
 )
 
 
-def canonicalize_pydantic_cause(exc: BaseException | None) -> list[dict[str, Any]] | None:
+def canonicalize_pydantic_cause(exc: BaseException | None) -> list[CanonicalValidationDiagnostic] | None:
     """Canonicalize a Pydantic ``ValidationError`` chained on ``__cause__``.
 
     F2 disposition (spec §4.2.6): promoted-handler ``ToolArgumentError``
@@ -1497,7 +1541,7 @@ def canonicalize_pydantic_cause(exc: BaseException | None) -> list[dict[str, Any
             return "invalid_value"
         return "invalid"
 
-    canonicalized: list[dict[str, Any]] = []
+    canonicalized: list[CanonicalValidationDiagnostic] = []
     for err in raw_errors[:_MAX_PYDANTIC_CAUSE_ERRORS]:
         code = error_code(err["type"])
         loc = [
@@ -1522,7 +1566,7 @@ def canonicalize_pydantic_cause(exc: BaseException | None) -> list[dict[str, Any
     return canonicalized
 
 
-def canonicalize_schema_violations(violations: tuple[SchemaViolation, ...]) -> list[dict[str, Any]] | None:
+def canonicalize_schema_violations(violations: tuple[SchemaViolation, ...]) -> list[CanonicalValidationDiagnostic] | None:
     """Render S-gate violations in the pydantic canonicaliser's shape (S1 T9).
 
     The violations are already closed (owned ``SchemaViolation``: declared

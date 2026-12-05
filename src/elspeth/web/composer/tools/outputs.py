@@ -22,6 +22,7 @@ from elspeth.web.composer.tools._common import (
     _OUTPUT_OPTIONS_OWNERSHIP_SCHEMA_NOTE,
     _STEP_DESCRIPTION_DESCRIPTION,
     FailureRouteChoiceError,
+    OmittedFailureRoute,
     ToolContext,
     ToolResult,
     _apply_merge_patch,
@@ -37,6 +38,7 @@ from elspeth.web.composer.tools._common import (
     _validate_mutation_arguments,
     _validate_sink_path,
     resolve_failure_route_choice,
+    supplied_failure_route,
     validate_composer_file_sink_collision_policy,
 )
 from elspeth.web.composer.tools.declarations import (
@@ -67,7 +69,8 @@ def _handle_set_output(
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    return _execute_set_output(arguments, state, context)
+    validated = _validate_mutation_arguments(_SetOutputArgumentsModel, arguments, "set_output arguments")
+    return _execute_set_output(validated, state, context)
 
 
 _SET_OUTPUT_DECLARATION = ToolDeclaration(
@@ -137,20 +140,19 @@ _REMOVE_OUTPUT_DECLARATION = ToolDeclaration(
 
 
 def _execute_set_output(
-    args: dict[str, Any],
+    validated: _SetOutputArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
     """Add or replace a pipeline output (sink)."""
-    validated = _validate_mutation_arguments(_SetOutputArgumentsModel, args, "set_output arguments")
     existing = next((output for output in state.outputs if output.name == validated.sink_name), None)
     try:
         on_write_failure = resolve_failure_route_choice(
-            validated.on_write_failure,
-            supplied="on_write_failure" in validated.model_fields_set,
+            supplied_failure_route(validated.on_write_failure)
+            if "on_write_failure" in validated.model_fields_set
+            else OmittedFailureRoute(previous=existing.on_write_failure if existing is not None else None),
             field="on_write_failure",
-            previous=existing.on_write_failure if existing is not None else None,
-        )
+        ).value
     except FailureRouteChoiceError as exc:
         return _saved_graph_rejection_result(
             state, str(exc), error_code="failure_route_required", rejected_component=f"output:{validated.sink_name}"

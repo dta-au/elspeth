@@ -139,7 +139,7 @@ def _reconstruct_checkpoint_shapes(state: CompositionState) -> CompositionState:
     reconstructed = CompositionState(
         version=state.version,
         metadata=_METADATA_SHAPE.validate_python(payload["metadata"]),
-        sources={name: _SOURCE_SHAPE.validate_python(source) for name, source in payload["sources"].items()},
+        sources={name: _SOURCE_SHAPE.validate_python(payload["sources"][name]) for name in state.sources},
         nodes=tuple(_NODE_SHAPE.validate_python(absent_node_fields | node) for node in payload["nodes"]),
         edges=tuple(_EDGE_SHAPE.validate_python(edge) for edge in payload["edges"]),
         outputs=tuple(_OUTPUT_SHAPE.validate_python(output) for output in payload["outputs"]),

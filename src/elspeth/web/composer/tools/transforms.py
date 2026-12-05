@@ -55,7 +55,10 @@ from elspeth.web.composer.tools._common import (
     _LLM_OPTIONS_OWNERSHIP_SCHEMA_NOTE,
     _STEP_DESCRIPTION_DESCRIPTION,
     EmptyToolArgumentsModel,
+    ExplicitNullFailureRoute,
     FailureRouteChoiceError,
+    FailureRouteIntent,
+    OmittedFailureRoute,
     ToolContext,
     ToolResult,
     _apply_merge_patch,
@@ -86,6 +89,7 @@ from elspeth.web.composer.tools._common import (
     _validate_transform_provider_config_policy,
     resolve_failure_route_choice,
     review_reconciliation_failure_message,
+    supplied_failure_route,
 )
 from elspeth.web.composer.tools._naming_disclosure import _disclose_node_name_constraints
 from elspeth.web.composer.tools.blobs import (
@@ -804,11 +808,11 @@ def _execute_upsert_node(
     if node_type in ("transform", "aggregation"):
         try:
             on_error = resolve_failure_route_choice(
-                on_error,
-                supplied="on_error" in validated.model_fields_set,
+                supplied_failure_route(on_error)
+                if "on_error" in validated.model_fields_set
+                else OmittedFailureRoute(previous=prior_node.on_error if prior_node is not None else None),
                 field="on_error",
-                previous=prior_node.on_error if prior_node is not None else None,
-            )
+            ).value
         except FailureRouteChoiceError as exc:
             return _saved_graph_rejection_result(state, str(exc), error_code="failure_route_required", rejected_component=node_ref)
     elif node_type == "gate" and "on_error" not in validated.model_fields_set and prior_node is not None:
@@ -1247,7 +1251,10 @@ def _execute_routing_only_upsert(validated: _UpsertNodeArgumentsModel, state: Co
             error_code="routing_only_edit_invalid",
             rejected_component=node_ref,
         )
-    if "on_error" in supplied and validated.on_error is None:
+    failure_route = (
+        supplied_failure_route(validated.on_error) if "on_error" in supplied else OmittedFailureRoute(previous=existing.on_error)
+    )
+    if type(failure_route) is ExplicitNullFailureRoute:
         return _saved_graph_rejection_result(
             state,
             f"on_error: null is not a route. Give 'discard' or a sink name, or leave on_error out to keep '{existing.on_error}'.",
@@ -1256,12 +1263,7 @@ def _execute_routing_only_upsert(validated: _UpsertNodeArgumentsModel, state: Co
         )
     on_success = validated.on_success if "on_success" in supplied else existing.on_success
     try:
-        on_error = resolve_failure_route_choice(
-            validated.on_error,
-            supplied="on_error" in supplied,
-            field="on_error",
-            previous=existing.on_error,
-        )
+        on_error = resolve_failure_route_choice(failure_route, field="on_error").value
     except FailureRouteChoiceError as exc:
         return _saved_graph_rejection_result(state, str(exc), error_code="failure_route_required", rejected_component=node_ref)
     candidate = replace(existing, input=validated.input, on_success=on_success, on_error=on_error)
@@ -1643,7 +1645,11 @@ def _execute_splice_transform(
             plugin=node_args.plugin,
             input_name=existing.input,
             on_success=existing.on_success,
-            on_error=node_args.on_error if "on_error" in node_args.model_fields_set else existing.on_error,
+            failure_route=(
+                supplied_failure_route(node_args.on_error)
+                if "on_error" in node_args.model_fields_set
+                else OmittedFailureRoute(previous=existing.on_error)
+            ),
             options=node_args.options,
             existing_options=existing.options,
             description=node_args.description,
@@ -1747,7 +1753,7 @@ def _execute_splice_transform(
         plugin=node_args.plugin,
         input_name=predecessor_output,
         on_success=connection_name,
-        on_error=node_args.on_error,
+        failure_route=supplied_failure_route(node_args.on_error) if "on_error" in node_args.model_fields_set else OmittedFailureRoute(),
         options=node_args.options,
         description=node_args.description,
     )
@@ -2949,7 +2955,7 @@ def _prepare_transform_candidate(
     plugin: str | None,
     input_name: str,
     on_success: str | None,
-    on_error: str | None,
+    failure_route: FailureRouteIntent,
     options: Mapping[str, Any],
     existing_options: Mapping[str, Any] | None = None,
     trigger: Mapping[str, Any] | None = None,
@@ -2960,7 +2966,7 @@ def _prepare_transform_candidate(
     """Validate and prepare one transform candidate without mutating state."""
     node_ref = f"node:{node_id}"
     try:
-        on_error = resolve_failure_route_choice(on_error, supplied=True, field="on_error")
+        on_error = resolve_failure_route_choice(failure_route, field="on_error").value
     except FailureRouteChoiceError as exc:
         return _saved_graph_rejection_result(state, str(exc), error_code="failure_route_required", rejected_component=node_ref)
     if plugin is None:

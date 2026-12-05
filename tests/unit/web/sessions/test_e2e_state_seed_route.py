@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import structlog
 from fastapi import FastAPI
+from sqlalchemy import func, select
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.composer_interpretation import InterpretationKind, InterpretationSurfaceOrigin
@@ -19,7 +20,9 @@ from elspeth.web.execution.schemas import ValidationReadiness, ValidationResult
 from elspeth.web.middleware.rate_limit import ComposerRateLimiter
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
+from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.engine import create_session_engine
+from elspeth.web.sessions.models import composition_states_table, interpretation_events_table, sessions_table
 from elspeth.web.sessions.routes import create_session_router
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
@@ -151,6 +154,7 @@ async def test_e2e_state_seed_route_persists_canonical_state(tmp_path: Path) -> 
     client = TestClient(app)
     session = await service.create_session("alice", "Seed", "local")
     seeded = _valid_state(tmp_path, session_id=str(session.id))
+    current_payload = seeded.to_dict()
 
     async def _pass_preflight(*_args, **_kwargs):
         return ValidationResult(is_valid=True, checks=[], errors=[], readiness=_ready_readiness())
@@ -158,13 +162,15 @@ async def test_e2e_state_seed_route_persists_canonical_state(tmp_path: Path) -> 
     with patch("elspeth.web.sessions.routes._helpers._runtime_preflight_for_state", side_effect=_pass_preflight):
         response = client.post(
             f"/api/sessions/{session.id}/state/e2e-seed",
-            json={"state": seeded.to_dict()},
+            json={"state": current_payload},
         )
 
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["version"] == 1
     assert body["metadata"]["name"] == "Seeded E2E"
+    assert "source" not in body
+    assert set(body["sources"]) == {"source"}
     assert body["sources"]["source"]["plugin"] == "csv"
     assert body["outputs"][0]["name"] == "out"
     assert body["is_valid"] is True
@@ -172,8 +178,35 @@ async def test_e2e_state_seed_route_persists_canonical_state(tmp_path: Path) -> 
     record = await service.get_current_state(session.id)
     assert record is not None
     assert record.version == 1
-    assert record.metadata_ == {"name": "Seeded E2E", "description": "seeded by test route"}
-    assert record.sources["source"]["plugin"] == "csv"
+    assert state_from_record(record).to_dict() == {**current_payload, "version": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_current_sources", [False, True], ids=["singular-only", "mixed-singular-and-plural"])
+async def test_e2e_state_seed_route_refuses_retired_source_root_without_publication(tmp_path: Path, include_current_sources: bool) -> None:
+    app, service = _make_app(tmp_path, e2e_state_seed_enabled=True)
+    client = TestClient(app)
+    session = await service.create_session("alice", "Seed", "local")
+    current_payload = _valid_state(tmp_path, session_id=str(session.id)).to_dict()
+    payload = {**current_payload, "source": current_payload["sources"]["source"]}
+    if not include_current_sources:
+        del payload["sources"]
+
+    with patch(
+        "elspeth.web.sessions.routes._helpers._runtime_preflight_for_state",
+        return_value=ValidationResult(is_valid=True, checks=[], errors=[], readiness=_ready_readiness()),
+    ) as preflight:
+        response = client.post(f"/api/sessions/{session.id}/state/e2e-seed", json={"state": payload})
+
+    assert response.status_code == 400, response.text
+    assert response.json() == {"detail": "Invalid composition state JSON"}
+    preflight.assert_not_called()
+    assert await service.get_current_state(session.id) is None
+    assert await service.list_interpretation_events(session.id, status="all") == []
+    with app.state.session_engine.connect() as conn:
+        assert conn.execute(select(func.count()).select_from(sessions_table)).scalar_one() == 1
+        assert conn.execute(select(func.count()).select_from(composition_states_table)).scalar_one() == 0
+        assert conn.execute(select(func.count()).select_from(interpretation_events_table)).scalar_one() == 0
 
 
 @pytest.mark.asyncio
@@ -256,14 +289,31 @@ async def test_e2e_state_seed_route_surfaces_pending_review_cards(tmp_path: Path
 
 
 @pytest.mark.asyncio
-async def test_e2e_state_seed_route_rejects_invalid_state_json(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("state", "missing_key"),
+    [
+        pytest.param({"version": 1}, "sources", id="missing-sections"),
+        pytest.param(
+            {"version": 1, "sources": {}, "nodes": [], "edges": [], "outputs": [], "metadata": {"name": "Missing description"}},
+            "description",
+            id="missing-metadata-field",
+        ),
+    ],
+)
+async def test_e2e_state_seed_route_rejects_invalid_state_json(tmp_path: Path, state: dict[str, object], missing_key: str) -> None:
+    # Both failures look the same over HTTP. Check that the fixture reaches
+    # its intended missing key rather than an earlier malformed section.
+    with pytest.raises(KeyError) as missing:
+        CompositionState.from_dict(state)
+    assert missing.value.args == (missing_key,)
+
     app, service = _make_app(tmp_path, e2e_state_seed_enabled=True)
     client = TestClient(app)
     session = await service.create_session("alice", "Seed", "local")
 
     response = client.post(
         f"/api/sessions/{session.id}/state/e2e-seed",
-        json={"state": {"version": 1}},
+        json={"state": state},
     )
 
     assert response.status_code == 400

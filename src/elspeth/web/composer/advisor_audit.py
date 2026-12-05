@@ -314,7 +314,7 @@ AdvisorTerminalBlockReason = Literal[
     "flagged_no_repair",
     "flagged_unrepairable",
 ]
-_TERMINAL_BLOCK_REASONS: Final[frozenset[str]] = frozenset(
+_TERMINAL_BLOCK_REASONS: Final[frozenset[AdvisorTerminalBlockReason]] = frozenset(
     {
         "unavailable",
         "request_rejected",

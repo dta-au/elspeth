@@ -11,7 +11,15 @@ from pydantic import BaseModel, JsonValue
 
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.state import (
+    CompositionRestoreError,
+    CompositionState,
+    EdgeSpec,
+    NodeSpec,
+    OutputSpec,
+    PipelineMetadata,
+    SourceSpec,
+)
 from tests.unit.web.composer.test_tools import _mock_catalog, execute_tool
 
 
@@ -46,7 +54,7 @@ def state_cases():
         nodes=(node, aggregation),
         edges=(EdgeSpec("e1", "source", "t1", "on_success", None),),
         outputs=(output,),
-        metadata=PipelineMetadata(name="Example é", description=None),
+        metadata=PipelineMetadata(name="Example é", description="Pipeline purpose"),
         version=7,
     )
     empty = CompositionState(sources={}, nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1)
@@ -110,7 +118,7 @@ LEGACY_WIRES = {
     '"out", "plugin": "json", "options": {"path": "result.json", "schema": {"mode": "observed"}}, '
     '"on_write_failure": "discard", "description": null}], "edges": [{"id": "e1", "from_node": '
     '"source", "to_node": "t1", "edge_type": "on_success", "label": null}], "metadata": {"name": '
-    '"Example \\u00e9", "description": null}, "inspection": {"requested_component": null, '
+    '"Example \\u00e9", "description": "Pipeline purpose"}, "inspection": {"requested_component": null, '
     '"resolved_component": "full", "accepted_full_state_aliases": ["", "full", "all", "pipeline"]}}',
     "full_alias": '{"sources": {"source": {"plugin": "csv", "on_success": "rows", "options": {"path": '
     '"input.csv", "schema": {"mode": "observed"}, "custom": [null, true, 1, 1.5, "\\u00e9"]}, '
@@ -129,7 +137,7 @@ LEGACY_WIRES = {
     '"plugin": "json", "options": {"path": "result.json", "schema": {"mode": "observed"}}, '
     '"on_write_failure": "discard", "description": null}], "edges": [{"id": "e1", "from_node": '
     '"source", "to_node": "t1", "edge_type": "on_success", "label": null}], "metadata": {"name": '
-    '"Example \\u00e9", "description": null}, "inspection": {"requested_component": " ALL ", '
+    '"Example \\u00e9", "description": "Pipeline purpose"}, "inspection": {"requested_component": " ALL ", '
     '"resolved_component": "full", "accepted_full_state_aliases": ["", "full", "all", '
     '"pipeline"]}}',
     "sources": '{"sources": {"source": {"plugin": "csv", "on_success": "rows", "options": {"path": "input.csv", '
@@ -162,7 +170,7 @@ LEGACY_WIRES = {
     '"from_node": "source", "to_node": "t1", "edge_type": "on_success", "label": null}], '
     '"outputs": [{"sink_name": "out", "plugin": "json", "options": {"path": "result.json", '
     '"schema": {"mode": "observed"}}, "on_write_failure": "discard", "description": null}], '
-    '"metadata": {"name": "Example \\u00e9", "description": null}, "source": {"plugin": "csv", '
+    '"metadata": {"name": "Example \\u00e9", "description": "Pipeline purpose"}, "source": {"plugin": "csv", '
     '"on_success": "rows", "options": {"path": "input.csv", "schema": {"mode": "observed"}, '
     '"custom": [null, true, 1, 1.5, "\\u00e9"]}, "on_validation_failure": "discard", '
     '"description": "Read source"}}',
@@ -186,7 +194,7 @@ LEGACY_WIRES = {
     '{"path": "result.json", "schema": {"mode": "observed"}}, "on_write_failure": "discard", '
     '"description": null}], "edges": [{"id": "e1", "from_node": "source", "to_node": "t1", '
     '"edge_type": "on_success", "label": null}], "metadata": {"name": "Example \\u00e9", '
-    '"description": null}, "inspection": {"requested_component": null, "resolved_component": '
+    '"description": "Pipeline purpose"}, "inspection": {"requested_component": null, "resolved_component": '
     '"full", "accepted_full_state_aliases": ["", "full", "all", "pipeline"]}}',
     "named_authoring": '{"nodes": [{"id": "t1", "node_type": "transform", "plugin": "passthrough", "input": '
     '"rows", "on_success": "out", "on_error": "discard", "options": {"schema": {"mode": '
@@ -203,7 +211,7 @@ LEGACY_WIRES = {
     '"source", "to_node": "t1", "edge_type": "on_success", "label": null}], "outputs": '
     '[{"sink_name": "out", "plugin": "json", "options": {"path": "result.json", "schema": '
     '{"mode": "observed"}}, "on_write_failure": "discard", "description": null}], '
-    '"metadata": {"name": "Example \\u00e9", "description": null}, "sources": {"first": '
+    '"metadata": {"name": "Example \\u00e9", "description": "Pipeline purpose"}, "sources": {"first": '
     '{"plugin": "csv", "on_success": "rows", "options": {"path": "input.csv", "schema": '
     '{"mode": "observed"}, "custom": [null, true, 1, 1.5, "\\u00e9"]}, '
     '"on_validation_failure": "discard", "description": "Read source"}, "second": {"plugin": '
@@ -228,7 +236,7 @@ LEGACY_WIRES = {
     '{"path": "result.json", "schema": {"mode": "observed"}}, "on_write_failure": "discard", '
     '"description": null}], "edges": [{"id": "e1", "from_node": "source", "to_node": "t1", '
     '"edge_type": "on_success", "label": null}], "metadata": {"name": "Example \\u00e9", '
-    '"description": null}, "inspection": {"requested_component": null, "resolved_component": '
+    '"description": "Pipeline purpose"}, "inspection": {"requested_component": null, "resolved_component": '
     '"full", "accepted_full_state_aliases": ["", "full", "all", "pipeline"]}}',
     "blob_authoring": '{"nodes": [{"id": "t1", "node_type": "transform", "plugin": "passthrough", "input": '
     '"rows", "on_success": "out", "on_error": "discard", "options": {"schema": {"mode": '
@@ -245,7 +253,7 @@ LEGACY_WIRES = {
     '"source", "to_node": "t1", "edge_type": "on_success", "label": null}], "outputs": '
     '[{"sink_name": "out", "plugin": "json", "options": {"path": "result.json", "schema": '
     '{"mode": "observed"}}, "on_write_failure": "discard", "description": null}], "metadata": '
-    '{"name": "Example \\u00e9", "description": null}, "source": {"plugin": "csv", '
+    '{"name": "Example \\u00e9", "description": "Pipeline purpose"}, "source": {"plugin": "csv", '
     '"on_success": "rows", "blob_id": "blob-123", "options": {"schema": {"mode": '
     '"observed"}}, "on_validation_failure": "discard", "description": "Read source"}}',
     "node_alias_collision": '{"node": {"id": "full", "node_type": "transform", "plugin": "passthrough", '
@@ -296,6 +304,68 @@ def test_actual_state_producer_preserves_legacy_wire(name):
     admitted = _contract().admit(result.data)
     assert json.dumps(admitted.to_wire()) == LEGACY_WIRES[name]
     assert json.dumps(admitted.readmit(_contract()).to_wire()) == LEGACY_WIRES[name]
+
+
+def test_diagnostic_node_distinguishes_absent_optional_fields_from_falsey_scalars() -> None:
+    from elspeth.web.composer.tools._common import _serialize_node
+
+    state, _ = state_cases()["full"]
+    bare = state.nodes[0]
+    bare_saved = state.to_dict()["nodes"][0]
+    bare_wire = _serialize_node(bare)
+    for key in ("condition", "expected_output_count", "description"):
+        assert key not in bare_saved and key in bare_wire and bare_wire[key] is None
+
+    node = replace(bare, condition="", routes={}, fork_to=(), branches=(), trigger={}, expected_output_count=0, description="")
+    saved = replace(state, nodes=(node,)).to_dict()["nodes"][0]
+    emitted = _serialize_node(node)
+    assert [saved[key] for key in ("routes", "fork_to", "branches", "trigger")] == [{}, [], [], {}]
+    assert all(emitted[key] is None for key in ("routes", "fork_to", "branches", "trigger"))
+    assert emitted["condition"] == "" and emitted["expected_output_count"] == 0
+    assert saved["description"] == emitted["description"] == ""
+    assert list(emitted) == list(bare_wire)
+    contract = _contract()
+    for payload in (bare_wire, emitted):
+        wire = {"node": payload}
+        admitted = contract.admit(wire)
+        assert json.dumps(admitted.to_wire()) == json.dumps(wire)
+        assert json.dumps(admitted.readmit(contract).to_wire()) == json.dumps(wire)
+
+
+def test_diagnostic_builder_uses_the_same_scalar_proof_as_the_current_writer() -> None:
+    from elspeth.web.composer.tools._common import _serialize_full_pipeline_state
+
+    state, _ = state_cases()["full"]
+    cases = (
+        (replace(state, sources={"source": replace(state.sources["source"], plugin=42)}), r"source\.plugin must be text"),
+        (replace(state, nodes=(replace(state.nodes[0], plugin=42),)), r"node\.plugin must be text"),
+        (replace(state, edges=(replace(state.edges[0], label=42),)), r"edge\.label must be text"),
+        (replace(state, outputs=(replace(state.outputs[0], plugin=42),)), r"output\.plugin must be text"),
+    )
+    for invalid, message in cases:
+        with pytest.raises(CompositionRestoreError, match=message):
+            invalid.to_dict()
+        with pytest.raises(CompositionRestoreError, match=message):
+            _serialize_full_pipeline_state(invalid, requested_component=None)
+
+
+def test_full_and_authoring_projections_use_the_writer_metadata_contract() -> None:
+    from elspeth.web.composer.tools._common import _serialize_full_pipeline_state, _serialize_set_pipeline_arguments
+
+    state, _ = state_cases()["full"]
+    expected = state.to_dict()["metadata"]
+    assert _serialize_full_pipeline_state(state, requested_component=None)["metadata"] == expected
+    authoring, error = _serialize_set_pipeline_arguments(state)
+    assert error is None and authoring is not None and authoring["metadata"] == expected
+
+    # PipelineMetadata already refuses this in construction and restore. Force
+    # the corruption to exercise the proof used by direct projection callers.
+    object.__setattr__(state.metadata, "description", None)
+    with pytest.raises(CompositionRestoreError, match=r"metadata\.description must be text"):
+        state.to_dict()
+    with pytest.raises(CompositionRestoreError, match=r"metadata\.description must be text"):
+        _serialize_full_pipeline_state(state, requested_component=None)
+    assert _serialize_set_pipeline_arguments(state) == (None, "resolved authoring review state is not safely reconstructible")
 
 
 @pytest.mark.parametrize(
@@ -447,6 +517,31 @@ def test_readmit_rejects_mutable_config_leaf_inside_nominal_source():
         admitted.readmit(_contract())
 
 
+@pytest.mark.parametrize("case", ["full", "authoring"])
+@pytest.mark.parametrize("field", ["name", "description"])
+def test_selected_state_metadata_rejects_null_on_initial_admission(case: str, field: str) -> None:
+    contract = _contract()
+    raw = json.loads(LEGACY_WIRES[case])
+    assert json.dumps(contract.admit(raw).to_wire()) == LEGACY_WIRES[case]
+    raw["metadata"][field] = None
+    with pytest.raises(FrameworkBugError, match="get_pipeline_state"):
+        contract.admit(raw)
+
+
+@pytest.mark.parametrize("case", ["full", "authoring"])
+@pytest.mark.parametrize("field", ["name", "description"])
+def test_selected_state_metadata_rejects_null_on_cache_readmission(case: str, field: str) -> None:
+    from elspeth.web.composer.tools.state_responses import AuthoringStateResponse, FullStateResponse
+
+    contract = _contract()
+    admitted = contract.admit(json.loads(LEGACY_WIRES[case]))
+    assert isinstance(admitted.value, FullStateResponse | AuthoringStateResponse)
+    assert json.dumps(admitted.readmit(contract).to_wire()) == LEGACY_WIRES[case]
+    object.__setattr__(admitted.value.metadata, field, None)
+    with pytest.raises(FrameworkBugError, match="get_pipeline_state"):
+        admitted.readmit(contract)
+
+
 def test_readmit_rejects_foreign_contract_identity():
     from elspeth.web.composer.tools.state_responses import PipelineStateResponseContract
 
@@ -488,6 +583,51 @@ def test_real_coalesce_branch_variants_remain_precise(branches):
     result = execute_tool("get_pipeline_state", {"component": node.id}, state, _mock_catalog())
     assert result.success
     assert _contract().admit(result.data).to_wire() == deep_thaw(result.data)
+
+
+@pytest.mark.parametrize("timeout", [pytest.param(2, id="int"), pytest.param(2.0, id="whole-float"), 2.5])
+@pytest.mark.parametrize("trigger", [False, True], ids=["barrier", "trigger"])
+def test_timeout_number_retains_stored_diagnostic_and_cached_bytes(timeout: int | float, trigger: bool) -> None:
+    from elspeth.web.composer.discovery_response import admit_discovery_result
+    from elspeth.web.composer.pipeline_proposal import composition_content_hash
+    from elspeth.web.composer.tools.state_responses import AdmittedPipelineStateResponse, NodeStateResponse
+
+    state, _ = state_cases()["full"]
+    if trigger:
+        node = replace(state.nodes[1], trigger={"count": 2, "timeout_seconds": timeout})
+    else:
+        node = replace(
+            state.nodes[0],
+            node_type="coalesce",
+            plugin=None,
+            options={},
+            branches=("left", "right"),
+            timeout_seconds=timeout,
+        )
+    authored = replace(state, nodes=(node,))
+    written = authored.to_dict()
+    saved_node = written["nodes"][0]
+    stored_number = (saved_node["trigger"] if trigger else saved_node)["timeout_seconds"]
+    assert type(stored_number) is type(timeout) and stored_number == timeout
+    restored = CompositionState.from_dict(json.loads(json.dumps(written)))
+    assert json.dumps(restored.to_dict()) == json.dumps(written)
+    assert composition_content_hash(restored) == composition_content_hash(authored)
+
+    result = execute_tool("get_pipeline_state", {"component": node.id}, restored, _mock_catalog())
+    assert result.success
+    raw = deep_thaw(result.data)
+    raw_node = raw["node"]
+    wire_number = (raw_node["trigger"] if trigger else raw_node)["timeout_seconds"]
+    assert type(wire_number) is type(timeout) and wire_number == timeout
+    admitted = admit_discovery_result("get_pipeline_state", result)
+    response = admitted.response
+    assert type(response) is AdmittedPipelineStateResponse
+    for projected in (response, response.readmit(_contract())):
+        assert json.dumps(projected.to_wire()) == json.dumps(raw)
+        assert isinstance(projected.value, NodeStateResponse)
+        owned = projected.value.node
+        owned_number = owned.trigger["timeout_seconds"] if trigger else owned.timeout_seconds
+        assert type(owned_number) is type(timeout) and owned_number == timeout
 
 
 def test_real_gate_routes_and_forks_remain_precise():

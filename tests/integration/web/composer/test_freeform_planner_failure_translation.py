@@ -2005,7 +2005,6 @@ def test_freeform_auto_commit_surfaces_interpretation_reviews(
                     outputs=[
                         {
                             "name": "rows",
-                            "sink_name": "rows",
                             "plugin": "json",
                             "on_write_failure": "discard",
                             "options": {

@@ -105,11 +105,13 @@ def _three_plugin_state() -> CompositionState:
     """State referencing source=csv, transform=web_scrape, sink=json."""
     return CompositionState.from_dict(
         {
-            "source": {
-                "plugin": "csv",
-                "on_success": "rows",
-                "options": {"path": "/data/blobs/in.csv", "schema": {"mode": "observed"}},
-                "on_validation_failure": "discard",
+            "sources": {
+                "source": {
+                    "plugin": "csv",
+                    "on_success": "rows",
+                    "options": {"path": "/data/blobs/in.csv", "schema": {"mode": "observed"}},
+                    "on_validation_failure": "discard",
+                }
             },
             "nodes": [
                 {
@@ -229,11 +231,13 @@ class TestSchemasGapTelemetry:
         schema and therefore must NOT appear in schemas_referenced_by_state."""
         state = CompositionState.from_dict(
             {
-                "source": {
-                    "plugin": "csv",
-                    "on_success": "rows",
-                    "options": {"path": "/data/blobs/in.csv", "schema": {"mode": "observed"}},
-                    "on_validation_failure": "discard",
+                "sources": {
+                    "source": {
+                        "plugin": "csv",
+                        "on_success": "rows",
+                        "options": {"path": "/data/blobs/in.csv", "schema": {"mode": "observed"}},
+                        "on_validation_failure": "discard",
+                    }
                 },
                 "nodes": [
                     {

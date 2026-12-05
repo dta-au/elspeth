@@ -13,6 +13,7 @@ from copy import deepcopy
 from dataclasses import FrozenInstanceError, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 from unittest.mock import MagicMock, patch
 from uuid import UUID, uuid4
@@ -23,7 +24,7 @@ from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.freeze import deep_freeze, deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl, content_hash
@@ -121,6 +122,95 @@ def test_build_set_pipeline_candidate_constructs_without_publishing(tmp_path: Pa
     assert candidate.prepared_inline_blob is None
     assert candidate.result.updated_state is not state
     assert state == _empty_state()
+
+
+def _output_presence_args(tmp_path: Path, container: str, options: str) -> Any:
+    args = _linear_args(tmp_path)
+    if options == "omitted":
+        del args["outputs"][0]["options"]
+    elif options == "empty":
+        args["outputs"][0]["options"] = {}
+    if container == "tuple":
+        args["outputs"] = tuple(args["outputs"])
+    elif container == "deep-freeze":
+        args = deep_freeze(args)
+        assert type(args["outputs"]) is tuple
+        assert type(args["outputs"][0]) is MappingProxyType
+    return args
+
+
+@pytest.mark.parametrize("container", ["list", "tuple", "deep-freeze"])
+@pytest.mark.parametrize("options", ["omitted", "empty", "populated"])
+def test_output_option_presence_comes_from_admission(tmp_path: Path, container: str, options: str) -> None:
+    args = _output_presence_args(tmp_path, container, options)
+    state = _empty_state()
+
+    candidate = build_set_pipeline_candidate(args, state, _trained_context(data_dir=tmp_path))
+
+    if options == "populated":
+        assert candidate.acceptable, candidate.result.validation.errors
+        assert candidate.result.updated_state.version == state.version + 1
+        return
+    assert not candidate.acceptable
+    assert candidate.result.updated_state is state
+    assert candidate.prepared_inline_blob is None
+    assert candidate.prepared_prompt_blobs == ()
+    error = candidate.result.validation.errors[0]
+    assert (error.error_code, error.rejected_component, error.plugin_identity) == (
+        "plugin_options_invalid",
+        "output:main",
+        ("sink", "json"),
+    )
+    common = (
+        "Invalid options for sink 'json': schema: Field required. Use 'schema: {mode: observed}' to infer types from data, "
+        "or provide explicit field definitions with mode (fixed/flexible).\npath: Field required"
+    )
+    repair = (
+        "Missing options. For json file sinks, include an options object with path, schema, mode, collision_policy. "
+        'Use this runnable output object and adjust the path/schema if needed: {"sink_name": "main", "plugin": "json", '
+        '"options": {"path": "outputs/main.json", "schema": {"mode": "observed"}, "mode": "write", '
+        '"collision_policy": "auto_increment"}, "on_write_failure": "discard"}. Empty options were rejected: '
+    )
+    assert error.message == f"Output 'main': {repair if options == 'omitted' else ''}{common}"
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ("omitted", ["prevalidation", "collision"]),
+        ("empty", ["credential", "path", "prevalidation"]),
+        ("populated", ["credential", "path", "prevalidation", "collision"]),
+    ],
+)
+def test_frozen_output_keeps_gate_order_for_its_admitted_presence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: str, expected: list[str]
+) -> None:
+    events: list[str] = []
+
+    def observe(label: str, original: Any) -> Any:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            if label != "credential" or kwargs.get("component_type") == "output":
+                events.append(label)
+            return original(*args, **kwargs)
+
+        return call
+
+    monkeypatch.setattr(sessions_tools, "_prevalidate_sink", observe("prevalidation", sessions_tools._prevalidate_sink))
+    monkeypatch.setattr(
+        sessions_tools,
+        "validate_composer_file_sink_collision_policy",
+        observe("collision", sessions_tools.validate_composer_file_sink_collision_policy),
+    )
+    monkeypatch.setattr(
+        sessions_tools,
+        "_candidate_credential_wiring_contract_failure",
+        observe("credential", sessions_tools._candidate_credential_wiring_contract_failure),
+    )
+    monkeypatch.setattr(sessions_tools, "_validate_sink_path", observe("path", sessions_tools._validate_sink_path))
+    args = _output_presence_args(tmp_path, "deep-freeze", options)
+    candidate = build_set_pipeline_candidate(args, _empty_state(), _trained_context(data_dir=tmp_path))
+    assert candidate.acceptable is (options == "populated")
+    assert events == expected
 
 
 def test_omitted_on_error_refuses_transform_and_aggregation_but_preserves_gate_fail_fast(
@@ -3445,15 +3535,22 @@ def _assert_required_choice_subjects(builder: ast.FunctionDef) -> None:
     observed: set[str] = set()
     for call in calls:
         assert len(call.args) == 1
-        value = ast.dump(call.args[0])
+        intent = call.args[0]
+        assert isinstance(intent, ast.IfExp) and isinstance(intent.body, ast.Call) and len(intent.body.args) == 1
+        provided = intent.body.args[0]
+        assert isinstance(provided, ast.Attribute)
+        value = ast.dump(provided)
         assert value in owners and value not in observed
         observed.add(value)
         field, subject, target, iterable = owners[value]
         keywords = {kw.arg: kw.value for kw in call.keywords}
+        assert len(call.keywords) == 2 and keywords.keys() == {"field", "component"}
         assert ast.dump(keywords["field"]) == expression(repr(field))
         assert ast.dump(keywords["component"]) == expression(subject)
-        base = call.args[0].value
-        assert ast.dump(keywords["supplied"]) == expression(f"{field!r} in {ast.unparse(base)}.model_fields_set")
+        assert ast.dump(intent) == expression(
+            f"supplied_failure_route({ast.unparse(provided)}) "
+            f"if {field!r} in {ast.unparse(provided.value)}.model_fields_set else OmittedFailureRoute()"
+        )
         if target is not None:
             assert iterable is not None
             ancestor = parents[call]
@@ -3469,7 +3566,10 @@ def _assert_required_choice_subjects(builder: ast.FunctionDef) -> None:
             )
 
 
-@pytest.mark.parametrize("mutation", ["missing", "none", "wrong", "stale", "captured", "optional_parameter"])
+@pytest.mark.parametrize(
+    "mutation",
+    ["missing", "none", "wrong", "stale", "captured", "optional_parameter", "wrong_presence", "wrong_value", "borrowed_previous"],
+)
 def test_required_choice_subject_proof_rejects_misattribution(mutation: str) -> None:
     tree = ast.parse(Path(sessions_tools.__file__).read_text(encoding="utf-8"))
     builder = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "build_set_pipeline_candidate")
@@ -3496,9 +3596,19 @@ def test_required_choice_subject_proof_rejects_misattribution(mutation: str) -> 
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_failure_result"
         )
         next(kw for kw in rejection.keywords if kw.arg == "rejected_component").value = ast.Name(id="outer_component", ctx=ast.Load())
-    else:
+    elif mutation == "optional_parameter":
         index = next(i for i, arg in enumerate(helper.args.kwonlyargs) if arg.arg == "component")
         helper.args.kw_defaults[index] = ast.Constant(value=None)
+    else:
+        intent = call.args[0]
+        assert isinstance(intent, ast.IfExp) and isinstance(intent.body, ast.Call)
+        if mutation == "wrong_presence":
+            intent.test = ast.parse("'on_validation_failure' in source_model.model_fields_set", mode="eval").body
+        elif mutation == "wrong_value":
+            intent.body.args[0] = ast.parse("source_model.on_validation_failure", mode="eval").body
+        else:
+            assert mutation == "borrowed_previous"
+            intent.orelse = ast.parse("OmittedFailureRoute(previous=saved_source.on_validation_failure)", mode="eval").body
     with pytest.raises((AssertionError, KeyError)):
         _assert_required_choice_subjects(builder)
 

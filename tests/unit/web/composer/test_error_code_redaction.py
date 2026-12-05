@@ -46,9 +46,9 @@ _REDACTED_TEXT = "<redacted-response-text>"
 # Producer census
 # ---------------------------------------------------------------------------
 
-# ``ValidationEntry`` (aliased ``_err`` in state.py) takes ``error_code`` as its
-# fourth positional argument.
-_POSITIONAL_CODE_CALLS = frozenset({"ValidationEntry", "_err"})
+# Zero-based positions of the scalar ``error_code`` argument. The explanation
+# helper emits the same dictionary key its callers previously emitted directly.
+_POSITIONAL_CODE_ARGUMENTS = {"ValidationEntry": 3, "_err": 3, "_explanation_with_code_payload": 1}
 # The session-store rejection record copies an outcome's class or its first
 # entry's code; it is not a response producer.
 _NOT_A_PRODUCER = frozenset({"RejectionRecord"})
@@ -124,6 +124,11 @@ _REVIEWED_FORWARDERS: frozenset[tuple[str, str, str]] = frozenset(
         ("composer/pipeline_commit.py", "prepare_pipeline_proposal_commit", "exc.category.value"),
         ("composer/provider_discovery_response.py", "to_wire", "code"),
         ("composer/provider_discovery_response.py", "to_wire", "self.error_code"),
+        # The payload builder writes the same scalar it receives. Census both
+        # its return and the handler arguments so moving the dictionary does
+        # not detach the written code from the reviewed catalogue sources.
+        ("composer/tools/generation.py", "_explanation_with_code_payload", "error_code"),
+        # Fuzzy resolution iterates the keys of the closed guidance catalogue.
         ("composer/tools/generation.py", "_execute_explain_validation_error", "code"),
         # The exact explain_validation_code catalogue lookup succeeds before
         # the input is echoed as a canonical code; unknown text is not echoed.
@@ -252,7 +257,7 @@ def _walk_outside_fstrings(expression: ast.expr) -> list[ast.AST]:
 
 
 def _code_sites(relative_path: str, source: str) -> list[_CodeSite]:
-    """Every ``error_code`` value a module passes to a producer."""
+    """Every ``error_code`` value a module emits or passes to a producer."""
     tree = ast.parse(source)
     constants = _module_str_constants(tree)
     sites: list[_CodeSite] = []
@@ -265,8 +270,9 @@ def _code_sites(relative_path: str, source: str) -> list[_CodeSite]:
             callee = ast.unparse(node.func).rsplit(".", 1)[-1]
             if callee not in _NOT_A_PRODUCER:
                 expressions.extend(keyword.value for keyword in node.keywords if keyword.arg == "error_code")
-                if callee in _POSITIONAL_CODE_CALLS and len(node.args) >= 4:
-                    expressions.append(node.args[3])
+                position = _POSITIONAL_CODE_ARGUMENTS.get(callee)
+                if position is not None and position < len(node.args):
+                    expressions.append(node.args[position])
         elif isinstance(node, ast.Dict):
             expressions.extend(
                 value
@@ -344,6 +350,14 @@ class TestRegistryCensus:
         planted = "_err = ValidationEntry\ndef f():\n    return _err('c', 'm', 'high', 'zz_positional_unregistered')\n"
         assert _unregistered_literals(_code_sites("planted.py", planted)) == {("planted.py", "f", "zz_positional_unregistered")}
 
+    @pytest.mark.parametrize("code_argument", ["'zz_explanation_unregistered'", "error_code='zz_explanation_unregistered'"])
+    def test_instrument_checks_only_the_code_argument_of_the_explanation_helper(self, code_argument: str) -> None:
+        planted = (
+            "def f():\n    return _explanation_with_code_payload("
+            f"'not_a_code_echo', {code_argument}, explanation='not_a_code_explanation', suggested_fix='not_a_code_fix')\n"
+        )
+        assert _unregistered_literals(_code_sites("planted.py", planted)) == {("planted.py", "f", "zz_explanation_unregistered")}
+
     @pytest.mark.parametrize("other_code", ["plugin_unavailable", "zz_branch_unregistered"])
     def test_instrument_ignores_condition_strings_but_checks_both_code_values(self, other_code: str) -> None:
         planted = (
@@ -362,14 +376,28 @@ class TestRegistryCensus:
         planted = "def f(state, code):\n    return _failure_result(state, 'm', error_code=code)\n"
         assert _unreviewed_forwarders(_code_sites("planted.py", planted)) == {("planted.py", "f", "code")}
 
-    @pytest.mark.parametrize("expression", ["error_text", "matched_code"])
+    @pytest.mark.parametrize("expression", ["error_text", "matched_code", "code"])
     def test_diagnostic_code_forwarder_is_reviewed_at_its_exact_site(self, expression: str) -> None:
         source = f"def _execute_explain_validation_error():\n    return {{'error_code': {expression}}}\n"
         sites = _code_sites("composer/tools/generation.py", source)
         assert len(sites) == 1 and not sites[0].is_literal, "probe premise: one nonliteral forwarding site"
         assert _unreviewed_forwarders(sites) == set()
 
-    @pytest.mark.parametrize("expression", ["error_text", "matched_code"])
+    def test_live_diagnostic_codes_are_censused_in_the_helper_and_all_callers(self) -> None:
+        path = "composer/tools/generation.py"
+        handler = "_execute_explain_validation_error"
+        helper = "_explanation_with_code_payload"
+        sites = [site for site in _code_sites(path, (_WEB / path).read_text()) if site.function in {handler, helper}]
+        assert [(site.function, site.expression) for site in sites] == [
+            (helper, "error_code"),
+            (handler, "error_text"),
+            (handler, "matched_code"),
+            (handler, "code"),
+        ]
+        assert all(not site.is_literal for site in sites)
+        assert _unreviewed_forwarders(sites) == set()
+
+    @pytest.mark.parametrize("expression", ["error_text", "matched_code", "code"])
     @pytest.mark.parametrize("changed", ["expression", "function", "path"])
     def test_diagnostic_code_forwarder_review_does_not_cover_a_changed_site(self, expression: str, changed: str) -> None:
         path = "composer/tools/generation.py"
@@ -380,7 +408,7 @@ class TestRegistryCensus:
             function = "_execute_unreviewed_diagnostic"
         else:
             path = "composer/tools/unreviewed_generation.py"
-        source = f"def {function}():\n    return {{'error_code': {expression}}}\n"
+        source = f"def {function}():\n    return _explanation_with_code_payload(error_text, {expression}, explanation, suggested_fix)\n"
         assert _unreviewed_forwarders(_code_sites(path, source)) == {(path, function, expression)}
 
     def test_every_emitted_literal_code_is_registered(self) -> None:

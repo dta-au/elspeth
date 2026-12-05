@@ -72,8 +72,11 @@ from elspeth.web.composer.state import (
 # Use the same explicit-choice admission as the mutation tools; projection
 # must not invent discard for an absent or invalid ordinary route.
 from elspeth.web.composer.tools._common import (
+    OmittedFailureRoute,
+    SuppliedFailureRoute,
     _canonicalize_authored_interpretation_requirements,
     resolve_failure_route_choice,
+    supplied_failure_route,
 )
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
@@ -243,7 +246,9 @@ def _parse_node(raw: Mapping[str, Any]) -> NodeSpec:
     ):
         raise TypeError("node fields have malformed types")
     if node_type in ("transform", "aggregation"):
-        on_error = resolve_failure_route_choice(on_error, supplied="on_error" in raw, field="on_error")
+        on_error = resolve_failure_route_choice(
+            supplied_failure_route(on_error) if "on_error" in raw else OmittedFailureRoute(), field="on_error"
+        ).value
     if routes is not None and (
         not isinstance(routes, Mapping) or any(type(key) is not str or type(value) is not str for key, value in routes.items())
     ):
@@ -336,7 +341,10 @@ def _parse_candidate_state(candidate: Mapping[str, Any]) -> CompositionState | N
                 or type(on_write_failure) is not str
             ):
                 return None
-            on_write_failure = resolve_failure_route_choice(on_write_failure, supplied="on_write_failure" in raw, field="on_write_failure")
+            on_write_failure = resolve_failure_route_choice(
+                SuppliedFailureRoute(on_write_failure) if "on_write_failure" in raw else OmittedFailureRoute(),
+                field="on_write_failure",
+            ).value
             outputs.append(
                 OutputSpec(
                     name=sink_name,
@@ -386,10 +394,9 @@ def _parse_source(block: Mapping[str, Any]) -> SourceSpec:
     ):
         raise TypeError("source string fields must be exact strings")
     on_validation_failure = resolve_failure_route_choice(
-        authored_validation_failure,
-        supplied="on_validation_failure" in block,
+        supplied_failure_route(authored_validation_failure) if "on_validation_failure" in block else OmittedFailureRoute(),
         field="on_validation_failure",
-    )
+    ).value
     return SourceSpec(
         plugin=plugin,
         on_success=on_success,
@@ -927,13 +934,14 @@ def wire_required_controls_state(
     an internal integrity failure, never permission to publish the uncovered
     input state.
     """
-    candidate = state.to_dict()
+    stored = state.to_dict()
+    candidate = dict(stored)
     candidate["outputs"] = [
         {
             **{key: value for key, value in output.items() if key != "name"},
             "sink_name": output["name"],
         }
-        for output in candidate["outputs"]
+        for output in stored["outputs"]
     ]
     finalized = wire_required_controls(candidate, snapshot, catalog)
     if finalized is candidate:
