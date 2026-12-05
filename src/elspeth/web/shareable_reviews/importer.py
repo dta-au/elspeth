@@ -35,7 +35,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final, cast
+from typing import Final, Literal, TypedDict, cast
 
 from fastapi import HTTPException, Request
 from pydantic import ValidationError
@@ -83,6 +83,16 @@ SHARED_IMPORT_DESCRIPTION_PREFIX: Final = "imported from a shared link ("
 def shared_import_description(payload_digest: str) -> str:
     """The ``source_description`` an imported file records (readers match :data:`SHARED_IMPORT_DESCRIPTION_PREFIX`)."""
     return f"{SHARED_IMPORT_DESCRIPTION_PREFIX}{payload_digest})"
+
+
+SharedImportErrorType = Literal["shared_pipeline_name_not_text", "shared_pipeline_unreadable", "shared_import_unavailable"]
+
+
+class SharedImportErrorDetail(TypedDict):
+    """The body of a shared-link refusal this module raises: a stable error type and one sentence."""
+
+    error_type: SharedImportErrorType
+    detail: str
 
 
 class ImportNotAllowedError(Exception):
@@ -286,15 +296,12 @@ def unreadable_shared_composition(exc: CompositionRestoreError) -> HTTPException
     The view and the import answer alike: a stable 422 that no retry can fix.
     A non-text saved name keeps its own error type.
     """
+    detail: SharedImportErrorDetail
     if type(exc) is CompositionMetadataNameError:
-        return HTTPException(
-            status_code=422,
-            detail={"error_type": "shared_pipeline_name_not_text", "detail": "The shared pipeline name must be text."},
-        )
-    return HTTPException(
-        status_code=422,
-        detail={"error_type": "shared_pipeline_unreadable", "detail": "The shared pipeline cannot be read."},
-    )
+        detail = {"error_type": "shared_pipeline_name_not_text", "detail": "The shared pipeline name must be text."}
+    else:
+        detail = {"error_type": "shared_pipeline_unreadable", "detail": "The shared pipeline cannot be read."}
+    return HTTPException(status_code=422, detail=detail)
 
 
 async def import_shared_snapshot(*, token: str, request: Request, user: UserIdentity) -> SharedImportResponse:
@@ -348,10 +355,11 @@ async def import_shared_snapshot(*, token: str, request: Request, user: UserIden
     try:
         seed: LibraryStateSeeder = request.app.state.library_state_seeder
     except AttributeError as exc:
-        raise HTTPException(
-            status_code=503,
-            detail={"error_type": "shared_import_unavailable", "detail": "Importing a shared pipeline is unavailable"},
-        ) from exc
+        unavailable: SharedImportErrorDetail = {
+            "error_type": "shared_import_unavailable",
+            "detail": "Importing a shared pipeline is unavailable",
+        }
+        raise HTTPException(status_code=503, detail=unavailable) from exc
     settings: WebSettings = request.app.state.settings
     session_service: SessionServiceProtocol = request.app.state.session_service
     session = await create_session_with_cancellation_cleanup(session_service, user.user_id, title, settings.auth_provider)
