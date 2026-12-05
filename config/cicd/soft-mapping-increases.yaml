@@ -12,4 +12,14 @@ scope:
   - src/elspeth/composer_mcp/
   - src/elspeth/web/shareable_reviews/
   - src/elspeth/contracts/composer
-reasons: []
+reasons:
+  - file: src/elspeth/web/composer/tools/binding.py
+    context: ReceivedToolArguments
+    position: annassign:value
+    form: dict[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      The one owned carrier for the exact received, unadmitted tool arguments (Tier-3 input). It feeds model
+      admission and the set_pipeline audit hash preimage, which must stay byte-identical; every other binding
+      signature takes the carrier instead of a mapping.
