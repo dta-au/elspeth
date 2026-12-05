@@ -11,7 +11,15 @@ from pydantic import BaseModel, JsonValue
 
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.state import (
+    CompositionRestoreError,
+    CompositionState,
+    EdgeSpec,
+    NodeSpec,
+    OutputSpec,
+    PipelineMetadata,
+    SourceSpec,
+)
 from tests.unit.web.composer.test_tools import _mock_catalog, execute_tool
 
 
@@ -298,6 +306,36 @@ def test_actual_state_producer_preserves_legacy_wire(name):
     assert json.dumps(admitted.readmit(_contract()).to_wire()) == LEGACY_WIRES[name]
 
 
+def test_diagnostic_node_keeps_null_for_empty_stored_containers() -> None:
+    from elspeth.web.composer.tools._common import _serialize_node
+
+    state, _ = state_cases()["full"]
+    node = replace(state.nodes[0], condition="", routes={}, fork_to=(), branches=(), trigger={}, expected_output_count=0)
+    saved = replace(state, nodes=(node,)).to_dict()["nodes"][0]
+    emitted = _serialize_node(node)
+    assert [saved[key] for key in ("routes", "fork_to", "branches", "trigger")] == [{}, [], [], {}]
+    assert all(emitted[key] is None for key in ("routes", "fork_to", "branches", "trigger"))
+    assert emitted["condition"] == "" and emitted["expected_output_count"] == 0
+    assert "description" not in saved and emitted["description"] is None
+
+
+def test_diagnostic_builder_uses_the_same_scalar_proof_as_the_current_writer() -> None:
+    from elspeth.web.composer.tools._common import _serialize_full_pipeline_state
+
+    state, _ = state_cases()["full"]
+    cases = (
+        (replace(state, sources={"source": replace(state.sources["source"], plugin=42)}), r"source\.plugin must be text"),
+        (replace(state, nodes=(replace(state.nodes[0], plugin=42),)), r"node\.plugin must be text"),
+        (replace(state, edges=(replace(state.edges[0], label=42),)), r"edge\.label must be text"),
+        (replace(state, outputs=(replace(state.outputs[0], plugin=42),)), r"output\.plugin must be text"),
+    )
+    for invalid, message in cases:
+        with pytest.raises(CompositionRestoreError, match=message):
+            invalid.to_dict()
+        with pytest.raises(CompositionRestoreError, match=message):
+            _serialize_full_pipeline_state(invalid, requested_component=None)
+
+
 @pytest.mark.parametrize(
     "case,path,bad",
     [
@@ -445,6 +483,31 @@ def test_readmit_rejects_mutable_config_leaf_inside_nominal_source():
     object.__setattr__(admitted.value.sources["source"], "options", MappingProxyType({"mutable": []}))
     with pytest.raises(FrameworkBugError, match="get_pipeline_state"):
         admitted.readmit(_contract())
+
+
+@pytest.mark.parametrize("case", ["full", "authoring"])
+@pytest.mark.parametrize("field", ["name", "description"])
+def test_selected_state_metadata_rejects_null_on_initial_admission(case: str, field: str) -> None:
+    contract = _contract()
+    raw = json.loads(LEGACY_WIRES[case])
+    assert json.dumps(contract.admit(raw).to_wire()) == LEGACY_WIRES[case]
+    raw["metadata"][field] = None
+    with pytest.raises(FrameworkBugError, match="get_pipeline_state"):
+        contract.admit(raw)
+
+
+@pytest.mark.parametrize("case", ["full", "authoring"])
+@pytest.mark.parametrize("field", ["name", "description"])
+def test_selected_state_metadata_rejects_null_on_cache_readmission(case: str, field: str) -> None:
+    from elspeth.web.composer.tools.state_responses import AuthoringStateResponse, FullStateResponse
+
+    contract = _contract()
+    admitted = contract.admit(json.loads(LEGACY_WIRES[case]))
+    assert isinstance(admitted.value, FullStateResponse | AuthoringStateResponse)
+    assert json.dumps(admitted.readmit(contract).to_wire()) == LEGACY_WIRES[case]
+    object.__setattr__(admitted.value.metadata, field, None)
+    with pytest.raises(FrameworkBugError, match="get_pipeline_state"):
+        admitted.readmit(contract)
 
 
 def test_readmit_rejects_foreign_contract_identity():

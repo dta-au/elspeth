@@ -14,10 +14,10 @@ from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import FrozenJsonArray, freeze_fields
 from elspeth.web.composer.redaction import SetPipelineArgumentsModel, redact_source_storage_path
 from elspeth.web.composer.response_contracts import AdmittedResponse, ResponseContract
-from elspeth.web.composer.state import CompositionState, EdgeSpec, EdgeType, NodeSpec, NodeType, OutputSpec, SourceSpec
+from elspeth.web.composer.state import CompositionState, EdgeSpec, EdgeType, NodeSpec, NodeType, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.state import _serialize_composition_edge as _serialize_edge
 from elspeth.web.composer.tools._common import (
     _FULL_STATE_COMPONENT_ALIASES,
-    _serialize_edge,
     _serialize_node,
     _serialize_output,
     _serialize_source,
@@ -50,18 +50,12 @@ class StateInspection:
 
 
 @dataclass(frozen=True, slots=True)
-class StateMetadata:
-    name: str | None
-    description: str | None
-
-
-@dataclass(frozen=True, slots=True)
 class FullStateResponse:
     sources: Mapping[str, SourceSpec]
     nodes: tuple[NodeSpec, ...]
     outputs: tuple[OutputSpec, ...]
     edges: tuple[EdgeSpec, ...]
-    metadata: StateMetadata
+    metadata: PipelineMetadata
     inspection: StateInspection
 
     def __post_init__(self) -> None:
@@ -79,7 +73,7 @@ class AuthoringStateResponse:
     nodes: tuple[NodeSpec, ...]
     edges: tuple[EdgeSpec, ...]
     outputs: tuple[OutputSpec, ...]
-    metadata: StateMetadata
+    metadata: PipelineMetadata
     source: AuthoringSource | None
     sources: Mapping[str, AuthoringSource] | None
 
@@ -400,12 +394,11 @@ def _edge(value: object) -> EdgeSpec:
     )
 
 
-def _metadata(value: object) -> StateMetadata:
-    if type(value) is StateMetadata:
-        value = {"name": value.name, "description": value.description}
-    wire = _mapping(value)
-    _require(set(wire) == {"name", "description"})
-    return StateMetadata(_optional_text(wire["name"]), _optional_text(wire["description"]))
+def _metadata(value: object) -> PipelineMetadata:
+    if type(value) is PipelineMetadata:
+        # Re-establish the contract on cache reads without trusting identity.
+        return PipelineMetadata(value.name, value.description)
+    return PipelineMetadata.from_dict(dict(_mapping(value)))
 
 
 def _inspection(value: object) -> StateInspection:
@@ -550,7 +543,7 @@ def _parse(value: object) -> PipelineStateResponse:
         _require(all(type(item) is NodeSpec for item in value.nodes))
         _require(all(type(item) is OutputSpec for item in value.outputs))
         _require(all(type(item) is EdgeSpec for item in value.edges))
-        _require(type(value.metadata) is StateMetadata and type(value.inspection) is StateInspection)
+        _require(type(value.metadata) is PipelineMetadata and type(value.inspection) is StateInspection)
         return FullStateResponse(
             _owned_sources(value.sources),
             tuple(_node(item) for item in value.nodes),
@@ -564,7 +557,7 @@ def _parse(value: object) -> PipelineStateResponse:
         _require(all(type(item) is NodeSpec for item in value.nodes))
         _require(all(type(item) is OutputSpec for item in value.outputs))
         _require(all(type(item) is EdgeSpec for item in value.edges))
-        _require(type(value.metadata) is StateMetadata)
+        _require(type(value.metadata) is PipelineMetadata)
         _require((value.source is None) != (value.sources is None))
         _require(value.source is None or type(value.source) is AuthoringSource)
         if value.sources is not None:
