@@ -82,7 +82,7 @@ docs-archive/
 .claude/plans/
 .claude/lanes/
 .claude/projects/
-# lane-manager per-lane state — working state, never public.
+# Local state left by the retired lane-manager skill (ADR-043) — never public.
 .lanes/
 # Local state left by the retired orchestrator skill (ADR-043) — never public.
 .orchestrator/

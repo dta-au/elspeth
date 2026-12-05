@@ -71,14 +71,11 @@ and the box's finite resources — a wide fan-out runs its tests
 through the custody holder's runner, whose config holds the worker and core
 limits, because CPUs do not multiply.
 
-When fanning several lanes out from a ticket list, use the `lane-manager`
-skill (`.claude/skills/lane-manager/`): it keeps a per-run state file under
-`.claude/lanes/`, verifies every lane from `git log`/`git diff` and the lane's
-test command rather than its own report, checks the live-agent list + the
-worktree before calling an idle lane dead, escalates nudge → re-dispatch →
-BLOCKED without stalling, and emits the landed/blocked/merge-order report.
-`SKILL.md` is harness-neutral (Codex too); `claude-code.md` beside it is the
-Claude Code binding.
+When fanning several lanes out, follow
+[the integration book](integration-book.md), section 5, "How lanes run": one
+lane folder per run, a worktree per lane, tests through the custody holder's
+runner, evidence in `.log` and `.exit` files, and a HANDOFF per lane. Judge a
+lane from git and those files, not from its own report.
 
 Optimization priorities when choosing how to work, in order:
 

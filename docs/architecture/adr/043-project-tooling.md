@@ -143,8 +143,8 @@ change under CONTRIBUTING.md.
 ### prove-it — retired 2026-09-13
 
 The maintainer removed the optional completion-claim verifier, hook, skills,
-and local state. The lane-manager pytest helper remains independently owned
-by lane-manager. No replacement completion gate was introduced.
+and local state. The lane-manager pytest helper stayed with lane-manager,
+which was retired later (below). No replacement completion gate was introduced.
 
 ### `/resume-lanes` command — retired 2026-12-06
 
@@ -163,6 +163,18 @@ integrator's lane folder, test runner and `.exit` files cover the lane
 process in use (integration book, section 5, "How lanes run"). The skill,
 its helper CLI, its runbook and its `.claude/skills` link were removed.
 Local `.orchestrator/` state stays gitignored until it is deleted.
+
+### lane-manager skill — retired 2026-12-06
+
+The skill's per-run state under `.lanes/` and its verify-then-merge loop,
+which ran the full suite for each lane and after each merge, were no longer
+used, and the maintainer approved its removal. Lanes run from a lane folder
+with the custody holder's test runner, `.exit` files and a HANDOFF per lane;
+the lead integrator's landing gates check each landing once on the merged
+tree, and one full gate runs on the release branch (integration book,
+section 5, "How lanes run"). The skill, its helper CLI, its pytest plugin
+and its `.claude/skills` link were removed. Local `.lanes/` state stays
+gitignored until it is deleted.
 
 ## Consequences
 

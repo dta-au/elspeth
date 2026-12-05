@@ -283,9 +283,9 @@ working around it.
 - Brief every subagent to write its findings to a file and return only the
   path plus a short summary. The message channel truncates long reports, and
   a truncated report is indistinguishable from a complete short one.
-- Coordination and lane state go under `.claude/lanes/<run>/` — the
-  `lane-manager` convention, already gitignored and already named in Commit
-  Hygiene as never-stage.
+- Coordination and lane state go under `.claude/lanes/<run>/` — the lane
+  folder convention (integration book, section 5), already gitignored and
+  already named in Commit Hygiene as never-stage.
 - A review, an inventory, a design note or an evidence bundle is a local
   file: it goes to the lane folder. The planning and review paths under
   `docs/` (`docs/development/`, `docs/plans/`, `docs/design/`,
