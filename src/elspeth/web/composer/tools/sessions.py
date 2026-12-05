@@ -701,7 +701,7 @@ def _inline_file_size_refusal(prepared_prompt_blobs: list[tuple[str, _PreparedBl
     source="LLM composer tool-call arguments",
     source_param="arguments",
     suppresses=("R1", "R5"),
-    invariant="raises ToolArgumentError on SetPipelineArgumentsModel shape mismatch; never coerces",
+    invariant="raises ToolArgumentError on SetPipelineArgumentsModel shape mismatch",
     test_ref="tests/unit/web/composer/test_promote_set_pipeline.py::TestPromoteSetPipelineArgErrorRouting::test_candidate_builder_empty_arguments_raise_tool_argument_error",
     test_fingerprint="ddefe4e76642cb6a0fa8708b8100f4b6f1ee27f1cd3c9eebe9529daedb4778cd",
 )
@@ -1972,16 +1972,6 @@ def build_set_pipeline_candidate(
         canonical_node_options[node_index] = review_options
 
     # 3. Validate output plugins and options
-    #
-    # ``options_missing`` distinguishes "operator omitted the options key
-    # entirely" from "operator supplied options: {}".  Post-Pydantic the
-    # default-factory replaces an absent key with ``{}`` on the model side,
-    # so we look at the raw ``args`` dict to recover the operator's
-    # original intent for the repair-hint branch. The raw presence check
-    # only inspects lists. Direct callers can pass a tuple that Pydantic
-    # admits as a list, but its entries retain the missing-options repair
-    # behavior even if they supplied an empty options object.
-    raw_outputs = args.get("outputs")
     # Root bare relative sink paths in the managed outputs pool exactly as
     # the canonical sink form does: "write it to colours.json" is the natural authoring form, and the
     # raw value would otherwise park an unrepairable S2 rejection. '..'
@@ -2029,12 +2019,10 @@ def build_set_pipeline_candidate(
         if plugin_error is not None:
             _record_component_rejection(_plugin_policy_failure(state, plugin_error, rejected_component=output_ref))
             continue
-        raw_out_args: Mapping[str, Any] = {}
-        if isinstance(raw_outputs, list) and 0 <= index < len(raw_outputs):
-            raw_entry = raw_outputs[index]
-            if isinstance(raw_entry, Mapping):
-                raw_out_args = raw_entry
-        options_missing = "options" not in raw_out_args
+        # The admitted model distinguishes omission from explicit {} even
+        # for a direct tuple or a frozen custody retry. Only omission gets
+        # the missing-options repair hint.
+        options_missing = "options" not in output.model_fields_set
         if options_missing:
             out_prevalidation = _prevalidate_sink(out_plugin, out_options)
             out_collision_error = validate_composer_file_sink_collision_policy(

@@ -1056,3 +1056,82 @@ async def test_explanation_preserves_echo_code_presence_and_order_across_surface
     assert list(data) == [*keys, "explanation", "suggested_fix"]
     assert probe.invocations[-1].status == ComposerToolStatus.SUCCESS
     assert mcp_response["version"] == web_response["version"] == state.version
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supplied", [False, True], ids=["omitted", "explicit-empty"])
+async def test_set_pipeline_output_option_presence_preserves_strict_web_and_flat_mcp_contracts(tmp_path: Path, supplied: bool) -> None:
+    from elspeth.contracts.composer_llm_audit import ToolContractDialect
+    from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
+    from elspeth.web.composer.tools.wire_projection import encode_semantic_arguments
+    from tests.helpers.session_fences import fenced_operation_context
+    from tests.unit.web.composer import _helpers as composer_helpers
+    from tests.unit.web.composer.test_compose_loop_persistence import _text_response, _tool_batch_response
+
+    catalog = create_catalog_service()
+    tool_name = "set_pipeline"
+    output = {"sink_name": "main", "plugin": "json", "on_write_failure": "discard"}
+    if supplied:
+        output["options"] = {}
+    arguments = {
+        "source": {"plugin": "null", "on_success": "main", "on_validation_failure": "discard"},
+        "nodes": [],
+        "edges": [],
+        "outputs": [output],
+    }
+
+    probe = _ProbeRecorder()
+    server = create_server(catalog, tmp_path, recorder=probe, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    flat = await _call_handler(server.request_handlers, tool_name, arguments)
+    assert not flat.root.isError
+    mcp_response = json.loads(flat.root.content[0].text)
+
+    settings = composer_helpers._make_settings(
+        data_dir=tmp_path,
+        composer_strict_tools="forward_to_endpoint",
+        composer_model="openai/gpt-4o",
+    )
+    service, session_id = composer_helpers._composer_service_with_session(catalog, settings)
+    assert service._planner_dialect is ToolContractDialect.OPENAI_STRICT
+    wire = encode_semantic_arguments(tool_name, ToolContractDialect.OPENAI_STRICT, arguments)
+    replies = [_admit_composer_llm_completion(_tool_batch_response(("presence", tool_name, wire)))]
+
+    async def completion(*args, **kwargs):
+        if replies:
+            return replies.pop()
+        return _text_response("No pipeline change was applied. Supply a valid output configuration before retrying.")
+
+    engine = service._session_engine
+    assert engine is not None
+    with (
+        fenced_operation_context(
+            engine, session_id, owner_instance_id=service._require_sessions_service().session_operation_owner_instance_id
+        ) as operation,
+        patch.object(service._provider_gateway, "_call_llm", new=completion),
+        patch.object(type(service._advisor_checkpoint), "_run_advisor_checkpoint", composer_helpers._clean_advisor_checkpoint),
+    ):
+        web = await service._run_one_turn_for_test(
+            session_id=session_id,
+            initial_state=CompositionState.from_dict(_empty_state_dict()),
+            session_operation_context=operation,
+        )
+
+    (web_outcome,) = web.tool_outcomes_for_assertion
+    assert not web_outcome.response.success and mcp_response["success"] is False
+    web_entry = web_outcome.response.validation.errors[0]
+    # Flat MCP enforces explicit collision policy before entering the Composer handler.
+    # Web instead retains the handler's presence-sensitive plugin-options feedback.
+    assert "collision_policy" in mcp_response["error"]
+    assert "validation" not in mcp_response
+    assert web_entry.error_code == "plugin_options_invalid"
+    assert ("Missing options." in web_entry.message) is not supplied
+    assert web_outcome.pre_version == web_outcome.post_version == mcp_response["state"]["version"]
+
+    web_invocation = next(invocation for invocation in web.tool_invocations if invocation.tool_name == tool_name)
+    for invocation in (probe.invocations[0], web_invocation):
+        assert invocation.status == ComposerToolStatus.SUCCESS
+        assert invocation.arguments_canonical is not None
+        saved_output = json.loads(invocation.arguments_canonical)["outputs"][0]
+        assert ("options" in saved_output) is supplied
+        if supplied:
+            assert saved_output["options"] == {}
