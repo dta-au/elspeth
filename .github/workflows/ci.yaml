@@ -136,7 +136,18 @@ jobs:
 
       - name: Enforce contract alignment
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
-        run: uv run python scripts/check_contracts.py
+        shell: bash
+        env:
+          CENSUS_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push && "$CENSUS_BASE" == 0000000000000000000000000000000000000000 ]]; then
+            if ! CENSUS_BASE="$(git merge-base HEAD refs/remotes/origin/main)"; then
+              echo "Cannot find a census base for this new branch from origin/main." >&2
+              exit 1
+            fi
+          fi
+          uv run python scripts/check_contracts.py --census-base "$CENSUS_BASE"
 
       - name: Run plugin options metadata elspeth-lints rule
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
