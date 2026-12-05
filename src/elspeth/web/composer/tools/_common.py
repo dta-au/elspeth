@@ -4183,12 +4183,12 @@ def _serialize_authoring_options(options: Mapping[str, Any]) -> CompositionJsonO
     if INTERPRETATION_REQUIREMENTS_KEY in serialized:
         requirements = serialized[INTERPRETATION_REQUIREMENTS_KEY]
         if type(requirements) is not list:
-            raise ValueError("Authoring interpretation requirements must be an array")
+            raise TypeError("Authoring interpretation requirements must be an array")
         server_derives_prompt = "prompt_template_parts" in serialized and serialized["prompt_template_parts"] is not None
         shells: list[JsonValue] = []
         for requirement in requirements:
             if type(requirement) is not dict:
-                raise ValueError("An authoring interpretation requirement must be an object")
+                raise TypeError("An authoring interpretation requirement must be an object")
             if not (server_derives_prompt and requirement["kind"] == InterpretationKind.LLM_PROMPT_TEMPLATE.value):
                 shells.append(
                     {
