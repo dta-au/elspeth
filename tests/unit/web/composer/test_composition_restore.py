@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from typing import Any, assert_type
+from typing import Any, assert_type, cast
 
 import pytest
 
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
-from elspeth.web.composer.state import CompositionState, PipelineMetadata, SourceSpec
+from elspeth.web.composer.state import CompositionRestoreError, CompositionState, PipelineMetadata, SourceSpec
 
 
 def _authored(version: Any = 1) -> CompositionState:
@@ -66,10 +66,18 @@ def test_persisted_source_collection_is_a_text_keyed_object(sources: object) -> 
         CompositionState.from_dict({**_authored().to_dict(), "sources": sources})
 
 
-def test_authored_source_map_cannot_put_a_non_text_key_in_owned_state() -> None:
-    sources: Any = {42: next(iter(_authored().sources.values()))}
-    with pytest.raises(ValueError, match=r"composition\.sources must be an object with text keys"):
+@pytest.mark.parametrize("key", [7, None], ids=["integer", "null"])
+def test_non_text_source_keys_are_refused_at_construction_and_restore(key: object) -> None:
+    authored = _authored()
+    source = authored.sources["source"]
+    sources = {"source": source, cast(str, key): source}
+    message = r"composition\.sources must be an object with text keys"
+    with pytest.raises(CompositionRestoreError, match=message):
         CompositionState(nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1, sources=sources)
+    payload = authored.to_dict()
+    stored_source = payload["sources"]["source"]
+    with pytest.raises(CompositionRestoreError, match=message):
+        CompositionState.from_dict({**payload, "sources": {"source": stored_source, key: stored_source}})
 
 
 def test_canonical_root_retains_hash_with_key_reordering_and_authored_copy() -> None:
