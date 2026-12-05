@@ -41,11 +41,11 @@
       "ComposerOperationRunning",
       "ComposerOperationFenceLost"
     ],
-    "sha256": "0cb6b9ccb1c0f2897c552dd4c71870015f56b888312971995625c13175ec837a"
+    "sha256": "18533de983c2292f8be787c0bf88c8b3263695b41505e3695c0da3044c19b886"
   },
   "src/elspeth/web/sessions/proposal_authority.py": {
     "protected_exports": [],
-    "sha256": "8129b0b767f94cf7cb461024accaaaf3fe3b2b29105154f5b0c8436b4333bc9b"
+    "sha256": "e9fd1436c02d0a3ec1583a5908883f35138edd977aa7ee94e6a4e479993fc55d"
   },
   "src/elspeth/web/sessions/proposal_decoder.py": {
     "protected_exports": [
