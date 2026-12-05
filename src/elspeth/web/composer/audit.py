@@ -245,6 +245,10 @@ class PrivateCandidateWithResult:
 
 type PrivateCandidateDisposition = PrivateCandidateWithoutResult | PrivateCandidateWithResult
 
+_PRIVATE_CANDIDATE_TERMINAL_STATUSES: Final[frozenset[PrivateCandidateStatus]] = frozenset(
+    {PrivateCandidateStatus.ACCEPTED, PrivateCandidateStatus.REJECTED, PrivateCandidateStatus.ARG_ERROR}
+)
+
 
 @dataclass(frozen=True, slots=True)
 class PrivatePlannerCandidate:
@@ -365,9 +369,19 @@ class BufferingRecorder(
             self._private_candidates.append(candidate)
 
     def settle_private_candidate(self, evidence_id: str, *, disposition: PrivateCandidateDisposition) -> None:
+        """Advance one candidate along received -> started -> terminal; a terminal record never changes."""
         with self._lock:
             for index, candidate in enumerate(self._private_candidates):
                 if candidate.evidence_id == evidence_id:
+                    current = candidate.disposition.status
+                    if current is PrivateCandidateStatus.RECEIVED_NOT_DISPATCHED:
+                        allowed = disposition.status is PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED
+                    elif current is PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED:
+                        allowed = disposition.status in _PRIVATE_CANDIDATE_TERMINAL_STATUSES
+                    else:
+                        allowed = False
+                    if not allowed:
+                        raise AuditIntegrityError("planner private candidate settlement must move received -> started -> terminal")
                     self._private_candidates[index] = replace(candidate, disposition=disposition)
                     return
             raise AuditIntegrityError("planner private candidate identity is absent")
