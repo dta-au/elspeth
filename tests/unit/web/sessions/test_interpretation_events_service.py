@@ -4287,12 +4287,6 @@ async def test_resolve_round_trips_through_state_from_record_and_yaml(service) -
                 "prompt_template": "Rate how {{interpretation:cool}} this is.",
                 "model": "stub-model",
             },
-            "condition": None,
-            "routes": None,
-            "fork_to": None,
-            "branches": None,
-            "policy": None,
-            "merge": None,
         }
     ]
     with service._engine.begin() as conn:

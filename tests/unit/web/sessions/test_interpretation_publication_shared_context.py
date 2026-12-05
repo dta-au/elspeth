@@ -53,12 +53,6 @@ def _node(node_id: str, terms: list[str]) -> dict[str, Any]:
         "on_success": "out",
         "on_error": "quarantine",
         "options": {"prompt_template": f"Rate {placeholders} this."},
-        "condition": None,
-        "routes": None,
-        "fork_to": None,
-        "branches": None,
-        "policy": None,
-        "merge": None,
     }
 
 
