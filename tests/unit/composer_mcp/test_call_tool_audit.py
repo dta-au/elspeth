@@ -21,10 +21,16 @@ from pydantic import BaseModel, ConfigDict
 from pydantic import ValidationError as PydanticValidationError
 
 from elspeth.composer_mcp.server import create_server
+from elspeth.composer_mcp.session import SessionManager
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
+from elspeth.web.catalog.policy_view import PolicyCatalogView
+from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
+from elspeth.web.composer.tools._dispatch import execute_tool
 from elspeth.web.dependencies import create_catalog_service
+from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.unit.web.composer.test_state_response_contracts import state_cases
 
 
 class _ProbeRecorder:
@@ -105,6 +111,63 @@ def _assert_tool_argument_error_response_and_audit(response, probe: _ProbeRecord
         "error": call_result.content[0].text,
         "isError": True,
     }
+
+
+@pytest.mark.asyncio
+async def test_full_diagnostic_read_matches_web_and_preserves_saved_state(tmp_path: Path) -> None:
+    catalog = create_catalog_service()
+    snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
+    web_catalog = PolicyCatalogView.for_trained_operator(catalog, snapshot)
+    probe = _ProbeRecorder()
+    server = create_server(catalog, tmp_path, recorder=probe, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    manager = SessionManager(tmp_path)
+    saved_id, _ = manager.new_session()
+    state, _ = state_cases()["full"]
+    path = manager.save(saved_id, state)
+    saved_bytes = path.read_bytes()
+    checkout = manager.checkout(saved_id)
+
+    loaded = await _call_handler(server.request_handlers, "load_session", {"session_id": saved_id})
+    assert not loaded.root.isError and json.loads(loaded.root.content[0].text)["success"]
+
+    for args, requested in (({}, None), ({"component": ""}, ""), ({"component": " ALL "}, " ALL ")):
+        mcp = await _call_handler(server.request_handlers, "get_pipeline_state", args)
+        assert not mcp.root.isError
+        response = json.loads(mcp.root.content[0].text)
+        web = execute_tool("get_pipeline_state", args, checkout.state, web_catalog, plugin_snapshot=snapshot, validate_arguments=True)
+        web_response = json.loads(serialize_admitted_discovery_result(admit_discovery_result("get_pipeline_state", web)))
+        assert response["success"] and web_response["success"]
+        assert json.dumps(response["data"]) == json.dumps(web_response["data"])
+        assert list(response["data"]) == ["sources", "nodes", "outputs", "edges", "metadata", "inspection"]
+        assert [node["id"] for node in response["data"]["nodes"]] == ["t1", "batch"]
+        assert response["data"]["outputs"][0]["sink_name"] == "out"
+        assert response["data"]["outputs"][0]["description"] is None
+        assert response["data"]["edges"][0]["label"] is None
+        assert response["data"]["inspection"] == {
+            "requested_component": requested,
+            "resolved_component": "full",
+            "accepted_full_state_aliases": ["", "full", "all", "pipeline"],
+        }
+        assert response["state"] == checkout.state.to_dict()
+        assert response["state"]["outputs"][0]["name"] == "out"
+        assert "description" not in response["state"]["outputs"][0]
+        assert response["version"] == web_response["version"] == checkout.state.version
+        assert probe.invocations[-1].status == ComposerToolStatus.SUCCESS
+
+    args_with_null = {"component": None}
+    rejected = await _call_handler(server.request_handlers, "get_pipeline_state", args_with_null)
+    assert rejected.root.isError and probe.invocations[-1].status == ComposerToolStatus.ARG_ERROR
+    with pytest.raises(ToolArgumentError):
+        execute_tool(
+            "get_pipeline_state",
+            args_with_null,
+            checkout.state,
+            web_catalog,
+            plugin_snapshot=snapshot,
+            validate_arguments=True,
+            raise_schema_argument_errors=True,
+        )
+    assert path.read_bytes() == saved_bytes and manager.checkout(saved_id) == checkout
 
 
 @pytest.mark.asyncio

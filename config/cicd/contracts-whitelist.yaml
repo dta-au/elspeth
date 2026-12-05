@@ -1012,9 +1012,6 @@ allowed_dict_patterns:
   # ``_serialize_node`` left this list at elspeth-e405ad7cd2 (RED5-2): its return is now the
   # ``_SetPipelineNodePayload`` TypedDict the envelope census reads, so there is no bare dict
   # pattern left to exempt.
-  - "src/elspeth/web/composer/tools/_common.py:_serialize_source:return"
-  - "src/elspeth/web/composer/tools/_common.py:_serialize_output:return"
-  - "src/elspeth/web/composer/tools/_common.py:_serialize_edge:return"
   # Prevalidation helpers — options dicts are user-authored plugin config (Tier 3)
   - "src/elspeth/web/composer/tools/_common.py:_mask_pending_interpretation_placeholders_for_authoring_validation:options"
   - "src/elspeth/web/composer/tools/_common.py:_validate_sink_path:options"

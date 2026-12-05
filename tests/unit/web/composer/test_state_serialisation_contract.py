@@ -321,18 +321,34 @@ def test_historical_scalars_keep_state_and_proposal_bytes() -> None:
 def test_full_state_tool_projection_keeps_unchecked_values() -> None:
     incoming = _historical_writer_payload()
     incoming["sources"][42] = incoming["sources"].pop("source")
+    incoming["sources"]["secondary"] = {"plugin": 24, "on_success": 25, "options": {"nested": [1]}, "on_validation_failure": 26}
+    del incoming["outputs"][0]["description"]
     state = CompositionState.from_dict(incoming)
+    before = _writer_bytes(state)
 
-    projected = _serialize_full_pipeline_state(state, requested_component="full")
-    assert projected["metadata"] == {"name": 123, "description": None}
-    assert list(projected["sources"]) == [42]
+    projected = _serialize_full_pipeline_state(state, requested_component=" ALL ")
+    assert list(projected["sources"]) == [42, "secondary"]
     assert projected["nodes"] == [_serialize_node(state.nodes[0])]
-    assert projected["nodes"][0]["id"] == 5
-    assert projected["nodes"][0]["node_type"] == 6
-    assert projected["nodes"][0]["options"] == 10
-    assert projected["nodes"][0]["routes"] == 11
-    assert projected["nodes"][0]["fork_to"] == [12, {"branch": True}]
-    assert projected["nodes"][0]["trigger"] == 14
+    assert json.dumps(projected, separators=(",", ":")) == (
+        '{"sources":{"42":{"plugin":17,"on_success":false,"options":2,"on_validation_failure":3,"description":4},'
+        '"secondary":{"plugin":24,"on_success":25,"options":{"nested":[1]},"on_validation_failure":26,"description":null}},'
+        '"nodes":[{"id":5,"node_type":6,"plugin":7,"input":8,"on_success":9,"on_error":null,"options":10,"condition":null,'
+        '"routes":11,"fork_to":[12,{"branch":true}],"branches":[13,false],"policy":null,"merge":null,"trigger":14,"output_mode":null,'
+        '"expected_output_count":null,"timeout_seconds":null,"description":null,"scope_name":null,"scope_opener":null,"scope_policy":null}],'
+        '"outputs":[{"sink_name":19,"plugin":20,"options":21,"on_write_failure":22,"description":null}],'
+        '"edges":[{"id":15,"from_node":16,"to_node":17,"edge_type":18,"label":null}],'
+        '"metadata":{"name":123,"description":null},'
+        '"inspection":{"requested_component":" ALL ","resolved_component":"full","accepted_full_state_aliases":["","full","all","pipeline"]}}'
+    )
+    written = state.to_dict()
+    executed = owned_composition_state_execution_arguments_from_restored(state)
+    assert "description" not in written["sources"]["secondary"] and "description" not in executed["sources"]["secondary"]
+    assert "description" not in written["outputs"][0] and "description" not in executed["outputs"][0]
+    assert "name" in written["outputs"][0] and "sink_name" in executed["outputs"][0]
+    options = projected["sources"]["secondary"]["options"]
+    assert type(options) is dict and type(options["nested"]) is list
+    options["nested"].append(2)
+    assert _writer_bytes(state) == before
 
 
 @pytest.mark.parametrize("direct_version", [True, 1.5])

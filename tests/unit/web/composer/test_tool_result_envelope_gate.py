@@ -994,7 +994,9 @@ def _payload_keys(payload: type | None, prefix: str) -> list[str]:
     if payload is None:
         return []
     if typing.is_typeddict(payload):
-        return _typed_keys(payload, prefix)
+        # Full-state source names are dynamic, as on its component-source comprehension.
+        # Use that same entry path without changing other established path conventions.
+        return _typed_keys(payload, prefix, mapped_records=payload is common._FullPipelineStatePayload)
     assert issubclass(payload, BaseModel), f"{payload!r} is neither a TypedDict nor a pydantic model"
     return [f"{prefix}{name}" for name in payload.model_fields]
 
@@ -1896,7 +1898,9 @@ def test_an_annotated_data_local_resolves_only_through_an_owned_payload_type() -
     The RHS is a literal whose key (``rhs_only``) appears in no annotation, so a mutant that
     collapses the admit arms is a key-set mismatch here rather than a silent agreement.
     """
-    assert _probe_data_keys(_PROBE_ANNOTATED_LOCALS, "typed_dict_annotated") == _typed_keys(common._FullPipelineStatePayload, "data.")
+    assert _probe_data_keys(_PROBE_ANNOTATED_LOCALS, "typed_dict_annotated") == _typed_keys(
+        common._FullPipelineStatePayload, "data.", mapped_records=True
+    )
     assert _probe_data_keys(_PROBE_ANNOTATED_LOCALS, "pydantic_annotated") == [f"data.{name}" for name in PluginSchemaInfo.model_fields]
     assert _probe_data_keys(_PROBE_ANNOTATED_LOCALS, "plain_class_annotated") == ["data.rhs_only"]
     assert _probe_data_keys(_PROBE_ANNOTATED_LOCALS, "non_type_annotated") == ["data.rhs_only"]
@@ -2557,6 +2561,39 @@ def test_every_shipped_envelope_key_is_taught_or_fenced() -> None:
         "Teach each in skills/pipeline_composer.md ('Reading a tool result') or the tool's declaration "
         "description, or fence it with a checkable reason in tool_result_envelope_fence.json:\n" + "\n".join(lines)
     )
+
+
+def _assert_full_source_entry_keys() -> None:
+    payload = _DATA_HELPER_PAYLOADS["_serialize_full_pipeline_state"]
+    assert payload is common._FullPipelineStatePayload
+    entry_prefix = "data.sources[]."
+    paths = _payload_keys(payload, "data.")
+    assert "data.sources" in paths
+    descendants = {path for path in paths if path.startswith((entry_prefix, "data.sources."))}
+    # Read the actual source producer independently so the scoped-source branch
+    # cannot hide a missing full-state row at the same result-construction site.
+    produced = set(_helper_return_keys(_Literal(COMMON, "_serialize_source"), prefix=entry_prefix, site="full-state source", depth=0))
+    assert produced and descendants == produced, (
+        f"full-state mapped source keys: missing {sorted(produced - descendants)}, extra {sorted(descendants - produced)}"
+    )
+
+
+def test_full_state_attribution_covers_every_mapped_source_child() -> None:
+    _assert_full_source_entry_keys()
+
+
+def test_full_state_attribution_rejects_an_untracked_mapped_source_child(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delitem(common._DiagnosticSourceStatePayload.__annotations__, "plugin")
+    with pytest.raises(AssertionError, match=r"missing \['data\.sources\[\]\.plugin'\]"):
+        _assert_full_source_entry_keys()
+
+
+def test_full_state_census_rejects_an_unhandled_mapped_source_child(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The other source attributions read their literals, so this canary only
+    # enters the live census via the full-state TypedDict's map value.
+    monkeypatch.setitem(common._DiagnosticSourceStatePayload.__annotations__, "unhandled_nested_probe", object)
+    with pytest.raises(AssertionError, match=r"tool-data get_pipeline_state data\.sources\[\]\.unhandled_nested_probe"):
+        test_every_shipped_envelope_key_is_taught_or_fenced()
 
 
 def _diagnostic_conditional_splat(tree: ast.Module) -> tuple[ast.Call, ast.IfExp]:

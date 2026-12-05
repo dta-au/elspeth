@@ -39,6 +39,7 @@ from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
+from elspeth.contracts.composer_state import CompositionEdgePayload
 from elspeth.contracts.emitted_option import emitted_option_values, env_placeholders_in
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
@@ -652,18 +653,38 @@ class _FullPipelineStateMetadataPayload(TypedDict):
 class _FullPipelineStateInspectionPayload(TypedDict):
     """Inspection payload documenting how a full-state alias resolved."""
 
-    requested_component: Any
-    resolved_component: str
+    requested_component: str | None
+    resolved_component: Literal["full"]
     accepted_full_state_aliases: list[str]
 
 
-class _FullPipelineStatePayload(TypedDict):
-    """Full-state payload returned by get_pipeline_state."""
+class _DiagnosticSourceStatePayload(TypedDict):
+    """A diagnostic source, including an explicit description even when absent from storage."""
 
-    sources: dict[object, dict[str, Any]]
-    nodes: list[dict[str, Any]]
-    outputs: list[dict[str, Any]]
-    edges: list[dict[str, Any]]
+    plugin: object
+    on_success: object
+    options: object
+    on_validation_failure: object
+    description: object
+
+
+class _DiagnosticOutputStatePayload(TypedDict):
+    """A diagnostic sink, with an explicit description unlike the execution view."""
+
+    sink_name: object
+    plugin: object
+    options: object
+    on_write_failure: object
+    description: object
+
+
+class _FullPipelineStatePayload(TypedDict):
+    """Full diagnostic state, with source names and values retained from stored state."""
+
+    sources: dict[object, _DiagnosticSourceStatePayload]
+    nodes: list[_SetPipelineNodePayload]
+    outputs: list[_DiagnosticOutputStatePayload]
+    edges: list[CompositionEdgePayload]
     metadata: _FullPipelineStateMetadataPayload
     inspection: _FullPipelineStateInspectionPayload
 
@@ -1778,8 +1799,8 @@ def _apply_merge_patch(
     return result
 
 
-def _serialize_source(source: SourceSpec) -> dict[str, Any]:
-    """Serialize a SourceSpec to a plain dict for LLM consumption.
+def _serialize_source(source: SourceSpec) -> _DiagnosticSourceStatePayload:
+    """Serialize a SourceSpec for diagnostic inspection.
 
     A DIAGNOSTIC view: ``options`` is emitted verbatim, server-owned keys
     (``source_authoring``, ``blob_ref``) included. Both inspection arms of
@@ -1850,8 +1871,8 @@ def _serialize_node(node: NodeSpec) -> _SetPipelineNodePayload:
     }
 
 
-def _serialize_output(output: OutputSpec) -> dict[str, Any]:
-    """Serialize an OutputSpec to a plain dict for LLM consumption."""
+def _serialize_output(output: OutputSpec) -> _DiagnosticOutputStatePayload:
+    """Serialize an OutputSpec for diagnostic inspection."""
     return {
         "sink_name": output.name,
         "plugin": output.plugin,
@@ -1861,8 +1882,8 @@ def _serialize_output(output: OutputSpec) -> dict[str, Any]:
     }
 
 
-def _serialize_edge(edge: EdgeSpec) -> dict[str, Any]:
-    """Serialize an EdgeSpec to a plain dict for LLM consumption."""
+def _serialize_edge(edge: EdgeSpec) -> CompositionEdgePayload:
+    """Serialize an EdgeSpec with the same explicit keys as the stored record."""
     return {
         "id": edge.id,
         "from_node": edge.from_node,
@@ -1872,15 +1893,11 @@ def _serialize_edge(edge: EdgeSpec) -> dict[str, Any]:
     }
 
 
-def _serialize_full_pipeline_state(state: CompositionState, *, requested_component: Any) -> _FullPipelineStatePayload:
+def _serialize_full_pipeline_state(state: CompositionState, *, requested_component: str | None) -> _FullPipelineStatePayload:
     """Serialize the full state and expose accepted full-state spellings."""
     return {
         "sources": {name: _serialize_source(source) for name, source in state.sources.items()},
-        # Widened to the declared ``list[dict[str, Any]]``: this payload is
-        # censused from ``_FullPipelineStatePayload``, which stops at ``nodes``.
-        # Narrowing the field would enumerate 21 sub-keys none of these surfaces
-        # teaches yet — the opaque-reference residue on elspeth-657f603fcd.
-        "nodes": [dict(_serialize_node(n)) for n in state.nodes],
+        "nodes": [_serialize_node(node) for node in state.nodes],
         "outputs": [_serialize_output(o) for o in state.outputs],
         "edges": [_serialize_edge(e) for e in state.edges],
         "metadata": {"name": state.metadata.name, "description": state.metadata.description},
