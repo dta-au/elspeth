@@ -7289,7 +7289,6 @@ class SessionServiceImpl:
         self,
         session_id: UUID,
         *,
-        for_execution: bool = False,
         required_work: RequiredWorkTicket | None = None,
     ) -> CompositionStateRecord | None:
         """Return the highest-version state for a session, or None."""
@@ -7298,13 +7297,17 @@ class SessionServiceImpl:
 
         def _sync() -> CompositionStateRecord | None:
             with self._engine.begin() as conn:
-                row = conn.execute(
-                    select(composition_states_table)
-                    .where(composition_states_table.c.session_id == str(session_id))
-                    .order_by(desc(composition_states_table.c.version))
-                    .limit(1)
-                ).fetchone()
-                return self._effective_state_record_on_connection(conn, row, for_execution=for_execution) if row is not None else None
+                try:
+                    row = conn.execute(
+                        select(composition_states_table)
+                        .where(composition_states_table.c.session_id == str(session_id))
+                        .order_by(desc(composition_states_table.c.version))
+                        .limit(1)
+                    ).fetchone()
+                except (json.JSONDecodeError, RecursionError) as exc:
+                    # A stored column that no longer decodes is an integrity failure, never absence.
+                    raise AuditIntegrityError("Saved composition state row cannot be hydrated") from exc
+                return self._effective_state_record_on_connection(conn, row) if row is not None else None
 
         row = await run_required_sql_in_worker(required_work, _sync) if required_work is not None else await self._run_sync(_sync)
 
@@ -7402,7 +7405,6 @@ class SessionServiceImpl:
         *,
         session_id: UUID,
         stored: CompositionStateRecord | None,
-        for_execution: bool = False,
     ) -> AdvisorGraphReviewFact | None:
         """Resolve effective facts on a normally hydrated immutable snapshot."""
         from elspeth.web.execution.completion_gates import parse_completion_gates
@@ -7411,10 +7413,7 @@ class SessionServiceImpl:
 
         def read_state() -> CompositionState:
             if not rebuilt:
-                if stored is None:
-                    rebuilt.append(empty_recovery_state())
-                else:
-                    rebuilt.append(state_from_committed_record(stored) if for_execution else state_from_record(stored))
+                rebuilt.append(state_from_committed_record(stored) if stored is not None else empty_recovery_state())
             return rebuilt[0]
 
         fact = self._graph_review_for_base_on_connection(
@@ -7517,16 +7516,15 @@ class SessionServiceImpl:
         if fact.action == "passed" and (accepted.verdict != "clean" or accepted.publication_verdict != "ADMIT"):
             raise AuditIntegrityError("Graph pass is not an admitted CLEAN model review")
 
-    def _effective_state_record_on_connection(self, conn: Connection, row: Any, *, for_execution: bool = False) -> CompositionStateRecord:
+    def _effective_state_record_on_connection(self, conn: Connection, row: Any) -> CompositionStateRecord:
+        """Hydrate an owned row; an unreadable row is an integrity failure, never absence."""
         from elspeth.web.execution.completion_gates import project_committed_graph_review
 
         try:
             stored = self._row_to_state_record(row)
         except (ValueError, TypeError, KeyError, RecursionError) as exc:
-            if not for_execution:
-                raise
             raise AuditIntegrityError("Saved composition state row cannot be hydrated") from exc
-        review = self._graph_review_on_connection(conn, session_id=stored.session_id, stored=stored, for_execution=for_execution)
+        review = self._graph_review_on_connection(conn, session_id=stored.session_id, stored=stored)
         return project_committed_graph_review(stored, review) if review is not None else stored
 
     def _validate_terminal_graph_review(
@@ -8346,10 +8344,13 @@ class SessionServiceImpl:
         state_id: UUID,
         *,
         visible_session_id: UUID | None = None,
-        for_execution: bool = False,
         required_work: RequiredWorkTicket | None = None,
     ) -> CompositionStateRecord:
-        """Read an effective checkpoint, filtering visibility before hydration."""
+        """Read an effective checkpoint, filtering visibility before hydration.
+
+        Raises ``CompositionStateNotFoundError`` only when no row matches the id
+        and scope; an owned row that cannot be read raises ``AuditIntegrityError``.
+        """
 
         if required_work is not None:
             _validate_required_sql_ticket(
@@ -8363,8 +8364,12 @@ class SessionServiceImpl:
                     query = query.where(composition_states_table.c.session_id == str(visible_session_id))
                 if required_work is not None:
                     query = query.where(composition_states_table.c.session_id == required_work.key.session_id)
-                row = conn.execute(query).fetchone()
-                return self._effective_state_record_on_connection(conn, row, for_execution=for_execution) if row is not None else None
+                try:
+                    row = conn.execute(query).fetchone()
+                except (json.JSONDecodeError, RecursionError) as exc:
+                    # A stored column that no longer decodes is an integrity failure, never absence.
+                    raise AuditIntegrityError("Saved composition state row cannot be hydrated") from exc
+                return self._effective_state_record_on_connection(conn, row) if row is not None else None
 
         row = await run_required_sql_in_worker(required_work, _sync) if required_work is not None else await self._run_sync(_sync)
 
@@ -8440,7 +8445,7 @@ class SessionServiceImpl:
                     select(composition_states_table).where(composition_states_table.c.id == target_state_id)
                 ).one_or_none()
                 if prior_row is None or prior_row.session_id != sid:
-                    raise ValueError("State not found")
+                    raise CompositionStateNotFoundError(state_id)
                 prior_record = self._effective_state_record_on_connection(conn, prior_row)
                 require_copyable_state(prior_record)
                 current_row = conn.execute(

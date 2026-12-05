@@ -122,9 +122,9 @@ class TestRevertEndpoint:
         original_reserve = service.reserve_operation_receipt
         original_revert = service.revert_state_for_operation_receipt
 
-        async def observed_get_state(state_id):
+        async def observed_get_state(state_id, *, visible_session_id=None):
             lock_observations.append(("target", compose_lock.locked()))
-            return await original_get_state(state_id)
+            return await original_get_state(state_id, visible_session_id=visible_session_id)
 
         async def observed_reserve(*args, **kwargs):
             lock_observations.append(("reserve", compose_lock.locked()))
@@ -278,6 +278,8 @@ class TestRevertEndpoint:
         [
             pytest.param({"sources": envelope_state_column({"primary": {"plugin": "csv"}})}, id="malformed-source"),
             pytest.param({"edges": envelope_state_column({})}, id="object-instead-of-edge-list"),
+            # A checkpoint with no saved metadata cannot be restored, so revert refuses it too.
+            pytest.param({"metadata_": None}, id="null-metadata"),
         ],
     )
     async def test_revert_does_not_copy_an_unreadable_checkpoint(self, tmp_path: Path, columns: dict[str, object]) -> None:

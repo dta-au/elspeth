@@ -30,7 +30,7 @@ from elspeth.web.composer.pipeline_proposal import (
 )
 from elspeth.web.composer.redaction import redact_tool_call_arguments
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
-from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.state import CompositionRestoreError, CompositionState
 from elspeth.web.interpretation_state import SOURCE_AUTHORING_KEY
 from elspeth.web.sessions.proposal_blob_refs import proposal_blob_reference_ids
 
@@ -356,8 +356,9 @@ def test_owned_state_authority_wraps_the_first_malformed_node_lookup(node: dict[
 
     with pytest.raises(AuditIntegrityError, match=r"^owned composition-state authority payload is malformed$") as raised:
         restore_owned_composition_state_authority(payload, version=1)
-    assert type(raised.value.__cause__) is KeyError
-    assert raised.value.__cause__.args == (first,)
+    assert type(raised.value.__cause__) is CompositionRestoreError
+    assert type(raised.value.__cause__.__cause__) is KeyError
+    assert raised.value.__cause__.__cause__.args == (first,)
 
 
 def test_malformed_metadata_keeps_ordinary_and_strict_reader_errors() -> None:
@@ -366,14 +367,16 @@ def test_malformed_metadata_keeps_ordinary_and_strict_reader_errors() -> None:
     del raw["metadata"]["description"]
     del authority["metadata"]["description"]
 
-    with pytest.raises(KeyError) as ordinary:
+    with pytest.raises(CompositionRestoreError) as ordinary:
         CompositionState.from_dict(raw)
-    assert ordinary.value.args == ("description",)
+    assert type(ordinary.value.__cause__) is KeyError
+    assert ordinary.value.__cause__.args == ("description",)
 
     with pytest.raises(AuditIntegrityError, match=r"^owned composition-state authority payload is malformed$") as strict:
         restore_owned_composition_state_authority(authority, version=1)
-    assert type(strict.value.__cause__) is KeyError
-    assert strict.value.__cause__.args == ("description",)
+    assert type(strict.value.__cause__) is CompositionRestoreError
+    assert type(strict.value.__cause__.__cause__) is KeyError
+    assert strict.value.__cause__.__cause__.args == ("description",)
 
 
 def test_owned_source_authority_wraps_the_first_missing_required_field() -> None:
@@ -384,8 +387,9 @@ def test_owned_source_authority_wraps_the_first_missing_required_field() -> None
 
     with pytest.raises(AuditIntegrityError, match=r"^owned composition-state authority payload is malformed$") as error:
         restore_owned_composition_state_authority(payload, version=1)
-    assert type(error.value.__cause__) is KeyError
-    assert error.value.__cause__.args == ("plugin",)
+    assert type(error.value.__cause__) is CompositionRestoreError
+    assert type(error.value.__cause__.__cause__) is KeyError
+    assert error.value.__cause__.__cause__.args == ("plugin",)
 
 
 def test_owned_source_authority_distinguishes_required_nulls_from_absent_description() -> None:

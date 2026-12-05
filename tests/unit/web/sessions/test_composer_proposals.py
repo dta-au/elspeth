@@ -32,6 +32,7 @@ from elspeth.web.composer.pipeline_proposal import (
 )
 from elspeth.web.composer.redaction import redact_tool_call_arguments
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
+from elspeth.web.composer.state import CompositionRestoreError
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
@@ -724,8 +725,9 @@ async def test_owned_edge_proposal_refuses_without_publishing_state_proposal_or_
         del stored_edge["label"]
         with pytest.raises(AuditIntegrityError, match=r"^owned composition-state authority payload is malformed$") as malformed:
             _pipeline_plan_result(pipeline={**authority, "edges": [stored_edge]}, base=base)
-        assert type(malformed.value.__cause__) is KeyError
-        assert malformed.value.__cause__.args == ("label",)
+        assert type(malformed.value.__cause__) is CompositionRestoreError
+        assert type(malformed.value.__cause__.__cause__) is KeyError
+        assert malformed.value.__cause__.__cause__.args == ("label",)
     elif shape == "unknown-kind":
         with pytest.raises(AuditIntegrityError, match="authority payload is malformed") as malformed:
             _pipeline_plan_result(pipeline={**authority, "edges": [{**edge, "edge_type": "legacy"}]}, base=base)
@@ -792,8 +794,9 @@ async def test_owned_output_proposal_refuses_without_publishing_state_proposal_o
         del supplied["on_write_failure"]
         with pytest.raises(AuditIntegrityError, match=r"^owned composition-state authority payload is malformed$") as malformed:
             _pipeline_plan_result(pipeline={**authority, "outputs": [supplied]}, base=base)
-        assert type(malformed.value.__cause__) is KeyError
-        assert malformed.value.__cause__.args == ("on_write_failure",)
+        assert type(malformed.value.__cause__) is CompositionRestoreError
+        assert type(malformed.value.__cause__.__cause__) is KeyError
+        assert malformed.value.__cause__.__cause__.args == ("on_write_failure",)
     elif shape == "null-description":
         supplied["description"] = None
         with pytest.raises(

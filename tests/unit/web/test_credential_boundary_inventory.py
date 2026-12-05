@@ -614,7 +614,6 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     "src/elspeth/web/composer/turn_effects.py:TurnEvidence.accept_checkpoint.state_from_record": "committed_checkpoint_comparison",
     # Graph-review qualification compares the committed checkpoint's identity,
     # fingerprint and field bounds; neither hydration dispatches or publishes it.
-    "src/elspeth/web/sessions/service.py:SessionServiceImpl._graph_review_on_connection.read_state.state_from_record": "committed_checkpoint_comparison",
     "src/elspeth/web/sessions/service.py:SessionServiceImpl._graph_review_on_connection.read_state.state_from_committed_record": "committed_checkpoint_comparison",
     "src/elspeth/web/sessions/service.py:SessionServiceImpl._validate_terminal_graph_review.state_from_record": "committed_checkpoint_comparison",
     "src/elspeth/web/sessions/graph_recovery.py:read_editable_checkpoint.state_from_record": "recovery_checkpoint_guard",
@@ -623,12 +622,12 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     "src/elspeth/web/audit_readiness/routes.py:create_audit_readiness_router.explain.state_from_record": "provider_guard_downstream",
     "src/elspeth/web/audit_readiness/service.py:ReadinessService.compute_snapshot._state_from_record": "read_only_diagnostics",
     "src/elspeth/web/composer/tutorial_service.py:_require_tutorial_launch_readiness.state_from_record": "validation_guard_downstream",
-    "src/elspeth/web/execution/routes.py:create_execution_router.validate_session_pipeline.state_from_record": "validation_guard_downstream",
+    "src/elspeth/web/execution/routes.py:create_execution_router.validate_session_pipeline.state_from_committed_record": "validation_guard_downstream",
     "src/elspeth/web/execution/service.py:ExecutionServiceImpl._execute_locked.state_from_committed_record": "own_state_not_rescanned",
     "src/elspeth/web/execution/service.py:ExecutionServiceImpl._run_pipeline.state_from_record": "prompt_file_approval_guard",
     "src/elspeth/web/execution/service.py:ExecutionServiceImpl._approval_inputs_from_frozen.state_from_record": "prompt_file_approval_guard",
-    "src/elspeth/web/execution/service.py:ExecutionServiceImpl.compile_approval_binding.state_from_record": "own_state_not_rescanned",
-    "src/elspeth/web/execution/service.py:ExecutionServiceImpl.validate.state_from_record": "own_state_not_rescanned",
+    "src/elspeth/web/execution/service.py:ExecutionServiceImpl.compile_approval_binding.state_from_committed_record": "own_state_not_rescanned",
+    "src/elspeth/web/execution/service.py:ExecutionServiceImpl.validate.state_from_committed_record": "own_state_not_rescanned",
     "src/elspeth/web/sessions/converters.py:pipeline_dict_from_record.state_from_record": "serialization_helper",
     # The restore adapter translates failures for committed records; the caller
     # still owns checkpoint comparison or execution admission.

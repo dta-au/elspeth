@@ -933,13 +933,13 @@ async def test_graph_review_read_rebuilds_the_stored_state_once_and_only_when_a_
     store = operation_store
     base = await seed(store)
     rebuilt = []
-    real_state_from_record = session_service.state_from_record
+    real_state_from_committed_record = session_service.state_from_committed_record
 
-    def counting_state_from_record(record):
+    def counting_state_from_committed_record(record):
         rebuilt.append(record.id)
-        return real_state_from_record(record)
+        return real_state_from_committed_record(record)
 
-    monkeypatch.setattr(session_service, "state_from_record", counting_state_from_record)
+    monkeypatch.setattr(session_service, "state_from_committed_record", counting_state_from_committed_record)
     with store[0].connect() as conn:
         assert store[3]._graph_review_on_connection(conn, session_id=store[4], stored=base) is None
     assert rebuilt == []

@@ -16,7 +16,7 @@ from elspeth.web.composer.pipeline_proposal import (
     owned_composition_state_review_arguments,
     restore_owned_composition_state_authority,
 )
-from elspeth.web.composer.state import CompositionState, EdgeSpec, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.state import CompositionRestoreError, CompositionState, EdgeSpec, OutputSpec, PipelineMetadata, SourceSpec
 
 _KEYS = ("id", "from_node", "to_node", "edge_type", "label")
 
@@ -118,5 +118,6 @@ def test_owned_authority_wraps_first_missing_required_edge_key(first_missing: st
     del edge[first_missing]
     with pytest.raises(AuditIntegrityError, match=r"^owned composition-state authority payload is malformed$") as failure:
         restore_owned_composition_state_authority({**authority, "edges": [edge]}, version=1)
-    assert type(failure.value.__cause__) is KeyError
-    assert failure.value.__cause__.args == (first_missing,)
+    assert type(failure.value.__cause__) is CompositionRestoreError
+    assert type(failure.value.__cause__.__cause__) is KeyError
+    assert failure.value.__cause__.__cause__.args == (first_missing,)

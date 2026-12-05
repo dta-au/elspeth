@@ -263,7 +263,7 @@ async def test_validate_route_reuses_the_memo_for_the_same_explicit_state(
     app = _create_test_app(execution_service=service)
     app.state.session_service.get_state.return_value = _composition_state_record(session_id=session_id, state_id=state_id)
     try:
-        with patch("elspeth.web.execution.routes.state_from_record", return_value=state):
+        with patch("elspeth.web.execution.routes.state_from_committed_record", return_value=state):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                 first = await client.post(f"/api/sessions/{session_id}/validate", params={"state_id": str(state_id)})
                 second = await client.post(f"/api/sessions/{session_id}/validate", params={"state_id": str(state_id)})

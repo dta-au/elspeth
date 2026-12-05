@@ -13,13 +13,20 @@ import json
 from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Any
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 
-from elspeth.web.composer.state import CompositionState, NodeSpec
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.web.composer.state import CompositionRestoreError, CompositionState, NodeSpec
 from elspeth.web.interpretation_state import GATE_CONDITION_AUTHORED_USER_TERM, pipeline_decision_artifact_hash
-from elspeth.web.sessions.converters import pipeline_dict_from_record, state_from_record
+from elspeth.web.sessions.converters import (
+    pipeline_dict_from_record,
+    require_copyable_state,
+    state_from_committed_record,
+    state_from_record,
+)
 from elspeth.web.sessions.pending_interpretation import _pipeline_decision_artifact_hash_from_state_record
 from elspeth.web.sessions.protocol import CompositionStateRecord
 from elspeth.web.sessions.routes.workflow.reviews import review_payload_digest
@@ -162,9 +169,10 @@ def test_pending_interpretation_hash_reads_the_actual_frozen_node_row() -> None:
 
 @pytest.mark.parametrize(("node", "first"), [({"node_type": "gate", "branches": None}, "id"), ({"branches": ["z", "a"]}, "node_type")])
 def test_state_from_record_keeps_first_malformed_node_field(node: dict[str, Any], first: str) -> None:
-    with pytest.raises(KeyError) as error:
+    with pytest.raises(CompositionRestoreError) as error:
         state_from_record(_make_record(nodes=[{**node, "fork_to": 17}]))
-    assert error.value.args == (first,)
+    assert type(error.value.__cause__) is KeyError
+    assert error.value.__cause__.args == (first,)
 
 
 class TestStateFromRecord:
@@ -213,9 +221,10 @@ class TestStateFromRecord:
 
     def test_missing_edge_label_fails_before_later_entries_and_outputs(self) -> None:
         record = _make_record(edges=[{"id": "z", "from_node": "primary", "to_node": "output", "edge_type": "on_success"}, {}], outputs=[{}])
-        with pytest.raises(KeyError) as missing:
+        with pytest.raises(CompositionRestoreError) as missing:
             state_from_record(record)
-        assert missing.value.args == ("label",)
+        assert type(missing.value.__cause__) is KeyError
+        assert missing.value.__cause__.args == ("label",)
 
     def test_none_outputs_becomes_empty_tuple(self) -> None:
         """None outputs → empty tuple."""
@@ -244,9 +253,10 @@ class TestStateFromRecord:
 
     def test_missing_output_route_fails_before_later_entries_and_metadata_keys(self) -> None:
         record = _make_record(outputs=[{"name": "out", "plugin": "json", "options": {}}, {}], metadata_={})
-        with pytest.raises(KeyError) as missing:
+        with pytest.raises(CompositionRestoreError) as missing:
             state_from_record(record)
-        assert missing.value.args == ("on_write_failure",)
+        assert type(missing.value.__cause__) is KeyError
+        assert missing.value.__cause__.args == ("on_write_failure",)
 
     def test_all_collections_none(self) -> None:
         """All optional collections None → valid empty state."""
@@ -309,19 +319,62 @@ class TestStateFromRecord:
         assert pipeline_dict["sinks"]["output"]["plugin"] == "csv"
 
 
+class TestOneRestoreRefusal:
+    """Every stored-row restore failure is one owned type; the integrity mapping catches only that type."""
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            pytest.param({"metadata_": None}, id="null-metadata"),
+            pytest.param({"nodes": {"not": "a list"}}, id="collection-not-list"),
+            pytest.param({"sources": ["not", "a", "mapping"]}, id="sources-not-mapping"),
+            pytest.param(
+                {"outputs": [{"name": "o", "plugin": "csv", "options": {"x": float("nan")}, "on_write_failure": "discard"}]},
+                id="non-finite",
+            ),
+            pytest.param({"edges": [{}]}, id="missing-field"),
+            pytest.param({"nodes": [17]}, id="non-object-entry"),
+        ],
+    )
+    def test_restore_failures_share_one_type_and_map_to_integrity(self, overrides: dict[str, Any]) -> None:
+        record = _make_record(**overrides)
+        with pytest.raises(CompositionRestoreError):
+            state_from_record(record)
+        with pytest.raises(AuditIntegrityError, match=r"^Saved composition state cannot be restored$") as committed:
+            state_from_committed_record(record)
+        assert isinstance(committed.value.__cause__, CompositionRestoreError)
+        with pytest.raises(AuditIntegrityError, match=r"^Saved composition state cannot be copied$"):
+            require_copyable_state(record)
+
+    def test_stored_output_with_an_undeclared_key_is_refused(self) -> None:
+        """A saved output row carrying a field the current writer never emits is not silently dropped."""
+        output = {"name": "output", "plugin": "csv", "options": {}, "on_write_failure": "discard", "sink_name": "rows"}
+        with pytest.raises(CompositionRestoreError, match=r"^output contains undeclared fields$"):
+            state_from_record(_make_record(outputs=[output]))
+
+    def test_a_failure_outside_restore_parsing_is_not_relabelled(self) -> None:
+        record = _make_record()
+        with (
+            patch("elspeth.web.sessions.converters.CompositionState.from_dict", side_effect=TypeError("our own defect")),
+            pytest.raises(TypeError, match="our own defect"),
+        ):
+            state_from_committed_record(record)
+
+
 class TestTier1MetadataCrash:
     """Tier 1: None metadata_ is database corruption — crash immediately."""
 
-    def test_none_metadata_raises_valueerror(self) -> None:
+    def test_none_metadata_is_a_restore_refusal(self) -> None:
         record = _make_record(metadata_=None)
-        with pytest.raises(ValueError, match="None metadata_"):
+        with pytest.raises(CompositionRestoreError, match="None metadata_"):
             state_from_record(record)
 
-    def test_missing_metadata_field_keeps_the_reader_failure(self) -> None:
-        with pytest.raises(KeyError) as caught:
+    def test_missing_metadata_field_is_a_restore_refusal_naming_the_field(self) -> None:
+        with pytest.raises(CompositionRestoreError, match="'description'") as caught:
             state_from_record(_make_record(metadata_={"name": "Missing description"}))
 
-        assert caught.value.args == ("description",)
+        assert type(caught.value.__cause__) is KeyError
+        assert caught.value.__cause__.args == ("description",)
 
     def test_metadata_non_text_is_refused_at_the_read_boundary(self) -> None:
         record = _make_record(metadata_={"name": 123, "description": None})
