@@ -579,6 +579,42 @@ async def test_patch_output_options_missing_patch_records_arg_error_after_existi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("credential", [False, True], ids=["ordinary", "credential"])
+async def test_flat_mcp_refuses_malformed_plugin_with_value_free_audit_and_no_state_change(tmp_path: Path, credential: bool) -> None:
+    synthetic = "sk-" + "a" * 24
+    options = {"api_key": synthetic} if credential else {"note": "ordinary"}
+    malformed = {
+        "source": {"plugin": [], "on_success": "main", "on_validation_failure": "discard", "options": options},
+        "nodes": [],
+        "edges": [],
+        "outputs": [],
+    }
+    probe = _ProbeRecorder()
+    server = create_server(create_catalog_service(), tmp_path, recorder=probe, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    response = await _call_handler(server.request_handlers, "set_pipeline", malformed)
+    _assert_tool_argument_error_response_and_audit(response, probe, tool_name="set_pipeline")
+    (invocation,) = probe.invocations
+    assert invocation.error_category is ToolArgumentErrorCategory.SCHEMA_SHAPE
+    assert invocation.arguments_canonical is not None
+    assert json.loads(invocation.arguments_canonical) == {
+        "_redaction_status": "invalid_tool_arguments",
+        "error_class": "ToolArgumentError",
+        "field_count": len(malformed),
+    }
+    assert "SetPipelineArgumentsModel" in response.root.content[0].text
+    assert response.root.content[0].text.endswith("invalid_schema")
+    assert synthetic not in response.root.content[0].text
+    assert "api_key" not in response.root.content[0].text
+    assert synthetic not in repr(invocation)
+
+    inspection = await _call_handler(server.request_handlers, "get_pipeline_state", {})
+    assert not inspection.root.isError
+    state = json.loads(inspection.root.content[0].text)["state"]
+    assert state == _empty_state_dict()
+    assert state["version"] == invocation.version_before
+
+
+@pytest.mark.asyncio
 async def test_set_pipeline_output_without_options_preserves_collision_control_error() -> None:
     """Absent set_pipeline output options remains a control error, not ARG_ERROR."""
     catalog = create_catalog_service()
