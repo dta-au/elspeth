@@ -819,7 +819,6 @@ files:
   src/elspeth/web/composer/prompt_guard.py:
     Mapping[str, Any]: 4
   src/elspeth/web/composer/prompts.py:
-    Mapping[str, Any]: 1
     Mapping[str, object]: 1
     dict[str, Any]: 5
   src/elspeth/web/composer/proposals.py:
@@ -1085,10 +1084,10 @@ files:
   src/elspeth/web/shareable_reviews/service.py:
     dict[str, object]: 1
 totals:
-  Mapping[str, Any]: 796
+  Mapping[str, Any]: 795
   Mapping[str, object]: 311
   MutableMapping[str, Any]: 9
   boundary: 70
   dict[str, Any]: 1045
   dict[str, object]: 392
-  soft: 2553
+  soft: 2552

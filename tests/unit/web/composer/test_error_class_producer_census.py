@@ -179,13 +179,24 @@ def _calls_name(expression: ast.expr | None, name: str) -> bool:
 class _PlannerErrorEvidence:
     """Narrow static proof for the planner's local concrete exception factory.
 
-    Refuse any other spelling of a binding anywhere in the module rather
-    than guessing which branch or closure wins. Runtime monkeypatching and
-    other dynamic namespace writes are outside this source census.
+    Consider bindings visible from the factory and the evidence site.
+    Refuse ambiguous bindings without trying to resolve branch order.
     """
 
     bindings: dict[str, list[ast.AST]]
     parents: dict[ast.AST, ast.AST]
+
+    def _scope(self, node: ast.AST) -> ast.AST:
+        scope = self.parents[node]
+        while scope in self.parents and not isinstance(
+            scope,
+            (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
+        ):
+            scope = self.parents[scope]
+        return scope
+
+    def _bindings_in(self, name: str, scopes: set[ast.AST]) -> list[ast.AST]:
+        return [node for node in self.bindings.get(name, ()) if self._scope(node) in scopes]
 
     @classmethod
     def from_module(cls, module: ast.Module) -> _PlannerErrorEvidence | None:
@@ -196,6 +207,8 @@ class _PlannerErrorEvidence:
             for name in _bound_names(node):
                 bindings.setdefault(name, []).append(node)
             parents.update((child, node) for child in ast.iter_child_nodes(node))
+            if isinstance(node, (ast.Global, ast.Nonlocal)) and protected.intersection(node.names):
+                return None
             if (
                 isinstance(node, ast.Attribute)
                 and isinstance(node.ctx, (ast.Store, ast.Del))
@@ -203,12 +216,15 @@ class _PlannerErrorEvidence:
             ):
                 return None
 
-        if any(name in bindings for name in ("*", "RuntimeError", "type")):
+        evidence = cls(bindings, parents)
+        module_scope: set[ast.AST] = {module}
+        if any(evidence._bindings_in(name, module_scope) for name in ("*", "RuntimeError", "type")):
             return None
-        match bindings.get("PipelinePlannerError", []):
-            case [ast.ClassDef(bases=[ast.Name(id="RuntimeError")], keywords=[], decorator_list=[], type_params=[]) as error_class]:
-                if error_class not in module.body:
-                    return None
+        match evidence._bindings_in("PipelinePlannerError", module_scope):
+            case [ast.ClassDef(bases=[ast.Name(id="RuntimeError")], keywords=[], decorator_list=[], type_params=[]) as error_class] if (
+                error_class in module.body
+            ):
+                pass
             case _:
                 return None
         match _without_docstring(error_class.body):
@@ -216,24 +232,34 @@ class _PlannerErrorEvidence:
                 pass
             case _:
                 return None
-        match bindings.get("_planner_error", []):
+        match evidence._bindings_in("_planner_error", module_scope):
             case [ast.FunctionDef(decorator_list=[], type_params=[]) as factory] if factory in module.body:
                 pass
             case _:
                 return None
         match _without_docstring(factory.body):
             case [ast.Return(value=returned)] if _calls_name(returned, "PipelinePlannerError"):
-                if any(isinstance(node, (ast.Yield, ast.YieldFrom)) for node in ast.walk(factory)):
-                    return None
-                return cls(bindings, parents)
+                if not evidence._bindings_in("PipelinePlannerError", {factory}) and not any(
+                    isinstance(node, (ast.Yield, ast.YieldFrom)) for node in ast.walk(factory)
+                ):
+                    return evidence
         return None
 
     def backs(self, origin: ast.expr, function: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+        scopes: set[ast.AST] = set()
+        scope = self._scope(origin)
+        while not isinstance(scope, ast.Module):
+            scopes.add(scope)
+            scope = self._scope(scope)
+        if any(self._bindings_in(name, scopes) for name in ("_planner_error", "type")):
+            return False
         if _calls_name(origin, "_planner_error"):
             return True
         if not isinstance(origin, ast.Name):
             return False
-        match self.bindings.get(origin.id, []):
+        if self._scope(origin) is not function or any(isinstance(node, ast.Nonlocal) for node in self.bindings.get(origin.id, ())):
+            return False
+        match self._bindings_in(origin.id, {function}):
             case [ast.Name(ctx=ast.Store()) as target]:
                 assignment = self.parents[target]
             case _:
@@ -242,12 +268,7 @@ class _PlannerErrorEvidence:
             return False
         if assignment.end_lineno is None or assignment.end_col_offset is None:
             return False
-        if (assignment.end_lineno, assignment.end_col_offset) > (origin.lineno, origin.col_offset):
-            return False
-        scope = self.parents[assignment]
-        while scope in self.parents and not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            scope = self.parents[scope]
-        return scope is function
+        return (assignment.end_lineno, assignment.end_col_offset) <= (origin.lineno, origin.col_offset)
 
 
 def _backed_origin(expression: ast.expr, bindings: dict[str, list[ast.AST]], seen: frozenset[str] = frozenset()) -> bool:
@@ -428,6 +449,14 @@ class TestErrorClassProducerCensus:
             ("pipeline_planner.py", "site", "type(rejection)"),
         }
 
+    def test_unrelated_bindings_do_not_obscure_planner_factory_evidence(self) -> None:
+        source = (
+            _PLANNER_FACTORY
+            + _PLANNER_WRITER
+            + "\ndef unrelated(rejection, type, RuntimeError):\n    return rejection, type, RuntimeError\n"
+        )
+        assert _dishonest(_error_class_labels("pipeline_planner.py", source)) == set()
+
     @pytest.mark.parametrize(
         ("original", "replacement"),
         [
@@ -489,6 +518,13 @@ class TestErrorClassProducerCensus:
             pytest.param("record(", "del rejection\n        record(", id="deletion"),
             pytest.param("rejection =", "global rejection\n        rejection =", id="global-declaration"),
             pytest.param("rejection =", "def unrelated():\n            rejection =", id="different-scope"),
+            pytest.param("rejection =", "type = submitted\n        rejection =", id="local-type-shadow"),
+            pytest.param("def enclosing():", "def enclosing(type):", id="enclosing-type-shadow"),
+            pytest.param(
+                "record(",
+                "def rebind():\n            nonlocal rejection\n            rejection = submitted\n        record(",
+                id="nonlocal-assignment",
+            ),
         ],
     )
     def test_instrument_rejects_unproven_planner_factory_values(self, original: str, replacement: str) -> None:

@@ -693,7 +693,7 @@ def admit_llm_provider_metadata(
         provider_cost_source=provider_cost_source,
         provider_request_id=provider_request_id,
         reasoning_content=reasoning_metadata["reasoning_content"],
-        reasoning_details=parse_response_json(reasoning_metadata["reasoning_details"]),
+        reasoning_details=parse_response_json(reasoning_metadata["reasoning_details"], label="LLM reasoning_details"),
         thinking_blocks=_freeze_native_thinking_artifact(reasoning_metadata["thinking_blocks"]),
         provider_served=_admit_provider_served(_captured_field(response_fields, "provider")),
     )
