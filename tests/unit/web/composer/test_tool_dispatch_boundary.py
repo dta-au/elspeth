@@ -14,6 +14,7 @@ from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tools import _dispatch as dispatch_module
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.composer_tool_calls import replace_raw_handler
 
 
 def _empty_state() -> CompositionState:
@@ -89,10 +90,11 @@ def test_execute_tool_rejects_extra_arguments_without_audit_hash_before_handler(
         del arguments, state, context
         raise AssertionError("schema-invalid arguments reached the handler")
 
+    declaration = replace_raw_handler(dispatch_module._DISCOVERY_TOOLS["get_pipeline_state"], _explode)
     monkeypatch.setattr(
         dispatch_module,
         "_DISCOVERY_TOOLS",
-        {**dispatch_module._DISCOVERY_TOOLS, "get_pipeline_state": _explode},
+        {**dispatch_module._DISCOVERY_TOOLS, "get_pipeline_state": declaration},
     )
 
     result = execute_tool(
@@ -149,10 +151,11 @@ def test_execute_tool_rejects_invalid_set_pipeline_source_selection_before_handl
         del arguments, state, context
         raise AssertionError("schema-invalid source selection reached set_pipeline handler")
 
+    declaration = replace_raw_handler(dispatch_module._MUTATION_TOOLS["set_pipeline"], _explode)
     monkeypatch.setattr(
         dispatch_module,
         "_MUTATION_TOOLS",
-        {**dispatch_module._MUTATION_TOOLS, "set_pipeline": _explode},
+        {**dispatch_module._MUTATION_TOOLS, "set_pipeline": declaration},
     )
     arguments = {
         **source_selection,
@@ -267,7 +270,8 @@ def test_secret_tool_missing_context_fails_before_handler(monkeypatch: pytest.Mo
         del arguments, state, context
         raise AssertionError("secret handler should not run without secret context")
 
-    monkeypatch.setattr(dispatch_module, "_SECRET_DISCOVERY_TOOLS", {"list_secret_refs": _explode})
+    declaration = replace_raw_handler(dispatch_module._SECRET_DISCOVERY_TOOLS["list_secret_refs"], _explode)
+    monkeypatch.setattr(dispatch_module, "_SECRET_DISCOVERY_TOOLS", {"list_secret_refs": declaration})
 
     result = execute_tool("list_secret_refs", {}, _empty_state(), _catalog())
 

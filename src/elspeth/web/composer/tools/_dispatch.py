@@ -48,7 +48,6 @@ from elspeth.web.composer.tools._common import (
     ReviewedSourceAuthority,
     RuntimePreflight,
     ToolContext,
-    ToolHandler,
     ToolResult,
     _composition_canonical_interpretation_requirement_error,
     _failure_result,
@@ -72,7 +71,8 @@ from elspeth.web.composer.tools._registry import (
     resolve_tool_effects,
     should_augment_with_plugin_schemas,
 )
-from elspeth.web.composer.tools.declarations import EffectDomain, ToolEffects
+from elspeth.web.composer.tools.binding import ReceivedToolArguments
+from elspeth.web.composer.tools.declarations import EffectDomain, ToolDeclaration, ToolEffects
 from elspeth.web.composer.tools.discovery import _SESSION_AWARE_TOOL_NAMES
 from elspeth.web.composer.tools.generation import build_validation_guidance
 from elspeth.web.composer.tools.sessions import (
@@ -315,9 +315,6 @@ _REQUEST_INTERPRETATION_REVIEW_DEFINITION: Final[Mapping[str, Any]] = _validate_
 def get_tool_definitions() -> list[dict[str, Any]]:
     """Return JSON Schema tool definitions for the LLM.
 
-    Returns 42 tools: 12 discovery + 14 mutation + 11 blob tools (5 discovery,
-    6 mutation) + 3 secret tools (2 discovery, 1 mutation) + 1 advisor tool +
-    1 session-aware interpretation-review tool.
     ``request_advisor_hint`` is always part of the LLM-visible list —
     advisor is mandatory — see ``service.composer_loop_tool_definitions``.
 
@@ -801,6 +798,17 @@ def _enforce_composition_interpretation_gate(
     return result
 
 
+def _lookup_tool_declaration(tool_name: str, *, discovery_only: bool = False) -> ToolDeclaration | None:
+    declarations = {**_DISCOVERY_TOOLS, **_BLOB_DISCOVERY_TOOLS, **_SECRET_DISCOVERY_TOOLS}
+    if not discovery_only:
+        declarations.update(_MUTATION_TOOLS)
+        declarations.update(_BLOB_MUTATION_TOOLS)
+        declarations.update(_SECRET_MUTATION_TOOLS)
+    if tool_name not in declarations:
+        return None
+    return declarations[tool_name]
+
+
 def execute_tool(
     tool_name: str,
     arguments: dict[str, Any],
@@ -923,17 +931,9 @@ def execute_tool(
         raise ValueError("plugin_snapshot_catalog_mismatch")
 
     try:
-        all_handlers: dict[str, ToolHandler] = {
-            **_DISCOVERY_TOOLS,
-            **_MUTATION_TOOLS,
-            **_BLOB_DISCOVERY_TOOLS,
-            **_BLOB_MUTATION_TOOLS,
-            **_SECRET_DISCOVERY_TOOLS,
-            **_SECRET_MUTATION_TOOLS,
-        }
-        if tool_name not in all_handlers:
+        decl = _lookup_tool_declaration(tool_name)
+        if decl is None:
             return normalize_tool_result_validation(_failure_result(state, f"Unknown tool: {tool_name}"), catalog)
-        handler = all_handlers[tool_name]
         current_validation = prior_validation or catalog.validate_composition_state(state).validation
 
         if validate_arguments or raise_schema_argument_errors:
@@ -995,8 +995,15 @@ def execute_tool(
             _interpretation_requirements_are_internal=_interpretation_requirements_are_internal,
         )
 
-        effects = resolve_tool_effects(tool_name, arguments)
-        result = handler(arguments, state, context)
+        if decl.binding is not None:
+            received = ReceivedToolArguments(arguments)
+            bound = decl.binding.admit(tool_name, received, state, context, default_effects=decl.default_effects())
+            effects = bound.effects
+            result = bound.run(state, context)
+        else:
+            assert decl.handler is not None
+            effects = resolve_tool_effects(tool_name, arguments)
+            result = decl.handler(arguments, state, context)
         result = _enforce_composition_interpretation_gate(
             result,
             tool_name=tool_name,
@@ -1046,19 +1053,14 @@ def execute_discovery_tool_with_context(
     """
     if context.catalog.snapshot is not context.plugin_snapshot:
         raise ValueError("plugin_snapshot_catalog_mismatch")
-    discovery_handlers: dict[str, ToolHandler] = {
-        **_DISCOVERY_TOOLS,
-        **_BLOB_DISCOVERY_TOOLS,
-        **_SECRET_DISCOVERY_TOOLS,
-    }
-    if tool_name not in discovery_handlers:
+    decl = _lookup_tool_declaration(tool_name, discovery_only=True)
+    if decl is None:
         raise ToolArgumentError(
             argument="tool_name",
             expected="a declared read-only discovery tool",
             actual_type="mutation_or_unknown",
             code="DISCOVERY_ONLY",
         )
-    handler = discovery_handlers[tool_name]
     argument_error = _validate_tool_arguments(tool_name, arguments, state, raise_on_error=True)
     assert argument_error is None
     if _requires_secret_context(tool_name) and (context.secret_service is None or context.user_id is None):
@@ -1072,7 +1074,18 @@ def execute_discovery_tool_with_context(
             context.catalog,
         )
     prior_validation = context.current_validation or context.catalog.validate_composition_state(state).validation
-    result = handler(dict(arguments), state, context)
+    if decl.binding is not None:
+        # The closed-root schema admits dicts (including subclasses), not arbitrary mappings.
+        match arguments:
+            case dict() as raw:
+                received = ReceivedToolArguments(raw)
+            case _:
+                raise AssertionError("Discovery argument schema admitted a non-dict object.")
+        bound = decl.binding.admit(tool_name, received, state, context, default_effects=decl.default_effects())
+        result = bound.run(state, context)
+    else:
+        assert decl.handler is not None
+        result = decl.handler(dict(arguments), state, context)
     return finalize_tool_result(
         result,
         tool_name=tool_name,

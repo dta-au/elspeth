@@ -72,6 +72,13 @@ from elspeth.web.composer.tools._registry import (
     _SECRET_DISCOVERY_TOOLS,
     _SECRET_MUTATION_TOOLS,
 )
+from elspeth.web.composer.tools.binding import (
+    BoundToolCall,
+    ReceivedToolArguments,
+    ToolArgumentBinding,
+    bind_arguments,
+    bind_arguments_with_received,
+)
 from elspeth.web.composer.tools.blobs import (
     _ALLOWED_BLOB_MIME_TYPES,
     _execute_create_blob,
@@ -135,8 +142,11 @@ __all__ = [
     "_SECRET_DISCOVERY_TOOLS",
     "_SECRET_MUTATION_TOOLS",
     "_SESSION_AWARE_TOOL_HANDLERS",
+    "BoundToolCall",
+    "ReceivedToolArguments",
     "RuntimePreflight",
     "SetPipelineCandidate",
+    "ToolArgumentBinding",
     "ToolContext",
     "ToolResult",
     "_apply_merge_patch",
@@ -163,6 +173,8 @@ __all__ = [
     "_prepare_blob_create",
     "_prevalidate_plugin_options",
     "_utc_day_start",
+    "bind_arguments",
+    "bind_arguments_with_received",
     "build_set_pipeline_candidate",
     "compute_proof_diagnostics",
     "diff_states",

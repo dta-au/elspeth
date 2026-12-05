@@ -891,6 +891,8 @@ files:
     MutableMapping[str, Any]: 6
   src/elspeth/web/composer/tools/_registry.py:
     Mapping[str, Any]: 2
+  src/elspeth/web/composer/tools/binding.py:
+    dict[str, Any]: 1
   src/elspeth/web/composer/tools/blobs.py:
     boundary: 4
     dict[str, Any]: 12
@@ -1089,6 +1091,6 @@ totals:
   Mapping[str, object]: 311
   MutableMapping[str, Any]: 9
   boundary: 70
-  dict[str, Any]: 1045
+  dict[str, Any]: 1046
   dict[str, object]: 392
-  soft: 2553
+  soft: 2554

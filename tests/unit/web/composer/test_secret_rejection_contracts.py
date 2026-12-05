@@ -28,6 +28,7 @@ from elspeth.web.composer.tools.generation import explain_validation_code, valid
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy, SecretWiringRule
+from tests.helpers.composer_tool_calls import replace_raw_handler
 from tests.unit.web.composer.test_tools import _restricted_policy_pair
 from tests.unit.web.composer.test_wire_ref_review_reconciliation import _llm_state_with_model_review, _secret_wire
 
@@ -212,16 +213,12 @@ def test_public_context_guard_never_enters_handler(
     def unreachable(arguments: dict[str, Any], state: CompositionState, context: ToolContext) -> ToolResult:
         raise AssertionError("public context refusal entered handler")
 
-    monkeypatch.setattr(
-        _dispatch,
-        "_SECRET_DISCOVERY_TOOLS",
-        {**_dispatch._SECRET_DISCOVERY_TOOLS, **({tool: unreachable} if tool != "wire_secret_ref" else {})},
-    )
-    monkeypatch.setattr(
-        _dispatch,
-        "_SECRET_MUTATION_TOOLS",
-        {**_dispatch._SECRET_MUTATION_TOOLS, **({tool: unreachable} if tool == "wire_secret_ref" else {})},
-    )
+    if tool == "wire_secret_ref":
+        registry = _dispatch._SECRET_MUTATION_TOOLS
+        monkeypatch.setattr(_dispatch, "_SECRET_MUTATION_TOOLS", {**registry, tool: replace_raw_handler(registry[tool], unreachable)})
+    else:
+        registry = _dispatch._SECRET_DISCOVERY_TOOLS
+        monkeypatch.setattr(_dispatch, "_SECRET_DISCOVERY_TOOLS", {**registry, tool: replace_raw_handler(registry[tool], unreachable)})
     result = execute_tool(tool, arguments, _state(), context.catalog, plugin_snapshot=context.plugin_snapshot, validate_arguments=True)
     assert result.success is False
     assert result.validation.errors[0].error_code == "secret_context_unavailable"
@@ -234,7 +231,8 @@ def test_readonly_context_guard_never_enters_handler(
     def unreachable(arguments: dict[str, Any], state: CompositionState, context: ToolContext) -> ToolResult:
         raise AssertionError("read-only context refusal entered handler")
 
-    monkeypatch.setattr(_dispatch, "_SECRET_DISCOVERY_TOOLS", {**_dispatch._SECRET_DISCOVERY_TOOLS, tool: unreachable})
+    registry = _dispatch._SECRET_DISCOVERY_TOOLS
+    monkeypatch.setattr(_dispatch, "_SECRET_DISCOVERY_TOOLS", {**registry, tool: replace_raw_handler(registry[tool], unreachable)})
     result = execute_discovery_tool_with_context(tool, arguments, _state(), replace(context, secret_service=None))
     assert result.success is False
     assert result.validation.errors[0].error_code == "secret_context_unavailable"

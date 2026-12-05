@@ -3234,10 +3234,11 @@ def test_13_dual_registry_invariant() -> None:
     for tool_name, handler in _SESSION_AWARE_TOOL_HANDLERS.items():
         assert inspect.iscoroutinefunction(handler), f"_SESSION_AWARE_TOOL_HANDLERS[{tool_name!r}] is not a coroutine function"
     for registry_name, registry in sync_registries.items():
-        for tool_name, sync_handler in registry.items():
-            assert not inspect.iscoroutinefunction(sync_handler), (
-                f"{registry_name}[{tool_name!r}] is async; belongs in _SESSION_AWARE_TOOL_HANDLERS"
-            )
+        for tool_name, declaration in registry.items():
+            if declaration.handler is not None:
+                assert not inspect.iscoroutinefunction(declaration.handler), (
+                    f"{registry_name}[{tool_name!r}] is async; belongs in _SESSION_AWARE_TOOL_HANDLERS"
+                )
 
     # is_session_aware_tool helper agrees with the registry.
     assert is_session_aware_tool("request_interpretation_review")

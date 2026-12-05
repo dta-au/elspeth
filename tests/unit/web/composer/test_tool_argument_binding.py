@@ -1,0 +1,777 @@
+"""Unit coverage for the Composer tool argument boundary."""
+
+from __future__ import annotations
+
+import ast
+from collections import Counter
+from collections.abc import Iterable, Mapping
+from dataclasses import replace
+from pathlib import Path
+from types import MappingProxyType
+
+import pytest
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
+from sqlalchemy import create_engine
+
+from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+from elspeth.web.composer.protocol import _SAFE_TOOL_ARGUMENT_NAMES, _TOOL_ARGUMENT_SCHEMA_EXPECTATIONS, ToolArgumentError
+from elspeth.web.composer.redaction import MANIFEST
+from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.tools import _dispatch
+from elspeth.web.composer.tools import binding as binding_api
+from elspeth.web.composer.tools import blobs as tool_blobs
+from elspeth.web.composer.tools import generation as tool_generation
+from elspeth.web.composer.tools import outputs as tool_outputs
+from elspeth.web.composer.tools import reports as tool_reports
+from elspeth.web.composer.tools import secrets as tool_secrets
+from elspeth.web.composer.tools import sessions as tool_sessions
+from elspeth.web.composer.tools import sources as tool_sources
+from elspeth.web.composer.tools import transforms as tool_transforms
+from elspeth.web.composer.tools._common import ToolContext, ToolResult, _discovery_result, _failure_result
+from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME, _REGISTERED_TOOLS
+from elspeth.web.composer.tools.declarations import (
+    GRAPH_EFFECTS,
+    EffectDomain,
+    ToolDeclaration,
+    ToolEffects,
+    ToolKind,
+    derive_handler_map_for,
+)
+from tests.helpers.composer_tool_calls import replace_raw_handler
+from tests.unit.web.composer.test_output_rejection_contracts import _context
+from tests.unit.web.composer.test_tool_path_parity import FIXTURE_PLANES, FIXTURES
+from tests.unit.web.composer.test_tools import _empty_state
+from tests.unit.web.composer.tool_parity import ArgumentErrorFields, ToolPath
+
+
+class _PositiveVersion(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    version: int = 1
+    patch: dict[str, str] | None = None
+
+    @field_validator("patch")
+    @classmethod
+    def allowed_patch(cls, patch: dict[str, str] | None) -> dict[str, str] | None:
+        if patch == {"name": "rejected"}:
+            raise ValueError("specimen rejected by model")
+        return patch
+
+    @field_validator("version")
+    @classmethod
+    def positive(cls, version: int) -> int:
+        if version <= 0:
+            raise ValueError("version must be positive")
+        return version
+
+
+def _read(arguments: _PositiveVersion, state: CompositionState, context: ToolContext) -> ToolResult:
+    return _discovery_result(state, {"version": arguments.version})
+
+
+def _write(arguments: _PositiveVersion, state: CompositionState, context: ToolContext) -> ToolResult:
+    return _discovery_result(replace(state, version=state.version + arguments.version), {})
+
+
+def _declared(binding: binding_api.ToolArgumentBinding, *, name: str = "list_sources") -> ToolDeclaration:
+    original = _DECLARATIONS_BY_NAME[name]
+    return ToolDeclaration(
+        name=name,
+        kind=original.kind,
+        description=original.description,
+        json_schema={"type": "object", "additionalProperties": False},
+        handler=None,
+        binding=binding,
+    )
+
+
+def _invalid() -> dict[str, int]:
+    return {"version": 0}
+
+
+def test_default_validation_error_matches_shared_helper() -> None:
+    from elspeth.web.composer.tools._common import _validate_mutation_arguments
+
+    state, context = _empty_state(), _context()
+    binding = binding_api.bind_arguments(_PositiveVersion, _read, label="set_pipeline arguments")
+    with pytest.raises(ToolArgumentError) as baseline:
+        _validate_mutation_arguments(_PositiveVersion, _invalid(), binding.label)
+    with pytest.raises(ToolArgumentError) as actual:
+        binding.admit("list_sources", binding_api.ReceivedToolArguments(_invalid()), state, context, default_effects=ToolEffects())
+    assert actual.value.args == baseline.value.args
+    assert actual.value.category is ToolArgumentErrorCategory.MODEL_VALIDATION
+    assert isinstance(actual.value.__cause__, ValidationError)
+    assert actual.value.__cause__.errors(include_context=False) == baseline.value.__cause__.errors(include_context=False)
+
+
+def test_custom_translation_receives_raw_validation_evidence() -> None:
+    raw = _invalid()
+    received = binding_api.ReceivedToolArguments(raw)
+    errors = []
+
+    def translate(arguments: binding_api.ReceivedToolArguments, error: ValidationError) -> ToolArgumentError:
+        assert arguments is received
+        assert arguments.value is raw
+        errors.append(error)
+        return ToolArgumentError(argument="mime_type", expected="a string", actual_type="int")
+
+    binding = binding_api.bind_arguments(_PositiveVersion, _read, label="create_blob arguments", translate=translate)
+    with pytest.raises(ToolArgumentError) as actual:
+        binding.admit("create_blob", received, _empty_state(), _context(), default_effects=ToolEffects())
+    assert actual.value.argument == "mime_type"
+    assert len(errors) == 1
+    assert actual.value.__cause__ is errors[0]
+
+
+def _refuse(state: CompositionState) -> ToolResult:
+    return _failure_result(state, "Invalid specimen.", error_code="invalid_arguments")
+
+
+def test_semantic_refusal_has_no_admitted_model_or_effects() -> None:
+    state, context = _empty_state(), _context()
+    binding = binding_api.bind_arguments(
+        _PositiveVersion,
+        _read,
+        label="list_sources arguments",
+        semantic_refusal=_refuse,
+        effects=lambda _: GRAPH_EFFECTS,
+    )
+    received = binding_api.ReceivedToolArguments(_invalid())
+    bound = binding.admit("list_sources", received, state, context, default_effects=GRAPH_EFFECTS)
+    assert bound.tool_name == "list_sources"
+    assert bound.arguments is None
+    assert bound.effects == ToolEffects()
+    result = bound.run(state, context)
+    assert result.success is False
+    assert result.updated_state is state
+    assert result.validation.errors[0].error_code == "invalid_arguments"
+    assert binding.effects_of_received("list_sources", received, default_effects=GRAPH_EFFECTS) == ToolEffects()
+
+
+def test_precondition_short_circuits_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    state, context = _empty_state(), _context()
+    refused = _refuse(state)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("precondition refusal attempted model admission")
+
+    monkeypatch.setattr(_PositiveVersion, "model_validate", unexpected)
+    binding = binding_api.bind_arguments(
+        _PositiveVersion,
+        _read,
+        label="list_sources arguments",
+        precondition=lambda prior, ctx: refused,
+    )
+    received = binding_api.ReceivedToolArguments(_invalid())
+    bound = binding.admit("list_sources", received, state, context, default_effects=GRAPH_EFFECTS)
+    assert bound.tool_name == "list_sources"
+    assert bound.arguments is None
+    assert bound.effects == ToolEffects()
+    assert bound.run(state, context) is refused
+    assert binding.effects_of_received("list_sources", received, default_effects=GRAPH_EFFECTS) == GRAPH_EFFECTS
+
+
+def test_received_evidence_is_original_dict_not_dump() -> None:
+    raw = {}
+    evidence = binding_api.ReceivedToolArguments(raw)
+
+    def handler(
+        arguments: _PositiveVersion, received: binding_api.ReceivedToolArguments, state: CompositionState, context: ToolContext
+    ) -> ToolResult:
+        assert isinstance(arguments, _PositiveVersion)
+        assert arguments.version == 1
+        assert received is evidence
+        assert received.value is raw
+        assert "version" not in received.value
+        return _read(arguments, state, context)
+
+    state, context = _empty_state(), _context()
+    binding = binding_api.bind_arguments_with_received(_PositiveVersion, handler, label="set_pipeline arguments")
+    bound = binding.admit("set_pipeline", evidence, state, context, default_effects=GRAPH_EFFECTS)
+    assert bound.run(state, context).success
+
+
+@pytest.mark.parametrize(
+    ("kind", "blob_only", "expected"),
+    [
+        (ToolKind.DISCOVERY, False, ToolEffects()),
+        (ToolKind.SECRET_DISCOVERY, False, ToolEffects()),
+        (ToolKind.BLOB_DISCOVERY, False, ToolEffects()),
+        (ToolKind.MUTATION, False, GRAPH_EFFECTS),
+        (ToolKind.SECRET_MUTATION, False, GRAPH_EFFECTS),
+        (ToolKind.BLOB_MUTATION, False, GRAPH_EFFECTS),
+        (ToolKind.BLOB_MUTATION, True, ToolEffects((EffectDomain.BLOB_STORE,))),
+    ],
+)
+def test_kind_default_resolves_without_admission(kind, blob_only, expected, monkeypatch: pytest.MonkeyPatch) -> None:
+    binding = binding_api.bind_arguments(_PositiveVersion, _read, label="synthetic arguments")
+    declaration = ToolDeclaration(
+        name="synthetic",
+        kind=kind,
+        description="Synthetic tool.",
+        json_schema={"type": "object", "additionalProperties": False},
+        binding=binding,
+        blob_store_only=blob_only,
+    )
+    assert declaration.binding is binding
+    assert declaration.default_effects() == expected
+    received = binding_api.ReceivedToolArguments({})
+    assert (
+        binding.admit("synthetic", received, _empty_state(), _context(), default_effects=declaration.default_effects()).effects == expected
+    )
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("default raw effects attempted model admission")
+
+    monkeypatch.setattr(_PositiveVersion, "model_validate", unexpected)
+    assert declaration.resolve_effects(_invalid()) == expected
+
+
+def test_explicit_effects_use_the_admitted_model_and_reject_invalid() -> None:
+    calls = []
+
+    def effects(model: _PositiveVersion) -> ToolEffects:
+        calls.append(model)
+        return GRAPH_EFFECTS
+
+    binding = binding_api.bind_arguments(_PositiveVersion, _write, label="set_pipeline arguments", effects=effects)
+    state, context = _empty_state(), _context()
+    received = binding_api.ReceivedToolArguments({})
+    declaration = _declared(binding, name="set_pipeline")
+    assert declaration.resolve_effects(MappingProxyType({})) == GRAPH_EFFECTS
+    assert len(calls) == 1
+    with pytest.raises(ToolArgumentError):
+        declaration.resolve_effects(MappingProxyType(_invalid()))
+    assert len(calls) == 1
+    bound = binding.admit("set_pipeline", received, state, context, default_effects=ToolEffects())
+    assert bound.effects == GRAPH_EFFECTS
+    assert len(calls) == 2
+    assert calls[1] is bound.arguments
+
+
+def test_declaration_requires_exactly_one_arm_and_owns_bound_effects() -> None:
+    declaration = _declared(binding_api.bind_arguments(_PositiveVersion, _read, label="list_sources arguments"))
+    raw_handler = _DECLARATIONS_BY_NAME["list_sources"].handler
+    kwargs = {
+        "name": "list_sources",
+        "kind": ToolKind.DISCOVERY,
+        "description": "Synthetic.",
+        "json_schema": {"type": "object", "additionalProperties": False},
+    }
+    with pytest.raises(ValueError, match="exactly one"):
+        ToolDeclaration(**kwargs)
+    with pytest.raises(ValueError, match="exactly one"):
+        ToolDeclaration(**kwargs, handler=raw_handler, binding=declaration.binding)
+    with pytest.raises(ValueError, match="argument_effects"):
+        ToolDeclaration(**kwargs, binding=declaration.binding, argument_effects=lambda _: GRAPH_EFFECTS)
+
+
+def test_kind_map_projects_declarations_without_replacing_their_bindings() -> None:
+    raw = _DECLARATIONS_BY_NAME["list_sources"]
+    binding = binding_api.bind_arguments(_PositiveVersion, _read, label="get_pipeline_state arguments")
+    bound = _declared(binding, name="get_pipeline_state")
+    targets = derive_handler_map_for((raw, bound), ToolKind.DISCOVERY)
+    assert targets.keys() == {"list_sources", "get_pipeline_state"}
+    assert targets["list_sources"] is raw
+    assert targets["get_pipeline_state"] is bound
+    assert bound.binding is binding
+
+
+_EXECUTE_FLAGS = [
+    (False, False, False),
+    (False, False, True),
+    (False, True, False),
+    (False, True, True),
+    (True, False, False),
+    (True, False, True),
+    (True, True, False),
+    (True, True, True),
+]
+
+
+@pytest.mark.parametrize(("schema", "paths", "raised"), _EXECUTE_FLAGS)
+def test_execute_tool_admits_once_with_each_flag_combination(monkeypatch, schema, paths, raised) -> None:
+    state, context = _empty_state(), _context()
+    built = _PositiveVersion.model_validate
+    captured = []
+
+    def validate(raw):
+        admitted = built(raw)
+        captured.append(admitted)
+        return admitted
+
+    handled = []
+
+    def handle(model: _PositiveVersion, prior: CompositionState, ctx: ToolContext) -> ToolResult:
+        handled.append(model)
+        return _write(model, prior, ctx)
+
+    monkeypatch.setattr(_PositiveVersion, "model_validate", validate)
+    declaration = _declared(binding_api.bind_arguments(_PositiveVersion, handle, label="set_metadata arguments"), name="set_metadata")
+    monkeypatch.setattr(_dispatch, "_lookup_tool_declaration", lambda name, **kwargs: declaration)
+    result = _dispatch.execute_tool(
+        "set_metadata",
+        {"patch": {}},
+        state,
+        context.catalog,
+        plugin_snapshot=context.plugin_snapshot,
+        validate_arguments=schema,
+        require_data_dir_for_paths=paths,
+        raise_schema_argument_errors=raised,
+    )
+    assert result.success
+    assert result.updated_state.version == state.version + 1
+    assert len(captured) == len(handled) == 1
+    assert isinstance(handled[0], _PositiveVersion)
+    assert captured[0] is handled[0]
+    assert context.catalog.mutation_epoch.value == 1
+
+
+@pytest.mark.parametrize(("schema", "paths", "raised"), _EXECUTE_FLAGS)
+def test_model_invalid_arguments_never_run_or_advance_state(monkeypatch, schema, paths, raised) -> None:
+    def unexpected(*args):
+        pytest.fail("rejected arguments entered the handler")
+
+    declaration = _declared(binding_api.bind_arguments(_PositiveVersion, unexpected, label="set_metadata arguments"), name="set_metadata")
+    monkeypatch.setattr(_dispatch, "_lookup_tool_declaration", lambda name, **kwargs: declaration)
+    state, context = _empty_state(), _context()
+    with pytest.raises(ToolArgumentError) as actual:
+        _dispatch.execute_tool(
+            "set_metadata",
+            {"patch": {"name": "rejected"}},
+            state,
+            context.catalog,
+            plugin_snapshot=context.plugin_snapshot,
+            validate_arguments=schema,
+            require_data_dir_for_paths=paths,
+            raise_schema_argument_errors=raised,
+        )
+    assert actual.value.category is ToolArgumentErrorCategory.MODEL_VALIDATION
+    assert state.version == 1
+    assert context.catalog.mutation_epoch.value == 1
+
+
+def test_precondition_failure_is_finalized_like_handler_failure(monkeypatch) -> None:
+    state, context = _empty_state(), _context()
+    refused = _refuse(state)
+    declaration = _declared(
+        binding_api.bind_arguments(_PositiveVersion, _write, label="set_metadata arguments", precondition=lambda *_: refused),
+        name="set_metadata",
+    )
+    monkeypatch.setattr(_dispatch, "_lookup_tool_declaration", lambda name, **kwargs: declaration)
+    result = _dispatch.execute_tool(
+        "set_metadata",
+        _invalid(),
+        state,
+        context.catalog,
+        plugin_snapshot=context.plugin_snapshot,
+        prior_validation=refused.validation,
+    )
+    assert not result.success
+    assert result.validation.errors[0].error_code == refused.validation.errors[0].error_code
+    assert refused._validation_snapshot_hash is None
+    assert result._validation_snapshot_hash == context.plugin_snapshot.snapshot_hash
+    assert result.updated_state is state
+    assert context.catalog.mutation_epoch.value == 1
+
+
+class _ReceivedDict(dict):
+    pass
+
+
+def test_raw_dispatch_and_discovery_preserve_existing_dict_boundary(monkeypatch) -> None:
+    state, context = _empty_state(), _context()
+    captured = []
+
+    def observe(raw, prior, ctx):
+        captured.append(raw)
+        return _discovery_result(prior, {})
+
+    declaration = replace_raw_handler(_dispatch._DISCOVERY_TOOLS["list_sources"], observe)
+    monkeypatch.setattr(_dispatch, "_DISCOVERY_TOOLS", {**_dispatch._DISCOVERY_TOOLS, "list_sources": declaration})
+    raw = _ReceivedDict()
+    assert _dispatch.execute_tool("list_sources", raw, state, context.catalog, plugin_snapshot=context.plugin_snapshot).success
+    assert captured[0] is raw
+    assert _dispatch.execute_discovery_tool_with_context("list_sources", raw, state, context).success
+    assert type(captured[1]) is dict
+    assert captured[1] == raw
+    assert captured[1] is not raw
+    with pytest.raises(ToolArgumentError):
+        _dispatch.execute_discovery_tool_with_context("list_sources", MappingProxyType({}), state, context)
+    assert len(captured) == 2
+
+
+@pytest.mark.parametrize("discovery", [False, True], ids=["direct", "discovery"])
+def test_bound_dispatch_admits_once_and_preserves_received_dict_identity(monkeypatch, discovery: bool) -> None:
+    state, context = _empty_state(), _context()
+    raw = _ReceivedDict()
+    received = []
+    models = []
+    original = _PositiveVersion.model_validate
+
+    def validate(value):
+        assert value is raw
+        model = original(value)
+        models.append(model)
+        return model
+
+    def handle(
+        model: _PositiveVersion, arguments: binding_api.ReceivedToolArguments, prior: CompositionState, ctx: ToolContext
+    ) -> ToolResult:
+        assert isinstance(model, _PositiveVersion)
+        assert len(models) == 1
+        assert model is models[0]
+        received.append(arguments)
+        return _read(model, prior, ctx)
+
+    monkeypatch.setattr(_PositiveVersion, "model_validate", validate)
+    declaration = _declared(binding_api.bind_arguments_with_received(_PositiveVersion, handle, label="list_sources arguments"))
+    monkeypatch.setattr(_dispatch, "_DISCOVERY_TOOLS", {**_dispatch._DISCOVERY_TOOLS, "list_sources": declaration})
+    if discovery:
+        result = _dispatch.execute_discovery_tool_with_context("list_sources", raw, state, context)
+    else:
+        result = _dispatch.execute_tool("list_sources", raw, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
+    assert result.success
+    assert len(models) == len(received) == 1
+    assert received[0].value is raw
+
+
+def test_call_declared_tool_handles_both_arms(monkeypatch) -> None:
+    from tests.helpers import composer_tool_calls
+
+    state, context = _empty_state(), _context()
+    assert composer_tool_calls.call_declared_tool("list_sources", {}, state, context).success
+    declaration = _declared(binding_api.bind_arguments(_PositiveVersion, _read, label="list_sources arguments"))
+    monkeypatch.setattr(composer_tool_calls, "_DECLARATIONS_BY_NAME", {"list_sources": declaration})
+    assert composer_tool_calls.call_declared_tool("list_sources", {"version": 7}, state, context).data == {"version": 7}
+    with pytest.raises(ToolArgumentError):
+        composer_tool_calls.call_declared_tool("list_sources", _invalid(), state, context)
+
+
+# Capture the labels independently of the declarations being migrated.
+EXPECTED_LABELS: Mapping[str, str] = MappingProxyType(
+    {
+        "change_substring": "change_substring arguments",
+        "clear_source": "clear_source arguments",
+        "create_blob": "create_blob arguments",
+        "delete_blob": "delete_blob arguments",
+        "diff_pipeline": "diff_pipeline arguments",
+        "explain_validation_error": "explain_validation_error arguments",
+        "get_audit_info": "get_audit_info arguments",
+        "get_blob_content": "get_blob_content arguments",
+        "get_blob_metadata": "get_blob_metadata arguments",
+        "get_expression_grammar": "get_expression_grammar arguments",
+        "get_pipeline_state": "get_pipeline_state arguments",
+        "get_plugin_assistance": "get_plugin_assistance arguments",
+        "get_plugin_schema": "get_plugin_schema arguments",
+        "inspect_prompt_targets": "inspect_prompt_targets arguments",
+        "inspect_source": "inspect_source arguments",
+        "list_blobs": "list_blobs arguments",
+        "list_composer_blobs": "list_composer_blobs arguments",
+        "list_models": "list_models arguments",
+        "list_secret_refs": "list_secret_refs arguments",
+        "list_sinks": "list_sinks arguments",
+        "list_sources": "list_sources arguments",
+        "list_transforms": "list_transforms arguments",
+        "patch_node_options": "patch_node_options arguments",
+        "patch_output_options": "patch_output_options arguments",
+        "patch_source_options": "patch_source_options arguments",
+        "preview_pipeline": "preview_pipeline arguments",
+        "read_attachment": "read_attachment arguments",
+        "remove_edge": "remove_edge arguments",
+        "remove_node": "remove_node arguments",
+        "remove_output": "remove_output arguments",
+        "report_composer_bug": "report_composer_bug arguments",
+        "set_metadata": "set_metadata arguments",
+        "set_output": "set_output arguments",
+        "set_pipeline": "set_pipeline arguments",
+        "set_source": "set_source arguments",
+        "set_source_from_blob": "set_source_from_blob arguments",
+        "set_source_from_blobs": "set_source_from_blobs arguments",
+        "splice_transform": "splice_transform arguments",
+        "update_blob": "update_blob arguments",
+        "upsert_edge": "upsert_edge arguments",
+        "upsert_node": "upsert_node arguments",
+        "validate_secret_ref": "validate_secret_ref arguments",
+        "wire_blob_inline_ref": "wire_blob_inline_ref arguments",
+        "wire_secret_ref": "wire_secret_ref arguments",
+    }
+)
+
+# The two semantic refusals have no legacy ARG_ERROR label. Their stable
+# binding labels above are registration metadata, not emitted error labels.
+# For create_blob the unsupported-string constructor expectation lists the
+# allowed MIME values. ToolArgumentError canonicalizes that field on output.
+_CREATE_BLOB_MIME_EXPECTATION_INPUT = (
+    "one of: application/json, application/jsonl, application/x-jsonlines, text/csv, text/jsonl, text/plain"
+)
+NONSTANDARD_ARGUMENT_ERRORS: Mapping[str, tuple[ArgumentErrorFields, ...] | tuple[str, str]] = MappingProxyType(
+    {
+        "create_blob": (
+            ArgumentErrorFields(
+                argument="mime_type",
+                expected="one of: the allowed values",
+                actual_type="str",
+                category=ToolArgumentErrorCategory.MODEL_VALIDATION,
+            ),
+            ArgumentErrorFields(
+                argument="create_blob arguments",
+                expected="object conforming to CreateBlobArgumentsModel",
+                actual_type="ValidationError",
+                category=ToolArgumentErrorCategory.MODEL_VALIDATION,
+            ),
+        ),
+        "change_substring": ("invalid_arguments", "Invalid exact-edit arguments; inspect the target and retry."),
+        "inspect_prompt_targets": ("invalid_arguments", "Specify one node_id to inspect."),
+    }
+)
+
+
+@pytest.mark.parametrize("mime_type", ["application/unknown", 5])
+def test_create_blob_legacy_admission_diagnostics(mime_type: str | int) -> None:
+    baseline = NONSTANDARD_ARGUMENT_ERRORS["create_blob"][0 if isinstance(mime_type, str) else 1]
+    assert isinstance(baseline, ArgumentErrorFields)
+    if isinstance(mime_type, str):
+        assert ToolArgumentError(argument="mime_type", expected=_CREATE_BLOB_MIME_EXPECTATION_INPUT, actual_type="str").expected == (
+            baseline.expected
+        )
+    state, context = _empty_state(), _context()
+    engine = create_engine("sqlite://")
+    try:
+        with pytest.raises(ToolArgumentError) as caught:
+            _dispatch.execute_tool(
+                "create_blob",
+                {"filename": "a.txt", "content": "x", "mime_type": mime_type},
+                state,
+                context.catalog,
+                plugin_snapshot=context.plugin_snapshot,
+                session_engine=engine,
+                session_id="test-session",
+                data_dir="test-data",
+            )
+    finally:
+        engine.dispose()
+    assert ArgumentErrorFields.from_error(caught.value) == baseline
+
+
+@pytest.mark.parametrize("name", ["change_substring", "inspect_prompt_targets"])
+def test_legacy_model_failure_keeps_semantic_refusal(name: str) -> None:
+    state, context = _empty_state(), _context()
+    result = _dispatch.execute_tool(name, {}, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
+    assert not result.success
+    assert result.updated_state is state
+    rejection = result.validation.errors[0]
+    assert (rejection.error_code, rejection.message) == NONSTANDARD_ARGUMENT_ERRORS[name]
+
+
+_MISSING_SAFE_LABELS = frozenset(
+    {
+        "change_substring arguments",
+        "delete_blob arguments",
+        "diff_pipeline arguments",
+        "explain_validation_error arguments",
+        "get_audit_info arguments",
+        "get_blob_content arguments",
+        "get_blob_metadata arguments",
+        "get_expression_grammar arguments",
+        "get_pipeline_state arguments",
+        "get_plugin_assistance arguments",
+        "get_plugin_schema arguments",
+        "inspect_prompt_targets arguments",
+        "list_blobs arguments",
+        "list_composer_blobs arguments",
+        "list_models arguments",
+        "list_secret_refs arguments",
+        "list_sinks arguments",
+        "list_sources arguments",
+        "list_transforms arguments",
+        "preview_pipeline arguments",
+        "read_attachment arguments",
+        "set_source_from_blobs arguments",
+        "wire_blob_inline_ref arguments",
+    }
+)
+_MISSING_SCHEMA_EXPECTATIONS = _MISSING_SAFE_LABELS | {"clear_source arguments"}
+_EXTRA_SAFE_LABELS = frozenset(
+    {
+        "affected_node_id",
+        "composition_state_id",
+        "content",
+        "filename",
+        "kind",
+        "llm_draft",
+        "mime_type",
+        "name",
+        "nodes[].options.prompt_template",
+        "plugin",
+        "request_interpretation_review arguments",
+        "session_id",
+        "source_name",
+        "tool_name",
+        "update_blob content",
+        "user_term",
+    }
+)
+_EXTRA_SCHEMA_EXPECTATIONS = frozenset({"request_interpretation_review arguments"})
+
+
+def _assert_coverage(declarations: tuple[ToolDeclaration, ...], pending_names: tuple[str, ...], fixture_names: tuple[str, ...]) -> None:
+    registered = {declaration.name for declaration in declarations}
+    bound = {declaration.name for declaration in declarations if declaration.binding is not None}
+    pending, fixtures = set(pending_names), set(fixture_names)
+    assert len(pending_names) == len(pending), "A tool is pending in more than one fixture plane."
+    assert len(fixture_names) == len(fixtures), "A tool has more than one parity fixture."
+    assert bound | pending == registered
+    assert not bound & pending
+    assert fixtures | pending == registered
+
+
+def test_bound_or_pending_tool_coverage() -> None:
+    _assert_coverage(
+        _REGISTERED_TOOLS,
+        tuple(name for plane in FIXTURE_PLANES for name in plane.PENDING),
+        tuple(fixture.tool_name for fixture in FIXTURES),
+    )
+    for plane, owners in zip(
+        FIXTURE_PLANES,
+        (tool_blobs, tool_sources, tool_sessions, tool_generation, tool_transforms, tool_outputs, tool_secrets, tool_reports),
+        strict=True,
+    ):
+        assert plane.PENDING | {fixture.tool_name for fixture in plane.FIXTURES} == {
+            declaration.name for declaration in owners.TOOLS_IN_MODULE
+        }
+        for fixture in plane.FIXTURES:
+            paths = {ToolPath.DIRECT, ToolPath.AUDITED, ToolPath.APPROVAL_REPLAY}
+            if _DECLARATIONS_BY_NAME[fixture.tool_name].kind in {ToolKind.DISCOVERY, ToolKind.BLOB_DISCOVERY, ToolKind.SECRET_DISCOVERY}:
+                paths.add(ToolPath.DISCOVERY)
+            assert fixture.paths.keys() == paths
+
+
+def _assert_binding_labels(declarations: Iterable[ToolDeclaration]) -> None:
+    for declaration in declarations:
+        if declaration.binding is not None:
+            label = declaration.binding.label
+            assert label == EXPECTED_LABELS[declaration.name]
+            if label in _TOOL_ARGUMENT_SCHEMA_EXPECTATIONS:
+                assert _TOOL_ARGUMENT_SCHEMA_EXPECTATIONS[label] == f"object conforming to {declaration.binding.model.__name__}"
+
+
+def test_binding_labels_match_legacy_labels_and_protocol_gaps() -> None:
+    assert EXPECTED_LABELS.keys() == {declaration.name for declaration in _REGISTERED_TOOLS}
+    assert NONSTANDARD_ARGUMENT_ERRORS.keys() <= EXPECTED_LABELS.keys()
+    labels = set(EXPECTED_LABELS.values())
+    assert labels - _SAFE_TOOL_ARGUMENT_NAMES == _MISSING_SAFE_LABELS
+    assert _SAFE_TOOL_ARGUMENT_NAMES - labels == _EXTRA_SAFE_LABELS
+    assert labels - _TOOL_ARGUMENT_SCHEMA_EXPECTATIONS.keys() == _MISSING_SCHEMA_EXPECTATIONS
+    assert _TOOL_ARGUMENT_SCHEMA_EXPECTATIONS.keys() - labels == _EXTRA_SCHEMA_EXPECTATIONS
+    _assert_binding_labels(_REGISTERED_TOOLS)
+
+
+def _assert_redaction_model_identity(declarations: Iterable[ToolDeclaration]) -> None:
+    for declaration in declarations:
+        entry = MANIFEST.get(declaration.name)
+        if declaration.binding is not None and entry is not None and entry.argument_model is not None:
+            assert entry.argument_model is declaration.binding.model
+
+
+def test_bound_model_is_the_redaction_model() -> None:
+    _assert_redaction_model_identity(_REGISTERED_TOOLS)
+
+
+_SRC = Path(__file__).resolve().parents[4] / "src" / "elspeth"
+_EXPECTED_EXECUTE_TOOL_CALLS = Counter(
+    {
+        "web/sessions/routes/composer/proposals.py": 1,
+        "web/composer/tool_batch.py": 2,
+        "composer_mcp/server.py": 1,
+    }
+)
+
+
+def _is_named(node: ast.expr, name: str) -> bool:
+    return (isinstance(node, ast.Name) and node.id == name) or (isinstance(node, ast.Attribute) and node.attr == name)
+
+
+def _execute_calls(tree: ast.AST) -> Iterable[ast.Call]:
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if _is_named(node.func, "execute_tool") or (
+            _is_named(node.func, "run_sync_in_worker") and node.args and _is_named(node.args[0], "execute_tool")
+        ):
+            yield node
+
+
+def _assert_execute_call_flags(path: str, calls: Iterable[ast.Call]) -> int:
+    count = 0
+    for call in calls:
+        assert any(
+            kw.arg == "validate_arguments" and isinstance(kw.value, ast.Constant) and kw.value.value is True for kw in call.keywords
+        ), f"{path}:{call.lineno} must pass validate_arguments=True"
+        count += 1
+    return count
+
+
+def test_production_execute_tool_callers_enable_schema_validation() -> None:
+    measured: Counter[str] = Counter()
+    for source in _SRC.rglob("*.py"):
+        relative = source.relative_to(_SRC).as_posix()
+        count = _assert_execute_call_flags(relative, _execute_calls(ast.parse(source.read_text())))
+        if count:
+            measured[relative] = count
+    assert measured == _EXPECTED_EXECUTE_TOOL_CALLS
+
+
+@pytest.mark.parametrize("raise_schema_error", [False, True])
+def test_schema_refusal_precedes_bound_admission(monkeypatch: pytest.MonkeyPatch, raise_schema_error: bool) -> None:
+    def no_admission(*args, **kwargs):
+        pytest.fail("schema-invalid call reached binding admission")
+
+    state, context = _empty_state(), _context()
+    declaration = _declared(binding_api.bind_arguments(_PositiveVersion, _write, label="set_metadata arguments"), name="set_metadata")
+    monkeypatch.setattr(_dispatch, "_lookup_tool_declaration", lambda name, **kwargs: declaration)
+    monkeypatch.setattr(binding_api.ToolArgumentBinding, "admit", no_admission)
+    if raise_schema_error:
+        with pytest.raises(ToolArgumentError) as actual:
+            _dispatch.execute_tool(
+                "set_metadata",
+                {},
+                state,
+                context.catalog,
+                plugin_snapshot=context.plugin_snapshot,
+                raise_schema_argument_errors=True,
+            )
+        assert actual.value.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
+    else:
+        result = _dispatch.execute_tool(
+            "set_metadata",
+            {},
+            state,
+            context.catalog,
+            plugin_snapshot=context.plugin_snapshot,
+            validate_arguments=True,
+        )
+        assert not result.success
+        assert result.updated_state is state
+    assert context.catalog.mutation_epoch.value == 1
+
+
+def test_bound_effects_reach_interpretation_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    state, context = _empty_state(), _context()
+    expected = ToolEffects((EffectDomain.BLOB_STORE,))
+    declaration = _declared(
+        binding_api.bind_arguments(_PositiveVersion, _write, label="set_metadata arguments", effects=lambda _: expected),
+        name="set_metadata",
+    )
+    monkeypatch.setattr(_dispatch, "_lookup_tool_declaration", lambda name, **kwargs: declaration)
+    gate = _dispatch._enforce_composition_interpretation_gate
+    observed = []
+
+    def observe(result, *, tool_name, effects, prior_state):
+        observed.append(effects)
+        return gate(result, tool_name=tool_name, effects=effects, prior_state=prior_state)
+
+    monkeypatch.setattr(_dispatch, "_enforce_composition_interpretation_gate", observe)
+    result = _dispatch.execute_tool("set_metadata", {"patch": {}}, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
+    assert result.success
+    assert observed == [expected]

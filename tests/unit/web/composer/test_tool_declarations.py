@@ -1381,7 +1381,8 @@ class TestDerivationHelpers:
 
     def test_handler_map_filters_by_kind(self) -> None:
         result = derive_handler_map_for([_CREATE_BLOB_DECLARATION], ToolKind.BLOB_MUTATION)
-        assert dict(result) == {"create_blob": _execute_create_blob}
+        assert result.keys() == {"create_blob"}
+        assert result["create_blob"] is _CREATE_BLOB_DECLARATION
 
     def test_handler_map_excludes_other_kinds(self) -> None:
         result = derive_handler_map_for([_CREATE_BLOB_DECLARATION], ToolKind.DISCOVERY)
