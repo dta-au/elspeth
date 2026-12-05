@@ -67,6 +67,7 @@ from elspeth.web.execution.errors import (
     ExecuteRequestValidationError,
     ExecutionApprovalRequired,
     ExecutionReadinessError,
+    NoCompositionStateError,
     PipelineValidationError,
     RunSessionIntegrityError,
     SemanticContractViolationError,
@@ -1240,15 +1241,7 @@ def create_execution_router() -> APIRouter:
             # Structured 422 with the same payload shape /validate
             # surfaces. Status 422 (Unprocessable Entity) — the
             # request was syntactically valid but the composition
-            # fails plugin-declared semantic contracts. The
-            # bare-ValueError branch below maps to 404 because most
-            # other ValueErrors at this site are state-not-found
-            # cases that echo the caller's own input; semantic
-            # violations are NOT state-not-found and need their own
-            # status. SemanticContractViolationError IS a
-            # ValueError, so this handler MUST sit above the bare
-            # ``except ValueError`` (the catch-order discipline hook
-            # enforces that).
+            # fails plugin-declared semantic contracts.
             raise HTTPException(
                 status_code=422,
                 detail={
@@ -1287,10 +1280,7 @@ def create_execution_router() -> APIRouter:
             # 422 mirrors the SemanticContractViolationError precedent
             # above — the request was syntactically valid but the
             # composition state is not yet executable until the operator
-            # resolves the surfaced placeholders. Placement: above the
-            # ``except ExecuteRequestValidationError`` (which maps to 400)
-            # and the bare ``except ValueError`` (which maps to 404) so
-            # this 422 path is reached for the specific exception type.
+            # resolves the surfaced placeholders.
             raise HTTPException(
                 status_code=422,
                 detail={
@@ -1314,9 +1304,7 @@ def create_execution_router() -> APIRouter:
             # Fail-closed pre-run validation: the composed pipeline failed the
             # dry-run validate_pipeline BEFORE any run was created. 422 mirrors the
             # SemanticContractViolationError precedent (syntactically valid request,
-            # non-executable composition). MUST sit above ``except ValueError`` (404)
-            # and ``except ExecuteRequestValidationError`` (400) — PipelineValidationError
-            # subclasses ValueError. The structured ``errors`` mirror the /validate
+            # non-executable composition). The structured ``errors`` mirror the /validate
             # ValidationResult.errors shape so the frontend banner needs no string parsing.
             raise pipeline_validation_http_exception(exc) from exc
         except PromptFileReviewStale as exc:
@@ -1352,10 +1340,8 @@ def create_execution_router() -> APIRouter:
             # A resolved interpretation review no longer matches the artifact
             # it attested (the strict materializer's drift guards). This is a
             # conflict between stored review evidence and the current
-            # composition, NOT a missing state, so it must not fall into the
-            # bare ``except ValueError`` 404 below. The class subclasses
-            # ValueError, so this handler MUST sit above that arm. The detail is
-            # fixed copy naming the component: the raw integrity message names
+            # composition, not a missing state. The detail is fixed copy
+            # naming the component: the raw integrity message names
             # hash domains and never reaches the response body.
             public_detail = (
                 f"The approved {exc.kind.value} review for {exc.component_type} {exc.component_id!r} "
@@ -1375,13 +1361,9 @@ def create_execution_router() -> APIRouter:
             ) from exc
         except ExecuteRequestValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
-        except ValueError as exc:
-            # Remaining ValueError sources are non-IDOR: the user's
-            # OWN session having no composition state (when state_id
-            # is None). Caller-authored request validation failures
-            # (path allowlist, malformed blob_ref) raise
-            # ExecuteRequestValidationError above and return 400.
-            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except NoCompositionStateError:
+            # An unpinned execute found no checkpoint in the owned session.
+            raise HTTPException(status_code=404, detail="State not found") from None
         finally:
             if not transferred and not obligation.completion_required:
                 await _close_execute_lease_before_transfer(lease, cancellation=request_cancellation, primary=sys.exception())
