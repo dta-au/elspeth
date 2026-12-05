@@ -12,7 +12,9 @@ from __future__ import annotations
 import ast
 import re
 import typing
+from collections.abc import Mapping, MutableMapping, MutableSequence, Sequence
 from pathlib import Path
+from types import UnionType
 from typing import NamedTuple
 
 from elspeth_lints.core.ast_walker import iter_python_files
@@ -24,25 +26,33 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 WEB_SRC = REPO_ROOT / "src" / "elspeth" / "web"
 
 
-def _typed_keys(payload: type, prefix: str, *, mapped_records: bool = False) -> list[str]:
-    """Flatten owned records, optionally spelling dynamic map entries with ``[]`` like comprehensions."""
+def _typed_keys(payload: type, prefix: str) -> list[str]:
+    """Flatten owned records, spelling repeated array and map entries with ``[]``."""
     keys: list[str] = []
     for name, hint in typing.get_type_hints(payload, include_extras=False).items():
         path = f"{prefix}{name}"
         keys.append(path)
-        args = typing.get_args(hint)
-        if typing.is_typeddict(hint):
-            keys.extend(_typed_keys(hint, path + ".", mapped_records=mapped_records))
-        elif typing.get_origin(hint) is list and args and typing.is_typeddict(args[0]):
-            keys.extend(_typed_keys(args[0], path + "[].", mapped_records=mapped_records))
-        elif mapped_records and typing.get_origin(hint) is dict and len(args) == 2 and typing.is_typeddict(args[1]):
-            keys.extend(_typed_keys(args[1], path + "[].", mapped_records=True))
-        else:
-            # ``X | None`` around a record: recurse through the record member.
-            for arg in args:
-                if typing.is_typeddict(arg):
-                    keys.extend(_typed_keys(arg, path + ".", mapped_records=mapped_records))
+        keys.extend(_typed_children(hint, path))
     return keys
+
+
+def _typed_children(hint: object, path: str) -> list[str]:
+    if isinstance(hint, type) and typing.is_typeddict(hint):
+        return _typed_keys(hint, path + ".")
+    origin = typing.get_origin(hint)
+    args = typing.get_args(hint)
+    if origin in (typing.Union, UnionType):
+        return [key for arg in args for key in _typed_children(arg, path)]
+    if origin in (list, Sequence, MutableSequence) and len(args) == 1 and typing.is_typeddict(args[0]):
+        return _typed_keys(args[0], path + "[].")
+    # Homogeneous tuples such as prohibited plugin disclosures ship as arrays.
+    if origin is tuple and len(args) == 2 and args[1] is Ellipsis and typing.is_typeddict(args[0]):
+        return _typed_keys(args[0], path + "[].")
+    if origin in (dict, Mapping, MutableMapping) and len(args) == 2 and typing.is_typeddict(args[1]):
+        if args[0] is not str:
+            raise ValueError(f"{path}: record map keys must be str, got {args[0]!r}")
+        return _typed_keys(args[1], path + "[].")
+    return []
 
 
 def _is_cast(node: ast.AST) -> bool:
