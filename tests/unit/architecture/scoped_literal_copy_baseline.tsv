@@ -31,10 +31,6 @@ src/elspeth/web/composer/turn_effects.py	TurnEvidence.__init__	DeliveryScope	tot
 src/elspeth/web/composer/turn_effects.py	TurnEvidence.__init__	DeliveryScope	total current-page initialization (pinned by tests/unit/web/composer/test_turn_effects.py::test_delivery_state_initializes_each_owned_scope[pages])
 src/elspeth/web/composer/turn_effects.py	TurnEvidence.__init__	DeliveryScope	total current-call initialization (pinned by tests/unit/web/composer/test_turn_effects.py::test_delivery_state_initializes_each_owned_scope[calls])
 src/elspeth/web/sessions/inline_blob_preflight.py	_REFUSAL_LIMIT_BYTES	InlineBlobNotAdmittedReason	deferred: total refusal-to-byte-cap policy; exact-key coverage is outside the approved S2 scope
-src/elspeth/web/sessions/protocol.py	AuditAccessLogRecord.__post_init__	AuditAccessWriterPrincipal	held: writer-principal admission is in protocol.py, excluded from the file-disjoint F12 work
 src/elspeth/web/sessions/protocol.py	LEGAL_RUN_TRANSITIONS	SessionRunStatus	total mapping (pinned by tests/unit/web/sessions/test_protocol.py::TestRunRecord::test_run_status_literal_and_transition_table_share_one_source_of_truth)
 src/elspeth/web/sessions/protocol.py	LEGAL_RUN_TRANSITIONS	TerminalSessionRunStatus	held: explicit running targets in protocol.py; test_protocol.py::TestRunRecord::test_running_can_transition_to_new_terminal_states checks required destinations, not exact parity
-src/elspeth/web/sessions/protocol.py	RunRecord.__post_init__	OperatorCompletionSessionRunStatus	held: Landscape ID requirement is in protocol.py, excluded from the file-disjoint F12 work
-src/elspeth/web/sessions/routes/operation_receipts.py	_SAFE_FAILURES	OperationReceiptFailureCode	held: F12 route exclusion; total public HTTP status and detail policy
-src/elspeth/web/sessions/routes/workflow/library.py	_curate	LibraryAction	held: F12 route exclusion; total audit writer dispatch
-src/elspeth/web/sessions/routes/workflow/library.py	_curate	LibraryAction	held: F12 route exclusion; total library mutation dispatch
+src/elspeth/web/sessions/routes/operation_receipts.py	_SAFE_FAILURES	OperationReceiptFailureCode	total public HTTP status and detail policy (pinned by tests/unit/web/sessions/test_session_route_mapping_coverage.py::test_safe_receipt_failure_mapping_matches_the_failure_code_owner)

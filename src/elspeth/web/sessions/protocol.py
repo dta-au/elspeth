@@ -53,6 +53,7 @@ from elspeth.contracts.composer_state import CompositionSourcesColumn
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields, require_int
 from elspeth.contracts.hashing import canonical_json, is_lower_sha256_hex
+from elspeth.contracts.literal_values import literal_values
 from elspeth.web.coordination.approval_authority import ApprovalGateInputs
 from elspeth.web.coordination.contracts import (
     ArchiveDeleteReconciliation,
@@ -245,6 +246,7 @@ COMPOSITION_STATE_PROVENANCE_VALUES: frozenset[str] = frozenset(get_args(Composi
 SESSION_RUN_STATUS_VALUES: frozenset[str] = frozenset(get_args(SessionRunStatus))
 SESSION_TERMINAL_RUN_STATUS_VALUES: frozenset[str] = frozenset(get_args(TerminalSessionRunStatus))
 OPERATOR_COMPLETION_RUN_STATUS_VALUES: frozenset[str] = frozenset(get_args(OperatorCompletionSessionRunStatus))
+_AUDIT_ACCESS_WRITER_PRINCIPAL_VALUES: frozenset[str] = frozenset(literal_values(AuditAccessWriterPrincipal))
 SESSION_RUN_EVENT_TYPE_VALUES: frozenset[str] = frozenset(get_args(SessionRunEventType))
 _RUN_COUNTER_FIELDS: tuple[str, ...] = (
     "rows_processed",
@@ -1631,7 +1633,7 @@ class AuditAccessLogRecord:
     writer_principal: AuditAccessWriterPrincipal
 
     def __post_init__(self) -> None:
-        if self.writer_principal not in {"audit_grade_view", "admin_tool", "workflow_inspect"}:
+        if self.writer_principal not in _AUDIT_ACCESS_WRITER_PRINCIPAL_VALUES:
             raise AuditIntegrityError("audit_access_log.writer_principal is invalid")
         freeze_fields(self, "query_args")
 
@@ -1669,15 +1671,15 @@ class RunRecord:
             raise AuditIntegrityError(f"Tier 1: runs.status is {self.status!r}, expected one of {sorted(SESSION_RUN_STATUS_VALUES)}")
         if self.status in SESSION_TERMINAL_RUN_STATUS_VALUES and self.finished_at is None:
             raise AuditIntegrityError(f"Tier 1: terminal runs.finished_at is NULL for status={self.status!r}")
-        # Phase 2.2 (elspeth-0de989c56d): the four operator-completion terminal
-        # values (completed / completed_with_failures / empty) all imply the
+        # Phase 2.2 (elspeth-0de989c56d): the operator-completion terminal
+        # statuses imply that the
         # run reached the engine-completion path and produced a Landscape
         # audit record.  `failed` may or may not have a Landscape ID — the
         # engine takes the failed path on exceptions before any Landscape
         # write, so requiring a Landscape ID would crash legitimate
         # exception-bounded shapes.  `cancelled` is signal-bounded; same
         # rationale.
-        if self.status in {"completed", "completed_with_failures", "empty"} and not self.landscape_run_id:
+        if self.status in OPERATOR_COMPLETION_RUN_STATUS_VALUES and not self.landscape_run_id:
             raise AuditIntegrityError(f"Tier 1: status={self.status!r} run is missing landscape_run_id")
         if self.status == "failed" and not self.error:
             raise AuditIntegrityError("Tier 1: failed run is missing error")

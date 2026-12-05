@@ -13,11 +13,10 @@ from uuid import UUID
 from sqlalchemy import Connection, select
 
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json
 from elspeth.web.composer.graph_recovery import GraphRecoveryContext, GraphRecoveryIntent, qualify_editable_checkpoint
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
-from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.converters import composition_payload_from_record
 from elspeth.web.sessions.models import composition_states_table
 from elspeth.web.sessions.protocol import CompositionStateData, CompositionStateRecord
 from elspeth.web.sessions.state_envelope import unwrap_state_column
@@ -139,16 +138,13 @@ def read_editable_checkpoint(conn: Connection, session_id: UUID, state_id: UUID)
         derived_from_state_id=None,
         composer_meta=None,
     )
-    state = state_from_record(record)
-    original = {
-        "version": record.version,
-        "sources": deep_thaw(record.sources) if record.sources is not None else {},
-        "nodes": deep_thaw(record.nodes) if record.nodes is not None else [],
-        "edges": deep_thaw(record.edges) if record.edges is not None else [],
-        "outputs": deep_thaw(record.outputs) if record.outputs is not None else [],
-        "metadata": deep_thaw(record.metadata_),
-    }
-    if canonical_json(original) != canonical_json(state.to_dict()):
+    original = composition_payload_from_record(record)
+    try:
+        original_json = canonical_json(original)
+    finally:
+        # Admission's refusal takes precedence if both operations fail.
+        state = CompositionState.from_dict(original)
+    if original_json != canonical_json(state.to_dict()):
         raise GraphRecoveryTargetUnavailable("Recovery target cannot be reconstructed without changing content")
     if not qualify_editable_checkpoint(state).eligible:
         raise GraphRecoveryTargetUnavailable("Recovery target is not an editable checkpoint")

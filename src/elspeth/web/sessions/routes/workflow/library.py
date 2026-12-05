@@ -23,6 +23,7 @@ from elspeth.web.coordination.library_authority import (
     LibraryAuthorityRefusal,
     LibraryCompartmentNotConfigured,
     LibraryCurated,
+    LibraryCurationAction,
     LibraryCuratorIsPublisher,
     LibraryEntryAlreadyCurated,
     LibraryEntryNeedsProfileBoundSource,
@@ -50,7 +51,6 @@ from elspeth.web.sessions.schemas import CompositionStateResponse
 from elspeth.web.validation import reject_credential_material
 
 LibraryView = Literal["accepted", "queue", "mine"]
-LibraryAction = Literal["accepted", "rejected", "deprecated", "recalled"]
 
 
 class LibraryErrorDetail(TypedDict):
@@ -259,7 +259,7 @@ async def _curate(
     entry_id: str,
     curator: UserIdentity,
     note: str | None,
-    action: LibraryAction,
+    action: LibraryCurationAction,
 ) -> LibraryEntryView:
     recorder = _recorder(request)
     authority = _authority(request)

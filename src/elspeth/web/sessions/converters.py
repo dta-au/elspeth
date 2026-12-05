@@ -12,13 +12,27 @@ from a route module.
 
 from __future__ import annotations
 
+from typing import TypedDict
+
 from pydantic import JsonValue
 
+from elspeth.contracts.composer_state import CompositionJsonObject
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer._state_json import thaw_composition_column
 from elspeth.web.composer.state import CompositionRestoreError, CompositionState
 from elspeth.web.composer.yaml_generator import LoweredPipelineDocument, generate_pipeline_dict
 from elspeth.web.sessions.protocol import CompositionStateRecord
+
+
+class CompositionColumnPayload(TypedDict):
+    """The complete, pre-admission JSON projection of a session graph."""
+
+    version: int
+    sources: CompositionJsonObject
+    nodes: list[JsonValue]
+    edges: list[JsonValue]
+    outputs: list[JsonValue]
+    metadata: JsonValue
 
 
 def _thaw_column(value: object, field: str) -> JsonValue:
@@ -39,37 +53,50 @@ def _state_collection(value: object, field_name: str) -> list[JsonValue]:
     return collection
 
 
-def state_from_record(record: CompositionStateRecord) -> CompositionState:
-    """Reconstruct a CompositionState from a CompositionStateRecord.
+def composition_payload_from_columns(
+    *,
+    version: int,
+    sources: object,
+    nodes: object,
+    edges: object,
+    outputs: object,
+    metadata: object,
+) -> CompositionColumnPayload:
+    """Project stored columns to fresh JSON for admission, not persistence."""
+    # SQL NULL means no sources have been authored. CompositionState's wire
+    # shape represents the same draft as an explicit empty mapping.
+    raw_sources = _thaw_column(sources, "composition.sources") if sources is not None else {}
+    if type(raw_sources) is not dict:
+        raise CompositionRestoreError("Composition state sources must be a mapping")
 
-    Thaws frozen container fields (MappingProxyType, tuple) back to plain
-    dicts/lists so CompositionState.from_dict() can re-freeze them.
+    return {
+        "version": version,
+        "sources": raw_sources,
+        "nodes": _state_collection(nodes, "nodes"),
+        "edges": _state_collection(edges, "edges"),
+        "outputs": _state_collection(outputs, "outputs"),
+        "metadata": _thaw_column(metadata, "composition.metadata"),
+    }
 
-    Every refusal is a ``CompositionRestoreError``: this is the restore
-    boundary for stored rows, and callers classify an unreadable row by that
-    one type. Tier 1: metadata_ must always be populated; a None here is
-    database corruption or a migration gap.
 
-    """
+def composition_payload_from_record(record: CompositionStateRecord) -> CompositionColumnPayload:
+    """Project an owned row and keep its required metadata check at this boundary."""
     if record.metadata_ is None:
         msg = f"CompositionStateRecord {record.id} has None metadata_ — database corruption or migration gap"
         raise CompositionRestoreError(msg)
+    return composition_payload_from_columns(
+        version=record.version,
+        sources=record.sources,
+        nodes=record.nodes,
+        edges=record.edges,
+        outputs=record.outputs,
+        metadata=record.metadata_,
+    )
 
-    # SQL NULL means no sources have been authored. CompositionState's wire
-    # shape represents the same draft as an explicit empty mapping.
-    sources = _thaw_column(record.sources, "composition.sources") if record.sources is not None else {}
-    if type(sources) is not dict:
-        raise CompositionRestoreError("Composition state sources must be a mapping")
 
-    state_dict = {
-        "version": record.version,
-        "sources": sources,
-        "nodes": _state_collection(record.nodes, "nodes"),
-        "edges": _state_collection(record.edges, "edges"),
-        "outputs": _state_collection(record.outputs, "outputs"),
-        "metadata": _thaw_column(record.metadata_, "composition.metadata"),
-    }
-    return CompositionState.from_dict(state_dict)
+def state_from_record(record: CompositionStateRecord) -> CompositionState:
+    """Restore a stored row, reporting an unreadable composition as ``CompositionRestoreError``."""
+    return CompositionState.from_dict(composition_payload_from_record(record))
 
 
 def state_from_committed_record(record: CompositionStateRecord) -> CompositionState:
