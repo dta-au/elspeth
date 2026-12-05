@@ -1,6 +1,6 @@
 # Composer behavior hardening implementation plan
 
-Build on `impl/393-composer-types` at `0186a309` (release 0.8.21). The goal is to detect mistakes where ELSPETH owns a decision and to preserve existing Web, MCP, provider, proposal and storage behavior. Implement the slices in order. On each parent, capture affected behavior first, commit the slice and have a separate reviewer check it before advancing.
+Build on `impl/393-composer-types` at `2e6a1382` (release 0.8.21). The goal is to detect mistakes where ELSPETH owns a decision and to preserve existing Web, MCP, provider, proposal and storage behavior. Implement the slices in order. On each parent, capture affected behavior first, commit the slice and have a separate reviewer check it before advancing.
 
 ## Acceptance for every slice
 
@@ -43,7 +43,7 @@ Build on `impl/393-composer-types` at `0186a309` (release 0.8.21). The goal is t
 - [ ] Narrow source, node, edge and output in that order, one independently checked change per section. Inspect each `from_dict` and all direct callers. Keep the raw input broad where it truly is unvalidated. Form an owned record or pass named extracted values immediately after the existing lookups and normalization. Carry proven types to downstream consumers; use opaque leaves for unvalidated values. Preserve actual direct inputs, mapping behavior, key access order, failure types and coalesce/row-union normalization. A blanket conversion from dict to Mapping or a cast earns no credit.
 - [ ] For each section cover canonical writer→reader→writer, absent keys, explicit nulls, extra keys, misleading scalar types and first failure when multiple fields are malformed. Include supported singular/plural source precedence, node branch forms, nullable edge fields and output failure routes. Check ordinary reader, persisted converter and proposal guard, including refusal with no state/event change. Record a section-specific static mistake now caught, actual census effect, and rerun existing hash fixtures.
 
-Release review compares the complete stack to 0186a309, the independent per-slice reviews, and the current state bytes against the .21 historical examples. Keep the work local on the implementation branch.
+Release review compares the complete stack to 2e6a1382, the independent per-slice reviews, and the current state bytes against the .21 historical examples. Keep the work local on the implementation branch.
 
 ### Storage review refinements
 

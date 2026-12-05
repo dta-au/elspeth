@@ -1,6 +1,6 @@
 # Composer contract inventory on release 0.8.21
 
-The inventory starts at `dc37104c`. The synchronous registry contained 44 declarations. All 21 discovery declarations already had a selected response contract. The 23 mutation declarations use the mutation result path. The census counted 832 soft annotations in 80 Composer files, plus 23 boundary-parsed sites. Closed sets of text values also need an inventory because a parameter annotated `str` does not appear in those counts.
+The inventory starts at `505a27d5`. The synchronous registry contained 44 declarations. All 21 discovery declarations already had a selected response contract. The 23 mutation declarations use the mutation result path. The census counted 832 soft annotations in 80 Composer files, plus 23 boundary-parsed sites. Closed sets of text values also need an inventory because a parameter annotated `str` does not appear in those counts.
 
 ## Registered tools
 
@@ -55,6 +55,6 @@ The tracked census and its counting rules are in `config/cicd/soft-mapping-censu
 | Checkpoint | Web Composer soft annotations | Repository soft annotations |
 | --- | ---: | ---: |
 | Release base `ffa7e672` | 868 | 2,615 |
-| Eight original slices through `0186a309` | 841 | 2,592 |
-| Planner and state hardening through `dc37104c` | 832 | 2,570 |
-| Current-format restore and diagnostic projections through `2f839983` | 814 | 2,553 |
+| Eight original slices through `2e6a1382` | 841 | 2,592 |
+| Planner and state hardening through `505a27d5` | 832 | 2,570 |
+| Current-format restore and diagnostic projections through `209aad45` | 814 | 2,553 |
