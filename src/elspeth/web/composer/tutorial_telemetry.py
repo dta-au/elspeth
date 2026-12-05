@@ -8,11 +8,12 @@ import structlog
 from opentelemetry import metrics
 
 from elspeth.contracts import errors as contract_errors
+from elspeth.contracts.literal_values import literal_values
 
 _log = structlog.get_logger(__name__)
 
 _CompletionPath = Literal["first_time", "skip", "retake", "repeat", "exit"]
-_COMPLETION_PATHS: frozenset[str] = frozenset({"first_time", "skip", "retake", "repeat", "exit"})
+_COMPLETION_PATHS: frozenset[str] = frozenset(literal_values(_CompletionPath))
 
 _meter = metrics.get_meter(__name__)
 _TUTORIAL_COMPLETED_COUNTER = _meter.create_counter(

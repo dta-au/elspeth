@@ -18,6 +18,7 @@ from opentelemetry import metrics
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from sqlalchemy import Engine
 
+from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.plugin_assistance import PluginAssistanceExample
@@ -2555,13 +2556,16 @@ class _AuditInfoPayload(TypedDict):
     audit_export_summary: str
 
 
+_AUDIT_INFO_PAYLOAD_KEYS = frozenset[str]().union(*resolve_payload_schema_key_sets(_AuditInfoPayload))
+
+
 def _admit_audit_info(value: object) -> AuditInfoResponse:
     if type(value) is AuditInfoResponse:
         enabled = value.enabled
         modifiable = value.composer_modifiable
         summary = value.summary
         export = value.audit_export_summary
-    elif isinstance(value, Mapping) and value.keys() == {"enabled", "composer_modifiable", "summary", "audit_export_summary"}:
+    elif isinstance(value, Mapping) and value.keys() == _AUDIT_INFO_PAYLOAD_KEYS:
         enabled = value["enabled"]
         modifiable = value["composer_modifiable"]
         summary = value["summary"]

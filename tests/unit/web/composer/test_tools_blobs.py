@@ -387,15 +387,19 @@ class TestBlobTools:
         assert _default_source(result.updated_state) is not None
         assert _default_source(result.updated_state).plugin == "text"
 
-    def test_set_source_from_jsonl_blob_uses_json_plugin_with_format(self) -> None:
-        """Regression: JSONL MIME types must resolve to 'json' plugin with format='jsonl'."""
+    @pytest.mark.parametrize(
+        ("mime_type", "expected_format"),
+        [("application/json", None), ("application/x-jsonlines", "jsonl"), ("application/jsonl", "jsonl"), ("text/jsonl", "jsonl")],
+    )
+    def test_set_source_from_json_blob_uses_json_plugin_with_format(self, mime_type: str, expected_format: str | None) -> None:
+        """JSONL MIME types must resolve to 'json' with format='jsonl'."""
         from elspeth.web.sessions.models import blobs_table
 
         state = _empty_state()
         catalog = _mock_catalog()
 
         with self.engine.begin() as conn:
-            conn.execute(blobs_table.update().where(blobs_table.c.id == self.blob_id).values(mime_type="application/x-jsonlines"))
+            conn.execute(blobs_table.update().where(blobs_table.c.id == self.blob_id).values(mime_type=mime_type))
 
         result = execute_tool(
             "set_source_from_blob",
@@ -410,7 +414,7 @@ class TestBlobTools:
         assert result.success is True
         assert _default_source(result.updated_state) is not None
         assert _default_source(result.updated_state).plugin == "json"
-        assert _default_source(result.updated_state).options["format"] == "jsonl"
+        assert _default_source(result.updated_state).options.get("format") == expected_format
 
     def test_set_source_from_blob_merges_caller_options(self) -> None:
         """Caller-provided options are merged with blob-derived options.
@@ -5027,3 +5031,10 @@ class TestBlobCompositionReferenceGuards:
             result = self._delete(_empty_state(), authority, context)
         assert result.success is True, f"delete of an unreferenced blob must succeed: {result.data}"
         assert not self.storage_path.exists()
+
+
+def test_blob_to_source_table_covers_exactly_the_supported_mime_types() -> None:
+    from elspeth.contracts.blobs import ALLOWED_MIME_TYPES
+    from elspeth.web.composer.tools.sources import _MIME_TO_SOURCE
+
+    assert _MIME_TO_SOURCE.keys() == ALLOWED_MIME_TYPES
