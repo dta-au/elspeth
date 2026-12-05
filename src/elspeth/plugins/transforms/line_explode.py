@@ -342,7 +342,7 @@ class LineExplode(BaseTransform):
     name = "line_explode"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:25cd21caa2c36295"
+    source_file_hash: str | None = "sha256:37d715d82f80aedb"
     config_model = LineExplodeConfig
     usage_when_to_use: str = (
         "Use to split one newline-framed text field into rows while preserving the rest of the input "
@@ -440,8 +440,8 @@ class LineExplode(BaseTransform):
                 composer_hints=(
                     "source_field must contain newline-framed, line-compatible, or unconstrained free text — compact text yields a single row with the whole content.",
                     "Producer compatibility: web_scrape with format: 'markdown' or text_separator: '\\n' works; format: 'text' with whitespace separator does NOT.",
-                    "Generated text qualifies: put line_explode between an llm producer and a text sink, because the text sink writes one line per row and diverts any value containing CR or LF.",
-                    "If you need to split on a non-newline delimiter, use field_mapper + value_transform first to insert newlines.",
+                    "Unconstrained text from llm qualifies. The text sink writes one line per row and diverts values containing CR or LF.",
+                    "line_explode splits at line boundaries and does not take a custom delimiter.",
                 ),
             )
         if issue_code != "line_explode.source_field.line_framed_text":
@@ -456,23 +456,15 @@ class LineExplode(BaseTransform):
                 "deaggregation. The producer must emit newline-framed, "
                 "line-compatible, or unconstrained free text.\n"
                 "\n"
-                "A GENERATIVE producer (the llm source or transform) declares "
-                "text_framing=unconstrained and SATISFIES this requirement — "
-                "whether a model emits a newline is not knowable before the "
-                "run, and splitting that text is legitimate rather than a "
-                "compromise. It is how generated multiline text reaches a "
-                "file, because the text sink writes one line per row and "
-                "diverts any value containing CR or LF. So if you are reading "
-                "this for an llm producer, the fix is not to remove "
-                "line_explode."
+                "The llm source and single-query llm transform expose raw model text in response_field. "
+                "Unconstrained model text satisfies this requirement even when it contains no newline. "
+                "line_explode emits each line in output_field. The text sink reads its configured field, "
+                "writes one line per row, and diverts values containing CR or LF."
             ),
             suggested_fixes=(
                 "Configure the upstream producer to emit newline-framed text "
                 "(for web_scrape: text_separator: '\\n', or use format: markdown).",
                 "Choose a producer whose output_semantics() declares a text_framing of newline_framed, line_compatible, or unconstrained.",
-                "Writing generated text to a file: author llm -> line_explode -> text, "
-                "with line_explode's source_field set to the llm response_field and the "
-                "text sink's field set to line_explode's output_field.",
             ),
         )
 
