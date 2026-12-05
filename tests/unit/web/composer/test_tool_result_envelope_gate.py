@@ -182,7 +182,7 @@ _DATA_HELPER_PAYLOADS: dict[str, type | _ListPayload | _Literal | None] = {
     "_blob_inventory_entries": _Literal(TOOLS_DIR / "blobs.py", "_blob_inventory_entries"),
     "_blob_inline_descriptors": _ListPayload(blobs.BlobInlineDescriptor),
     "facts_to_dict": _Literal(COMPOSER / "source_inspection.py", "facts_to_dict"),
-    "diff_states": _Literal(COMMON, "diff_states"),
+    "diff_states": common._StateDiffPayload,
     "pipeline_state_changes": state_responses.StateChangesPayload,
     "state_inspection_page_payload": state_responses.StateInspectionPagePayload,
     "_transform_index_payload": transforms._TransformIndexPayload,

@@ -991,7 +991,6 @@ allowed_dict_patterns:
   - "src/elspeth/web/composer/tools/generation.py:_execute_list_models:args"
   - "src/elspeth/web/composer/tools/generation.py:_execute_get_audit_info:args"
   - "src/elspeth/web/composer/tools/generation.py:_execute_preview_pipeline:args"
-  - "src/elspeth/web/composer/tools/_common.py:diff_states:return"
   - "src/elspeth/web/composer/redaction.py:redact_source_storage_path:state_dict"
   - "src/elspeth/web/composer/redaction.py:redact_source_storage_path:return"
   # Planner-visible projection of a serialized CompositionState (elspeth-c67fbbbd83):

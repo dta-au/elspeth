@@ -10,9 +10,11 @@ from pydantic import BaseModel, ValidationError
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_assistance import PluginAssistanceExample
-from elspeth.web.composer.state import SourceSpec
+from elspeth.web.composer.state import CompositionState, SourceSpec, ValidationEntry, ValidationSummary
 from elspeth.web.composer.tools import _generation_responses as responses
 from elspeth.web.composer.tools import generation
+from elspeth.web.composer.tools._common import diff_states
+from tests.unit.web.composer.test_state_response_contracts import state_cases
 from tests.unit.web.composer.test_tools import (
     _empty_state,
     _handoff_strict_preflight,
@@ -322,3 +324,60 @@ def test_revalidation_checks_nested_owned_values_and_nominal_subclasses(producer
     impostor = ImpostorExplanation.model_validate(deep_thaw(producer_results["explain_exact"].data))
     with pytest.raises(FrameworkBugError):
         responses.EXPLAIN_VALIDATION_ERROR_RESPONSE_CONTRACT.admit(impostor)
+
+
+def test_raw_state_diff_keeps_historical_values_and_insertion_order() -> None:
+    baseline = state_cases()["full"][0].to_dict()
+    current = state_cases()["full"][0].to_dict()
+    baseline["version"] = 1.5
+    source = baseline["sources"]["source"]
+    baseline["sources"] = {41: source, 35: source, 21: source}
+    current["sources"] = {53: source, 29: source, 41: {**source, "description": "Edited source"}}
+    for family, identifier, changed_field in (
+        ("nodes", "id", "description"),
+        ("edges", "id", "label"),
+        ("outputs", "name", "description"),
+    ):
+        record = baseline[family][0]
+        baseline[family] = [{**record, identifier: item} for item in (25, 20, 12)]
+        current[family] = [{**record, identifier: item} for item in (35, 30)] + [{**record, identifier: 12, changed_field: "Edited record"}]
+
+    baseline_validation = ValidationSummary(
+        True,
+        (),
+        tuple(ValidationEntry("pipeline", message, "low") for message in ("old z", "same", "old a", "old z")),
+    )
+    current_validation = ValidationSummary(
+        True,
+        (),
+        tuple(ValidationEntry("pipeline", message, "low") for message in ("new z", "same", "new a", "new z")),
+    )
+    raw = diff_states(
+        CompositionState.from_dict(baseline),
+        CompositionState.from_dict(current),
+        baseline_kind="last_validated",
+        baseline_validation=baseline_validation,
+        current_validation=current_validation,
+    )
+    ordered = {"added": [35, 30], "removed": [25, 20], "modified": [12]}
+    expected = {
+        "from_version": 1.5,
+        "sources_changed": True,
+        "metadata_changed": False,
+        "nodes": ordered,
+        "edges": ordered,
+        "outputs": ordered,
+        "baseline_kind": "last_validated",
+        "sources": {"added": [29, 53], "removed": [21, 35], "modified": [41]},
+        "warnings_introduced": ["new a", "new z"],
+        "warnings_resolved": ["old a", "old z"],
+        "total_changes": 16,
+    }
+    assert json.dumps(raw) == json.dumps(expected)
+    for block in (raw["nodes"], raw["edges"], raw["outputs"], raw["sources"]):
+        assert all(type(values) is list for values in block.values())
+    assert raw["nodes"]["added"] is not raw["edges"]["added"]
+    # The raw reporter is not selected discovery admission. The latter
+    # already refuses these historically unchecked values rather than casting.
+    with pytest.raises(FrameworkBugError, match="Malformed generation discovery response"):
+        responses.DIFF_PIPELINE_RESPONSE_CONTRACT.admit(raw)

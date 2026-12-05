@@ -914,3 +914,55 @@ async def test_delete_session_persists_deletion_audit_record() -> None:
 
         await _call_handler(server.request_handlers, "list_sessions", {})
         assert sidecar.read_text(encoding="utf-8").splitlines() == lines
+
+
+@pytest.mark.asyncio
+async def test_diff_pipeline_uses_saved_baseline_from_sdk_on_each_read(tmp_path: Path) -> None:
+    catalog = create_catalog_service()
+    snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
+    web_catalog = PolicyCatalogView.for_trained_operator(catalog, snapshot)
+    probe = _ProbeRecorder()
+    server = create_server(catalog, tmp_path, recorder=probe, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    manager = SessionManager(tmp_path)
+    saved_id, _ = manager.new_session()
+    state, _ = state_cases()["full"]
+    path = manager.save(saved_id, state)
+    saved_bytes, saved_checkout = path.read_bytes(), manager.checkout(saved_id)
+    baseline = saved_checkout.state
+
+    loaded = await _call_handler(server.request_handlers, "load_session", {"session_id": saved_id})
+    assert not loaded.root.isError and json.loads(loaded.root.content[0].text)["success"]
+
+    for source_cleared in (False, True):
+        if source_cleared:
+            cleared = await _call_handler(server.request_handlers, "clear_source", {})
+            assert not cleared.root.isError and json.loads(cleared.root.content[0].text)["success"]
+        mcp = await _call_handler(server.request_handlers, "diff_pipeline", {})
+        assert not mcp.root.isError
+        response = json.loads(mcp.root.content[0].text)
+        current = CompositionState.from_dict(response["state"])
+        web = execute_tool(
+            "diff_pipeline",
+            {},
+            current,
+            web_catalog,
+            baseline=baseline,
+            plugin_snapshot=snapshot,
+            validate_arguments=True,
+        )
+        web_response = json.loads(serialize_admitted_discovery_result(admit_discovery_result("diff_pipeline", web)))
+        assert response["success"] and web_response["success"]
+        assert response["version"] == web_response["version"] == baseline.version + int(source_cleared)
+        assert json.dumps(response["data"]) == json.dumps(web_response["data"])
+        assert response["data"]["from_version"] == baseline.version
+        assert response["data"]["sources_changed"] is source_cleared
+        assert "baseline_kind" not in response["data"]
+        if source_cleared:
+            assert list(response["data"]["sources"]) == ["added", "removed", "modified"]
+            assert response["data"]["sources"] == {"added": [], "removed": ["source"], "modified": []}
+            assert response["data"]["total_changes"] == 1
+        else:
+            assert "sources" not in response["data"] and response["data"]["total_changes"] == 0
+        assert probe.invocations[-1].status == ComposerToolStatus.SUCCESS
+
+    assert path.read_bytes() == saved_bytes and manager.checkout(saved_id) == saved_checkout
