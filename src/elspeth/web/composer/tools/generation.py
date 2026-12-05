@@ -20,6 +20,7 @@ from sqlalchemy import Engine
 
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.plugin_protocols import SinkProtocol, SourceProtocol, TransformProtocol
 from elspeth.contracts.schema import FieldDefinition, get_aggregation_contract_options, get_raw_schema_config
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
@@ -2402,6 +2403,14 @@ def _execute_get_plugin_assistance(
     manager inconsistencies propagate through their fault owners.
     """
     validated = _validate_mutation_arguments(GetPluginAssistanceArgumentsModel, args, "get_plugin_assistance arguments")
+    return _get_plugin_assistance_admitted(validated, state, context)
+
+
+def _get_plugin_assistance_admitted(
+    validated: GetPluginAssistanceArgumentsModel,
+    state: CompositionState,
+    context: ToolContext,
+) -> ToolResult:
     plugin_type = validated.plugin_type
     plugin_name = validated.plugin_name
     issue_code = validated.issue_code
@@ -2412,8 +2421,9 @@ def _execute_get_plugin_assistance(
     context.catalog.get_schema(plugin_type, plugin_name)
 
     manager = get_shared_plugin_manager()
+    plugin_cls: type[SourceProtocol] | type[TransformProtocol] | type[SinkProtocol]
     if plugin_type == "source":
-        plugin_cls: Any = manager.get_source_by_name(plugin_name)
+        plugin_cls = manager.get_source_by_name(plugin_name)
     elif plugin_type == "transform":
         plugin_cls = manager.get_transform_by_name(plugin_name)
     else:
