@@ -61,7 +61,17 @@ from elspeth.web.composer import discovery_response, pipeline_commit, provider_d
 from elspeth.web.composer import tool_result_envelope as env
 from elspeth.web.composer.prompts import build_system_prompt
 from elspeth.web.composer.tools import _common as common
-from elspeth.web.composer.tools import _dispatch, _registry, blobs, reports, secrets, state_responses, transforms
+from elspeth.web.composer.tools import (
+    _dispatch,
+    _generation_responses,
+    _registry,
+    blobs,
+    generation,
+    reports,
+    secrets,
+    state_responses,
+    transforms,
+)
 from elspeth.web.composer.tools._dispatch import get_tool_definitions
 from elspeth.web.composer.tools.prompt_target_responses import PromptTargetMetadata
 from elspeth.web.composer.tools.schema_contract import canonical_set_pipeline_schema
@@ -185,7 +195,7 @@ _DATA_HELPER_PAYLOADS: dict[str, type | _ListPayload | _Literal | None] = {
     "_serialize_output": _Literal(COMMON, "_serialize_output"),
     "_serialize_set_pipeline_node": common._SetPipelineNodePayload,
     "_serialize_node": common._SetPipelineNodePayload,
-    "_serialize_plugin_assistance_example": _Literal(TOOLS_DIR / "generation.py", "_serialize_plugin_assistance_example"),
+    "_serialize_plugin_assistance_example": generation._PluginAssistanceExamplePayload,
 }
 
 # A type attribution whose helper is not defined under ``web/composer``, and where its payload IS
@@ -2723,6 +2733,36 @@ def test_producer_and_selected_payload_types_have_the_registered_keys_and_presen
     assert keys_and_optional_fields(common.ToolValidationPayload) == (env.VALIDATION_KEYS, ())
     assert keys_and_optional_fields(common._ValidationDeltaPayload) == (env.VALIDATION_DELTA_KEYS, ())
     assert keys_and_optional_fields(pipeline_commit._PipelineContentHashExtension) == (env.TOOL_RESULT_POST_DISPATCH_KEYS, ())
+
+
+def test_plugin_assistance_producer_types_and_literals_keep_the_same_wire_keys() -> None:
+    path = TOOLS_DIR / "generation.py"
+    tree = _parse(path)
+    constants = _module_str_constants(tree, path)
+    site = _display(path)
+    root = generation._PluginAssistancePayload
+    example = generation._PluginAssistanceExamplePayload
+    root_required, root_optional = resolve_payload_schema_key_sets(root)
+    example_required, example_optional = resolve_payload_schema_key_sets(example)
+    selected_fields = _generation_responses.AssistanceResponse.model_fields
+    assert all(field.is_required() for field in selected_fields.values())
+    assert tuple(typing.get_type_hints(root)) == tuple(selected_fields)
+    assert root_required == set(selected_fields) and not root_optional
+    assert tuple(typing.get_type_hints(example)) == ("title", "before", "after")
+    assert example_required == {"title", "before", "after"} and not example_optional
+
+    example_producer = _function(tree, "_serialize_plugin_assistance_example")
+    example_literal = [node.value for node in ast.walk(example_producer) if isinstance(node, ast.Return)]
+    assert len(example_literal) == 1
+    assert tuple(_dict_literal_keys(example_literal[0], "", site, constants)) == tuple(typing.get_type_hints(example))
+
+    producer = _function(tree, "_get_plugin_assistance_admitted")
+    payloads = list(_assignments_to(producer, "payload"))
+    assert len(payloads) == 2
+    root_keys = tuple(f"data.{key}" for key in selected_fields)
+    flattened = tuple(_typed_keys(root, "data."))
+    assert {tuple(_dict_literal_keys(literal, "data.", site, constants)) for literal, _, _ in payloads} == {root_keys, flattened}
+    assert {row.key for row in _tool_data_sites(files=[path]) if row.tool == "get_plugin_assistance"} == set(flattened)
 
 
 def test_delta_and_echo_literal_keys_equal_the_registry() -> None:

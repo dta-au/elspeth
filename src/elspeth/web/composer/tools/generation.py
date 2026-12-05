@@ -20,6 +20,7 @@ from sqlalchemy import Engine
 
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.plugin_assistance import PluginAssistanceExample
 from elspeth.contracts.plugin_protocols import SinkProtocol, SourceProtocol, TransformProtocol
 from elspeth.contracts.schema import FieldDefinition, get_aggregation_contract_options, get_raw_schema_config
 from elspeth.contracts.session_operation import SessionOperationContext
@@ -2354,9 +2355,24 @@ _EXPLAIN_VALIDATION_ERROR_DECLARATION = ToolDeclaration(
 )
 
 
-def _serialize_plugin_assistance_example(
-    example: Any,
-) -> dict[str, Any]:
+class _PluginAssistanceExamplePayload(TypedDict):
+    title: str
+    # Open plugin config; the selected response contract admits the JSON leaves.
+    before: dict[str, object] | None
+    after: dict[str, object] | None
+
+
+class _PluginAssistancePayload(TypedDict):
+    plugin_type: PluginKind
+    plugin_name: str
+    issue_code: str | None
+    summary: str | None
+    suggested_fixes: list[str]
+    examples: list[_PluginAssistanceExamplePayload]
+    composer_hints: list[str]
+
+
+def _serialize_plugin_assistance_example(example: PluginAssistanceExample) -> _PluginAssistanceExamplePayload:
     """Serialize a PluginAssistanceExample for LLM consumption.
 
     Mirrors the serialize-at-the-boundary pattern used by
@@ -2434,7 +2450,7 @@ def _get_plugin_assistance_admitted(
         assistance = context.catalog.project_agent_assistance(plugin_type, plugin_name, assistance)
 
     if assistance is None:
-        payload: dict[str, Any] = {
+        payload: _PluginAssistancePayload = {
             "plugin_type": plugin_type,
             "plugin_name": plugin_name,
             "issue_code": issue_code,

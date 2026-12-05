@@ -1015,7 +1015,6 @@ allowed_dict_patterns:
   - "src/elspeth/web/composer/tools/_common.py:_serialize_source:return"
   - "src/elspeth/web/composer/tools/_common.py:_serialize_output:return"
   - "src/elspeth/web/composer/tools/_common.py:_serialize_edge:return"
-  - "src/elspeth/web/composer/tools/generation.py:_serialize_plugin_assistance_example:return"
   # Prevalidation helpers — options dicts are user-authored plugin config (Tier 3)
   - "src/elspeth/web/composer/tools/_common.py:_mask_pending_interpretation_placeholders_for_authoring_validation:options"
   - "src/elspeth/web/composer/tools/_common.py:_validate_sink_path:options"
