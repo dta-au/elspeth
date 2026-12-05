@@ -787,6 +787,95 @@ async def test_owned_edge_proposal_refuses_without_publishing_state_proposal_or_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["canonical", "missing-route", "null-description", "numeric-name", "numeric-route"])
+async def test_owned_output_proposal_refuses_without_publishing_state_proposal_or_event(service, shape: str) -> None:
+    session_id = (await service.create_session("alice", "Owned output proposal", "local")).id
+    standing = await service.save_composition_state(
+        session_id, CompositionStateData(metadata_={"name": "Before", "description": ""}), provenance="session_seed"
+    )
+    base = PresentBase(state_id=standing.id, composition_content_hash=composition_content_hash(state_from_record(standing)))
+    output: dict[str, object] = {"name": "out", "plugin": "json", "options": {}, "on_write_failure": "discard"}
+    authority = {
+        "authority_kind": OWNED_COMPOSITION_STATE_AUTHORITY,
+        "sources": {"source": {"plugin": "csv", "on_success": "out", "options": {}, "on_validation_failure": "discard"}},
+        "nodes": [],
+        "edges": [],
+        "outputs": [output],
+        "metadata": {"name": "Proposed", "description": ""},
+    }
+    public = redact_tool_call_arguments(
+        "set_pipeline", owned_composition_state_review_arguments(authority), telemetry=NoopRedactionTelemetry()
+    )
+    before = (await service.list_composition_proposals(session_id), await service.list_proposal_events(session_id))
+    with service._engine.connect() as conn:
+        saved_states = conn.execute(select(composition_states_table).where(composition_states_table.c.session_id == str(session_id))).all()
+
+    supplied = dict(output)
+    if shape == "missing-route":
+        del supplied["on_write_failure"]
+        with pytest.raises(AuditIntegrityError, match=r"^owned composition-state authority payload is malformed$") as malformed:
+            _pipeline_plan_result(pipeline={**authority, "outputs": [supplied]}, base=base)
+        assert type(malformed.value.__cause__) is KeyError
+        assert malformed.value.__cause__.args == ("on_write_failure",)
+    elif shape == "null-description":
+        supplied["description"] = None
+        with pytest.raises(
+            AuditIntegrityError, match=r"^owned composition-state authority encodes an absent optional field as an explicit null$"
+        ):
+            _pipeline_plan_result(pipeline={**authority, "outputs": [supplied]}, base=base)
+    else:
+        rejected_field = None
+        if shape == "numeric-name":
+            supplied["name"] = 19
+            rejected_field = "sink_name"
+        if shape == "numeric-route":
+            supplied["on_write_failure"] = 22
+            rejected_field = "on_write_failure"
+        plan = _pipeline_plan_result(pipeline={**authority, "outputs": [supplied]}, base=base)
+        assert deep_thaw(plan.proposal.pipeline["outputs"]) == [supplied]
+        async with _session_operation_context(service, session_id, SessionOperationKind.COMPOSE) as context:
+
+            async def stage():
+                return await service.create_pipeline_composition_proposal(
+                    session_id=session_id,
+                    plan=plan,
+                    summary="Replace the pipeline.",
+                    rationale="Requested by the user.",
+                    affects=("graph",),
+                    arguments_redacted_json=public,
+                    actor="composer-web:user-alice",
+                    composer_model_identifier="planner-model",
+                    composer_model_version="planner-model-v1",
+                    composer_provider="provider",
+                    session_operation_context=context,
+                )
+
+            if rejected_field is not None:
+                # Both numeric leaves survive the genuine historical round trip.
+                # The actual review manifest requires authored strings.
+                with pytest.raises(ValidationError) as invalid:
+                    await stage()
+                assert [(error["loc"], error["type"]) for error in invalid.value.errors()] == [
+                    (("outputs", 0, rejected_field), "string_type")
+                ]
+            else:
+                staged = await stage()
+                assert [row.id for row in await service.list_composition_proposals(session_id)] == [staged.id]
+                assert [event.event_type for event in await service.list_proposal_events(session_id)] == ["proposal.created"]
+                loaded = await service.get_authoritative_pipeline_proposal(session_id=session_id, proposal_id=staged.id)
+                assert loaded.proposal == plan.proposal
+
+    if shape != "canonical":
+        assert (await service.list_composition_proposals(session_id), await service.list_proposal_events(session_id)) == before
+    assert await service.get_current_state(session_id) == standing
+    with service._engine.connect() as conn:
+        assert (
+            conn.execute(select(composition_states_table).where(composition_states_table.c.session_id == str(session_id))).all()
+            == saved_states
+        )
+
+
+@pytest.mark.asyncio
 async def test_authoritative_pipeline_restore_rejects_non_first_row_union_order_tampering(service) -> None:
     session_id = uuid4()
     with service._engine.begin() as conn:

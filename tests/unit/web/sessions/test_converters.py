@@ -243,6 +243,31 @@ class TestStateFromRecord:
         state = state_from_record(record)
         assert state.outputs == ()
 
+    def test_output_values_thaw_and_emit_in_writer_order(self) -> None:
+        canonical = {
+            "name": "output",
+            "plugin": "json",
+            "options": {"nested": [1, {"item": 2}]},
+            "on_write_failure": " fallback ",
+            "description": "Write rows",
+        }
+        historical = {"name": 17, "plugin": False, "options": [1, 2], "on_write_failure": None}
+        record = _make_record(outputs=[canonical, {**historical, "description": None, "undeclared": 3}])
+        assert record.outputs is not None
+        assert type(record.outputs[1]["options"]) is tuple
+
+        written = state_from_record(record).to_dict()
+        assert json.dumps(written["outputs"], separators=(",", ":")) == json.dumps([canonical, historical], separators=(",", ":"))
+        assert json.dumps(CompositionState.from_dict(written).to_dict(), separators=(",", ":")) == json.dumps(
+            written, separators=(",", ":")
+        )
+
+    def test_missing_output_route_fails_before_later_entries_and_metadata_keys(self) -> None:
+        record = _make_record(outputs=[{"name": None, "plugin": None, "options": None}, {}], metadata_={})
+        with pytest.raises(KeyError) as missing:
+            state_from_record(record)
+        assert missing.value.args == ("on_write_failure",)
+
     def test_all_collections_none(self) -> None:
         """All optional collections None → valid empty state."""
         record = _make_record(sources=None, source=None, nodes=None, edges=None, outputs=None)

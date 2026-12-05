@@ -53,7 +53,7 @@ from elspeth.web.composer.state import (
 from elspeth.web.composer.tools._common import _serialize_full_pipeline_state, _serialize_node
 
 _OWNED_STATE_SPECS = (PipelineMetadata, SourceSpec, NodeSpec, EdgeSpec, OutputSpec)
-_STRICT_RAW_READ_SPECS = (SourceSpec, NodeSpec, EdgeSpec)
+_STRICT_RAW_READ_SPECS = (SourceSpec, NodeSpec, EdgeSpec, OutputSpec)
 
 
 _PAYLOAD_PARAMETER = "d"

@@ -1426,6 +1426,16 @@ class EdgeSpec:
         return legacy_constructor(**fields)
 
 
+class _OutputReadFields(TypedDict):
+    """Selected output fields without authored sink or route admission."""
+
+    name: object
+    plugin: object
+    options: object
+    on_write_failure: object
+    description: object
+
+
 @dataclass(frozen=True, slots=True)
 class OutputSpec:
     """Sink configuration.
@@ -1456,13 +1466,17 @@ class OutputSpec:
         ``description`` defaults to None when absent so sessions persisted
         before the field existed deserialise unchanged.
         """
-        return cls(
-            name=d["name"],
-            plugin=d["plugin"],
-            options=d["options"],
-            on_write_failure=d["on_write_failure"],
-            description=d["description"] if "description" in d else None,
-        )
+        fields: _OutputReadFields = {
+            "name": d["name"],
+            "plugin": d["plugin"],
+            "options": d["options"],
+            "on_write_failure": d["on_write_failure"],
+            "description": d["description"] if "description" in d else None,
+        }
+        # Preserve the inherited constructor and its options freeze without
+        # granting historical values the authored sink and route types.
+        legacy_constructor: Callable[..., Self] = cls
+        return legacy_constructor(**fields)
 
 
 Severity = Literal["high", "medium", "low"]
