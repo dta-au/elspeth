@@ -43,3 +43,5 @@ The current writer defines the snapshot format for both direct restore and propo
 Restore checks structural fields without requiring a draft to be runnable. A named plugin can be unavailable and a required routing decision can be unresolved. Plugin option keys and nested JSON values remain open. Preserve insertion order, duplicates in authored arrays, nullable fields and the writer's omission rules. Compare current-format writer bytes and proposal hashes directly with the release fixtures.
 
 Check the storage adapters too. Copying a checkpoint or applying a proposal must refuse unreadable stored state before publishing a replacement. Shared import must verify the name before it creates a session. See the upgrade notes for existing records that need reinspection. [Upgrade notes](../../../CHANGELOG.md)
+
+The fenced session store takes an internal `CompositionStateData` record. Composer and recovery callers supply graph sections from `CompositionState.to_dict()`. A caller constructing this DTO directly is responsible for supplying admitted graph sections. The store adds checkpoint version, provenance and immutability guarantees.
