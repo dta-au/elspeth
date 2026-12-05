@@ -19,7 +19,7 @@ from elspeth.core.config import AggregationSettings
 from elspeth.web.composer.audit import BufferingRecorder, begin_dispatch, dispatch_with_audit, finish_success
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.protocol import ToolArgumentError
-from elspeth.web.composer.state import CompositionState, NodeSpec
+from elspeth.web.composer.state import CompositionOptionalNullError, CompositionState, NodeSpec
 from elspeth.web.composer.tools import ToolResult, build_set_pipeline_candidate, execute_tool, get_tool_definitions
 from elspeth.web.composer.tools import sessions as sessions_tools
 from elspeth.web.composer.tools import transforms as transforms_tools
@@ -265,6 +265,15 @@ def _stored_count_state(mode: str | None, count: int | None) -> CompositionState
             del payload[key]
     node = NodeSpec.from_dict(payload)
     return replace(_empty_state(), nodes=(node,))
+
+
+@pytest.mark.parametrize("field", ["output_mode", "expected_output_count"])
+def test_stored_count_field_written_as_null_is_refused(field: str) -> None:
+    """The helper above omits absent count fields; a stored explicit null is refused, never read as omitted."""
+    payload = _node(output_mode="transform", expected_output_count=1)
+    payload[field] = None
+    with pytest.raises(CompositionOptionalNullError, match=rf"^node\.{field} must be omitted when absent$"):
+        NodeSpec.from_dict(payload)
 
 
 @pytest.mark.parametrize("authored_mode", ["omitted", None, "transform"])

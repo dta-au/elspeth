@@ -9115,7 +9115,23 @@ class CompositionState:
 
     @classmethod
     def from_dict(cls, data: object) -> Self:
-        """Restore only the current stored composition envelope and its sections."""
+        """Restore only the current stored composition envelope and its sections.
+
+        Every refusal leaves as one ``CompositionRestoreError`` (subclasses kept),
+        so callers classify an unreadable composition by a single owned type. A
+        missing required field names that field; the original error is the cause.
+        """
+        try:
+            return cls._restore(data)
+        except CompositionRestoreError:
+            raise
+        except KeyError as exc:
+            raise CompositionRestoreError(f"composition is missing required field {exc.args[0]!r}") from exc
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise CompositionRestoreError(str(exc)) from exc
+
+    @classmethod
+    def _restore(cls, data: object) -> Self:
         d = _restore_object(data, "composition", allowed_fields={"version", "sources", "nodes", "edges", "outputs", "metadata"})
         raw_sources = _restore_object(d["sources"], "composition.sources")
         sources = {name: SourceSpec.from_dict(source) for name, source in raw_sources.items()}

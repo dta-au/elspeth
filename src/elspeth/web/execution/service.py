@@ -1688,13 +1688,13 @@ class ExecutionServiceImpl:
         """Validate and compile a state for a human approval request."""
         if session_operation_context.fence.session_id != str(session_id):
             raise ValueError("approval binding context belongs to a different session")
+        # Check ownership before reading a saved state; an unreadable owned row
+        # is an integrity failure, not a missing one.
         try:
-            record = await self._session_service.get_state(state_id)
-        except ValueError as exc:
+            record = await self._session_service.get_state(state_id, visible_session_id=session_id)
+        except CompositionStateNotFoundError as exc:
             raise StateAccessError(str(state_id)) from exc
-        if record.session_id != session_id:
-            raise StateAccessError(str(state_id))
-        authored = state_from_record(record)
+        authored = state_from_committed_record(record)
         semantic_errors, _, semantic_contracts = validate_semantic_contracts(authored)
         if semantic_errors:
             raise SemanticContractViolationError(entries=semantic_errors, contracts=semantic_contracts)
@@ -2642,11 +2642,11 @@ class ExecutionServiceImpl:
             # Filter visibility before effective hydration. Missing and foreign
             # checkpoints must be indistinguishable, even if a foreign row is corrupt.
             try:
-                state_record = await self._session_service.get_state(state_id, visible_session_id=session_id, for_execution=True)
+                state_record = await self._session_service.get_state(state_id, visible_session_id=session_id)
             except CompositionStateNotFoundError as exc:
                 raise StateAccessError(str(state_id)) from exc
         else:
-            latest = await self._session_service.get_current_state(session_id, for_execution=True)
+            latest = await self._session_service.get_current_state(session_id)
             if latest is None:
                 raise ValueError(f"No composition state exists for session {session_id}")
             state_record = latest
@@ -3886,7 +3886,7 @@ class ExecutionServiceImpl:
                 ),
             )
 
-        composition_state = state_from_record(state_record)
+        composition_state = state_from_committed_record(state_record)
         return await self.validate_state(
             composition_state,
             session_operation_context=session_operation_context,

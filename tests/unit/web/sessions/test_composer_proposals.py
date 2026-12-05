@@ -35,7 +35,14 @@ from elspeth.web.composer.pipeline_proposal import (
 )
 from elspeth.web.composer.redaction import redact_tool_call_arguments
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
-from elspeth.web.composer.state import CompositionState, EdgeSpec, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.state import (
+    CompositionRestoreError,
+    CompositionState,
+    EdgeSpec,
+    OutputSpec,
+    PipelineMetadata,
+    SourceSpec,
+)
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
@@ -723,8 +730,9 @@ async def test_owned_edge_proposal_construction_admits_only_current_edge_shape(s
         del stored_edge["label"]
         with pytest.raises(AuditIntegrityError, match=r"^owned composition-state authority payload is malformed$") as malformed:
             _pipeline_plan_result(pipeline={**authority, "edges": [stored_edge]}, base=base)
-        assert type(malformed.value.__cause__) is KeyError
-        assert malformed.value.__cause__.args == ("label",)
+        assert type(malformed.value.__cause__) is CompositionRestoreError
+        assert type(malformed.value.__cause__.__cause__) is KeyError
+        assert malformed.value.__cause__.__cause__.args == ("label",)
     elif shape == "unknown-kind":
         with pytest.raises(AuditIntegrityError, match="authority payload is malformed") as malformed:
             _pipeline_plan_result(pipeline={**authority, "edges": [{**edge, "edge_type": "legacy"}]}, base=base)
@@ -790,8 +798,9 @@ async def test_owned_output_proposal_construction_admits_only_current_output_sha
         del supplied["on_write_failure"]
         with pytest.raises(AuditIntegrityError, match=r"^owned composition-state authority payload is malformed$") as malformed:
             _pipeline_plan_result(pipeline={**authority, "outputs": [supplied]}, base=base)
-        assert type(malformed.value.__cause__) is KeyError
-        assert malformed.value.__cause__.args == ("on_write_failure",)
+        assert type(malformed.value.__cause__) is CompositionRestoreError
+        assert type(malformed.value.__cause__.__cause__) is KeyError
+        assert malformed.value.__cause__.__cause__.args == ("on_write_failure",)
     elif shape == "null-description":
         supplied["description"] = None
         with pytest.raises(
@@ -905,8 +914,9 @@ async def test_authoritative_pipeline_reload_admits_only_current_owned_state_sha
     if stored_shape == "missing-edge-label":
         with pytest.raises(AuditIntegrityError, match=r"^owned composition-state authority payload is malformed$") as refusal:
             await service.get_authoritative_pipeline_proposal(session_id=session_id, proposal_id=proposal_id)
-        assert isinstance(refusal.value.__cause__, KeyError)
-        assert refusal.value.__cause__.args == ("label",)
+        assert isinstance(refusal.value.__cause__, CompositionRestoreError)
+        assert isinstance(refusal.value.__cause__.__cause__, KeyError)
+        assert refusal.value.__cause__.__cause__.args == ("label",)
     else:
         restored = await service.get_authoritative_pipeline_proposal(session_id=session_id, proposal_id=proposal_id)
         assert restored.row.id == proposal_id

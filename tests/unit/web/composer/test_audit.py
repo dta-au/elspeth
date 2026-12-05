@@ -31,6 +31,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads
 from elspeth.web.composer.audit import (
     BufferingRecorder,
+    PrivateCandidateDisposition,
     PrivateCandidateStatus,
     PrivateCandidateWithoutResult,
     PrivateCandidateWithResult,
@@ -197,6 +198,9 @@ def test_private_candidate_settlement_replaces_by_identity_under_the_recorder_lo
 
     result = '{"success":false}'
     rejected = PrivateCandidateWithResult(PrivateCandidateStatus.REJECTED, result)
+    started = PrivateCandidateWithoutResult(PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED)
+    recorder.settle_private_candidate(first.evidence_id, disposition=started)
+    recorder.settle_private_candidate(second.evidence_id, disposition=started)
     with ThreadPoolExecutor(max_workers=2) as pool:
         second_update = pool.submit(recorder.settle_private_candidate, second.evidence_id, disposition=accepted)
         first_update = pool.submit(recorder.settle_private_candidate, first.evidence_id, disposition=rejected)
@@ -209,12 +213,57 @@ def test_private_candidate_settlement_replaces_by_identity_under_the_recorder_lo
     assert all(type(item.status) is str for item in settled)
     assert [(item.status, item.result_canonical) for item in settled] == [("rejected", result), ("accepted", None)]
 
-    # Settlement replaces a record, and does not enforce a transition policy.
-    started = PrivateCandidateWithoutResult(PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED)
-    recorder.settle_private_candidate(first.evidence_id, disposition=started)
-    assert recorder.private_candidates == (replace(first, disposition=started), settled[1])
-    assert recorder.private_candidates[0].result_canonical is None
     assert settled[0].result_canonical == result
+
+
+@pytest.mark.parametrize(
+    ("path", "refused"),
+    [
+        pytest.param((), PrivateCandidateStatus.ACCEPTED, id="received-to-terminal"),
+        pytest.param((), PrivateCandidateStatus.RECEIVED_NOT_DISPATCHED, id="received-to-received"),
+        pytest.param(
+            (PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED,), PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED, id="started-twice"
+        ),
+        pytest.param(
+            (PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED,), PrivateCandidateStatus.RECEIVED_NOT_DISPATCHED, id="started-to-received"
+        ),
+        pytest.param(
+            (PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED, PrivateCandidateStatus.REJECTED),
+            PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED,
+            id="rejected-to-started",
+        ),
+        pytest.param(
+            (PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED, PrivateCandidateStatus.ACCEPTED),
+            PrivateCandidateStatus.REJECTED,
+            id="accepted-to-rejected",
+        ),
+        pytest.param(
+            (PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED, PrivateCandidateStatus.ARG_ERROR),
+            PrivateCandidateStatus.ARG_ERROR,
+            id="arg-error-twice",
+        ),
+    ],
+)
+def test_private_candidate_settlement_only_moves_forward(path: tuple[PrivateCandidateStatus, ...], refused: PrivateCandidateStatus) -> None:
+    """A candidate is received, then started, then settled once; a terminal record is never rewritten."""
+
+    def disposition(status: PrivateCandidateStatus) -> PrivateCandidateDisposition:
+        if status in (PrivateCandidateStatus.REJECTED, PrivateCandidateStatus.ARG_ERROR):
+            return PrivateCandidateWithResult(status, '{"success":false}')
+        return PrivateCandidateWithoutResult(status)
+
+    recorder = BufferingRecorder()
+    arguments = '{"pipeline":{}}'
+    recorder.record_private_candidate(
+        PrivatePlannerCandidate("evidence-1", "call", "emit_pipeline_proposal", arguments, arguments, arguments)
+    )
+    for status in path:
+        recorder.settle_private_candidate("evidence-1", disposition=disposition(status))
+    before = recorder.private_candidates
+
+    with pytest.raises(AuditIntegrityError, match=r"must move received -> started -> terminal"):
+        recorder.settle_private_candidate("evidence-1", disposition=disposition(refused))
+    assert recorder.private_candidates == before
 
 
 def test_planner_attempt_envelope_and_summary_are_value_free() -> None:

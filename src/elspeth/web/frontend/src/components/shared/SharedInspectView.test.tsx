@@ -723,6 +723,23 @@ describe("SharedInspectView import", () => {
     expect(screen.getByRole("button", BUTTON)).toBeDisabled();
   });
 
+  it("explains an unreadable shared pipeline without offering a retry", async () => {
+    const alert = await importFailsWith(await parsedRefusal(REFUSALS.unreadable_composition));
+    expect(alert).toHaveTextContent(
+      "This pipeline can't be imported into your workspace: The shared pipeline cannot be read.",
+    );
+    expect(screen.getByRole("button", BUTTON)).toBeDisabled();
+  });
+
+  it("shows an unreadable shared pipeline as a final page when the link is opened", async () => {
+    vi.spyOn(api, "fetchSharedInspect").mockRejectedValueOnce(await parsedRefusal(REFUSALS.unreadable_composition));
+    render(<SharedInspectView token="unreadable-token" />);
+    const error = await screen.findByTestId("shared-inspect-error");
+    expect(error).toHaveTextContent("The shared pipeline cannot be read.");
+    expect(screen.queryByTestId("shared-inspect-graph")).toBeNull();
+    expect(screen.queryByRole("button", BUTTON)).toBeNull();
+  });
+
   it("shows the seeder's reason for a 400 refusal and does not offer a retry", async () => {
     const alert = await importFailsWith(await parsedRefusal({
       status: 400,
