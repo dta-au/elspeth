@@ -14,8 +14,14 @@ from opentelemetry import metrics
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.provider_rejection import ReasonDisposition, RequestRejectionReason, SafeRequestRejection
-from elspeth.web.composer.advisor_audit import AdvisorTerminalBlockReason
+from elspeth.web.composer.advisor_audit import (
+    ADVISOR_ORDINARY_FLAG_REASONS,
+    AdvisorReviewNotRunReason,
+    AdvisorTerminalBlockReason,
+    AdvisorUnrenderedFailureClass,
+)
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools import is_discovery_tool
 from elspeth.web.composer.turn_effects import CHECKPOINT_SCOPE_TEMPLATES, TurnEvidence
@@ -150,7 +156,7 @@ _ADVISOR_REVIEW_COST_UNKNOWN_NO_DRAFT_SUFFIX = _bare_trusted_suffix(_ADVISOR_REV
 # Every review-could-not-run notice, by (reason, draft has content). The
 # recognizer accepts exactly these; the producers below look them up and
 # raise on any other reason.
-_ADVISOR_REVIEW_NOT_RUN_NOTICES: Final[Mapping[tuple[str, bool], tuple[str, str]]] = MappingProxyType(
+_ADVISOR_REVIEW_NOT_RUN_NOTICES: Final[Mapping[tuple[AdvisorReviewNotRunReason, bool], tuple[str, str]]] = MappingProxyType(
     {
         ("budget_exhausted", True): (_ADVISOR_REVIEW_BUDGET_SUFFIX, _ADVISOR_REVIEW_BUDGET_NOTICE),
         ("budget_exhausted", False): (_ADVISOR_REVIEW_BUDGET_NO_DRAFT_SUFFIX, _ADVISOR_REVIEW_BUDGET_NO_DRAFT_NOTICE),
@@ -161,6 +167,7 @@ _ADVISOR_REVIEW_NOT_RUN_NOTICES: Final[Mapping[tuple[str, bool], tuple[str, str]
         ),
     }
 )
+_UNRENDERED_FAILURE_CLASSES: Final = frozenset(literal_values(AdvisorUnrenderedFailureClass))
 
 
 def compose_review_reply_unavailable_message(content: str) -> str:
@@ -1101,7 +1108,7 @@ def compose_advisor_signoff_unverified_message(content: str) -> str:
 def compose_advisor_signoff_unrendered_pending_message(
     content: str,
     *,
-    failure_class: Literal["unavailable", "request_rejected", "malformed", "budget_exhausted", "prior_call_cost_unknown"],
+    failure_class: AdvisorUnrenderedFailureClass,
     draft_has_content: bool,
 ) -> str:
     """GREEN preflight + an UNRENDERED advisory verdict (unavailable/malformed).
@@ -1128,7 +1135,7 @@ def compose_advisor_signoff_unrendered_pending_message(
 def compose_advisor_signoff_unrendered_unverified_message(
     content: str,
     *,
-    failure_class: Literal["unavailable", "request_rejected", "malformed", "budget_exhausted", "prior_call_cost_unknown"],
+    failure_class: AdvisorUnrenderedFailureClass,
     draft_has_content: bool,
 ) -> str:
     """ABSENT preflight + an UNRENDERED advisory verdict (unavailable/malformed).
@@ -1306,11 +1313,11 @@ def advisor_signoff_pending_handoff_wording(
         if findings_backend_authored and findings:
             return f"{_ADVISOR_SIGNOFF_PENDING_HANDOFF_UNREPAIRABLE_DETAIL} {findings}"
         return _ADVISOR_SIGNOFF_PENDING_HANDOFF_UNREPAIRABLE_DETAIL
-    if reason in {"flagged_final_pass", "flagged_no_repair"}:
+    if reason in ADVISOR_ORDINARY_FLAG_REASONS:
         if findings_backend_authored and findings:
             return f"{_ADVISOR_SIGNOFF_PENDING_HANDOFF_FLAGGED_DETAIL} {findings}"
         return _ADVISOR_SIGNOFF_PENDING_HANDOFF_FLAGGED_DETAIL
-    if reason in {"unavailable", "request_rejected", "malformed", "budget_exhausted", "prior_call_cost_unknown", "publication_withheld"}:
+    if reason in _UNRENDERED_FAILURE_CLASSES or reason == "publication_withheld":
         return f"{_ADVISOR_SIGNOFF_PENDING_HANDOFF_UNRENDERED_DETAIL} {findings}"
     raise AuditIntegrityError(f"Pending handoff has no wording for END block reason {reason!r}")
 
