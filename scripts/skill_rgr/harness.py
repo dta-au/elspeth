@@ -76,11 +76,14 @@ _load_dotenv()
 
 import litellm  # noqa: E402
 
+from elspeth.contracts.composer_state import CompositionMetadataPayload  # noqa: E402
 from elspeth.web.composer import skills as composer_skills  # noqa: E402
+from elspeth.web.composer.state import PipelineMetadata  # noqa: E402
 from elspeth.web.composer.tools import get_tool_definitions  # noqa: E402
 
 TRANSCRIPTS_DIR = Path(__file__).resolve().parent / "transcripts"
 SCENARIOS_DIR = Path(__file__).resolve().parent / "scenarios"
+_DEFAULT_STATE_METADATA = PipelineMetadata()
 _SAMPLING_TEMPERATURE = 0
 _SAMPLING_SEED = 0
 
@@ -210,8 +213,8 @@ def get_pipeline_state_result(
     nodes: list[dict[str, Any]] | None = None,
     outputs: list[dict[str, Any]] | None = None,
     edges: list[dict[str, Any]] | None = None,
-    name: str | None = None,
-    description: str | None = None,
+    name: str = _DEFAULT_STATE_METADATA.name,
+    description: str = _DEFAULT_STATE_METADATA.description,
     requested_component: Any = None,
     version: int = 1,
 ) -> dict[str, Any]:
@@ -237,8 +240,12 @@ def get_pipeline_state_result(
     with ``{"node": ...}`` / ``{"output": ...}`` or, when nothing matches, a
     not-found failure result.  A stub pipeline holds no components, so the
     default stub does not model that last request; a scenario that needs it
-    supplies its own stub.
+    supplies its own stub. The metadata defaults to the domain's empty
+    pipeline text, not nulls.
     """
+
+    metadata = PipelineMetadata(name=name, description=description)
+    metadata_payload: CompositionMetadataPayload = {"name": metadata.name, "description": metadata.description}
 
     return {
         "success": True,
@@ -257,7 +264,7 @@ def get_pipeline_state_result(
             "nodes": list(nodes or []),
             "outputs": list(outputs or []),
             "edges": list(edges or []),
-            "metadata": {"name": name, "description": description},
+            "metadata": metadata_payload,
             "inspection": {
                 "requested_component": requested_component,
                 "resolved_component": "full",
