@@ -124,6 +124,52 @@ def test_validate_refuses_unlisted_config_or_launcher(tmp_path: Path, capsys: py
     assert name in capsys.readouterr().out
 
 
+def _git_checkout(tree: Path, tmp_path: Path) -> dict[str, str]:
+    """Turn the fixture tree into a committed checkout, isolated from the user's git config."""
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": str(tmp_path / "gitconfig"), "GIT_CONFIG_SYSTEM": str(tmp_path / "gitconfig")}
+    (tmp_path / "gitconfig").write_text("")
+    for args in (
+        ["init", "--quiet"],
+        ["config", "user.name", "Gate Test"],
+        ["config", "user.email", "gate@example.invalid"],
+        ["config", "commit.gpgsign", "false"],
+        ["config", "core.hooksPath", str(tmp_path / "no-hooks")],
+        ["add", "."],
+        ["commit", "--quiet", "-m", "tree"],
+    ):
+        subprocess.run(["git", "-C", str(tree), *args], check=True, capture_output=True, env=env)
+    return env
+
+
+def test_checkout_dry_run_ignores_untracked_leftovers(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The dry run validates what --execute would export: tracked files only."""
+    tree, cases = _fixture(tmp_path)
+    env = _git_checkout(tree, tmp_path)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", env["GIT_CONFIG_GLOBAL"])
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", env["GIT_CONFIG_SYSTEM"])
+    leftover = tree / "examples" / "removed_example" / "output"
+    leftover.mkdir(parents=True)
+    (leftover / "result.csv").write_text("x\n")
+    (tree / "examples" / "demo" / "scratch.yaml").write_text("source: {plugin: csv}\nsinks: []\n")
+    (tree / "examples" / "demo" / "scratch.sh").write_text("#!/bin/sh\n")
+    assert _validate(tree, cases) == 0, capsys.readouterr().out
+    # Negative control: the same files, once tracked, are refused as unclassified.
+    subprocess.run(["git", "-C", str(tree), "add", "examples"], check=True, capture_output=True, env=env)
+    assert _validate(tree, cases) == 2
+    out = capsys.readouterr().out
+    for needle in ("removed_example", "scratch.yaml", "scratch.sh"):
+        assert needle in out
+
+
+def test_checkout_with_broken_git_raises_instead_of_walking(tmp_path: Path) -> None:
+    tree, cases = _fixture(tmp_path)
+    (tree / ".git").write_text("gitdir: /nonexistent\n")  # a worktree pointer that resolves nowhere
+    with pytest.raises(subprocess.CalledProcessError):
+        _validate(tree, cases)
+
+
 @pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "[::1]"])
 def test_guard_accepts_loopback_in_config_and_input(tmp_path: Path, host: str) -> None:
     tree, _ = _fixture(tmp_path)
