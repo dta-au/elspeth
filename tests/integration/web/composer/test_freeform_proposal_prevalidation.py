@@ -45,6 +45,7 @@ from elspeth.web.composer.service import ComposerAvailability, ComposerServiceIm
 from elspeth.web.composer.state import CompositionState, PipelineMetadata, SourceSpec, ValidationEntry, ValidationSummary
 from elspeth.web.composer.tools import ToolResult
 from elspeth.web.composer.tools import execute_tool as real_execute_tool
+from elspeth.web.composer.tools.sessions import _build_set_pipeline_candidate as real_build_admitted_set_pipeline_candidate
 from elspeth.web.composer.tools.sessions import build_set_pipeline_candidate as real_build_set_pipeline_candidate
 from elspeth.web.composer.tools.wire_projection import encode_semantic_arguments
 from elspeth.web.coordination.lifecycle import SessionOperationLease
@@ -2709,9 +2710,13 @@ async def test_auto_commit_set_pipeline_uses_candidate_builder_once(tmp_path: Pa
     with (
         patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
         patch(
-            "elspeth.web.composer.tools.sessions.build_set_pipeline_candidate",
-            wraps=real_build_set_pipeline_candidate,
+            "elspeth.web.composer.tools.sessions._build_set_pipeline_candidate",
+            wraps=real_build_admitted_set_pipeline_candidate,
         ) as builder,
+        patch(
+            "elspeth.web.composer.tool_batch.build_set_pipeline_candidate",
+            wraps=real_build_set_pipeline_candidate,
+        ) as batch_builder,
     ):
         result = await harness.service.compose(
             "Build and apply a pipeline.",
@@ -2722,7 +2727,9 @@ async def test_auto_commit_set_pipeline_uses_candidate_builder_once(tmp_path: Pa
             user_message_id=harness.user_message_id,
         )
 
-    assert builder.call_count == 1
+    # One candidate build from the batch finalizer, and exactly one from the dispatched set_pipeline call.
+    assert batch_builder.call_count == 1
+    assert builder.call_count - batch_builder.call_count == 1
     assert result.state.version == state.version + 1
     assert await harness.sessions.list_composition_proposals(UUID(harness.session_id)) == []
 

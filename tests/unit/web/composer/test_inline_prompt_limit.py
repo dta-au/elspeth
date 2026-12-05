@@ -213,6 +213,7 @@ def test_set_pipeline_directly_creates_and_binds_prompt_file(tmp_path: Path) -> 
     with (
         fenced_operation_context(engine, session_id) as operation,
         patch.object(sessions_tools, "_build_set_pipeline_candidate", wraps=sessions_tools._build_set_pipeline_candidate) as builds,
+        patch.object(sessions_tools, "build_set_pipeline_candidate", wraps=sessions_tools.build_set_pipeline_candidate) as rebuilds,
         patch.object(sessions_tools, "_prevalidate_sink", wraps=sessions_tools._prevalidate_sink) as sink_prevalidation,
     ):
         result = call_declared_tool(
@@ -227,12 +228,15 @@ def test_set_pipeline_directly_creates_and_binds_prompt_file(tmp_path: Path) -> 
         )
     assert result.success and result.validation.is_valid
     assert builds.call_count == 2
-    original, custody = [call.args[1].value for call in builds.call_args_list]
-    assert original is args
-    assert type(original["outputs"]) is list
+    # The direct call is admitted once at dispatch; only the custody retry re-admits, from its frozen rewrite.
+    assert rebuilds.call_count == 1
+    custody = rebuilds.call_args.args[0]
     assert type(custody["outputs"]) is tuple and type(custody["outputs"][0]) is MappingProxyType
-    assert "options" in original["outputs"][0] and "options" in custody["outputs"][0]
-    assert deep_thaw(custody["outputs"]) == original["outputs"]
+    assert "options" in custody["outputs"][0]
+    assert deep_thaw(custody["outputs"]) == args["outputs"]
+    original_model, custody_model = [call.args[0] for call in builds.call_args_list]
+    assert "options" in original_model.outputs[0].model_fields_set and "options" in custody_model.outputs[0].model_fields_set
+    assert custody_model.outputs == original_model.outputs
     # Revalidation of the frozen retry retains supplied options, so the
     # omitted-options hint path never prevalidates either build an extra time.
     assert sink_prevalidation.call_count == 2
@@ -562,7 +566,10 @@ def test_mixed_source_inline_field_changes_prompt_identity_and_creating_hash(tmp
         hash_input.assert_called_once()
         rewrite_input.assert_called_once()
         received, prepared_source = hash_input.call_args.args
-        assert received is rewrite_input.call_args.args[0] is call
+        # One fresh copy of the received arguments feeds both the hash and the custody rewrite; it is the
+        # received JSON object exactly, never a model dump.
+        assert received is rewrite_input.call_args.args[0]
+        assert received is not call and type(received) is dict and received == call
         assert result.success, result.validation.errors
         prompt_id = result.updated_state.nodes[0].options["prompt_template"]["blob_ref"]
         prompt_ids.append(prompt_id)
