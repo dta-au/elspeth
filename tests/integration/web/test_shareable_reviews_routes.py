@@ -28,13 +28,14 @@ import yaml
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.canonical import canonical_json
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.middleware.rate_limit import ComposerRateLimiter
-from elspeth.web.sessions.models import blobs_table, composer_completion_events_table
+from elspeth.web.sessions.models import blobs_table, composer_completion_events_table, composition_states_table
 from elspeth.web.sessions.protocol import CompositionStateData
 from elspeth.web.shareable_reviews.signer import ShareTokenPayload
 from tests.fixtures.identities import ensure_test_identity
@@ -674,6 +675,45 @@ def test_preview_lists_each_file_once_with_every_use(
         "manifest_fingerprint": response.json()["manifest_fingerprint"],
     }
     assert re.fullmatch(r"[0-9a-f]{64}", response.json()["manifest_fingerprint"])
+
+
+def test_share_refuses_retired_source_storage_without_publishing(
+    audit_readiness_client_with_state: tuple[TestClient, UUID],
+) -> None:
+    client, session_id = audit_readiness_client_with_state
+    uploaded = _seed_uploaded_file_source(client, session_id, b"id,name\n1,Ada\n")
+    body = _import_share_body(client, session_id)
+    record = asyncio.run(client.app.state.session_service.get_current_state(session_id))
+    assert record is not None and record.sources is not None
+    source = deep_thaw(record.sources["source"])
+    share_store = client.app.state.share_payload_store
+    assert not share_store.exists(uploaded["content_hash"])
+    engine = client.app.state.session_engine
+    with engine.begin() as conn:
+        # Exercise the retired storage shape, not a malformed column envelope.
+        conn.execute(
+            composition_states_table.update()
+            .where(composition_states_table.c.id == str(record.id))
+            .values(source={"_version": 1, "data": source}, sources=None)
+        )
+
+    preview = client.get(f"/api/sessions/{session_id}/shareable-files")
+    mark = client.post(f"/api/sessions/{session_id}/mark-ready-for-review", json=body)
+
+    for result in (preview, mark):
+        assert result.status_code == 500, result.text
+        assert result.json()["error_type"] == "audit_integrity_error"
+        assert "token" not in result.json()
+        assert uploaded["id"] not in result.text
+        assert uploaded["storage_path"] not in result.text
+    assert not share_store.exists(uploaded["content_hash"])
+    with engine.connect() as conn:
+        assert (
+            conn.execute(
+                select(composer_completion_events_table).where(composer_completion_events_table.c.session_id == str(session_id))
+            ).all()
+            == []
+        )
 
 
 def test_preview_reports_llm_authored_file_as_not_importable(

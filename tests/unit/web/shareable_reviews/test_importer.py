@@ -371,6 +371,28 @@ def _current_state(client: SyncASGITestClient, session_id: str) -> Any:
 
 def test_import_copies_files_and_rebinds_every_binding(client: SyncASGITestClient, actor: _Actor) -> None:
     shared = _tom_shares(client, actor, name="  Customer regions  ", with_rows=True)
+    preview = client.get(f"/api/sessions/{shared.session_id}/shareable-files")
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["importable"] is True
+    assert {entry["filename"]: entry["used_by"] for entry in preview.json()["files"]} == {
+        "customers.csv": ["source 'customers'"],
+        "regions.csv": ["node 'lookup' (tables.t.reference_content)"],
+        "b.txt": ["source 'docs'"],
+        "c.txt": ["source 'docs'"],
+    }
+    share_store = client.app.state.share_payload_store
+    frozen = json.loads(share_store.retrieve(shared.payload_digest.removeprefix("sha256:")))
+    assert {
+        entry["filename"]: [
+            (binding["kind"], binding["source_name"], binding["row_index"], binding["field_path"]) for binding in entry["bindings"]
+        ]
+        for entry in frozen["files"]
+    } == {
+        "customers.csv": [("source_blob_ref", "customers", None, None)],
+        "regions.csv": [("inline_content", None, None, _INLINE_PATH)],
+        "b.txt": [("source_blob_rows", "docs", 0, None)],
+        "c.txt": [("source_blob_rows", "docs", 1, None)],
+    }
 
     response = _import(client, actor, shared.token)
 
