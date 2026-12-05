@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+from abc import ABC, abstractmethod
 from collections.abc import Iterator, Mapping
 from types import MappingProxyType
 from typing import Any
 
 import pytest
 
+from elspeth.web.composer import state as composer_state
 from elspeth.web.composer.state import CompositionState, NodeSpec
 
 _REQUIRED = ("id", "node_type", "plugin", "input", "on_success", "on_error", "options")
@@ -38,6 +40,10 @@ def _node(**overrides: object) -> dict[str, object]:
         "options": {},
         **overrides,
     }
+
+
+def _direct_node(**overrides: object) -> dict[str, object]:
+    return {**_node(), **dict.fromkeys((*_BEFORE_FORK, "fork_to", "policy", "merge")), **overrides}
 
 
 def _state(node: dict[str, object]) -> CompositionState:
@@ -276,6 +282,87 @@ def test_legacy_node_calls_inherited_constructor_after_normalization_with_ordere
     ]
     assert type(restored.options) is MappingProxyType
     assert restored.options["fields"] == ("a",)
+
+
+def test_row_union_constructor_captures_fields_before_comparing_discriminator() -> None:
+    trace: list[str] = []
+
+    class Discriminator:
+        def __eq__(self, other: object) -> bool:
+            trace.append(f"eq {other}")
+            return False
+
+        def __ne__(self, other: object) -> bool:
+            trace.append(f"ne {other}")
+            raise _TraceFailure("discriminator comparison")
+
+    class ObservedNode(NodeSpec):
+        def __getattribute__(self, name: str) -> object:
+            if name in {"node_type", "branches"}:
+                trace.append(f"read {name}")
+            return super().__getattribute__(name)
+
+    with pytest.raises(_TraceFailure, match=r"^discriminator comparison$"):
+        ObservedNode(**_direct_node(node_type=Discriminator(), branches=("z", "a")))
+
+    assert trace == ["read node_type", "eq coalesce", "read node_type", "eq coalesce", "read node_type", "read branches", "ne row_union"]
+
+
+@pytest.mark.parametrize(("node_type", "failure"), [("row_union", "branch classification"), ("coalesce", "options freeze")])
+def test_row_union_constructor_checks_legacy_branch_class_only_for_row_union(node_type: str, failure: str) -> None:
+    class Branches:
+        @property
+        def __class__(self) -> type:
+            raise _TraceFailure("branch classification")
+
+    with pytest.raises(_TraceFailure, match=f"^{failure}$"):
+        NodeSpec(**_direct_node(node_type=node_type, branches=Branches(), options=_BadOptions()))
+
+
+def test_row_union_reader_checks_mapping_after_comparison_and_before_construction(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Isolate the ABC registry to this test. The old comparison ran before the
+    # Mapping check even though the reader has already made an exact tuple.
+    class LocalMapping(ABC):
+        @abstractmethod
+        def keys(self) -> object: ...
+
+    class RegistersTuple:
+        def __ne__(self, other: object) -> bool:
+            assert other == "row_union"
+            LocalMapping.register(tuple)
+            return False
+
+    received: list[object] = []
+
+    class ObservedNode(NodeSpec):
+        def __init__(self, **kwargs: Any) -> None:
+            received.append(kwargs["branches"])
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr(composer_state, "Mapping", LocalMapping)
+    node = ObservedNode.from_dict(_node(node_type=RegistersTuple(), branches=["z", "a"]))
+
+    assert type(node) is ObservedNode
+    assert len(received) == 1
+    assert type(received[0]) is tuple and received[0] == ("z", "a")
+    assert node.branches == ("z", "a")
+
+
+def test_row_union_constructor_can_fail_after_early_reader_leaves_branches_unchanged() -> None:
+    trace: list[str] = []
+    raw: Any = _DuckNode(_node(branches=[["unhashable"]], options=_BadOptions()), trace, node_types=("coalesce", "row_union"))
+    with pytest.raises(TypeError, match="unhashable type: 'list'"):
+        NodeSpec.from_dict(raw)
+    # The first comparison did not hash the branches. The constructor did,
+    # after all field reads and before the independently failing freeze.
+    assert trace == [
+        "has fork_to",
+        "has branches",
+        "read branches",
+        "read node_type",
+        *_reads(*_REQUIRED),
+        *(f"has {key}" for key in (*_BEFORE_FORK, *_AFTER_FORK)),
+    ]
 
 
 @pytest.mark.parametrize(

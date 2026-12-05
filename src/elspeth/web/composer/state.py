@@ -15,7 +15,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from math import isfinite
 from pathlib import PurePosixPath
-from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, NotRequired, Self, TypedDict, cast, get_args, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, NotRequired, Self, TypedDict, cast, get_args
 
 from jinja2 import TemplateSyntaxError
 from pydantic import TypeAdapter
@@ -220,28 +220,8 @@ _MIRRORED_COALESCE_MERGES: Final[frozenset[str]] = frozenset({"union", "nested"}
 _SCOPE_POLICY_VOCABULARY: Final[tuple[str, ...]] = get_args(ScopeSettings.model_fields["policy"].annotation)
 
 
-@overload
-def _row_union_normalized_branches[Branch](
-    node_type: object, branches: tuple[Branch, ...]
-) -> tuple[Branch, ...] | dict[Branch, Branch]: ...
-
-
-@overload
-def _row_union_normalized_branches[Key, Value](node_type: object, branches: Mapping[Key, Value]) -> Mapping[Key, Value]: ...
-
-
-@overload
-def _row_union_normalized_branches(node_type: object, branches: None) -> None: ...
-
-
-def _row_union_normalized_branches[Key, Value, Branch](
-    node_type: object, branches: tuple[Branch, ...] | Mapping[Key, Value] | None
-) -> tuple[Branch, ...] | dict[Branch, Branch] | Mapping[Key, Value] | None:
-    """Return ``row_union`` list branches as the runtime's identity mapping.
-
-    ``branches`` is returned unchanged for every other node type, for ``None``,
-    and for branches already authored as a ``Mapping`` — so this is safe to
-    apply unconditionally at a construction boundary.
+def _row_union_normalized_branches[Branch](branches: tuple[Branch, ...]) -> tuple[Branch, ...] | dict[Branch, Branch]:
+    """Normalize sequence branches once the boundary has selected that arm.
 
     A list whose entries are NOT unique is returned as the tuple it was, not
     as a mapping: a dict comprehension would silently erase the duplicate and
@@ -250,13 +230,9 @@ def _row_union_normalized_branches[Key, Value, Branch](
     runtime's ordered identity mapping. Errors from equality, hashing, or
     traversal propagate to the caller.
 
-    This lives at module level, and takes ``node_type``/``branches`` as
-    parameters rather than reading ``self``, so ``NodeSpec.__post_init__`` and
-    ``NodeSpec.from_dict`` share ONE normalisation. The two were byte-identical
-    copies before.
+    Both construction paths share the conversion and duplicate check. Their
+    branch selection stays at the boundary, where the values were obtained.
     """
-    if node_type != "row_union" or branches is None or isinstance(branches, Mapping):
-        return branches
     branch_tuple = tuple(branches)
     if len(branch_tuple) != len(set(branch_tuple)):
         return branch_tuple
@@ -889,9 +865,15 @@ class NodeSpec:
         # ``on_error=d["on_error"]`` unnormalised, so a session persisted with
         # ``on_error: null`` deserialises to None — contained, because Stage 1
         # rejects it.
-        # Unconditional: the helper is a no-op for every shape that needs no
-        # normalisation, and returns the value it was given.
-        object.__setattr__(self, "branches", _row_union_normalized_branches(self.node_type, self.branches))
+        # Capture both fields before comparing the discriminator, as the old
+        # helper call did. An inherited getter can observe that order.
+        node_type = self.node_type
+        branches = self.branches
+        if node_type != "row_union" or branches is None or isinstance(branches, Mapping):
+            normalized_branches = branches
+        else:
+            normalized_branches = _row_union_normalized_branches(branches)
+        object.__setattr__(self, "branches", normalized_branches)
         # Mapping fields must be deep-frozen. Scalar, enum, and tuple fields
         # are already immutable and need no guard.
         freeze_fields(self, "options")
@@ -928,7 +910,12 @@ class NodeSpec:
             # branches, then looks it up again for the constructor.
             branch_node_type: object = d["node_type"]
             branch_values: tuple[object, ...] = tuple(branches)
-            normalized_branches = _row_union_normalized_branches(branch_node_type, branch_values)
+            # Preserve the check after comparison. A legacy discriminator can
+            # affect Mapping classification during that comparison.
+            if branch_node_type != "row_union" or isinstance(branch_values, Mapping):
+                normalized_branches = branch_values
+            else:
+                normalized_branches = _row_union_normalized_branches(branch_values)
         fields: _NodeReadFields = {
             "id": d["id"],
             "node_type": d["node_type"],
