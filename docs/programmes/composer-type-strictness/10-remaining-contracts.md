@@ -57,4 +57,4 @@ The tracked census and its counting rules are in `config/cicd/soft-mapping-censu
 | Release base `ffa7e672` | 868 | 2,615 |
 | Eight original slices through `0186a309` | 841 | 2,592 |
 | Planner and state hardening through `dc37104c` | 832 | 2,570 |
-| Current-format restore and diagnostic projections through `76d04726` | 814 | 2,553 |
+| Current-format restore and diagnostic projections through `2f839983` | 814 | 2,553 |
