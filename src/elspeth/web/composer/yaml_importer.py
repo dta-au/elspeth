@@ -29,7 +29,13 @@ from elspeth.web.composer.tools import _options_with_default_llm_reviews
 
 # Share explicit failure-choice validation with Composer authoring tools;
 # importing YAML must not manufacture a policy the author did not choose.
-from elspeth.web.composer.tools._common import FailureRouteChoiceError, resolve_failure_route_choice
+from elspeth.web.composer.tools._common import (
+    FailureRouteChoiceError,
+    OmittedFailureRoute,
+    ResolvedFailureRoute,
+    SuppliedFailureRoute,
+    resolve_failure_route_choice,
+)
 from elspeth.web.composer.tools.blobs import _structured_prompt_template_refusal
 
 MAX_RUNTIME_YAML_IMPORT_CHARS = 524_288
@@ -431,7 +437,7 @@ def _require_str(entry: Mapping[str, Any], key: str, path: str) -> str:
     suppresses=("R1", "R5"),
     invariant="raises RuntimeYamlImportError on missing/null/non-string/blank failure choices and returns a trimmed explicit route without echoing values",
     test_ref="tests/unit/web/composer/test_explicit_failure_choices.py::test_ordinary_yaml_failure_choice_is_nonblank_private_safe",
-    test_fingerprint="787e09bff5cdaa3379adaa36f0c4fbddcd6733dd008492835a98cf3841648298",
+    test_fingerprint="11eba1c364fa902f9556504b3ef5974113acab6b852119df1b2a330513305f49",
 )
 def _require_ordinary_failure_choice(
     entry: Mapping[str, Any],
@@ -445,7 +451,7 @@ def _require_ordinary_failure_choice(
     if type(value) is not str:
         raise RuntimeYamlImportError(message)
     try:
-        return resolve_failure_route_choice(value, supplied=field in entry, field=field)
+        return resolve_failure_route_choice(SuppliedFailureRoute(value) if field in entry else OmittedFailureRoute(), field=field).value
     except FailureRouteChoiceError as exc:
         raise RuntimeYamlImportError(message) from exc
 
@@ -630,7 +636,7 @@ def _source_from_runtime_entry(source_name: str, entry: Any) -> SourceSpec:
     options = dict(_json_mapping(source.get("options"), f"{path}.options"))
     if "blob_ref" in options:
         raise RuntimeYamlImportError(f"{path}.options.blob_ref must be supplied via source_blob_ids")
-    routes: list[str] = []
+    routes: list[ResolvedFailureRoute] = []
     for spelling in (source, options):
         if "on_validation_failure" not in spelling:
             continue
@@ -638,14 +644,14 @@ def _source_from_runtime_entry(source_name: str, entry: Any) -> SourceSpec:
         if type(value) is not str:
             raise RuntimeYamlImportError("sources.item.on_validation_failure requires an explicit non-empty string")
         try:
-            routes.append(resolve_failure_route_choice(value, supplied=True, field="on_validation_failure"))
+            routes.append(resolve_failure_route_choice(SuppliedFailureRoute(value), field="on_validation_failure"))
         except FailureRouteChoiceError as exc:
             raise RuntimeYamlImportError(f"sources.item: {exc}") from exc
     if not routes:
         raise RuntimeYamlImportError("sources.item.on_validation_failure requires an explicit non-empty string")
     if len(routes) == 2 and routes[0] != routes[1]:
         raise RuntimeYamlImportError("sources.item contains conflicting on_validation_failure values at the entry and options levels")
-    on_validation_failure = routes[0]
+    on_validation_failure = routes[0].value
     options.pop("on_validation_failure", None)
     return SourceSpec(
         plugin=_require_str(source, "plugin", f"sources.{source_name}"),

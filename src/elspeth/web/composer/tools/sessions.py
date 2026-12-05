@@ -79,7 +79,11 @@ from elspeth.web.composer.tools._common import (
     _OUTPUT_OPTIONS_OWNERSHIP_SCHEMA_NOTE,
     _STEP_DESCRIPTION_DESCRIPTION,
     FailureRouteChoiceError,
+    FailureRouteField,
+    FailureRouteIntent,
+    OmittedFailureRoute,
     PluginPolicyViolation,
+    ResolvedFailureRoute,
     ReviewedSourceAuthority,
     ToolContext,
     ToolResult,
@@ -122,6 +126,7 @@ from elspeth.web.composer.tools._common import (
     rejected_component_prefix,
     resolve_failure_route_choice,
     review_reconciliation_failure_message,
+    supplied_failure_route,
     validate_composer_file_sink_collision_policy,
 )
 from elspeth.web.composer.tools.blobs import (
@@ -976,27 +981,27 @@ def build_set_pipeline_candidate(
             error_code="no_source_configured",
         )
 
-    source_failure_routes: dict[str, str] = {}
-    node_failure_routes: dict[int, str] = {}
-    output_failure_routes: dict[int, str] = {}
+    source_failure_routes: dict[str, ResolvedFailureRoute] = {}
+    node_failure_routes: dict[int, ResolvedFailureRoute] = {}
+    output_failure_routes: dict[int, ResolvedFailureRoute] = {}
 
     def _required_choice(
-        value: str | None,
+        intent: FailureRouteIntent,
         *,
-        supplied: bool,
-        field: Literal["on_error", "on_validation_failure", "on_write_failure"],
+        field: FailureRouteField,
         component: str,
-    ) -> str | None:
+    ) -> ResolvedFailureRoute | None:
         try:
-            return resolve_failure_route_choice(value, supplied=supplied, field=field)
+            return resolve_failure_route_choice(intent, field=field)
         except FailureRouteChoiceError as exc:
             _record_component_rejection(_failure_result(state, str(exc), rejected_component=component, error_code="failure_route_required"))
             return None
 
     if validated.source is not None:
         route = _required_choice(
-            validated.source.on_validation_failure,
-            supplied="on_validation_failure" in validated.source.model_fields_set,
+            supplied_failure_route(validated.source.on_validation_failure)
+            if "on_validation_failure" in validated.source.model_fields_set
+            else OmittedFailureRoute(),
             field="on_validation_failure",
             component="source",
         )
@@ -1004,8 +1009,9 @@ def build_set_pipeline_candidate(
             source_failure_routes["source"] = route
     for name, source_model in (validated.sources or {}).items():
         route = _required_choice(
-            source_model.on_validation_failure,
-            supplied="on_validation_failure" in source_model.model_fields_set,
+            supplied_failure_route(source_model.on_validation_failure)
+            if "on_validation_failure" in source_model.model_fields_set
+            else OmittedFailureRoute(),
             field="on_validation_failure",
             component=_source_component_id(name),
         )
@@ -1014,14 +1020,15 @@ def build_set_pipeline_candidate(
     for index, node in enumerate(validated.nodes):
         if node.node_type in ("transform", "aggregation"):
             route = _required_choice(
-                node.on_error, supplied="on_error" in node.model_fields_set, field="on_error", component=f"node:{node.id}"
+                supplied_failure_route(node.on_error) if "on_error" in node.model_fields_set else OmittedFailureRoute(),
+                field="on_error",
+                component=f"node:{node.id}",
             )
             if route is not None:
                 node_failure_routes[index] = route
     for index, output in enumerate(validated.outputs):
         route = _required_choice(
-            output.on_write_failure,
-            supplied="on_write_failure" in output.model_fields_set,
+            supplied_failure_route(output.on_write_failure) if "on_write_failure" in output.model_fields_set else OmittedFailureRoute(),
             field="on_write_failure",
             component=f"output:{output.sink_name}",
         )
@@ -1138,7 +1145,7 @@ def build_set_pipeline_candidate(
             )
         source_blob_id = legacy_source_model.blob_id
         inline_blob = legacy_source_model.inline_blob
-        src_on_vf = source_failure_routes["source"]
+        src_on_vf = source_failure_routes["source"].value
         if source_blob_id is not None and inline_blob is not None:
             return _failure_result(
                 state,
@@ -1387,7 +1394,7 @@ def build_set_pipeline_candidate(
             source_ref = _source_component_id(source_name)
             src_plugin = source_model.plugin
             src_options = dict(source_model.options)
-            src_on_vf = source_failure_routes[source_name]
+            src_on_vf = source_failure_routes[source_name].value
             reviewed_options = _reviewed_source_options(
                 source_name=source_name,
                 plugin=src_plugin,
@@ -2043,7 +2050,7 @@ def build_set_pipeline_candidate(
                         _missing_output_options_repair_error(
                             sink_name=out_name,
                             plugin_name=out_plugin,
-                            on_write_failure=output_failure_routes[index],
+                            on_write_failure=output_failure_routes[index].value,
                             validation_error=validation_error,
                         ),
                         # The repair hint embeds the sink's option-shape
@@ -2159,7 +2166,7 @@ def build_set_pipeline_candidate(
             plugin=n.plugin,
             input=n.input,
             on_success=n.on_success,
-            on_error=node_failure_routes[node_index] if nt in ("transform", "aggregation") else n.on_error,
+            on_error=node_failure_routes[node_index].value if nt in ("transform", "aggregation") else n.on_error,
             options=canonical_node_options[node_index],
             condition=n.condition,
             routes=n.routes,
@@ -2217,7 +2224,7 @@ def build_set_pipeline_candidate(
                 name=o.sink_name,
                 plugin=o.plugin,
                 options=canonical_out_options[output_index],
-                on_write_failure=output_failure_routes[output_index],
+                on_write_failure=output_failure_routes[output_index].value,
                 description=o.description,
             )
         )

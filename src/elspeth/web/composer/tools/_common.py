@@ -28,7 +28,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from types import MappingProxyType
-from typing import Any, Final, Literal, NotRequired, TypedDict, cast
+from typing import Any, Final, Literal, NotRequired, TypedDict, assert_never, cast
 
 from pydantic import BaseModel, ConfigDict, JsonValue
 from pydantic import ValidationError as PydanticValidationError
@@ -1916,22 +1916,74 @@ class FailureRouteChoiceError(ValueError):
     """Owned, value-free feedback for an absent ordinary failure choice."""
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OmittedFailureRoute:
+    """Keep the route of the same existing component, if it has one."""
+
+    previous: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ExplicitNullFailureRoute:
+    """Null was authored, independently of any existing route."""
+
+
+@dataclass(frozen=True, slots=True)
+class SuppliedFailureRoute:
+    """Authored text, not yet normalized or checked for a usable choice."""
+
+    text: str
+
+
+type FailureRouteIntent = OmittedFailureRoute | ExplicitNullFailureRoute | SuppliedFailureRoute
+type FailureRouteField = Literal["on_error", "on_validation_failure", "on_write_failure"]
+
+
+def supplied_failure_route(value: str | None) -> ExplicitNullFailureRoute | SuppliedFailureRoute:
+    """Project an admitted value only after establishing field presence."""
+    return ExplicitNullFailureRoute() if value is None else SuppliedFailureRoute(value)
+
+
+@dataclass(frozen=True, slots=True)
+class DiscardFailureRoute:
+    @property
+    def value(self) -> Literal["discard"]:
+        return "discard"
+
+
+@dataclass(frozen=True, slots=True)
+class NamedFailureRoute:
+    """An open destination spelling, not proof of graph eligibility."""
+
+    value: str
+
+
+type ResolvedFailureRoute = DiscardFailureRoute | NamedFailureRoute
+
+
 def resolve_failure_route_choice(
-    value: str | None,
+    intent: FailureRouteIntent,
     *,
-    supplied: bool,
-    field: Literal["on_error", "on_validation_failure", "on_write_failure"],
-    previous: str | None = None,
-) -> str:
+    field: FailureRouteField,
+) -> ResolvedFailureRoute:
     """Preserve only omitted updates; never invent a row-loss policy."""
-    route = value if supplied else previous
+    match intent:
+        case OmittedFailureRoute(previous=route):
+            pass
+        case ExplicitNullFailureRoute():
+            route = None
+        case SuppliedFailureRoute(text=route):
+            pass
+        case _:
+            assert_never(intent)
     if route is None or not route.strip():
         raise FailureRouteChoiceError(
             f"{field} requires an explicit non-empty failure choice for a new component. "
             "Supply 'discard' or an eligible named route; null and empty values are not choices. "
             "Omit the field only to preserve an existing component's choice."
         )
-    return route.strip()
+    destination = route.strip()
+    return DiscardFailureRoute() if destination == "discard" else NamedFailureRoute(destination)
 
 
 def _build_credential_wiring_contract_failure(

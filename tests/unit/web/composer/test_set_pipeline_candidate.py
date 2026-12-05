@@ -3490,15 +3490,22 @@ def _assert_required_choice_subjects(builder: ast.FunctionDef) -> None:
     observed: set[str] = set()
     for call in calls:
         assert len(call.args) == 1
-        value = ast.dump(call.args[0])
+        intent = call.args[0]
+        assert isinstance(intent, ast.IfExp) and isinstance(intent.body, ast.Call) and len(intent.body.args) == 1
+        provided = intent.body.args[0]
+        assert isinstance(provided, ast.Attribute)
+        value = ast.dump(provided)
         assert value in owners and value not in observed
         observed.add(value)
         field, subject, target, iterable = owners[value]
         keywords = {kw.arg: kw.value for kw in call.keywords}
+        assert len(call.keywords) == 2 and keywords.keys() == {"field", "component"}
         assert ast.dump(keywords["field"]) == expression(repr(field))
         assert ast.dump(keywords["component"]) == expression(subject)
-        base = call.args[0].value
-        assert ast.dump(keywords["supplied"]) == expression(f"{field!r} in {ast.unparse(base)}.model_fields_set")
+        assert ast.dump(intent) == expression(
+            f"supplied_failure_route({ast.unparse(provided)}) "
+            f"if {field!r} in {ast.unparse(provided.value)}.model_fields_set else OmittedFailureRoute()"
+        )
         if target is not None:
             assert iterable is not None
             ancestor = parents[call]
@@ -3514,7 +3521,10 @@ def _assert_required_choice_subjects(builder: ast.FunctionDef) -> None:
             )
 
 
-@pytest.mark.parametrize("mutation", ["missing", "none", "wrong", "stale", "captured", "optional_parameter"])
+@pytest.mark.parametrize(
+    "mutation",
+    ["missing", "none", "wrong", "stale", "captured", "optional_parameter", "wrong_presence", "wrong_value", "borrowed_previous"],
+)
 def test_required_choice_subject_proof_rejects_misattribution(mutation: str) -> None:
     tree = ast.parse(Path(sessions_tools.__file__).read_text(encoding="utf-8"))
     builder = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "build_set_pipeline_candidate")
@@ -3541,9 +3551,19 @@ def test_required_choice_subject_proof_rejects_misattribution(mutation: str) -> 
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_failure_result"
         )
         next(kw for kw in rejection.keywords if kw.arg == "rejected_component").value = ast.Name(id="outer_component", ctx=ast.Load())
-    else:
+    elif mutation == "optional_parameter":
         index = next(i for i, arg in enumerate(helper.args.kwonlyargs) if arg.arg == "component")
         helper.args.kw_defaults[index] = ast.Constant(value=None)
+    else:
+        intent = call.args[0]
+        assert isinstance(intent, ast.IfExp) and isinstance(intent.body, ast.Call)
+        if mutation == "wrong_presence":
+            intent.test = ast.parse("'on_validation_failure' in source_model.model_fields_set", mode="eval").body
+        elif mutation == "wrong_value":
+            intent.body.args[0] = ast.parse("source_model.on_validation_failure", mode="eval").body
+        else:
+            assert mutation == "borrowed_previous"
+            intent.orelse = ast.parse("OmittedFailureRoute(previous=saved_source.on_validation_failure)", mode="eval").body
     with pytest.raises((AssertionError, KeyError)):
         _assert_required_choice_subjects(builder)
 
