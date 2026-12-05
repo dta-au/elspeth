@@ -76,6 +76,9 @@ from elspeth.web.composer.advisor_transcript import AdvisorTranscriptOwner, Advi
 from elspeth.web.composer.anti_anchor import AntiAnchorTracker
 from elspeth.web.composer.audit import (
     BufferingRecorder,
+    PrivateCandidateStatus,
+    PrivateCandidateWithoutResult,
+    PrivateCandidateWithResult,
     PrivatePlannerCandidate,
     begin_dispatch,
     canonicalize_schema_violations,
@@ -5171,7 +5174,9 @@ async def _plan_pipeline_inner(
             candidate_evidence_id = diagnostic_evidence_identity(
                 "planner-candidate", f"{private_response_namespace}:{audited_call.planner_call_ordinal}:{call.call_id}"
             )
-            recorder.settle_private_candidate(candidate_evidence_id, status="candidate_evaluation_started")
+            recorder.settle_private_candidate(
+                candidate_evidence_id, disposition=PrivateCandidateWithoutResult(PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED)
+            )
             terminal_feedback: _PlannerFeedbackWire | None = None
             # Only fingerprinted feedback kinds can repeat; schema feedback
             # carries no rejection identity to compare.
@@ -5254,7 +5259,8 @@ async def _plan_pipeline_inner(
                         finalizer_owned_refs = finalizer_refs
             if terminal_feedback is not None:
                 recorder.settle_private_candidate(
-                    candidate_evidence_id, status="rejected", result_canonical=canonical_json(terminal_feedback)
+                    candidate_evidence_id,
+                    disposition=PrivateCandidateWithResult(PrivateCandidateStatus.REJECTED, canonical_json(terminal_feedback)),
                 )
                 last_rejection_codes = _feedback_error_codes(terminal_feedback)
                 if is_hatch_turn:
@@ -5342,7 +5348,10 @@ async def _plan_pipeline_inner(
                 )
             except ToolArgumentError as exc:
                 recorder.settle_private_candidate(
-                    candidate_evidence_id, status="arg_error", result_canonical=canonical_json(_allowlisted_argument_feedback(exc))
+                    candidate_evidence_id,
+                    disposition=PrivateCandidateWithResult(
+                        PrivateCandidateStatus.ARG_ERROR, canonical_json(_allowlisted_argument_feedback(exc))
+                    ),
                 )
                 last_rejection_codes = (exc.category.value,)
                 if is_hatch_turn:
@@ -5427,7 +5436,8 @@ async def _plan_pipeline_inner(
                     plugin_contract_resolver=_violated_plugin_contract,
                 )
                 recorder.settle_private_candidate(
-                    candidate_evidence_id, status="rejected", result_canonical=canonical_json(exc.result.to_dict())
+                    candidate_evidence_id,
+                    disposition=PrivateCandidateWithResult(PrivateCandidateStatus.REJECTED, canonical_json(exc.result.to_dict())),
                 )
                 if "ELSPETH_PLANNER_REJECTION_DETAIL_LOG" in os.environ and os.environ["ELSPETH_PLANNER_REJECTION_DETAIL_LOG"] == "1":
                     # Operator-opted diagnostic seam. Validator messages are never
@@ -5558,7 +5568,9 @@ async def _plan_pipeline_inner(
             trail.finish_attempt(
                 attempt_phase, ComposerPlannerAttemptOutcome.ACCEPTED, led_to=ComposerPlannerAttemptLedTo.DONE, tool_calls=len(calls)
             )
-            recorder.settle_private_candidate(candidate_evidence_id, status="accepted")
+            recorder.settle_private_candidate(
+                candidate_evidence_id, disposition=PrivateCandidateWithoutResult(PrivateCandidateStatus.ACCEPTED)
+            )
             return accepted_plan
 
         if any(call.name not in _PLANNER_DISCOVERY_TOOL_NAME_SET for call in calls):
