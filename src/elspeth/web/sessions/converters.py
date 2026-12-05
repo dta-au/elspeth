@@ -62,6 +62,14 @@ def state_from_record(record: CompositionStateRecord) -> CompositionState:
     return CompositionState.from_dict(state_dict)
 
 
+def state_from_committed_record(record: CompositionStateRecord) -> CompositionState:
+    """Restore an owned checkpoint for effective reads or execution admission."""
+    try:
+        return state_from_record(record)
+    except (ValueError, TypeError, KeyError, RecursionError) as exc:
+        raise AuditIntegrityError("Saved composition state cannot be restored") from exc
+
+
 def require_copyable_state(record: CompositionStateRecord) -> None:
     """Check saved graph structure before copying its raw fields to a new row.
 

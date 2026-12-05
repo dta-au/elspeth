@@ -182,7 +182,7 @@ from elspeth.web.sessions.composer_operations import (
     ComposerOperationRecord,
     ComposerOperationRunning,
 )
-from elspeth.web.sessions.converters import require_copyable_state, state_from_record
+from elspeth.web.sessions.converters import require_copyable_state, state_from_committed_record, state_from_record
 from elspeth.web.sessions.dead_site_supersession import supersede_dead_site_pending_interpretation_events
 from elspeth.web.sessions.fork_custody import (
     _fork_blob_plan_content,
@@ -350,6 +350,7 @@ from elspeth.web.sessions.protocol import (
     CompositionProposalRecord,
     CompositionRejectionEventRecord,
     CompositionStateData,
+    CompositionStateNotFoundError,
     CompositionStateProvenance,
     CompositionStateRecord,
     CompositionValidationError,
@@ -7288,6 +7289,7 @@ class SessionServiceImpl:
         self,
         session_id: UUID,
         *,
+        for_execution: bool = False,
         required_work: RequiredWorkTicket | None = None,
     ) -> CompositionStateRecord | None:
         """Return the highest-version state for a session, or None."""
@@ -7302,7 +7304,7 @@ class SessionServiceImpl:
                     .order_by(desc(composition_states_table.c.version))
                     .limit(1)
                 ).fetchone()
-                return self._effective_state_record_on_connection(conn, row) if row is not None else None
+                return self._effective_state_record_on_connection(conn, row, for_execution=for_execution) if row is not None else None
 
         row = await run_required_sql_in_worker(required_work, _sync) if required_work is not None else await self._run_sync(_sync)
 
@@ -7400,6 +7402,7 @@ class SessionServiceImpl:
         *,
         session_id: UUID,
         stored: CompositionStateRecord | None,
+        for_execution: bool = False,
     ) -> AdvisorGraphReviewFact | None:
         """Resolve effective facts on a normally hydrated immutable snapshot."""
         from elspeth.web.execution.completion_gates import parse_completion_gates
@@ -7408,7 +7411,10 @@ class SessionServiceImpl:
 
         def read_state() -> CompositionState:
             if not rebuilt:
-                rebuilt.append(state_from_record(stored) if stored is not None else empty_recovery_state())
+                if stored is None:
+                    rebuilt.append(empty_recovery_state())
+                else:
+                    rebuilt.append(state_from_committed_record(stored) if for_execution else state_from_record(stored))
             return rebuilt[0]
 
         fact = self._graph_review_for_base_on_connection(
@@ -7511,11 +7517,16 @@ class SessionServiceImpl:
         if fact.action == "passed" and (accepted.verdict != "clean" or accepted.publication_verdict != "ADMIT"):
             raise AuditIntegrityError("Graph pass is not an admitted CLEAN model review")
 
-    def _effective_state_record_on_connection(self, conn: Connection, row: Any) -> CompositionStateRecord:
+    def _effective_state_record_on_connection(self, conn: Connection, row: Any, *, for_execution: bool = False) -> CompositionStateRecord:
         from elspeth.web.execution.completion_gates import project_committed_graph_review
 
-        stored = self._row_to_state_record(row)
-        review = self._graph_review_on_connection(conn, session_id=stored.session_id, stored=stored)
+        try:
+            stored = self._row_to_state_record(row)
+        except (ValueError, TypeError, KeyError, RecursionError) as exc:
+            if not for_execution:
+                raise
+            raise AuditIntegrityError("Saved composition state row cannot be hydrated") from exc
+        review = self._graph_review_on_connection(conn, session_id=stored.session_id, stored=stored, for_execution=for_execution)
         return project_committed_graph_review(stored, review) if review is not None else stored
 
     def _validate_terminal_graph_review(
@@ -8330,8 +8341,15 @@ class SessionServiceImpl:
 
         return self._row_to_run_record(row)
 
-    async def get_state(self, state_id: UUID, *, required_work: RequiredWorkTicket | None = None) -> CompositionStateRecord:
-        """Fetch a composition state by its primary key. Raises ValueError if not found."""
+    async def get_state(
+        self,
+        state_id: UUID,
+        *,
+        visible_session_id: UUID | None = None,
+        for_execution: bool = False,
+        required_work: RequiredWorkTicket | None = None,
+    ) -> CompositionStateRecord:
+        """Read an effective checkpoint, filtering visibility before hydration."""
 
         if required_work is not None:
             _validate_required_sql_ticket(
@@ -8341,15 +8359,17 @@ class SessionServiceImpl:
         def _sync() -> CompositionStateRecord | None:
             with self._engine.begin() as conn:
                 query = select(composition_states_table).where(composition_states_table.c.id == str(state_id))
+                if visible_session_id is not None:
+                    query = query.where(composition_states_table.c.session_id == str(visible_session_id))
                 if required_work is not None:
                     query = query.where(composition_states_table.c.session_id == required_work.key.session_id)
                 row = conn.execute(query).fetchone()
-                return self._effective_state_record_on_connection(conn, row) if row is not None else None
+                return self._effective_state_record_on_connection(conn, row, for_execution=for_execution) if row is not None else None
 
         row = await run_required_sql_in_worker(required_work, _sync) if required_work is not None else await self._run_sync(_sync)
 
         if row is None:
-            raise ValueError(f"State not found: {state_id}")
+            raise CompositionStateNotFoundError(state_id)
 
         return row
 

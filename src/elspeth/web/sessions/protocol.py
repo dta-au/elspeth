@@ -1739,6 +1739,13 @@ class SessionNotFoundError(ValueError):
         super().__init__(f"Session not found: {session_id}")
 
 
+class CompositionStateNotFoundError(ValueError):
+    """No checkpoint matched the requested ID and any supplied session scope."""
+
+    def __init__(self, state_id: UUID) -> None:
+        super().__init__(f"State not found: {state_id}")
+
+
 class IllegalRunTransitionError(ValueError):
     """Raised when ``update_run_status`` receives a transition forbidden by
     ``LEGAL_RUN_TRANSITIONS``.
@@ -3388,10 +3395,20 @@ class SessionServiceProtocol(Protocol):
         self,
         session_id: UUID,
         *,
+        for_execution: bool = False,
         required_work: RequiredWorkTicket | None = None,
     ) -> CompositionStateRecord | None: ...
 
-    async def get_state(self, state_id: UUID, *, required_work: RequiredWorkTicket | None = None) -> CompositionStateRecord: ...
+    async def get_state(
+        self,
+        state_id: UUID,
+        *,
+        visible_session_id: UUID | None = None,
+        for_execution: bool = False,
+        required_work: RequiredWorkTicket | None = None,
+    ) -> CompositionStateRecord:
+        """Read an effective checkpoint, treating rows outside an explicit session scope as absent."""
+        ...
 
     async def get_state_in_session(
         self,
