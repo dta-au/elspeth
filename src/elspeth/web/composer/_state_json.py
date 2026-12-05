@@ -27,27 +27,26 @@ def _is_plain_json_object(value: object) -> TypeGuard[CompositionJsonObject]:
     active = {id(value)}
     while pending:
         token, iterator = pending[-1]
-        try:
-            child = next(iterator)
-        except StopIteration:
+        for child in iterator:
+            if _plain_scalar(child):
+                continue
+            child_token = id(child)
+            if child_token in active:
+                return False
+            if type(child) is dict:
+                if any(type(key) is not str for key in child):
+                    return False
+                children = iter(child.values())
+            elif type(child) is list:
+                children = iter(child)
+            else:
+                return False
+            active.add(child_token)
+            pending.append((child_token, children))
+            break
+        else:
             pending.pop()
             active.remove(token)
-            continue
-        if _plain_scalar(child):
-            continue
-        child_token = id(child)
-        if child_token in active:
-            return False
-        if type(child) is dict:
-            if any(type(key) is not str for key in child):
-                return False
-            children = iter(child.values())
-        elif type(child) is list:
-            children = iter(child)
-        else:
-            return False
-        active.add(child_token)
-        pending.append((child_token, children))
     return True
 
 
@@ -102,23 +101,21 @@ def _project_json(value: object, field: str, *, frozen_authority: bool) -> JsonV
     while pending:
         frame = pending[-1]
         if type(frame) is _ObjectProjection:
-            try:
-                key, item = next(frame.children)
-            except StopIteration:
+            for key, item in frame.children:
+                if type(key) is not str:
+                    raise ValueError(f"{field} must be an object with text keys")
+                frame.output[key] = project_child(item)
+                break
+            else:
                 pending.pop()
                 active.remove(frame.token)
-                continue
-            if type(key) is not str:
-                raise ValueError(f"{field} must be an object with text keys")
-            frame.output[key] = project_child(item)
         elif type(frame) is _ArrayProjection:
-            try:
-                item = next(frame.children)
-            except StopIteration:
+            for item in frame.children:
+                frame.output.append(project_child(item))
+                break
+            else:
                 pending.pop()
                 active.remove(frame.token)
-                continue
-            frame.output.append(project_child(item))
         else:
             raise AssertionError("unknown Composer JSON projection frame")
     return root.output
