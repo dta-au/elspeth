@@ -54,6 +54,7 @@ from elspeth.contracts.session_operation import SessionOperationContext, Session
 from elspeth.core.prompt_artifact import approved_prompt_artifact_hash
 from elspeth.web.composer.interpretation_surfacing import _auto_surface_prompt_template_reviews_for_state
 from elspeth.web.composer.state import (
+    CompositionRestoreError,
     CompositionState,
     NodeSpec,
     OutputSpec,
@@ -2201,10 +2202,10 @@ async def test_invented_source_splice_preserves_unchecked_stored_siblings(servic
     assert nodes is restored.nodes
     assert prompt_hash is None
 
-    with pytest.raises(TypeError, match="'int' object is not subscriptable"):
+    with pytest.raises(CompositionRestoreError, match="source must be an object with text keys"):
         state_from_record(replace(restored, sources=patched_sources))
     async with _compose_operation(service, session_id) as context:
-        with pytest.raises(TypeError, match="'int' object is not subscriptable"):
+        with pytest.raises(CompositionRestoreError, match="source must be an object with text keys"):
             await service.resolve_interpretation_event(
                 session_id=session_id,
                 event_id=event.id,
