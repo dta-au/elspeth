@@ -32,12 +32,13 @@ class _AdmittedDiscoveryFraming(TypedDict):
     success: bool
     validation: NotRequired[ToolValidationPayload]
     affected_nodes: list[str]
-    version: int
+    # The selected contract admits data, not the copied state version.
+    version: object
     data: NotRequired[JsonValue]
 
 
 class AdmittedDiscoveryPayload(_AdmittedDiscoveryFraming, ToolResultAugmentations):
-    """Selected discovery data with framing that can omit validation for bounded reads."""
+    """Selected discovery data, with validation omitted only for successful bounded reads."""
 
 
 @dataclass(frozen=True, slots=True)

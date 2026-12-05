@@ -17,8 +17,11 @@ from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer.audit import begin_dispatch, finish_success
+from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.discovery_cache import admitted_result_from_cached_discovery_payload, cached_discovery_payload
 from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
+from elspeth.web.composer.pipeline_planner import _ParsedToolCall, _serialize_provider_discovery_result
+from elspeth.web.composer.provider_discovery_response import closed_provider_envelope
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools import ToolResult, execute_tool
 from elspeth.web.dependencies import create_catalog_service
@@ -121,3 +124,45 @@ def test_assistance_selected_policy_refusal_has_no_cacheable_data(tmp_path: Path
     assert serialize_admitted_discovery_result(admitted) == json.dumps(payload)
     with pytest.raises(FrameworkBugError, match="Only successful discovery data can be cached"):
         cached_discovery_payload(admitted)
+
+
+def test_restored_assistance_version_is_not_admitted_by_response_contract() -> None:
+    catalog = create_catalog_service()
+    restored = CompositionState.from_dict({**_empty_state().to_dict(), "version": 1.5})
+    arguments = {"plugin_type": "transform", "plugin_name": "passthrough"}
+    result = _web_dispatch(arguments, restored, catalog)
+
+    assert result.success and result.updated_state is restored
+    payload = result.to_dict()
+    assert list(payload) == ["success", "validation", "affected_nodes", "version", "data"]
+    assert type(payload["version"]) is float and payload["version"] == 1.5
+    admitted = admit_discovery_result(_TOOL, result)
+    assert admitted.response is not None and admitted.response.to_wire() == payload["data"]
+    expected_wire = json.dumps(payload)
+    assert serialize_admitted_discovery_result(admitted) == expected_wire
+    call = _ParsedToolCall("assistance", _TOOL, json.dumps(arguments), arguments)
+    assert _serialize_provider_discovery_result(call=call, result=admitted) == expected_wire
+    closed_provider = closed_provider_envelope(result, data=admitted.response)
+    assert type(closed_provider.version) is float and closed_provider.to_wire()["version"] == 1.5
+
+    # The cache validates the selected data again, but rebuilds framing from
+    # the current restored state, not the state that populated the entry.
+    current = CompositionState.from_dict({**restored.to_dict(), "version": 2.5})
+    hit = admitted_result_from_cached_discovery_payload(_TOOL, current, cached_discovery_payload(admitted))
+    assert hit.result.updated_state is current and hit.response is not admitted.response
+    assert _serialize_provider_discovery_result(call=call, result=hit) == json.dumps({**payload, "version": 2.5})
+
+    invocation = finish_success(
+        begin_dispatch("assistance", _TOOL, arguments, version_before=restored.version, actor="composer"),
+        result_payload=admitted.to_dict(),
+        version_after=restored.version,
+    )
+    assert invocation.result_canonical == json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    assert invocation.result_hash == "c5a933a8f727bad387d3a959ad3924f0fa31c3b70b019c7b8c7b2da9a98a9902"
+
+    # The declarative audit-storage projection still summarizes non-integer
+    # public framing. Data admission must not move that boundary earlier.
+    content, audit_envelope = redacted_tool_invocation_content_and_envelope(invocation)
+    assert json.loads(content)["version"] == "<redacted-response-number>"
+    assert audit_envelope["invocation"]["result_canonical"] == content
+    assert audit_envelope["invocation"]["result_hash"] == "514587024730192232c13c628e22af8495a2da3ae8f7cd770871ed567ae85081"

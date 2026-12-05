@@ -883,7 +883,9 @@ class _ToolResultFraming(TypedDict):
     success: bool
     validation: ToolValidationPayload
     affected_nodes: list[str]
-    version: int
+    # Serialization copies the state version. Historical restore only
+    # compares it with 1 and does not establish its type.
+    version: object
 
 
 class _ToolResultDataField(TypedDict):
