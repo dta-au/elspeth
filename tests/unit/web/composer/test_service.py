@@ -4770,17 +4770,19 @@ class TestDiscoveryCache:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("change_state", [False, True])
-    async def test_failed_cacheable_discovery_preserves_rejection_on_each_call(self, change_state: bool) -> None:
-        """A failed schema lookup must execute twice and retain its rejection code."""
+    @pytest.mark.parametrize(("tool_name", "name_key"), [("get_plugin_schema", "name"), ("get_plugin_assistance", "plugin_name")])
+    async def test_failed_cacheable_discovery_preserves_rejection_on_each_call(
+        self, change_state: bool, tool_name: str, name_key: str
+    ) -> None:
+        """A refused lookup must execute twice and retain its rejection code."""
         from elspeth.web.composer import tool_batch as tool_batch_module
         from elspeth.web.composer.discovery_cache import cached_discovery_payload
 
         catalog = _mock_catalog()
         service, session_id = _composer_service_with_session(catalog, _make_settings())
-        arguments = {"plugin_type": "source", "name": "missing_plugin"}
+        arguments = {"plugin_type": "source", name_key: "missing_plugin"}
         responses = [
-            _make_llm_response(tool_calls=[{"id": call_id, "name": "get_plugin_schema", "arguments": arguments}])
-            for call_id in ("c1", "c2")
+            _make_llm_response(tool_calls=[{"id": call_id, "name": tool_name, "arguments": arguments}]) for call_id in ("c1", "c2")
         ]
         if change_state:
             responses.insert(
@@ -4838,8 +4840,25 @@ class TestDiscoveryCache:
             assert all(entry.get("error_code") != "no_source_configured" for entry in second_payload["validation"]["errors"])
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("tool_name", ["list_sources", "get_expression_grammar", "get_audit_info"])
-    async def test_cache_hit_rebuilds_result_envelope_from_current_state(self, tool_name: str) -> None:
+    @pytest.mark.parametrize(
+        ("tool_name", "arguments"),
+        [
+            pytest.param("list_sources", {}, id="list_sources"),
+            pytest.param("get_expression_grammar", {}, id="get_expression_grammar"),
+            pytest.param("get_audit_info", {}, id="get_audit_info"),
+            pytest.param(
+                "get_plugin_assistance",
+                {"plugin_type": "transform", "plugin_name": "web_scrape", "issue_code": "web_scrape.content.compact_text"},
+                id="assistance_with_examples",
+            ),
+            pytest.param(
+                "get_plugin_assistance",
+                {"plugin_type": "transform", "plugin_name": "web_scrape", "issue_code": "unpublished.issue"},
+                id="assistance_absent",
+            ),
+        ],
+    )
+    async def test_cache_hit_rebuilds_result_envelope_from_current_state(self, tool_name: str, arguments: dict[str, str]) -> None:
         """Cacheable discovery data is reused, but validation/version stay current."""
         from elspeth.web.composer import tool_batch as tool_batch_module
 
@@ -4849,7 +4868,7 @@ class TestDiscoveryCache:
         state = _empty_state()
 
         disc1 = _make_llm_response(
-            tool_calls=[{"id": "c1", "name": tool_name, "arguments": {}}],
+            tool_calls=[{"id": "c1", "name": tool_name, "arguments": arguments}],
         )
         mutate = _make_llm_response(
             tool_calls=[
@@ -4869,7 +4888,7 @@ class TestDiscoveryCache:
             ],
         )
         disc2 = _make_llm_response(
-            tool_calls=[{"id": "c3", "name": tool_name, "arguments": {}}],
+            tool_calls=[{"id": "c3", "name": tool_name, "arguments": arguments}],
         )
         text = _make_llm_response(content="Done.")
 
@@ -4890,6 +4909,13 @@ class TestDiscoveryCache:
         first_payload = json.loads(first_message["content"])
         assert first_payload["version"] == 1
         assert cached_payload["data"] == first_payload["data"]
+        if tool_name == "get_plugin_assistance":
+            data = cached_payload["data"]
+            assert data["issue_code"] == arguments["issue_code"]
+            if arguments["issue_code"] == "unpublished.issue":
+                assert data["summary"] is None and data["examples"] == []
+            else:
+                assert data["summary"] and len(data["examples"]) == 2
         assert cached_payload["version"] == 2
         expected_validation = ToolResult(
             success=True,

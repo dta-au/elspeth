@@ -219,7 +219,7 @@ from elspeth.web.plugin_policy.validation import validate_plugin_policy
 from elspeth.web.provider_config_policy import web_llm_retry_budget_policy_error
 from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.secrets.wiring_policy import runtime_secret_wiring_policy
-from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.converters import state_from_committed_record, state_from_record
 from elspeth.web.sessions.prompt_file_review import (
     PromptFileReviewStale,
     PromptReviewSnapshot,
@@ -229,6 +229,7 @@ from elspeth.web.sessions.prompt_file_review import (
 )
 from elspeth.web.sessions.protocol import (
     SESSION_TERMINAL_RUN_STATUS_VALUES,
+    CompositionStateNotFoundError,
     IllegalRunTransitionError,
     RunAlreadyActiveError,
     RunRecord,
@@ -2637,40 +2638,21 @@ class ExecutionServiceImpl:
         if active is not None:
             raise RunAlreadyActiveError(str(session_id))
 
-        # B4 fix: get_composition_state() doesn't exist on SessionService.
-        # Use get_state() for explicit state_id, get_current_state() for latest.
-        #
-        # IDOR contract: the two "state unreachable" branches below
-        # (state does not exist anywhere / state exists in another
-        # user's session) MUST be indistinguishable from the client's
-        # perspective.  They are folded into a single ``StateAccessError``
-        # whose route handler returns a fixed "State not found" literal.
-        # See ``protocol.StateAccessError`` for the full rationale; the
-        # ``send_message`` route in ``sessions/routes.py`` is the
-        # canonical precedent for this IDOR contract.  Do NOT
-        # re-introduce distinguishable messages here: the whole reason
-        # this branch exists as a discriminated check is to prevent
-        # the attacker's probe, and a distinguishable message reopens
-        # exactly the oracle the check was added to close.
-        state_record = None
         if state_id is not None:
+            # Filter visibility before effective hydration. Missing and foreign
+            # checkpoints must be indistinguishable, even if a foreign row is corrupt.
             try:
-                state_record = await self._session_service.get_state(state_id)
-            except ValueError as exc:
+                state_record = await self._session_service.get_state(state_id, visible_session_id=session_id, for_execution=True)
+            except CompositionStateNotFoundError as exc:
                 raise StateAccessError(str(state_id)) from exc
-            # Verify state belongs to the requested session (IDOR prevention)
-            if state_record.session_id != session_id:
-                raise StateAccessError(str(state_id))
         else:
-            state_record = await self._session_service.get_current_state(session_id)
-            if state_record is None:
+            latest = await self._session_service.get_current_state(session_id, for_execution=True)
+            if latest is None:
                 raise ValueError(f"No composition state exists for session {session_id}")
+            state_record = latest
 
-        assert state_record is not None
-
-        # Bridge CompositionStateRecord → CompositionState for generate_yaml().
-        # The record stores raw dicts; generate_yaml() needs the typed domain object.
-        authored_state = state_from_record(state_record)
+        # An unreadable owned row is an integrity failure, not absence or policy refusal.
+        authored_state = state_from_committed_record(state_record)
         try:
             completion_gates = parse_completion_gates(state_record.composer_meta)
         except ValueError as exc:

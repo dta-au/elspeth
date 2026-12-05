@@ -5,15 +5,23 @@ from __future__ import annotations
 import json
 from copy import deepcopy
 from dataclasses import replace
+from typing import get_args
 from unittest.mock import patch
 
 import pytest
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.web.composer import tool_batch
-from elspeth.web.composer.batch_dependencies import promised_resources, referenced_resources
+from elspeth.web.composer.batch_dependencies import (
+    ResourceKind,
+    has_unavailable_prerequisite,
+    promised_resources,
+    referenced_resources,
+    unavailable_resources,
+)
 from elspeth.web.composer.prompts import project_server_owned_option_metadata
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
+from elspeth.web.composer.state import EdgeSpec, NodeSpec, OutputSpec, SourceSpec
 from elspeth.web.composer.tools._common import _serialize_set_pipeline_arguments
 from elspeth.web.composer.tools.wire_projection import encode_semantic_arguments
 from elspeth.web.dependencies import create_catalog_service
@@ -25,6 +33,7 @@ from elspeth.web.interpretation_state import (
 from tests.unit.web.composer import _helpers as composer_helpers
 from tests.unit.web.composer.test_compose_loop_persistence import _text_response, _tool_batch_response
 from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
+from tests.unit.web.composer.test_tools import _empty_state
 
 _stub_advisor_end_gate_clean = composer_helpers._stub_advisor_end_gate_clean
 
@@ -330,3 +339,84 @@ def test_dependency_projection_ignores_malformed_fields_without_inventing_resour
         frozenset({("source", "source"), ("component", "source")}) if tool == "set_pipeline" else frozenset()
     )
     assert referenced_resources(tool, malformed) == frozenset()
+
+
+def test_every_declared_resource_kind_reports_a_missing_prerequisite():
+    kinds = get_args(ResourceKind.__value__)
+    assert kinds
+    candidates = frozenset((kind, "open name") for kind in kinds)
+    assert unavailable_resources(candidates, _empty_state()) == candidates
+
+
+def test_batch_prerequisites_keep_all_six_distinct_resource_kinds():
+    empty = _empty_state()
+    node = NodeSpec.from_dict(_node("node_a", "source_out", "node_out"))
+    edge = EdgeSpec(id="edge_a", from_node="source_a", to_node="node_a", edge_type="on_success", label=None)
+    saved = replace(
+        empty,
+        sources={"source_a": SourceSpec(plugin="csv", on_success="source_out", options={}, on_validation_failure="discard")},
+        nodes=(node,),
+        edges=(edge,),
+        outputs=(OutputSpec(name="sink_a", plugin="json", options={}, on_write_failure="discard"),),
+    )
+    promised = promised_resources(
+        "set_pipeline",
+        {
+            "sources": {"source_a": {"on_success": "source_out"}},
+            "nodes": [_node("node_a", "source_out", "node_out")],
+            "outputs": [{"sink_name": "sink_a"}],
+            "edges": [{"id": "edge_a"}],
+        },
+    )
+    assert promised == {
+        ("component", "source_a"),
+        ("component", "node_a"),
+        ("component", "sink_a"),
+        ("connection", "source_out"),
+        ("connection", "node_out"),
+        ("node", "node_a"),
+        ("source", "source_a"),
+        ("output", "sink_a"),
+        ("edge", "edge_a"),
+    }
+    assert unavailable_resources(promised, empty) == promised
+    assert unavailable_resources(promised, saved) == frozenset()
+    for tool, arguments, resource in (
+        ("upsert_edge", {"from_node": "node_a"}, ("component", "node_a")),
+        ("upsert_node", {"input": "node_out"}, ("connection", "node_out")),
+        ("remove_node", {"id": "node_a"}, ("node", "node_a")),
+        ("clear_source", {"source_name": "source_a"}, ("source", "source_a")),
+        ("remove_output", {"sink_name": "sink_a"}, ("output", "sink_a")),
+        ("remove_edge", {"id": "edge_a"}, ("edge", "edge_a")),
+    ):
+        assert referenced_resources(tool, arguments) == {resource}
+        assert has_unavailable_prerequisite(tool, arguments, set(promised), empty)
+        assert not has_unavailable_prerequisite(tool, arguments, set(promised), saved)
+
+
+@pytest.mark.parametrize("tool", ["wire_secret_ref", "wire_blob_inline_ref"])
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ({"target": "node", "target_id": " new node/新 "}, {("node", " new node/新 ")}),
+        ({"target": "source", "target_id": " source "}, {("source", " source ")}),
+        ({"target": "output"}, {("output", "source")}),
+        ({"target": "component", "target_id": "name"}, set()),
+        ({"target": "connection", "target_id": "name"}, set()),
+        ({"target": "edge", "target_id": "name"}, set()),
+        ({"target": "ouput", "target_id": "name"}, set()),
+        ({"target": " node ", "target_id": "name"}, set()),
+        ({"target": "Node", "target_id": "name"}, set()),
+        ({"target": ["node"], "target_id": "name"}, set()),
+        ({"target": {}, "target_id": "name"}, set()),
+        ({"target": True, "target_id": "name"}, set()),
+        ({"target": None, "target_id": "name"}, set()),
+        ({"target_id": "name"}, set()),
+        ({"target": "node", "target_id": ""}, set()),
+        ({"target": "node", "target_id": []}, set()),
+        ({"target": "node", "target_id": 1}, set()),
+        ({"target": "node", "target_id": None}, set()),
+    ],
+)
+def test_wire_prerequisites_use_exact_selector_but_keep_resource_names_open(tool, arguments, expected):
+    assert referenced_resources(tool, arguments) == expected

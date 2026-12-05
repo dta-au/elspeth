@@ -590,13 +590,14 @@ class TestExecutionFlow:
     ) -> None:
         endpoint_sentinel = "https://provider-canary.attacker.invalid/private"
         state_record = mock_session_service.get_current_state.return_value
-        state_record.source = {
-            "plugin": "aws_s3",
-            "on_success": "out",
-            "options": {"endpoint_url": endpoint_sentinel},
-            "on_validation_failure": "discard",
+        state_record.sources = {
+            "source": {
+                "plugin": "aws_s3",
+                "on_success": "out",
+                "options": {"endpoint_url": endpoint_sentinel},
+                "on_validation_failure": "discard",
+            },
         }
-        state_record.sources = None
         state_record.nodes = []
         state_record.edges = []
         state_record.outputs = [
@@ -1542,11 +1543,13 @@ class TestCancelMechanism:
         # path must equal blob.storage_path to satisfy the Tier 1 read
         # guard for blob-backed sources.
         state = mock_session_service.get_current_state.return_value
-        state.source = {
-            "plugin": "csv",
-            "on_success": "continue",
-            "options": {"blob_ref": blob_ref, "path": canonical_path},
-            "on_validation_failure": "quarantine",
+        state.sources = {
+            "source": {
+                "plugin": "csv",
+                "on_success": "continue",
+                "options": {"blob_ref": blob_ref, "path": canonical_path},
+                "on_validation_failure": "quarantine",
+            },
         }
 
         with patch.object(service, "_run_pipeline"):
@@ -1577,11 +1580,13 @@ class TestCancelMechanism:
         # path must equal blob.storage_path to satisfy the Tier 1 read
         # guard for blob-backed sources.
         state = mock_session_service.get_current_state.return_value
-        state.source = {
-            "plugin": "csv",
-            "on_success": "continue",
-            "options": {"blob_ref": blob_ref, "path": canonical_path},
-            "on_validation_failure": "quarantine",
+        state.sources = {
+            "source": {
+                "plugin": "csv",
+                "on_success": "continue",
+                "options": {"blob_ref": blob_ref, "path": canonical_path},
+                "on_validation_failure": "quarantine",
+            },
         }
 
         with pytest.raises(RuntimeError, match="blob storage unavailable"):

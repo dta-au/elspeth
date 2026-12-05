@@ -79,7 +79,11 @@ from elspeth.web.composer.tools._common import (
     _OUTPUT_OPTIONS_OWNERSHIP_SCHEMA_NOTE,
     _STEP_DESCRIPTION_DESCRIPTION,
     FailureRouteChoiceError,
+    FailureRouteField,
+    FailureRouteIntent,
+    OmittedFailureRoute,
     PluginPolicyViolation,
+    ResolvedFailureRoute,
     ReviewedSourceAuthority,
     ToolContext,
     ToolResult,
@@ -122,6 +126,7 @@ from elspeth.web.composer.tools._common import (
     rejected_component_prefix,
     resolve_failure_route_choice,
     review_reconciliation_failure_message,
+    supplied_failure_route,
     validate_composer_file_sink_collision_policy,
 )
 from elspeth.web.composer.tools.blobs import (
@@ -696,7 +701,7 @@ def _inline_file_size_refusal(prepared_prompt_blobs: list[tuple[str, _PreparedBl
     source="LLM composer tool-call arguments",
     source_param="arguments",
     suppresses=("R1", "R5"),
-    invariant="raises ToolArgumentError on SetPipelineArgumentsModel shape mismatch; never coerces",
+    invariant="raises ToolArgumentError on SetPipelineArgumentsModel shape mismatch",
     test_ref="tests/unit/web/composer/test_promote_set_pipeline.py::TestPromoteSetPipelineArgErrorRouting::test_candidate_builder_empty_arguments_raise_tool_argument_error",
     test_fingerprint="ddefe4e76642cb6a0fa8708b8100f4b6f1ee27f1cd3c9eebe9529daedb4778cd",
 )
@@ -976,27 +981,27 @@ def build_set_pipeline_candidate(
             error_code="no_source_configured",
         )
 
-    source_failure_routes: dict[str, str] = {}
-    node_failure_routes: dict[int, str] = {}
-    output_failure_routes: dict[int, str] = {}
+    source_failure_routes: dict[str, ResolvedFailureRoute] = {}
+    node_failure_routes: dict[int, ResolvedFailureRoute] = {}
+    output_failure_routes: dict[int, ResolvedFailureRoute] = {}
 
     def _required_choice(
-        value: str | None,
+        intent: FailureRouteIntent,
         *,
-        supplied: bool,
-        field: Literal["on_error", "on_validation_failure", "on_write_failure"],
+        field: FailureRouteField,
         component: str,
-    ) -> str | None:
+    ) -> ResolvedFailureRoute | None:
         try:
-            return resolve_failure_route_choice(value, supplied=supplied, field=field)
+            return resolve_failure_route_choice(intent, field=field)
         except FailureRouteChoiceError as exc:
             _record_component_rejection(_failure_result(state, str(exc), rejected_component=component, error_code="failure_route_required"))
             return None
 
     if validated.source is not None:
         route = _required_choice(
-            validated.source.on_validation_failure,
-            supplied="on_validation_failure" in validated.source.model_fields_set,
+            supplied_failure_route(validated.source.on_validation_failure)
+            if "on_validation_failure" in validated.source.model_fields_set
+            else OmittedFailureRoute(),
             field="on_validation_failure",
             component="source",
         )
@@ -1004,8 +1009,9 @@ def build_set_pipeline_candidate(
             source_failure_routes["source"] = route
     for name, source_model in (validated.sources or {}).items():
         route = _required_choice(
-            source_model.on_validation_failure,
-            supplied="on_validation_failure" in source_model.model_fields_set,
+            supplied_failure_route(source_model.on_validation_failure)
+            if "on_validation_failure" in source_model.model_fields_set
+            else OmittedFailureRoute(),
             field="on_validation_failure",
             component=_source_component_id(name),
         )
@@ -1014,14 +1020,15 @@ def build_set_pipeline_candidate(
     for index, node in enumerate(validated.nodes):
         if node.node_type in ("transform", "aggregation"):
             route = _required_choice(
-                node.on_error, supplied="on_error" in node.model_fields_set, field="on_error", component=f"node:{node.id}"
+                supplied_failure_route(node.on_error) if "on_error" in node.model_fields_set else OmittedFailureRoute(),
+                field="on_error",
+                component=f"node:{node.id}",
             )
             if route is not None:
                 node_failure_routes[index] = route
     for index, output in enumerate(validated.outputs):
         route = _required_choice(
-            output.on_write_failure,
-            supplied="on_write_failure" in output.model_fields_set,
+            supplied_failure_route(output.on_write_failure) if "on_write_failure" in output.model_fields_set else OmittedFailureRoute(),
             field="on_write_failure",
             component=f"output:{output.sink_name}",
         )
@@ -1138,7 +1145,7 @@ def build_set_pipeline_candidate(
             )
         source_blob_id = legacy_source_model.blob_id
         inline_blob = legacy_source_model.inline_blob
-        src_on_vf = source_failure_routes["source"]
+        src_on_vf = source_failure_routes["source"].value
         if source_blob_id is not None and inline_blob is not None:
             return _failure_result(
                 state,
@@ -1387,7 +1394,7 @@ def build_set_pipeline_candidate(
             source_ref = _source_component_id(source_name)
             src_plugin = source_model.plugin
             src_options = dict(source_model.options)
-            src_on_vf = source_failure_routes[source_name]
+            src_on_vf = source_failure_routes[source_name].value
             reviewed_options = _reviewed_source_options(
                 source_name=source_name,
                 plugin=src_plugin,
@@ -1965,28 +1972,13 @@ def build_set_pipeline_candidate(
         canonical_node_options[node_index] = review_options
 
     # 3. Validate output plugins and options
-    #
-    # ``options_missing`` distinguishes "operator omitted the options key
-    # entirely" from "operator supplied options: {}".  Post-Pydantic the
-    # default-factory replaces an absent key with ``{}`` on the model side,
-    # so we look at the raw ``args`` dict to recover the operator's
-    # original intent for the repair-hint branch.  The semantic-validation
-    # branch (file-sink collision policy, path allowlist) still runs on
-    # the validated dict.
-    # ``args`` is typed ``dict[str, Any]`` per the function signature
-    # (raw LLM tool-call payload). The Tier-3 LLM-boundary read is
-    # ``args.get("outputs")`` — the value may be absent, present-as-list,
-    # or present-as-some-other-shape; downstream isinstance checks
-    # narrow the value. A pre-isinstance on ``args`` itself is
-    # redundant (the type system already proves it is a Mapping).
-    raw_outputs = args.get("outputs")
     # Root bare relative sink paths in the managed outputs pool exactly as
     # the canonical sink form does: "write it to colours.json" is the natural authoring form, and the
     # raw value would otherwise park an unrepairable S2 rejection. '..'
     # segments are rejected outright; absolutes pass through to the S2
     # allowlist below. The canonical dict feeds validation AND the stored
     # OutputSpec so one runnable value flows everywhere.
-    canonical_out_options: dict[int, dict[str, Any]] = {}
+    canonical_out_options: dict[int, dict[str, JsonValue]] = {}
     # An output whose paths would not canonicalize has no entry below, so its
     # remaining checks are skipped outright rather than reading a missing
     # canonical option dict.
@@ -2027,12 +2019,10 @@ def build_set_pipeline_candidate(
         if plugin_error is not None:
             _record_component_rejection(_plugin_policy_failure(state, plugin_error, rejected_component=output_ref))
             continue
-        raw_out_args: Mapping[str, Any] = {}
-        if isinstance(raw_outputs, list) and 0 <= index < len(raw_outputs):
-            raw_entry = raw_outputs[index]
-            if isinstance(raw_entry, Mapping):
-                raw_out_args = raw_entry
-        options_missing = "options" not in raw_out_args
+        # The admitted model distinguishes omission from explicit {} even
+        # for a direct tuple or a frozen custody retry. Only omission gets
+        # the missing-options repair hint.
+        options_missing = "options" not in output.model_fields_set
         if options_missing:
             out_prevalidation = _prevalidate_sink(out_plugin, out_options)
             out_collision_error = validate_composer_file_sink_collision_policy(
@@ -2048,7 +2038,7 @@ def build_set_pipeline_candidate(
                         _missing_output_options_repair_error(
                             sink_name=out_name,
                             plugin_name=out_plugin,
-                            on_write_failure=output_failure_routes[index],
+                            on_write_failure=output_failure_routes[index].value,
                             validation_error=validation_error,
                         ),
                         # The repair hint embeds the sink's option-shape
@@ -2164,7 +2154,7 @@ def build_set_pipeline_candidate(
             plugin=n.plugin,
             input=n.input,
             on_success=n.on_success,
-            on_error=node_failure_routes[node_index] if nt in ("transform", "aggregation") else n.on_error,
+            on_error=node_failure_routes[node_index].value if nt in ("transform", "aggregation") else n.on_error,
             options=canonical_node_options[node_index],
             condition=n.condition,
             routes=n.routes,
@@ -2222,7 +2212,7 @@ def build_set_pipeline_candidate(
                 name=o.sink_name,
                 plugin=o.plugin,
                 options=canonical_out_options[output_index],
-                on_write_failure=output_failure_routes[output_index],
+                on_write_failure=output_failure_routes[output_index].value,
                 description=o.description,
             )
         )

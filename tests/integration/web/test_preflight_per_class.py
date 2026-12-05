@@ -88,11 +88,13 @@ def _execution_service(
 
 def _llm_state_with_options(options: dict[str, Any]) -> CompositionStateData:
     return CompositionStateData(
-        source={
-            "plugin": "inline_blob",
-            "on_success": "rate",
-            "options": {"rows": [{"text": "hello"}]},
-            "on_validation_failure": "discard",
+        sources={
+            "source": {
+                "plugin": "inline_blob",
+                "on_success": "rate",
+                "options": {"rows": [{"text": "hello"}]},
+                "on_validation_failure": "discard",
+            }
         },
         nodes=[
             {
@@ -114,7 +116,7 @@ def _llm_state_with_options(options: dict[str, Any]) -> CompositionStateData:
                 "on_write_failure": "discard",
             }
         ],
-        metadata_={"name": None, "description": None},
+        metadata_={"name": "Untitled Pipeline", "description": ""},
     )
 
 
@@ -209,25 +211,27 @@ async def test_execute_rejects_unreviewed_invented_source(tmp_path: Path, execut
     exc = await _seed_and_execute(
         tmp_path,
         CompositionStateData(
-            source={
-                "plugin": "inline_blob",
-                "on_success": "out",
-                "options": {
-                    "rows": [{"url": "https://example.gov.au"}],
-                    SOURCE_AUTHORING_KEY: {
-                        "modality": "llm_generated",
-                        "content_hash": "a" * 64,
-                        "review_event_id": None,
-                        "resolved_kind": None,
+            sources={
+                "source": {
+                    "plugin": "inline_blob",
+                    "on_success": "out",
+                    "options": {
+                        "rows": [{"url": "https://example.gov.au"}],
+                        SOURCE_AUTHORING_KEY: {
+                            "modality": "llm_generated",
+                            "content_hash": "a" * 64,
+                            "review_event_id": None,
+                            "resolved_kind": None,
+                        },
+                        INTERPRETATION_REQUIREMENTS_KEY: [
+                            _pending_requirement(
+                                InterpretationKind.INVENTED_SOURCE,
+                                user_term="source URL list",
+                            )
+                        ],
                     },
-                    INTERPRETATION_REQUIREMENTS_KEY: [
-                        _pending_requirement(
-                            InterpretationKind.INVENTED_SOURCE,
-                            user_term="source URL list",
-                        )
-                    ],
-                },
-                "on_validation_failure": "discard",
+                    "on_validation_failure": "discard",
+                }
             },
             nodes=[],
             edges=[],
@@ -239,7 +243,7 @@ async def test_execute_rejects_unreviewed_invented_source(tmp_path: Path, execut
                     "on_write_failure": "discard",
                 }
             ],
-            metadata_={"name": None, "description": None},
+            metadata_={"name": "Untitled Pipeline", "description": ""},
         ),
         execution_fixture=execution_fixture,
     )

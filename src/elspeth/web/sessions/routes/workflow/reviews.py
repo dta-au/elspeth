@@ -106,7 +106,7 @@ def review_payload_digest(record: CompositionStateRecord) -> str:
     content = {
         "version": record.version,
         "sources": record.sources,
-        "source": record.source,
+        "source": None,  # Keep the digest bytes current attestations were issued against.
         "nodes": record.nodes,
         "edges": record.edges,
         "outputs": record.outputs,

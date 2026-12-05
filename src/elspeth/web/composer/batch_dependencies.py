@@ -7,7 +7,7 @@ This does not plan topology or reject ordinary incomplete incremental drafts.
 """
 
 from collections.abc import Mapping
-from typing import cast
+from typing import Literal, cast
 
 from pydantic import JsonValue
 
@@ -15,7 +15,8 @@ from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.web.composer._producer_resolver import _IMPLICIT_SELF_PUBLISHING_NODE_TYPES, ProducerResolver
 from elspeth.web.composer.state import CompositionState
 
-type Resource = tuple[str, str]
+type ResourceKind = Literal["component", "connection", "edge", "node", "output", "source"]
+type Resource = tuple[ResourceKind, str]
 
 
 def _object(value: object) -> Mapping[str, JsonValue]:
@@ -23,7 +24,7 @@ def _object(value: object) -> Mapping[str, JsonValue]:
     return cast("Mapping[str, JsonValue]", value) if type(value) is dict else {}
 
 
-def _add(resources: set[Resource], kind: str, value: object) -> None:
+def _add(resources: set[Resource], kind: ResourceKind, value: object) -> None:
     if type(value) is str and value:
         resources.add((kind, value))
 
@@ -120,8 +121,10 @@ def referenced_resources(tool: str, arguments: Mapping[str, JsonValue]) -> froze
         _add(resources, "node", target_record.get("node_id"))
     elif tool in ("wire_secret_ref", "wire_blob_inline_ref"):
         target = arguments.get("target")
-        if type(target) is str and target in ("node", "source", "output"):
-            _add(resources, target, arguments.get("target_id", "source"))
+        if type(target) is str:
+            match target:
+                case ("node" | "source" | "output") as kind:
+                    _add(resources, kind, arguments.get("target_id", "source"))
     elif tool in ("patch_output_options", "remove_output"):
         _add(resources, "output", arguments.get("sink_name"))
     elif tool in ("patch_source_options", "clear_source"):

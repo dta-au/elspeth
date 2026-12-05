@@ -12,6 +12,17 @@
       }
     }
   },
+  "non_text_pipeline_name": {
+    "status": 422,
+    "statusText": "Unprocessable Entity",
+    "body": {
+      "detail": {
+        "error_type": "shared_pipeline_name_not_text",
+        "detail": "The shared pipeline name must be text.",
+        "request_id": "00000000-0000-4000-8000-000000000000"
+      }
+    }
+  },
   "yaml_too_large": {
     "status": 422,
     "statusText": "Unprocessable Entity",

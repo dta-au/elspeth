@@ -53,7 +53,7 @@ from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.auth.models import UserIdentity
-from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.state import CompositionMetadataNameError, CompositionState
 from elspeth.web.composer.yaml_generator import generate_public_yaml
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.lifecycle import SessionOperationLease
@@ -291,8 +291,9 @@ async def import_shared_snapshot(*, token: str, request: Request, user: UserIden
         IntegrityError: a frozen file's bytes no longer match its sha256.
         AuditIntegrityError: the snapshot's file or sink path manifest is
             inconsistent (raised before any session exists).
-        HTTPException: 503 when seeding is unwired, the quota refusals of
-            the upload route, and every refusal the YAML seeder raises.
+        HTTPException: 422 for an oversized pipeline or a saved name that is
+            not text, 503 when seeding is unwired, the quota refusals of the
+            upload route, and every refusal the YAML seeder raises.
 
     Everything up to the session's creation only reads. Any failure after
     it archives the new session and re-raises the original failure, even
@@ -307,7 +308,13 @@ async def import_shared_snapshot(*, token: str, request: Request, user: UserIden
         for entry in snapshot.files
     ]
     plan = _plan_bindings(snapshot.files, snapshot.sink_paths)
-    composition = CompositionState.from_dict(snapshot.blob["composition_snapshot"])
+    try:
+        composition = CompositionState.from_dict(snapshot.blob["composition_snapshot"])
+    except CompositionMetadataNameError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"error_type": "shared_pipeline_name_not_text", "detail": "The shared pipeline name must be text."},
+        ) from exc
     public_yaml = generate_public_yaml(composition)
     # Validate the request shape that does not depend on the new blob ids
     # (the YAML length cap) before anything is created. 422 matches what

@@ -715,6 +715,14 @@ describe("SharedInspectView import", () => {
     expect(screen.getByRole("button", BUTTON)).toBeDisabled();
   });
 
+  it("explains a non-text saved name without offering a retry", async () => {
+    const alert = await importFailsWith(await parsedRefusal(REFUSALS.non_text_pipeline_name));
+    expect(alert).toHaveTextContent(
+      "This pipeline can't be imported into your workspace: The shared pipeline name must be text.",
+    );
+    expect(screen.getByRole("button", BUTTON)).toBeDisabled();
+  });
+
   it("shows the seeder's reason for a 400 refusal and does not offer a retry", async () => {
     const alert = await importFailsWith(await parsedRefusal({
       status: 400,

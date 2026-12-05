@@ -9,7 +9,15 @@ import pytest
 
 from elspeth.web.composer.graph_recovery import GraphRecoveryIntent, qualify_editable_checkpoint
 from elspeth.web.composer.recovery_controls import parse_recovery_tool_call
-from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.state import (
+    CompositionRestoreError,
+    CompositionState,
+    EdgeSpec,
+    NodeSpec,
+    OutputSpec,
+    PipelineMetadata,
+    SourceSpec,
+)
 from tests.fixtures.resource_identity import BLOB_UUID, PARK_UUID_SPELLINGS, case_bearing_uuid, park_uuid_spelling
 
 
@@ -18,17 +26,23 @@ def _empty_state() -> CompositionState:
 
 
 def _draft_node(**overrides: Any) -> NodeSpec:
-    return NodeSpec.from_dict(
-        {
-            "id": "draft",
-            "node_type": "transform",
-            "plugin": "llm",
-            "input": "unfinished_input",
-            "on_success": None,
-            "on_error": None,
-            "options": {},
-            **overrides,
-        }
+    return replace(
+        NodeSpec(
+            id="draft",
+            node_type="transform",
+            plugin="llm",
+            input="unfinished_input",
+            on_success=None,
+            on_error=None,
+            options={},
+            condition=None,
+            routes=None,
+            fork_to=None,
+            branches=None,
+            policy=None,
+            merge=None,
+        ),
+        **overrides,
     )
 
 
@@ -84,11 +98,8 @@ def test_missing_resources_credentials_reviews_and_topology_do_not_block_recover
         ),
         (replace(_empty_state(), nodes=(_draft_node(id="source"),)), "reserved_node_id"),
         (replace(_empty_state(), nodes=(_draft_node(id="bad node"),)), "node_id_invalid"),
-        (replace(_empty_state(), nodes=(_draft_node(node_type="not_a_node"),)), "checkpoint_spec_malformed"),
         (replace(_empty_state(), nodes=(_draft_node(node_type="gate", plugin="csv"),)), "structural_node_plugin_forbidden"),
         (replace(_empty_state(), nodes=(_draft_node(node_type="queue", plugin=None),)), "queue_shape_invalid"),
-        (replace(_empty_state(), nodes=(_draft_node(input=47),)), "checkpoint_spec_malformed"),
-        (replace(_empty_state(), nodes=(_draft_node(expected_output_count=True),)), "checkpoint_not_representable"),
         (replace(_empty_state(), edges=(EdgeSpec("e", "missing", "gone", "on_success", None),)), "edge_unknown_node"),
     ],
 )
@@ -96,6 +107,27 @@ def test_malformed_identity_or_spec_is_not_a_recovery_checkpoint(state: Composit
     result = qualify_editable_checkpoint(state)
     assert not result.eligible
     assert reason in result.reason_codes
+
+
+@pytest.mark.parametrize(
+    ("node_fields", "write_error"),
+    [
+        pytest.param({"node_type": "not_a_node"}, "node.node_type must be a known composer node kind", id="unknown-node-kind"),
+        pytest.param({"input": 47}, "node.input must be text", id="nontext-input"),
+        pytest.param({"expected_output_count": True}, "node.expected_output_count must be an integer", id="boolean-count"),
+    ],
+)
+def test_malformed_in_memory_producer_result_is_not_an_editable_checkpoint(node_fields: dict[str, object], write_error: str) -> None:
+    # A malformed producer result is not stored data. Exercise qualification
+    # without first sending the values through the closed storage reader. The
+    # writer now refuses these scalars before shape reconstruction can begin.
+    state = replace(_empty_state(), nodes=(_draft_node(**node_fields),))
+    with pytest.raises(CompositionRestoreError) as exc:
+        state.to_dict()
+    assert str(exc.value) == write_error
+    result = qualify_editable_checkpoint(state)
+    assert not result.eligible
+    assert result.reason_codes == ("checkpoint_not_representable",)
 
 
 @pytest.mark.parametrize("unrepresentable", [object(), float("nan"), float("inf"), frozenset({"private-value"})])
@@ -118,6 +150,9 @@ def test_canonical_shapes_round_trip_without_changing_checkpoint() -> None:
     before = state.to_dict()
     assert qualify_editable_checkpoint(state).eligible
     assert state.to_dict() == before
+    restored = CompositionState.from_dict(before)
+    assert restored.to_dict() == before
+    assert qualify_editable_checkpoint(restored).eligible
 
 
 def test_unsaveable_current_draft_does_not_taint_independent_checkpoint() -> None:

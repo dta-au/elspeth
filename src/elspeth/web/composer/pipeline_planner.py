@@ -30,7 +30,7 @@ from pydantic import BaseModel, ConfigDict
 from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import Engine
 
-from elspeth.contracts.composer_audit import PrivateReceivedDiagnostic, ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import CanonicalValidationDiagnostic, PrivateReceivedDiagnostic, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import (
     ComposerContextBudgetRecord,
     ComposerLLMCall,
@@ -76,6 +76,9 @@ from elspeth.web.composer.advisor_transcript import AdvisorTranscriptOwner, Advi
 from elspeth.web.composer.anti_anchor import AntiAnchorTracker
 from elspeth.web.composer.audit import (
     BufferingRecorder,
+    PrivateCandidateStatus,
+    PrivateCandidateWithoutResult,
+    PrivateCandidateWithResult,
     PrivatePlannerCandidate,
     begin_dispatch,
     canonicalize_schema_violations,
@@ -114,6 +117,7 @@ from elspeth.web.composer.context_budget_history import ContextBudgetHistory, re
 from elspeth.web.composer.diagnostic_evidence import diagnostic_evidence_identity
 from elspeth.web.composer.discovery_cache import serialize_tool_result, tool_result_content_parts
 from elspeth.web.composer.discovery_response import (
+    AdmittedDiscoveryPayload,
     AdmittedDiscoveryResult,
     admit_discovery_result,
     serialize_admitted_discovery_result,
@@ -201,6 +205,7 @@ from elspeth.web.composer.tools._common import (
     RuntimePreflight,
     ToolContext,
     ToolResult,
+    ToolResultPayload,
     _failure_result,
 )
 from elspeth.web.composer.tools._dispatch import _schema_violation_loc, execute_discovery_tool_with_context
@@ -809,6 +814,17 @@ class PipelinePlannerError(RuntimeError):
         self.provider_size_reason = provider_size_reason
 
 
+def _planner_error(
+    message: str,
+    *,
+    code: ComposerPlannerCode,
+    detail_codes: tuple[str, ...] = (),
+    provider_size_reason: ProviderSizeReason | None = None,
+) -> PipelinePlannerError:
+    """Build an owned failure while keeping its outward code an exact string."""
+    return PipelinePlannerError(message, code=code.value, detail_codes=detail_codes, provider_size_reason=provider_size_reason)
+
+
 class PlannerDeclined(PipelinePlannerError):
     """The model ended authoring with a bounded, nonempty text reply.
 
@@ -819,7 +835,7 @@ class PlannerDeclined(PipelinePlannerError):
     """
 
     def __init__(self, message: str, *, decline_text: str, continuation_budget: PlannerContinuationBudget | None = None) -> None:
-        super().__init__(message, code="DECLINED")
+        super().__init__(message, code=ComposerPlannerCode.DECLINED.value)
         self.decline_text = decline_text
         self.continuation_budget = continuation_budget
 
@@ -828,7 +844,7 @@ class PlannerHandoff(PipelinePlannerError):
     """Provider-selected terminal recovery, settled by the owning compose route."""
 
     def __init__(self, intent: GraphRecoveryIntent) -> None:
-        super().__init__("planner handed control to the user", code="DECLINED")
+        super().__init__("planner handed control to the user", code=ComposerPlannerCode.DECLINED.value)
         self.intent = intent
 
 
@@ -1504,12 +1520,12 @@ class _PlannerAttemptTrail:
 
     def finish_attempt(
         self,
-        phase: str | ComposerPlannerAttemptPhase,
-        outcome: str | ComposerPlannerAttemptOutcome,
+        phase: ComposerPlannerAttemptPhase,
+        outcome: ComposerPlannerAttemptOutcome,
         *,
-        led_to: str | ComposerPlannerAttemptLedTo,
+        led_to: ComposerPlannerAttemptLedTo,
         codes: tuple[str, ...] = (),
-        planner_code: str | None = None,
+        planner_code: ComposerPlannerCode | None = None,
         tool_calls: int = 0,
         repeated_fingerprint: bool = False,
         new_information: tuple[ComposerPlannerInformationClass, ...] = (),
@@ -1518,6 +1534,7 @@ class _PlannerAttemptTrail:
         active = self._active
         if active is None:
             raise AuditIntegrityError("planner semantic attempt settled without an active attempt")
+        # Preserve value validation for dynamic callers before settling the attempt.
         phase_value = ComposerPlannerAttemptPhase(phase)
         outcome_value = ComposerPlannerAttemptOutcome(outcome)
         led_to_value = ComposerPlannerAttemptLedTo(led_to)
@@ -1570,25 +1587,27 @@ class _PlannerAttemptTrail:
             outcome = ComposerPlannerAttemptOutcome.CANCELLED
             planner_code = None
         elif isinstance(exc, PipelinePlannerError):
-            planner_code = exc.code
-            if exc.code == ComposerPlannerCode.MALFORMED_RESPONSE.value:
+            # The exception exposes a string to physical audit and HTTP. Admit
+            # it to the closed semantic vocabulary only when an attempt exists.
+            planner_code = ComposerPlannerCode(exc.code) if exc.code is not None else None
+            if planner_code is ComposerPlannerCode.MALFORMED_RESPONSE:
                 outcome = ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
-            elif exc.code == ComposerPlannerCode.RESPONSE_TRUNCATED.value:
+            elif planner_code is ComposerPlannerCode.RESPONSE_TRUNCATED:
                 outcome = ComposerPlannerAttemptOutcome.TRUNCATED
-            elif exc.code in {
-                ComposerPlannerCode.COMPLETION_TOKENS_EXCEEDED.value,
-                ComposerPlannerCode.COMPOSITION_EXHAUSTED.value,
-                ComposerPlannerCode.CONTEXT_BUDGET_EXHAUSTED.value,
-                ComposerPlannerCode.COST_CAP_EXCEEDED.value,
-                ComposerPlannerCode.COST_UNAVAILABLE.value,
-                ComposerPlannerCode.DISCOVERY_EXHAUSTED.value,
-                ComposerPlannerCode.PROVIDER_CALLS_EXHAUSTED.value,
-                ComposerPlannerCode.REPAIR_EXHAUSTED.value,
-                ComposerPlannerCode.REQUEST_BYTES_EXHAUSTED.value,
-                ComposerPlannerCode.TOOL_CALLS_EXHAUSTED.value,
+            elif planner_code in {
+                ComposerPlannerCode.COMPLETION_TOKENS_EXCEEDED,
+                ComposerPlannerCode.COMPOSITION_EXHAUSTED,
+                ComposerPlannerCode.CONTEXT_BUDGET_EXHAUSTED,
+                ComposerPlannerCode.COST_CAP_EXCEEDED,
+                ComposerPlannerCode.COST_UNAVAILABLE,
+                ComposerPlannerCode.DISCOVERY_EXHAUSTED,
+                ComposerPlannerCode.PROVIDER_CALLS_EXHAUSTED,
+                ComposerPlannerCode.REPAIR_EXHAUSTED,
+                ComposerPlannerCode.REQUEST_BYTES_EXHAUSTED,
+                ComposerPlannerCode.TOOL_CALLS_EXHAUSTED,
             }:
                 outcome = ComposerPlannerAttemptOutcome.BUDGET_EXHAUSTED
-            elif exc.code == ComposerPlannerCode.DECLINED.value:
+            elif planner_code is ComposerPlannerCode.DECLINED:
                 outcome = ComposerPlannerAttemptOutcome.DECLINED
             else:
                 outcome = ComposerPlannerAttemptOutcome.GUARD_FIRED
@@ -1700,7 +1719,7 @@ class _AuditedDiscoveryResult:
     result: ToolResult
     admitted: AdmittedDiscoveryResult
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> AdmittedDiscoveryPayload:
         # Preserve required successful data and framing through the nominal
         # selected encoder. Original unadmitted discovery data is not traversed.
         return self.admitted.to_dict()
@@ -1870,13 +1889,13 @@ def _provider_field(value: Any, name: str) -> Any:
 
 def _parse_json_object(raw: object, *, label: str) -> Mapping[str, Any]:
     if type(raw) is not str or not raw.strip():
-        raise PipelinePlannerError(f"{label} must be a non-empty JSON string", code="MALFORMED_RESPONSE")
+        raise _planner_error(f"{label} must be a non-empty JSON string", code=ComposerPlannerCode.MALFORMED_RESPONSE)
     try:
         parsed = bounded_json_loads(raw, label=label)
     except (json.JSONDecodeError, JsonBoundaryError, TypeError, ValueError) as exc:
-        raise PipelinePlannerError(f"{label} is not strict JSON", code="MALFORMED_RESPONSE") from exc
+        raise _planner_error(f"{label} is not strict JSON", code=ComposerPlannerCode.MALFORMED_RESPONSE) from exc
     if type(parsed) is not dict:
-        raise PipelinePlannerError(f"{label} must decode to an object", code="MALFORMED_RESPONSE")
+        raise _planner_error(f"{label} must decode to an object", code=ComposerPlannerCode.MALFORMED_RESPONSE)
     return cast(Mapping[str, Any], parsed)
 
 
@@ -1955,10 +1974,10 @@ def _parse_response_tool_calls(
     """
     choices = _provider_field(response, "choices")
     if type(choices) not in {list, tuple} or len(choices) != 1:
-        raise PipelinePlannerError("planner response must contain exactly one choice", code="MALFORMED_RESPONSE")
+        raise _planner_error("planner response must contain exactly one choice", code=ComposerPlannerCode.MALFORMED_RESPONSE)
     message = _provider_field(choices[0], "message")
     if message is None:
-        raise PipelinePlannerError("planner response choice is missing its message", code="MALFORMED_RESPONSE")
+        raise _planner_error("planner response choice is missing its message", code=ComposerPlannerCode.MALFORMED_RESPONSE)
     content = _provider_field(message, "content")
     if content is not None:
         require_no_credential_material(content, surface="composer_planner_response")
@@ -1979,12 +1998,12 @@ def _parse_response_tool_calls(
         # bounded text is a conversational exit when allow_text is enabled.
         # The loop converts it back to terminal MALFORMED_RESPONSE once the
         # nudge budget is spent; the code never escapes the planner.
-        raise PipelinePlannerError("planner response must call a declared tool", code="PROSE_REPLY")
+        raise _planner_error("planner response must call a declared tool", code=ComposerPlannerCode.PROSE_REPLY)
     if len(raw_calls) > max_tool_calls:
         # Checked before any argument is parsed, and classified as the
         # per-turn tool-call cap: over-batching is the model's own budget
         # overrun, not a malformed provider response.
-        raise PipelinePlannerError("planner response exceeds the per-turn tool call limit", code="TOOL_CALLS_EXHAUSTED")
+        raise _planner_error("planner response exceeds the per-turn tool call limit", code=ComposerPlannerCode.TOOL_CALLS_EXHAUSTED)
     parsed: list[_ParsedToolCall] = []
     seen_call_ids: set[str] = set()
     for raw_call in raw_calls:
@@ -1993,13 +2012,13 @@ def _parse_response_tool_calls(
         name = _provider_field(function, "name")
         raw_arguments = _provider_field(function, "arguments")
         if not is_valid_provider_replay_tool_call_id(call_id) or type(name) is not str or not name.strip():
-            raise PipelinePlannerError("planner tool call metadata is malformed", code="MALFORMED_RESPONSE")
+            raise _planner_error("planner tool call metadata is malformed", code=ComposerPlannerCode.MALFORMED_RESPONSE)
         require_no_credential_material(
             {"tool_call_id": call_id, "tool_name": name},
             surface="composer_planner_response",
         )
         if call_id in seen_call_ids:
-            raise PipelinePlannerError("planner response contains duplicate tool call ids", code="MALFORMED_RESPONSE")
+            raise _planner_error("planner response contains duplicate tool call ids", code=ComposerPlannerCode.MALFORMED_RESPONSE)
         seen_call_ids.add(call_id)
         require_no_credential_material_in_tool_wire(name, raw_arguments, surface="composer_planner_response")
         arguments = _parse_json_object(raw_arguments, label=f"{name} arguments")
@@ -2036,7 +2055,7 @@ def _parse_response_tool_calls(
     # rejects that turn repairably before dispatching anything in it. Two
     # proposals in one turn stay malformed.
     if len(terminal_calls) > 1:
-        raise PipelinePlannerError("terminal proposal call must be the only tool call", code="MALFORMED_RESPONSE")
+        raise _planner_error("terminal proposal call must be the only tool call", code=ComposerPlannerCode.MALFORMED_RESPONSE)
     return message, tuple(parsed)
 
 
@@ -2159,7 +2178,9 @@ def _assistant_tool_calls_message(message: Any, calls: tuple[_ParsedToolCall, ..
         thinking_blocks,
     )
     if "thinking_blocks" in replay and any(call.wire_error is not None for call in calls):
-        raise PipelinePlannerError("Native thinking cannot be replayed with rewritten tool arguments", code="MALFORMED_RESPONSE")
+        raise _planner_error(
+            "Native thinking cannot be replayed with rewritten tool arguments", code=ComposerPlannerCode.MALFORMED_RESPONSE
+        )
     return replay
 
 
@@ -2770,7 +2791,7 @@ class _PlannerFeedbackError(TypedDict):
     schema_violations: NotRequired[list[_SchemaViolation]]
     schema_violations_withheld: NotRequired[int]
     error_category: NotRequired[str]
-    validation_errors: NotRequired[list[dict[str, Any]]]
+    validation_errors: NotRequired[list[CanonicalValidationDiagnostic]]
 
 
 class _PlannerValidationFeedback(TypedDict):
@@ -3094,6 +3115,10 @@ class _PlannerArgumentRejection:
     repair_message: str | None = None
 
 
+class _PlannerArgumentRejectionPayload(ToolResultPayload):
+    message: NotRequired[str]
+
+
 def _project_planner_plugin_contract(data: object) -> tuple[PlannerPluginContract | None, bool]:
     """Parse unowned schema data into one owned planner contract outcome."""
     if type(data) is not PluginSchemaInfo:
@@ -3125,9 +3150,10 @@ def _serialize_provider_discovery_result(
     if isinstance(result, _PlannerArgumentRejection):
         argument_payload = result.response.to_wire()
         assert isinstance(argument_payload, dict)
-        payload = replace(result.result, data=argument_payload).to_dict()
-        if result.repair_message is not None:
-            payload["message"] = result.repair_message
+        envelope = replace(result.result, data=argument_payload).to_dict()
+        if result.repair_message is None:
+            return json.dumps(envelope)
+        payload: _PlannerArgumentRejectionPayload = {**envelope, "message": result.repair_message}
         return json.dumps(payload)
     admitted = result if isinstance(result, AdmittedDiscoveryResult) else admit_discovery_result(call.name, result)
     result = admitted.result
@@ -3266,9 +3292,9 @@ async def _build_valid_pipeline_plan(
         # server defect, not a recoverable candidate rejection. Convert it to
         # the planner's typed failure idiom naming the offending key so the
         # route records a leak-safe disposition instead of a raw 500.
-        raise PipelinePlannerError(
+        raise _planner_error(
             f"pipeline candidate construction raised an unguarded {type(exc).__name__} ({exc})",
-            code="CANDIDATE_CONSTRUCTION_ERROR",
+            code=ComposerPlannerCode.CANDIDATE_CONSTRUCTION_ERROR,
         ) from exc
     if not candidate.acceptable:
         raise _PipelineCandidateRejected(candidate.result)
@@ -3469,9 +3495,9 @@ def _planner_context_budget_exhausted(
 ) -> PipelinePlannerError:
     if (ceiling == "provider") != (provider_size_reason is not None):
         raise AuditIntegrityError("A provider-ceiling refusal, and only one, carries the provider's size reason")
-    return PipelinePlannerError(
+    return _planner_error(
         "planner context budget exhausted",
-        code="CONTEXT_BUDGET_EXHAUSTED",
+        code=ComposerPlannerCode.CONTEXT_BUDGET_EXHAUSTED,
         detail_codes=(f"context_ceiling_{ceiling}", f"largest_component_{largest_component(components)}"),
         provider_size_reason=provider_size_reason,
     )
@@ -3905,11 +3931,11 @@ async def _plan_pipeline_inner(
     async def run_planner_sync(func: Callable[..., Any], *args: Any) -> Any:
         remaining = deadline - _planner_deadline_time()
         if remaining <= 0:
-            raise PipelinePlannerError("planner wall-clock budget exhausted", code="TIMEOUT")
+            raise _planner_error("planner wall-clock budget exhausted", code=ComposerPlannerCode.TIMEOUT)
         try:
             return await asyncio.wait_for(run_sync_in_worker(func, *args), timeout=remaining)
         except TimeoutError as exc:
-            raise PipelinePlannerError("planner wall-clock budget exhausted", code="TIMEOUT") from exc
+            raise _planner_error("planner wall-clock budget exhausted", code=ComposerPlannerCode.TIMEOUT) from exc
 
     current_validation = await run_planner_sync(policy_catalog.validate_composition_state, current_state)
     # Server-rendered worked exemplars from the live policy-visible catalog.
@@ -4168,7 +4194,7 @@ async def _plan_pipeline_inner(
         # The exact wire bytes of the request sent, retained in the audit record.
         context_budget = replace(context_budget, request_wire_bytes=request_size)
         if request_size > budget_policy.max_request_bytes:
-            raise PipelinePlannerError("planner request byte budget exhausted", code="REQUEST_BYTES_EXHAUSTED")
+            raise _planner_error("planner request byte budget exhausted", code=ComposerPlannerCode.REQUEST_BYTES_EXHAUSTED)
         await emit_progress(lifecycle.progress, model_call_progress_event(intent))
         # Derived from this call's decision; the turn's earlier call records
         # say whether the shed was already announced.
@@ -4281,10 +4307,10 @@ async def _plan_pipeline_inner(
 
         for attempt in range(1, model_config.max_api_attempts + 1):
             if total_calls >= budget_policy.max_total_provider_calls:
-                raise PipelinePlannerError("planner provider call budget exhausted", code="PROVIDER_CALLS_EXHAUSTED")
+                raise _planner_error("planner provider call budget exhausted", code=ComposerPlannerCode.PROVIDER_CALLS_EXHAUSTED)
             remaining = deadline - _planner_deadline_time()
             if remaining <= 0:
-                raise PipelinePlannerError("planner wall-clock budget exhausted", code="TIMEOUT")
+                raise _planner_error("planner wall-clock budget exhausted", code=ComposerPlannerCode.TIMEOUT)
             total_calls += 1
             ordinal = total_calls
             started_at = datetime.now(UTC)
@@ -4382,7 +4408,7 @@ async def _plan_pipeline_inner(
                     # The enclosing planner timer also covers the guard. An
                     # undispatched check owes no provider attempt, but expiry
                     # still belongs to this operation's wall-clock budget.
-                    raise PipelinePlannerError("planner wall-clock budget exhausted", code="TIMEOUT") from exc
+                    raise _planner_error("planner wall-clock budget exhausted", code=ComposerPlannerCode.TIMEOUT) from exc
                 with required_provider_audit_scope(provider_custody):
                     timed_out_call = build_llm_call_record(
                         private_request=private_request,
@@ -4407,7 +4433,7 @@ async def _plan_pipeline_inner(
                     )
                     _assert_planner_call_matches_manifest(timed_out_call, manifest, recorder)
                     recorder.record_llm_call(timed_out_call, provider_custody=provider_custody)
-                raise PipelinePlannerError("planner wall-clock budget exhausted", code="TIMEOUT") from exc
+                raise _planner_error("planner wall-clock budget exhausted", code=ComposerPlannerCode.TIMEOUT) from exc
             except Exception as exc:
                 if not (
                     provider_custody.needs_terminal_audit() if provider_custody is not None else provider_attempt_needs_terminal_audit()
@@ -4473,7 +4499,7 @@ async def _plan_pipeline_inner(
                         provider_size_reason=size_reason,
                     ) from None
                 if provider_failure.kind == "timeout":
-                    raise PipelinePlannerError("planner provider call timed out", code="TIMEOUT") from None
+                    raise _planner_error("planner provider call timed out", code=ComposerPlannerCode.TIMEOUT) from None
                 if provider_failure.retryable and attempt < model_config.max_api_attempts:
                     retry_delay = retry_delay_seconds(
                         attempt=attempt,
@@ -4502,9 +4528,9 @@ async def _plan_pipeline_inner(
                             if remaining > 0:
                                 await asyncio.sleep(remaining)
                         continue
-                raise PipelinePlannerError(
+                raise _planner_error(
                     f"planner provider call failed ({type(exc).__name__})",
-                    code="PROVIDER_ERROR",
+                    code=ComposerPlannerCode.PROVIDER_ERROR,
                 ) from None
 
             received_diagnostics = capture_received_response(
@@ -4614,13 +4640,13 @@ async def _plan_pipeline_inner(
             # Diagnostic receipt filtering grants no admission authority.
             # Cost enforcement remains post-call and before semantic parsing.
             if call.provider_cost is None:
-                record_response_call(call, "COST_UNAVAILABLE")
+                record_response_call(call, ComposerPlannerCode.COST_UNAVAILABLE.value)
                 begin_response_attempt(call)
-                raise PipelinePlannerError("planner provider cost metadata is missing or malformed", code="COST_UNAVAILABLE")
+                raise _planner_error("planner provider cost metadata is missing or malformed", code=ComposerPlannerCode.COST_UNAVAILABLE)
             if call.completion_tokens is None:
-                malformed_usage = PipelinePlannerError(
+                malformed_usage = _planner_error(
                     "planner completion token metadata is missing or malformed",
-                    code="MALFORMED_RESPONSE",
+                    code=ComposerPlannerCode.MALFORMED_RESPONSE,
                 )
                 record_response_call(
                     replace(
@@ -4629,29 +4655,29 @@ async def _plan_pipeline_inner(
                         error_class=type(malformed_usage).__name__,
                         error_message=malformed_usage.code,
                     ),
-                    "MALFORMED_RESPONSE",
+                    malformed_usage.code,
                 )
                 begin_response_attempt(call)
                 raise malformed_usage
             if call.completion_tokens > budget_policy.max_completion_tokens:
-                record_response_call(call, "COMPLETION_TOKENS_EXCEEDED")
+                record_response_call(call, ComposerPlannerCode.COMPLETION_TOKENS_EXCEEDED.value)
                 begin_response_attempt(call)
-                raise PipelinePlannerError(
+                raise _planner_error(
                     "planner provider reported a completion token limit overage",
-                    code="COMPLETION_TOKENS_EXCEEDED",
+                    code=ComposerPlannerCode.COMPLETION_TOKENS_EXCEEDED,
                 )
             total_cost += Decimal(str(call.provider_cost))
             if total_cost > budget_policy.max_cumulative_provider_cost:
-                record_response_call(call, "COST_CAP_EXCEEDED")
+                record_response_call(call, ComposerPlannerCode.COST_CAP_EXCEEDED.value)
                 begin_response_attempt(call)
-                raise PipelinePlannerError("planner provider cost continuation cap exceeded", code="COST_CAP_EXCEEDED")
+                raise _planner_error("planner provider cost continuation cap exceeded", code=ComposerPlannerCode.COST_CAP_EXCEEDED)
             if call.finish_reason == "length":
                 # A provider output-limit stop is authoritative even when its
                 # partial tool arguments happen to form valid JSON. Reject the
                 # whole reply before parsing or dispatching any authored call.
-                truncated_response = PipelinePlannerError(
+                truncated_response = _planner_error(
                     "planner response was truncated at the completion token limit",
-                    code="RESPONSE_TRUNCATED",
+                    code=ComposerPlannerCode.RESPONSE_TRUNCATED,
                 )
                 record_response_call(
                     replace(
@@ -4660,7 +4686,7 @@ async def _plan_pipeline_inner(
                         error_class=type(truncated_response).__name__,
                         error_message=truncated_response.code,
                     ),
-                    "RESPONSE_TRUNCATED",
+                    truncated_response.code,
                 )
                 begin_response_attempt(call)
                 raise truncated_response
@@ -4690,37 +4716,38 @@ async def _plan_pipeline_inner(
                 begin_response_attempt(refused_call)
                 raise
             except PipelinePlannerError as exc:
-                if exc.code == "TOOL_CALLS_EXHAUSTED":
+                if exc.code == ComposerPlannerCode.TOOL_CALLS_EXHAUSTED.value:
                     # The provider call completed and is audited like the
                     # other post-call budget refusals above; the semantic
                     # attempt settles as budget_exhausted when it propagates.
                     record_response_call(call, exc.code)
                     begin_response_attempt(call)
                     raise
-                if exc.code not in ("MALFORMED_RESPONSE", "PROSE_REPLY"):
+                if exc.code not in (ComposerPlannerCode.MALFORMED_RESPONSE.value, ComposerPlannerCode.PROSE_REPLY.value):
                     raise
                 # Without an explicit provider stop reason, a parse failure
                 # at the requested cap retains the existing capacity repair.
                 truncated = call.completion_tokens >= budget_policy.max_completion_tokens
+                refusal_code = ComposerPlannerCode.RESPONSE_TRUNCATED.value if truncated else exc.code
                 record_response_call(
                     replace(
                         call,
                         status=ComposerLLMCallStatus.MALFORMED_RESPONSE,
                         error_class=type(exc).__name__,
-                        error_message="RESPONSE_TRUNCATED" if truncated else exc.code,
+                        error_message=refusal_code,
                     ),
-                    "RESPONSE_TRUNCATED" if truncated else exc.code,
+                    refusal_code,
                 )
                 begin_response_attempt(call)
-                if exc.code == "PROSE_REPLY":
+                if exc.code == ComposerPlannerCode.PROSE_REPLY.value:
                     # The nudge drops this reply from the conversation, and the
                     # call audit above stores no response text. Stage the
                     # model's words for the caller that holds the session.
                     recorder.record_withheld_reply("planner_prose_unadmitted", _unadmitted_prose(response))
                 if truncated:
-                    raise PipelinePlannerError(
+                    raise _planner_error(
                         "planner response was truncated at the completion token limit",
-                        code="RESPONSE_TRUNCATED",
+                        code=ComposerPlannerCode.RESPONSE_TRUNCATED,
                     ) from exc
                 raise
             record_response_call(call, None)
@@ -4801,9 +4828,9 @@ async def _plan_pipeline_inner(
         # The blind-repeat short-circuit passes its own honest message; the
         # CODE stays REPAIR_EXHAUSTED either way — one downstream envelope
         # (``planner_repair_exhausted``) covers every repair non-convergence.
-        return PipelinePlannerError(
+        return _planner_error(
             message,
-            code="REPAIR_EXHAUSTED",
+            code=ComposerPlannerCode.REPAIR_EXHAUSTED,
             detail_codes=last_rejection_codes,
             # Carried whenever the request HAD a gap, not only when the final
             # rejection named it: the planner was asked to close this gap and
@@ -4888,13 +4915,13 @@ async def _plan_pipeline_inner(
                     ),
                 )
         except PipelinePlannerError as exc:
-            if exc.code == "TIMEOUT" and _planner_deadline_time() >= deadline:
+            if exc.code == ComposerPlannerCode.TIMEOUT.value and _planner_deadline_time() >= deadline:
                 # A spent operation budget takes precedence over the hatch's
                 # earlier exhaustion. Short provider timeouts with remaining
                 # operation budget keep the ordinary hatch fallback below.
                 trail.finalize_active_exception(exc)
                 raise
-            if exc.code == "PROSE_REPLY":
+            if exc.code == ComposerPlannerCode.PROSE_REPLY.value:
                 # An unusable no-tool reply gets its own bounded retry —
                 # separate from the repair budget, which answers candidate
                 # rejections. Past the budget the puzzle goes to the escape
@@ -4904,27 +4931,47 @@ async def _plan_pipeline_inner(
                 if is_hatch_turn:
                     # The advisor's one shot produced nothing usable: the
                     # hatch is spent, the original exhaustion stands.
-                    trail.finish_attempt("hatch", "prose_reply", led_to="terminal")
+                    trail.finish_attempt(
+                        ComposerPlannerAttemptPhase.HATCH,
+                        ComposerPlannerAttemptOutcome.PROSE_REPLY,
+                        led_to=ComposerPlannerAttemptLedTo.TERMINAL,
+                    )
                     assert hatch_error is not None
                     raise hatch_error from None
                 prose_nudges += 1
                 if prose_nudges > _PROSE_NUDGE_BUDGET:
                     if _hatch_available():
-                        trail.finish_attempt("prose", "prose_reply", planner_code="MALFORMED_RESPONSE", led_to="hatch")
-                        _engage_escape_hatch(PipelinePlannerError("planner response must call a declared tool", code="MALFORMED_RESPONSE"))
+                        trail.finish_attempt(
+                            ComposerPlannerAttemptPhase.PROSE,
+                            ComposerPlannerAttemptOutcome.PROSE_REPLY,
+                            planner_code=ComposerPlannerCode.MALFORMED_RESPONSE,
+                            led_to=ComposerPlannerAttemptLedTo.HATCH,
+                        )
+                        _engage_escape_hatch(
+                            _planner_error("planner response must call a declared tool", code=ComposerPlannerCode.MALFORMED_RESPONSE)
+                        )
                         continue
-                    trail.finish_attempt("prose", "prose_reply", planner_code="MALFORMED_RESPONSE", led_to="terminal")
-                    raise PipelinePlannerError(
+                    trail.finish_attempt(
+                        ComposerPlannerAttemptPhase.PROSE,
+                        ComposerPlannerAttemptOutcome.PROSE_REPLY,
+                        planner_code=ComposerPlannerCode.MALFORMED_RESPONSE,
+                        led_to=ComposerPlannerAttemptLedTo.TERMINAL,
+                    )
+                    raise _planner_error(
                         "planner response must call a declared tool",
-                        code="MALFORMED_RESPONSE",
+                        code=ComposerPlannerCode.MALFORMED_RESPONSE,
                     ) from exc
-                trail.finish_attempt("prose", "prose_nudged", led_to="continue")
+                trail.finish_attempt(
+                    ComposerPlannerAttemptPhase.PROSE,
+                    ComposerPlannerAttemptOutcome.PROSE_NUDGED,
+                    led_to=ComposerPlannerAttemptLedTo.CONTINUE,
+                )
                 messages.append({"role": "user", "content": _prose_reply_notice()})
                 continue
-            if exc.code != "RESPONSE_TRUNCATED":
+            if exc.code != ComposerPlannerCode.RESPONSE_TRUNCATED.value:
                 # A context budget refusal names its own ceiling and component;
                 # it does not stand in for the exhaustion that engaged the hatch.
-                if is_hatch_turn and exc.code != "CONTEXT_BUDGET_EXHAUSTED":
+                if is_hatch_turn and exc.code != ComposerPlannerCode.CONTEXT_BUDGET_EXHAUSTED.value:
                     trail.finalize_active_exception(exc)
                     assert hatch_error is not None
                     raise hatch_error from None
@@ -4932,18 +4979,32 @@ async def _plan_pipeline_inner(
             if is_hatch_turn:
                 # The senior candidate overflowed: preserve the original
                 # exhaustion rather than extending its candidate allowance.
-                trail.finish_attempt("hatch", "truncated", led_to="terminal")
+                trail.finish_attempt(
+                    ComposerPlannerAttemptPhase.HATCH, ComposerPlannerAttemptOutcome.TRUNCATED, led_to=ComposerPlannerAttemptLedTo.TERMINAL
+                )
                 assert hatch_error is not None
                 raise hatch_error from None
             repair_count += 1
             if repair_count > repair_budget:
                 if _hatch_available():
-                    trail.finish_attempt("repair", "truncated", planner_code="REPAIR_EXHAUSTED", led_to="hatch")
-                    _engage_escape_hatch(PipelinePlannerError("planner repair budget exhausted", code="REPAIR_EXHAUSTED"))
+                    trail.finish_attempt(
+                        ComposerPlannerAttemptPhase.REPAIR,
+                        ComposerPlannerAttemptOutcome.TRUNCATED,
+                        planner_code=ComposerPlannerCode.REPAIR_EXHAUSTED,
+                        led_to=ComposerPlannerAttemptLedTo.HATCH,
+                    )
+                    _engage_escape_hatch(_planner_error("planner repair budget exhausted", code=ComposerPlannerCode.REPAIR_EXHAUSTED))
                     continue
-                trail.finish_attempt("repair", "truncated", planner_code="REPAIR_EXHAUSTED", led_to="terminal")
-                raise PipelinePlannerError("planner repair budget exhausted", code="REPAIR_EXHAUSTED") from None
-            trail.finish_attempt("repair", "truncated", led_to="repair")
+                trail.finish_attempt(
+                    ComposerPlannerAttemptPhase.REPAIR,
+                    ComposerPlannerAttemptOutcome.TRUNCATED,
+                    planner_code=ComposerPlannerCode.REPAIR_EXHAUSTED,
+                    led_to=ComposerPlannerAttemptLedTo.TERMINAL,
+                )
+                raise _planner_error("planner repair budget exhausted", code=ComposerPlannerCode.REPAIR_EXHAUSTED) from None
+            trail.finish_attempt(
+                ComposerPlannerAttemptPhase.REPAIR, ComposerPlannerAttemptOutcome.TRUNCATED, led_to=ComposerPlannerAttemptLedTo.REPAIR
+            )
             messages.append({"role": "user", "content": _truncated_response_notice()})
             continue
         except PromptGuardRefused:
@@ -4961,14 +5022,19 @@ async def _plan_pipeline_inner(
             # Reject mixed control/mutation batches before any discovery,
             # candidate construction, capture, validation or dispatch.
             if len(calls) != 1:
-                raise PipelinePlannerError("recovery control must be the only tool call", code="MALFORMED_RESPONSE")
+                raise _planner_error("recovery control must be the only tool call", code=ComposerPlannerCode.MALFORMED_RESPONSE)
             recovery_call = recovery_calls[0]
             try:
                 recovery_intent = parse_recovery_tool_call(recovery_call.name, recovery_call.arguments, recovery_call.call_id)
             except ValueError as exc:
-                raise PipelinePlannerError("recovery control arguments are malformed", code="MALFORMED_RESPONSE") from exc
+                raise _planner_error("recovery control arguments are malformed", code=ComposerPlannerCode.MALFORMED_RESPONSE) from exc
             assert recovery_intent is not None
-            trail.finish_attempt("prose", "declined", planner_code="DECLINED", led_to="terminal")
+            trail.finish_attempt(
+                ComposerPlannerAttemptPhase.PROSE,
+                ComposerPlannerAttemptOutcome.DECLINED,
+                planner_code=ComposerPlannerCode.DECLINED,
+                led_to=ComposerPlannerAttemptLedTo.TERMINAL,
+            )
             raise PlannerHandoff(recovery_intent)
         terminal_calls = tuple(call for call in calls if call.name == _TERMINAL_TOOL_NAME)
         # Phase of a terminal-tool turn: the first candidate is "candidate",
@@ -4989,7 +5055,12 @@ async def _plan_pipeline_inner(
         if not calls:
             decline_content = _provider_field(message, "content")
             raw_text = decline_content if type(decline_content) is str else ""
-            trail.finish_attempt(attempt_phase, "declined", planner_code="DECLINED", led_to="terminal")
+            trail.finish_attempt(
+                attempt_phase,
+                ComposerPlannerAttemptOutcome.DECLINED,
+                planner_code=ComposerPlannerCode.DECLINED,
+                led_to=ComposerPlannerAttemptLedTo.TERMINAL,
+            )
             raise PlannerDeclined(
                 "planner escape-hatch advisor declined the request" if is_hatch_turn else "planner declined the request",
                 decline_text=raw_text,
@@ -5014,7 +5085,11 @@ async def _plan_pipeline_inner(
             # reaching the escape hatch once that budget is spent.
             if is_hatch_turn:
                 trail.finish_attempt(
-                    "hatch", "malformed_response", planner_code="MALFORMED_RESPONSE", led_to="terminal", tool_calls=len(calls)
+                    ComposerPlannerAttemptPhase.HATCH,
+                    ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE,
+                    planner_code=ComposerPlannerCode.MALFORMED_RESPONSE,
+                    led_to=ComposerPlannerAttemptLedTo.TERMINAL,
+                    tool_calls=len(calls),
                 )
                 assert hatch_error is not None
                 raise hatch_error from None
@@ -5040,42 +5115,68 @@ async def _plan_pipeline_inner(
             if repair_count > repair_budget:
                 if _hatch_available():
                     trail.finish_attempt(
-                        attempt_phase, "guard_fired", planner_code="REPAIR_EXHAUSTED", led_to="hatch", tool_calls=len(calls)
+                        attempt_phase,
+                        ComposerPlannerAttemptOutcome.GUARD_FIRED,
+                        planner_code=ComposerPlannerCode.REPAIR_EXHAUSTED,
+                        led_to=ComposerPlannerAttemptLedTo.HATCH,
+                        tool_calls=len(calls),
                     )
                     _engage_escape_hatch(_rejection_exhausted())
                     continue
                 trail.finish_attempt(
-                    attempt_phase, "guard_fired", planner_code="REPAIR_EXHAUSTED", led_to="terminal", tool_calls=len(calls)
+                    attempt_phase,
+                    ComposerPlannerAttemptOutcome.GUARD_FIRED,
+                    planner_code=ComposerPlannerCode.REPAIR_EXHAUSTED,
+                    led_to=ComposerPlannerAttemptLedTo.TERMINAL,
+                    tool_calls=len(calls),
                 )
                 raise _rejection_exhausted() from None
-            trail.finish_attempt(attempt_phase, "guard_fired", led_to="repair", tool_calls=len(calls))
+            trail.finish_attempt(
+                attempt_phase, ComposerPlannerAttemptOutcome.GUARD_FIRED, led_to=ComposerPlannerAttemptLedTo.REPAIR, tool_calls=len(calls)
+            )
             continue
         if len(calls) > model_config.max_tool_calls_per_turn:
             trail.finish_attempt(
-                attempt_phase, "budget_exhausted", planner_code="TOOL_CALLS_EXHAUSTED", led_to="terminal", tool_calls=len(calls)
+                attempt_phase,
+                ComposerPlannerAttemptOutcome.BUDGET_EXHAUSTED,
+                planner_code=ComposerPlannerCode.TOOL_CALLS_EXHAUSTED,
+                led_to=ComposerPlannerAttemptLedTo.TERMINAL,
+                tool_calls=len(calls),
             )
             if is_hatch_turn:
                 assert hatch_error is not None
                 raise hatch_error from None
-            raise PipelinePlannerError("planner per-turn tool call budget exhausted", code="TOOL_CALLS_EXHAUSTED")
+            raise _planner_error("planner per-turn tool call budget exhausted", code=ComposerPlannerCode.TOOL_CALLS_EXHAUSTED)
 
         if terminal_calls:
             if not is_hatch_turn:
                 composition_turns += 1
                 if composition_turns > model_config.max_composition_turns:
                     if _hatch_available():
-                        trail.finish_attempt(attempt_phase, "budget_exhausted", planner_code="COMPOSITION_EXHAUSTED", led_to="hatch")
+                        trail.finish_attempt(
+                            attempt_phase,
+                            ComposerPlannerAttemptOutcome.BUDGET_EXHAUSTED,
+                            planner_code=ComposerPlannerCode.COMPOSITION_EXHAUSTED,
+                            led_to=ComposerPlannerAttemptLedTo.HATCH,
+                        )
                         _engage_escape_hatch(
-                            PipelinePlannerError("planner composition turn budget exhausted", code="COMPOSITION_EXHAUSTED")
+                            _planner_error("planner composition turn budget exhausted", code=ComposerPlannerCode.COMPOSITION_EXHAUSTED)
                         )
                         continue
-                    trail.finish_attempt(attempt_phase, "budget_exhausted", planner_code="COMPOSITION_EXHAUSTED", led_to="terminal")
-                    raise PipelinePlannerError("planner composition turn budget exhausted", code="COMPOSITION_EXHAUSTED")
+                    trail.finish_attempt(
+                        attempt_phase,
+                        ComposerPlannerAttemptOutcome.BUDGET_EXHAUSTED,
+                        planner_code=ComposerPlannerCode.COMPOSITION_EXHAUSTED,
+                        led_to=ComposerPlannerAttemptLedTo.TERMINAL,
+                    )
+                    raise _planner_error("planner composition turn budget exhausted", code=ComposerPlannerCode.COMPOSITION_EXHAUSTED)
             call = terminal_calls[0]
             candidate_evidence_id = diagnostic_evidence_identity(
                 "planner-candidate", f"{private_response_namespace}:{audited_call.planner_call_ordinal}:{call.call_id}"
             )
-            recorder.settle_private_candidate(candidate_evidence_id, status="candidate_evaluation_started")
+            recorder.settle_private_candidate(
+                candidate_evidence_id, disposition=PrivateCandidateWithoutResult(PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED)
+            )
             terminal_feedback: _PlannerFeedbackWire | None = None
             # Only fingerprinted feedback kinds can repeat; schema feedback
             # carries no rejection identity to compare.
@@ -5158,15 +5259,16 @@ async def _plan_pipeline_inner(
                         finalizer_owned_refs = finalizer_refs
             if terminal_feedback is not None:
                 recorder.settle_private_candidate(
-                    candidate_evidence_id, status="rejected", result_canonical=canonical_json(terminal_feedback)
+                    candidate_evidence_id,
+                    disposition=PrivateCandidateWithResult(PrivateCandidateStatus.REJECTED, canonical_json(terminal_feedback)),
                 )
                 last_rejection_codes = _feedback_error_codes(terminal_feedback)
                 if is_hatch_turn:
                     trail.finish_attempt(
-                        "hatch",
-                        "candidate_rejected",
+                        ComposerPlannerAttemptPhase.HATCH,
+                        ComposerPlannerAttemptOutcome.CANDIDATE_REJECTED,
                         codes=last_rejection_codes,
-                        led_to="terminal",
+                        led_to=ComposerPlannerAttemptLedTo.TERMINAL,
                         repeated_fingerprint=repeated_terminal_fingerprint,
                     )
                     assert hatch_error is not None
@@ -5176,10 +5278,10 @@ async def _plan_pipeline_inner(
                     if _hatch_available():
                         trail.finish_attempt(
                             attempt_phase,
-                            "candidate_rejected",
+                            ComposerPlannerAttemptOutcome.CANDIDATE_REJECTED,
                             codes=last_rejection_codes,
-                            planner_code="REPAIR_EXHAUSTED",
-                            led_to="hatch",
+                            planner_code=ComposerPlannerCode.REPAIR_EXHAUSTED,
+                            led_to=ComposerPlannerAttemptLedTo.HATCH,
                             repeated_fingerprint=repeated_terminal_fingerprint,
                         )
                         _retain_terminal_rejection(
@@ -5193,18 +5295,18 @@ async def _plan_pipeline_inner(
                         continue
                     trail.finish_attempt(
                         attempt_phase,
-                        "candidate_rejected",
+                        ComposerPlannerAttemptOutcome.CANDIDATE_REJECTED,
                         codes=last_rejection_codes,
-                        planner_code="REPAIR_EXHAUSTED",
-                        led_to="terminal",
+                        planner_code=ComposerPlannerCode.REPAIR_EXHAUSTED,
+                        led_to=ComposerPlannerAttemptLedTo.TERMINAL,
                         repeated_fingerprint=repeated_terminal_fingerprint,
                     )
                     raise _rejection_exhausted() from None
                 trail.finish_attempt(
                     attempt_phase,
-                    "candidate_rejected",
+                    ComposerPlannerAttemptOutcome.CANDIDATE_REJECTED,
                     codes=last_rejection_codes,
-                    led_to="repair",
+                    led_to=ComposerPlannerAttemptLedTo.REPAIR,
                     repeated_fingerprint=repeated_terminal_fingerprint,
                 )
                 messages.append(_assistant_tool_calls_message(message, calls, thinking_blocks=audited_call.thinking_blocks))
@@ -5246,18 +5348,30 @@ async def _plan_pipeline_inner(
                 )
             except ToolArgumentError as exc:
                 recorder.settle_private_candidate(
-                    candidate_evidence_id, status="arg_error", result_canonical=canonical_json(_allowlisted_argument_feedback(exc))
+                    candidate_evidence_id,
+                    disposition=PrivateCandidateWithResult(
+                        PrivateCandidateStatus.ARG_ERROR, canonical_json(_allowlisted_argument_feedback(exc))
+                    ),
                 )
                 last_rejection_codes = (exc.category.value,)
                 if is_hatch_turn:
-                    trail.finish_attempt("hatch", "arg_error", codes=last_rejection_codes, led_to="terminal")
+                    trail.finish_attempt(
+                        ComposerPlannerAttemptPhase.HATCH,
+                        ComposerPlannerAttemptOutcome.ARG_ERROR,
+                        codes=last_rejection_codes,
+                        led_to=ComposerPlannerAttemptLedTo.TERMINAL,
+                    )
                     assert hatch_error is not None
                     raise hatch_error from None
                 repair_count += 1
                 if repair_count > repair_budget:
                     if _hatch_available():
                         trail.finish_attempt(
-                            attempt_phase, "arg_error", codes=last_rejection_codes, planner_code="REPAIR_EXHAUSTED", led_to="hatch"
+                            attempt_phase,
+                            ComposerPlannerAttemptOutcome.ARG_ERROR,
+                            codes=last_rejection_codes,
+                            planner_code=ComposerPlannerCode.REPAIR_EXHAUSTED,
+                            led_to=ComposerPlannerAttemptLedTo.HATCH,
                         )
                         argument_feedback = _allowlisted_argument_feedback(exc)
                         _retain_terminal_rejection(
@@ -5270,10 +5384,19 @@ async def _plan_pipeline_inner(
                         _engage_escape_hatch(_rejection_exhausted())
                         continue
                     trail.finish_attempt(
-                        attempt_phase, "arg_error", codes=last_rejection_codes, planner_code="REPAIR_EXHAUSTED", led_to="terminal"
+                        attempt_phase,
+                        ComposerPlannerAttemptOutcome.ARG_ERROR,
+                        codes=last_rejection_codes,
+                        planner_code=ComposerPlannerCode.REPAIR_EXHAUSTED,
+                        led_to=ComposerPlannerAttemptLedTo.TERMINAL,
                     )
                     raise _rejection_exhausted() from None
-                trail.finish_attempt(attempt_phase, "arg_error", codes=last_rejection_codes, led_to="repair")
+                trail.finish_attempt(
+                    attempt_phase,
+                    ComposerPlannerAttemptOutcome.ARG_ERROR,
+                    codes=last_rejection_codes,
+                    led_to=ComposerPlannerAttemptLedTo.REPAIR,
+                )
                 messages.append(_assistant_tool_calls_message(message, calls, thinking_blocks=audited_call.thinking_blocks))
                 argument_feedback_json = canonical_json(_allowlisted_argument_feedback(exc))
                 messages.append(
@@ -5313,7 +5436,8 @@ async def _plan_pipeline_inner(
                     plugin_contract_resolver=_violated_plugin_contract,
                 )
                 recorder.settle_private_candidate(
-                    candidate_evidence_id, status="rejected", result_canonical=canonical_json(exc.result.to_dict())
+                    candidate_evidence_id,
+                    disposition=PrivateCandidateWithResult(PrivateCandidateStatus.REJECTED, canonical_json(exc.result.to_dict())),
                 )
                 if "ELSPETH_PLANNER_REJECTION_DETAIL_LOG" in os.environ and os.environ["ELSPETH_PLANNER_REJECTION_DETAIL_LOG"] == "1":
                     # Operator-opted diagnostic seam. Validator messages are never
@@ -5340,7 +5464,12 @@ async def _plan_pipeline_inner(
                         ],
                     )
                 if is_hatch_turn:
-                    trail.finish_attempt("hatch", "candidate_rejected", codes=last_rejection_codes, led_to="terminal")
+                    trail.finish_attempt(
+                        ComposerPlannerAttemptPhase.HATCH,
+                        ComposerPlannerAttemptOutcome.CANDIDATE_REJECTED,
+                        codes=last_rejection_codes,
+                        led_to=ComposerPlannerAttemptLedTo.TERMINAL,
+                    )
                     assert hatch_error is not None
                     raise hatch_error from None
                 if repeated_candidate_rejection and candidate_facts_withheld:
@@ -5352,10 +5481,10 @@ async def _plan_pipeline_inner(
                     if _hatch_available():
                         trail.finish_attempt(
                             attempt_phase,
-                            "candidate_rejected",
+                            ComposerPlannerAttemptOutcome.CANDIDATE_REJECTED,
                             codes=last_rejection_codes,
-                            planner_code="REPAIR_BLIND_REPEAT",
-                            led_to="hatch",
+                            planner_code=ComposerPlannerCode.REPAIR_BLIND_REPEAT,
+                            led_to=ComposerPlannerAttemptLedTo.HATCH,
                             repeated_fingerprint=True,
                         )
                         _retain_terminal_rejection(
@@ -5374,10 +5503,10 @@ async def _plan_pipeline_inner(
                         continue
                     trail.finish_attempt(
                         attempt_phase,
-                        "candidate_rejected",
+                        ComposerPlannerAttemptOutcome.CANDIDATE_REJECTED,
                         codes=last_rejection_codes,
-                        planner_code="REPAIR_BLIND_REPEAT",
-                        led_to="terminal",
+                        planner_code=ComposerPlannerCode.REPAIR_BLIND_REPEAT,
+                        led_to=ComposerPlannerAttemptLedTo.TERMINAL,
                         repeated_fingerprint=True,
                     )
                     raise _rejection_exhausted(
@@ -5389,10 +5518,10 @@ async def _plan_pipeline_inner(
                     if _hatch_available():
                         trail.finish_attempt(
                             attempt_phase,
-                            "candidate_rejected",
+                            ComposerPlannerAttemptOutcome.CANDIDATE_REJECTED,
                             codes=last_rejection_codes,
-                            planner_code="REPAIR_EXHAUSTED",
-                            led_to="hatch",
+                            planner_code=ComposerPlannerCode.REPAIR_EXHAUSTED,
+                            led_to=ComposerPlannerAttemptLedTo.HATCH,
                             repeated_fingerprint=repeated_fingerprint,
                         )
                         _retain_terminal_rejection(
@@ -5406,18 +5535,18 @@ async def _plan_pipeline_inner(
                         continue
                     trail.finish_attempt(
                         attempt_phase,
-                        "candidate_rejected",
+                        ComposerPlannerAttemptOutcome.CANDIDATE_REJECTED,
                         codes=last_rejection_codes,
-                        planner_code="REPAIR_EXHAUSTED",
-                        led_to="terminal",
+                        planner_code=ComposerPlannerCode.REPAIR_EXHAUSTED,
+                        led_to=ComposerPlannerAttemptLedTo.TERMINAL,
                         repeated_fingerprint=repeated_fingerprint,
                     )
                     raise _rejection_exhausted() from None
                 trail.finish_attempt(
                     attempt_phase,
-                    "candidate_rejected",
+                    ComposerPlannerAttemptOutcome.CANDIDATE_REJECTED,
                     codes=last_rejection_codes,
-                    led_to="repair",
+                    led_to=ComposerPlannerAttemptLedTo.REPAIR,
                     repeated_fingerprint=repeated_fingerprint,
                 )
                 messages.append(_assistant_tool_calls_message(message, calls, thinking_blocks=audited_call.thinking_blocks))
@@ -5436,37 +5565,51 @@ async def _plan_pipeline_inner(
                     assert hatch_error is not None
                     raise hatch_error from None
                 raise
-            trail.finish_attempt(attempt_phase, "accepted", led_to="done", tool_calls=len(calls))
-            recorder.settle_private_candidate(candidate_evidence_id, status="accepted")
+            trail.finish_attempt(
+                attempt_phase, ComposerPlannerAttemptOutcome.ACCEPTED, led_to=ComposerPlannerAttemptLedTo.DONE, tool_calls=len(calls)
+            )
+            recorder.settle_private_candidate(
+                candidate_evidence_id, disposition=PrivateCandidateWithoutResult(PrivateCandidateStatus.ACCEPTED)
+            )
             return accepted_plan
 
         if any(call.name not in _PLANNER_DISCOVERY_TOOL_NAME_SET for call in calls):
             trail.finish_attempt(
-                "hatch" if is_hatch_turn else "discovery",
-                "guard_fired",
-                planner_code="DISCOVERY_ONLY",
-                led_to="terminal",
+                ComposerPlannerAttemptPhase.HATCH if is_hatch_turn else ComposerPlannerAttemptPhase.DISCOVERY,
+                ComposerPlannerAttemptOutcome.GUARD_FIRED,
+                planner_code=ComposerPlannerCode.DISCOVERY_ONLY,
+                led_to=ComposerPlannerAttemptLedTo.TERMINAL,
                 tool_calls=len(calls),
             )
             if is_hatch_turn:
                 assert hatch_error is not None
                 raise hatch_error
-            raise PipelinePlannerError(
+            raise _planner_error(
                 "planner may execute read-only discovery tools only before its terminal proposal",
-                code="DISCOVERY_ONLY",
+                code=ComposerPlannerCode.DISCOVERY_ONLY,
             )
         discovery_turns += 1
         if not is_hatch_turn and discovery_turns > model_config.max_discovery_turns:
             if _hatch_available():
                 trail.finish_attempt(
-                    "discovery", "budget_exhausted", planner_code="DISCOVERY_EXHAUSTED", led_to="hatch", tool_calls=len(calls)
+                    ComposerPlannerAttemptPhase.DISCOVERY,
+                    ComposerPlannerAttemptOutcome.BUDGET_EXHAUSTED,
+                    planner_code=ComposerPlannerCode.DISCOVERY_EXHAUSTED,
+                    led_to=ComposerPlannerAttemptLedTo.HATCH,
+                    tool_calls=len(calls),
                 )
-                _engage_escape_hatch(PipelinePlannerError("planner discovery turn budget exhausted", code="DISCOVERY_EXHAUSTED"))
+                _engage_escape_hatch(
+                    _planner_error("planner discovery turn budget exhausted", code=ComposerPlannerCode.DISCOVERY_EXHAUSTED)
+                )
                 continue
             trail.finish_attempt(
-                "discovery", "budget_exhausted", planner_code="DISCOVERY_EXHAUSTED", led_to="terminal", tool_calls=len(calls)
+                ComposerPlannerAttemptPhase.DISCOVERY,
+                ComposerPlannerAttemptOutcome.BUDGET_EXHAUSTED,
+                planner_code=ComposerPlannerCode.DISCOVERY_EXHAUSTED,
+                led_to=ComposerPlannerAttemptLedTo.TERMINAL,
+                tool_calls=len(calls),
             )
-            raise PipelinePlannerError("planner discovery turn budget exhausted", code="DISCOVERY_EXHAUSTED")
+            raise _planner_error("planner discovery turn budget exhausted", code=ComposerPlannerCode.DISCOVERY_EXHAUSTED)
         if repair_count != argument_failure_repair_count:
             # A candidate rejection separates discovery argument-error
             # windows. Preserve that boundary without suppressing rereads.
@@ -5718,14 +5861,14 @@ async def _plan_pipeline_inner(
             # more identical errors without progress exhaust this repair
             # attempt independently of the broader discovery-turn budget.
             trail.finish_attempt(
-                "discovery",
-                "guard_fired",
-                planner_code="DISCOVERY_CYCLE",
-                led_to="hatch" if _hatch_available() else "terminal",
+                ComposerPlannerAttemptPhase.DISCOVERY,
+                ComposerPlannerAttemptOutcome.GUARD_FIRED,
+                planner_code=ComposerPlannerCode.DISCOVERY_CYCLE,
+                led_to=ComposerPlannerAttemptLedTo.HATCH if _hatch_available() else ComposerPlannerAttemptLedTo.TERMINAL,
                 tool_calls=len(calls),
             )
-            argument_cycle_error = PipelinePlannerError(
-                "planner repeated identical rejected tool arguments without progress", code="DISCOVERY_CYCLE"
+            argument_cycle_error = _planner_error(
+                "planner repeated identical rejected tool arguments without progress", code=ComposerPlannerCode.DISCOVERY_CYCLE
             )
             if _hatch_available():
                 _engage_escape_hatch(argument_cycle_error)
@@ -5740,9 +5883,9 @@ async def _plan_pipeline_inner(
         discovery_policy = discovery_policy.with_manifest(information_manifest)
         tools = planner_tool_definitions(discovery_policy, dialect=model_config.tool_contract_dialect)
         trail.finish_attempt(
-            "discovery",
-            "discovery_executed",
-            led_to="continue",
+            ComposerPlannerAttemptPhase.DISCOVERY,
+            ComposerPlannerAttemptOutcome.DISCOVERY_EXECUTED,
+            led_to=ComposerPlannerAttemptLedTo.CONTINUE,
             tool_calls=len(calls),
             new_information=tuple(new_information),
         )

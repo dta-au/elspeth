@@ -153,8 +153,9 @@ def test_retained_history_binds_review_without_becoming_current_saved_effects():
         )
 
 
-def _state(name=None, *, version=1):
-    return CompositionState(nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(name=name), version=version)
+def _state(name: str | None = None, *, version: int = 1) -> CompositionState:
+    metadata = PipelineMetadata() if name is None else PipelineMetadata(name=name)
+    return CompositionState(nodes=(), edges=(), outputs=(), metadata=metadata, version=version)
 
 
 def _witness(state):
@@ -226,12 +227,14 @@ def test_owned_witness_mismatch_never_becomes_zero_or_verified_completion(tamper
     expected = _state("Expected", version=2)
     witness = _witness(expected)
     if tamper == "content":
-        witness = replace(witness, state=replace(witness.state, metadata_={"name": "Different", "description": None}))
+        metadata = {**expected.to_dict()["metadata"], "name": "Different"}
+        witness = replace(witness, state=replace(witness.state, metadata_=metadata))
     elif tamper == "session":
         witness = replace(witness, state=replace(witness.state, session_id=uuid4()))
     else:
         witness = replace(witness, creator_operation_id="other-session-fence")
-    with pytest.raises(AuditIntegrityError):
+    message = "differs from the dispatched checkpoint" if tamper == "content" else "belongs to another request fence or session"
+    with pytest.raises(AuditIntegrityError, match=message):
         evidence.accept_checkpoint(witness, expected_state=expected, tool_call_ids=("call",), assistant_message_id=str(uuid4()))
     assert evidence.effects.verification == "unavailable"
     assert not evidence.effects.net_changed

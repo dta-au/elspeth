@@ -28,7 +28,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from types import MappingProxyType
-from typing import Any, Final, Literal, NotRequired, TypedDict, cast
+from typing import Any, Final, Literal, NotRequired, TypedDict, assert_never, cast
 
 from pydantic import BaseModel, ConfigDict, JsonValue
 from pydantic import ValidationError as PydanticValidationError
@@ -39,12 +39,14 @@ from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
+from elspeth.contracts.composer_state import CompositionEdgePayload, CompositionJsonObject, CompositionMetadataPayload, NodeType
 from elspeth.contracts.emitted_option import emitted_option_values, env_placeholders_in
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.contracts.plugin_capabilities import PluginCapability
 from elspeth.contracts.plugin_protocols import PluginConfigProtocol
+from elspeth.contracts.plugin_semantics import SemanticEdgeContract
 from elspeth.contracts.secrets import WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.contracts.sink import FILE_SINK_PLUGINS, FILE_SINK_REPAIR_EXTENSIONS
@@ -68,6 +70,7 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService, PluginKind
 from elspeth.web.catalog.schemas import PluginSchemaInfo, PluginSummary
 from elspeth.web.composer._producer_resolver import published_success_connection
+from elspeth.web.composer._state_json import project_composition_json_object
 from elspeth.web.composer._validation_probe import is_deferred_blob_error, is_inline_content_reference
 from elspeth.web.composer.plugin_policy_disclosure import (
     WEB_PROHIBITED_PLUGIN_EXPLANATION,
@@ -79,19 +82,23 @@ from elspeth.web.composer.redaction import redact_source_storage_path
 from elspeth.web.composer.state import (
     CandidateReviewReferenceFacts,
     CompositionState,
-    EdgeSpec,
     NodeSpec,
-    NodeType,
     OutputSpec,
     PipelineMetadata,
     SourceSpec,
     ValidationEntry,
+    ValidationEntryDict,
     ValidationSummary,
     _coalesce_branch_connections,
     _coalesce_branch_names,
     _connection_consumer_claims,
-    _serialize_branches,
+    _restore_text,
+    _serialize_composition_metadata,
+    _serialize_composition_node,
+    _serialize_composition_output,
+    _serialize_composition_source,
 )
+from elspeth.web.composer.state import _serialize_composition_edge as _serialize_edge
 from elspeth.web.composer.tool_result_envelope import APPLIED_COMPONENT_KEYS, ValidationGuidance
 from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.interpretation_state import (
@@ -641,29 +648,42 @@ class _SemanticEdgeContractPayload(TypedDict):
     requirement_code: str
 
 
-class _FullPipelineStateMetadataPayload(TypedDict):
-    """Metadata payload nested in full get_pipeline_state responses."""
-
-    name: str | None
-    description: str | None
-
-
 class _FullPipelineStateInspectionPayload(TypedDict):
     """Inspection payload documenting how a full-state alias resolved."""
 
-    requested_component: Any
-    resolved_component: str
+    requested_component: str | None
+    resolved_component: Literal["full"]
     accepted_full_state_aliases: list[str]
 
 
-class _FullPipelineStatePayload(TypedDict):
-    """Full-state payload returned by get_pipeline_state."""
+class _DiagnosticSourceStatePayload(TypedDict):
+    """A diagnostic source, including an explicit description even when absent from storage."""
 
-    sources: dict[str, dict[str, Any]]
-    nodes: list[dict[str, Any]]
-    outputs: list[dict[str, Any]]
-    edges: list[dict[str, Any]]
-    metadata: _FullPipelineStateMetadataPayload
+    plugin: str
+    on_success: str
+    options: CompositionJsonObject
+    on_validation_failure: str
+    description: str | None
+
+
+class _DiagnosticOutputStatePayload(TypedDict):
+    """A diagnostic sink, with an explicit description unlike the execution view."""
+
+    sink_name: str
+    plugin: str
+    options: CompositionJsonObject
+    on_write_failure: str
+    description: str | None
+
+
+class _FullPipelineStatePayload(TypedDict):
+    """Full diagnostic state, with source names and values retained from stored state."""
+
+    sources: dict[str, _DiagnosticSourceStatePayload]
+    nodes: list[_SetPipelineNodePayload]
+    outputs: list[_DiagnosticOutputStatePayload]
+    edges: list[CompositionEdgePayload]
+    metadata: CompositionMetadataPayload
     inspection: _FullPipelineStateInspectionPayload
 
 
@@ -684,8 +704,28 @@ class _GraphRepairSuggestion(TypedDict):
     affected_consumers: list[_AffectedConsumer]
 
 
+class ToolValidationPayload(TypedDict):
+    """Displayed Stage 1 validation, possibly bounded for this response."""
+
+    is_valid: bool
+    errors: list[ValidationEntryDict]
+    warnings: list[ValidationEntryDict]
+    suggestions: list[ValidationEntryDict]
+    semantic_contracts: list[_SemanticEdgeContractPayload]
+    graph_repair_suggestions: list[_GraphRepairSuggestion]
+
+
+class _ValidationDeltaPayload(TypedDict):
+    """Changes against the full Stage 1 validation, not the bounded display."""
+
+    new_errors: list[ValidationEntryDict]
+    resolved_errors: list[ValidationEntryDict]
+    new_warnings: list[ValidationEntryDict]
+    resolved_warnings: list[ValidationEntryDict]
+
+
 def _semantic_contracts_payload(
-    contracts: tuple[Any, ...],
+    contracts: tuple[SemanticEdgeContract, ...],
 ) -> list[_SemanticEdgeContractPayload]:
     """Serialize a SemanticEdgeContract tuple to JSON-friendly dicts.
 
@@ -717,7 +757,7 @@ def _semantic_contracts_payload(
 def _compute_validation_delta(
     before: ValidationSummary,
     after: ValidationSummary,
-) -> dict[str, Any]:
+) -> _ValidationDeltaPayload:
     """Compute new/resolved entries between two validation states.
 
     Compares by (component, message) tuple since ValidationEntry
@@ -831,8 +871,7 @@ def _graph_repair_suggestions(
 
 
 ToolResultData = Mapping[str, object] | Sequence[object] | BaseModel
-"""The closed shapes a tool's ``data`` payload may take on the wire: a JSON object, a JSON array, or
-a pydantic model that ``serialize_tool_result`` dumps. Each tool's own TypedDict says which keys."""
+"""The admitted in-memory shapes, including containers frozen by ``ToolResult``."""
 
 _DATA_CONTAINER_TYPES: Final[tuple[type, ...]] = (dict, MappingProxyType, list, tuple)
 _MAPPING_TYPES: Final[tuple[type, ...]] = (dict, MappingProxyType)
@@ -850,6 +889,43 @@ class AppliedComponentEcho(TypedDict, total=False):
     nodes: list[_SetPipelineNodePayload]
     outputs: list[dict[str, JsonValue]]
     edges: list[dict[str, JsonValue]]
+
+
+type _RuntimePreflightValue = None | bool | str | tuple[str, ...] | list[_RuntimePreflightValue] | dict[str, _RuntimePreflightValue]
+"""Python-mode ``ValidationResult.model_dump()`` values, including check node tuples.
+
+``ValidationResult`` owns the nested keys and field omission rules.
+"""
+
+
+class _ToolResultFraming(TypedDict):
+    success: bool
+    validation: ToolValidationPayload
+    affected_nodes: list[str]
+    # Copied from the admitted CompositionState, not the raw tool data.
+    version: int
+
+
+class _ToolResultDataField(TypedDict):
+    # The thawed root is a plain dict, list, or a Pydantic model. Nested
+    # members may also be models or other opaque values. The declaration
+    # selects any tighter response admission separately.
+    data: NotRequired[dict[str, object] | list[object] | BaseModel]
+
+
+class ToolResultAugmentations(TypedDict):
+    """Optional observations and repair context forwarded after the data field."""
+
+    runtime_preflight: NotRequired[dict[str, _RuntimePreflightValue]]
+    validation_delta: NotRequired[_ValidationDeltaPayload]
+    post_call_hints: NotRequired[list[str]]
+    plugin_schemas: NotRequired[dict[str, dict[str, JsonValue]]]
+    validation_guidance: NotRequired[ValidationGuidance]
+    applied_component: NotRequired[AppliedComponentEcho]
+
+
+class ToolResultPayload(_ToolResultFraming, _ToolResultDataField, ToolResultAugmentations):
+    """The producer envelope, before admission, disclosure or audit projection."""
 
 
 def _require_tool_result_data(value: object) -> None:
@@ -991,7 +1067,7 @@ class ToolResult:
         if self.applied_component is not None:
             freeze_fields(self, "applied_component")
 
-    def to_dict(self, *, include_data: bool = True) -> dict[str, Any]:
+    def to_dict(self, *, include_data: bool = True) -> ToolResultPayload:
         """Serialize to a dict suitable for LLM tool response.
 
         Validation entries are serialized as structured dicts with
@@ -1004,7 +1080,7 @@ class ToolResult:
         """
 
         shown = self.validation if self._wire_validation is None else self._wire_validation
-        result: dict[str, Any] = {
+        result: ToolResultPayload = {
             "success": self.success,
             "validation": {
                 "is_valid": shown.is_valid,
@@ -1049,6 +1125,29 @@ class ToolResult:
         return result
 
 
+class _StateDiffCollectionChanges(TypedDict):
+    added: list[str]
+    removed: list[str]
+    modified: list[str]
+
+
+class _StateDiffBody(TypedDict):
+    from_version: int
+    sources_changed: bool
+    metadata_changed: bool
+    nodes: _StateDiffCollectionChanges
+    edges: _StateDiffCollectionChanges
+    outputs: _StateDiffCollectionChanges
+    baseline_kind: NotRequired[Literal["request_start", "last_validated"]]
+    sources: NotRequired[_StateDiffCollectionChanges]
+
+
+class _StateDiffPayload(_StateDiffBody):
+    warnings_introduced: list[str]
+    warnings_resolved: list[str]
+    total_changes: int
+
+
 def diff_states(
     baseline: CompositionState,
     current: CompositionState,
@@ -1056,11 +1155,11 @@ def diff_states(
     baseline_validation: ValidationSummary | None = None,
     baseline_kind: Literal["request_start", "last_validated"] | None = None,
     current_validation: ValidationSummary | None = None,
-) -> dict[str, Any]:
+) -> _StateDiffPayload:
     """Compare two composition states and return a structured change summary.
 
     Reports added, removed, and modified sources/nodes/edges/outputs, plus
-    and metadata changes. Used by the diff_pipeline MCP tool (B5).
+    metadata changes. Used by the diff_pipeline tool.
 
     Args:
         baseline_validation: Pre-computed validation for the baseline state.
@@ -1072,7 +1171,7 @@ def diff_states(
     # ``data`` would be a twin — the same shape 3a20129be removed from
     # get_pipeline_state one file away (systems seat SYS-R3-5).
     # ``from_version`` stays: it is a fact the envelope does not carry.
-    changes: dict[str, Any] = {
+    changes: _StateDiffBody = {
         "from_version": baseline.version,
         "sources_changed": False,
         "metadata_changed": False,
@@ -1098,9 +1197,10 @@ def diff_states(
     if baseline.metadata != current.metadata:
         changes["metadata_changed"] = True
 
-    # Nodes
-    baseline_nodes = {n.id: n for n in baseline.nodes}
-    current_nodes = {n.id: n for n in current.nodes}
+    # Only identity leaves are needed here. Use the same text proof as the
+    # state writer without projecting the options of every component.
+    baseline_nodes = {_restore_text(n.id, "node.id"): n for n in baseline.nodes}
+    current_nodes = {_restore_text(n.id, "node.id"): n for n in current.nodes}
     for nid in current_nodes:
         if nid not in baseline_nodes:
             changes["nodes"]["added"].append(nid)
@@ -1111,8 +1211,8 @@ def diff_states(
             changes["nodes"]["removed"].append(nid)
 
     # Edges
-    baseline_edges = {e.id: e for e in baseline.edges}
-    current_edges = {e.id: e for e in current.edges}
+    baseline_edges = {_restore_text(e.id, "edge.id"): e for e in baseline.edges}
+    current_edges = {_restore_text(e.id, "edge.id"): e for e in current.edges}
     for eid in current_edges:
         if eid not in baseline_edges:
             changes["edges"]["added"].append(eid)
@@ -1123,8 +1223,8 @@ def diff_states(
             changes["edges"]["removed"].append(eid)
 
     # Outputs
-    baseline_outputs = {o.name: o for o in baseline.outputs}
-    current_outputs = {o.name: o for o in current.outputs}
+    baseline_outputs = {_restore_text(o.name, "output.name"): o for o in baseline.outputs}
+    current_outputs = {_restore_text(o.name, "output.name"): o for o in current.outputs}
     for name in current_outputs:
         if name not in baseline_outputs:
             changes["outputs"]["added"].append(name)
@@ -1141,15 +1241,22 @@ def diff_states(
         current_validation = current.validate()
     baseline_warnings = {e.message for e in baseline_validation.warnings}
     current_warnings = {e.message for e in current_validation.warnings}
-    changes["warnings_introduced"] = sorted(current_warnings - baseline_warnings)
-    changes["warnings_resolved"] = sorted(baseline_warnings - current_warnings)
+    warnings_introduced = sorted(current_warnings - baseline_warnings)
+    warnings_resolved = sorted(baseline_warnings - current_warnings)
 
     # Summary stats
-    total = sum(len(changes[k][action]) for k in ("nodes", "edges", "outputs") for action in ("added", "removed", "modified"))
+    total = sum(
+        len(group["added"]) + len(group["removed"]) + len(group["modified"])
+        for group in (changes["nodes"], changes["edges"], changes["outputs"])
+    )
     total += int(changes["sources_changed"]) + int(changes["metadata_changed"])
-    changes["total_changes"] = total
 
-    return changes
+    return {
+        **changes,
+        "warnings_introduced": warnings_introduced,
+        "warnings_resolved": warnings_resolved,
+        "total_changes": total,
+    }
 
 
 def _validate_mutation_arguments[ModelT: BaseModel](model: type[ModelT], arguments: object, argument_name: str) -> ModelT:
@@ -1720,8 +1827,8 @@ def _apply_merge_patch(
     return result
 
 
-def _serialize_source(source: SourceSpec) -> dict[str, Any]:
-    """Serialize a SourceSpec to a plain dict for LLM consumption.
+def _serialize_source(source: SourceSpec) -> _DiagnosticSourceStatePayload:
+    """Serialize a SourceSpec for diagnostic inspection.
 
     A DIAGNOSTIC view: ``options`` is emitted verbatim, server-owned keys
     (``source_authoring``, ``blob_ref``) included. Both inspection arms of
@@ -1744,12 +1851,13 @@ def _serialize_source(source: SourceSpec) -> dict[str, Any]:
     ``_drop_echoed_source_authoring`` accepts an exact echo of the stored
     value, and only a non-matching one rejects.
     """
+    stored = _serialize_composition_source(source)
     return {
-        "plugin": source.plugin,
-        "on_success": source.on_success,
-        "options": deep_thaw(source.options),
-        "on_validation_failure": source.on_validation_failure,
-        "description": source.description,
+        "plugin": stored["plugin"],
+        "on_success": stored["on_success"],
+        "options": stored["options"],
+        "on_validation_failure": stored["on_validation_failure"],
+        "description": stored["description"] if "description" in stored else None,
     }
 
 
@@ -1767,65 +1875,53 @@ def _serialize_node(node: NodeSpec) -> _SetPipelineNodePayload:
     holds the two equal; consumers wanting a plain mapping widen at their own
     call site.
     """
+    stored = _serialize_composition_node(node)
+    # Keep the diagnostic treatment of empty optional containers as null.
     return {
-        "id": node.id,
-        "node_type": node.node_type,
-        "plugin": node.plugin,
-        "input": node.input,
-        "on_success": node.on_success,
-        "on_error": node.on_error,
-        "options": deep_thaw(node.options),
-        "condition": node.condition,
-        "routes": deep_thaw(node.routes) if node.routes else None,
-        "fork_to": list(node.fork_to) if node.fork_to else None,
-        "branches": _serialize_branches(node.branches) if node.branches else None,
-        "policy": node.policy,
-        "merge": node.merge,
-        "trigger": deep_thaw(node.trigger) if node.trigger else None,
-        "output_mode": node.output_mode,
-        "expected_output_count": node.expected_output_count,
-        "timeout_seconds": node.timeout_seconds,
-        "description": node.description,
-        "scope_name": node.scope_name,
-        "scope_opener": node.scope_opener,
-        "scope_policy": node.scope_policy,
+        "id": stored["id"],
+        "node_type": stored["node_type"],
+        "plugin": stored["plugin"],
+        "input": stored["input"],
+        "on_success": stored["on_success"],
+        "on_error": stored["on_error"],
+        "options": stored["options"],
+        "condition": stored["condition"] if "condition" in stored else None,
+        "routes": stored["routes"] if "routes" in stored and stored["routes"] else None,
+        "fork_to": stored["fork_to"] if "fork_to" in stored and stored["fork_to"] else None,
+        "branches": stored["branches"] if "branches" in stored and stored["branches"] else None,
+        "policy": stored["policy"] if "policy" in stored else None,
+        "merge": stored["merge"] if "merge" in stored else None,
+        "trigger": stored["trigger"] if "trigger" in stored and stored["trigger"] else None,
+        "output_mode": stored["output_mode"] if "output_mode" in stored else None,
+        "expected_output_count": stored["expected_output_count"] if "expected_output_count" in stored else None,
+        "timeout_seconds": stored["timeout_seconds"] if "timeout_seconds" in stored else None,
+        "description": stored["description"] if "description" in stored else None,
+        "scope_name": stored["scope_name"] if "scope_name" in stored else None,
+        "scope_opener": stored["scope_opener"] if "scope_opener" in stored else None,
+        "scope_policy": stored["scope_policy"] if "scope_policy" in stored else None,
     }
 
 
-def _serialize_output(output: OutputSpec) -> dict[str, Any]:
-    """Serialize an OutputSpec to a plain dict for LLM consumption."""
+def _serialize_output(output: OutputSpec) -> _DiagnosticOutputStatePayload:
+    """Serialize an OutputSpec for diagnostic inspection."""
+    stored = _serialize_composition_output(output)
     return {
-        "sink_name": output.name,
-        "plugin": output.plugin,
-        "options": deep_thaw(output.options),
-        "on_write_failure": output.on_write_failure,
-        "description": output.description,
+        "sink_name": stored["name"],
+        "plugin": stored["plugin"],
+        "options": stored["options"],
+        "on_write_failure": stored["on_write_failure"],
+        "description": stored["description"] if "description" in stored else None,
     }
 
 
-def _serialize_edge(edge: EdgeSpec) -> dict[str, Any]:
-    """Serialize an EdgeSpec to a plain dict for LLM consumption."""
-    return {
-        "id": edge.id,
-        "from_node": edge.from_node,
-        "to_node": edge.to_node,
-        "edge_type": edge.edge_type,
-        "label": edge.label,
-    }
-
-
-def _serialize_full_pipeline_state(state: CompositionState, *, requested_component: Any) -> _FullPipelineStatePayload:
+def _serialize_full_pipeline_state(state: CompositionState, *, requested_component: str | None) -> _FullPipelineStatePayload:
     """Serialize the full state and expose accepted full-state spellings."""
     return {
         "sources": {name: _serialize_source(source) for name, source in state.sources.items()},
-        # Widened to the declared ``list[dict[str, Any]]``: this payload is
-        # censused from ``_FullPipelineStatePayload``, which stops at ``nodes``.
-        # Narrowing the field would enumerate 21 sub-keys none of these surfaces
-        # teaches yet — the opaque-reference residue on elspeth-657f603fcd.
-        "nodes": [dict(_serialize_node(n)) for n in state.nodes],
+        "nodes": [_serialize_node(node) for node in state.nodes],
         "outputs": [_serialize_output(o) for o in state.outputs],
         "edges": [_serialize_edge(e) for e in state.edges],
-        "metadata": {"name": state.metadata.name, "description": state.metadata.description},
+        "metadata": _serialize_composition_metadata(state.metadata),
         "inspection": {
             "requested_component": requested_component,
             "resolved_component": "full",
@@ -1860,22 +1956,74 @@ class FailureRouteChoiceError(ValueError):
     """Owned, value-free feedback for an absent ordinary failure choice."""
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OmittedFailureRoute:
+    """Keep the route of the same existing component, if it has one."""
+
+    previous: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ExplicitNullFailureRoute:
+    """Null was authored, independently of any existing route."""
+
+
+@dataclass(frozen=True, slots=True)
+class SuppliedFailureRoute:
+    """Authored text, not yet normalized or checked for a usable choice."""
+
+    text: str
+
+
+type FailureRouteIntent = OmittedFailureRoute | ExplicitNullFailureRoute | SuppliedFailureRoute
+type FailureRouteField = Literal["on_error", "on_validation_failure", "on_write_failure"]
+
+
+def supplied_failure_route(value: str | None) -> ExplicitNullFailureRoute | SuppliedFailureRoute:
+    """Project an admitted value only after establishing field presence."""
+    return ExplicitNullFailureRoute() if value is None else SuppliedFailureRoute(value)
+
+
+@dataclass(frozen=True, slots=True)
+class DiscardFailureRoute:
+    @property
+    def value(self) -> Literal["discard"]:
+        return "discard"
+
+
+@dataclass(frozen=True, slots=True)
+class NamedFailureRoute:
+    """An open destination spelling, not proof of graph eligibility."""
+
+    value: str
+
+
+type ResolvedFailureRoute = DiscardFailureRoute | NamedFailureRoute
+
+
 def resolve_failure_route_choice(
-    value: str | None,
+    intent: FailureRouteIntent,
     *,
-    supplied: bool,
-    field: Literal["on_error", "on_validation_failure", "on_write_failure"],
-    previous: str | None = None,
-) -> str:
+    field: FailureRouteField,
+) -> ResolvedFailureRoute:
     """Preserve only omitted updates; never invent a row-loss policy."""
-    route = value if supplied else previous
+    match intent:
+        case OmittedFailureRoute(previous=route):
+            pass
+        case ExplicitNullFailureRoute():
+            route = None
+        case SuppliedFailureRoute(text=route):
+            pass
+        case _:
+            assert_never(intent)
     if route is None or not route.strip():
         raise FailureRouteChoiceError(
             f"{field} requires an explicit non-empty failure choice for a new component. "
             "Supply 'discard' or an eligible named route; null and empty values are not choices. "
             "Omit the field only to preserve an existing component's choice."
         )
-    return route.strip()
+    destination = route.strip()
+    return DiscardFailureRoute() if destination == "discard" else NamedFailureRoute(destination)
 
 
 def _build_credential_wiring_contract_failure(
@@ -3995,7 +4143,7 @@ def normalize_tool_result_validation(
 
 
 class _SetPipelineNodePayload(TypedDict):
-    """Exact node shape reconstructed for a set_pipeline request."""
+    """The node projection includes nullable keys that the state writer omits."""
 
     id: str
     node_type: NodeType
@@ -4003,24 +4151,24 @@ class _SetPipelineNodePayload(TypedDict):
     input: str
     on_success: str | None
     on_error: str | None
-    options: dict[str, JsonValue]
+    options: CompositionJsonObject
     condition: str | None
     routes: dict[str, str] | None
     fork_to: list[str] | None
     branches: list[str] | dict[str, str] | None
     policy: str | None
     merge: str | None
-    trigger: dict[str, JsonValue] | None
+    trigger: CompositionJsonObject | None
     output_mode: str | None
     expected_output_count: int | None
-    timeout_seconds: float | None
+    timeout_seconds: int | float | None
     description: str | None
     scope_name: str | None
     scope_opener: str | None
     scope_policy: str | None
 
 
-def _serialize_authoring_options(options: Mapping[str, Any]) -> dict[str, JsonValue]:
+def _serialize_authoring_options(options: Mapping[str, Any]) -> CompositionJsonObject:
     """Strip all resolver-owned review fields from public authoring shells.
 
     On a step with ``prompt_template_parts`` the prompt-review row is left out
@@ -4031,20 +4179,26 @@ def _serialize_authoring_options(options: Mapping[str, Any]) -> dict[str, JsonVa
     row gives the model nothing to act on. A step without parts keeps the row.
     Stored state is never built from this projection.
     """
-    serialized = cast(dict[str, JsonValue], deep_thaw(serialize_authoring_review_options(options)))
+    serialized = project_composition_json_object(serialize_authoring_review_options(options), "authoring options")
     if INTERPRETATION_REQUIREMENTS_KEY in serialized:
-        requirements = cast(list[dict[str, JsonValue]], serialized[INTERPRETATION_REQUIREMENTS_KEY])
+        requirements = serialized[INTERPRETATION_REQUIREMENTS_KEY]
+        if type(requirements) is not list:
+            raise TypeError("Authoring interpretation requirements must be an array")
         server_derives_prompt = "prompt_template_parts" in serialized and serialized["prompt_template_parts"] is not None
-        serialized[INTERPRETATION_REQUIREMENTS_KEY] = [
-            {
-                "kind": requirement["kind"],
-                "user_term": requirement["user_term"],
-                "draft": requirement["draft"],
-                **({"display_title": requirement["display_title"]} if "display_title" in requirement else {}),
-            }
-            for requirement in requirements
-            if not (server_derives_prompt and requirement["kind"] == InterpretationKind.LLM_PROMPT_TEMPLATE.value)
-        ]
+        shells: list[JsonValue] = []
+        for requirement in requirements:
+            if type(requirement) is not dict:
+                raise TypeError("An authoring interpretation requirement must be an object")
+            if not (server_derives_prompt and requirement["kind"] == InterpretationKind.LLM_PROMPT_TEMPLATE.value):
+                shells.append(
+                    {
+                        "kind": requirement["kind"],
+                        "user_term": requirement["user_term"],
+                        "draft": requirement["draft"],
+                        **({"display_title": requirement["display_title"]} if "display_title" in requirement else {}),
+                    }
+                )
+        serialized[INTERPRETATION_REQUIREMENTS_KEY] = shells
     return serialized
 
 
@@ -4206,10 +4360,7 @@ def _serialize_set_pipeline_arguments(state: CompositionState) -> tuple[dict[str
                 }
                 for output in state.outputs
             ],
-            "metadata": {
-                "name": state.metadata.name,
-                "description": state.metadata.description,
-            },
+            "metadata": _serialize_composition_metadata(state.metadata),
         }
     except (KeyError, TypeError, ValueError):
         return None, "resolved authoring review state is not safely reconstructible"
