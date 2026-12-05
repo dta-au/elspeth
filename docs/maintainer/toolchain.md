@@ -18,8 +18,8 @@ and verify callers. No project-local code-index service is required.
 
 ## Standing authorization: skills, subagents, and workflows
 
-This is the maintainer's grant to their own agents. It is reproduced verbatim
-because the agents act on the wording.
+This is the maintainer's grant to their own agents. The grant covers the shape
+of orchestration; the integration lead paces dispatch (below).
 
 **Use skills, subagents, nested subagents, and multi-agent workflows liberally
 and at your own discretion.** This is a standing user request, not a
@@ -58,14 +58,18 @@ reasoning. Under-dispatching is the real risk on this project. A wide tree is
 the cheap half of a change whose expensive half is a wrong fix reaching an
 audit trail.
 
-No constraint on dispatch volume or depth exists anywhere in this guide, and
-none may be re-accumulated. That lift is about orchestration shape only — the
-rest of this guide's substantive and safety guidance is untouched, including
+Dispatch is paced by the integration lead. The shape of a dispatch (fan-out,
+depth, independent verifiers) is the orchestrating agent's call; its pacing
+(finish in-flight work before starting new work, dispatch freezes, reviews
+scaled to risk) is set by the integration lead and wins where the two
+conflict. The grant is about orchestration shape only — the rest of this
+guide's substantive and safety guidance is untouched, including
 the [O1] judge-key custody rule, shared-checkout write discipline (stage only your
 own pathspecs; never `git restore`/`clean` files you did not stage), venv and
 worktree CWD discipline, operator gates on destructive shared-state actions,
-and the box's finite resources — a wide fan-out must brief an explicit
-per-agent test-parallelism ceiling, because 24 CPUs do not multiply.
+and the box's finite resources — a wide fan-out runs its tests
+through the custody holder's runner, whose config holds the worker and core
+limits, because CPUs do not multiply.
 
 When fanning several lanes out from a ticket list, use the `lane-manager`
 skill (`.claude/skills/lane-manager/`): it keeps a per-run state file under

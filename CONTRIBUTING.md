@@ -36,7 +36,11 @@ For the repository-specific Caddy/systemd development install, follow
 
 ## Running Quality Checks
 
-All of these must pass before submitting changes:
+Before a commit, run the checks your change can reach (the tests for the
+code you touched, ruff and mypy on the changed files, and every whole-tree
+gate whose inputs it could change; see AGENTS.md § Gotchas) and let the
+pre-commit hooks pass. The full checks below run on the release branch
+before a release:
 
 ```bash
 # Tests
@@ -1033,7 +1037,9 @@ promises are `preserves_input_values` (transform) and `observed_value_type`
 
 - Keep commits focused on a single logical change.
 - Write commit messages that explain *why*, not just *what*.
-- Ensure all quality checks pass before committing.
+- Before committing, run the checks your change can reach and let the
+  pre-commit hooks pass; the full suite runs on the release branch before a
+  release (see "Running Quality Checks").
 
 ## Reporting Issues
 

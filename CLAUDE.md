@@ -18,7 +18,9 @@ default and acts only with `--execute`:
 - worktree cleanup — `scripts/worktree-cleanup.sh`
 - branch safety verification before a commit, rebase, merge or push —
   `scripts/branch-safety-check.sh`
-- the full-suite pre-merge gate — `scripts/full-suite-gate.sh --execute --detach`
+- the full-suite gate, run once on the stacked release branch —
+  `scripts/full-suite-gate.sh --execute` (default stages are only
+  `ruff,pytest`; name the rest with `--stages`)
 - running every offline example against its documented result —
   `scripts/examples-gate.sh --execute`
 
