@@ -1040,7 +1040,7 @@ files:
   src/elspeth/web/sessions/operation_receipts.py:
     dict[str, Any]: 1
   src/elspeth/web/sessions/pending_interpretation.py:
-    Mapping[str, Any]: 21
+    Mapping[str, Any]: 22
     boundary: 1
     dict[str, Any]: 6
     dict[str, object]: 1
@@ -1082,10 +1082,10 @@ files:
   src/elspeth/web/shareable_reviews/service.py:
     dict[str, object]: 1
 totals:
-  Mapping[str, Any]: 802
+  Mapping[str, Any]: 803
   Mapping[str, object]: 311
   MutableMapping[str, Any]: 9
   boundary: 70
   dict[str, Any]: 1056
   dict[str, object]: 391
-  soft: 2569
+  soft: 2570

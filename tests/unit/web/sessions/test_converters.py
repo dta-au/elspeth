@@ -90,6 +90,13 @@ def test_current_record_review_digest_stays_byte_exact() -> None:
     assert review_payload_digest(_make_record()) == "sha256:cce2f6b09f62bbcd9ca14729536eaf3ca38a36f640595cb08940347922bb3b9c"
 
 
+@pytest.mark.parametrize("field", ["nodes", "edges", "outputs"])
+@pytest.mark.parametrize("malformed", [{}, ""], ids=["object", "text"])
+def test_state_from_record_refuses_non_list_collection(field: str, malformed: object) -> None:
+    with pytest.raises(ValueError, match=f"Composition state {field} must be a list"):
+        state_from_record(_make_record(**{field: malformed}))
+
+
 def test_state_from_record_preserves_node_normalization_and_opaque_leaves() -> None:
     node = {
         "id": 5,

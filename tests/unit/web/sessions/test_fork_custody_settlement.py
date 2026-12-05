@@ -724,6 +724,42 @@ async def test_settlement_rejects_a_staged_state_whose_validation_errors_retain_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rewrite", [False, True], ids=["staged", "rewritten"])
+async def test_settlement_does_not_activate_an_unreadable_graph(engine, rewrite: bool) -> None:
+    service = _service_for(engine)
+    parent = await service.create_session("alice", "Parent", "local")
+    state = await service.save_composition_state(
+        parent.id,
+        CompositionStateData(sources={}, metadata_={"name": "Draft", "description": ""}),
+        provenance="session_seed",
+    )
+    message = await service.add_message(
+        parent.id, "user", "fork here", composition_state_id=state.id, writer_principal="route_user_message"
+    )
+    authority = await _claim_fork(service, parent.id, operation_id=str(uuid4()))
+    staged = await service.fork_session(authority, fork_message_id=message.id, new_message_content="edited")
+    assert staged.state is not None and staged.blob_plan == ()
+    malformed_edges = {"_version": 1, "data": {}}
+    rewritten = None
+    if rewrite:
+        rewritten = CompositionStateData(sources={}, edges={}, metadata_=staged.state.metadata_)
+    else:
+        with engine.begin() as conn:
+            conn.execute(
+                update(composition_states_table).where(composition_states_table.c.id == str(staged.state.id)).values(edges=malformed_edges)
+            )
+
+    with pytest.raises(AuditIntegrityError, match="Saved composition state cannot be copied"):
+        await service.settle_fork_operation_receipt(_settlement_command(staged, rewritten))
+
+    assert (await service.get_session(staged.session.id)).archived_at is not None
+    with engine.connect() as conn:
+        assert conn.execute(
+            select(composition_states_table.c.edges).where(composition_states_table.c.id == str(staged.state.id))
+        ).scalar_one() == (None if rewrite else malformed_edges)
+
+
+@pytest.mark.asyncio
 async def test_forked_child_messages_never_serve_the_parent_blob_plan_row(tmp_path: Path) -> None:
     """Round-two systems finding D. The settlement verifier reads the frozen fork
     plan from a ``role="audit"`` row in the CHILD's transcript, and that row

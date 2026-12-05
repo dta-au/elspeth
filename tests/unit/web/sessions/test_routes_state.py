@@ -273,7 +273,14 @@ class TestRevertEndpoint:
         assert [message.content for message in messages] == ["Pipeline reverted to version 1."]
 
     @pytest.mark.asyncio
-    async def test_revert_does_not_copy_an_unreadable_checkpoint(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize(
+        "columns",
+        [
+            pytest.param({"sources": envelope_state_column({"primary": {"plugin": "csv"}})}, id="malformed-source"),
+            pytest.param({"edges": envelope_state_column({})}, id="object-instead-of-edge-list"),
+        ],
+    )
+    async def test_revert_does_not_copy_an_unreadable_checkpoint(self, tmp_path: Path, columns: dict[str, object]) -> None:
         app, service = _make_app(tmp_path)
         client = TestClient(app)
         session = await service.create_session("alice", "Pipeline", "local")
@@ -282,9 +289,8 @@ class TestRevertEndpoint:
         current = await _save_test_composition_state(service, session.id, data, provenance="session_seed")
         # An unreadable sibling is carried if the revert copies raw columns
         # without first checking the exact stored draft it intends to publish.
-        bad = envelope_state_column({"primary": {"plugin": "csv"}})
         with service._engine.begin() as conn:
-            conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(prior.id)).values(sources=bad))
+            conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(prior.id)).values(**columns))
         versions = await service.get_state_versions(session.id)
         messages = await service.get_messages(session.id, limit=None)
 

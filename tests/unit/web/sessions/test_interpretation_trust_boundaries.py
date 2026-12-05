@@ -90,7 +90,7 @@ def test_invented_source_splice_leaves_unchecked_sibling_key_untouched() -> None
     assert sources[42] == {"plugin": 17}
     assert sources[42] is state.sources[42]
     assert sources["primary"]["options"][SOURCE_AUTHORING_KEY]["review_event_id"] == "review-one"
-    assert nodes == []
+    assert nodes is state.nodes
     assert prompt_hash is None
 
 

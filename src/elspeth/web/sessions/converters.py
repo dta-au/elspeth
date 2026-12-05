@@ -19,6 +19,16 @@ from elspeth.web.composer.yaml_generator import LoweredPipelineDocument, generat
 from elspeth.web.sessions.protocol import CompositionStateRecord
 
 
+def _state_collection(value: object, field_name: str) -> list[object]:
+    """Translate a null SQL collection without coercing other containers."""
+    if value is None:
+        return []
+    collection = deep_thaw(value)
+    if type(collection) is not list:
+        raise ValueError(f"Composition state {field_name} must be a list")
+    return collection
+
+
 def state_from_record(record: CompositionStateRecord) -> CompositionState:
     """Reconstruct a CompositionState from a CompositionStateRecord.
 
@@ -42,12 +52,9 @@ def state_from_record(record: CompositionStateRecord) -> CompositionState:
     state_dict = {
         "version": record.version,
         "sources": sources,
-        # nodes/edges/outputs: None is the legitimate initial state when no
-        # nodes have been added yet. Mapping None -> [] is meaning-preserving
-        # (empty collection, not fabricated data).
-        "nodes": [deep_thaw(n) for n in record.nodes] if record.nodes is not None else [],
-        "edges": [deep_thaw(e) for e in record.edges] if record.edges is not None else [],
-        "outputs": [deep_thaw(o) for o in record.outputs] if record.outputs is not None else [],
+        "nodes": _state_collection(record.nodes, "nodes"),
+        "edges": _state_collection(record.edges, "edges"),
+        "outputs": _state_collection(record.outputs, "outputs"),
         "metadata": deep_thaw(record.metadata_),
     }
     return CompositionState.from_dict(state_dict)

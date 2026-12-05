@@ -5585,7 +5585,7 @@ class SessionServiceImpl:
                             "resolve_interpretation_event: reviewed content no longer matches the event's surfacing state"
                         )
                 final_sources: CompositionSourcesColumn | None
-                final_nodes: list[Mapping[str, Any]]
+                final_nodes: Sequence[Mapping[str, Any]] | None
                 approved_prompt_artifact_hash: str | None
                 if kind is InterpretationKind.VAGUE_TERM:
                     final_sources, final_nodes, approved_prompt_artifact_hash = _resolve_vague_term(
@@ -9106,8 +9106,9 @@ class SessionServiceImpl:
                 current_state_id = UUID(current_state_row.id) if current_state_row is not None else None
                 if current_state_id != command.expected_current_state_id:
                     raise AuditIntegrityError("Fork settlement staged current state changed")
-                if current_state_row is not None:
-                    require_empty_source_column(current_state_row.source)
+                staged_state = self._row_to_state_record(current_state_row) if current_state_row is not None else None
+                if staged_state is not None:
+                    require_copyable_state(staged_state)
                 edited_message = conn.execute(
                     select(chat_messages_table)
                     .where(
@@ -9125,15 +9126,28 @@ class SessionServiceImpl:
                 ):
                     raise AuditIntegrityError("Fork settlement edited message failed staged custody validation")
 
-                if command.rewritten_state is not None:
+                rewritten = command.rewritten_state
+                if rewritten is not None:
+                    if staged_state is None:
+                        raise AuditIntegrityError("Fork settlement has a rewrite without a staged state")
+                    require_copyable_state(
+                        replace(
+                            staged_state,
+                            sources=rewritten.sources,
+                            nodes=rewritten.nodes,
+                            edges=rewritten.edges,
+                            outputs=rewritten.outputs,
+                            metadata_=rewritten.metadata_,
+                        )
+                    )
                     settlement_state: Mapping[str, Any] = {
-                        "sources": deep_thaw(command.rewritten_state.sources),
-                        "nodes": deep_thaw(command.rewritten_state.nodes),
-                        "edges": deep_thaw(command.rewritten_state.edges),
-                        "outputs": deep_thaw(command.rewritten_state.outputs),
-                        "metadata": deep_thaw(command.rewritten_state.metadata_),
-                        "validation_errors": serialize_composition_validation_errors(command.rewritten_state.validation_errors),
-                        "composer_meta": deep_thaw(command.rewritten_state.composer_meta),
+                        "sources": deep_thaw(rewritten.sources),
+                        "nodes": deep_thaw(rewritten.nodes),
+                        "edges": deep_thaw(rewritten.edges),
+                        "outputs": deep_thaw(rewritten.outputs),
+                        "metadata": deep_thaw(rewritten.metadata_),
+                        "validation_errors": serialize_composition_validation_errors(rewritten.validation_errors),
+                        "composer_meta": deep_thaw(rewritten.composer_meta),
                     }
                 elif current_state_row is not None:
                     settlement_state = {
