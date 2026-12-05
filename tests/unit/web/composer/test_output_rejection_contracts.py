@@ -9,14 +9,14 @@ from unittest.mock import create_autospec
 import pytest
 
 from elspeth.composer_mcp.server import _dispatch_tool
-from elspeth.contracts.composer_audit import ComposerToolStatus
+from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.discovery_cache import serialize_tool_result
-from elspeth.web.composer.protocol import ComposerPluginCrashError
+from elspeth.web.composer.protocol import ComposerPluginCrashError, SchemaViolation, SchemaViolationCode, ToolArgumentError
 from elspeth.web.composer.service import ComposerAvailability
 from elspeth.web.composer.state import CompositionState, OutputSpec, ValidationSummary
 from elspeth.web.composer.tools import execute_tool, outputs
@@ -25,6 +25,7 @@ from elspeth.web.composer.tools.generation import explain_validation_code
 from elspeth.web.composer.tools.wire_projection import decode_wire_arguments
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.unit.web.composer._helpers import _composer_service_with_session, _persisted_tool_responses
 from tests.unit.web.composer.test_compose_loop_audit_wiring import _make_llm_response, _make_settings
 from tests.unit.web.composer.test_semantic_validator import _wardline_state
@@ -113,14 +114,68 @@ def _saved_state() -> CompositionState:
     )
 
 
+@pytest.mark.parametrize("audited", [False, True], ids=["direct", "audited"])
+@pytest.mark.parametrize(
+    ("tool", "field", "model"),
+    [
+        ("set_output", "options", "_SetOutputArgumentsModel"),
+        ("patch_output_options", "patch", "PatchOutputOptionsArgumentsModel"),
+    ],
+)
+def test_output_omitted_options_and_empty_object_take_distinct_paths(
+    tmp_path: Path, audited: bool, tool: str, field: str, model: str
+) -> None:
+    state = replace(_empty_state(), outputs=(OutputSpec(name="main", plugin="json", options=_options(), on_write_failure="discard"),))
+    context = _context(data_dir=str(tmp_path), session_id="test-session")
+    arguments: dict[str, object] = {"sink_name": "main"}
+    if tool == "set_output":
+        arguments.update(plugin="json", on_write_failure="discard")
+
+    def invoke(payload: dict[str, object]) -> ToolResult:
+        return execute_tool(
+            tool,
+            payload,
+            state,
+            context.catalog,
+            plugin_snapshot=context.plugin_snapshot,
+            data_dir=context.data_dir,
+            session_id=context.session_id,
+            validate_arguments=audited,
+            require_data_dir_for_paths=audited,
+            raise_schema_argument_errors=audited,
+        )
+
+    with pytest.raises(ToolArgumentError) as omitted:
+        invoke(arguments)
+    assert (omitted.value.argument, omitted.value.expected) == (f"{tool} arguments", f"object conforming to {model}")
+    if audited:
+        assert omitted.value.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
+        assert (omitted.value.actual_type, omitted.value.code, omitted.value.schema_violations) == (
+            "invalid_schema",
+            "SCHEMA_VALIDATION",
+            (SchemaViolation((field,), SchemaViolationCode.MISSING),),
+        )
+    else:
+        assert omitted.value.category is ToolArgumentErrorCategory.MODEL_VALIDATION
+        assert (omitted.value.actual_type, omitted.value.code, omitted.value.schema_violations) == ("ValidationError", None, ())
+
+    explicit = invoke({**arguments, field: {}})
+    if tool == "set_output":
+        assert not explicit.success and explicit.updated_state is state
+        entry = explicit.validation.errors[0]
+        assert (entry.error_code, entry.plugin_identity) == ("plugin_options_invalid", ("sink", "json"))
+        assert entry.message == (
+            "Invalid options for sink 'json': schema: Field required. Use 'schema: {mode: observed}' to infer types "
+            "from data, or provide explicit field definitions with mode (fixed/flexible).\npath: Field required"
+        )
+    else:
+        assert explicit.success and explicit.updated_state.version == state.version + 1
+        assert explicit.updated_state.outputs == state.outputs
+
+
 def _invoke(surface: Surface, tool: str, args: dict[str, Any], state: CompositionState, context: ToolContext) -> ToolResult:
     if surface == "handler":
-        handler = {
-            "set_output": outputs._handle_set_output,
-            "patch_output_options": outputs._handle_patch_output_options,
-            "remove_output": outputs._handle_remove_output,
-        }[tool]
-        return handler(args, state, context)
+        return call_declared_tool(tool, args, state, context)
     return execute_tool(
         tool,
         args,

@@ -27,6 +27,7 @@ from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, PROMPT_SHIELD_USER_TERM, SOURCE_AUTHORING_KEY
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.unit.web.composer import test_set_source_from_blobs as plural_blob_tests
 from tests.unit.web.composer.test_set_source_from_blobs import _create_ready_blob
 from tests.unit.web.composer.test_tools import (
@@ -185,7 +186,7 @@ class TestAwsS3EndpointUrlComposerPolicy:
         mock_resolve.assert_not_called()
 
     def test_aws_s3_set_source_from_blob_rejects_resolved_endpoint_url_without_mutating_state(self) -> None:
-        from elspeth.web.composer.tools.sources import _execute_set_source_from_blob, _ResolvedSourceBlob
+        from elspeth.web.composer.tools.sources import _ResolvedSourceBlob
 
         state = _empty_state()
         resolved = _ResolvedSourceBlob(
@@ -202,7 +203,8 @@ class TestAwsS3EndpointUrlComposerPolicy:
         )
 
         with patch("elspeth.web.composer.tools.sources._resolve_source_blob", return_value=resolved):
-            result = _execute_set_source_from_blob(
+            result = call_declared_tool(
+                "set_source_from_blob",
                 {"blob_id": str(uuid4()), "on_success": "main", "on_validation_failure": "discard", "options": {}},
                 state,
                 _trained_tool_context(),
@@ -447,7 +449,6 @@ class TestAwsS3SourceComposerPolicy:
         assert "attacker-bucket" not in repr(result.data)
 
     def test_set_source_from_blob_rejects_aws_s3_for_web_authored_session_without_mutating_state(self, harness) -> None:
-        from elspeth.web.composer.tools.sources import _execute_set_source_from_blob
 
         state = _empty_state()
         engine, _, session_id = harness
@@ -459,7 +460,8 @@ class TestAwsS3SourceComposerPolicy:
             PluginUnavailableReason.PROFILE_UNAVAILABLE,
         )
 
-        result = _execute_set_source_from_blob(
+        result = call_declared_tool(
+            "set_source_from_blob",
             {
                 "blob_id": blob_id,
                 "plugin": "aws_s3",
@@ -480,13 +482,13 @@ class TestAwsS3SourceComposerPolicy:
 
     def test_set_source_from_blob_trained_operator_still_requires_supported_source_options(self, harness) -> None:
         """Policy admission does not make a local blob an AWS object binding."""
-        from elspeth.web.composer.tools.sources import _execute_set_source_from_blob
 
         state = _empty_state()
         engine, _, session_id = harness
         blob_id = _create_ready_blob(harness, content=b'{"a":1}\n', filename="input.jsonl", mime_type="application/jsonl")
 
-        result = _execute_set_source_from_blob(
+        result = call_declared_tool(
+            "set_source_from_blob",
             {
                 "blob_id": blob_id,
                 "plugin": "aws_s3",

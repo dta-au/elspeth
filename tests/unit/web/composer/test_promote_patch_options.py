@@ -39,15 +39,11 @@ from elspeth.web.composer.state import (
     PipelineMetadata,
     SourceSpec,
 )
-from elspeth.web.composer.tools import (
-    _execute_patch_node_options,
-    _execute_patch_output_options,
-    _execute_patch_source_options,
-)
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, PROMPT_TEMPLATE_PARTS_KEY
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.composer_tool_calls import call_declared_tool
 
 # ---------------------------------------------------------------------------
 # Fixtures / helpers
@@ -262,28 +258,29 @@ class TestPromotePatchSourceOptionsArgErrorRouting:
         """Missing required 'patch' field triggers ToolArgumentError."""
         state = _state_with_source()
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_patch_source_options({}, state, _ctx())
+            call_declared_tool("patch_source_options", {}, state, _ctx())
         assert isinstance(exc_info.value.__cause__, PydanticValidationError)
 
     def test_patch_not_dict_raises_tool_argument_error(self) -> None:
         """Non-dict patch value rejected by Pydantic model before handler logic."""
         state = _state_with_source()
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_patch_source_options({"patch": "not-a-dict"}, state, _ctx())
+            call_declared_tool("patch_source_options", {"patch": "not-a-dict"}, state, _ctx())
         assert isinstance(exc_info.value.__cause__, PydanticValidationError)
 
     def test_patch_none_raises_tool_argument_error(self) -> None:
         """None patch is not a valid dict."""
         state = _state_with_source()
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_patch_source_options({"patch": None}, state, _ctx())
+            call_declared_tool("patch_source_options", {"patch": None}, state, _ctx())
         assert isinstance(exc_info.value.__cause__, PydanticValidationError)
 
     def test_extra_field_raises_tool_argument_error(self) -> None:
         """extra='forbid' on the model rejects stray fields at Tier-3."""
         state = _state_with_source()
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_patch_source_options(
+            call_declared_tool(
+                "patch_source_options",
                 {"patch": {"path": "/b"}, "node_id": "stray"},
                 state,
                 _ctx(),
@@ -293,7 +290,7 @@ class TestPromotePatchSourceOptionsArgErrorRouting:
     def test_valid_arguments_dispatch_normally(self) -> None:
         """Valid patch dict succeeds when state has a source."""
         state = _state_with_source({"path": "/a", "schema": {"mode": "observed"}})
-        result = _execute_patch_source_options({"patch": {"path": "/b"}}, state, _ctx())
+        result = call_declared_tool("patch_source_options", {"patch": {"path": "/b"}}, state, _ctx())
         assert result.success is True
         assert result.updated_state.sources["source"].options["path"] == "/b"
 
@@ -337,42 +334,43 @@ class TestPromotePatchNodeOptionsArgErrorRouting:
         """Missing both required fields triggers ToolArgumentError."""
         state = _state_with_node()
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_patch_node_options({}, state, _ctx())
+            call_declared_tool("patch_node_options", {}, state, _ctx())
         assert isinstance(exc_info.value.__cause__, PydanticValidationError)
 
     def test_missing_patch_raises_tool_argument_error(self) -> None:
         """node_id alone is insufficient; patch is required."""
         state = _state_with_node()
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_patch_node_options({"node_id": "t1"}, state, _ctx())
+            call_declared_tool("patch_node_options", {"node_id": "t1"}, state, _ctx())
         assert isinstance(exc_info.value.__cause__, PydanticValidationError)
 
     def test_missing_node_id_raises_tool_argument_error(self) -> None:
         """patch alone is insufficient; node_id is required."""
         state = _state_with_node()
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_patch_node_options({"patch": {"field": "x"}}, state, _ctx())
+            call_declared_tool("patch_node_options", {"patch": {"field": "x"}}, state, _ctx())
         assert isinstance(exc_info.value.__cause__, PydanticValidationError)
 
     def test_patch_not_dict_raises_tool_argument_error(self) -> None:
         """Non-dict patch value rejected by Pydantic model."""
         state = _state_with_node()
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_patch_node_options({"node_id": "t1", "patch": 42}, state, _ctx())
+            call_declared_tool("patch_node_options", {"node_id": "t1", "patch": 42}, state, _ctx())
         assert isinstance(exc_info.value.__cause__, PydanticValidationError)
 
     def test_node_id_not_str_raises_tool_argument_error(self) -> None:
         """Non-string node_id rejected by Pydantic model."""
         state = _state_with_node()
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_patch_node_options({"node_id": 99, "patch": {}}, state, _ctx())
+            call_declared_tool("patch_node_options", {"node_id": 99, "patch": {}}, state, _ctx())
         assert isinstance(exc_info.value.__cause__, PydanticValidationError)
 
     def test_extra_field_raises_tool_argument_error(self) -> None:
         """extra='forbid' rejects stray fields at Tier-3."""
         state = _state_with_node()
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_patch_node_options(
+            call_declared_tool(
+                "patch_node_options",
                 {"node_id": "t1", "patch": {}, "sink_name": "stray"},
                 state,
                 _ctx(),
@@ -399,7 +397,7 @@ class TestPromotePatchNodeOptionsArgErrorRouting:
         from elspeth.web.composer.tools import ToolResult
 
         state = _state_with_node("t1", {"field": "old"})
-        result = _execute_patch_node_options({"node_id": "t1", "patch": {"field": "new"}}, state, _ctx())
+        result = call_declared_tool("patch_node_options", {"node_id": "t1", "patch": {"field": "new"}}, state, _ctx())
         assert isinstance(result, ToolResult)
 
     def test_llm_patch_restores_prompt_template_review_requirement(self) -> None:
@@ -437,7 +435,8 @@ class TestPromotePatchNodeOptionsArgErrorRouting:
             }
         )
 
-        result = _execute_patch_node_options(
+        result = call_declared_tool(
+            "patch_node_options",
             {
                 "node_id": "llm1",
                 "patch": {
@@ -474,7 +473,8 @@ class TestPromotePatchNodeOptionsArgErrorRouting:
 
     def test_patch_rejects_unreviewed_drop_of_web_scrape_raw_fields(self) -> None:
         """A patch cannot create raw-field cleanup without the pipeline decision gate."""
-        result = _execute_patch_node_options(
+        result = call_declared_tool(
+            "patch_node_options",
             {
                 "node_id": "drop_raw_html",
                 "patch": {
@@ -544,7 +544,8 @@ class TestPromotePatchNodeOptionsArgErrorRouting:
             version=1,
         )
 
-        result = _execute_patch_node_options(
+        result = call_declared_tool(
+            "patch_node_options",
             {
                 "node_id": "identify_primary_colours",
                 "patch": {
@@ -601,42 +602,43 @@ class TestPromotePatchOutputOptionsArgErrorRouting:
         """Missing both required fields triggers ToolArgumentError."""
         state = _state_with_output()
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_patch_output_options({}, state, _ctx())
+            call_declared_tool("patch_output_options", {}, state, _ctx())
         assert isinstance(exc_info.value.__cause__, PydanticValidationError)
 
     def test_missing_patch_raises_tool_argument_error(self) -> None:
         """sink_name alone is insufficient; patch is required."""
         state = _state_with_output()
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_patch_output_options({"sink_name": "out1"}, state, _ctx())
+            call_declared_tool("patch_output_options", {"sink_name": "out1"}, state, _ctx())
         assert isinstance(exc_info.value.__cause__, PydanticValidationError)
 
     def test_missing_sink_name_raises_tool_argument_error(self) -> None:
         """patch alone is insufficient; sink_name is required."""
         state = _state_with_output()
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_patch_output_options({"patch": {"path": "/x"}}, state, _ctx())
+            call_declared_tool("patch_output_options", {"patch": {"path": "/x"}}, state, _ctx())
         assert isinstance(exc_info.value.__cause__, PydanticValidationError)
 
     def test_patch_not_dict_raises_tool_argument_error(self) -> None:
         """Non-dict patch value rejected by Pydantic model."""
         state = _state_with_output()
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_patch_output_options({"sink_name": "out1", "patch": "x"}, state, _ctx())
+            call_declared_tool("patch_output_options", {"sink_name": "out1", "patch": "x"}, state, _ctx())
         assert isinstance(exc_info.value.__cause__, PydanticValidationError)
 
     def test_sink_name_not_str_raises_tool_argument_error(self) -> None:
         """Non-string sink_name rejected by Pydantic model."""
         state = _state_with_output()
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_patch_output_options({"sink_name": 123, "patch": {}}, state, _ctx())
+            call_declared_tool("patch_output_options", {"sink_name": 123, "patch": {}}, state, _ctx())
         assert isinstance(exc_info.value.__cause__, PydanticValidationError)
 
     def test_extra_field_raises_tool_argument_error(self) -> None:
         """extra='forbid' rejects stray fields at Tier-3."""
         state = _state_with_output()
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_patch_output_options(
+            call_declared_tool(
+                "patch_output_options",
                 {"sink_name": "out1", "patch": {}, "node_id": "stray"},
                 state,
                 _ctx(),
@@ -649,7 +651,8 @@ class TestPromotePatchOutputOptionsArgErrorRouting:
             "out1",
             {"path": "/tmp/out.csv", "schema": {"mode": "observed"}},
         )
-        result = _execute_patch_output_options(
+        result = call_declared_tool(
+            "patch_output_options",
             {"sink_name": "out1", "patch": {"encoding": "utf-8"}},
             state,
             _ctx(),
@@ -718,7 +721,8 @@ def _state_with_queue_node(options: dict[str, Any] | None = None) -> Composition
 class TestPatchNodeOptionsQueue:
     def test_patch_accepts_description(self) -> None:
         state = _state_with_queue_node({"description": "orig"})
-        result = _execute_patch_node_options(
+        result = call_declared_tool(
+            "patch_node_options",
             {"node_id": "inbound", "patch": {"description": "orders and refunds interleave here"}},
             state,
             _ctx(),
@@ -729,7 +733,8 @@ class TestPatchNodeOptionsQueue:
 
     def test_patch_rejects_unknown_key_atomically(self) -> None:
         state = _state_with_queue_node({"description": "orig"})
-        result = _execute_patch_node_options(
+        result = call_declared_tool(
+            "patch_node_options",
             {"node_id": "inbound", "patch": {"priority": "high"}},
             state,
             _ctx(),
@@ -741,7 +746,8 @@ class TestPatchNodeOptionsQueue:
 
     def test_patch_rejects_non_string_description_atomically(self) -> None:
         state = _state_with_queue_node({"description": "orig"})
-        result = _execute_patch_node_options(
+        result = call_declared_tool(
+            "patch_node_options",
             {"node_id": "inbound", "patch": {"description": 123}},
             state,
             _ctx(),
