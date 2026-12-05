@@ -351,22 +351,14 @@ def source_has_capability(source: SourceSpec, capability: PluginCapability) -> b
     return any(declaration.capability is capability for declaration in plugin_cls.policy_capabilities)
 
 
-def _source_component_id(source_name: object) -> str:
-    """Return a value-safe stable id for a possibly malformed source name."""
-    if type(source_name) is not str:
-        return "source:<invalid>"
+def _source_component_id(source_name: str) -> str:
+    """Return the stable component id for one source name."""
     return source_producer_id(source_name)
 
 
-def _stable_source_items(state: CompositionState) -> tuple[tuple[object, SourceSpec], ...]:
-    """Order valid source names lexically and malformed names stably last."""
-    sources = cast("Mapping[object, SourceSpec]", state.sources)
-    return tuple(
-        sorted(
-            sources.items(),
-            key=lambda item: (0, item[0]) if type(item[0]) is str else (1, ""),
-        )
-    )
+def _stable_source_items(state: CompositionState) -> tuple[tuple[str, SourceSpec], ...]:
+    """Order source names lexically; ``CompositionState`` admits only text names."""
+    return tuple(sorted(state.sources.items(), key=lambda item: item[0]))
 
 
 def _valid_source_stream(value: object) -> str | None:
