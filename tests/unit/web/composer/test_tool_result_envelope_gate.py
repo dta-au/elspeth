@@ -311,7 +311,7 @@ _FUNCTION_TOOL_OVERRIDES: dict[str, str] = {
     "_get_plugin_assistance_admitted": "get_plugin_assistance",
     "_apply_guarded_node_option_patch": "patch_node_options",
     "_inspect_prompt_targets": "inspect_prompt_targets",
-    "build_set_pipeline_candidate": "set_pipeline",
+    "_build_set_pipeline_candidate": "set_pipeline",
     "_execute_upsert_queue_node": "upsert_node",
     "_execute_routing_only_upsert": "upsert_node",
     "_execute_delete_blob_locked": "delete_blob",
