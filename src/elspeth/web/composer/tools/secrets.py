@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
 
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.secrets import SecretInventoryItem, SecretScope, SecretUnavailabilityReason
@@ -117,6 +118,7 @@ def _inventory_item_payload(item: SecretInventoryItem) -> _SecretInventoryItemPa
 
 _SECRET_SCOPE_ADAPTER: TypeAdapter[SecretScope] = TypeAdapter(SecretScope)
 _SECRET_REASON_ADAPTER: TypeAdapter[SecretUnavailabilityReason | None] = TypeAdapter(SecretUnavailabilityReason | None)
+_SECRET_INVENTORY_ITEM_REQUIRED_FIELDS = resolve_payload_schema_key_sets(_SecretInventoryItemPayload)[0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,7 +131,7 @@ def _admit_secret_inventory_item(value: object) -> SecretInventoryItem:
     """Reconstruct immutable metadata after checking every owned field."""
     if type(value) is SecretInventoryItem:
         name, scope, available, source_kind, reason = value.name, value.scope, value.available, value.source_kind, value.reason
-    elif isinstance(value, (dict, MappingProxyType)) and set(value) == _SecretInventoryItemPayload.__required_keys__:
+    elif isinstance(value, (dict, MappingProxyType)) and set(value) == _SECRET_INVENTORY_ITEM_REQUIRED_FIELDS:
         name, scope, available, source_kind, reason = (
             value["name"],
             value["scope"],

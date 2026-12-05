@@ -40,6 +40,7 @@ from typing import Final, TypedDict, cast
 
 from pydantic import TypeAdapter, ValidationError
 
+from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.web._acceptance_common.errors import AcceptanceCheckError, AcceptanceInputError
 from elspeth.web._acceptance_common.receipt_validation import (
@@ -340,17 +341,17 @@ CheckDetails = (
     | ResourceGraphCleanupDetails
 )
 
-_JOB_FIELDS: Final[frozenset[str]] = frozenset(JobDetails.__required_keys__)
-_STORAGE_FIELDS: Final[frozenset[str]] = frozenset(StorageJobDetails.__required_keys__)
-_BLOB_FIELDS: Final[frozenset[str]] = frozenset(BlobManagedIdentityDetails.__required_keys__)
-_LOG_ANALYTICS_FIELDS: Final[frozenset[str]] = frozenset(LogAnalyticsDetails.__required_keys__)
-_LOG_QUERY_FIELDS: Final[frozenset[str]] = frozenset(LogAnalyticsQueryDetails.__required_keys__)
-_BUDGET_FIELDS: Final[frozenset[str]] = frozenset(ConnectionBudgetDetails.__required_keys__)
-_COMPATIBILITY_FIELDS: Final[frozenset[str]] = frozenset(CompatibilityRecordDetails.__required_keys__)
-_ROLLOUT_FIELDS: Final[frozenset[str]] = frozenset(RevisionRolloutDetails.__required_keys__)
-_PROBE_FIELDS: Final[frozenset[str]] = frozenset(ProbeReceiptDetails.__required_keys__)
-_PROGRESS_FIELDS: Final[frozenset[str]] = frozenset(ReplicaProgressDetails.__required_keys__)
-_CLEANUP_FIELDS: Final[frozenset[str]] = frozenset(ResourceGraphCleanupDetails.__required_keys__)
+_JOB_FIELDS: Final[frozenset[str]] = resolve_payload_schema_key_sets(JobDetails)[0]
+_STORAGE_FIELDS: Final[frozenset[str]] = resolve_payload_schema_key_sets(StorageJobDetails)[0]
+_BLOB_FIELDS: Final[frozenset[str]] = resolve_payload_schema_key_sets(BlobManagedIdentityDetails)[0]
+_LOG_ANALYTICS_FIELDS: Final[frozenset[str]] = resolve_payload_schema_key_sets(LogAnalyticsDetails)[0]
+_LOG_QUERY_FIELDS: Final[frozenset[str]] = resolve_payload_schema_key_sets(LogAnalyticsQueryDetails)[0]
+_BUDGET_FIELDS: Final[frozenset[str]] = resolve_payload_schema_key_sets(ConnectionBudgetDetails)[0]
+_COMPATIBILITY_FIELDS: Final[frozenset[str]] = resolve_payload_schema_key_sets(CompatibilityRecordDetails)[0]
+_ROLLOUT_FIELDS: Final[frozenset[str]] = resolve_payload_schema_key_sets(RevisionRolloutDetails)[0]
+_PROBE_FIELDS: Final[frozenset[str]] = resolve_payload_schema_key_sets(ProbeReceiptDetails)[0]
+_PROGRESS_FIELDS: Final[frozenset[str]] = resolve_payload_schema_key_sets(ReplicaProgressDetails)[0]
+_CLEANUP_FIELDS: Final[frozenset[str]] = resolve_payload_schema_key_sets(ResourceGraphCleanupDetails)[0]
 
 
 # --------------------------------------------------------------------------- replica binding
@@ -398,8 +399,8 @@ _KIND_FIELDS: Final[Mapping[str, frozenset[str]]] = MappingProxyType(
         "replica-run-start": _PROBE_FIELDS,
         "replica-lease-takeover": _PROBE_FIELDS,
         "replica-progress": _PROGRESS_FIELDS,
-        "single-revision-fence-conflict": frozenset(SingleRevisionFenceDetails.__required_keys__),
-        "single-revision-progress": frozenset(SingleRevisionProgressDetails.__required_keys__),
+        "single-revision-fence-conflict": resolve_payload_schema_key_sets(SingleRevisionFenceDetails)[0],
+        "single-revision-progress": resolve_payload_schema_key_sets(SingleRevisionProgressDetails)[0],
         "resource-graph-cleanup": _CLEANUP_FIELDS,
     }
 )
