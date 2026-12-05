@@ -559,6 +559,24 @@ name and label rules by calling the runtime's own validators, so test fixture
 node ids and labels must be runtime-valid — fix the fixture, never relax the
 mirror.
 
+### Gate: scoped Literal copies
+
+`tests/unit/architecture/test_scoped_literal_copy_gate.py` parses
+`src/elspeth/web/composer`, `src/elspeth/web/sessions`, `src/elspeth/contracts`,
+`src/elspeth/composer_mcp`, and `scripts/cicd` without importing the scanned
+modules. It flags exact string sets, lists, tuples, and dict-key sets that
+repeat a string `Literal` or enum declared in those paths and owned by the
+same module or imported by name. It follows composed `Literal` definitions
+when every part resolves to strings through nested `Literal` expressions or
+by name, preferring a same-file definition over a uniquely defined imported
+one. Inline `Literal[...]` annotations that restate an owner are not copies.
+Use `literal_values` or enum iteration for membership. For an independently
+authored total mapping, pin its keys to the live owner in a two-sided test
+that fails for both missing and extra keys. Name that test in the baseline
+for a retained mapping and remove stale rows when a copy goes away. The gate
+does not catch subsets, single-member collections, owners neither local
+nor imported, copies that have already drifted, or non-string members.
+
 ### Gate: Landscape mutation fencing
 
 **Pins:** in `tests/unit/architecture/test_web_landscape_mutation_fencing.py`,
