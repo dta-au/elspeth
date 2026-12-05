@@ -1108,9 +1108,8 @@ def _connection_consumer_claims(nodes: Sequence[NodeSpec]) -> list[tuple[str, st
     COPY edges; only mapped branches claim their input connection. One node
     can claim one connection twice (two mapped branches of one barrier).
 
-    The one authority for who consumes what: the duplicate-consumer error and
-    the duplicate-consumer facts in ``graph_repair_suggestions`` both read it,
-    so the two never name different consumers.
+    The duplicate-consumer error uses these claims to name every reader.
+    The corresponding repair hint points to that error without repeating them.
     """
     claims: list[tuple[str, str, str]] = [
         (node.input, node.id, f"node '{node.id}'") for node in nodes if node.node_type not in ("coalesce", "queue", "row_union")

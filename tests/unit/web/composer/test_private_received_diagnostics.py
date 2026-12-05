@@ -869,17 +869,22 @@ def test_diagnostic_evidence_identity_keeps_domain_and_raw_utf8_correlation() ->
         "operation-failure": diagnostic_evidence_identity("operation-failure", correlation),
     }
     assert identities == {domain: f"{domain}:{digest}" for domain in identities}
+    assert diagnostic_evidence_identity("tool-authoring", correlation + " ") != identities["tool-authoring"]
     bad_domain = json.loads('"planner-candiate"')
     with pytest.raises(AuditIntegrityError, match="Unknown private evidence identity domain"):
         diagnostic_evidence_identity(bad_domain, correlation)
 
 
 def test_each_declared_private_evidence_domain_is_accepted_by_the_runtime_guard() -> None:
-    from typing import get_args
-
+    from elspeth.contracts.literal_values import literal_values
     from elspeth.web.composer.diagnostic_evidence import DiagnosticEvidenceDomain, diagnostic_evidence_identity
 
-    domains = get_args(DiagnosticEvidenceDomain.__value__)
-    assert domains
+    domains = literal_values(DiagnosticEvidenceDomain)
+    admitted: list[str] = []
     for domain in domains:
-        assert diagnostic_evidence_identity(domain, "").split(":", maxsplit=1)[0] == domain
+        try:
+            identity = diagnostic_evidence_identity(domain, "")
+        except AuditIntegrityError:
+            continue
+        admitted.append(identity.split(":", maxsplit=1)[0])
+    assert tuple(admitted) == domains

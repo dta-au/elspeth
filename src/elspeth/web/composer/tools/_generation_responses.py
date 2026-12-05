@@ -125,8 +125,8 @@ def _example(value: object, info: ValidationInfo) -> PluginAssistanceExample:
     after: object
     if type(value) is PluginAssistanceExample:
         title, before, after = value.title, value.before, value.after
-        parse_frozen_response_json(before)
-        parse_frozen_response_json(after)
+        parse_frozen_response_json(before, label="Cached assistance example before")
+        parse_frozen_response_json(after, label="Cached assistance example after")
     else:
         if info.context == "owned-response":
             raise FrameworkBugError("Corrupt owned assistance example")
@@ -136,16 +136,24 @@ def _example(value: object, info: ValidationInfo) -> PluginAssistanceExample:
         title, before, after = raw["title"], raw["before"], raw["after"]
     if type(title) is not str:
         raise FrameworkBugError("Malformed assistance title")
-    parsed_before = None if before is None else {key: parse_response_json(item) for key, item in _mapping(before).items()}
-    parsed_after = None if after is None else {key: parse_response_json(item) for key, item in _mapping(after).items()}
+    parsed_before = (
+        None
+        if before is None
+        else {key: parse_response_json(item, label="Assistance example before") for key, item in _mapping(before).items()}
+    )
+    parsed_after = (
+        None
+        if after is None
+        else {key: parse_response_json(item, label="Assistance example after") for key, item in _mapping(after).items()}
+    )
     return PluginAssistanceExample(title=title, before=parsed_before, after=parsed_after)
 
 
 def _encode_example(value: PluginAssistanceExample) -> JsonValue:
     return {
         "title": value.title,
-        "before": encode_response_json(parse_frozen_response_json(value.before)),
-        "after": encode_response_json(parse_frozen_response_json(value.after)),
+        "before": encode_response_json(parse_frozen_response_json(value.before, label="Cached assistance example before")),
+        "after": encode_response_json(parse_frozen_response_json(value.after, label="Cached assistance example after")),
     }
 
 

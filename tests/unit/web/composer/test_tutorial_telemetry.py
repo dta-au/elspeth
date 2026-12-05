@@ -99,3 +99,11 @@ def test_tutorial_metric_boundaries_propagate_integrity_failures(monkeypatch, er
             monkeypatch.setattr(tutorial_telemetry_module, "_log", FailingBoundary())
             tutorial_telemetry_module._log_telemetry_failure(operation="completed", error_type="RuntimeError")
     assert caught.value is failure
+
+
+@pytest.mark.parametrize("path", ["first_time", "skip", "retake", "repeat", "exit"])
+def test_record_tutorial_completion_preserves_each_path(monkeypatch: pytest.MonkeyPatch, path) -> None:
+    counter = _RecordingCounter()
+    monkeypatch.setattr(tutorial_telemetry_module, "_TUTORIAL_COMPLETED_COUNTER", counter)
+    tutorial_telemetry_module.record_tutorial_completed_path(path)
+    assert counter.calls == [(1, {"completion_path": path})]

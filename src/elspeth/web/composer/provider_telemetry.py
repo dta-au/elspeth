@@ -14,13 +14,14 @@ from opentelemetry import metrics
 
 from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
+from elspeth.contracts.literal_values import literal_values
 from elspeth.web.composer.visible_tool_event import VISIBLE_RESPONSE_GAP_KIND, validate_visible_response_gap
 
 ComposerTelemetrySurface = Literal["freeform"]
 ComposerRequestTerminalStatus = Literal["completed", "failed", "timed_out", "cancelled"]
 
-_SURFACES = frozenset({"freeform"})
-_REQUEST_STATUSES = frozenset({"completed", "failed", "timed_out", "cancelled"})
+_SURFACES = frozenset(literal_values(ComposerTelemetrySurface))
+_REQUEST_STATUSES = frozenset(literal_values(ComposerRequestTerminalStatus))
 _PROVIDER_CALL_STATUSES = frozenset(status.value for status in ComposerLLMCallStatus)
 _METER = metrics.get_meter(__name__)
 _PROVIDER_CALL_COUNTER = _METER.create_counter(

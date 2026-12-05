@@ -241,3 +241,22 @@ def test_park_alias_fixture_keeps_case_changes_nonvacuous_for_numeric_uuid_seeds
             selector = park_uuid_spelling(str(value), spelling)
             assert selector != str(value)
             assert UUID(selector) == value
+
+
+@pytest.mark.parametrize(
+    ("action", "park_id"),
+    [("park", None), ("reset_to_turn_start", None), ("reset_to_safe_checkpoint", None), ("restore_parked_graph", "saved")],
+)
+def test_recovery_intent_accepts_each_action(action, park_id: str | None) -> None:
+    intent = GraphRecoveryIntent(action=action, message="Recover draft", park_id=park_id, tool_call_id="call_1")
+    assert intent.action == action
+
+
+class _RecoveryString(str):
+    pass
+
+
+@pytest.mark.parametrize("action", ["unlisted", _RecoveryString("park")])
+def test_recovery_intent_refuses_unknown_or_non_exact_action(action) -> None:
+    with pytest.raises(ValueError, match="Graph recovery action is invalid"):
+        GraphRecoveryIntent(action=action, message="Recover draft", park_id=None, tool_call_id="call_1")

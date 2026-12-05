@@ -51,6 +51,7 @@ from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json as _primitive_canonical_json
 from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.prompt_guard import (
     PROMPT_GUARD_CONTENT_PARTS_KEY,
     PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY,
@@ -201,6 +202,7 @@ from elspeth.web.composer.state import (
 )
 from elspeth.web.composer.tool_error_payloads import INVALID_TOOL_ARGUMENTS_REDACTION_STATUS, wire_argument_repair_message
 from elspeth.web.composer.tools._common import (
+    _FULL_STATE_COMPONENT_ALIAS_SET,
     COMPONENTS_WITHHELD_KEY,
     RuntimePreflight,
     ToolContext,
@@ -255,7 +257,6 @@ _CATALOG_DETAIL_INFORMATION_BY_TOOL: Final[Mapping[str, str]] = {
 # The only manifest keys the authoring aids may close. Their palette tools
 # (list_models / get_expression_grammar) stay advertised either way.
 _AID_SUPPLIED_INFORMATION_KEYS: Final[frozenset[str]] = frozenset({"model.catalog", "expression.grammar"})
-_FULL_STATE_ALIASES: Final[frozenset[str]] = frozenset({"", "all", "full", "pipeline"})
 _ALL_INFORMATION_GAPS_CLOSED_NOTICE: Final[str] = "All declared information gaps are closed; emit the terminal proposal now."
 _ARGUMENT_REJECTION_HINT_AFTER: Final[int] = 3
 _MAX_CONSECUTIVE_ARGUMENT_REJECTIONS: Final[int] = 6
@@ -461,7 +462,9 @@ def _tool_information_keys(name: str, arguments: Mapping[str, Any]) -> tuple[str
             return ("pipeline.diff",)
         component = arguments["component"] if "component" in arguments else None
         normalized = component.strip().lower() if type(component) is str else ""
-        if normalized in _FULL_STATE_ALIASES or component is None or normalized == "set_pipeline_arguments":
+        if normalized == "set_pipeline_arguments":
+            return ("pipeline.full",)
+        if normalized in _FULL_STATE_COMPONENT_ALIAS_SET or component is None:
             return ("pipeline.full",)
         if normalized == "source":
             return ("pipeline.source",)
@@ -1318,6 +1321,7 @@ class PlannerCustodyConfig:
 
 PlannerSettlement = Literal["complete", "failed", "cancelled"]
 PipelineCustodyResult = Literal["not_required", "ready"]
+_PIPELINE_CUSTODY_RESULTS = frozenset(literal_values(PipelineCustodyResult))
 
 
 slog = structlog.get_logger()
@@ -1666,8 +1670,8 @@ class PipelinePlanResult:
             raise TypeError("candidate_state must be an exact CompositionState or None")
         if type(self.tool_call_id) is not str or not self.tool_call_id.strip():
             raise ValueError("tool_call_id must be a non-empty exact string")
-        custody_result = cast(Any, self.custody_result)
-        if type(custody_result) is not str or custody_result not in {"not_required", "ready"}:
+        custody_result: object = self.custody_result
+        if type(custody_result) is not str or custody_result not in _PIPELINE_CUSTODY_RESULTS:
             raise ValueError("custody_result must be 'not_required' or 'ready'")
         for name, value in (
             ("model_identifier", self.model_identifier),

@@ -429,7 +429,7 @@ class TestPreviewPipeline:
             Duplicate producer for connection 'shared_to_t1':
             aggregation 'shared_to_t1' and gate 'fork_shared' fork 'shared_to_t1'
 
-        Now the entry states the connection and its consumers and nothing else.
+        Now the hint identifies the connection and the error names its readers.
         """
         from elspeth.web.composer.tools._common import _graph_repair_suggestions
 
@@ -486,14 +486,15 @@ class TestPreviewPipeline:
         )
 
         validation = state.validate()
-        assert any(error.error_code == "duplicate_connection_consumer" for error in validation.errors)
+        [error] = [entry for entry in validation.errors if entry.error_code == "duplicate_connection_consumer"]
+        assert "node 't1' (t1), node 't2' (t2) and node 'feeder' (feeder)" in error.message
 
-        assert _graph_repair_suggestions(state, validation) == [
+        assert _graph_repair_suggestions(validation) == [
             {
                 "code": "duplicate_connection_consumer",
                 "connection": "shared",
-                "reason": "One connection can feed one processing node; every node listed reads this one. Change only the input bindings; a routing_only rewire keeps a transform's options.",
-                "affected_consumers": [{"id": "t1"}, {"id": "t2"}, {"id": "feeder"}],
+                "reason": "One connection feeds one processing node, and the validation error lists its readers. "
+                "A routing_only rewire preserves a transform's options.",
             }
         ]
 
@@ -557,13 +558,15 @@ class TestPreviewPipeline:
         payload = result.to_dict()["validation"]
 
         assert result.success is True
-        assert any("Duplicate consumer for connection 'classified_rows'" in err["message"] for err in payload["errors"])
+        [error] = [err for err in payload["errors"] if err.get("error_code") == "duplicate_connection_consumer"]
+        assert error["message"].startswith("Duplicate consumer for connection 'classified_rows': ")
+        assert "node 'fraud_filter' (fraud_filter) and node 'regular_filter' (regular_filter)" in error["message"]
         assert payload["graph_repair_suggestions"] == [
             {
                 "code": "duplicate_connection_consumer",
                 "connection": "classified_rows",
-                "reason": "One connection can feed one processing node; every node listed reads this one. Change only the input bindings; a routing_only rewire keeps a transform's options.",
-                "affected_consumers": [{"id": "fraud_filter"}, {"id": "regular_filter"}],
+                "reason": "One connection feeds one processing node, and the validation error lists its readers. "
+                "A routing_only rewire preserves a transform's options.",
             }
         ]
 
@@ -727,7 +730,10 @@ class TestPreviewPipeline:
         preview = execute_tool("preview_pipeline", {}, state, _mock_catalog())
         [repair] = preview.to_dict()["validation"]["graph_repair_suggestions"]
         assert repair["connection"] == duplicate_connection
-        assert repair["affected_consumers"] == [{"id": "duplicate_reader"}, {"id": "variant_union"}]
+        assert set(repair) == {"code", "connection", "reason"}
+        [error] = [entry for entry in preview.validation.errors if entry.error_code == repair["code"]]
+        assert error.component == f"connection:{duplicate_connection}"
+        assert f"node 'duplicate_reader' (duplicate_reader) and {barrier} 'variant_union' mapped branch (variant_union)" in error.message
         before = sorted((entry.error_code, entry.component) for entry in preview.validation.errors)
 
         repaired_state = _apply_model_built_fork(
@@ -826,16 +832,14 @@ class TestPreviewPipeline:
         assert "variant_union" not in duplicate_error["message"]
 
         repair = next(entry for entry in preview_validation["graph_repair_suggestions"] if entry["connection"] == "control")
-        assert [consumer["id"] for consumer in repair["affected_consumers"]] == [
-            "ordinary_a",
-            "ordinary_b",
-        ]
+        assert set(repair) == {"code", "connection", "reason"}
+        assert duplicate_error["component"] == f"connection:{repair['connection']}"
+        assert "node 'ordinary_a' (ordinary_a) and node 'ordinary_b' (ordinary_b)" in duplicate_error["message"]
 
-    def test_duplicate_consumer_facts_name_one_node_once_for_two_branch_bindings(self) -> None:
-        """Two aliases of one row_union sharing a connection: the node is one consumer in the facts.
+    def test_duplicate_consumer_error_names_both_branch_bindings(self) -> None:
+        """Two aliases of one row_union share a connection.
 
-        The error names each binding (it counts claims); the facts name the
-        node once. A model-built fork that gives each alias its own branch in
+        The error names each binding. A model-built fork that gives each alias its own branch in
         one ``upsert_node`` of the row_union clears the duplicate.
         """
         state = (
@@ -966,8 +970,9 @@ class TestPreviewPipeline:
         preview_validation = execute_tool("preview_pipeline", {}, state, _mock_catalog()).to_dict()["validation"]
         assert "duplicate_connection_consumer" in {entry["error_code"] for entry in preview_validation["errors"]}
         repair = next(entry for entry in preview_validation["graph_repair_suggestions"] if entry["connection"] == "union_out")
-        assert repair["affected_consumers"] == [{"id": "outer_union"}]
+        assert set(repair) == {"code", "connection", "reason"}
         duplicate_error = next(entry for entry in preview_validation["errors"] if entry["error_code"] == "duplicate_connection_consumer")
+        assert duplicate_error["component"] == f"connection:{repair['connection']}"
         assert duplicate_error["message"].count("row_union 'outer_union' mapped branch (outer_union)") == 2
 
         nodes = {

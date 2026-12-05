@@ -272,3 +272,38 @@ def test_admitted_serialization_never_traverses_original_data(tool_name: str) ->
         persisted = admitted.to_tool_result()
     assert persisted.to_dict() == admitted.to_dict()
     assert serialize_tool_result(persisted) == expected
+
+
+_AUDIT_INFO_WIRE_KEYS = ("enabled", "composer_modifiable", "summary", "audit_export_summary")
+
+
+def test_audit_info_producer_keeps_exact_ordered_fields() -> None:
+    data = _produce("get_audit_info").data
+    assert isinstance(data, MappingProxyType)
+    assert tuple(data) == _AUDIT_INFO_WIRE_KEYS
+    assert data["enabled"] is True
+    assert data["composer_modifiable"] is False
+
+
+def test_audit_info_selected_encoder_keeps_exact_ordered_fields() -> None:
+    contract = _declaration("get_audit_info").response_contract
+    assert contract is not None
+    wire = contract.admit(
+        {"enabled": True, "composer_modifiable": False, "summary": "audit fact", "audit_export_summary": "export fact"}
+    ).to_wire()
+    assert isinstance(wire, dict)
+    assert tuple(wire) == _AUDIT_INFO_WIRE_KEYS
+    assert wire["enabled"] is True
+    assert wire["composer_modifiable"] is False
+    assert wire["summary"] == "audit fact"
+    assert wire["audit_export_summary"] == "export fact"
+
+
+@pytest.mark.parametrize("field", _AUDIT_INFO_WIRE_KEYS)
+def test_audit_info_admission_refuses_each_missing_field(field: str) -> None:
+    contract = _declaration("get_audit_info").response_contract
+    assert contract is not None
+    raw = dict(_produce("get_audit_info").data)
+    del raw[field]
+    with pytest.raises(FrameworkBugError, match="Malformed audit information response"):
+        contract.admit(raw)

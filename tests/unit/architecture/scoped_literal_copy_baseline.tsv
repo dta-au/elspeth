@@ -1,0 +1,39 @@
+# Repository path<TAB>enclosing symbol<TAB>owner name<TAB>disposition
+# One row per hit. Repeated keys pin multiplicity. Remove a row when its copy is gone.
+src/elspeth/contracts/audit.py	OPERATION_TYPE_VALUES	OperationType	deferred: design §12 cross-subsystem
+src/elspeth/contracts/audit.py	Operation._ALLOWED_STATUSES	NodeStateStatus	deferred: audit operation admission has its own stored status contract, separate from node-state status
+src/elspeth/contracts/audit.py	Operation.__post_init__	ExportStatus	independent: operation completion-field policy is not owned by export status
+src/elspeth/contracts/audit_export.py	AuditExportContentDescriptor.__post_init__	AuditExportObjectKind	deferred: design §12 cross-subsystem
+src/elspeth/contracts/audit_export.py	AuditExportDerivationConfig.__post_init__	AuditExportFormat	deferred: design §12 cross-subsystem
+src/elspeth/contracts/audit_export.py	AuditExportDerivationConfig.__post_init__	AuditExportSigningMode	deferred: design §12 cross-subsystem
+src/elspeth/contracts/audit_export.py	_validate_effect_identity	AuditExportFormat	deferred: design §12 cross-subsystem
+src/elspeth/contracts/audit_export.py	_validate_effect_identity	AuditExportSigningMode	deferred: design §12 cross-subsystem
+src/elspeth/contracts/audit_export.py	_validate_final_manifest_core	AuditExportFormat	deferred: design §12 cross-subsystem
+src/elspeth/contracts/audit_export.py	_validate_final_manifest_core	AuditExportSigningMode	deferred: design §12 cross-subsystem
+src/elspeth/contracts/audit_export.py	_validate_final_manifest_identity	AuditExportSigningMode	deferred: design §12 cross-subsystem
+src/elspeth/contracts/audit_export.py	_validate_public_config	AuditExportFormat	deferred: design §12 cross-subsystem
+src/elspeth/contracts/audit_export.py	_validate_public_config	AuditExportSigningMode	deferred: design §12 cross-subsystem
+src/elspeth/contracts/audit_export.py	_validate_registry_key	AuditExportFormat	deferred: design §12 cross-subsystem
+src/elspeth/contracts/audit_export.py	_validate_registry_key	AuditExportSigningMode	deferred: design §12 cross-subsystem
+src/elspeth/contracts/binary_documents.py	BINARY_DOCUMENT_MIME_BY_FORMAT	BinaryDocumentFormat	deferred: F12 survey only; binary document MIME policy needs its own live-owner parity test
+src/elspeth/contracts/binary_documents.py	_SIGNATURES	BinaryDocumentFormat	deferred: F12 survey only; binary document signature policy needs its own live-owner parity test
+src/elspeth/contracts/plugin_roles.py	require_output_declaring_plugin	OutputFieldDeclarer	deferred: F12 survey only; output field declaration admission is outside the Composer derivation scope
+src/elspeth/contracts/prompt_guard.py	_PROMPT_GUARD_REASONS_BY_DISPOSITION	PromptGuardDisposition	total reason policy (pinned by tests/unit/web/composer/test_prompt_guard_admission.py::test_every_guard_disposition_requires_an_explicit_reason_policy)
+src/elspeth/web/composer/advisor_checkpoint.py	_BLOCK_CAUSE_BY_REASON	AdvisorTerminalBlockReason	total block-cause policy (pinned by tests/unit/web/composer/test_no_tool_policy_segments.py::test_each_end_block_reason_has_a_cause_and_an_unrendered_failure_class)
+src/elspeth/web/composer/advisor_checkpoint.py	_UNRENDERED_FAILURE_CLASS_BY_REASON	AdvisorTerminalBlockReason	total unrendered-verdict classification (pinned by tests/unit/web/composer/test_no_tool_policy_segments.py::test_each_end_block_reason_has_a_cause_and_an_unrendered_failure_class)
+src/elspeth/web/composer/advisor_policy.py	_ADVISOR_CATEGORY_HEADERS	AdvisorFindingCategory	total mapping (pinned by tests/unit/web/composer/test_no_tool_policy_segments.py::test_advisor_category_headers_cover_every_owned_category)
+src/elspeth/web/composer/no_tool_policy.py	_REVIEW_REPLY_SUFFIX_BY_REASON	AdvisorTerminalBlockReason	total withheld-reply wording policy (pinned by tests/unit/web/composer/test_no_tool_policy_segments.py::test_every_end_block_reason_has_an_explicit_withheld_reply_notice)
+src/elspeth/web/composer/provider_errors.py	request_size_rejection	ProviderSizeReason	deferred: design §12 cross-subsystem
+src/elspeth/web/composer/state.py	_NODE_TYPE_NAME_LABELS	NodeType	held: exact-key pin for node display labels belongs with the deferred state.py work
+src/elspeth/web/composer/state.py	_RUNTIME_SECTION_BY_NODE_TYPE	NodeType	held: exact-key pin for runtime section classification belongs with the deferred state.py work
+src/elspeth/web/composer/turn_effects.py	TurnEvidence.__init__	DeliveryScope	total delivery-generation initialization (pinned by tests/unit/web/composer/test_turn_effects.py::test_delivery_state_initializes_each_owned_scope[generations])
+src/elspeth/web/composer/turn_effects.py	TurnEvidence.__init__	DeliveryScope	total current-page initialization (pinned by tests/unit/web/composer/test_turn_effects.py::test_delivery_state_initializes_each_owned_scope[pages])
+src/elspeth/web/composer/turn_effects.py	TurnEvidence.__init__	DeliveryScope	total current-call initialization (pinned by tests/unit/web/composer/test_turn_effects.py::test_delivery_state_initializes_each_owned_scope[calls])
+src/elspeth/web/sessions/inline_blob_preflight.py	_REFUSAL_LIMIT_BYTES	InlineBlobNotAdmittedReason	deferred: total refusal-to-byte-cap policy; exact-key coverage is outside the approved S2 scope
+src/elspeth/web/sessions/protocol.py	AuditAccessLogRecord.__post_init__	AuditAccessWriterPrincipal	held: writer-principal admission is in protocol.py, excluded from the file-disjoint F12 work
+src/elspeth/web/sessions/protocol.py	LEGAL_RUN_TRANSITIONS	SessionRunStatus	total mapping (pinned by tests/unit/web/sessions/test_protocol.py::TestRunRecord::test_run_status_literal_and_transition_table_share_one_source_of_truth)
+src/elspeth/web/sessions/protocol.py	LEGAL_RUN_TRANSITIONS	TerminalSessionRunStatus	held: explicit running targets in protocol.py; test_protocol.py::TestRunRecord::test_running_can_transition_to_new_terminal_states checks required destinations, not exact parity
+src/elspeth/web/sessions/protocol.py	RunRecord.__post_init__	OperatorCompletionSessionRunStatus	held: Landscape ID requirement is in protocol.py, excluded from the file-disjoint F12 work
+src/elspeth/web/sessions/routes/operation_receipts.py	_SAFE_FAILURES	OperationReceiptFailureCode	held: F12 route exclusion; total public HTTP status and detail policy
+src/elspeth/web/sessions/routes/workflow/library.py	_curate	LibraryAction	held: F12 route exclusion; total audit writer dispatch
+src/elspeth/web/sessions/routes/workflow/library.py	_curate	LibraryAction	held: F12 route exclusion; total library mutation dispatch

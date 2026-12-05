@@ -123,7 +123,10 @@ def _reader(node_id: str) -> NodeSpec:
 
 def test_full_result_orders_the_bounded_display_and_full_delta_independently() -> None:
     state = replace(_empty_state(), nodes=(_reader("reader_b"), _reader("reader_a")), version=4)
-    new_error = ValidationEntry("connection:shared", "duplicate reader", "high", error_code="duplicate_connection_consumer")
+    message = (
+        "Duplicate consumer for connection 'shared': node 'reader_b' (reader_b) and node 'reader_a' (reader_a). Use a gate for fan-out."
+    )
+    new_error = ValidationEntry("connection:shared", message, "high", error_code="duplicate_connection_consumer")
     old_error = ValidationEntry("node:old", "old error", "high")
     new_warning = ValidationEntry("node:new", "new warning", "medium")
     old_warning = ValidationEntry("node:old", "old warning", "low")
@@ -173,7 +176,7 @@ def test_full_result_orders_the_bounded_display_and_full_delta_independently() -
     )
     error_payload = {
         "component": "connection:shared",
-        "message": "duplicate reader",
+        "message": message,
         "severity": "high",
         "error_code": "duplicate_connection_consumer",
     }
@@ -200,9 +203,8 @@ def test_full_result_orders_the_bounded_display_and_full_delta_independently() -
                 {
                     "code": "duplicate_connection_consumer",
                     "connection": "shared",
-                    "reason": "One connection can feed one processing node; every node listed reads this one. "
-                    "Change only the input bindings; a routing_only rewire keeps a transform's options.",
-                    "affected_consumers": [{"id": "reader_b"}, {"id": "reader_a"}],
+                    "reason": "One connection feeds one processing node, and the validation error lists its readers. "
+                    "A routing_only rewire preserves a transform's options.",
                 }
             ],
         },
@@ -246,6 +248,7 @@ def test_full_result_orders_the_bounded_display_and_full_delta_independently() -
         "applied_component": {"nodes": []},
     }
     raw = result.to_dict()
+    assert tuple(raw) == env.tool_result_keys(data=True)
     assert raw["data"]["rows"][0] is model
     assert raw["runtime_preflight"]["checks"][0]["affected_nodes"] == ("reader_b",)
     assert serialize_tool_result(result) == json.dumps(expected)

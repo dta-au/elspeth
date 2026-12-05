@@ -31,7 +31,6 @@ from elspeth.web.composer.tools import _options_with_default_llm_reviews
 # importing YAML must not manufacture a policy the author did not choose.
 from elspeth.web.composer.tools._common import (
     FailureRouteChoiceError,
-    OmittedFailureRoute,
     ResolvedFailureRoute,
     SuppliedFailureRoute,
     resolve_failure_route_choice,
@@ -451,7 +450,7 @@ def _require_ordinary_failure_choice(
     if type(value) is not str:
         raise RuntimeYamlImportError(message)
     try:
-        return resolve_failure_route_choice(SuppliedFailureRoute(value) if field in entry else OmittedFailureRoute(), field=field).value
+        return resolve_failure_route_choice(SuppliedFailureRoute(value), field=field).value
     except FailureRouteChoiceError as exc:
         raise RuntimeYamlImportError(message) from exc
 

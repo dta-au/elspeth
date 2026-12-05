@@ -91,7 +91,6 @@ from elspeth.web.composer.state import (
     ValidationSummary,
     _coalesce_branch_connections,
     _coalesce_branch_names,
-    _connection_consumer_claims,
     _restore_text,
     _serialize_composition_metadata,
     _serialize_composition_node,
@@ -687,12 +686,8 @@ class _FullPipelineStatePayload(TypedDict):
     inspection: _FullPipelineStateInspectionPayload
 
 
-class _AffectedConsumer(TypedDict):
-    id: str
-
-
 class _GraphRepairSuggestion(TypedDict):
-    """The facts of one duplicate consumer: the shared connection and every node reading it.
+    """A constant-size hint per connection. The validation error names its readers.
 
     Facts only (Composer invariant 1): no server-proposed names, no gate, no
     tool calls, no node payloads. The model builds the repair from the skill.
@@ -701,7 +696,6 @@ class _GraphRepairSuggestion(TypedDict):
     code: str
     connection: str
     reason: str
-    affected_consumers: list[_AffectedConsumer]
 
 
 class ToolValidationPayload(TypedDict):
@@ -826,48 +820,35 @@ def _reserved_connection_names(state: CompositionState) -> set[str]:
 
 
 _DUPLICATE_CONSUMER_REASON: Final = (
-    "One connection can feed one processing node; every node listed reads this one. "
-    "Change only the input bindings; a routing_only rewire keeps a transform's options."
+    "One connection feeds one processing node, and the validation error lists its readers. "
+    "A routing_only rewire preserves a transform's options."
 )
 
 
 def _duplicate_consumer_repair_suggestions(
-    state: CompositionState,
     validation: ValidationSummary,
 ) -> list[_GraphRepairSuggestion]:
-    """State the facts of each duplicate-consumer error: the connection and every node that reads it.
-
-    The consumers come from the same claim list the validator names in the
-    error (``_connection_consumer_claims``), in the same order, each node id
-    once even when one barrier binds the connection through two branches.
-    """
-    duplicate_error_components = {error.component for error in validation.errors if error.error_code == "duplicate_connection_consumer"}
-    if not duplicate_error_components:
-        return []
-
-    claims = _connection_consumer_claims(state.nodes)
-    suggestions: list[_GraphRepairSuggestion] = []
-    for connection_name in sorted({claimed for claimed, _node_id, _description in claims}):
-        if f"connection:{connection_name}" not in duplicate_error_components:
-            continue
-        consumer_ids = dict.fromkeys(node_id for claimed, node_id, _description in claims if claimed == connection_name)
-        suggestions.append(
-            {
-                "code": "duplicate_connection_consumer",
-                "connection": connection_name,
-                "reason": _DUPLICATE_CONSUMER_REASON,
-                "affected_consumers": [{"id": node_id} for node_id in consumer_ids],
-            }
-        )
-    return suggestions
+    """Point to each shown duplicate-consumer error without walking the graph."""
+    prefix = "connection:"
+    components = {error.component for error in validation.errors if error.error_code == "duplicate_connection_consumer"}
+    for component in components:
+        if not component.startswith(prefix):
+            raise AssertionError(f"duplicate_connection_consumer error has component {component!r}; the validator names a connection")
+    return [
+        {
+            "code": "duplicate_connection_consumer",
+            "connection": component.removeprefix(prefix),
+            "reason": _DUPLICATE_CONSUMER_REASON,
+        }
+        for component in sorted(components)
+    ]
 
 
 def _graph_repair_suggestions(
-    state: CompositionState,
     validation: ValidationSummary,
 ) -> list[_GraphRepairSuggestion]:
     """Return structured graph repair suggestions for validation failures."""
-    return _duplicate_consumer_repair_suggestions(state, validation)
+    return _duplicate_consumer_repair_suggestions(validation)
 
 
 ToolResultData = Mapping[str, object] | Sequence[object] | BaseModel
@@ -1090,10 +1071,7 @@ class ToolResult:
                 "semantic_contracts": _semantic_contracts_payload(
                     shown.semantic_contracts,
                 ),
-                "graph_repair_suggestions": _graph_repair_suggestions(
-                    self.updated_state,
-                    shown,
-                ),
+                "graph_repair_suggestions": _graph_repair_suggestions(shown),
             },
             "affected_nodes": list(self.affected_nodes),
             "version": self.updated_state.version,
