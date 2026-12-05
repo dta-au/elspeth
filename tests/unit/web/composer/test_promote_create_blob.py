@@ -45,7 +45,6 @@ from elspeth.web.composer.redaction import (
 )
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
-from elspeth.web.composer.tools import _execute_create_blob
 from elspeth.web.composer.tools._common import ToolContext as _ToolContext
 from elspeth.web.composer.tools.blobs import _blob_creation_provenance
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
@@ -54,6 +53,7 @@ from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import blobs_table, chat_messages_table, sessions_table
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
 
 
@@ -159,7 +159,8 @@ class TestPromoteCreateBlobArgErrorRouting:
         """A bare ``{}`` is missing all three required fields."""
         engine, session_id = _session_engine_with_session()
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_create_blob(
+            call_declared_tool(
+                "create_blob",
                 {},
                 _empty_state(),
                 ToolContext(
@@ -178,7 +179,8 @@ class TestPromoteCreateBlobArgErrorRouting:
         """Pydantic rejects ``content: int`` before the handler reads it."""
         engine, session_id = _session_engine_with_session()
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_create_blob(
+            call_declared_tool(
+                "create_blob",
                 {
                     "filename": "seed.txt",
                     "mime_type": "text/plain",
@@ -198,7 +200,8 @@ class TestPromoteCreateBlobArgErrorRouting:
         """extra='forbid' on the model rejects stray fields at Tier-3."""
         engine, session_id = _session_engine_with_session()
         with pytest.raises(ToolArgumentError) as exc_info:
-            _execute_create_blob(
+            call_declared_tool(
+                "create_blob",
                 {
                     "filename": "seed.txt",
                     "mime_type": "text/plain",
@@ -220,7 +223,8 @@ class TestPromoteCreateBlobArgErrorRouting:
         user_message_content = "Please use this exact content:\nhello world"
         engine, session_id, user_message_id = _session_engine_with_user_message(user_message_content)
         with fenced_operation_context(engine, session_id) as operation:
-            result = _execute_create_blob(
+            result = call_declared_tool(
+                "create_blob",
                 {
                     "filename": "seed.txt",
                     "mime_type": "text/plain",
@@ -251,7 +255,8 @@ class TestCreateBlobComposerSourceProvenance:
         engine, session_id = _session_engine_with_session()
 
         with pytest.raises(AuditIntegrityError, match="missing: user_message_id"):
-            _execute_create_blob(
+            call_declared_tool(
+                "create_blob",
                 {
                     "filename": "generated.csv",
                     "mime_type": "text/csv",
@@ -281,7 +286,8 @@ class TestCreateBlobComposerSourceProvenance:
         user_message_content = "Use this exact CSV:\npriority,score\nhigh,99\n"
 
         with pytest.raises(AuditIntegrityError, match="missing: user_message_id"):
-            _execute_create_blob(
+            call_declared_tool(
+                "create_blob",
                 {
                     "filename": "verbatim.csv",
                     "mime_type": "text/csv",
@@ -318,7 +324,8 @@ class TestCreateBlobComposerSourceProvenance:
         engine, session_id, user_message_id = _session_engine_with_user_message("Please create a CSV of the high-priority records.")
 
         with fenced_operation_context(engine, session_id) as operation:
-            result = _execute_create_blob(
+            result = call_declared_tool(
+                "create_blob",
                 {
                     "filename": "generated.csv",
                     "mime_type": "text/csv",
@@ -383,7 +390,8 @@ class TestCreateBlobComposerSourceProvenance:
         context_kwargs[blank_field] = blank_value
 
         with pytest.raises(AuditIntegrityError, match=f"missing: {blank_field}"):
-            _execute_create_blob(
+            call_declared_tool(
+                "create_blob",
                 {
                     "filename": "generated.csv",
                     "mime_type": "text/csv",
@@ -411,7 +419,8 @@ class TestCreateBlobComposerSourceProvenance:
         engine, session_id, user_message_id = _session_engine_with_user_message(user_message_content)
 
         with fenced_operation_context(engine, session_id) as operation:
-            result = _execute_create_blob(
+            result = call_declared_tool(
+                "create_blob",
                 {
                     "filename": "verbatim.csv",
                     "mime_type": "text/csv",

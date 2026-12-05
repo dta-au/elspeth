@@ -33,7 +33,6 @@ from elspeth.web.composer.redaction import (
 )
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
-from elspeth.web.composer.tools import _execute_create_blob, _execute_update_blob
 from elspeth.web.composer.tools._common import ToolContext as _ToolContext
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
@@ -41,6 +40,7 @@ from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import blob_replacement_cleanups_table, blobs_table, chat_messages_table, sessions_table
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
 
 
@@ -147,7 +147,8 @@ class TestPromoteUpdateBlobArgErrorRouting:
         """A bare ``{}`` is missing both required fields."""
         engine, session_id = _session_engine_with_session()
         with fenced_operation_context(engine, session_id) as operation, pytest.raises(ToolArgumentError) as exc_info:
-            _execute_update_blob(
+            call_declared_tool(
+                "update_blob",
                 {},
                 _empty_state(),
                 ToolContext(
@@ -171,7 +172,8 @@ class TestPromoteUpdateBlobArgErrorRouting:
         """
         engine, session_id = _session_engine_with_session()
         with fenced_operation_context(engine, session_id) as operation, pytest.raises(ToolArgumentError) as exc_info:
-            _execute_update_blob(
+            call_declared_tool(
+                "update_blob",
                 {"blob_id": "anything", "content": 42},
                 _empty_state(),
                 ToolContext(
@@ -188,7 +190,8 @@ class TestPromoteUpdateBlobArgErrorRouting:
     def test_missing_blob_id_raises_tool_argument_error(self, tmp_path: Path) -> None:
         engine, session_id = _session_engine_with_session()
         with fenced_operation_context(engine, session_id) as operation, pytest.raises(ToolArgumentError) as exc_info:
-            _execute_update_blob(
+            call_declared_tool(
+                "update_blob",
                 {"content": "new content"},
                 _empty_state(),
                 ToolContext(
@@ -206,7 +209,8 @@ class TestPromoteUpdateBlobArgErrorRouting:
         """extra='forbid' rejects fields belonging to neighbouring tools."""
         engine, session_id = _session_engine_with_session()
         with fenced_operation_context(engine, session_id) as operation, pytest.raises(ToolArgumentError) as exc_info:
-            _execute_update_blob(
+            call_declared_tool(
+                "update_blob",
                 {
                     "blob_id": "anything",
                     "content": "hello",
@@ -235,7 +239,8 @@ class TestPromoteUpdateBlobArgErrorRouting:
         user_message_content = "Use this exact content:\nold"
         user_message_id = _insert_user_message(engine, session_id, user_message_content)
         with fenced_operation_context(engine, session_id) as operation:
-            create_result = _execute_create_blob(
+            create_result = call_declared_tool(
+                "create_blob",
                 {"filename": "seed.txt", "mime_type": "text/plain", "content": "old"},
                 _empty_state(),
                 ToolContext(
@@ -278,7 +283,7 @@ class TestPromoteUpdateBlobArgErrorRouting:
                 with monkeypatch.context() as fault:
                     fault.setattr(BlobReplacementCoordinator, "_remove", fail_backup_removal)
                     with pytest.raises(PermissionError, match="backup retirement unavailable"):
-                        _execute_update_blob({"blob_id": blob_id, "content": "new contents"}, _empty_state(), context)
+                        call_declared_tool("update_blob", {"blob_id": blob_id, "content": "new contents"}, _empty_state(), context)
                 with engine.connect() as conn:
                     cleanup = conn.execute(select(blob_replacement_cleanups_table)).one()
                     committed = conn.execute(select(blobs_table).where(blobs_table.c.id == blob_id)).one()
@@ -293,7 +298,7 @@ class TestPromoteUpdateBlobArgErrorRouting:
                 )
                 assert not backup.exists()
             else:
-                update_result = _execute_update_blob({"blob_id": blob_id, "content": "new contents"}, _empty_state(), context)
+                update_result = call_declared_tool("update_blob", {"blob_id": blob_id, "content": "new contents"}, _empty_state(), context)
                 assert update_result.success is True
                 assert update_result.data is not None
                 assert update_result.data["size_bytes"] == len(b"new contents")

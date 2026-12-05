@@ -47,7 +47,6 @@ from elspeth.web.composer.state import (
     SourceSpec,
 )
 from elspeth.web.composer.tools import _common as common_tools
-from elspeth.web.composer.tools import _execute_create_blob, _execute_set_source_from_blob
 from elspeth.web.composer.tools import execute_tool as _strict_execute_tool
 from elspeth.web.composer.tools import outputs as outputs_tools
 from elspeth.web.composer.tools import sessions as sessions_tools
@@ -55,7 +54,6 @@ from elspeth.web.composer.tools import sources as sources_tools
 from elspeth.web.composer.tools import transforms as transforms_tools
 from elspeth.web.composer.tools._common import ToolContext, build_plugin_schemas_for_failure
 from elspeth.web.composer.tools.generation import explain_validation_code
-from elspeth.web.composer.tools.sources import _execute_set_source_from_blobs
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import (
@@ -65,6 +63,7 @@ from elspeth.web.plugin_policy.models import (
     PluginUnavailableReason,
 )
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
 
 from .test_promote_set_source_from_blob import _session_engine_with_user_message
@@ -1282,7 +1281,8 @@ class TestFailureSchemaAugmentationBlobBinders:
         context, view, _harness = _blob_bound_context(tmp_path)
         engine, _blob_service, session_id = _harness
         with fenced_operation_context(engine, session_id) as operation:
-            created = _execute_create_blob(
+            created = call_declared_tool(
+                "create_blob",
                 {"filename": "seed.txt", "mime_type": "text/plain", "content": "hello"},
                 _empty_state(),
                 replace(
@@ -1292,7 +1292,8 @@ class TestFailureSchemaAugmentationBlobBinders:
         assert created.success is True, created.to_dict()
 
         with fenced_operation_context(engine, session_id) as operation:
-            result = _execute_set_source_from_blob(
+            result = call_declared_tool(
+                "set_source_from_blob",
                 {
                     "blob_id": created.data["blob_id"],
                     "on_success": "out",
@@ -1318,7 +1319,8 @@ class TestFailureSchemaAugmentationBlobBinders:
         context, view, harness = _blob_bound_context(tmp_path)
         blob_id = _create_ready_blob(harness, content=_PNG, filename="page.png", mime_type="image/png")
 
-        result = _execute_set_source_from_blobs(
+        result = call_declared_tool(
+            "set_source_from_blobs",
             {
                 "blob_ids": [blob_id],
                 "on_success": "docs",

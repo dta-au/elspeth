@@ -105,6 +105,7 @@ from elspeth.web.composer.tools._common import (
     _validate_mutation_arguments,
     review_reconciliation_failure_message,
 )
+from elspeth.web.composer.tools.binding import ReceivedToolArguments, bind_arguments
 from elspeth.web.composer.tools.declarations import (
     ToolDeclaration,
     ToolKind,
@@ -657,12 +658,26 @@ def _blob_inline_descriptors(records: Sequence[BlobToolRecord]) -> list[BlobInli
     return descriptors
 
 
+def _blob_session_precondition(state: CompositionState, context: ToolContext) -> ToolResult | None:
+    if context.session_engine is None or context.session_id is None:
+        return _failure_result(state, "Blob tools require session context.")
+    return None
+
+
+def _blob_storage_precondition(state: CompositionState, context: ToolContext) -> ToolResult | None:
+    session_refusal = _blob_session_precondition(state, context)
+    if session_refusal is not None:
+        return session_refusal
+    if context.data_dir is None:
+        return _failure_result(state, "Blob tools require data_dir for storage.")
+    return None
+
+
 def _handle_list_blobs(
-    arguments: dict[str, Any],
+    _validated: EmptyToolArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    _validate_mutation_arguments(EmptyToolArgumentsModel, arguments, "list_blobs arguments")
     session_engine = context.session_engine
     session_id = context.session_id
     if session_engine is None or session_id is None:
@@ -677,7 +692,7 @@ def _handle_list_blobs(
 
 _LIST_BLOBS_DECLARATION = ToolDeclaration(
     name="list_blobs",
-    handler=_handle_list_blobs,
+    binding=bind_arguments(EmptyToolArgumentsModel, _handle_list_blobs, label="list_blobs arguments"),
     kind=ToolKind.BLOB_DISCOVERY,
     response_contract=_BLOB_INVENTORY_RESPONSE,
     description=(
@@ -691,7 +706,7 @@ _LIST_BLOBS_DECLARATION = ToolDeclaration(
 
 
 def _handle_list_composer_blobs(
-    arguments: dict[str, Any],
+    _validated: EmptyToolArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
@@ -701,7 +716,6 @@ def _handle_list_composer_blobs(
     marker. Bytes, previews, storage paths, and free-text descriptions stay
     out of the response surface.
     """
-    _validate_mutation_arguments(EmptyToolArgumentsModel, arguments, "list_composer_blobs arguments")
     session_engine = context.session_engine
     session_id = context.session_id
     if session_engine is None or session_id is None:
@@ -720,7 +734,7 @@ def _handle_list_composer_blobs(
 
 _LIST_COMPOSER_BLOBS_DECLARATION = ToolDeclaration(
     name="list_composer_blobs",
-    handler=_handle_list_composer_blobs,
+    binding=bind_arguments(EmptyToolArgumentsModel, _handle_list_composer_blobs, label="list_composer_blobs arguments"),
     kind=ToolKind.BLOB_DISCOVERY,
     response_contract=_COMPOSER_BLOBS_RESPONSE,
     description=(
@@ -735,11 +749,10 @@ _LIST_COMPOSER_BLOBS_DECLARATION = ToolDeclaration(
 
 
 def _handle_get_blob_metadata(
-    arguments: dict[str, Any],
+    validated: BlobIdArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    validated = _validate_mutation_arguments(BlobIdArgumentsModel, arguments, "get_blob_metadata arguments")
     session_engine = context.session_engine
     session_id = context.session_id
     if session_engine is None or session_id is None:
@@ -766,7 +779,7 @@ def _handle_get_blob_metadata(
 
 _GET_BLOB_METADATA_DECLARATION = ToolDeclaration(
     name="get_blob_metadata",
-    handler=_handle_get_blob_metadata,
+    binding=bind_arguments(BlobIdArgumentsModel, _handle_get_blob_metadata, label="get_blob_metadata arguments"),
     kind=ToolKind.BLOB_DISCOVERY,
     response_contract=_BLOB_METADATA_RESPONSE,
     description="Get metadata for a specific blob (file) by ID: `id`, `filename`, `mime_type`, `size_bytes`, `content_hash`, and `status`.",
@@ -1500,12 +1513,11 @@ def _structured_prompt_template_refusal(
 
 
 def _execute_wire_blob_inline_ref(
-    arguments: dict[str, Any],
+    validated: WireBlobInlineRefArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
     """Author a widened blob_ref inline-content marker into composition state."""
-    validated = _validate_mutation_arguments(WireBlobInlineRefArgumentsModel, arguments, "wire_blob_inline_ref arguments")
     session_engine = context.session_engine
     session_id = context.session_id
     if session_engine is None or session_id is None:
@@ -1706,7 +1718,7 @@ def _execute_wire_blob_inline_ref(
 
 _WIRE_BLOB_INLINE_REF_DECLARATION = ToolDeclaration(
     name="wire_blob_inline_ref",
-    handler=_execute_wire_blob_inline_ref,
+    binding=bind_arguments(WireBlobInlineRefArgumentsModel, _execute_wire_blob_inline_ref, label="wire_blob_inline_ref arguments"),
     kind=ToolKind.BLOB_MUTATION,
     description=(
         "Author a widened blob_ref inline_content marker at a canonical field_path. "
@@ -2173,8 +2185,31 @@ def _blob_create_payload(prepared: _PreparedBlobCreate) -> BlobCreatePayload:
     }
 
 
+def _translate_create_blob_error(received: ReceivedToolArguments, exc: PydanticValidationError) -> ToolArgumentError:
+    # An unsupported string has the historical field-specific diagnostic.
+    # Non-string MIME values still use the general model-shape diagnostic.
+    arguments = received.value
+    raw_mime_type = arguments["mime_type"] if "mime_type" in arguments else None
+    if type(raw_mime_type) is str and any(
+        tuple(error["loc"]) == ("mime_type",) and error["type"] == "literal_error" for error in exc.errors(include_input=False)
+    ):
+        allowed = ", ".join(sorted(_ALLOWED_BLOB_MIME_TYPES))
+        return ToolArgumentError(
+            argument="mime_type",
+            expected=f"one of: {allowed}",
+            actual_type="str",
+            category=ToolArgumentErrorCategory.MODEL_VALIDATION,
+        )
+    return ToolArgumentError(
+        argument="create_blob arguments",
+        expected="object conforming to CreateBlobArgumentsModel",
+        actual_type=type(exc).__name__,
+        category=ToolArgumentErrorCategory.MODEL_VALIDATION,
+    )
+
+
 def _execute_create_blob(
-    arguments: dict[str, Any],
+    validated: CreateBlobArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
@@ -2184,54 +2219,12 @@ def _execute_create_blob(
     sanitize_filename() for path traversal defence, content_hash() for
     SHA-256, per-session subdirectory, and atomic quota enforcement.
 
-    Tier-3 boundary: ``arguments`` is an LLM-supplied dict.  Validated
-    via :class:`CreateBlobArgumentsModel` (the single source of truth for
-    the argument schema — supersedes the deleted
-    ``_TOOL_REQUIRED_PATHS["create_blob"]`` entry in ``service.py``,
-    rev-3 N7 / rev-4 M1).  On :class:`pydantic.ValidationError` we
-    re-raise as :class:`ToolArgumentError` so the compose loop's
-    ARG_ERROR routing at ``service.py:2480`` receives the right
-    exception class.
-
-    The validated fields are then passed to ``_prepare_blob_create``
-    which still performs the MIME-type allowlist check and
-    :func:`sanitize_filename` traversal-defence — those are semantic
-    Tier-3 checks (value-based) that Pydantic's type validation cannot
-    express.
+    The binding admits the argument model before preparation checks
+    the filename, MIME type and content for the storage operation.
     """
     session_engine = context.session_engine
     session_id = context.session_id
-    if session_engine is None or session_id is None:
-        return _failure_result(state, "Blob tools require session context.")
-    if context.data_dir is None:
-        return _failure_result(state, "Blob tools require data_dir for storage.")
-
-    try:
-        validated = CreateBlobArgumentsModel.model_validate(arguments)
-    except PydanticValidationError as exc:
-        # The shared AllowedMimeType contract is intentionally expressed in
-        # the redaction model as well as the wire schema. Preserve the
-        # historical semantic-error channel for an unsupported string: callers
-        # receive the safe field-specific allowlist diagnostic rather than a
-        # generic model-shape failure. Non-string values remain structural
-        # model errors.
-        raw_mime_type = arguments["mime_type"] if "mime_type" in arguments else None
-        if type(raw_mime_type) is str and any(
-            tuple(error["loc"]) == ("mime_type",) and error["type"] == "literal_error" for error in exc.errors(include_input=False)
-        ):
-            allowed = ", ".join(sorted(_ALLOWED_BLOB_MIME_TYPES))
-            raise ToolArgumentError(
-                argument="mime_type",
-                expected=f"one of: {allowed}",
-                actual_type="str",
-                category=ToolArgumentErrorCategory.MODEL_VALIDATION,
-            ) from exc
-        raise ToolArgumentError(
-            argument="create_blob arguments",
-            expected="object conforming to CreateBlobArgumentsModel",
-            actual_type=type(exc).__name__,
-            category=ToolArgumentErrorCategory.MODEL_VALIDATION,
-        ) from exc
+    assert session_engine is not None and session_id is not None and context.data_dir is not None
 
     # _prepare_blob_create still raises ToolArgumentError on semantic
     # Tier-3 violations (disallowed MIME type, un-sanitizable filename).
@@ -2271,7 +2264,13 @@ def _execute_create_blob(
 
 _CREATE_BLOB_DECLARATION = ToolDeclaration(
     name="create_blob",
-    handler=_execute_create_blob,
+    binding=bind_arguments(
+        CreateBlobArgumentsModel,
+        _execute_create_blob,
+        label="create_blob arguments",
+        precondition=_blob_storage_precondition,
+        translate=_translate_create_blob_error,
+    ),
     kind=ToolKind.BLOB_MUTATION,
     description=(
         "Create a new file (blob) from inline content. "
@@ -2453,7 +2452,7 @@ def admit_blob_mutation(tool_name: str, arguments: object, state: CompositionSta
 
 
 def _execute_update_blob(
-    arguments: dict[str, Any],
+    validated: UpdateBlobArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
@@ -2461,11 +2460,7 @@ def _execute_update_blob(
     from elspeth.web.blobs.replacement import BlobReplacementCoordinator
     from elspeth.web.coordination.repository import SessionDerivedCustodyError
 
-    if context.session_engine is None or context.session_id is None:
-        return _failure_result(state, "Blob tools require session context.")
-    if context.data_dir is None:
-        return _failure_result(state, "Blob tools require data_dir for storage.")
-    validated = _validated_blob_update(arguments)
+    assert context.session_engine is not None and context.session_id is not None and context.data_dir is not None
     blob_id = canonical_resource_uuid(validated.blob_id)
     if blob_id is None:
         return _failure_result(state, _BLOB_ID_UUID_ERROR)
@@ -2517,7 +2512,12 @@ def _execute_update_blob(
 
 _UPDATE_BLOB_DECLARATION = ToolDeclaration(
     name="update_blob",
-    handler=_execute_update_blob,
+    binding=bind_arguments(
+        UpdateBlobArgumentsModel,
+        _execute_update_blob,
+        label="update_blob arguments",
+        precondition=_blob_storage_precondition,
+    ),
     kind=ToolKind.BLOB_MUTATION,
     description=(
         "Update the content of an existing blob (file). Overwrites the file content while preserving metadata. "
@@ -2543,12 +2543,11 @@ _UPDATE_BLOB_DECLARATION = ToolDeclaration(
 
 
 def _execute_delete_blob(
-    arguments: dict[str, Any],
+    validated: BlobIdArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
     """Delete through the same custody ledger as the authenticated API."""
-    validated = _validate_mutation_arguments(BlobIdArgumentsModel, arguments, "delete_blob arguments")
     from elspeth.web.coordination.repository import SessionDerivedCustodyError
 
     if context.session_engine is None or context.session_id is None:
@@ -2594,7 +2593,7 @@ def _execute_delete_blob(
 
 _DELETE_BLOB_DECLARATION = ToolDeclaration(
     name="delete_blob",
-    handler=_execute_delete_blob,
+    binding=bind_arguments(BlobIdArgumentsModel, _execute_delete_blob, label="delete_blob arguments"),
     kind=ToolKind.BLOB_MUTATION,
     description="Delete a blob (file) and its storage. Returns the deleted `blob_id` and `deleted`: true.",
     json_schema={
@@ -2704,7 +2703,7 @@ _BLOB_CONTENT_PAGE_MAX_UTF8_BYTES = 4_096
 
 
 def _execute_get_blob_content(
-    arguments: dict[str, Any],
+    validated: GetBlobContentArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
@@ -2741,10 +2740,7 @@ def _execute_get_blob_content(
     """
     session_engine = context.session_engine
     session_id = context.session_id
-    if session_engine is None or session_id is None:
-        return _failure_result(state, "Blob tools require session context.")
-
-    validated = _validate_mutation_arguments(GetBlobContentArgumentsModel, arguments, "get_blob_content arguments")
+    assert session_engine is not None and session_id is not None
     blob_id = canonical_resource_uuid(validated.blob_id)
     if blob_id is None:
         return _failure_result(state, _BLOB_ID_UUID_ERROR)
@@ -2879,7 +2875,12 @@ def _execute_get_blob_content(
 
 _GET_BLOB_CONTENT_DECLARATION = ToolDeclaration(
     name="get_blob_content",
-    handler=_execute_get_blob_content,
+    binding=bind_arguments(
+        GetBlobContentArgumentsModel,
+        _execute_get_blob_content,
+        label="get_blob_content arguments",
+        precondition=_blob_session_precondition,
+    ),
     kind=ToolKind.BLOB_DISCOVERY,
     response_contract=_BLOB_CONTENT_RESPONSE,
     description=(
@@ -2915,13 +2916,11 @@ _GET_BLOB_CONTENT_DECLARATION = ToolDeclaration(
 )
 
 
-def _execute_read_attachment(arguments: dict[str, Any], state: CompositionState, context: ToolContext) -> ToolResult:
+def _execute_read_attachment(validated: ReadAttachmentArgumentsModel, state: CompositionState, context: ToolContext) -> ToolResult:
     """Read one complete attachment under the existing custody and integrity guards."""
     session_engine = context.session_engine
     session_id = context.session_id
-    if session_engine is None or session_id is None:
-        return _failure_result(state, "Blob tools require session context.")
-    validated = _validate_mutation_arguments(ReadAttachmentArgumentsModel, arguments, "read_attachment arguments")
+    assert session_engine is not None and session_id is not None
     blob_id = canonical_resource_uuid(validated.blob_id)
     if blob_id is None:
         return _failure_result(state, _BLOB_ID_UUID_ERROR)
@@ -2988,7 +2987,12 @@ def _execute_read_attachment(arguments: dict[str, Any], state: CompositionState,
 
 _READ_ATTACHMENT_DECLARATION = ToolDeclaration(
     name="read_attachment",
-    handler=_execute_read_attachment,
+    binding=bind_arguments(
+        ReadAttachmentArgumentsModel,
+        _execute_read_attachment,
+        label="read_attachment arguments",
+        precondition=_blob_session_precondition,
+    ),
     kind=ToolKind.BLOB_DISCOVERY,
     response_contract=READ_ATTACHMENT_RESPONSE_CONTRACT,
     description=(

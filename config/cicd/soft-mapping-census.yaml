@@ -889,7 +889,7 @@ files:
     dict[str, Any]: 1
   src/elspeth/web/composer/tools/blobs.py:
     boundary: 4
-    dict[str, Any]: 12
+    dict[str, Any]: 3
   src/elspeth/web/composer/tools/declarations.py:
     Mapping[str, Any]: 4
   src/elspeth/web/composer/tools/generation.py:
@@ -899,13 +899,9 @@ files:
     dict[str, object]: 2
   src/elspeth/web/composer/tools/outputs.py:
     dict[str, Any]: 6
-  src/elspeth/web/composer/tools/reports.py:
-    boundary: 1
   src/elspeth/web/composer/tools/schema_contract.py:
     Mapping[str, Any]: 43
     MutableMapping[str, Any]: 1
-    dict[str, Any]: 3
-  src/elspeth/web/composer/tools/secrets.py:
     dict[str, Any]: 3
   src/elspeth/web/composer/tools/sessions.py:
     Mapping[str, Any]: 12
@@ -1084,7 +1080,7 @@ totals:
   Mapping[str, Any]: 794
   Mapping[str, object]: 311
   MutableMapping[str, Any]: 9
-  boundary: 70
-  dict[str, Any]: 1035
+  boundary: 69
+  dict[str, Any]: 1023
   dict[str, object]: 392
-  soft: 2541
+  soft: 2529

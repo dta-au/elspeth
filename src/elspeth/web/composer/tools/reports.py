@@ -25,7 +25,6 @@ from uuid import uuid4
 from sqlalchemy import Engine, func, select
 
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
-from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.web.composer.protocol import (
     COMPOSER_BUG_REPORT_MAX_BYTES,
     COMPOSER_BUG_REPORT_TOO_LARGE_ACTUAL_TYPE,
@@ -46,8 +45,8 @@ from elspeth.web.composer.tools._common import (
     ToolResult,
     _discovery_result,
     _failure_result,
-    _validate_mutation_arguments,
 )
+from elspeth.web.composer.tools.binding import bind_arguments
 from elspeth.web.composer.tools.blobs import (
     _blob_creation_provenance,
     _persist_prepared_blob_create,
@@ -153,25 +152,12 @@ def _report_content(observations: Mapping[str, str], state: CompositionState, co
     return json.dumps(document, ensure_ascii=False, indent=2)
 
 
-@trust_boundary(
-    tier=3,
-    source="LLM composer tool-call arguments (report_composer_bug)",
-    source_param="arguments",
-    suppresses=(),
-    invariant=(
-        "raises ToolArgumentError when the arguments do not conform to ReportComposerBugArgumentsModel or the "
-        "rendered report exceeds COMPOSER_BUG_REPORT_MAX_BYTES; writes nothing in either case and never truncates or coerces"
-    ),
-    test_ref="tests/unit/web/composer/test_report_composer_bug.py::test_handler_refuses_malformed_or_oversize_arguments_without_writing",
-    test_fingerprint="01a93774a9f83313b9c8d02eaeff0c3f3df5c629fcd1f050e73d55cbb3240369",
-)
 def _execute_report_composer_bug(
-    arguments: dict[str, object],
+    report: ReportComposerBugArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
     """Save one suspected-mismatch report as a session file; never touch the pipeline."""
-    report = _validate_mutation_arguments(ReportComposerBugArgumentsModel, arguments, "report_composer_bug arguments")
     content = _report_content(_report_observations(report), state, context)
     if len(content.encode("utf-8")) > COMPOSER_BUG_REPORT_MAX_BYTES:
         raise ToolArgumentError(
@@ -224,7 +210,7 @@ def _execute_report_composer_bug(
 
 _REPORT_COMPOSER_BUG_DECLARATION: Final = ToolDeclaration(
     name="report_composer_bug",
-    handler=_execute_report_composer_bug,
+    binding=bind_arguments(ReportComposerBugArgumentsModel, _execute_report_composer_bug, label="report_composer_bug arguments"),
     kind=ToolKind.BLOB_MUTATION,
     blob_store_only=True,
     description=(
