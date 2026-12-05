@@ -220,7 +220,7 @@ def _find_interpretation_review_node(
 def _node_specs_from_state_record(state_record: CompositionStateRecord) -> tuple[Any, ...]:
     from elspeth.web.composer.state import NodeSpec
 
-    return tuple(NodeSpec.from_dict(dict(n)) for n in state_record.nodes or ())
+    return tuple(NodeSpec.from_dict(deep_thaw(node)) for node in state_record.nodes or ())
 
 
 def _find_node_spec_from_state_record(
@@ -1311,7 +1311,7 @@ def _resolve_invented_source(
     user_term: str,
     llm_draft: str,
     accepted_value: str,
-) -> tuple[CompositionSourcesColumn, list[Mapping[str, Any]], None]:
+) -> tuple[CompositionSourcesColumn, Sequence[Mapping[str, Any]] | None, None]:
     source_name = source_name_from_component_id(affected_node_id)
     if source_name is None:
         raise InterpretationNodeMissingError(
@@ -1369,7 +1369,7 @@ def _resolve_invented_source(
     # unchecked sibling entries as held by the record.
     patched_sources: dict[object, object] = dict(sources_map.items())
     patched_sources[source_name] = patched_source
-    return patched_sources, list(state_record.nodes or ()), None
+    return patched_sources, state_record.nodes, None
 
 
 def _resolve_pipeline_decision_review(
@@ -1528,7 +1528,7 @@ def _resolve_source_data_contract(
     user_term: str,
     llm_draft: str,
     accepted_value: str,
-) -> tuple[CompositionSourcesColumn, list[Mapping[str, Any]], None]:
+) -> tuple[CompositionSourcesColumn, Sequence[Mapping[str, Any]] | None, None]:
     """Resolve a ``source_data_contract`` acknowledgement (elspeth-da68332faf).
 
     Mirrors :func:`_resolve_invented_source` structurally, with two deliberate
@@ -1620,7 +1620,7 @@ def _resolve_source_data_contract(
     # independent review authority.
     patched_sources: dict[object, object] = dict(sources_map.items())
     patched_sources[source_name] = patched_source
-    return patched_sources, list(state_record.nodes or ()), None
+    return patched_sources, state_record.nodes, None
 
 
 def _pending_interpretation_validation_candidate_digest(
@@ -2132,6 +2132,7 @@ class _SessionPendingInterpretationPlanner:
             context="create_pending_interpretation_event",
         )
         resolved_hash: str | None
+        final_nodes: Sequence[Mapping[str, Any]] | None
         if kind is InterpretationKind.VAGUE_TERM:
             final_sources, final_nodes, resolved_hash = _resolve_vague_term(
                 live_state,

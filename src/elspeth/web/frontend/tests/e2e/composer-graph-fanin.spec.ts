@@ -23,9 +23,10 @@ for (const { count, secondSink } of [{ count: 1, secondSink: false }, { count: 3
           plugin: gate ? null : "field_mapper", input: `input_${index}`,
           on_success: gate ? null : last ? targetSink(index) : `input_${index + 1}`,
           on_error: gate || last ? "discard" : targetSink(index),
-          condition: gate ? "row.get('keep') == True" : null,
-          routes: gate ? { "true": `input_${index + 1}`, "false": targetSink(index) } : null,
-          fork_to: null, branches: null, policy: null, merge: null,
+          ...(gate && {
+            condition: "row.get('keep') == True",
+            routes: { "true": `input_${index + 1}`, "false": targetSink(index) },
+          }),
           options: gate ? {} : { mapping: { value: "value" }, schema: { mode: "observed" } },
         };
       }),

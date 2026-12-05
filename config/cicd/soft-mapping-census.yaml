@@ -1040,7 +1040,7 @@ files:
   src/elspeth/web/sessions/operation_receipts.py:
     dict[str, Any]: 1
   src/elspeth/web/sessions/pending_interpretation.py:
-    Mapping[str, Any]: 21
+    Mapping[str, Any]: 22
     boundary: 1
     dict[str, Any]: 6
     dict[str, object]: 1
@@ -1057,7 +1057,7 @@ files:
   src/elspeth/web/sessions/proposal_decoder.py:
     Mapping[str, Any]: 2
   src/elspeth/web/sessions/protocol.py:
-    Mapping[str, Any]: 36
+    Mapping[str, Any]: 35
   src/elspeth/web/sessions/routes/_helpers.py:
     Mapping[str, Any]: 4
     dict[str, Any]: 1

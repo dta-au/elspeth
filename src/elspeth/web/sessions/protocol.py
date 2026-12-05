@@ -72,6 +72,7 @@ from elspeth.web.coordination.contracts import (
 from elspeth.web.sessions.pipeline_publication import PipelineProposalSettlementResult as PipelineProposalSettlementResult
 from elspeth.web.sessions.pipeline_settlement_payloads import ComposerOperationBinding
 from elspeth.web.sessions.prompt_file_review import PromptReviewSnapshot
+from elspeth.web.sessions.state_envelope import require_empty_source_column
 
 if TYPE_CHECKING:
     from elspeth.web.composer.advisor_audit import AdvisorGraphReviewFact
@@ -1158,16 +1159,16 @@ class CompositionStateRecord:
     # is honest for revert/fork paths and for non-compose write paths.
     composer_meta: Mapping[str, Any] | None = None
     sources: CompositionSourcesColumn | None = None
-    source: Mapping[str, Any] | None = None
+    # Validate the reserved SQL column before any envelope decoding.
+    source: InitVar[object] = None
     # Effective reads retain the actual immutable row separately. Historical
     # version-list reads leave this unset and return the original snapshot.
     review_projection: CompositionStateReviewProjection | None = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, source: object) -> None:
+        require_empty_source_column(source)
         serialize_composition_validation_errors(self.validation_errors)
         non_none = []
-        if self.source is not None:
-            non_none.append("source")
         if self.sources is not None:
             non_none.append("sources")
         if self.nodes is not None:

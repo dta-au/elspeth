@@ -149,11 +149,13 @@ def _canonical_tutorial_policy_state(*, profile_alias: str) -> CompositionState:
 
     return CompositionState.from_dict(
         {
-            "source": {
-                "plugin": "csv",
-                "on_success": "rows",
-                "options": {"schema": {"mode": "observed"}},
-                "on_validation_failure": "discard",
+            "sources": {
+                "source": {
+                    "plugin": "csv",
+                    "on_success": "rows",
+                    "options": {"schema": {"mode": "observed"}},
+                    "on_validation_failure": "discard",
+                },
             },
             "nodes": [
                 {

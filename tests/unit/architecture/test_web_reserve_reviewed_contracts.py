@@ -313,6 +313,10 @@ def test_reviewed_source_guard_matches_live_source_and_refuses_changed_bytes(pat
         ("src/elspeth/web/required_executor.py", "4ce38dc66023afa5696374adf59c26af9a0fe1465eb056d873f61934c14b45f9"),
         (SERVICE, "45f15a607b271ed709248984e4da55d6aaf6dd52f03a2293159d816fa830eca7"),
         (PROTOCOL, "175f6ad59656431748d5472fb7892915a9c247641da6944915b2a5d41d046083"),
+        # The immediately preceding saved-state adapter digests.
+        (SERVICE, "563c6ac82a7bc4d38a2f53f3a1fb92fc185b348f4c8beb453cf0fd3d594aaf7f"),
+        (PROTOCOL, "94f67d3422db11fec528296e7ff26be19412c9466ed0764a420748f2a5623219"),
+        (SERVICE, "0f3c73376a723e845d1b941b179b1216b4eb2bf90795248bf047f31321fa453f"),
         (
             "src/elspeth/web/coordination/composer_operation_authority.py",
             "21ce974db2b688f578141feb109a49abb96721deb9b7b1ba27111bbb4f09b66b",

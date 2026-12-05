@@ -619,7 +619,6 @@ class TestAuthoritativeProofDiagnostics:
         state_dict = state.to_dict()
         state_record = mock_session_service.get_current_state.return_value
         state_record.session_id = session_id
-        state_record.source = state_dict["sources"]["source"]
         state_record.sources = state_dict["sources"]
         state_record.nodes = state_dict["nodes"]
         state_record.edges = state_dict["edges"]
@@ -2132,15 +2131,17 @@ class TestExecuteSemanticContractViolation:
             },
         }
         web_scrape_options.update(scrape_options or {})
-        state.source = {
-            "plugin": "text",
-            "on_success": "scrape_in",
-            "options": {
-                "path": f"blobs/{session_id}/urls.txt",
-                "column": "url",
-                "schema": {"mode": "fixed", "fields": ["url: str"]},
+        state.sources = {
+            "source": {
+                "plugin": "text",
+                "on_success": "scrape_in",
+                "options": {
+                    "path": f"blobs/{session_id}/urls.txt",
+                    "column": "url",
+                    "schema": {"mode": "fixed", "fields": ["url: str"]},
+                },
+                "on_validation_failure": "discard",
             },
-            "on_validation_failure": "discard",
         }
         state.nodes = [
             {

@@ -182,7 +182,7 @@ from elspeth.web.sessions.composer_operations import (
     ComposerOperationRecord,
     ComposerOperationRunning,
 )
-from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.converters import require_copyable_state, state_from_record
 from elspeth.web.sessions.dead_site_supersession import supersede_dead_site_pending_interpretation_events
 from elspeth.web.sessions.fork_custody import (
     _fork_blob_plan_content,
@@ -424,7 +424,7 @@ from elspeth.web.sessions.skill_markdown_history import (
     RepositorySkillMarkdownHistoryAuthority,
     SkillMarkdownHistoryAuthority,
 )
-from elspeth.web.sessions.state_envelope import envelope_state_column, unwrap_state_column
+from elspeth.web.sessions.state_envelope import envelope_state_column, require_empty_source_column, unwrap_state_column
 from elspeth.web.sessions.telemetry import _SessionsTelemetry
 from elspeth.web.sessions.time_normalization import restore_utc
 from elspeth.web.sessions.transcript_reads import non_private_message_predicate, validate_transcript_private_custody
@@ -5585,7 +5585,7 @@ class SessionServiceImpl:
                             "resolve_interpretation_event: reviewed content no longer matches the event's surfacing state"
                         )
                 final_sources: CompositionSourcesColumn | None
-                final_nodes: list[Mapping[str, Any]]
+                final_nodes: Sequence[Mapping[str, Any]] | None
                 approved_prompt_artifact_hash: str | None
                 if kind is InterpretationKind.VAGUE_TERM:
                     final_sources, final_nodes, approved_prompt_artifact_hash = _resolve_vague_term(
@@ -5899,21 +5899,23 @@ class SessionServiceImpl:
                 if snapshot.session_id != session_id or snapshot.node_id != event.affected_node_id or snapshot.anchor != stored.anchor:
                     raise AuditIntegrityError("prompt review snapshot escaped its event identity")
                 anchor_state = conn.execute(
-                    select(composition_states_table.c.nodes).where(
+                    select(composition_states_table.c.source, composition_states_table.c.nodes).where(
                         composition_states_table.c.id == event.composition_state_id,
                         composition_states_table.c.session_id == str(session_id),
                     )
                 ).one_or_none()
-                if anchor_state is None or not any(
-                    node["id"] == snapshot.node_id and node["plugin"] == "llm" for node in unwrap_state_column(anchor_state.nodes)
-                ):
+                if anchor_state is None:
+                    raise AuditIntegrityError("prompt review event has no matching LLM node")
+                require_empty_source_column(anchor_state.source)
+                if not any(node["id"] == snapshot.node_id and node["plugin"] == "llm" for node in unwrap_state_column(anchor_state.nodes)):
                     raise AuditIntegrityError("prompt review event has no matching LLM node")
                 current = conn.execute(
-                    select(composition_states_table.c.nodes)
+                    select(composition_states_table.c.source, composition_states_table.c.nodes)
                     .where(composition_states_table.c.session_id == str(session_id))
                     .order_by(composition_states_table.c.version.desc())
                     .limit(1)
                 ).one()
+                require_empty_source_column(current.source)
                 current_node = next((node for node in unwrap_state_column(current.nodes) if node["id"] == snapshot.node_id), None)
                 current_surface = (
                     {
@@ -7375,13 +7377,12 @@ class SessionServiceImpl:
         Seam contract A: metadata_ maps DB column metadata_ back to the
         dataclass field. JSON columns are unwrapped from their _version envelope.
         """
-        row_mapping = row._mapping
         return CompositionStateRecord(
             id=UUID(row.id),
             session_id=UUID(row.session_id),
             version=row.version,
-            source=self._unwrap_envelope(row.source),
-            sources=self._unwrap_envelope(row_mapping["sources"] if "sources" in row_mapping else None),
+            source=row.source,
+            sources=self._unwrap_envelope(row.sources),
             nodes=self._unwrap_envelope(row.nodes),
             edges=self._unwrap_envelope(row.edges),
             outputs=self._unwrap_envelope(row.outputs),
@@ -8421,6 +8422,7 @@ class SessionServiceImpl:
                 if prior_row is None or prior_row.session_id != sid:
                     raise ValueError("State not found")
                 prior_record = self._effective_state_record_on_connection(conn, prior_row)
+                require_copyable_state(prior_record)
                 current_row = conn.execute(
                     select(composition_states_table)
                     .where(composition_states_table.c.session_id == sid)
@@ -8952,6 +8954,7 @@ class SessionServiceImpl:
                 if locked_source_row is None:
                     raise AuditIntegrityError("Fork source checkpoint is missing or cross-session")
                 locked_source_state = self._row_to_state_record(locked_source_row)
+                require_copyable_state(locked_source_state)
                 if source_state_record.review_projection is not None:
                     # The parent fork fence excludes concurrent COMPOSE writes.
                     # Match the immutable row captured by the effective read;
@@ -9103,6 +9106,9 @@ class SessionServiceImpl:
                 current_state_id = UUID(current_state_row.id) if current_state_row is not None else None
                 if current_state_id != command.expected_current_state_id:
                     raise AuditIntegrityError("Fork settlement staged current state changed")
+                staged_state = self._row_to_state_record(current_state_row) if current_state_row is not None else None
+                if staged_state is not None:
+                    require_copyable_state(staged_state)
                 edited_message = conn.execute(
                     select(chat_messages_table)
                     .where(
@@ -9120,19 +9126,31 @@ class SessionServiceImpl:
                 ):
                     raise AuditIntegrityError("Fork settlement edited message failed staged custody validation")
 
-                if command.rewritten_state is not None:
+                rewritten = command.rewritten_state
+                if rewritten is not None:
+                    if staged_state is None:
+                        raise AuditIntegrityError("Fork settlement has a rewrite without a staged state")
+                    require_copyable_state(
+                        replace(
+                            staged_state,
+                            sources=rewritten.sources,
+                            nodes=rewritten.nodes,
+                            edges=rewritten.edges,
+                            outputs=rewritten.outputs,
+                            metadata_=rewritten.metadata_,
+                        )
+                    )
                     settlement_state: Mapping[str, Any] = {
-                        "sources": deep_thaw(command.rewritten_state.sources),
-                        "nodes": deep_thaw(command.rewritten_state.nodes),
-                        "edges": deep_thaw(command.rewritten_state.edges),
-                        "outputs": deep_thaw(command.rewritten_state.outputs),
-                        "metadata": deep_thaw(command.rewritten_state.metadata_),
-                        "validation_errors": serialize_composition_validation_errors(command.rewritten_state.validation_errors),
-                        "composer_meta": deep_thaw(command.rewritten_state.composer_meta),
+                        "sources": deep_thaw(rewritten.sources),
+                        "nodes": deep_thaw(rewritten.nodes),
+                        "edges": deep_thaw(rewritten.edges),
+                        "outputs": deep_thaw(rewritten.outputs),
+                        "metadata": deep_thaw(rewritten.metadata_),
+                        "validation_errors": serialize_composition_validation_errors(rewritten.validation_errors),
+                        "composer_meta": deep_thaw(rewritten.composer_meta),
                     }
                 elif current_state_row is not None:
                     settlement_state = {
-                        "source": current_state_row.source,
                         "sources": current_state_row.sources,
                         "nodes": current_state_row.nodes,
                         "edges": current_state_row.edges,

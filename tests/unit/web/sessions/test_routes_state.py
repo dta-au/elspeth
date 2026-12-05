@@ -21,7 +21,7 @@ import yaml
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import insert
+from sqlalchemy import insert, update
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.blobs import BlobServiceProtocol
@@ -40,10 +40,11 @@ from elspeth.web.middleware.rate_limit import ComposerRateLimiter
 from elspeth.web.plugin_policy.models import PluginId
 from elspeth.web.provider_config_policy import AWS_S3_ENDPOINT_URL_POLICY_ERROR
 from elspeth.web.sessions.engine import create_session_engine
-from elspeth.web.sessions.models import blobs_table
+from elspeth.web.sessions.models import blobs_table, composition_states_table
 from elspeth.web.sessions.protocol import CompositionStateData, CompositionStateRecord
 from elspeth.web.sessions.routes import create_session_router
 from elspeth.web.sessions.schema import initialize_session_schema
+from elspeth.web.sessions.state_envelope import envelope_state_column
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity, wire_test_pipeline_user_authority
 from tests.helpers.async_rendezvous import RENDEZVOUS_HANG_GUARD_SECONDS, wait_for_event_or_producer
@@ -106,7 +107,7 @@ class TestRevertEndpoint:
         target = await _save_test_composition_state(
             service,
             session.id,
-            CompositionStateData(is_valid=True),
+            CompositionStateData(metadata_={"name": "Draft", "description": ""}, is_valid=True),
             provenance="session_seed",
         )
         await _save_test_composition_state(
@@ -270,6 +271,38 @@ class TestRevertEndpoint:
         assert [state.version for state in versions] == [1, 2, 3]
         messages = await service.get_messages(session.id, limit=None)
         assert [message.content for message in messages] == ["Pipeline reverted to version 1."]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "columns",
+        [
+            pytest.param({"sources": envelope_state_column({"primary": {"plugin": "csv"}})}, id="malformed-source"),
+            pytest.param({"edges": envelope_state_column({})}, id="object-instead-of-edge-list"),
+        ],
+    )
+    async def test_revert_does_not_copy_an_unreadable_checkpoint(self, tmp_path: Path, columns: dict[str, object]) -> None:
+        app, service = _make_app(tmp_path)
+        client = TestClient(app)
+        session = await service.create_session("alice", "Pipeline", "local")
+        data = CompositionStateData(metadata_={"name": "Draft", "description": ""})
+        prior = await _save_test_composition_state(service, session.id, data, provenance="session_seed")
+        current = await _save_test_composition_state(service, session.id, data, provenance="session_seed")
+        # An unreadable sibling is carried if the revert copies raw columns
+        # without first checking the exact stored draft it intends to publish.
+        with service._engine.begin() as conn:
+            conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(prior.id)).values(**columns))
+        versions = await service.get_state_versions(session.id)
+        messages = await service.get_messages(session.id, limit=None)
+
+        with pytest.raises(AuditIntegrityError, match="Saved composition state cannot be copied"):
+            client.post(
+                f"/api/sessions/{session.id}/state/revert",
+                json={"operation_id": str(uuid.uuid4()), "state_id": str(prior.id)},
+            )
+
+        assert await service.get_current_state(session.id) == current
+        assert await service.get_state_versions(session.id) == versions
+        assert await service.get_messages(session.id, limit=None) == messages
 
     @pytest.mark.asyncio
     async def test_revert_replay_is_stable_after_plugin_policy_changes(self, tmp_path) -> None:
@@ -666,7 +699,12 @@ transforms:
         client = TestClient(app)
 
         session = await service.create_session("alice", "Pipeline", "local")
-        v1 = await _save_test_composition_state(service, session.id, CompositionStateData(is_valid=True), provenance="session_seed")
+        v1 = await _save_test_composition_state(
+            service,
+            session.id,
+            CompositionStateData(metadata_={"name": "Draft", "description": ""}, is_valid=True),
+            provenance="session_seed",
+        )
         await _save_test_composition_state(service, session.id, CompositionStateData(is_valid=True), provenance="session_seed")
 
         client.post(
@@ -813,8 +851,7 @@ transforms:
         )
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("metadata", [None, {"name": "No review sites", "description": ""}])
-    async def test_no_site_replay_keeps_unrelated_writer_and_stored_response(self, tmp_path: Path, metadata: dict[str, str] | None) -> None:
+    async def test_no_site_replay_keeps_unrelated_writer_and_stored_response(self, tmp_path: Path) -> None:
         from elspeth.web.composer import interpretation_surfacing
         from elspeth.web.sessions.routes.composer import state as state_routes
 
@@ -822,7 +859,10 @@ transforms:
         client = TestClient(app)
         session = await service.create_session("alice", "No review replay", "local")
         target = await _save_test_composition_state(
-            service, session.id, CompositionStateData(metadata_=metadata, is_valid=True), provenance="session_seed"
+            service,
+            session.id,
+            CompositionStateData(metadata_={"name": "No review sites", "description": ""}, is_valid=True),
+            provenance="session_seed",
         )
         body = {"operation_id": str(uuid.uuid4()), "state_id": str(target.id)}
         first = client.post(f"/api/sessions/{session.id}/state/revert", json=body)
@@ -849,12 +889,8 @@ transforms:
             assert replay.status_code == 200, replay.text
             assert replay.content == first.content
             acquisition.assert_not_called()
-            if metadata is None:
-                query.assert_not_called()
-                hydrate.assert_not_called()
-            else:
-                query.assert_called_once()
-                hydrate.assert_called_once()
+            query.assert_called_once()
+            hydrate.assert_called_once()
             authority.compare_and_swap(writer)
             assert await self._snapshot(service, session.id) == before
             # A different operation is a fresh revert and still needs authority.
@@ -1483,8 +1519,8 @@ sinks:
         body = response.json()
         assert [n["id"] for n in body["nodes"] if n["node_type"] == "collector"] == ["page_stitcher"]
 
-    def test_plugin_policy_projection_preserves_legacy_source_and_node_variants(self, tmp_path: Path) -> None:
-        """The legacy source bridge is explicit; structural nodes are not plugins."""
+    def test_plugin_policy_projection_covers_named_sources_and_node_variants(self, tmp_path: Path) -> None:
+        """Named sources participate in policy; structural nodes are not plugins."""
         from elspeth.web.catalog.policy_view import PolicyCatalogView
         from elspeth.web.sessions.routes._helpers import _plugin_policy_findings
 
@@ -1499,8 +1535,7 @@ sinks:
             id=uuid.uuid4(),
             session_id=uuid.uuid4(),
             version=1,
-            source={"plugin": "missing_source"},
-            sources=None,
+            sources={"primary": {"plugin": "missing_source"}},
             nodes=[
                 {"id": "transform_node", "node_type": "transform", "plugin": "missing_transform"},
                 {"id": "aggregation_node", "node_type": "aggregation", "plugin": "missing_aggregation"},
@@ -1527,19 +1562,20 @@ sinks:
         findings = _plugin_policy_findings(state, catalog)
 
         assert [(finding.component_id, finding.plugin_id, finding.reason_code) for finding in findings] == [
-            ("source", "source:missing_source", "plugin_not_installed"),
+            ("primary", "source:missing_source", "plugin_not_installed"),
             ("transform_node", "transform:missing_transform", "plugin_not_installed"),
             ("aggregation_node", "transform:missing_aggregation", "plugin_not_installed"),
             ("collector_node", "transform:missing_collector", "plugin_not_installed"),
             ("missing_output", "sink:missing_sink", "plugin_not_installed"),
         ]
 
-        with pytest.raises(TypeError, match=r"argument of type 'int' is not .*iterable"):
-            _plugin_policy_findings(replace(state, source=None, sources={"legacy": 17}), catalog)
-        with pytest.raises(AuditIntegrityError, match="persisted plugin policy source 'legacy' has no plugin"):
-            _plugin_policy_findings(replace(state, source=None, sources={"legacy": []}), catalog)
-        with pytest.raises(TypeError, match="tuple indices must be integers or slices, not str"):
-            _plugin_policy_findings(replace(state, source=None, sources={"legacy": ["plugin"]}), catalog)
+        for invalid in (17, [], ["plugin"]):
+            with pytest.raises(AuditIntegrityError, match="persisted plugin policy source 'invalid' must be a mapping"):
+                _plugin_policy_findings(replace(state, sources={"invalid": invalid}), catalog)
+        with pytest.raises(AuditIntegrityError, match="persisted plugin policy source 'invalid' has no plugin"):
+            _plugin_policy_findings(replace(state, sources={"invalid": {}}), catalog)
+        with pytest.raises(AuditIntegrityError, match="persisted plugin policy source 'invalid' plugin must be a non-empty string"):
+            _plugin_policy_findings(replace(state, sources={"invalid": {"plugin": 17}}), catalog)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("invalid_component", ["source", "sink"])

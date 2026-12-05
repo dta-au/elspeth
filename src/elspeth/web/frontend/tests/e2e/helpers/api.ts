@@ -4,7 +4,7 @@
 
 import { request, type APIRequestContext } from "@playwright/test";
 
-import type { CompositionState } from "@/types";
+import type { CompositionState, EdgeSpec, NodeSpec, OutputSpec, SourceSpec } from "@/types";
 
 // Overridable by Playwright configs so the same specs can run against either
 // the local-spawned webServer or an already-deployed environment (e.g.
@@ -18,10 +18,21 @@ export interface SessionSummary {
   title: string;
 }
 
-export type CompositionStateSeed = Pick<
-  CompositionState,
-  "version" | "metadata" | "sources" | "nodes" | "edges" | "outputs"
->;
+// The seed request uses CompositionState.to_dict() shape, not the display
+// response. Optional fields are omitted when absent. Required nullable node
+// routes and edge labels remain explicit.
+type SeedOptionals<T> = {
+  [Field in keyof T]: undefined extends T[Field] ? Exclude<T[Field], null> : T[Field];
+};
+
+export interface CompositionStateSeed {
+  version: number;
+  metadata: { name: string; description: string };
+  sources: Record<string, SeedOptionals<SourceSpec> & Required<Pick<SourceSpec, "on_success" | "on_validation_failure">>>;
+  nodes: SeedOptionals<NodeSpec>[];
+  edges: EdgeSpec[];
+  outputs: (SeedOptionals<OutputSpec> & Required<Pick<OutputSpec, "on_write_failure">>)[];
+}
 
 export interface SeedCompositionStateOptions {
   timeout?: number;
