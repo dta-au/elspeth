@@ -19,8 +19,6 @@ from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_tools import _empty_state
 from tests.unit.web.composer.tool_parity import Admission, ArgumentErrorFields, ExpectedOutcome, PathOutcomes, ToolParityFixture, ToolPath
 
-PENDING: frozenset[str] = frozenset()
-
 _SESSION = "test-session"
 _CSV_ID = "00000000-0000-4000-8000-000000000001"
 _PNG_ID = "00000000-0000-4000-8000-000000000002"

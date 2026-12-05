@@ -13,8 +13,6 @@ from tests.unit.web.composer.test_tools import _empty_state
 from tests.unit.web.composer.tool_parity import Admission, ArgumentErrorFields, ExpectedOutcome, PathOutcomes, ToolParityFixture, ToolPath
 from tests.unit.web.composer.tool_parity.generation import _read_context, _schema_refusal_paths
 
-PENDING: frozenset[str] = frozenset()
-
 SET_PIPELINE_MODEL_ERROR = ArgumentErrorFields(
     "set_pipeline arguments",
     "object conforming to SetPipelineArgumentsModel",

@@ -17,8 +17,6 @@ from tests.unit.web.composer.test_splice_transform_tool import _state as _splice
 from tests.unit.web.composer.test_tools import _empty_state
 from tests.unit.web.composer.tool_parity import Admission, ArgumentErrorFields, ExpectedOutcome, PathOutcomes, ToolParityFixture, ToolPath
 
-PENDING: frozenset[str] = frozenset()
-
 _NO_EFFECTS = ToolEffects()
 _GRAPH_EFFECTS = ToolEffects((EffectDomain.GRAPH, EffectDomain.VALIDATION, EffectDomain.YAML))
 _EDIT_EFFECTS = ToolEffects((*_GRAPH_EFFECTS.domains, EffectDomain.INTERPRETATION))

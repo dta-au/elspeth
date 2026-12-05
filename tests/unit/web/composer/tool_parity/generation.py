@@ -21,7 +21,6 @@ from tests.unit.web.composer.tool_parity import (
     ToolPath,
 )
 
-PENDING: frozenset[str] = frozenset()
 _GENERIC_EXPECTATION = "an object conforming to the declared argument schema"
 _TYPE_EXPECTATION = (
     _GENERIC_EXPECTATION + ". Match the tool's declared JSON types. Supply object and array fields as actual JSON objects "

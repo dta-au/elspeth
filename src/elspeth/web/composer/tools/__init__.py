@@ -5,6 +5,7 @@ Decomposed package. Plane modules:
 - ``_common`` — ``ToolResult``, response helpers, repair-suggestion synthesis,
   validation helpers, base serialisation, type aliases. The shared toolkit
   every other plane imports from.
+- ``binding`` — argument admission and typed handlers for synchronous tools.
 - ``blobs`` — session-scoped binary blob storage handlers.
 - ``sources`` — source-spec mutation handlers and source-from-blob bridge.
 - ``transforms`` — node, edge, metadata graph-mutation handlers, plus sink
@@ -13,7 +14,8 @@ Decomposed package. Plane modules:
 - ``secrets`` — secret-reference discovery, validation, and wiring handlers.
 - ``sessions`` — pipeline-state and interpretation-review handlers.
 - ``generation`` — preview, diff, explain, plugin schema, proof diagnostics.
-- ``_dispatch`` — merged registries, ``execute_tool``, predicates, definitions.
+- ``_registry`` — aggregated tool declarations and derived registries.
+- ``_dispatch`` — synchronous execution and advertised definitions.
 
 This ``__init__`` re-exports only the names that have at least one external
 importer (``from elspeth.web.composer.tools import X``). Every entry below is

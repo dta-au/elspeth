@@ -14,8 +14,6 @@ from tests.unit.web.composer.test_tools import _empty_state
 from tests.unit.web.composer.tool_parity import Admission, ExpectedOutcome, ToolParityFixture
 from tests.unit.web.composer.tool_parity.blobs import argument_paths, model_error
 
-PENDING: frozenset[str] = frozenset()
-
 
 def _secret_context(_request: pytest.FixtureRequest) -> tuple[CompositionState, ToolContext]:
     source = SourceSpec(

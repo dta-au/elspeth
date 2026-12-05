@@ -2,14 +2,14 @@
 
 Tool registration is aggregated in ``_registry.py`` (the single site that
 imports every plane's ``TOOLS_IN_MODULE`` tuple and derives the per-kind
-handler maps and name sets). This module hosts the dispatcher
+declaration maps and name sets). This module hosts the dispatcher
 (``execute_tool``), the LLM-facing tool-definitions emitter
 (``get_tool_definitions``), and the import-time invariants on async / sync
 registry separation, trailing-tool cache pin, and MANIFEST<->registry
 set-equality.
 
 Imports from ``_registry`` and ``discovery`` are for internal use inside
-this module. Consumers needing the per-kind handler maps or name sets
+this module. Consumers needing the per-kind declaration maps or name sets
 should reach for ``_registry`` directly — ``_dispatch.__all__`` lists
 only what this module defines (``execute_tool``, ``get_tool_definitions``,
 ``_inject_prior_validation``).
@@ -68,7 +68,6 @@ from elspeth.web.composer.tools._registry import (
     _SECRET_MUTATION_TOOLS,
     _TOOL_DEFS_BY_NAME,
     ASYNC_TOOL_EFFECTS,
-    resolve_tool_effects,
     should_augment_with_plugin_schemas,
 )
 from elspeth.web.composer.tools.binding import ReceivedToolArguments
@@ -102,8 +101,7 @@ __all__ = [
 #
 # - ``request_advisor_hint`` — intercepted in ``service.py`` before dispatch.
 # - ``request_interpretation_review`` — session-aware async handler in
-#   ``sessions._SESSION_AWARE_TOOL_HANDLERS``; widening the declaration's
-#   handler typing to admit async is deferred to ``elspeth-f5da936747``.
+#   ``sessions._SESSION_AWARE_TOOL_HANDLERS``.
 #
 # These two definitions are emitted inline below.  ``wire_secret_ref`` is
 # placed last so the Anthropic prompt-cache marker (pinned by
@@ -851,9 +849,9 @@ def execute_tool(
     Dispatches via a single registry lookup against the union of all six
     sync registries (``_DISCOVERY_TOOLS``, ``_MUTATION_TOOLS``,
     ``_BLOB_DISCOVERY_TOOLS``, ``_BLOB_MUTATION_TOOLS``,
-    ``_SECRET_DISCOVERY_TOOLS``, ``_SECRET_MUTATION_TOOLS``). Every handler
-    accepts the uniform ``(arguments, state, context)`` signature; the
-    per-tool extended kwargs (``runtime_preflight`` for preview,
+    ``_SECRET_DISCOVERY_TOOLS``, ``_SECRET_MUTATION_TOOLS``). Each binding
+    admits the received arguments for its typed handler. The per-tool
+    extended kwargs (``runtime_preflight`` for preview,
     ``baseline`` for diff, ``session_engine`` / ``user_message_id`` for
     blob tools, ``secret_service`` for secret tools) are threaded through
     the ``ToolContext`` constructed below from the caller's kwargs.
@@ -995,19 +993,13 @@ def execute_tool(
             _interpretation_requirements_are_internal=_interpretation_requirements_are_internal,
         )
 
-        if decl.binding is not None:
-            received = ReceivedToolArguments(arguments)
-            bound = decl.binding.admit(tool_name, received, state, context, default_effects=decl.default_effects())
-            effects = bound.effects
-            result = bound.run(state, context)
-        else:
-            assert decl.handler is not None
-            effects = resolve_tool_effects(tool_name, arguments)
-            result = decl.handler(arguments, state, context)
+        received = ReceivedToolArguments(arguments)
+        bound = decl.binding.admit(tool_name, received, state, context, default_effects=decl.default_effects())
+        result = bound.run(state, context)
         result = _enforce_composition_interpretation_gate(
             result,
             tool_name=tool_name,
-            effects=effects,
+            effects=bound.effects,
             prior_state=state,
         )
 
@@ -1074,18 +1066,14 @@ def execute_discovery_tool_with_context(
             context.catalog,
         )
     prior_validation = context.current_validation or context.catalog.validate_composition_state(state).validation
-    if decl.binding is not None:
-        # The closed-root schema admits dicts (including subclasses), not arbitrary mappings.
-        match arguments:
-            case dict() as raw:
-                received = ReceivedToolArguments(raw)
-            case _:
-                raise AssertionError("Discovery argument schema admitted a non-dict object.")
-        bound = decl.binding.admit(tool_name, received, state, context, default_effects=decl.default_effects())
-        result = bound.run(state, context)
-    else:
-        assert decl.handler is not None
-        result = decl.handler(dict(arguments), state, context)
+    # The closed-root schema admits dicts (including subclasses), not arbitrary mappings.
+    match arguments:
+        case dict() as raw:
+            received = ReceivedToolArguments(raw)
+        case _:
+            raise AssertionError("Discovery argument schema admitted a non-dict object.")
+    bound = decl.binding.admit(tool_name, received, state, context, default_effects=decl.default_effects())
+    result = bound.run(state, context)
     return finalize_tool_result(
         result,
         tool_name=tool_name,
@@ -1098,10 +1086,8 @@ def execute_discovery_tool_with_context(
 # ---------------------------------------------------------------------------
 # Module-level invariants — F-18 dual-registry invariant enforcement.
 #
-# These execute at module import, so a regression (e.g., copy-pasting an async
-# handler into a sync registry, or registering one tool name in two registries)
-# fails the build before any compose() call could trigger silent
-# "coroutine was never awaited" warnings or first-registry-wins overrides.
+# These execute at module import so a session-aware registry with a wrong
+# callable or a name collision fails before any compose() call.
 #
 # The six sync per-kind registries are derived in ``_registry`` from
 # ``_REGISTERED_TOOLS``; ``derive_handler_map_for`` partitions by kind so
@@ -1143,18 +1129,7 @@ for _name, _handler in _SESSION_AWARE_TOOL_HANDLERS.items():
             f"_SESSION_AWARE_TOOL_HANDLERS[{_name!r}] is not async; sync handlers belong in _MUTATION_TOOLS / _DISCOVERY_TOOLS instead."
         )
 
-# Every declared (non-session-aware) handler must NOT be a coroutine.
-# Catches the reverse regression: an async handler dropped into a
-# ``ToolDeclaration`` with a sync kind that would return a coroutine
-# object as if it were a ToolResult.
-for _decl in _REGISTERED_TOOLS:
-    if inspect.iscoroutinefunction(_decl.handler):
-        raise RuntimeError(
-            f"ToolDeclaration({_decl.name!r}).handler is async but kind={_decl.kind.value!r} is a sync kind. "
-            "Async handlers belong in _SESSION_AWARE_TOOL_HANDLERS instead."
-        )
-
-del _decl, _name, _handler  # keep module namespace clean
+del _name, _handler  # keep module namespace clean
 
 
 # ---------------------------------------------------------------------------
@@ -1178,7 +1153,7 @@ del _decl, _name, _handler  # keep module namespace clean
 # the point ``_dispatch.py``'s module body executes, both ``redaction.MANIFEST``
 # and the registry have fully loaded, so the import is safe here.
 #
-# ``request_advisor_hint`` lives in MANIFEST but not in any handler dict —
+# ``request_advisor_hint`` lives in MANIFEST but not in a dispatch registry —
 # it is intercepted in ``service.py`` before ``execute_tool``. Including
 # it in the expected set keeps the equality precise.
 # ---------------------------------------------------------------------------

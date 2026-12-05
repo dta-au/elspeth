@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 from sqlalchemy import create_engine
 
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.protocol import _SAFE_TOOL_ARGUMENT_NAMES, _TOOL_ARGUMENT_SCHEMA_EXPECTATIONS, ToolArgumentError
 from elspeth.web.composer.redaction import MANIFEST
 from elspeth.web.composer.state import CompositionState
@@ -37,7 +38,6 @@ from elspeth.web.composer.tools.declarations import (
     ToolKind,
     derive_handler_map_for,
 )
-from tests.helpers.composer_tool_calls import replace_raw_handler
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_tool_path_parity import FIXTURE_PLANES, FIXTURES
 from tests.unit.web.composer.test_tools import _empty_state
@@ -80,7 +80,6 @@ def _declared(binding: binding_api.ToolArgumentBinding, *, name: str = "list_sou
         kind=original.kind,
         description=original.description,
         json_schema={"type": "object", "additionalProperties": False},
-        handler=None,
         binding=binding,
     )
 
@@ -111,7 +110,9 @@ def test_custom_translation_receives_raw_validation_evidence() -> None:
 
     def translate(arguments: binding_api.ReceivedToolArguments, error: ValidationError) -> ToolArgumentError:
         assert arguments is received
-        assert arguments.value is raw
+        assert isinstance(arguments.value, MappingProxyType)
+        assert arguments.value == raw
+        assert arguments.value is not raw
         errors.append(error)
         return ToolArgumentError(argument="mime_type", expected="a string", actual_type="int")
 
@@ -171,9 +172,10 @@ def test_precondition_short_circuits_validation(monkeypatch: pytest.MonkeyPatch)
     assert binding.effects_of_received("list_sources", received, default_effects=GRAPH_EFFECTS) == GRAPH_EFFECTS
 
 
-def test_received_evidence_is_original_dict_not_dump() -> None:
-    raw = {}
+def test_received_evidence_is_frozen_detached_json_not_model_dump() -> None:
+    raw = {"patch": {"name": "original"}}
     evidence = binding_api.ReceivedToolArguments(raw)
+    raw["patch"]["name"] = "changed after receipt"
 
     def handler(
         arguments: _PositiveVersion, received: binding_api.ReceivedToolArguments, state: CompositionState, context: ToolContext
@@ -181,8 +183,11 @@ def test_received_evidence_is_original_dict_not_dump() -> None:
         assert isinstance(arguments, _PositiveVersion)
         assert arguments.version == 1
         assert received is evidence
-        assert received.value is raw
+        assert isinstance(received.value, MappingProxyType)
+        assert isinstance(received.value["patch"], MappingProxyType)
+        assert deep_thaw(received.value) == {"patch": {"name": "original"}}
         assert "version" not in received.value
+        assert arguments.patch == {"name": "original"}
         return _read(arguments, state, context)
 
     state, context = _empty_state(), _context()
@@ -221,7 +226,7 @@ def test_kind_default_resolves_without_admission(kind, blob_only, expected, monk
     )
 
     def unexpected(*args, **kwargs):
-        pytest.fail("default raw effects attempted model admission")
+        pytest.fail("default effects attempted model admission")
 
     monkeypatch.setattr(_PositiveVersion, "model_validate", unexpected)
     assert declaration.resolve_effects(_invalid()) == expected
@@ -249,30 +254,26 @@ def test_explicit_effects_use_the_admitted_model_and_reject_invalid() -> None:
     assert calls[1] is bound.arguments
 
 
-def test_declaration_requires_exactly_one_arm_and_owns_bound_effects() -> None:
-    declaration = _declared(binding_api.bind_arguments(_PositiveVersion, _read, label="list_sources arguments"))
-    raw_handler = _DECLARATIONS_BY_NAME["list_sources"].handler
+def test_declaration_requires_binding_at_construction() -> None:
     kwargs = {
         "name": "list_sources",
         "kind": ToolKind.DISCOVERY,
         "description": "Synthetic.",
         "json_schema": {"type": "object", "additionalProperties": False},
     }
-    with pytest.raises(ValueError, match="exactly one"):
+    with pytest.raises(TypeError, match="binding"):
         ToolDeclaration(**kwargs)
-    with pytest.raises(ValueError, match="exactly one"):
-        ToolDeclaration(**kwargs, handler=raw_handler, binding=declaration.binding)
-    with pytest.raises(ValueError, match="argument_effects"):
-        ToolDeclaration(**kwargs, binding=declaration.binding, argument_effects=lambda _: GRAPH_EFFECTS)
+    with pytest.raises(TypeError, match="binding"):
+        ToolDeclaration(**kwargs, binding=None)
 
 
 def test_kind_map_projects_declarations_without_replacing_their_bindings() -> None:
-    raw = _DECLARATIONS_BY_NAME["list_sources"]
+    registered = _DECLARATIONS_BY_NAME["list_sources"]
     binding = binding_api.bind_arguments(_PositiveVersion, _read, label="get_pipeline_state arguments")
     bound = _declared(binding, name="get_pipeline_state")
-    targets = derive_handler_map_for((raw, bound), ToolKind.DISCOVERY)
+    targets = derive_handler_map_for((registered, bound), ToolKind.DISCOVERY)
     assert targets.keys() == {"list_sources", "get_pipeline_state"}
-    assert targets["list_sources"] is raw
+    assert targets["list_sources"] is registered
     assert targets["get_pipeline_state"] is bound
     assert bound.binding is binding
 
@@ -379,39 +380,35 @@ class _ReceivedDict(dict):
     pass
 
 
-def test_raw_dispatch_and_discovery_preserve_existing_dict_boundary(monkeypatch) -> None:
+def test_discovery_rejects_non_dict_before_admission(monkeypatch: pytest.MonkeyPatch) -> None:
     state, context = _empty_state(), _context()
-    captured = []
 
-    def observe(raw, prior, ctx):
-        captured.append(raw)
-        return _discovery_result(prior, {})
+    def no_admission(*args, **kwargs):
+        pytest.fail("non-dict discovery arguments reached binding admission")
 
-    declaration = replace_raw_handler(_dispatch._DISCOVERY_TOOLS["list_sources"], observe)
-    monkeypatch.setattr(_dispatch, "_DISCOVERY_TOOLS", {**_dispatch._DISCOVERY_TOOLS, "list_sources": declaration})
-    raw = _ReceivedDict()
-    assert _dispatch.execute_tool("list_sources", raw, state, context.catalog, plugin_snapshot=context.plugin_snapshot).success
-    assert captured[0] is raw
-    assert _dispatch.execute_discovery_tool_with_context("list_sources", raw, state, context).success
-    assert type(captured[1]) is dict
-    assert captured[1] == raw
-    assert captured[1] is not raw
-    with pytest.raises(ToolArgumentError):
+    monkeypatch.setattr(binding_api.ToolArgumentBinding, "admit", no_admission)
+    with pytest.raises(ToolArgumentError) as actual:
         _dispatch.execute_discovery_tool_with_context("list_sources", MappingProxyType({}), state, context)
-    assert len(captured) == 2
+    assert actual.value.category is ToolArgumentErrorCategory.SCHEMA_SHAPE
 
 
 @pytest.mark.parametrize("discovery", [False, True], ids=["direct", "discovery"])
-def test_bound_dispatch_admits_once_and_preserves_received_dict_identity(monkeypatch, discovery: bool) -> None:
+def test_bound_dispatch_admits_once_with_frozen_evidence_and_a_fresh_thaw(monkeypatch, discovery: bool) -> None:
     state, context = _empty_state(), _context()
-    raw = _ReceivedDict()
+    raw = _ReceivedDict(patch={"name": "original"})
     received = []
     models = []
+    parser_inputs = []
     original = _PositiveVersion.model_validate
 
     def validate(value):
-        assert value is raw
+        assert type(value) is dict
+        assert value == raw
+        assert value is not raw
+        assert value["patch"] is not raw["patch"]
+        parser_inputs.append(value)
         model = original(value)
+        value["patch"]["name"] = "changed during admission"
         models.append(model)
         return model
 
@@ -425,18 +422,30 @@ def test_bound_dispatch_admits_once_and_preserves_received_dict_identity(monkeyp
         return _read(model, prior, ctx)
 
     monkeypatch.setattr(_PositiveVersion, "model_validate", validate)
-    declaration = _declared(binding_api.bind_arguments_with_received(_PositiveVersion, handle, label="list_sources arguments"))
+    registration = _declared(binding_api.bind_arguments_with_received(_PositiveVersion, handle, label="list_sources arguments"))
+    declaration = replace(
+        registration,
+        json_schema={"type": "object", "properties": {"patch": {"type": "object"}}, "additionalProperties": False},
+    )
     monkeypatch.setattr(_dispatch, "_DISCOVERY_TOOLS", {**_dispatch._DISCOVERY_TOOLS, "list_sources": declaration})
+    # Public schema validation uses the registry's advertised schema.
+    monkeypatch.setattr(_dispatch, "_TOOL_SCHEMA_BY_NAME", {**_dispatch._TOOL_SCHEMA_BY_NAME, "list_sources": declaration.json_schema})
     if discovery:
         result = _dispatch.execute_discovery_tool_with_context("list_sources", raw, state, context)
     else:
         result = _dispatch.execute_tool("list_sources", raw, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
     assert result.success
-    assert len(models) == len(received) == 1
-    assert received[0].value is raw
+    assert len(models) == len(received) == len(parser_inputs) == 1
+    frozen = received[0].value
+    assert isinstance(frozen, MappingProxyType)
+    assert isinstance(frozen["patch"], MappingProxyType)
+    assert frozen["patch"] is not raw["patch"]
+    assert deep_thaw(frozen) == raw == {"patch": {"name": "original"}}
+    assert parser_inputs[0]["patch"] == {"name": "changed during admission"}
+    assert "version" not in frozen
 
 
-def test_call_declared_tool_handles_both_arms(monkeypatch) -> None:
+def test_call_declared_tool_uses_bound_model_admission(monkeypatch) -> None:
     from tests.helpers import composer_tool_calls
 
     state, context = _empty_state(), _context()
@@ -615,31 +624,23 @@ _EXTRA_SAFE_LABELS = frozenset(
 _EXTRA_SCHEMA_EXPECTATIONS = frozenset({"request_interpretation_review arguments"})
 
 
-def _assert_coverage(declarations: tuple[ToolDeclaration, ...], pending_names: tuple[str, ...], fixture_names: tuple[str, ...]) -> None:
-    registered = {declaration.name for declaration in declarations}
-    bound = {declaration.name for declaration in declarations if declaration.binding is not None}
-    pending, fixtures = set(pending_names), set(fixture_names)
-    assert len(pending_names) == len(pending), "A tool is pending in more than one fixture plane."
-    assert len(fixture_names) == len(fixtures), "A tool has more than one parity fixture."
-    assert bound | pending == registered
-    assert not bound & pending
-    assert fixtures | pending == registered
+def test_every_registered_declaration_is_bound() -> None:
+    unbound = [
+        declaration.name for declaration in _REGISTERED_TOOLS if not isinstance(declaration.binding, binding_api.ToolArgumentBinding)
+    ]
+    assert not unbound, f"Registered tools without an argument binding: {unbound}"
 
 
-def test_bound_or_pending_tool_coverage() -> None:
-    _assert_coverage(
-        _REGISTERED_TOOLS,
-        tuple(name for plane in FIXTURE_PLANES for name in plane.PENDING),
-        tuple(fixture.tool_name for fixture in FIXTURES),
-    )
+def test_every_registered_tool_has_one_parity_fixture_in_its_plane() -> None:
+    fixture_names = [fixture.tool_name for fixture in FIXTURES]
+    assert len(fixture_names) == len(set(fixture_names)), "A tool has more than one parity fixture."
+    assert set(fixture_names) == {declaration.name for declaration in _REGISTERED_TOOLS}
     for plane, owners in zip(
         FIXTURE_PLANES,
         (tool_blobs, tool_sources, tool_sessions, tool_generation, tool_transforms, tool_outputs, tool_secrets, tool_reports),
         strict=True,
     ):
-        assert plane.PENDING | {fixture.tool_name for fixture in plane.FIXTURES} == {
-            declaration.name for declaration in owners.TOOLS_IN_MODULE
-        }
+        assert {fixture.tool_name for fixture in plane.FIXTURES} == {declaration.name for declaration in owners.TOOLS_IN_MODULE}
         for fixture in plane.FIXTURES:
             paths = {ToolPath.DIRECT, ToolPath.AUDITED, ToolPath.APPROVAL_REPLAY}
             if _DECLARATIONS_BY_NAME[fixture.tool_name].kind in {ToolKind.DISCOVERY, ToolKind.BLOB_DISCOVERY, ToolKind.SECRET_DISCOVERY}:
@@ -649,11 +650,10 @@ def test_bound_or_pending_tool_coverage() -> None:
 
 def _assert_binding_labels(declarations: Iterable[ToolDeclaration]) -> None:
     for declaration in declarations:
-        if declaration.binding is not None:
-            label = declaration.binding.label
-            assert label == EXPECTED_LABELS[declaration.name]
-            if label in _TOOL_ARGUMENT_SCHEMA_EXPECTATIONS:
-                assert _TOOL_ARGUMENT_SCHEMA_EXPECTATIONS[label] == f"object conforming to {declaration.binding.model.__name__}"
+        label = declaration.binding.label
+        assert label == EXPECTED_LABELS[declaration.name]
+        if label in _TOOL_ARGUMENT_SCHEMA_EXPECTATIONS:
+            assert _TOOL_ARGUMENT_SCHEMA_EXPECTATIONS[label] == f"object conforming to {declaration.binding.model.__name__}"
 
 
 def test_binding_labels_match_legacy_labels_and_protocol_gaps() -> None:
@@ -670,7 +670,7 @@ def test_binding_labels_match_legacy_labels_and_protocol_gaps() -> None:
 def _assert_redaction_model_identity(declarations: Iterable[ToolDeclaration]) -> None:
     for declaration in declarations:
         entry = MANIFEST.get(declaration.name)
-        if declaration.binding is not None and entry is not None and entry.argument_model is not None:
+        if entry is not None and entry.argument_model is not None:
             assert entry.argument_model is declaration.binding.model
 
 
