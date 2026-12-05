@@ -1857,7 +1857,7 @@ def _serialize_source(source: SourceSpec) -> _DiagnosticSourceStatePayload:
         "on_success": stored["on_success"],
         "options": stored["options"],
         "on_validation_failure": stored["on_validation_failure"],
-        "description": stored.get("description"),
+        "description": stored["description"] if "description" in stored else None,
     }
 
 
@@ -1885,20 +1885,20 @@ def _serialize_node(node: NodeSpec) -> _SetPipelineNodePayload:
         "on_success": stored["on_success"],
         "on_error": stored["on_error"],
         "options": stored["options"],
-        "condition": stored.get("condition"),
-        "routes": stored.get("routes") or None,
-        "fork_to": stored.get("fork_to") or None,
-        "branches": stored.get("branches") or None,
-        "policy": stored.get("policy"),
-        "merge": stored.get("merge"),
-        "trigger": stored.get("trigger") or None,
-        "output_mode": stored.get("output_mode"),
-        "expected_output_count": stored.get("expected_output_count"),
-        "timeout_seconds": stored.get("timeout_seconds"),
-        "description": stored.get("description"),
-        "scope_name": stored.get("scope_name"),
-        "scope_opener": stored.get("scope_opener"),
-        "scope_policy": stored.get("scope_policy"),
+        "condition": stored["condition"] if "condition" in stored else None,
+        "routes": stored["routes"] if "routes" in stored and stored["routes"] else None,
+        "fork_to": stored["fork_to"] if "fork_to" in stored and stored["fork_to"] else None,
+        "branches": stored["branches"] if "branches" in stored and stored["branches"] else None,
+        "policy": stored["policy"] if "policy" in stored else None,
+        "merge": stored["merge"] if "merge" in stored else None,
+        "trigger": stored["trigger"] if "trigger" in stored and stored["trigger"] else None,
+        "output_mode": stored["output_mode"] if "output_mode" in stored else None,
+        "expected_output_count": stored["expected_output_count"] if "expected_output_count" in stored else None,
+        "timeout_seconds": stored["timeout_seconds"] if "timeout_seconds" in stored else None,
+        "description": stored["description"] if "description" in stored else None,
+        "scope_name": stored["scope_name"] if "scope_name" in stored else None,
+        "scope_opener": stored["scope_opener"] if "scope_opener" in stored else None,
+        "scope_policy": stored["scope_policy"] if "scope_policy" in stored else None,
     }
 
 
@@ -1910,7 +1910,7 @@ def _serialize_output(output: OutputSpec) -> _DiagnosticOutputStatePayload:
         "plugin": stored["plugin"],
         "options": stored["options"],
         "on_write_failure": stored["on_write_failure"],
-        "description": stored.get("description"),
+        "description": stored["description"] if "description" in stored else None,
     }
 
 
