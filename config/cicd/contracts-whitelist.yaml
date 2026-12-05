@@ -849,17 +849,13 @@ allowed_dict_patterns:
   - "src/elspeth/web/composer/tools/wire_projection.py:decode_wire_arguments:raw"
   - "src/elspeth/web/composer/tools/wire_projection.py:_strip_null:arguments"
   - "src/elspeth/web/composer/tools/wire_projection.py:encode_semantic_arguments:return"
-  - "src/elspeth/web/composer/tools/sources.py:_execute_set_source:args"
   - "src/elspeth/web/composer/tools/transforms.py:_execute_upsert_node:args"
   - "src/elspeth/web/composer/tools/transforms.py:_execute_upsert_edge:args"
   - "src/elspeth/web/composer/tools/transforms.py:_execute_remove_node:args"
   - "src/elspeth/web/composer/tools/transforms.py:_execute_remove_edge:args"
   - "src/elspeth/web/composer/tools/transforms.py:_execute_set_metadata:args"
-  - "src/elspeth/web/composer/tools/outputs.py:_execute_remove_output:args"
   # Handler wrappers normalize signatures for the tool registry (Sub-4x).
   # Arguments are LLM-provided JSON dicts — inherently dynamic.
-  - "src/elspeth/web/composer/tools/sources.py:_handle_set_source:arguments"
-  - "src/elspeth/web/composer/tools/sources.py:_handle_list_sources:arguments"
   - "src/elspeth/web/composer/tools/transforms.py:_handle_list_transforms:arguments"
   - "src/elspeth/web/composer/tools/transforms.py:_handle_list_sinks:arguments"
   - "src/elspeth/web/composer/tools/generation.py:_handle_get_plugin_schema:arguments"
@@ -869,8 +865,6 @@ allowed_dict_patterns:
   - "src/elspeth/web/composer/tools/transforms.py:_handle_remove_node:arguments"
   - "src/elspeth/web/composer/tools/transforms.py:_handle_remove_edge:arguments"
   - "src/elspeth/web/composer/tools/transforms.py:_handle_set_metadata:arguments"
-  - "src/elspeth/web/composer/tools/outputs.py:_handle_set_output:arguments"
-  - "src/elspeth/web/composer/tools/outputs.py:_handle_remove_output:arguments"
   # Blob tool handlers — same pattern as above, LLM-provided arguments
   - "src/elspeth/web/composer/tools/blobs.py:_handle_list_blobs:arguments"
   - "src/elspeth/web/composer/tools/blobs.py:_handle_list_composer_blobs:arguments"
@@ -880,9 +874,6 @@ allowed_dict_patterns:
   - "src/elspeth/web/composer/tools/blobs.py:_set_nested_option:container"
   - "src/elspeth/web/composer/tools/blobs.py:_set_nested_option:return"
   - "src/elspeth/web/composer/tools/blobs.py:_apply_inline_blob_marker:marker"
-  - "src/elspeth/web/composer/tools/sources.py:_execute_set_source_from_blob:arguments"
-  - "src/elspeth/web/composer/tools/sources.py:_execute_set_source_from_blobs:arguments"
-  - "src/elspeth/web/composer/tools/sources.py:_execute_inspect_source:arguments"
   # Recipe slot validation — operator-supplied slot dicts (Tier-3) and the
   # set_pipeline-shaped args dict each recipe builds. Both shapes are
   # documented contracts but inherently dynamic key spaces; capturing them
@@ -964,16 +955,10 @@ allowed_dict_patterns:
   # Pipeline-level set/patch tool handlers — same pattern as above
   - "src/elspeth/web/composer/tools/sessions.py:_execute_set_pipeline:args"
   - "src/elspeth/web/composer/tools/sessions.py:_handle_set_pipeline:arguments"
-  - "src/elspeth/web/composer/tools/sources.py:_execute_patch_source_options:args"
-  - "src/elspeth/web/composer/tools/sources.py:_handle_patch_source_options:arguments"
   - "src/elspeth/web/composer/tools/transforms.py:_execute_patch_node_options:args"
   - "src/elspeth/web/composer/tools/transforms.py:_handle_patch_node_options:arguments"
-  - "src/elspeth/web/composer/tools/outputs.py:_execute_patch_output_options:args"
-  - "src/elspeth/web/composer/tools/outputs.py:_handle_patch_output_options:arguments"
   - "src/elspeth/web/composer/tools/_common.py:_source_options_for_prevalidation:return"
   # Wave 4 tool handlers — same pattern as above, LLM-provided arguments
-  - "src/elspeth/web/composer/tools/sources.py:_execute_clear_source:args"
-  - "src/elspeth/web/composer/tools/sources.py:_handle_clear_source:arguments"
   - "src/elspeth/web/composer/tools/generation.py:_execute_explain_validation_error:args"
   - "src/elspeth/web/composer/tools/generation.py:_execute_get_plugin_assistance:args"
   - "src/elspeth/web/composer/tools/generation.py:_execute_list_models:args"

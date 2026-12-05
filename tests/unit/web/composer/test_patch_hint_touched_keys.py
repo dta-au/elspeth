@@ -20,10 +20,9 @@ from elspeth.plugins.sources.json_source import JSONSource
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tools import ToolContext, ToolResult, execute_tool
-from elspeth.web.composer.tools.outputs import _handle_patch_output_options
-from elspeth.web.composer.tools.sources import _handle_patch_source_options
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.composer_tool_calls import call_declared_tool
 
 Surface = Literal["handler", "dispatch"]
 _FIXED_SCHEMA = {"mode": "fixed", "fields": ["text: str"]}
@@ -72,8 +71,7 @@ def _state(*, source_plugin: str = "csv", output_format: str = "jsonl") -> Compo
 def _call(surface: Surface, tool: str, arguments: dict[str, object], state: CompositionState) -> ToolResult:
     context = _context()
     if surface == "handler":
-        handler = _handle_patch_source_options if tool == "patch_source_options" else _handle_patch_output_options
-        return handler(arguments, state, context)
+        return call_declared_tool(tool, arguments, state, context)
     return execute_tool(tool, arguments, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
 
 

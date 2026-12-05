@@ -21,13 +21,13 @@ from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
-from elspeth.web.composer.tools.sources import _execute_set_source_from_blobs
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import sessions_table
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
 from tests.fixtures.resource_identity import UUID_SPELLINGS, uuid_spelling
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
@@ -110,7 +110,7 @@ def _first_error(result) -> str:
 def _run(harness, arguments: dict[str, Any], state: CompositionState | None = None):
     engine, _, session_id = harness
     context = _trained_tool_context(_catalog_with_blob_rows(), session_engine=engine, session_id=session_id)
-    return _execute_set_source_from_blobs(arguments, state or _empty_state(), context)
+    return call_declared_tool("set_source_from_blobs", arguments, state or _empty_state(), context)
 
 
 class TestSetSourceFromBlobs:
