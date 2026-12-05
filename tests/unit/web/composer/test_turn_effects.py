@@ -3,6 +3,7 @@
 import json
 from dataclasses import replace
 from datetime import UTC, datetime
+from typing import Literal
 from uuid import UUID, uuid4
 
 import pytest
@@ -10,13 +11,15 @@ import pytest
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationFence, SessionOperationKind
+from elspeth.web.composer import turn_effects
 from elspeth.web.composer.advisor_output import AdvisorAbandonmentResponse
 from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
 from elspeth.web.composer.protocol import RetainedOperationContext
 from elspeth.web.composer.state import CompositionState, PipelineMetadata, ValidationSummary
 from elspeth.web.composer.tools import ToolResult
-from elspeth.web.composer.turn_effects import TurnEvidence
+from elspeth.web.composer.turn_effects import DeliveryScope, TurnEvidence
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions._persist_payload import CommittedCheckpointWitness
 from elspeth.web.sessions.protocol import CompositionStateRecord
@@ -266,6 +269,39 @@ def _evidence():
     )
 
 
+@pytest.mark.parametrize("table", ("generations", "pages", "calls"))
+def test_delivery_state_initializes_each_owned_scope(monkeypatch, table):
+    def assert_total():
+        evidence = _evidence()
+        tables = {
+            "generations": evidence._delivery_generations,
+            "pages": evidence._current_pages,
+            "calls": evidence._current_calls,
+        }
+        keys = tables[table].keys()
+        scopes = set(literal_values(turn_effects.DeliveryScope))
+        assert keys == scopes, f"{table}: missing={sorted(scopes - keys)}, extra={sorted(keys - scopes)}"
+
+    assert_total()
+    with monkeypatch.context() as change:
+        extended = Literal[*literal_values(DeliveryScope), "future_scope"]
+        change.setattr(turn_effects, "DeliveryScope", extended)
+        with pytest.raises(AssertionError, match="future_scope"):
+            assert_total()
+    assert_total()
+
+
+@pytest.mark.parametrize("scope", (*literal_values(DeliveryScope), "foreign_scope"))
+def test_candidate_review_admits_only_owned_delivery_scopes(scope):
+    evidence = _evidence()
+    if scope == "foreign_scope":
+        with pytest.raises(TypeError, match="owned delivery scope"):
+            evidence.review_candidate(candidate="Ready", request="Inspect", current_state=_state(), scope=scope)
+    else:
+        review = evidence.review_candidate(candidate="Ready", request="Inspect", current_state=_state(), scope=scope)
+        assert json.loads(review.provider_payload_json)["candidate_reply"] == "Ready"
+
+
 def _abandonment_snapshot(seed="policy"):
     return PluginAvailabilitySnapshot.create(
         policy_hash=stable_hash(seed),
@@ -497,6 +533,23 @@ def test_blob_coverage_requires_new_retained_call_and_only_current_selected_page
     assert evidence.inspection_coverage("primary")[0].ranges == ((0, 3),)
     assert not evidence.inspection_coverage("primary")[0].complete
     assert evidence.historical_inspection_coverage()[0].complete
+
+
+@pytest.mark.parametrize("scope", literal_values(DeliveryScope))
+def test_conflicting_registration_clears_current_delivery_for_each_scope(scope):
+    evidence = _evidence()
+    admitted, content = _page(0, 6)
+    assert evidence.register_blob_page(tool_call_id="page", admitted=admitted, selected_content=content, producer_call_id="producer")
+    messages = [{"role": "tool", "tool_call_id": "page", "content": content}]
+    attempt = evidence.prepare_delivery(messages, previous_calls=(), tools=None, scope=scope)
+    assert evidence.confirm_delivery(attempt, (_delivery_call(messages),))
+    assert evidence.current_call_id(scope) == "physical"
+    assert evidence.inspection_coverage(scope)[0].complete
+
+    other, other_content = _page(0, 6, content_hash="b" * 64)
+    assert not evidence.register_blob_page(tool_call_id="page", admitted=other, selected_content=other_content, producer_call_id="producer")
+    assert evidence.current_call_id(scope) is None
+    assert evidence.inspection_coverage(scope) == ()
 
 
 @pytest.mark.parametrize("change", ("content", "tool_id", "role", "duplicate", "omitted", "old_audit", "wrong_hash", "failed_audit"))

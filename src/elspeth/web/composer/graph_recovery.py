@@ -13,6 +13,7 @@ from typing import Literal
 from pydantic import TypeAdapter, ValidationError
 
 from elspeth.contracts.hashing import canonical_json
+from elspeth.contracts.literal_values import literal_values
 from elspeth.web.composer.state import (
     CompositionState,
     EdgeSpec,
@@ -29,11 +30,12 @@ from elspeth.web.composer.state import (
 from elspeth.web.resource_identity import canonical_resource_uuid
 
 GraphRecoveryAction = Literal["park", "reset_to_turn_start", "reset_to_safe_checkpoint", "restore_parked_graph"]
+_GRAPH_RECOVERY_ACTIONS = frozenset(literal_values(GraphRecoveryAction))
 
 
 def _require_recovery_action(value: object) -> None:
     """Check the runtime constructor boundary independently of Literal typing."""
-    if type(value) is not str or value not in ("park", "reset_to_turn_start", "reset_to_safe_checkpoint", "restore_parked_graph"):
+    if type(value) is not str or value not in _GRAPH_RECOVERY_ACTIONS:
         raise ValueError("Graph recovery action is invalid")
 
 

@@ -357,3 +357,34 @@ def test_metric_emission_failure_stays_subordinate_to_the_settled_request(monkey
 
     assert module.finish_composer_request_metrics(token, status="completed") is None
     assert failures == [("request", "RuntimeError")]
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", "timed_out", "cancelled"])
+def test_provider_request_records_each_terminal_status(monkeypatch: pytest.MonkeyPatch, status) -> None:
+    from elspeth.web.composer import provider_telemetry as module
+
+    duration, calls = _Instrument(), _Instrument()
+    monkeypatch.setattr(module, "_REQUEST_DURATION", duration)
+    monkeypatch.setattr(module, "_REQUEST_PROVIDER_CALLS", calls)
+    token = module.begin_composer_request_metrics(surface="freeform")
+    module.mark_composer_request_terminal(status)
+    module.finish_composer_request_metrics(token, status=status)
+
+    assert [labels for _, labels in duration.points] == [{"surface": "freeform", "status": status}]
+    assert calls.points == [(0, {"surface": "freeform", "status": status})]
+
+
+@pytest.mark.parametrize(("surface", "status"), [("unlisted", "completed"), ("freeform", "unlisted")])
+def test_provider_request_refuses_unknown_surface_or_status(monkeypatch: pytest.MonkeyPatch, surface, status) -> None:
+    from elspeth.web.composer import provider_telemetry as module
+
+    duration, calls = _Instrument(), _Instrument()
+    monkeypatch.setattr(module, "_REQUEST_DURATION", duration)
+    monkeypatch.setattr(module, "_REQUEST_PROVIDER_CALLS", calls)
+    if surface == "unlisted":
+        with pytest.raises(ValueError, match="telemetry surface"):
+            module.begin_composer_request_metrics(surface=surface)
+    else:
+        token = module.begin_composer_request_metrics(surface=surface)
+        module.finish_composer_request_metrics(token, status=status)
+    assert duration.points == calls.points == []

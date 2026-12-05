@@ -15,13 +15,14 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict
 from uuid import UUID, uuid4
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
 from elspeth.contracts.hashing import is_lower_sha256_hex
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.prompt_guard import (
     PROMPT_GUARD_MAX_TEXT_CHARACTERS,
     PromptGuardCall,
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
     from elspeth.web.prompt_guard_config import PromptGuardSettings
 
 _USER_PROMPT: ContextVar[str | None] = ContextVar("composer_prompt_guard_user", default=None)
+_PROMPT_GUARD_MODES: Final = literal_values(PromptGuardMode)
 
 
 class _GuardAuditCheck(TypedDict):
@@ -858,7 +860,7 @@ async def enforce_prompt_guard(
     thinking_parts: tuple[PromptGuardThinkingParts | None, ...] | None = None,
 ) -> None:
     """Audit a complete check before any protected model admission or dispatch."""
-    if mode not in ("required", "debug-when-unconfigured"):
+    if mode not in _PROMPT_GUARD_MODES:
         raise AuditIntegrityError("Prompt guard mode is outside its closed vocabulary")
     if (mount is not None and type(mount) is not PromptGuardMount) or type(provider_custody) is not ProviderCallCustody:
         raise AuditIntegrityError("Configured prompt guard requires exact mount and fenced invocation custody")

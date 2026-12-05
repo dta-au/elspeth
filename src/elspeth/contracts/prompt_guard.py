@@ -9,10 +9,12 @@ from contextlib import AbstractAsyncContextManager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Literal
+from types import MappingProxyType
+from typing import Any, Final, Literal
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import is_lower_sha256_hex
+from elspeth.contracts.literal_values import literal_values
 
 PromptGuardRole = Literal["composer", "advisor"]
 PromptGuardMode = Literal["required", "debug-when-unconfigured"]
@@ -20,6 +22,17 @@ PromptGuardDisposition = Literal["allow", "blocked", "unavailable", "cancelled",
 PromptGuardReason = Literal[
     "clean", "policy_blocked", "service_error", "timeout", "invalid_response", "unsupported_input", "cancelled", "guard_not_configured"
 ]
+
+_PROMPT_GUARD_ROLES: Final = literal_values(PromptGuardRole)
+_PROMPT_GUARD_REASONS_BY_DISPOSITION: Final[Mapping[PromptGuardDisposition, tuple[PromptGuardReason, ...]]] = MappingProxyType(
+    {
+        "allow": ("clean",),
+        "blocked": ("policy_blocked",),
+        "unavailable": ("service_error", "timeout", "invalid_response", "unsupported_input", "guard_not_configured"),
+        "cancelled": ("cancelled",),
+        "debug_bypass": ("guard_not_configured",),
+    }
+)
 
 PROMPT_GUARD_TRUST_KEY = "_elspeth_prompt_guard_trust"
 PROMPT_GUARD_CONTENT_PARTS_KEY = "_elspeth_prompt_guard_content_parts"
@@ -241,7 +254,7 @@ class PromptGuardRequest:
     request_hash: str
 
     def __post_init__(self) -> None:
-        if self.role not in ("composer", "advisor"):
+        if self.role not in _PROMPT_GUARD_ROLES:
             raise AuditIntegrityError("Prompt guard target is outside its closed vocabulary")
         if type(self.user_prompt) is not str or type(self.documents) is not tuple or any(type(item) is not str for item in self.documents):
             raise AuditIntegrityError("Prompt guard content lacks immutable text provenance")
@@ -257,13 +270,7 @@ class PromptGuardDecision:
     reason: PromptGuardReason
 
     def __post_init__(self) -> None:
-        pairs = {
-            "allow": ("clean",),
-            "blocked": ("policy_blocked",),
-            "unavailable": ("service_error", "timeout", "invalid_response", "unsupported_input", "guard_not_configured"),
-            "cancelled": ("cancelled",),
-            "debug_bypass": ("guard_not_configured",),
-        }
+        pairs = _PROMPT_GUARD_REASONS_BY_DISPOSITION
         if self.disposition not in pairs or self.reason not in pairs[self.disposition]:
             raise AuditIntegrityError("Prompt guard decision is outside its closed coherent vocabulary")
 
