@@ -2228,6 +2228,27 @@ def explain_withheld_validation_code(code: str) -> tuple[str, str] | None:
     return _WITHHELD_VALIDATION_GUIDANCE
 
 
+class _ExplanationWithoutCodePayload(TypedDict):
+    error_text: str
+    explanation: str
+    suggested_fix: str
+
+
+class _ExplanationWithCodePayload(TypedDict):
+    error_text: str
+    error_code: str
+    explanation: str
+    suggested_fix: str
+
+
+def _explanation_without_code_payload(error_text: str, explanation: str, suggested_fix: str) -> _ExplanationWithoutCodePayload:
+    return {"error_text": error_text, "explanation": explanation, "suggested_fix": suggested_fix}
+
+
+def _explanation_with_code_payload(error_text: str, error_code: str, explanation: str, suggested_fix: str) -> _ExplanationWithCodePayload:
+    return {"error_text": error_text, "error_code": error_code, "explanation": explanation, "suggested_fix": suggested_fix}
+
+
 def _execute_explain_validation_error(
     args: dict[str, Any],
     state: CompositionState,
@@ -2245,11 +2266,11 @@ def _execute_explain_validation_error(
             updated_state=state,
             validation=validation,
             affected_nodes=(),
-            data={
-                "error_text": error_text,
-                "explanation": "A union merge encountered more than one value for the same field and its runtime collision policy failed that merge group.",
-                "suggested_fix": "Inspect the contributing branches in run diagnostics and give independent results distinct field names. The collision policy is external runtime configuration; Composer cannot author it.",
-            },
+            data=_explanation_without_code_payload(
+                error_text,
+                "A union merge encountered more than one value for the same field and its runtime collision policy failed that merge group.",
+                "Inspect the contributing branches in run diagnostics and give independent results distinct field names. The collision policy is external runtime configuration; Composer cannot author it.",
+            ),
         )
     exact = explain_validation_code(error_text)
     if exact is not None:
@@ -2259,7 +2280,7 @@ def _execute_explain_validation_error(
             updated_state=state,
             validation=validation,
             affected_nodes=(),
-            data={"error_text": error_text, "error_code": error_text, "explanation": explanation, "suggested_fix": fix},
+            data=_explanation_with_code_payload(error_text, error_text, explanation, fix),
         )
     for record in _VALIDATION_ERROR_PATTERNS:
         pattern, explanation, fix = record
@@ -2272,17 +2293,17 @@ def _execute_explain_validation_error(
                 (code for code in codes if code.lower() in error_text.lower()),
                 codes[0] if len(codes) == 1 else None,
             )
+            suggested_fix = _augment_with_expected_hint(fix, error_text)
             return ToolResult(
                 success=True,
                 updated_state=state,
                 validation=validation,
                 affected_nodes=(),
-                data={
-                    "error_text": error_text,
-                    **({"error_code": matched_code} if matched_code is not None else {}),
-                    "explanation": explanation,
-                    "suggested_fix": _augment_with_expected_hint(fix, error_text),
-                },
+                data=(
+                    _explanation_with_code_payload(error_text, matched_code, explanation, suggested_fix)
+                    if matched_code is not None
+                    else _explanation_without_code_payload(error_text, explanation, suggested_fix)
+                ),
             )
     # Fuzzy route: live planners pass junk like "ValidationError" or
     # "node:X ValidationError validation_error" instead of the message or the
@@ -2301,12 +2322,7 @@ def _execute_explain_validation_error(
                 updated_state=state,
                 validation=validation,
                 affected_nodes=(),
-                data={
-                    "error_text": error_text,
-                    "error_code": code,
-                    "explanation": explanation,
-                    "suggested_fix": _augment_with_expected_hint(fix, error_text),
-                },
+                data=_explanation_with_code_payload(error_text, code, explanation, _augment_with_expected_hint(fix, error_text)),
             )
     # No match at all — teach usage instead of an unhelpful generic. The codes
     # are a public static catalogue, so listing them leaks nothing — but ONLY
@@ -2319,15 +2335,15 @@ def _execute_explain_validation_error(
         updated_state=state,
         validation=validation,
         affected_nodes=(),
-        data={
-            "error_text": error_text,
-            "explanation": "The text does not match any known validation message or closed error_code.",
-            "suggested_fix": _augment_with_expected_hint(
+        data=_explanation_without_code_payload(
+            error_text,
+            "The text does not match any known validation message or closed error_code.",
+            _augment_with_expected_hint(
                 "Call explain_validation_error with the exact error_code string from the rejection "
                 "feedback's validation.errors[].error_code. Closed codes: " + ", ".join(_CLOSED_VALIDATION_ERROR_CODES) + ".",
                 error_text,
             ),
-        },
+        ),
     )
 
 
@@ -2530,6 +2546,15 @@ class AuditInfoResponse:
     audit_export_summary: str
 
 
+class _AuditInfoPayload(TypedDict):
+    """Fixed dictionary emitted before selected response admission."""
+
+    enabled: Literal[True]
+    composer_modifiable: Literal[False]
+    summary: str
+    audit_export_summary: str
+
+
 def _admit_audit_info(value: object) -> AuditInfoResponse:
     if type(value) is AuditInfoResponse:
         enabled = value.enabled
@@ -2581,7 +2606,7 @@ def _execute_get_audit_info(
     does not need the URL itself.
     """
     del context  # unused; signature uniformity with the other handlers.
-    payload = {
+    payload: _AuditInfoPayload = {
         "enabled": True,
         "composer_modifiable": False,
         "summary": (

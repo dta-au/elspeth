@@ -7,12 +7,15 @@ import re
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
+from types import MappingProxyType
+from unittest.mock import patch
 from uuid import UUID
 
 import pytest
 from sqlalchemy import func, select
 
 from elspeth.contracts.enums import CreationModality
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.core.blobs_inline import BLOB_INLINE_PER_REF_BYTE_CAP
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer.inline_prompt_limit import inline_prompt_counts, new_long_inline_prompt
@@ -27,6 +30,7 @@ from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import SourceSpec
 from elspeth.web.composer.tool_batch import _finalize_complete_set_pipeline_candidate
 from elspeth.web.composer.tools import _execute_set_pipeline, build_set_pipeline_candidate, execute_tool
+from elspeth.web.composer.tools import sessions as sessions_tools
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.sessions.models import blobs_table
@@ -205,7 +209,11 @@ def test_set_pipeline_directly_creates_and_binds_prompt_file(tmp_path: Path) -> 
         user_message_id=message_id,
         user_message_content=content,
     )
-    with fenced_operation_context(engine, session_id) as operation:
+    with (
+        fenced_operation_context(engine, session_id) as operation,
+        patch.object(sessions_tools, "build_set_pipeline_candidate", wraps=sessions_tools.build_set_pipeline_candidate) as builds,
+        patch.object(sessions_tools, "_prevalidate_sink", wraps=sessions_tools._prevalidate_sink) as sink_prevalidation,
+    ):
         result = _execute_set_pipeline(
             args,
             _empty_state(),
@@ -216,6 +224,16 @@ def test_set_pipeline_directly_creates_and_binds_prompt_file(tmp_path: Path) -> 
             ),
         )
     assert result.success and result.validation.is_valid
+    assert builds.call_count == 2
+    original, custody = [call.args[0] for call in builds.call_args_list]
+    assert original is args
+    assert type(original["outputs"]) is list
+    assert type(custody["outputs"]) is tuple and type(custody["outputs"][0]) is MappingProxyType
+    assert "options" in original["outputs"][0] and "options" in custody["outputs"][0]
+    assert deep_thaw(custody["outputs"]) == original["outputs"]
+    # Revalidation of the frozen retry retains supplied options, so the
+    # omitted-options hint path never prevalidates either build an extra time.
+    assert sink_prevalidation.call_count == 2
     marker = result.updated_state.nodes[0].options["prompt_template"]
     assert marker["mode"] == "inline_content"
     with engine.begin() as conn:

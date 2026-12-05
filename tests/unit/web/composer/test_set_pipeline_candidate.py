@@ -13,6 +13,7 @@ from copy import deepcopy
 from dataclasses import FrozenInstanceError, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 from unittest.mock import MagicMock, patch
 from uuid import UUID, uuid4
@@ -23,7 +24,7 @@ from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.freeze import deep_freeze, deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl, content_hash
@@ -123,28 +124,33 @@ def test_build_set_pipeline_candidate_constructs_without_publishing(tmp_path: Pa
     assert state == _empty_state()
 
 
-@pytest.mark.parametrize(
-    ("output_container", "supplied", "missing_hint"),
-    [
-        pytest.param(list, False, True, id="list-omitted"),
-        pytest.param(list, True, False, id="list-empty"),
-        pytest.param(tuple, False, True, id="tuple-omitted"),
-        pytest.param(tuple, True, True, id="tuple-empty"),
-    ],
-)
-def test_output_option_presence_keeps_release_repair_for_direct_containers(
-    tmp_path: Path, output_container: type[list] | type[tuple], supplied: bool, missing_hint: bool
-) -> None:
+def _output_presence_args(tmp_path: Path, container: str, options: str) -> Any:
     args = _linear_args(tmp_path)
-    if supplied:
-        args["outputs"][0]["options"] = {}
-    else:
+    if options == "omitted":
         del args["outputs"][0]["options"]
-    args["outputs"] = output_container(args["outputs"])
+    elif options == "empty":
+        args["outputs"][0]["options"] = {}
+    if container == "tuple":
+        args["outputs"] = tuple(args["outputs"])
+    elif container == "deep-freeze":
+        args = deep_freeze(args)
+        assert type(args["outputs"]) is tuple
+        assert type(args["outputs"][0]) is MappingProxyType
+    return args
+
+
+@pytest.mark.parametrize("container", ["list", "tuple", "deep-freeze"])
+@pytest.mark.parametrize("options", ["omitted", "empty", "populated"])
+def test_output_option_presence_comes_from_admission(tmp_path: Path, container: str, options: str) -> None:
+    args = _output_presence_args(tmp_path, container, options)
     state = _empty_state()
 
     candidate = build_set_pipeline_candidate(args, state, _trained_context(data_dir=tmp_path))
 
+    if options == "populated":
+        assert candidate.acceptable, candidate.result.validation.errors
+        assert candidate.result.updated_state.version == state.version + 1
+        return
     assert not candidate.acceptable
     assert candidate.result.updated_state is state
     assert candidate.prepared_inline_blob is None
@@ -165,7 +171,46 @@ def test_output_option_presence_keeps_release_repair_for_direct_containers(
         '"options": {"path": "outputs/main.json", "schema": {"mode": "observed"}, "mode": "write", '
         '"collision_policy": "auto_increment"}, "on_write_failure": "discard"}. Empty options were rejected: '
     )
-    assert error.message == f"Output 'main': {repair if missing_hint else ''}{common}"
+    assert error.message == f"Output 'main': {repair if options == 'omitted' else ''}{common}"
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ("omitted", ["prevalidation", "collision"]),
+        ("empty", ["credential", "path", "prevalidation"]),
+        ("populated", ["credential", "path", "prevalidation", "collision"]),
+    ],
+)
+def test_frozen_output_keeps_gate_order_for_its_admitted_presence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: str, expected: list[str]
+) -> None:
+    events: list[str] = []
+
+    def observe(label: str, original: Any) -> Any:
+        def call(*args: Any, **kwargs: Any) -> Any:
+            if label != "credential" or kwargs.get("component_type") == "output":
+                events.append(label)
+            return original(*args, **kwargs)
+
+        return call
+
+    monkeypatch.setattr(sessions_tools, "_prevalidate_sink", observe("prevalidation", sessions_tools._prevalidate_sink))
+    monkeypatch.setattr(
+        sessions_tools,
+        "validate_composer_file_sink_collision_policy",
+        observe("collision", sessions_tools.validate_composer_file_sink_collision_policy),
+    )
+    monkeypatch.setattr(
+        sessions_tools,
+        "_candidate_credential_wiring_contract_failure",
+        observe("credential", sessions_tools._candidate_credential_wiring_contract_failure),
+    )
+    monkeypatch.setattr(sessions_tools, "_validate_sink_path", observe("path", sessions_tools._validate_sink_path))
+    args = _output_presence_args(tmp_path, "deep-freeze", options)
+    candidate = build_set_pipeline_candidate(args, _empty_state(), _trained_context(data_dir=tmp_path))
+    assert candidate.acceptable is (options == "populated")
+    assert events == expected
 
 
 def test_omitted_on_error_refuses_transform_and_aggregation_but_preserves_gate_fail_fast(

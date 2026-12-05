@@ -1127,6 +1127,31 @@ class ToolResult:
         return result
 
 
+class _StateDiffCollectionChanges(TypedDict):
+    # Restored source names, node IDs, edge IDs and sink names may be unchecked.
+    added: list[object]
+    removed: list[object]
+    modified: list[object]
+
+
+class _StateDiffBody(TypedDict):
+    # The historical reader does not guarantee an int for the saved version.
+    from_version: object
+    sources_changed: bool
+    metadata_changed: bool
+    nodes: _StateDiffCollectionChanges
+    edges: _StateDiffCollectionChanges
+    outputs: _StateDiffCollectionChanges
+    baseline_kind: NotRequired[Literal["request_start", "last_validated"]]
+    sources: NotRequired[_StateDiffCollectionChanges]
+
+
+class _StateDiffPayload(_StateDiffBody):
+    warnings_introduced: list[str]
+    warnings_resolved: list[str]
+    total_changes: int
+
+
 def diff_states(
     baseline: CompositionState,
     current: CompositionState,
@@ -1134,11 +1159,11 @@ def diff_states(
     baseline_validation: ValidationSummary | None = None,
     baseline_kind: Literal["request_start", "last_validated"] | None = None,
     current_validation: ValidationSummary | None = None,
-) -> dict[str, Any]:
+) -> _StateDiffPayload:
     """Compare two composition states and return a structured change summary.
 
     Reports added, removed, and modified sources/nodes/edges/outputs, plus
-    and metadata changes. Used by the diff_pipeline MCP tool (B5).
+    metadata changes. Used by the diff_pipeline tool.
 
     Args:
         baseline_validation: Pre-computed validation for the baseline state.
@@ -1150,7 +1175,7 @@ def diff_states(
     # ``data`` would be a twin — the same shape 3a20129be removed from
     # get_pipeline_state one file away (systems seat SYS-R3-5).
     # ``from_version`` stays: it is a fact the envelope does not carry.
-    changes: dict[str, Any] = {
+    changes: _StateDiffBody = {
         "from_version": baseline.version,
         "sources_changed": False,
         "metadata_changed": False,
@@ -1166,10 +1191,11 @@ def diff_states(
         changes["sources_changed"] = True
         baseline_names = set(baseline.sources)
         current_names = set(current.sources)
+        # Keep the sorted results as plain lists whose historical names stay opaque.
         changes["sources"] = {
-            "added": sorted(current_names - baseline_names),
-            "removed": sorted(baseline_names - current_names),
-            "modified": sorted(name for name in baseline_names & current_names if baseline.sources[name] != current.sources[name]),
+            "added": [*sorted(current_names - baseline_names)],
+            "removed": [*sorted(baseline_names - current_names)],
+            "modified": [*sorted(name for name in baseline_names & current_names if baseline.sources[name] != current.sources[name])],
         }
 
     # Metadata
@@ -1219,15 +1245,22 @@ def diff_states(
         current_validation = current.validate()
     baseline_warnings = {e.message for e in baseline_validation.warnings}
     current_warnings = {e.message for e in current_validation.warnings}
-    changes["warnings_introduced"] = sorted(current_warnings - baseline_warnings)
-    changes["warnings_resolved"] = sorted(baseline_warnings - current_warnings)
+    warnings_introduced = sorted(current_warnings - baseline_warnings)
+    warnings_resolved = sorted(baseline_warnings - current_warnings)
 
     # Summary stats
-    total = sum(len(changes[k][action]) for k in ("nodes", "edges", "outputs") for action in ("added", "removed", "modified"))
+    total = sum(
+        len(group["added"]) + len(group["removed"]) + len(group["modified"])
+        for group in (changes["nodes"], changes["edges"], changes["outputs"])
+    )
     total += int(changes["sources_changed"]) + int(changes["metadata_changed"])
-    changes["total_changes"] = total
 
-    return changes
+    return {
+        **changes,
+        "warnings_introduced": warnings_introduced,
+        "warnings_resolved": warnings_resolved,
+        "total_changes": total,
+    }
 
 
 def _validate_mutation_arguments[ModelT: BaseModel](model: type[ModelT], arguments: object, argument_name: str) -> ModelT:
