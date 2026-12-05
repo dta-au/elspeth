@@ -849,20 +849,8 @@ allowed_dict_patterns:
   - "src/elspeth/web/composer/tools/wire_projection.py:decode_wire_arguments:raw"
   - "src/elspeth/web/composer/tools/wire_projection.py:_strip_null:arguments"
   - "src/elspeth/web/composer/tools/wire_projection.py:encode_semantic_arguments:return"
-  - "src/elspeth/web/composer/tools/transforms.py:_execute_upsert_node:args"
-  - "src/elspeth/web/composer/tools/transforms.py:_execute_upsert_edge:args"
-  - "src/elspeth/web/composer/tools/transforms.py:_execute_remove_node:args"
-  - "src/elspeth/web/composer/tools/transforms.py:_execute_remove_edge:args"
-  - "src/elspeth/web/composer/tools/transforms.py:_execute_set_metadata:args"
   # Handler wrappers normalize signatures for the tool registry (Sub-4x).
   # Arguments are LLM-provided JSON dicts — inherently dynamic.
-  - "src/elspeth/web/composer/tools/transforms.py:_handle_list_transforms:arguments"
-  - "src/elspeth/web/composer/tools/transforms.py:_handle_list_sinks:arguments"
-  - "src/elspeth/web/composer/tools/transforms.py:_handle_upsert_node:arguments"
-  - "src/elspeth/web/composer/tools/transforms.py:_handle_upsert_edge:arguments"
-  - "src/elspeth/web/composer/tools/transforms.py:_handle_remove_node:arguments"
-  - "src/elspeth/web/composer/tools/transforms.py:_handle_remove_edge:arguments"
-  - "src/elspeth/web/composer/tools/transforms.py:_handle_set_metadata:arguments"
   # Blob tool handlers — same pattern as above, LLM-provided arguments
   # Blob inline marker patching writes into dynamic plugin option dicts; the
   # validated marker grammar lives in contracts/blobs_inline.py.
@@ -945,8 +933,6 @@ allowed_dict_patterns:
   - "src/elspeth/web/composer/tools/_common.py:_apply_merge_patch:patch"
   - "src/elspeth/web/composer/tools/_common.py:_apply_merge_patch:return"
   # Pipeline-level set/patch tool handlers — same pattern as above
-  - "src/elspeth/web/composer/tools/transforms.py:_execute_patch_node_options:args"
-  - "src/elspeth/web/composer/tools/transforms.py:_handle_patch_node_options:arguments"
   - "src/elspeth/web/composer/tools/_common.py:_source_options_for_prevalidation:return"
   # Wave 4 tool handlers — same pattern as above, LLM-provided arguments
   - "src/elspeth/web/composer/redaction.py:redact_source_storage_path:state_dict"
@@ -1091,8 +1077,6 @@ allowed_dict_patterns:
   - "src/elspeth/web/execution/export_marking.py:operator_marked_config_dict:return"
   - "src/elspeth/web/execution/service.py:_trained_operator_catalog_and_snapshot:kwargs"
   - "src/elspeth/web/composer/tools/transforms.py:_normalized_splice_node_projection:return"
-  - "src/elspeth/web/composer/tools/transforms.py:_execute_splice_transform:args"
-  - "src/elspeth/web/composer/tools/transforms.py:_handle_splice_transform:arguments"
   - "src/elspeth/plugins/sinks/text_sink.py:TextSink.__init__:config"
   - "src/elspeth/plugins/sinks/text_sink.py:TextSink.write:rows (list)"
   - "src/elspeth/plugins/sinks/document_sink.py:DocumentSink.__init__:config"

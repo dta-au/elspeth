@@ -916,9 +916,9 @@ files:
     Mapping[str, Any]: 1
     dict[str, Any]: 5
   src/elspeth/web/composer/tools/transforms.py:
-    Mapping[str, Any]: 8
-    dict[str, Any]: 19
-    dict[str, object]: 4
+    Mapping[str, Any]: 7
+    dict[str, Any]: 3
+    dict[str, object]: 2
   src/elspeth/web/composer/tools/wire_projection.py:
     Mapping[str, Any]: 7
     boundary: 1
@@ -1077,10 +1077,10 @@ files:
   src/elspeth/web/shareable_reviews/service.py:
     dict[str, object]: 1
 totals:
-  Mapping[str, Any]: 794
+  Mapping[str, Any]: 793
   Mapping[str, object]: 311
   MutableMapping[str, Any]: 9
   boundary: 69
-  dict[str, Any]: 996
-  dict[str, object]: 392
-  soft: 2502
+  dict[str, Any]: 980
+  dict[str, object]: 390
+  soft: 2483

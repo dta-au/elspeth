@@ -261,6 +261,24 @@ def test_effects_and_proposal_summary_expose_only_target_and_count() -> None:
     }
 
 
+def test_prospective_effects_require_admitted_substring_arguments() -> None:
+    from elspeth.web.composer.tools._registry import resolve_tool_effects
+    from elspeth.web.composer.tools.declarations import EffectDomain, ToolEffects
+
+    args = _edit("Classify ", "Classify", "Assess")
+    target = {"kind": "prompt_part", "node_id": "code_themes", "part_index": 0}
+    valid = args | {"target": target}
+    invalid = args | {"target": target | {"part_index": 0.0}}
+
+    assert resolve_tool_effects("change_substring", valid).domains == (
+        EffectDomain.GRAPH,
+        EffectDomain.VALIDATION,
+        EffectDomain.YAML,
+        EffectDomain.INTERPRETATION,
+    )
+    assert resolve_tool_effects("change_substring", invalid) == ToolEffects()
+
+
 @pytest.mark.asyncio
 async def test_batch_inspection_refuses_until_checkpoint_then_edit_can_continue(tmp_path: Path) -> None:
     import asyncio
