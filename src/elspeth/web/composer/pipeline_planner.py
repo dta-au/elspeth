@@ -263,36 +263,9 @@ _MAX_CONSECUTIVE_ARGUMENT_REJECTIONS: Final[int] = 6
 
 
 def _valid_information_key(key: str) -> bool:
-    return key in {
-        _PIPELINE_CURRENT_INFORMATION,
-        _CATALOG_SELECTION_INFORMATION,
-        *_CATALOG_DETAIL_INFORMATION_BY_TOOL.values(),
-        "pipeline.full",
-        "pipeline.structure",
-        "pipeline.source",
-        "model.catalog",
-        "blob.index.session",
-        "blob.index.composer",
-        "secret.index",
-        "audit.info",
-        "expression.grammar",
-        "pipeline.preview",
-        "pipeline.diff",
-    } or key.startswith(
-        (
-            "pipeline.component:",
-            "pipeline.field:",
-            "plugin.schema:",
-            "plugin.assistance:",
-            "blob.metadata:",
-            "blob.inspection:",
-            "blob.content:",
-            "blob.attachment:",
-            "validation.code:",
-            "secret.reference:",
-            "model.catalog.",
-        )
-    )
+    # The audit class is valid, but the manifest records the transform
+    # inventory as selection, not catalog details.
+    return key != ComposerPlannerInformationClass.CATALOG_DETAILS_TRANSFORM.value and _lookup_planner_information_class(key) is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -801,18 +774,24 @@ class PipelinePlannerError(RuntimeError):
     the provider rejected as too large (detail code ``context_ceiling_provider``):
     over the model's context limit, or as a request (HTTP 413). The user's text
     is chosen by it.
+
+    The admitted semantic planner_code also has a plain-string projection,
+    code, for HTTP, logging, and physical audit.
     """
 
     def __init__(
         self,
         message: str,
         *,
-        code: str,
+        code: ComposerPlannerCode,
         detail_codes: tuple[str, ...] = (),
         provider_size_reason: ProviderSizeReason | None = None,
     ) -> None:
+        if type(code) is not ComposerPlannerCode:
+            raise TypeError("code must be ComposerPlannerCode")
         super().__init__(message)
-        self.code = code
+        self.planner_code = code
+        self.code = code.value
         self.detail_codes = detail_codes
         self.provider_size_reason = provider_size_reason
 
@@ -825,7 +804,7 @@ def _planner_error(
     provider_size_reason: ProviderSizeReason | None = None,
 ) -> PipelinePlannerError:
     """Build an owned failure while keeping its outward code an exact string."""
-    return PipelinePlannerError(message, code=code.value, detail_codes=detail_codes, provider_size_reason=provider_size_reason)
+    return PipelinePlannerError(message, code=code, detail_codes=detail_codes, provider_size_reason=provider_size_reason)
 
 
 class PlannerDeclined(PipelinePlannerError):
@@ -838,7 +817,7 @@ class PlannerDeclined(PipelinePlannerError):
     """
 
     def __init__(self, message: str, *, decline_text: str, continuation_budget: PlannerContinuationBudget | None = None) -> None:
-        super().__init__(message, code=ComposerPlannerCode.DECLINED.value)
+        super().__init__(message, code=ComposerPlannerCode.DECLINED)
         self.decline_text = decline_text
         self.continuation_budget = continuation_budget
 
@@ -847,7 +826,7 @@ class PlannerHandoff(PipelinePlannerError):
     """Provider-selected terminal recovery, settled by the owning compose route."""
 
     def __init__(self, intent: GraphRecoveryIntent) -> None:
-        super().__init__("planner handed control to the user", code=ComposerPlannerCode.DECLINED.value)
+        super().__init__("planner handed control to the user", code=ComposerPlannerCode.DECLINED)
         self.intent = intent
 
 
@@ -1374,13 +1353,21 @@ _PLANNER_DECLARED_TOOL_NAMES: Final[frozenset[str]] = frozenset(
 )
 
 
-def _planner_information_class(key: str) -> ComposerPlannerInformationClass:
-    if key in _PLANNER_INFORMATION_EXACT:
-        return _PLANNER_INFORMATION_EXACT[key]
+def _lookup_planner_information_class(key: str) -> ComposerPlannerInformationClass | None:
+    exact = _PLANNER_INFORMATION_EXACT.get(key)
+    if exact is not None:
+        return exact
     for prefix, information_class in _PLANNER_INFORMATION_PREFIXES:
         if key.startswith(prefix):
             return information_class
-    raise AuditIntegrityError("planner attempt referenced an unknown information class")
+    return None
+
+
+def _planner_information_class(key: str) -> ComposerPlannerInformationClass:
+    information_class = _lookup_planner_information_class(key)
+    if information_class is None:
+        raise AuditIntegrityError("planner attempt referenced an unknown information class")
+    return information_class
 
 
 def _planner_information_classes(keys: tuple[str, ...]) -> tuple[ComposerPlannerInformationClass, ...]:
@@ -1591,9 +1578,7 @@ class _PlannerAttemptTrail:
             outcome = ComposerPlannerAttemptOutcome.CANCELLED
             planner_code = None
         elif isinstance(exc, PipelinePlannerError):
-            # The exception exposes a string to physical audit and HTTP. Admit
-            # it to the closed semantic vocabulary only when an attempt exists.
-            planner_code = ComposerPlannerCode(exc.code) if exc.code is not None else None
+            planner_code = exc.planner_code
             if planner_code is ComposerPlannerCode.MALFORMED_RESPONSE:
                 outcome = ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
             elif planner_code is ComposerPlannerCode.RESPONSE_TRUNCATED:

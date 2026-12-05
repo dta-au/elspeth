@@ -19,6 +19,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
+from elspeth.contracts.composer_planner_audit import ComposerPlannerCode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.pipeline_planner import PLANNER_TERMINAL_INSTRUCTION, PipelinePlannerError
@@ -1467,11 +1468,11 @@ async def test_freeform_compose_routes_to_the_planner_without_pipeline_side_effe
 
     fallback = AsyncMock(
         spec=planning_application.plan_pipeline,
-        side_effect=PipelinePlannerError("fallback stopped", code="TEST_STOP"),
+        side_effect=PipelinePlannerError("planner provider unavailable", code=ComposerPlannerCode.PROVIDER_ERROR),
     )
     monkeypatch.setattr(planning_application, "plan_pipeline", fallback)
 
-    with pytest.raises(PipelinePlannerError, match="fallback stopped"):
+    with pytest.raises(PipelinePlannerError, match="planner provider unavailable") as failed:
         await composer.compose(
             message,
             [],
@@ -1481,5 +1482,6 @@ async def test_freeform_compose_routes_to_the_planner_without_pipeline_side_effe
             user_message_id=str(user_message.id),
         )
 
+    assert failed.value.code == ComposerPlannerCode.PROVIDER_ERROR.value
     fallback.assert_awaited_once()
     _assert_no_pipeline_side_effects(engine)
