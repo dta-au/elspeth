@@ -1,4 +1,4 @@
-"""The persisted rejection record names the failure that refused the call.
+"""A rejection-led failure is recorded as the refusal that failed the call.
 
 ``build_rejection_records`` derives the ``error_code`` / ``message`` columns of
 ``composition_rejection_events`` (served to operators by the audit-grade
@@ -9,17 +9,27 @@ errors, which usually carry codes. The record must describe the leading
 refusal exactly as its producer stamped it, coded or not, and never a
 standing-graph error that happens to carry a code.
 
-Every case drives the real producers (``_failure_result`` and the merged
-component rejection) rather than hand-built entries, so the producer shape the
-reader depends on is pinned alongside the reader.
+The rule covers failures that lead with a ``rejected_mutation`` entry. A
+failed result without one keeps the earlier rule (first coded entry), pinned
+here as it stands; a producer that refuses without a leading refusal entry
+must add one for its cause to be recorded.
+
+The cases drive the real producers (``_failure_result``, the merged component
+rejection, and the dispatcher's unknown-tool refusal through request-scoped
+revalidation) rather than hand-built entries, so the producer shape the reader
+depends on is pinned alongside the reader.
 """
 
 from __future__ import annotations
 
+from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer._compose_loop_carriers import _AdmittedToolCall, _AdmittedToolFunction, _ToolOutcome
 from elspeth.web.composer.state import CompositionState, PipelineMetadata, ValidationEntry, ValidationSummary
 from elspeth.web.composer.tools._common import ToolResult, _failure_result, _merged_component_rejection_result
+from elspeth.web.composer.tools._dispatch import execute_tool
 from elspeth.web.composer.turn_audit import build_rejection_records
+from elspeth.web.dependencies import create_catalog_service
+from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions._persist_payload import RejectionRecord
 
 MISSING_BLOB_REFUSAL = "Blob '00000000-0000-4000-8000-000000000000' not found."
@@ -85,6 +95,32 @@ def test_merged_component_rejection_records_its_leading_component() -> None:
     record = _only_record("set_pipeline", merged)
 
     assert record.message == "Component one was refused."
+    assert record.error_code is None
+
+
+def test_dispatched_unknown_tool_refusal_survives_revalidation_and_is_recorded() -> None:
+    # The real dispatcher normalizes the refusal through the request's policy
+    # view, which revalidates the draft and re-collects refusal entries ahead of
+    # the fresh standing errors. The record must still name the refusal.
+    catalog = create_catalog_service()
+    snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
+    result = execute_tool(
+        "no_such_tool",
+        {},
+        _empty_state(),
+        PolicyCatalogView.for_trained_operator(catalog, snapshot),
+        plugin_snapshot=snapshot,
+    )
+    errors = result.validation.errors
+    # Controls: a revalidated result whose uncoded refusal leads coded standing errors.
+    assert result.success is False
+    assert result._validation_snapshot_hash == snapshot.snapshot_hash
+    assert errors[0].component == "rejected_mutation" and errors[0].error_code is None
+    assert any(entry.error_code for entry in errors[1:])
+
+    record = _only_record("no_such_tool", result)
+
+    assert record.message == "Unknown tool: no_such_tool"
     assert record.error_code is None
 
 

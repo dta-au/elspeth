@@ -165,7 +165,11 @@ class RejectionRecord:
 
     tool_call_id: str
     tool_name: str
-    error_code: str | None  # leading refusal's code (may be None), else first coded entry, else failure class
+    # Failure envelopes (argument error, plugin crash): the failure class. A failed
+    # ToolResult: the leading rejected_mutation entry's code as its producer stamped
+    # it (may be None); with no leading refusal, the first coded entry, else the
+    # first entry's code.
+    error_code: str | None
     message: str  # extracted human-readable reason
     planner_payload: str  # JSON-serialised unredacted response
 
