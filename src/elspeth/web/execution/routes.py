@@ -67,6 +67,7 @@ from elspeth.web.execution.errors import (
     ExecuteRequestValidationError,
     ExecutionApprovalRequired,
     ExecutionReadinessError,
+    InvalidRunEventCursorError,
     NoCompositionStateError,
     PipelineValidationError,
     RunSessionIntegrityError,
@@ -128,7 +129,9 @@ from elspeth.web.sessions.protocol import (
     RunDiagnosticsAuditAuthority,
     RunDiagnosticsAuthorityLostError,
     RunEventRecord,
+    RunNotFoundError,
     RunRecord,
+    SessionNotFoundError,
     SessionServiceProtocol,
     TerminalSessionRunStatus,
 )
@@ -618,12 +621,12 @@ async def _verify_run_ownership(run_id: UUID, user: UserIdentity, request: Reque
     settings: WebSettings = request.app.state.settings
     try:
         run = await session_service.get_run(run_id)
-    except ValueError:
+    except RunNotFoundError:
         raise HTTPException(status_code=404, detail="Run not found") from None
 
     try:
         session = await session_service.get_session(run.session_id)
-    except ValueError:
+    except SessionNotFoundError:
         raise HTTPException(status_code=404, detail="Run not found") from None
 
     if session.archived_at is not None or session.user_id != user.user_id or session.auth_provider_type != settings.auth_provider:
@@ -678,7 +681,7 @@ async def _load_run_status_snapshot_with_accounting(
     session_service: SessionServiceProtocol = app.state.session_service
     try:
         run_record = await session_service.get_run(run_id)
-    except ValueError as exc:
+    except RunNotFoundError as exc:
         raise _RunStatusNotFoundError from exc
 
     accounting = None
@@ -705,12 +708,7 @@ async def _load_run_status_snapshot_with_accounting(
         if run_record.landscape_run_id in accounting_batch.accounting:
             accounting = accounting_batch.accounting[run_record.landscape_run_id]
 
-    try:
-        status = await service.get_status(run_id, accounting=accounting, run_record=run_record)
-    except ValidationError:
-        raise
-    except ValueError as exc:
-        raise _RunStatusNotFoundError from exc
+    status = await service.get_status(run_id, accounting=accounting, run_record=run_record)
     return _LoadedRunStatus(response=status, record=run_record)
 
 
@@ -1750,9 +1748,8 @@ def create_execution_router() -> APIRouter:
         # IDOR protection: verify authenticated user owns this run's session
         try:
             run_ownership = await service.verify_run_ownership(user, run_id)
-            if not run_ownership:
-                await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Run not found")
-                return
+        except RunNotFoundError:
+            run_ownership = False
         except RunSessionIntegrityError as integrity_exc:
             # Tier-1 sessions-DB corruption: an existing run references a
             # session row that does not exist. This is NOT a Tier-3 not-found
@@ -1776,7 +1773,17 @@ def create_execution_router() -> APIRouter:
                     )
                 finally:
                     raise integrity_exc
-        except ValueError:
+        except ValueError as integrity_exc:
+            try:
+                slog.error("websocket_run_ownership_integrity_error", run_id=run_id, exc_class=type(integrity_exc).__name__)
+            finally:
+                try:
+                    await websocket.close(
+                        code=RunStreamCloseCode.INTERNAL_ERROR, reason="Run ownership check failed internal integrity validation"
+                    )
+                finally:
+                    raise integrity_exc
+        if not run_ownership:
             await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Run not found")
             return
 
@@ -1794,7 +1801,7 @@ def create_execution_router() -> APIRouter:
             except _RunStatusNotFoundError:
                 await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Run not found")
                 return
-            except (ValidationError, _RunStatusIntegrityError) as integrity_exc:
+            except (ValueError, _RunStatusIntegrityError) as integrity_exc:
                 # Tier-1 accounting projection failed integrity validation on
                 # the seed snapshot. The close frame is the routed outcome for
                 # the external client, but the operator needs the detail to
@@ -1873,7 +1880,7 @@ def create_execution_router() -> APIRouter:
                             raise _RunStatusIntegrityError(
                                 f"Run {run_id} row vanished after the seed snapshot proved it existed"
                             ) from vanished_exc
-                    except (ValidationError, _RunStatusIntegrityError) as integrity_exc:
+                    except (ValueError, _RunStatusIntegrityError) as integrity_exc:
                         # Same Tier-1 integrity failure handling as the seed
                         # path, on the idle-timeout recheck. Record the detail
                         # before signalling internal-error close (see seed
@@ -2270,6 +2277,13 @@ async def _poll_durable_run_progress(
     """Poll bounded committed pages; local queues cannot supply peer events."""
     try:
         parsed_run_id = UUID(run_id)
+    except ValueError:
+        parsed_run_id = None
+    if parsed_run_id is None:
+        await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Invalid run event cursor")
+        return
+
+    try:
         while True:
             if not await _run_stream_authorized(websocket, user, binding):
                 await websocket.close(code=RunStreamCloseCode.AUTH_FAILED, reason="Session is no longer active")
@@ -2318,7 +2332,9 @@ async def _poll_durable_run_progress(
             await asyncio.sleep(0.25)
     except WebSocketDisconnect:
         return
-    except (ValidationError, contract_errors.AuditIntegrityError, _RunStatusIntegrityError, RunSessionIntegrityError) as exc:
+    except InvalidRunEventCursorError:
+        await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Invalid run event cursor")
+    except (ValueError, contract_errors.AuditIntegrityError, _RunStatusIntegrityError, RunSessionIntegrityError) as exc:
         try:
             slog.error("websocket_run_status_integrity_error", run_id=run_id, phase="durable_poll", exc_class=type(exc).__name__)
         finally:
@@ -2326,8 +2342,6 @@ async def _poll_durable_run_progress(
                 await websocket.close(code=RunStreamCloseCode.INTERNAL_ERROR, reason="Run progress failed internal integrity validation")
             finally:
                 raise
-    except ValueError:
-        await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Invalid run event cursor")
     except TRANSIENT_BACKEND_FAILURES as exc:
         # MUST stay above the broad arm below, which would otherwise shadow it:
         # every member of this tuple is a SQLAlchemyError subclass, so writing
