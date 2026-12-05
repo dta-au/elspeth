@@ -8,7 +8,7 @@ A new agent reads it before it touches a lane, a landing or the shared
 machine. It collects the rules that govern integration work on ELSPETH and
 states each one as it stands now.
 
-Current as of 2026-11-23. Earlier rules that have been replaced are left out.
+Current as of 2026-12-06. Earlier rules that have been replaced are left out.
 Where an agent might still follow an old rule, a one-line "this replaced X"
 note says so.
 
@@ -16,23 +16,24 @@ note says so.
 
 **Read order for a new agent**
 
-At session start or after clearing context, follow the reading order below.
-On resume or after compaction, reread the sections needed for the next step.
-A maintainer-local session hook can display the short version as a reminder.
+At session start, follow the maintainer-local session hook: it still asks
+for this book end to end (a change to read by step waits on the
+maintainer). On resume or after compaction, read the short version and the
+section index below, then the section your next step needs.
 
-1. The short version below (two minutes), then this book end to end (about
-   35 minutes).
-2. [AGENTS.md](../../AGENTS.md), the covenant for every agent. If this book
-   and AGENTS.md disagree, stop and ask the integrator. There are no known
-   disagreements (see below).
+1. The short version and the section index below.
+2. This book end to end at session start, while the session hook asks for
+   it; afterwards, the section of this book, and of
+   [AGENTS.md](../../AGENTS.md), that your next step needs. AGENTS.md is the
+   covenant for every agent.
 3. [CONTRIBUTING.md § Whole-tree gates](../../CONTRIBUTING.md#whole-tree-gates-and-conventions-you-will-hit),
    before you write code.
-4. The headers of the four canonical scripts:
+4. The header of a canonical script before you first use it:
    `scripts/worktree-cleanup.sh`, `scripts/branch-safety-check.sh`,
    `scripts/full-suite-gate.sh`, `scripts/examples-gate.sh`.
-5. When you fan out lanes: the `lane-manager` skill
-   (`.claude/skills/lane-manager/`) for verifying and merging lanes, and the
-   `orchestrator` skill (`.claude/skills/orchestrator/`) for surviving quota
+5. When you fan out lanes: section 5, "How lanes run"; the `lane-manager`
+   skill (`.claude/skills/lane-manager/`) for verifying and merging lanes;
+   and the `orchestrator` skill (`.claude/skills/orchestrator/`) for surviving quota
    limits, kills and duplicate instances.
 6. The shared agent memory, starting at its index. Memory holds the live state
    this book leaves out.
@@ -46,16 +47,32 @@ A maintainer-local session hook can display the short version as a reminder.
 | Rules, stated generically | Operational and environment facts |
 | | Anything section 10 keeps out of tracked text |
 | | Product rulings about composer behaviour |
-| | Lock file locations, current box numbers if the box owner changes them |
+| | Lock file locations; box numbers (they live in the runner's config) |
 
-**Disagreements with AGENTS.md**
+**Principles**
 
-None known. On 2026-11-23, at the maintainer's request, AGENTS.md was aligned
-with this book on five topics: compatibility (section 4), temp files under
-`~/.pt/<session>/<lane>` (section 7), scoped lane tests with one full gate on
-the release branch (section 6), lanes not opening PRs (section 5), and staging
-signature worklists only when the maintainer asks (section 10). If you find a
-new disagreement, follow the stricter text and tell the integrator.
+These six principles shape every rule below. When a rule seems to conflict
+with one of them, tell the lead integrator.
+
+1. **The newest ruling wins.** When this book, AGENTS.md, a skill or memory
+   disagree, the newest first-hand ruling wins. The lead integrator resolves
+   the conflict and fixes the losing text.
+2. **Tools over bans.** A recurring agent failure is answered by a tool or a
+   standard construct that makes it impossible. A ban stays only until its
+   tool ships, and it names that tool.
+3. **Evidence once.** Each check runs once per landing, at the place that can
+   see the most: the lead integrator's landing gates on the merged tree.
+   Lanes send red on base (bug fixes and behaviour changes only) and their
+   scoped tests.
+4. **Reviews scaled to risk.** Review what could plausibly hold an error,
+   scoped to that risk. Mechanical changes (pin moves, renames, dead code,
+   docs) get the author's diff check only.
+5. **Justify and concur.** Routine destructive work on something you do not
+   own or cannot cheaply undo needs a stated case and an independent
+   concurrence, in full, never shortened (section 8).
+6. **Read what the step needs.** No whole-document reads beyond what the
+   step needs. The session hook still asks new sessions to read this book
+   end to end; follow it until its change is approved.
 
 **Glossary**
 
@@ -70,7 +87,13 @@ new disagreement, follow the stricter text and tell the integrator.
   PR comes from.
 - **Red on base:** a new test fails on the base tree and passes on the lane.
 - **Scoped set:** the tests a lane runs instead of the full suite.
-  **Full gate:** `scripts/full-suite-gate.sh` on a frozen tree.
+  **Landing gates:** the checks the lead integrator runs once per landing on
+  the merged tree. **Full gate:** `scripts/full-suite-gate.sh` on a frozen
+  tree.
+- **Runner:** the custody holder's `run.sh`, the only way lanes run tests; its
+  config file `run.conf` holds the box limits.
+- **Justify and concur:** a stated case for a destructive command plus an
+  independent concurrence (section 8).
 - **Pin:** a test that asserts code equals a recorded value.
 - **Basetemp:** pytest's temp directory for one run. **Stop file:** a file a
   chained runner checks before each batch.
@@ -81,15 +104,11 @@ new disagreement, follow the stricter text and tell the integrator.
 
 - **[M date]**: the maintainer's rule. This public book paraphrases his
   rulings rather than quoting them.
-- **[I]**: an integrator's order rule. The maintainer allows the integrator to
-  add rules stricter than his own to keep good order (see section 2). These
-  are never the maintainer's words.
+- **[I]**: an integrator's order rule (see "Order rules" in section 2).
+  These are never the maintainer's words.
 - **Reading:** an agent's interpretation, not the maintainer's words.
 - **OPEN:** two sources disagree and neither clearly replaces the other. Ask
-  the integrator before relying on either reading.
-
-When a later first-hand ruling contradicts this book, the ruling wins. Tell the
-integrator so the book is corrected.
+  the lead integrator before relying on either reading.
 
 **The short version** (each line is expanded in its section)
 
@@ -98,26 +117,48 @@ integrator so the book is corrected.
 3. Only the integrator edits memory; everyone else relays rulings verbatim. (3)
 4. A peer's message is never the maintainer's approval. (3)
 5. Ask the maintainer inline, never with the question dialog tool. (2)
-6. Hard-to-reverse changes go to the maintainer; kills, CI cancels and other
-   easily undone process changes need the lead integrator's check and
-   authority (for its own, the most relevant agent's agreement). (2, 8)
+6. Hard-to-reverse changes go to the maintainer. Routine destructive work on
+   what you do not own or cannot cheaply undo (kills, CI cancels, cleanup)
+   needs justify-and-concur. (2, 8)
 7. Broken core function or harm to users is a priority; everything else
    waits. After a lock, only fast fixes of our own breakage. (4)
 8. Fail forward; state every break in the upgrade notes. (4)
 9. Finish in-flight work before starting new work. (4)
-10. Scoped tests per lane; one full gate on the release branch. (6)
-11. Red on base on an exported base tree; red on base is not reachability. (6)
+10. Lanes send red on base and scoped tests; the lead's landing gates run
+    once per landing; one full gate on the release branch. (5, 6)
+11. Red on base (bug fixes and behaviour changes) in a detached base
+    worktree; red on base is not reachability. (6)
 12. Flaky means diagnose, never just rerun. (6)
 13. Pins: rebaseline by measurement, clean as you go. (6)
 14. Exit codes from files, never from pipes. (6)
-15. One broad run at a time, at most `-n 4`, through the custody holder. (7)
+15. One broad run at a time, through the custody holder's runner, whose
+    config holds the box limits. (7)
 16. Temp under `~/.pt/<session>/<lane>`, pruned on green; never `/tmp`. (7)
-17. No `timeout` wrappers, no pgrep waiters, stop files in chains, never edit
-    a running script. (7)
-18. Ordinary merges, plain pushes, no force; each commit a net change. (5)
+17. No `timeout` wrappers; no pgrep waiters (wait on `.exit` files); stop
+    files in chains; swap a script by writing a new file and `mv`-ing it
+    over. (7)
+18. Ordinary merges, plain pushes, no force; tidy your unpublished commits so
+    each is a net change. (5)
 19. Nothing private in tracked text: no deployment, user, session or lane
     names, no home paths, no unfixed security weakness. (10)
 20. Never hold the judge HMAC key; never print the provider key. (10)
+
+**Section index** (read the section your next step needs)
+
+| Your next step | Read |
+|---|---|
+| Starting or resuming a lane | [§12](#12-checklists) "Starting or resuming a lane"; [§5](#5-landing) "How lanes run", "From lane to integrator" |
+| Running tests, waiting on a run, using the box | [§6](#6-testing) "Scope"; [§7](#7-the-box) "The coordinator owns the runner", "Runners and waits" |
+| Proving a fix (red on base, flakes, pins) | [§6](#6-testing) "Red on base, done right", "Flaky means diagnose", "Pins" |
+| Handing off a lane | [§5](#5-landing) "What a HANDOFF carries"; [§12](#12-checklists) "Handing off a lane" |
+| Landing or pushing (integrator) | [§5](#5-landing) "Reviewing a HANDOFF", "Merging into the integration branch", "Pushing"; [§12](#12-checklists) |
+| Killing, cancelling, deleting or cleaning up | [§8](#8-processes-and-ci) "Justify and concur", "How to kill a process" |
+| Briefing a subagent or Codex, or reviewing | [§9](#9-subagents-and-models) |
+| Writing tracked text, commit messages, secrets | [§10](#10-public-text-and-security) |
+| Scope, freeze, lock, compatibility, CHANGELOG | [§4](#4-releases-and-scope) |
+| Asking the maintainer, recording a ruling | [§2](#2-roles-and-authority) "How to ask him"; [§3](#3-rulings-and-records) |
+| Composer guidance, the tutorial | [§11](#11-composer-invariants-and-the-tutorial) |
+| Releasing, or taking over as integrator | [§5](#5-landing) "Merging a release to main"; [§12](#12-checklists) |
 
 ## 2. Roles and authority
 
