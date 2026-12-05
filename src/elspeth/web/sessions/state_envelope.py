@@ -43,12 +43,16 @@ def envelope_state_column(value: Any) -> StateColumnEnvelope | None:
     return {"_version": STATE_COLUMN_ENVELOPE_VERSION, "data": raw}
 
 
-def unwrap_state_column(value: Any) -> Any:
-    """Return the raw value inside one stored envelope (``None`` stays ``None``)."""
+def unwrap_state_column(value: object) -> Any:
+    """Read only the current envelope or a bare null from the SQL driver."""
     if value is None:
         return None
-    if type(value) is not dict or "_version" not in value:
-        raise AuditIntegrityError("composition state column has no version envelope; write-path defect or database corruption")
-    if value["_version"] != STATE_COLUMN_ENVELOPE_VERSION or "data" not in value:
-        raise AuditIntegrityError(f"composition state column envelope version {value['_version']!r} is not supported")
-    return value["data"]
+    if type(value) is not dict or set(value) != {"_version", "data"}:
+        raise AuditIntegrityError("Saved composition state column has invalid envelope fields")
+    version: object = value["_version"]
+    if type(version) is not int or version != STATE_COLUMN_ENVELOPE_VERSION:
+        raise AuditIntegrityError("Saved composition state column has an unsupported envelope version")
+    data = value["data"]
+    if data is None:
+        raise AuditIntegrityError("Saved composition state column has a null envelope payload")
+    return data

@@ -317,6 +317,7 @@ def test_reviewed_source_guard_matches_live_source_and_refuses_changed_bytes(pat
         (SERVICE, "563c6ac82a7bc4d38a2f53f3a1fb92fc185b348f4c8beb453cf0fd3d594aaf7f"),
         (PROTOCOL, "94f67d3422db11fec528296e7ff26be19412c9466ed0764a420748f2a5623219"),
         (SERVICE, "0f3c73376a723e845d1b941b179b1216b4eb2bf90795248bf047f31321fa453f"),
+        (PROTOCOL, "beb1eb52fd86889a7be728c01c0ea81d18dfff18c5e2b3864472e04f805927c8"),
         (
             "src/elspeth/web/coordination/composer_operation_authority.py",
             "21ce974db2b688f578141feb109a49abb96721deb9b7b1ba27111bbb4f09b66b",

@@ -21,7 +21,7 @@ import yaml
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import insert, update
+from sqlalchemy import insert, select, update
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.blobs import BlobServiceProtocol
@@ -40,7 +40,7 @@ from elspeth.web.middleware.rate_limit import ComposerRateLimiter
 from elspeth.web.plugin_policy.models import PluginId
 from elspeth.web.provider_config_policy import AWS_S3_ENDPOINT_URL_POLICY_ERROR
 from elspeth.web.sessions.engine import create_session_engine
-from elspeth.web.sessions.models import blobs_table, composition_states_table
+from elspeth.web.sessions.models import blobs_table, chat_messages_table, composition_states_table, interpretation_events_table
 from elspeth.web.sessions.protocol import CompositionStateData, CompositionStateRecord
 from elspeth.web.sessions.routes import create_session_router
 from elspeth.web.sessions.schema import initialize_session_schema
@@ -303,6 +303,40 @@ class TestRevertEndpoint:
         assert await service.get_current_state(session.id) == current
         assert await service.get_state_versions(session.id) == versions
         assert await service.get_messages(session.id, limit=None) == messages
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "envelope",
+        [
+            pytest.param({"_version": True, "data": []}, id="boolean-version"),
+            pytest.param({"_version": 1.0, "data": []}, id="float-version"),
+            pytest.param({"_version": 1, "data": [], "extra": None}, id="extra-field"),
+            pytest.param({"_version": 1, "data": None}, id="wrapped-null"),
+        ],
+    )
+    async def test_revert_refuses_a_noncanonical_state_envelope_without_writes(self, tmp_path: Path, envelope: object) -> None:
+        app, service = _make_app(tmp_path)
+        client = TestClient(app)
+        session = await service.create_session("alice", "Pipeline", "local")
+        data = CompositionStateData(metadata_={"name": "Draft", "description": ""})
+        prior = await _save_test_composition_state(service, session.id, data, provenance="session_seed")
+        current = await _save_test_composition_state(service, session.id, data, provenance="session_seed")
+        with service._engine.begin() as conn:
+            conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(prior.id)).values(edges=envelope))
+
+        tables = (composition_states_table, chat_messages_table, interpretation_events_table)
+        with service._engine.connect() as conn:
+            before = tuple(conn.execute(select(table).order_by(table.c.id)).all() for table in tables)
+
+        with pytest.raises(AuditIntegrityError, match="Saved composition state column has"):
+            client.post(
+                f"/api/sessions/{session.id}/state/revert",
+                json={"operation_id": str(uuid.uuid4()), "state_id": str(prior.id)},
+            )
+
+        assert await service.get_current_state(session.id) == current
+        with service._engine.connect() as conn:
+            assert tuple(conn.execute(select(table).order_by(table.c.id)).all() for table in tables) == before
 
     @pytest.mark.asyncio
     async def test_revert_replay_is_stable_after_plugin_policy_changes(self, tmp_path) -> None:
