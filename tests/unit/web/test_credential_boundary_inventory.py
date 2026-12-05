@@ -629,6 +629,9 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     "src/elspeth/web/execution/service.py:ExecutionServiceImpl.compile_approval_binding.state_from_record": "own_state_not_rescanned",
     "src/elspeth/web/execution/service.py:ExecutionServiceImpl.validate.state_from_record": "own_state_not_rescanned",
     "src/elspeth/web/sessions/converters.py:pipeline_dict_from_record.state_from_record": "serialization_helper",
+    # The copy guard checks an already-saved record's structure and discards the
+    # hydrated graph. It does not admit outside input or publish the graph.
+    "src/elspeth/web/sessions/converters.py:require_copyable_state.state_from_record": "copy_structure_check",
     "src/elspeth/web/sessions/composer_turn.py:_run_composer_turn._state_from_record": "provider_guard_downstream",
     "src/elspeth/web/sessions/service.py:SessionServiceImpl._read_pipeline_settlement_replay.state_from_record": "proposal_internal",
     "src/elspeth/web/sessions/mutation_capabilities.py:_SessionComposerMutations.create_pipeline_composition_proposal.state_from_record": "proposal_internal",
@@ -652,6 +655,7 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     "src/elspeth/web/shareable_reviews/service.py:ShareableReviewService.preview_shareable_files.state_from_record": "read_only_diagnostics",
     "src/elspeth/web/shareable_reviews/service.py:_build_snapshot.state_from_record": "validated_publication",
 }
+_STATE_MATERIALIZATION_NAMES = frozenset({"_state_from_record", "composition_state_from_runtime_yaml", "state_from_record"})
 
 
 class _ExactCallSiteVisitor(ast.NodeVisitor):
@@ -690,12 +694,27 @@ def _call_sites(source: str, *, path: str, names: frozenset[str]) -> set[str]:
 
 def test_state_use_and_publication_inventory_discovers_new_materialization_sites() -> None:
     observed: set[str] = set()
-    names = frozenset({"_state_from_record", "composition_state_from_runtime_yaml", "state_from_record"})
     for parsed in iter_gate_sources(ROOT / "src/elspeth/web"):
         relative = parsed.path.relative_to(ROOT).as_posix()
-        observed.update(_call_sites(parsed.source, path=relative, names=names))
+        observed.update(_call_sites(parsed.source, path=relative, names=_STATE_MATERIALIZATION_NAMES))
 
     assert observed == set(_STATE_MATERIALIZATION_DISPOSITIONS)
+
+
+def test_state_materialization_inventory_detects_new_consumer_and_removed_copy_check() -> None:
+    path = "src/elspeth/web/sessions/converters.py"
+    source = (ROOT / path).read_text(encoding="utf-8")
+    expected = {site for site in _STATE_MATERIALIZATION_DISPOSITIONS if site.startswith(f"{path}:")}
+    names = _STATE_MATERIALIZATION_NAMES
+    assert _call_sites(source, path=path, names=names) == expected
+
+    with_new_consumer = source + "\n\ndef new_consumer(record):\n    return state_from_record(record)\n"
+    assert _call_sites(with_new_consumer, path=path, names=names) == expected | {f"{path}:new_consumer.state_from_record"}
+
+    copy_check = "        state_from_record(record)\n"
+    assert source.count(copy_check) == 1
+    without_copy_check = source.replace(copy_check, "        pass\n")
+    assert _call_sites(without_copy_check, path=path, names=names) == expected - {f"{path}:require_copyable_state.state_from_record"}
 
 
 def test_state_guard_inventory_and_removal_mutation_control() -> None:
