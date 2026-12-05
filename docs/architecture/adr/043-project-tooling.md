@@ -1,7 +1,7 @@
 # ADR-043: Shared Development Tooling and GitHub Issues
 
 **Date:** 2026-08-29
-**Amended:** 2026-09-25
+**Amended:** 2026-12-06
 **Status:** Accepted
 **Deciders:** ELSPETH maintainers
 **Tags:** tooling, delivery-posture, trust-tier, gates, related-adr-046
@@ -145,6 +145,14 @@ change under CONTRIBUTING.md.
 The maintainer removed the optional completion-claim verifier, hook, skills,
 and local state. The lane-manager pytest helper remains independently owned
 by lane-manager. No replacement completion gate was introduced.
+
+### `/resume-lanes` command — retired 2026-12-06
+
+The command recovered lanes registered with the `orchestrator` skill after a
+usage limit or a crash. It was used once, for an independent review, and the
+maintainer approved its removal. Lanes recover from their lane folder
+(`docs/maintainer/integration-book.md`, section 5, "How lanes run"). The
+command file was removed.
 
 ## Consequences
 
