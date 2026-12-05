@@ -2233,6 +2233,13 @@ _TEST_FIXTURE_REVIEWED_WRITERS: tuple[ReviewedWriter, ...] = (
         purpose="Review route fixture: versioned states used to check exact request coverage.",
     ),
     ReviewedWriter(
+        path="tests/unit/web/workflow/test_review_routes.py",
+        enclosing_symbol="test_attestation_reads_the_checkpoint_only_within_the_request_session",
+        table="composition_states",
+        operation="sqlalchemy_insert_call",
+        purpose="Seeds a version-1 state in a second session so attestation of a request naming it is refused unread.",
+    ),
+    ReviewedWriter(
         path="tests/unit/web/workflow/test_workflow_inspect_routes.py",
         enclosing_symbol="app",
         table="composition_states",
