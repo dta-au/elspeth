@@ -988,8 +988,8 @@ def create_execution_router() -> APIRouter:
                     session_operation_context=lease.context,
                     user_id=user.user_id,
                 )
-            # Check ownership before reading a saved state: absent and foreign
-            # ids answer alike, and an unreadable owned row is an integrity failure.
+            # Check ownership before reading a saved state; an unreadable owned
+            # row is an integrity failure, not a missing one.
             try:
                 state_record = await session_service.get_state(state_id, visible_session_id=session_id)
             except CompositionStateNotFoundError as exc:
