@@ -45,3 +45,14 @@ Restore checks structural fields without requiring a draft to be runnable. A nam
 Check the storage adapters too. Copying a checkpoint or applying a proposal must refuse unreadable stored state before publishing a replacement. Shared import must verify the name before it creates a session. See the upgrade notes for existing records that need reinspection. [Upgrade notes](../../../CHANGELOG.md)
 
 The fenced session store takes an internal `CompositionStateData` record. Composer and recovery callers supply graph sections from `CompositionState.to_dict()`. A caller constructing this DTO directly is responsible for supplying admitted graph sections. The store adds checkpoint version, provenance and immutability guarantees.
+
+## Census checkpoints
+
+The tracked census and its counting rules are in `config/cicd/soft-mapping-census.yaml`. Each Web Composer measurement includes 80 files and counts 23 boundary-parsed annotations separately.
+
+| Checkpoint | Web Composer soft annotations | Repository soft annotations |
+| --- | ---: | ---: |
+| Release base `ffa7e672` | 868 | 2,615 |
+| Eight original slices through `0186a309` | 841 | 2,592 |
+| Planner and state hardening through `dc37104c` | 832 | 2,570 |
+| Current-format restore and diagnostic projections through `76d04726` | 814 | 2,553 |
