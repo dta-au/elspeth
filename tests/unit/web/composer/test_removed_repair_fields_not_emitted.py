@@ -28,7 +28,7 @@ from tests.unit.web.composer.test_tools import _mock_catalog, execute_tool
 
 CANARY = "CANARY-7f3a-repair"
 TOOLS = ("create_blob", "get_blob_content", "request_interpretation_review", "set_pipeline", "patch_node_options")
-REMOVED = {"strategy", "current_input", "new_input", "tool_sequence", "tool", "arguments"}
+REMOVED = {"strategy", "affected_consumers", "current_input", "new_input", "tool_sequence", "tool", "arguments"}
 
 
 def _old_response(arguments: object) -> dict[str, Any]:
@@ -99,18 +99,17 @@ def _exact_set_pipeline_arguments(state: CompositionState, catalog: CatalogServi
 
 def test_duplicate_consumer_producer_and_shared_tool_validation_have_only_facts() -> None:
     state = chain(steps=2, shared=2, llm_count=2)
-    suggestions = _duplicate_consumer_repair_suggestions(state, state.validate())
-    # Facts plus one direction sentence: the connection, every consumer id,
-    # and the reason. No node data, strategy, or ready-made tool call.
+    suggestions = _duplicate_consumer_repair_suggestions(state.validate())
+    # The error owns the consumer ids. The hint carries only the connection,
+    # code and reason, with no node data, strategy, or ready-made tool call.
     assert suggestions == [
         {
             "code": "duplicate_connection_consumer",
             "connection": "shared",
             "reason": (
-                "One connection can feed one processing node; every node listed reads this one. "
-                "Change only the input bindings; a routing_only rewire keeps a transform's options."
+                "One connection feeds one processing node, and the validation error lists its readers. "
+                "A routing_only rewire preserves a transform's options."
             ),
-            "affected_consumers": [{"id": "llm_00"}, {"id": "llm_01"}],
         }
     ]
 
@@ -124,6 +123,8 @@ def test_duplicate_consumer_producer_and_shared_tool_validation_have_only_facts(
     for tool, arguments in cases.items():
         result = execute_tool(tool, arguments, state, catalog).to_dict()
         assert result["validation"]["graph_repair_suggestions"] == suggestions, tool
+        [error] = [entry for entry in result["validation"]["errors"] if entry.get("error_code") == "duplicate_connection_consumer"]
+        assert "node 'llm_00' (llm_00) and node 'llm_01' (llm_01)" in error["message"], tool
         serialized = json.dumps(result["validation"]["graph_repair_suggestions"])
         assert all(f'"{key}"' not in serialized for key in REMOVED), tool
 

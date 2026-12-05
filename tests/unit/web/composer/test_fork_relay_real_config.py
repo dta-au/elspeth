@@ -311,7 +311,10 @@ def test_the_barrier_graphs_are_valid_before_the_duplicate_reader() -> None:
         # that error belongs to the fixture's shape and stands through every repair below.
         assert _codes(duplicated) == ["bound_region_sink_inside", "duplicate_connection_consumer"], barrier
         [entry] = duplicated.to_dict()["validation"]["graph_repair_suggestions"]
-        assert entry["affected_consumers"] == [{"id": "audit"}, {"id": "merge"}]
+        assert set(entry) == {"code", "connection", "reason"}
+        [error] = [item for item in duplicated.validation.errors if item.error_code == entry["code"]]
+        assert error.component == f"connection:{entry['connection']}"
+        assert f"node 'audit' (audit) and {barrier} 'merge' mapped branch (merge)" in error.message
 
 
 _COALESCE_ORDERS: dict[str, list[str]] = {
