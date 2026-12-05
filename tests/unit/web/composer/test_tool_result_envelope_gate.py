@@ -183,6 +183,8 @@ _DATA_HELPER_PAYLOADS: dict[str, type | _ListPayload | _Literal | None] = {
     "_blob_inline_descriptors": _ListPayload(blobs.BlobInlineDescriptor),
     "facts_to_dict": _Literal(COMPOSER / "source_inspection.py", "facts_to_dict"),
     "diff_states": common._StateDiffPayload,
+    "_explanation_with_code_payload": _Literal(TOOLS_DIR / "generation.py", "_explanation_with_code_payload"),
+    "_explanation_without_code_payload": _Literal(TOOLS_DIR / "generation.py", "_explanation_without_code_payload"),
     "pipeline_state_changes": state_responses.StateChangesPayload,
     "state_inspection_page_payload": state_responses.StateInspectionPagePayload,
     "_transform_index_payload": transforms._TransformIndexPayload,
@@ -2596,28 +2598,25 @@ def test_full_state_census_rejects_an_unhandled_mapped_source_child(monkeypatch:
         test_every_shipped_envelope_key_is_taught_or_fenced()
 
 
-def _diagnostic_conditional_splat(tree: ast.Module) -> tuple[ast.Call, ast.IfExp]:
-    """Locate the real legacy-diagnostic producer, rather than inventing a parallel payload."""
+def _diagnostic_conditional_payload(tree: ast.Module) -> tuple[ast.Call, ast.IfExp]:
+    """Locate the real regex diagnostic's branch, not a synthetic conditional."""
     fn = _function(tree, "_execute_explain_validation_error")
     found: list[tuple[ast.Call, ast.IfExp]] = []
     for call in ast.walk(fn):
         if not isinstance(call, ast.Call) or _call_name(call) != "ToolResult":
             continue
         payload = _data_expr(call)
-        if isinstance(payload, ast.Dict):
-            found.extend(
-                (call, value)
-                for key, value in zip(payload.keys, payload.values, strict=True)
-                if key is None and isinstance(value, ast.IfExp)
-            )
-    assert len(found) == 1, "probe premise: one conditional splat in the real diagnostic result"
+        if isinstance(payload, ast.IfExp):
+            found.append((call, payload))
+    assert len(found) == 1, "probe premise: one conditional payload in the real diagnostic result"
     return found[0]
 
 
-def test_real_diagnostic_conditional_splat_is_censused_at_its_constructor() -> None:
+def test_real_diagnostic_conditional_payload_is_censused_at_its_constructor() -> None:
     path = TOOLS_DIR / "generation.py"
-    call, splat = _diagnostic_conditional_splat(_parse(path))
-    assert isinstance(splat.body, ast.Dict) and isinstance(splat.orelse, ast.Dict)
+    call, payload = _diagnostic_conditional_payload(_parse(path))
+    assert isinstance(payload.body, ast.Call) and _call_name(payload.body) == "_explanation_with_code_payload"
+    assert isinstance(payload.orelse, ast.Call) and _call_name(payload.orelse) == "_explanation_without_code_payload"
     rows = [row for row in _tool_data_sites([path]) if row.site == f"{_display(path)}:{call.lineno}"]
     assert [(row.tool, row.key) for row in rows] == [
         ("explain_validation_error", "data.error_text"),
@@ -2628,10 +2627,10 @@ def test_real_diagnostic_conditional_splat_is_censused_at_its_constructor() -> N
 
 
 @pytest.mark.parametrize("arm", ["body", "orelse"])
-@pytest.mark.parametrize("key", ["unexplained_diagnostic_splat_probe", "success"])
-def test_real_diagnostic_conditional_splat_rejects_planted_keys(monkeypatch: pytest.MonkeyPatch, arm: str, key: str) -> None:
+@pytest.mark.parametrize("key", ["unexplained_diagnostic_payload_probe", "success"])
+def test_real_diagnostic_conditional_payload_rejects_planted_keys(monkeypatch: pytest.MonkeyPatch, arm: str, key: str) -> None:
     """Skipping either actual branch must not hide an untaught key or nested envelope homonym."""
-    test_real_diagnostic_conditional_splat_is_censused_at_its_constructor()
+    test_real_diagnostic_conditional_payload_is_censused_at_its_constructor()
     gate = test_no_nested_key_is_a_homonym_of_an_envelope_key if key == "success" else test_every_shipped_envelope_key_is_taught_or_fenced
     gate()
     path = TOOLS_DIR / "generation.py"
@@ -2640,15 +2639,19 @@ def test_real_diagnostic_conditional_splat_rejects_planted_keys(monkeypatch: pyt
     def with_extra_key(parsed_path: Path) -> ast.Module:
         tree = original(parsed_path)
         if parsed_path == path:
-            _call, splat = _diagnostic_conditional_splat(tree)
-            payload = splat.body if arm == "body" else splat.orelse
-            assert isinstance(payload, ast.Dict), "probe premise: the actual conditional branch is a dict"
+            _call, conditional = _diagnostic_conditional_payload(tree)
+            branch = conditional.body if arm == "body" else conditional.orelse
+            assert isinstance(branch, ast.Call), "probe premise: both arms call actual payload producers"
+            helper = _function(tree, _call_name(branch))
+            returns = [node for node in ast.walk(helper) if isinstance(node, ast.Return)]
+            assert len(returns) == 1 and isinstance(returns[0].value, ast.Dict)
+            payload = returns[0].value
             payload.keys.append(ast.Constant(value=key))
             payload.values.append(ast.Constant(value=True))
         return tree
 
     monkeypatch.setattr(importlib.import_module(__name__), "_parse", with_extra_key)
-    call, _splat = _diagnostic_conditional_splat(original(path))
+    call, _conditional = _diagnostic_conditional_payload(original(path))
     assert any(row.key == f"data.{key}" and row.site == f"{_display(path)}:{call.lineno}" for row in _tool_data_sites([path]))
     with pytest.raises(AssertionError, match=rf"data\.{key}"):
         gate()

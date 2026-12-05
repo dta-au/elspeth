@@ -1014,3 +1014,45 @@ async def test_audit_information_selected_data_matches_web_and_cache_readmission
             validate_arguments=True,
             raise_schema_argument_errors=True,
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error_text", "code"),
+    [
+        ("union_field_collision", None),
+        ("unknown_node_type", "unknown_node_type"),
+        ("coalesce_policy_invalid; unknown node_type. Expected a declared node kind.", "unknown_node_type"),
+        ("  Coalesce on_success must point to a sink  ", None),
+        ("LOG UNKNOWN_NODE_TYPE END. Expected a declared node kind.", "unknown_node_type"),
+        ("  An uncatalogued message with no matching pattern.  ", None),
+    ],
+    ids=["runtime-reason", "exact-code", "first-regex", "ambiguous-regex", "fuzzy-code", "fallback"],
+)
+async def test_explanation_preserves_echo_code_presence_and_order_across_surfaces(
+    tmp_path: Path, error_text: str, code: str | None
+) -> None:
+    catalog = create_catalog_service()
+    snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
+    web_catalog = PolicyCatalogView.for_trained_operator(catalog, snapshot)
+    probe = _ProbeRecorder()
+    server = create_server(catalog, tmp_path, recorder=probe, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    state = CompositionState.from_dict(_empty_state_dict())
+    name = "explain_validation_error"
+    arguments = {"error_text": error_text}
+
+    mcp = await _call_handler(server.request_handlers, name, arguments)
+    assert not mcp.root.isError
+    mcp_response = json.loads(mcp.root.content[0].text)
+    web = execute_tool(name, arguments, state, web_catalog, plugin_snapshot=snapshot, validate_arguments=True)
+    web_response = json.loads(serialize_admitted_discovery_result(admit_discovery_result(name, web)))
+    assert mcp_response["success"] and web_response["success"]
+
+    data = web_response["data"]
+    assert json.dumps(mcp_response["data"]) == json.dumps(data) == json.dumps(dict(web.data))
+    assert data["error_text"] == error_text
+    assert data.get("error_code") == code and ("error_code" in data) is (code is not None)
+    keys = ["error_text", "error_code"] if code is not None else ["error_text"]
+    assert list(data) == [*keys, "explanation", "suggested_fix"]
+    assert probe.invocations[-1].status == ComposerToolStatus.SUCCESS
+    assert mcp_response["version"] == web_response["version"] == state.version
