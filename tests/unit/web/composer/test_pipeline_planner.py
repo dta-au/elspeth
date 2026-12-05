@@ -10393,12 +10393,15 @@ async def test_malformed_tool_call_arguments_stay_fatal(
     with pytest.raises(PipelinePlannerError) as excinfo:
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
 
-    assert excinfo.value.code == "MALFORMED_RESPONSE"
+    assert type(excinfo.value.code) is str and excinfo.value.code == "MALFORMED_RESPONSE"
     assert len(completion.requests) == 1
+    (call,) = recorder.llm_calls
+    assert type(call.error_message) is str and call.error_message == "MALFORMED_RESPONSE"
     (attempt,) = recorder.planner_attempts
     assert attempt.phase is ComposerPlannerAttemptPhase.RESPONSE
     assert attempt.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
     assert attempt.led_to is ComposerPlannerAttemptLedTo.TERMINAL
+    assert attempt.planner_code is ComposerPlannerCode.MALFORMED_RESPONSE
     assert excinfo.value.planner_attempts == (attempt,)  # type: ignore[attr-defined]
 
 
