@@ -84,9 +84,7 @@ docs-archive/
 .claude/projects/
 # lane-manager per-lane state — working state, never public.
 .lanes/
-# orchestrator control plane: lane locks, step log, model observations.
-# Tests sit OUTSIDE it so `rm -rf .orchestrator` (a state reset) cannot
-# take them with it; agent tooling is not tested in the tracked tree.
+# Local state left by the retired orchestrator skill (ADR-043) — never public.
 .orchestrator/
 .orchestrator-tests/
 .claude/handovers/

@@ -154,6 +154,16 @@ maintainer approved its removal. Lanes recover from their lane folder
 (`docs/maintainer/integration-book.md`, section 5, "How lanes run"). The
 command file was removed.
 
+### orchestrator skill — retired 2026-12-06
+
+The skill kept a single-writer lane lock, a model preflight and a resumable
+step log in a local `.orchestrator/` database. It was used once, for an
+independent review, and the maintainer approved its removal. The lead
+integrator's lane folder, test runner and `.exit` files cover the lane
+process in use (integration book, section 5, "How lanes run"). The skill,
+its helper CLI, its runbook and its `.claude/skills` link were removed.
+Local `.orchestrator/` state stays gitignored until it is deleted.
+
 ## Consequences
 
 - Shared work is visible through GitHub Issues; backlog publication follows

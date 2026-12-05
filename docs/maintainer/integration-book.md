@@ -31,10 +31,9 @@ section index below, then the section your next step needs.
 4. The header of a canonical script before you first use it:
    `scripts/worktree-cleanup.sh`, `scripts/branch-safety-check.sh`,
    `scripts/full-suite-gate.sh`, `scripts/examples-gate.sh`.
-5. When you fan out lanes: section 5, "How lanes run"; the `lane-manager`
-   skill (`.claude/skills/lane-manager/`) for verifying and merging lanes;
-   and the `orchestrator` skill (`.claude/skills/orchestrator/`) for surviving quota
-   limits, kills and duplicate instances.
+5. When you fan out lanes: section 5, "How lanes run", and the
+   `lane-manager` skill (`.claude/skills/lane-manager/`) for verifying and
+   merging lanes.
 6. The shared agent memory, starting at its index. Memory holds the live state
    this book leaves out.
 
