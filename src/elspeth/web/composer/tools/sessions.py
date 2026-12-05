@@ -13,7 +13,6 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictInt, field_v
 from pydantic import ValidationError as PydanticValidationError
 
 from elspeth.contracts.blobs import ALLOWED_MIME_TYPES
-from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.composer_interpretation import (
     InterpretationChoice,
     InterpretationEventRecord,
@@ -129,6 +128,7 @@ from elspeth.web.composer.tools._common import (
     supplied_failure_route,
     validate_composer_file_sink_collision_policy,
 )
+from elspeth.web.composer.tools.binding import ReceivedToolArguments, bind_arguments, bind_arguments_with_received
 from elspeth.web.composer.tools.blobs import (
     PROMPT_UNCHANGED_NODE_IDS_KEY,
     PROMPT_UNCHANGED_NOTE,
@@ -710,39 +710,17 @@ def build_set_pipeline_candidate(
     state: CompositionState,
     context: ToolContext,
 ) -> SetPipelineCandidate:
-    """Validate and construct a pipeline without publishing or persisting it.
+    """Admit raw planner arguments and construct a candidate without persisting it."""
+    validated = _validate_mutation_arguments(SetPipelineArgumentsModel, dict(arguments), "set_pipeline arguments")
+    return _build_set_pipeline_candidate(validated, state, context)
 
-    Tier-3 boundary: ``args`` is an LLM-supplied dict.  Validated via the
-    Pydantic redaction-bearing model :class:`SetPipelineArgumentsModel` —
-    the single source of truth for the argument schema, superseding the
-    deleted ``_TOOL_REQUIRED_PATHS["set_pipeline"]`` entry in
-    ``service.py``.
 
-    On :class:`pydantic.ValidationError` the handler re-raises as
-    :class:`ToolArgumentError` so the compose loop's ARG_ERROR routing at
-    ``service.py:2480`` receives the right exception class.
-
-    Dispatcher-wired kwargs
-    -----------------------
-    The dispatcher at :func:`execute_tool` (``tools.py:5530-5540``) supplies
-    ``session_engine`` and ``session_id`` as kwargs.  These are NOT part of
-    the LLM-supplied ``arguments`` mapping — they are wired from the composer
-    service request context — so they are NOT modelled in
-    :class:`SetPipelineArgumentsModel`.  The Pydantic model validates only
-    the LLM-supplied dict; the kwargs enter through the function signature.
-
-    Semantic vs argument-shape failures
-    ------------------------------------
-    Pydantic enforces argument shape (type, required-fields, extra=forbid).
-    Per-component semantic checks (plugin existence in catalog, path
-    allowlist, manual blob_ref injection rejection, source.blob_id +
-    source.inline_blob exclusivity, gate-condition expression validity)
-    remain in this handler and produce recoverable ``_failure_result``
-    responses with repair hints.  Two channels for two failure shapes
-    (type vs semantic) — same pattern as
-    :class:`SetSourceArgumentsModel` plugin-not-in-catalog handling.
-    """
-    args = dict(arguments)
+def _build_set_pipeline_candidate(
+    validated: SetPipelineArgumentsModel,
+    state: CompositionState,
+    context: ToolContext,
+) -> SetPipelineCandidate:
+    """Build a candidate from admitted fields; only settlement uses the received evidence."""
     data_dir = context.data_dir
     session_engine = context.session_engine
     session_id = context.session_id
@@ -951,16 +929,6 @@ def build_set_pipeline_candidate(
         # authority. The required-key check above already proved presence.
         reviewed_options: Mapping[str, Any] = reviewed["options"]
         return reviewed_options
-
-    try:
-        validated = SetPipelineArgumentsModel.model_validate(args)
-    except PydanticValidationError as exc:
-        raise ToolArgumentError(
-            argument="set_pipeline arguments",
-            expected="object conforming to SetPipelineArgumentsModel",
-            actual_type=type(exc).__name__,
-            category=ToolArgumentErrorCategory.MODEL_VALIDATION,
-        ) from exc
 
     if validated.source is not None and validated.sources is not None:
         return _failure_result(
@@ -2367,12 +2335,13 @@ def _custody_arguments(
 
 
 def _execute_set_pipeline(
-    args: dict[str, Any],
+    validated: SetPipelineArgumentsModel,
+    received: ReceivedToolArguments,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
     """Build and settle one atomic full-pipeline replacement."""
-    candidate = build_set_pipeline_candidate(args, state, context)
+    candidate = _build_set_pipeline_candidate(validated, state, context)
     result = candidate.result
     prepared_inline_blob = candidate.prepared_inline_blob
     if not result.success or (prepared_inline_blob is None and not candidate.prepared_prompt_blobs):
@@ -2387,7 +2356,7 @@ def _execute_set_pipeline(
             error_code="source_binding_context_unavailable",
             rejected_component="source",
         )
-    original_arguments = cast(dict[str, JsonValue], args)
+    original_arguments: dict[str, JsonValue] = received.value
     prompt_arguments_hash = (
         prompt_call_arguments_hash(original_arguments, prepared_inline_blob)
         if prepared_inline_blob is not None and candidate.prepared_prompt_blobs
@@ -2466,17 +2435,8 @@ def _execute_set_pipeline(
     return replace(safe_result, data=data)
 
 
-def _handle_set_pipeline(
-    arguments: dict[str, Any],
-    state: CompositionState,
-    context: ToolContext,
-) -> ToolResult:
-    return _execute_set_pipeline(arguments, state, context)
-
-
-def _set_pipeline_effects(arguments: Mapping[str, Any]) -> ToolEffects:
+def _set_pipeline_effects(validated: SetPipelineArgumentsModel) -> ToolEffects:
     """Classify prospective inline custody without preparing or writing bytes."""
-    validated = _validate_mutation_arguments(SetPipelineArgumentsModel, arguments, "set_pipeline arguments")
     if validated.source is not None and validated.source.inline_blob is not None:
         return ToolEffects((*GRAPH_EFFECTS.domains, EffectDomain.BLOB_STORE))
     for node in validated.nodes:
@@ -2496,8 +2456,9 @@ def _set_pipeline_effects(arguments: Mapping[str, Any]) -> ToolEffects:
 
 _SET_PIPELINE_DECLARATION = ToolDeclaration(
     name="set_pipeline",
-    handler=_handle_set_pipeline,
-    argument_effects=_set_pipeline_effects,
+    binding=bind_arguments_with_received(
+        SetPipelineArgumentsModel, _execute_set_pipeline, label="set_pipeline arguments", effects=_set_pipeline_effects
+    ),
     kind=ToolKind.MUTATION,
     description=(
         "Atomically create or fully rebuild a pipeline. For a narrow edit to an existing pipeline, name the "
@@ -2829,15 +2790,8 @@ def _is_full_state_component_alias(component: Any) -> bool:
     return isinstance(component, str) and component.strip().lower() in _FULL_STATE_COMPONENT_ALIAS_SET
 
 
-@observation_boundary(
-    tier=3,
-    source="LLM composer tool-call arguments",
-    source_param="args",
-    suppresses=("R1",),
-    invariant="omitted component returns full state; unknown component returns a repairable failure result; never raises on args",
-)
 def _execute_get_pipeline_state(
-    args: dict[str, Any],
+    validated: GetPipelineStateArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
@@ -2847,7 +2801,6 @@ def _execute_get_pipeline_state(
     Otherwise returns the full state: source, all nodes with options, all
     outputs with options, edges, and metadata.
     """
-    validated = _validate_mutation_arguments(GetPipelineStateArgumentsModel, args, "get_pipeline_state arguments")
     component = validated.component
     data: Any
     # A whole-graph read (no component, or a full-state alias) is refused when
@@ -2921,14 +2874,14 @@ def _execute_get_pipeline_state(
     )
 
 
-def _handle_get_pipeline_state(args: dict[str, JsonValue], state: CompositionState, context: ToolContext) -> ToolResult:
-    result = _execute_get_pipeline_state(args, state, context)
+def _handle_get_pipeline_state(validated: GetPipelineStateArgumentsModel, state: CompositionState, context: ToolContext) -> ToolResult:
+    result = _execute_get_pipeline_state(validated, state, context)
     return enforce_state_inspection_limit(result, context)
 
 
 _GET_PIPELINE_STATE_DECLARATION = ToolDeclaration(
     name="get_pipeline_state",
-    handler=_handle_get_pipeline_state,
+    binding=bind_arguments(GetPipelineStateArgumentsModel, _handle_get_pipeline_state, label="get_pipeline_state arguments"),
     kind=ToolKind.DISCOVERY,
     response_contract=PIPELINE_STATE_RESPONSE_CONTRACT,
     description=(

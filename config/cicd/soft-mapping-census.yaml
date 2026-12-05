@@ -895,7 +895,7 @@ files:
   src/elspeth/web/composer/tools/generation.py:
     Mapping[str, Any]: 20
     boundary: 4
-    dict[str, Any]: 10
+    dict[str, Any]: 2
     dict[str, object]: 2
   src/elspeth/web/composer/tools/outputs.py:
     dict[str, Any]: 1
@@ -904,9 +904,9 @@ files:
     MutableMapping[str, Any]: 1
     dict[str, Any]: 3
   src/elspeth/web/composer/tools/sessions.py:
-    Mapping[str, Any]: 12
+    Mapping[str, Any]: 11
     boundary: 1
-    dict[str, Any]: 5
+    dict[str, Any]: 2
   src/elspeth/web/composer/tools/sources.py:
     Mapping[str, Any]: 31
     dict[str, Any]: 3
@@ -1077,10 +1077,10 @@ files:
   src/elspeth/web/shareable_reviews/service.py:
     dict[str, object]: 1
 totals:
-  Mapping[str, Any]: 794
+  Mapping[str, Any]: 793
   Mapping[str, object]: 311
   MutableMapping[str, Any]: 9
   boundary: 69
-  dict[str, Any]: 1008
+  dict[str, Any]: 997
   dict[str, object]: 392
-  soft: 2514
+  soft: 2502

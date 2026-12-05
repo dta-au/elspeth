@@ -90,17 +90,17 @@ _REVIEWED_FORWARDERS: frozenset[tuple[str, str, str]] = frozenset(
         ("composer/tools/transforms.py", "_execute_upsert_node", "prevalidation_error[1]"),
         ("composer/tools/transforms.py", "_apply_guarded_node_option_patch", "prevalidation_error[1]"),
         ("composer/tools/transforms.py", "_prepare_transform_candidate", "prevalidation_error[1]"),
-        ("composer/tools/sessions.py", "build_set_pipeline_candidate", "src_prevalidation[1]"),
+        ("composer/tools/sessions.py", "_build_set_pipeline_candidate", "src_prevalidation[1]"),
         ("composer/tools/sessions.py", "_legacy_source_rejection", "src_prevalidation[1]"),
-        ("composer/tools/sessions.py", "build_set_pipeline_candidate", "node_prevalidation[1]"),
+        ("composer/tools/sessions.py", "_build_set_pipeline_candidate", "node_prevalidation[1]"),
         # A code read back from a state-validation entry, directly or through
         # ``_post_mutation_invariant_error`` / ``_row_union_node_contract_error``
         # (both return an entry's own ``error_code``), or a local chosen from
         # literals (``transforms.py`` / ``sessions.py`` ``"interpretation_
         # requirements_invalid" if ... else None``; ``review_contract_code``).
         ("composer/tools/outputs.py", "_execute_set_output", "error_code"),
-        ("composer/tools/sessions.py", "build_set_pipeline_candidate", "error_code"),
-        ("composer/tools/sessions.py", "build_set_pipeline_candidate", "review_contract_code"),
+        ("composer/tools/sessions.py", "_build_set_pipeline_candidate", "error_code"),
+        ("composer/tools/sessions.py", "_build_set_pipeline_candidate", "review_contract_code"),
         ("composer/tools/sessions.py", "_legacy_source_rejection", "header_conflict.error_code"),
         ("composer/tools/transforms.py", "_execute_upsert_node", "error_code"),
         ("composer/tools/transforms.py", "_commit_node_candidate", "error_code"),

@@ -18,11 +18,12 @@ from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState
-from elspeth.web.composer.tools import execute_tool, generation
+from elspeth.web.composer.tools import execute_tool
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.composer.tools.wire_projection import decode_wire_arguments
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.unit.web.composer.test_tools import _empty_state
 
 _TOOL = "get_plugin_assistance"
@@ -124,7 +125,7 @@ def test_plugin_assistance_preserves_schema_and_model_refusals(
     assert web.value.schema_violations == mcp.value.schema_violations
 
     with pytest.raises(ToolArgumentError) as handler:
-        generation._execute_get_plugin_assistance(arguments, state, context)
+        call_declared_tool("get_plugin_assistance", arguments, state, context)
     assert handler.value.category is ToolArgumentErrorCategory.MODEL_VALIDATION
     assert handler.value.schema_violations == ()
     cause = handler.value.__cause__
@@ -145,7 +146,9 @@ def test_plugin_assistance_uses_projected_identity_only_when_published(
         patch.object(plugin_class, "get_agent_assistance", autospec=True, return_value=record if published else None) as assistance,
         patch.object(PolicyCatalogView, "project_agent_assistance", autospec=True, return_value=projected) as projection,
     ):
-        result = generation._execute_get_plugin_assistance({"plugin_type": kind, "plugin_name": name, "issue_code": issue}, state, context)
+        result = call_declared_tool(
+            "get_plugin_assistance", {"plugin_type": kind, "plugin_name": name, "issue_code": issue}, state, context
+        )
 
     assert result.success and result.updated_state is state
     assistance.assert_called_once_with(issue_code=issue)
