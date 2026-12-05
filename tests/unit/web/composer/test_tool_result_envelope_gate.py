@@ -194,6 +194,7 @@ _DATA_HELPER_PAYLOADS: dict[str, type | _ListPayload | _Literal | None] = {
     # unattributed until ``_nested_value_keys`` stopped declining containers (RED2-2 residue).
     "_serialize_source": _Literal(COMMON, "_serialize_source"),
     "_serialize_edge": _Literal(COMPOSER / "state.py", "_serialize_composition_edge"),
+    "_serialize_composition_metadata": _Literal(COMPOSER / "state.py", "_serialize_composition_metadata"),
     "_serialize_output": _Literal(COMMON, "_serialize_output"),
     "_serialize_set_pipeline_node": common._SetPipelineNodePayload,
     "_serialize_node": common._SetPipelineNodePayload,

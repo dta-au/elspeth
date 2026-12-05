@@ -52,7 +52,7 @@ class CompositionNodePayload(TypedDict):
     trigger: NotRequired[CompositionJsonObject]
     output_mode: NotRequired[str]
     expected_output_count: NotRequired[int]
-    timeout_seconds: NotRequired[float]
+    timeout_seconds: NotRequired[int | float]
     description: NotRequired[str]
     scope_name: NotRequired[str]
     scope_opener: NotRequired[str]
