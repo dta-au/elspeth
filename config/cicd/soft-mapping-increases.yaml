@@ -23,3 +23,75 @@ reasons:
       The one owned carrier for the exact received, unadmitted tool arguments (Tier-3 input). It feeds model
       admission and the set_pipeline audit hash preimage, which must stay byte-identical; every other binding
       signature takes the carrier instead of a mapping.
+  - file: src/elspeth/web/composer/tools/sessions.py
+    context: _build_set_pipeline_candidate
+    position: annassign:canonical_node_options
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Moved unchanged with the candidate body from build_set_pipeline_candidate into its typed core; the
+      same site is removed under the old name, so the file's count does not grow.
+  - file: src/elspeth/web/composer/tools/sessions.py
+    context: _build_set_pipeline_candidate
+    position: annassign:data
+    form: dict[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Moved unchanged with the candidate body from build_set_pipeline_candidate into its typed core; the
+      same site is removed under the old name, so the file's count does not grow.
+  - file: src/elspeth/web/composer/tools/sessions.py
+    context: _build_set_pipeline_candidate
+    position: annassign:node_options
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Moved unchanged with the candidate body from build_set_pipeline_candidate into its typed core; the
+      same site is removed under the old name, so the file's count does not grow.
+  - file: src/elspeth/web/composer/tools/sessions.py
+    context: _build_set_pipeline_candidate
+    position: annassign:prompt_sites
+    form: dict[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Moved unchanged with the candidate body from build_set_pipeline_candidate into its typed core; the
+      same site is removed under the old name, so the file's count does not grow.
+  - file: src/elspeth/web/composer/tools/sessions.py
+    context: _build_set_pipeline_candidate._legacy_source_rejection
+    position: annassign:legacy_src_options
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Moved unchanged with the candidate body from build_set_pipeline_candidate into its typed core; the
+      same site is removed under the old name, so the file's count does not grow.
+  - file: src/elspeth/web/composer/tools/sessions.py
+    context: _build_set_pipeline_candidate._reviewed_source_options
+    position: annassign:reviewed_options
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Moved unchanged with the candidate body from build_set_pipeline_candidate into its typed core; the
+      same site is removed under the old name, so the file's count does not grow.
+  - file: src/elspeth/web/composer/tools/sessions.py
+    context: _build_set_pipeline_candidate._reviewed_source_options
+    position: param:options
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Moved unchanged with the candidate body from build_set_pipeline_candidate into its typed core; the
+      same site is removed under the old name, so the file's count does not grow.
+  - file: src/elspeth/web/composer/tools/sessions.py
+    context: _build_set_pipeline_candidate._reviewed_source_options
+    position: return
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Moved unchanged with the candidate body from build_set_pipeline_candidate into its typed core; the
+      same site is removed under the old name, so the file's count does not grow.
