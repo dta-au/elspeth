@@ -63,8 +63,8 @@ def _reads_the_payload(node: ast.expr) -> bool:
     return type(node) is ast.Name and node.id == _PAYLOAD_PARAMETER
 
 
-def _from_dict_read_keys(class_def: ast.ClassDef) -> set[str]:
-    """Return every payload key ``class_def.from_dict`` reads.
+def _from_dict_payload_reads(from_dict: ast.FunctionDef) -> dict[ast.expr, str]:
+    """Bind every literal raw read to the node referring to the parameter.
 
     Both idioms the specs use are collected: ``d["key"]`` subscripts and the
     ``"key" in d`` membership tests that guard optional fields.
@@ -75,16 +75,16 @@ def _from_dict_read_keys(class_def: ast.ClassDef) -> set[str]:
     declared field for this test to pass, silently loosening the guarantee it
     exists to carry.
     """
-    from_dict = next(node for node in class_def.body if type(node) is ast.FunctionDef and node.name == "from_dict")
-    keys: set[str] = set()
+    reads: dict[ast.expr, str] = {}
     for node in ast.walk(from_dict):
         if (
             type(node) is ast.Subscript
+            and type(node.ctx) is ast.Load
             and _reads_the_payload(node.value)
             and type(node.slice) is ast.Constant
             and type(node.slice.value) is str
         ):
-            keys.add(node.slice.value)
+            reads[node.value] = node.slice.value
         elif (
             type(node) is ast.Compare
             and [type(op) for op in node.ops] == [ast.In]
@@ -92,8 +92,25 @@ def _from_dict_read_keys(class_def: ast.ClassDef) -> set[str]:
             and type(node.left) is ast.Constant
             and type(node.left.value) is str
         ):
-            keys.add(node.left.value)
-    return keys
+            reads[node.comparators[0]] = node.left.value
+    return reads
+
+
+def _assert_from_dict_reads(class_def: ast.ClassDef, declared: set[str], *, pin_raw_references: bool) -> None:
+    from_dict = next(node for node in class_def.body if type(node) is ast.FunctionDef and node.name == "from_dict")
+    reads = _from_dict_payload_reads(from_dict)
+    if pin_raw_references:
+        payload_refs = {
+            node for node in ast.walk(from_dict) if type(node) is ast.Name and type(node.ctx) is ast.Load and _reads_the_payload(node)
+        }
+        assert payload_refs == set(reads), "Raw payload must stay in the literal lookup expressions"
+
+    assert set(reads.values()) == declared, (
+        f"{class_def.name}.from_dict no longer reads exactly its declared fields. "
+        "_reject_undeclared_owned_composition_state_fields uses dataclasses.fields() as the set of "
+        "keys a restore observes; a divergence makes it drop an authored field silently or reject a "
+        "legitimate one."
+    )
 
 
 @pytest.mark.parametrize("spec", _OWNED_STATE_SPECS, ids=lambda spec: spec.__name__)
@@ -103,14 +120,28 @@ def test_spec_from_dict_reads_exactly_its_dataclass_fields(spec: type) -> None:
     module = ast.parse(Path(state_source).read_text(encoding="utf-8"))
     class_def = next(node for node in module.body if type(node) is ast.ClassDef and node.name == spec.__name__)
 
-    declared = {field.name for field in dataclass_fields(spec)}
+    _assert_from_dict_reads(class_def, {field.name for field in dataclass_fields(spec)}, pin_raw_references=spec is SourceSpec)
 
-    assert _from_dict_read_keys(class_def) == declared, (
-        f"{spec.__name__}.from_dict no longer reads exactly its declared fields. "
-        "_reject_undeclared_owned_composition_state_fields uses dataclasses.fields() as the set of "
-        "keys a restore observes; a divergence makes it drop an authored field silently or reject a "
-        "legitimate one."
-    )
+
+@pytest.mark.parametrize(
+    ("mutation", "diagnosis"),
+    [
+        pytest.param("consume(d)", "Raw payload must stay", id="raw-escape-with-unchanged-key-set"),
+        pytest.param('d["undeclared"]', "no longer reads exactly", id="additional-literal-key"),
+        pytest.param('d["plugin"] = None', "Raw payload must stay", id="literal-key-write"),
+        pytest.param('del d["plugin"]', "Raw payload must stay", id="literal-key-delete"),
+    ],
+)
+def test_source_read_key_gate_discriminates_mutations(mutation: str, diagnosis: str) -> None:
+    source = ast.parse(inspect.getsource(SourceSpec)).body[0]
+    assert type(source) is ast.ClassDef
+    declared = {field.name for field in dataclass_fields(SourceSpec)}
+    _assert_from_dict_reads(source, declared, pin_raw_references=True)
+
+    reader = next(node for node in source.body if type(node) is ast.FunctionDef and node.name == "from_dict")
+    reader.body.insert(1, ast.parse(mutation).body[0])
+    with pytest.raises(AssertionError, match=diagnosis):
+        _assert_from_dict_reads(source, declared, pin_raw_references=True)
 
 
 def _state_payload(nodes: list[dict[str, Any]]) -> dict[str, Any]:

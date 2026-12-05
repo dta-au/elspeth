@@ -59,7 +59,9 @@ def _make_record(**overrides: Any) -> CompositionStateRecord:
     ("plural", "has_legacy", "direct_names", "record_names"),
     [
         pytest.param("populated", False, ("primary",), ("primary",), id="plural-only"),
+        pytest.param("omitted", False, (), (), id="neither"),
         pytest.param("omitted", True, ("source",), ("source",), id="legacy-only"),
+        pytest.param("null", True, ("source",), ("source",), id="null-plural-with-legacy"),
         pytest.param("empty", True, ("source",), (), id="empty-plural-with-legacy"),
         pytest.param("populated", True, ("primary",), ("primary",), id="conflicting-nonempty"),
     ],
@@ -67,9 +69,9 @@ def _make_record(**overrides: Any) -> CompositionStateRecord:
 def test_state_readers_keep_their_own_plural_and_legacy_precedence(plural, has_legacy, direct_names, record_names) -> None:
     legacy = {"plugin": "csv", "on_success": "old", "options": {"path": "old.csv"}, "on_validation_failure": "discard"}
     named = {**legacy, "on_success": "new", "options": {"path": "new.csv"}}
-    sources = None if plural == "omitted" else {"primary": named} if plural == "populated" else {}
+    sources = None if plural in ("omitted", "null") else {"primary": named} if plural == "populated" else {}
     raw = {"version": 3, "nodes": [], "edges": [], "outputs": [], "metadata": {"name": "History", "description": ""}}
-    if sources is not None:
+    if plural != "omitted":
         raw["sources"] = sources
     if has_legacy:
         raw["source"] = legacy
@@ -96,6 +98,15 @@ def test_state_readers_keep_their_own_plural_and_legacy_precedence(plural, has_l
             "outputs": [],
         }
         assert CompositionState.from_dict(written) == restored
+
+
+def test_state_from_record_does_not_rescue_a_malformed_winning_source_with_legacy() -> None:
+    legacy = {"plugin": "csv", "on_success": "old", "options": {}, "on_validation_failure": "discard"}
+    record = _make_record(sources={"primary": {"plugin": None, "options": None}}, source=legacy, nodes=[None])
+
+    with pytest.raises(KeyError) as error:
+        state_from_record(record)
+    assert error.value.args == ("on_success",)
 
 
 class TestStateFromRecord:

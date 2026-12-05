@@ -305,6 +305,33 @@ def test_malformed_metadata_keeps_ordinary_and_strict_reader_errors() -> None:
     assert strict.value.__cause__.args == ("description",)
 
 
+def test_owned_source_authority_wraps_the_first_missing_required_field() -> None:
+    payload = _authority_payload()
+    source = payload["sources"]["source_1"]
+    del source["plugin"], source["on_validation_failure"]
+    source["description"] = None
+
+    with pytest.raises(AuditIntegrityError, match=r"^owned composition-state authority payload is malformed$") as error:
+        restore_owned_composition_state_authority(payload, version=1)
+    assert type(error.value.__cause__) is KeyError
+    assert error.value.__cause__.args == ("plugin",)
+
+
+def test_owned_source_authority_distinguishes_required_nulls_from_absent_description() -> None:
+    payload = _authority_payload()
+    source = payload["sources"]["source_1"]
+    source.update(plugin=None, on_success=False, options=None, on_validation_failure=3)
+
+    restored = restore_owned_composition_state_authority(payload, version=1)
+    assert restored.to_dict()["sources"]["source_1"] == source
+
+    source["description"] = None
+    with pytest.raises(
+        AuditIntegrityError, match=r"^owned composition-state authority encodes an absent optional field as an explicit null$"
+    ):
+        _proposal(payload)
+
+
 @pytest.mark.parametrize(
     "node",
     [

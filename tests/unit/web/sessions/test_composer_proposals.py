@@ -22,9 +22,17 @@ from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.blobs.protocol import BlobNotFoundError, BlobRecord
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer.pipeline_planner import PipelinePlanResult
-from elspeth.web.composer.pipeline_proposal import AbsentBase, PipelineProposal
+from elspeth.web.composer.pipeline_proposal import (
+    OWNED_COMPOSITION_STATE_AUTHORITY,
+    AbsentBase,
+    PipelineProposal,
+    PresentBase,
+    composition_content_hash,
+    owned_composition_state_review_arguments,
+)
 from elspeth.web.composer.redaction import redact_tool_call_arguments
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
+from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
     composition_proposals_table,
@@ -169,10 +177,11 @@ def _pipeline_plan_result(
     *,
     tool_call_id: str = "call_pipeline",
     pipeline: dict[str, object] | None = None,
+    base: AbsentBase | PresentBase | None = None,
 ) -> PipelinePlanResult:
     proposal = PipelineProposal.create(
         pipeline=pipeline if pipeline is not None else {"sources": {}, "nodes": [], "edges": [], "outputs": []},
-        base=AbsentBase(),
+        base=base if base is not None else AbsentBase(),
         repair_count=0,
         skill_hash=stable_hash("planner-skill"),
     )
@@ -557,6 +566,63 @@ async def test_create_pipeline_proposal_writes_closed_bound_creation_event_and_r
     assert restored.proposal == plan.proposal
     assert restored.custody_result == "not_required"
     assert not hasattr(restored, "supersedes_proposal_id")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", [pytest.param({}, id="reviewable"), pytest.param(2, id="opaque-source-options")])
+async def test_owned_source_proposal_staging_does_not_publish_on_review_refusal(service, options: object) -> None:
+    session_id = (await service.create_session("alice", "Owned source proposal", "local")).id
+    standing = await service.save_composition_state(
+        session_id, CompositionStateData(metadata_={"name": "Before", "description": ""}), provenance="session_seed"
+    )
+    source = {"plugin": "csv", "on_success": "rows", "options": {}, "on_validation_failure": "discard"}
+    reviewable = {
+        "authority_kind": OWNED_COMPOSITION_STATE_AUTHORITY,
+        "sources": {"source": source},
+        "nodes": [],
+        "edges": [],
+        "outputs": [],
+        "metadata": {"name": "Proposed", "description": ""},
+    }
+    public = redact_tool_call_arguments(
+        "set_pipeline", owned_composition_state_review_arguments(reviewable), telemetry=NoopRedactionTelemetry()
+    )
+    plan = _pipeline_plan_result(
+        pipeline={**reviewable, "sources": {"source": {**source, "options": options}}},
+        base=PresentBase(state_id=standing.id, composition_content_hash=composition_content_hash(state_from_record(standing))),
+    )
+    # Proposal restore accepts the opaque value. Staging must still pass its
+    # separate review projection before it can publish a row or an event.
+    assert plan.proposal.pipeline["sources"]["source"]["options"] == options
+    before = (await service.list_composition_proposals(session_id), await service.list_proposal_events(session_id))
+
+    async with _session_operation_context(service, session_id, SessionOperationKind.COMPOSE) as context:
+
+        async def stage():
+            return await service.create_pipeline_composition_proposal(
+                session_id=session_id,
+                plan=plan,
+                summary="Replace the pipeline.",
+                rationale="Requested by the user.",
+                affects=("graph",),
+                arguments_redacted_json=public,
+                actor="composer-web:user-alice",
+                composer_model_identifier="planner-model",
+                composer_model_version="planner-model-v1",
+                composer_provider="provider",
+                session_operation_context=context,
+            )
+
+        if type(options) is int:
+            with pytest.raises(TypeError, match="argument of type 'int'"):
+                await stage()
+            assert (await service.list_composition_proposals(session_id), await service.list_proposal_events(session_id)) == before
+        else:
+            staged = await stage()
+            assert [row.id for row in await service.list_composition_proposals(session_id)] == [staged.id]
+            assert [event.event_type for event in await service.list_proposal_events(session_id)] == ["proposal.created"]
+
+    assert await service.get_current_state(session_id) == standing
 
 
 @pytest.mark.asyncio

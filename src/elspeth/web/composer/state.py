@@ -10,7 +10,7 @@ Layer: L3 (application).
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from math import isfinite
@@ -700,6 +700,16 @@ class PipelineMetadata:
         )
 
 
+class _SourceReadFields(TypedDict):
+    """Selected source fields, not an admission of their stored values."""
+
+    plugin: object
+    on_success: object
+    options: object
+    on_validation_failure: object
+    description: object
+
+
 @dataclass(frozen=True, slots=True)
 class SourceSpec:
     """Pipeline source configuration.
@@ -730,13 +740,18 @@ class SourceSpec:
         ``description`` defaults to None when absent so sessions persisted
         before the field existed deserialise unchanged.
         """
-        return cls(
-            plugin=d["plugin"],
-            on_success=d["on_success"],
-            options=d["options"],
-            on_validation_failure=d["on_validation_failure"],
-            description=d["description"] if "description" in d else None,
-        )
+        fields: _SourceReadFields = {
+            "plugin": d["plugin"],
+            "on_success": d["on_success"],
+            "options": d["options"],
+            "on_validation_failure": d["on_validation_failure"],
+            "description": d["description"] if "description" in d else None,
+        }
+        # Historical reads pass opaque values through the authored constructor.
+        # Keep that compatibility here, including inherited constructors, without
+        # granting callers of the extracted fields the authored leaf types.
+        legacy_constructor: Callable[..., Self] = cls
+        return legacy_constructor(**fields)
 
 
 @dataclass(frozen=True, slots=True)
