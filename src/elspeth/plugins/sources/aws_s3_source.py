@@ -932,7 +932,7 @@ class AWSS3Source(BaseSource):
     name = "aws_s3"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:3b04c18b685fb0b6"
+    source_file_hash: str | None = "sha256:00c2c6f9882a584a"
     config_model = AWSS3SourceConfig
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
 
@@ -1528,6 +1528,9 @@ class AWSS3Source(BaseSource):
                 yield SourceRow.quarantined(
                     row=row_to_validate,
                     error=message,
+                    header_contract=prospective_resolution.quarantine_headers(row_to_validate)
+                    if prospective_resolution is not None
+                    else None,
                     destination=self._on_validation_failure,
                     source_row_index=source_row_index,
                 )
@@ -1554,6 +1557,9 @@ class AWSS3Source(BaseSource):
             if self._on_validation_failure != "discard":
                 yield SourceRow.quarantined(
                     row=validated_row,
+                    header_contract=prospective_resolution.quarantine_headers(validated_row)
+                    if prospective_resolution is not None
+                    else None,
                     error=str(exc),
                     destination=self._on_validation_failure,
                     source_row_index=source_row_index,
@@ -1570,6 +1576,9 @@ class AWSS3Source(BaseSource):
                 yield SourceRow.quarantined(
                     row=row_to_validate,
                     error=str(exc),
+                    header_contract=prospective_resolution.quarantine_headers(row_to_validate)
+                    if prospective_resolution is not None
+                    else None,
                     destination=self._on_validation_failure,
                     source_row_index=source_row_index,
                 )

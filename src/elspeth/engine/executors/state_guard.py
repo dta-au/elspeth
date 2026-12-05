@@ -8,8 +8,8 @@ there left node_states permanently OPEN — violating the audit trail.
 
 NodeStateGuard encodes the invariant structurally: an unhandled exception within
 the ``with`` block automatically completes the state as FAILED before propagating,
-except for explicit scheduler ownership loss. That narrow crash-image path leaves
-the stale attempt OPEN because a replacement generation owns terminal audit writes.
+unless run authority, scheduler ownership or lease completion was refused.
+The OPEN attempt records work whose terminal audit the worker could not authorize.
 """
 
 from __future__ import annotations
@@ -36,6 +36,7 @@ from elspeth.contracts.secret_scrub import scrub_payload_for_audit
 from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
 from elspeth.core.landscape.execution_repository import ExecutionRepository
+from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.core.operations import _render_exception
 
 if TYPE_CHECKING:
@@ -112,25 +113,9 @@ def stamped_node_state_id(exc: BaseException) -> str | None:
     return stamped if type(stamped) is str else None
 
 
-def _render_exception_message(exc_type: type[BaseException], exc_val: BaseException | None) -> str:
-    """Render a guaranteed non-empty message for the auto-fail audit record.
-
-    ``ExecutionError`` rejects empty exception strings, and a hostile
-    ``__str__`` can raise — either would abort the terminal FAILED write and
-    leave the node state permanently OPEN (elspeth-d67453c22f). Audit
-    terminality outranks message fidelity: fall back to the exception type
-    name (guaranteed non-empty) when the message is empty/whitespace or
-    unrenderable. ``ExecutionError.exception`` and guard-raised
-    ``AuditIntegrityError`` messages reuse this rendered string, so it is
-    rendered by the one audit exception renderer (secret scrub, raising
-    ``__str__`` and database-error text handled there).
-    """
-    if exc_val is None:
-        return exc_type.__name__
-    message = _render_exception(exc_val)
-    if not message.strip():
-        return exc_type.__name__
-    return message
+def render_exception_message(exc: BaseException) -> str:
+    """Render the operation or executor failure without losing its identity."""
+    return _render_exception(exc)
 
 
 class NodeStateGuard:
@@ -139,9 +124,8 @@ class NodeStateGuard:
     Opens a node state in ``__enter__`` and, if the caller has not explicitly
     completed it before an exception triggers ``__exit__``, auto-completes the
     state as FAILED with the exception details and the caller-supplied guarded
-    scope. The sole exception is an explicitly abandoned stale attempt
-    accompanied by ``SchedulerLeaseLostError`` or ``RunWorkerEvictedError``;
-    that attempt remains OPEN as crash evidence.
+    scope. A repository refusal of run authority or deadline completion leaves
+    the attempt OPEN, as does explicit abandonment after scheduler ownership loss.
 
     Usage::
 
@@ -175,7 +159,6 @@ class NodeStateGuard:
         "_member_token",
         "_node_id",
         "_resume_checkpoint_id",
-        "_run_id",
         "_state",
         "_step_index",
         "_terminal_persisted",
@@ -199,7 +182,6 @@ class NodeStateGuard:
         self._execution = execution
         self._token_id = token_id
         self._node_id = node_id
-        self._run_id = member_token.run_id
         self._member_token = member_token
         self._step_index = step_index
         self._input_data = input_data
@@ -239,7 +221,7 @@ class NodeStateGuard:
             # caller's ctx.state_id is scope-restored during unwind.
             stamp_node_state_id(exc_val, self.state_id)
 
-        if isinstance(exc_val, (RunLeadershipLostError, RunMembershipLostError)):
+        if isinstance(exc_val, (RunLeadershipLostError, RunMembershipLostError, LeaseDeadlineExpiredError)):
             # The repository refused before mutation. Preserve that verdict;
             # a second write would use lost authority or mask the first refusal.
             return
@@ -307,7 +289,7 @@ class NodeStateGuard:
         # was the reason we did not use a structural Protocol here).
         context, evidence_failure = self._extract_audit_evidence_context(exc_val)
 
-        exc_message = _render_exception_message(exc_type, exc_val)
+        exc_message = render_exception_message(exc_val) if exc_val is not None else exc_type.__name__
         exc_error = ExecutionError(
             exception=exc_message,
             exception_type=exc_type.__name__,

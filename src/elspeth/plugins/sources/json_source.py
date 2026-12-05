@@ -149,7 +149,7 @@ class JSONSource(BaseSource):
     name = "json"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:881e89e539c6847b"
+    source_file_hash: str | None = "sha256:c024cb21396eb80f"
     config_model = JSONSourceConfig
     # Override parent type - SourceDataConfig requires this to be set
     _on_validation_failure: str
@@ -558,6 +558,7 @@ class JSONSource(BaseSource):
                 ctx=ctx,
                 row=normalized_row,
                 error_msg=safe_validation_error_text(e, self._schema_class),
+                resolution=prospective_resolution,
                 source_row_index=source_row_index,
             )
             if quarantined is not None:
@@ -582,6 +583,7 @@ class JSONSource(BaseSource):
             quarantined = self._record_validation_failure(
                 ctx=ctx,
                 row=validated.to_row(),
+                resolution=prospective_resolution,
                 error_msg=str(e),
                 source_row_index=source_row_index,
             )
@@ -593,6 +595,7 @@ class JSONSource(BaseSource):
                 ctx=ctx,
                 row=normalized_row,
                 error_msg=str(e),
+                resolution=prospective_resolution,
                 source_row_index=source_row_index,
             )
             if quarantined is not None:
@@ -634,6 +637,7 @@ class JSONSource(BaseSource):
         row: Any,
         error_msg: str,
         source_row_index: int,
+        resolution: FieldResolution | None = None,
     ) -> SourceRow | None:
         """Record a row-level validation failure unless discard mode."""
         row_payload = row
@@ -647,6 +651,7 @@ class JSONSource(BaseSource):
             return None
         return SourceRow.quarantined(
             row=row_payload,
+            header_contract=resolution.quarantine_headers(row_payload) if resolution is not None else None,
             error=error_msg,
             destination=self._on_validation_failure,
             source_row_index=source_row_index,

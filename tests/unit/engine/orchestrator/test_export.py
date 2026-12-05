@@ -15,6 +15,7 @@ import ast
 import hashlib
 import hmac
 import json
+import sys
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
@@ -62,6 +63,7 @@ from elspeth.engine.orchestrator.preflight import (
     SinkEffectRuntimeBinding,
     validate_pipeline_sink_effect_capabilities,
 )
+from elspeth.engine.orchestrator.run_lifecycle import RunLifecycleCoordinator
 from elspeth.engine.orchestrator.schema_reconstruction import _json_schema_to_python_type, reconstruct_schema_from_json
 from tests.fixtures.landscape import leader_coordination_token
 
@@ -288,6 +290,51 @@ def test_export_landscape_materializes_snapshot_before_audit_rows_and_executes_e
     sink.flush.assert_not_called()
     sink.on_start.assert_not_called()
     sink.on_complete.assert_not_called()
+    sink.close.assert_called_once()
+
+
+@pytest.mark.parametrize("stage", ["admission", "pending", "prepared", "snapshot"])
+def test_export_closes_the_owned_sink_on_early_failure(stage: str) -> None:
+    settings = _make_settings()
+    sink, factory = _make_sink_and_factory()
+    failure = OSError("export setup failed")
+    with pytest.raises(OSError) as caught:
+        if stage == "admission":
+            with patch("elspeth.engine.orchestrator.preflight.validate_pipeline_sink_effect_capabilities", side_effect=failure):
+                prepare_audit_export_binding(settings, factory)
+        elif stage == "pending":
+            coordinator = object.__new__(RunLifecycleCoordinator)
+            coordinator.execute_export_phase(
+                SimpleNamespace(run_lifecycle=SimpleNamespace(set_export_status=_CallRecorder(side_effect=failure))),
+                "run-1",
+                settings,
+                factory,
+                payload_store=_TEST_PAYLOAD_STORE,
+                audit_export_content_store=_TEST_AUDIT_CONTENT_STORE,
+                audit_export_content_store_resolver=_TEST_AUDIT_CONTENT_STORE_RESOLVER,
+                worker_id="runtime-worker",
+                coordination_token=CoordinationToken(run_id="run-1", worker_id="runtime-worker", leader_epoch=1),
+            )
+        elif stage == "prepared":
+            binding, admission = prepare_audit_export_binding(settings, factory)
+            settings.landscape.export.public_snapshot_config = _CallRecorder(side_effect=failure)
+            export_landscape(object(), "run-1", settings, factory, prepared_binding=binding, sink_effect_admission=admission)
+        else:
+            with patch("elspeth.engine.orchestrator.audit_export_effects.prepare_audit_export_snapshot", side_effect=failure):
+                export_landscape(object(), "run-1", settings, factory)
+    assert caught.value is failure
+    sink.close.assert_called_once()
+
+
+def test_export_closes_prepared_sink_if_import_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = _make_settings()
+    sink, factory = _make_sink_and_factory()
+    binding, admission = prepare_audit_export_binding(settings, factory)
+    monkeypatch.setitem(sys.modules, "elspeth.engine.orchestrator.audit_export_effects", None)
+
+    with pytest.raises(ModuleNotFoundError, match="audit_export_effects"):
+        export_landscape(object(), "run-1", settings, factory, prepared_binding=binding, sink_effect_admission=admission)
+
     sink.close.assert_called_once()
 
 

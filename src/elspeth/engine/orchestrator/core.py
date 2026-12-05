@@ -23,7 +23,7 @@ the corresponding phase.
 
 Re-exports for the stable legacy import path ``…orchestrator.core``:
 - prepare_for_run (bootstrap.py)
-- _RunFailedWithPartialResultError (types.py)
+- _RunFailedWithPartialResultError (run_state.py)
 """
 
 from __future__ import annotations
@@ -31,9 +31,10 @@ from __future__ import annotations
 import threading
 from typing import TYPE_CHECKING, Any
 
-import elspeth.engine.executors.declaration_contract_bootstrap  # noqa: F401
 from elspeth.contracts import hashing
 from elspeth.contracts.call_governance import LLMCallGovernance
+from elspeth.contracts.enums import RunMode
+from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.sink_effects import SinkEffectInputKind
 from elspeth.engine.orchestrator.bootstrap import prepare_for_run as prepare_for_run
 from elspeth.engine.orchestrator.ceremony import RunCeremony
@@ -46,7 +47,7 @@ from elspeth.engine.orchestrator.processor_factory import ProcessorFactory
 from elspeth.engine.orchestrator.resume import ResumeCoordinator
 from elspeth.engine.orchestrator.run_context_factory import RunContextFactory
 from elspeth.engine.orchestrator.run_lifecycle import RunLifecycleCoordinator
-from elspeth.engine.orchestrator.run_modes import RuntimeRunMode, resolve_runtime_run_mode
+from elspeth.engine.orchestrator.run_modes import RunModeAdmissions, RuntimeRunMode, resolve_runtime_run_mode
 from elspeth.engine.orchestrator.run_state import (
     _RunFailedWithPartialResultError as _RunFailedWithPartialResultError,
 )
@@ -80,6 +81,7 @@ if TYPE_CHECKING:
     from elspeth.core.rate_limit import RateLimitRegistry
     from elspeth.engine.clock import Clock
     from elspeth.engine.orchestrator.ports import TelemetryManagerProtocol
+    from elspeth.engine.orchestrator.run_mode_policy import AdmittedRun
     from elspeth.engine.orchestrator.run_state import GraphArtifacts
     from elspeth.engine.orchestrator.types import (
         PipelineConfig,
@@ -144,7 +146,9 @@ class Orchestrator:
             telemetry=self._telemetry,
             coalesce_completed_keys_limit=self._coalesce_completed_keys_limit,
         )
+        self._run_mode_admissions = RunModeAdmissions()
         self._context_factory = RunContextFactory(
+            issued_runs=self._run_mode_admissions.issued,
             llm_call_governance=llm_call_governance,
             ceremony=self._ceremony,
             rate_limit_registry=self._rate_limit_registry,
@@ -179,6 +183,7 @@ class Orchestrator:
             source_driver=self._source_driver,
         )
         self._run_lifecycle = RunLifecycleCoordinator(
+            issued_runs=self._run_mode_admissions.issued,
             db=self._db,
             events=self._events,
             ceremony=self._ceremony,
@@ -280,7 +285,9 @@ class Orchestrator:
         Raises:
             OrchestrationInvariantError: If graph or payload_store is not provided
         """
-        runtime_mode = resolve_runtime_run_mode(config, settings)
+        runtime_mode, admitted_run = self._run_mode_admissions.admit(config, settings)
+        if admitted_run is not None:
+            settings = admitted_run.settings
 
         require_sink_effect_admission(
             config.sinks,
@@ -294,6 +301,7 @@ class Orchestrator:
             config,
             graph,
             settings,
+            admitted_run=admitted_run,
             payload_store=payload_store,
             audit_export_content_store=audit_export_content_store,
             audit_export_content_store_resolver=audit_export_content_store_resolver,
@@ -336,6 +344,7 @@ class Orchestrator:
         graph: ExecutionGraph,
         settings: ElspethSettings | None = None,
         *,
+        admitted_run: AdmittedRun | None = None,
         payload_store: PayloadStore,
         shutdown_event: threading.Event | None = None,
         coordination_token: CoordinationToken,
@@ -347,19 +356,24 @@ class Orchestrator:
         Returns RunStatus.RUNNING — the public run() wrapper transitions to
         COMPLETED after finalize_run().
         """
-        return self._leader_drain.execute_run(
-            factory,
-            run_id,
-            config,
-            graph,
-            settings,
-            payload_store=payload_store,
-            shutdown_event=shutdown_event,
-            coordination_token=coordination_token,
-            check_coordination_latch=check_coordination_latch,
-            before_plugin_effects=before_plugin_effects,
-            register_graph_nodes_and_edges=self._register_graph_nodes_and_edges,
-        )
+        try:
+            self._checkpoints.set_active_graph(graph)
+            return self._leader_drain.execute_run(
+                factory,
+                run_id,
+                config,
+                graph,
+                settings,
+                admitted_run=admitted_run,
+                payload_store=payload_store,
+                shutdown_event=shutdown_event,
+                coordination_token=coordination_token,
+                check_coordination_latch=check_coordination_latch,
+                before_plugin_effects=before_plugin_effects,
+                register_graph_nodes_and_edges=self._register_graph_nodes_and_edges,
+            )
+        finally:
+            self._checkpoints.set_active_graph(None)
 
     def resume(
         self,
@@ -384,13 +398,16 @@ class Orchestrator:
         throughout processing. Refusal releases the seat without declaring
         the pipeline failed.
         """
+        runtime_mode = resolve_runtime_run_mode(config, settings)
+        if runtime_mode.mode is not RunMode.LIVE:
+            raise OrchestrationInvariantError(f"Resume requires live mode, received {runtime_mode.mode.value}")
         require_sink_effect_admission(
             config.sinks,
             configured_modes=config.sink_effect_modes,
             required_input_kind=SinkEffectInputKind.PIPELINE_MEMBERS,
             admission=config.sink_effect_admission,
             runtime_bindings=config.sink_effect_bindings,
-            run_mode=resolve_runtime_run_mode(config, settings).mode,
+            run_mode=runtime_mode.mode,
         )
         return self._resume_coordinator.resume(
             resume_point,

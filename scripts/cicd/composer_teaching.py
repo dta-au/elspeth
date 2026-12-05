@@ -24,22 +24,24 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 WEB_SRC = REPO_ROOT / "src" / "elspeth" / "web"
 
 
-def _typed_keys(payload: type, prefix: str) -> list[str]:
-    """Flatten a TypedDict to dotted key paths, recursing through nested and list-of TypedDicts."""
+def _typed_keys(payload: type, prefix: str, *, mapped_records: bool = False) -> list[str]:
+    """Flatten owned records, optionally spelling dynamic map entries with ``[]`` like comprehensions."""
     keys: list[str] = []
     for name, hint in typing.get_type_hints(payload, include_extras=False).items():
         path = f"{prefix}{name}"
         keys.append(path)
         args = typing.get_args(hint)
         if typing.is_typeddict(hint):
-            keys.extend(_typed_keys(hint, path + "."))
+            keys.extend(_typed_keys(hint, path + ".", mapped_records=mapped_records))
         elif typing.get_origin(hint) is list and args and typing.is_typeddict(args[0]):
-            keys.extend(_typed_keys(args[0], path + "[]."))
+            keys.extend(_typed_keys(args[0], path + "[].", mapped_records=mapped_records))
+        elif mapped_records and typing.get_origin(hint) is dict and len(args) == 2 and typing.is_typeddict(args[1]):
+            keys.extend(_typed_keys(args[1], path + "[].", mapped_records=True))
         else:
             # ``X | None`` around a record: recurse through the record member.
             for arg in args:
                 if typing.is_typeddict(arg):
-                    keys.extend(_typed_keys(arg, path + "."))
+                    keys.extend(_typed_keys(arg, path + ".", mapped_records=mapped_records))
     return keys
 
 

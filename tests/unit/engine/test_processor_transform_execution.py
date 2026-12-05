@@ -1264,7 +1264,6 @@ class TestExecuteTransformWithRetry:
                 ),
                 node_id=NodeID("t1"),
                 child_items=[],
-                coalesce_node_id=NodeID("coalesce::merge"),
                 coalesce_name=coalesce_name,
                 current_on_success_sink="default",
                 attempt_offset=0,
@@ -1332,7 +1331,6 @@ class TestExecuteTransformWithRetry:
                     ctx=make_context(run_id=processor.run_id),
                     node_id=NodeID("t1"),
                     child_items=[],
-                    coalesce_node_id=None,
                     coalesce_name=None,
                     current_on_success_sink="default",
                     attempt_offset=0,
@@ -1642,7 +1640,7 @@ class TestExecuteTransformWithRetry:
         _persist_token_for_scheduler(factory, token)
 
         with (
-            patch("elspeth.engine.processor.scrub_text_for_audit", side_effect=RuntimeError("shutdown audit preparation failed")),
+            patch("elspeth.engine.processor.render_exception_for_audit", side_effect=RuntimeError("shutdown audit preparation failed")),
             pytest.raises(RuntimeError, match="shutdown audit preparation failed"),
         ):
             processor._record_pre_attempt_shutdown_state(

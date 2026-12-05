@@ -279,14 +279,15 @@ def _active_run_pipeline_dict(active_run: Any) -> LoweredPipelineDocument:
 
     The JSON columns arrive in their on-disk envelope; reading them raw
     misread every production row (the guard raised TypeError instead of
-    refusing the mutation), so each column goes through the one envelope rule.
+    refusing the mutation), so each payload column goes through the one
+    envelope rule. The reserved singular column must be null as read.
     """
     return pipeline_dict_from_record(
         CompositionStateRecord(
             id=_uuid_from_db(active_run.state_id),
             session_id=_uuid_from_db(active_run.state_session_id),
             version=active_run.state_version,
-            source=unwrap_state_column(active_run.source),
+            source=active_run.source,
             sources=unwrap_state_column(active_run.sources),
             nodes=unwrap_state_column(active_run.nodes),
             edges=unwrap_state_column(active_run.edges),

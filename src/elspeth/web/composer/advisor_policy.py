@@ -15,6 +15,7 @@ from elspeth.contracts.composer_progress import CONTEXT_BUDGET_REFUSAL_DETAIL
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.provider_rejection import SafeRequestRejection
 from elspeth.web.composer import no_tool_policy as _no_tool_policy
+from elspeth.web.composer.advisor_audit import AdvisorTerminalBlockReason
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools.sessions import ADVISOR_TRIGGER_DETERMINISTIC_END
 from elspeth.web.execution.schemas import (
@@ -137,7 +138,7 @@ def _advisor_flagged_header(category: str, step_ids: Sequence[str]) -> str:
 
 def advisor_signoff_blocked_validation(
     *,
-    reason: str,
+    reason: AdvisorTerminalBlockReason,
     findings: str,
     findings_backend_authored: bool = False,
     category: str,
@@ -178,7 +179,7 @@ def advisor_signoff_blocked_validation(
 
 def advisor_signoff_unverified_validation(
     *,
-    reason: str,
+    reason: AdvisorTerminalBlockReason,
     findings: str,
     findings_backend_authored: bool = False,
     category: str,
@@ -424,7 +425,7 @@ def advisor_arguments_with_format_reprompt(arguments: Mapping[str, Any], *, sche
 
 def advisor_signoff_blocked_wording(
     *,
-    reason: str,
+    reason: AdvisorTerminalBlockReason,
     findings: str,
     findings_backend_authored: bool = False,
     notice: str = _ADVISOR_SIGNOFF_PENDING_PUBLISHED_NOTICE,
@@ -572,7 +573,7 @@ def advisor_signoff_blocked_wording(
 def advisor_signoff_pending_validation(
     base: ValidationResult,
     *,
-    reason: str,
+    reason: AdvisorTerminalBlockReason,
     findings: str,
     findings_backend_authored: bool = False,
     category: str,
@@ -643,7 +644,7 @@ def advisor_signoff_pending_validation(
 def advisor_signoff_pending_handoff_validation(
     base: ValidationResult,
     *,
-    reason: str,
+    reason: AdvisorTerminalBlockReason,
     findings: str,
     findings_backend_authored: bool = False,
 ) -> ValidationResult:

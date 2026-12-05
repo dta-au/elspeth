@@ -15,7 +15,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import String, bindparam, select, tuple_, update
+from sqlalchemy import String, and_, bindparam, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.engine import Connection, RowMapping
@@ -23,13 +23,13 @@ from sqlalchemy.engine import Connection, RowMapping
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken
 from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.scheduler import GroupLossSpec
+from elspeth.contracts.scheduler import GroupLossSpec, TokenWorkStatus
 from elspeth.core.ids import generate_id
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
-from elspeth.core.landscape.database import Tier1Engine
+from elspeth.core.landscape.database import Tier1Engine, _maybe_serialize_shared_connection
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
-from elspeth.core.landscape.schema import group_losses_table, token_lineage_frames_table
+from elspeth.core.landscape.schema import group_losses_table, token_lineage_frames_table, token_work_items_table
 
 logger = logging.getLogger(__name__)
 
@@ -245,6 +245,34 @@ class GroupLossRepository:
 
     def __init__(self, engine: Tier1Engine) -> None:
         self._engine = engine
+
+    def has_pending_coalesce_sibling(self, loss: GroupLoss, *, node_id: str) -> bool:
+        """Whether another member is already scheduled at this closer or parked awaiting intake."""
+        work = token_work_items_table.c
+        frame = token_lineage_frames_table.c
+        pending = (
+            select(1)
+            .select_from(
+                token_work_items_table.join(token_lineage_frames_table, and_(work.run_id == frame.run_id, work.token_id == frame.token_id))
+            )
+            .where(
+                work.run_id == loss.run_id,
+                frame.group_id == loss.group_id,
+                frame.member_key != loss.member_key,
+                or_(
+                    and_(
+                        or_(work.node_id == node_id, work.coalesce_node_id == node_id),
+                        work.status.in_((TokenWorkStatus.READY, TokenWorkStatus.LEASED)),
+                        work.pending_sink_name.is_(None),
+                    ),
+                    and_(
+                        work.barrier_key == loss.closer_name, work.status == TokenWorkStatus.BLOCKED, work.barrier_adopted_epoch.is_(None)
+                    ),
+                ),
+            )
+        )
+        with _maybe_serialize_shared_connection(self._engine), self._engine.connect() as conn:
+            return conn.execute(select(pending.exists())).scalar_one()
 
     def list_unadopted_group_losses(self, *, run_id: str) -> list[GroupLoss]:
         """Group-loss rows not yet replayed into leader memory (§E.5 intake read).

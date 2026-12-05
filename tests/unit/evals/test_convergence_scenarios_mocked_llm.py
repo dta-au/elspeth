@@ -62,6 +62,7 @@ from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.config import WebSettings
 from elspeth.web.execution.schemas import ValidationError, ValidationReadiness, ValidationResult
+from elspeth.web.execution.validation_memo import BlobReadLog
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import blobs_table, sessions_table
@@ -79,7 +80,7 @@ from tests.unit.web.composer._helpers import (
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _SUITE = _REPO_ROOT / "evals" / "composer-rgr" / "scenarios" / "convergence-suite"
 
-pytestmark = pytest.mark.skipif(
+requires_scenario_corpus = pytest.mark.skipif(
     not _SUITE.exists(),
     reason="composer-rgr scenario corpus is intentionally untracked; populate evals/composer-rgr locally to run these tests",
 )
@@ -379,6 +380,7 @@ def _composer_to_thread_uses_test_worker(monkeypatch: pytest.MonkeyPatch) -> Non
 # --------------------------------------------------------------------------
 
 
+@requires_scenario_corpus
 class TestCsvClassifierScenario:
     """End-to-end mocked-LLM run for the csv-classifier convergence scenario."""
 
@@ -596,6 +598,7 @@ class TestCsvClassifierScenario:
 # --------------------------------------------------------------------------
 
 
+@requires_scenario_corpus
 class TestNumericGateScenario:
     """End-to-end mocked-LLM run for the numeric-gate convergence scenario.
 
@@ -926,6 +929,7 @@ class TestNumericGateScenario:
 # --------------------------------------------------------------------------
 
 
+@requires_scenario_corpus
 class TestUrlTextSmokeScenario:
     """End-to-end mocked-LLM run for the url-text-smoke convergence scenario."""
 
@@ -1232,8 +1236,9 @@ class TestPreflightRepairContinue:
             *,
             session_operation_context: SessionOperationContext | None = None,
             allow_pending_interpretation_placeholders: bool = False,
+            blob_reads: BlobReadLog | None = None,
         ) -> ValidationResult:
-            del user_id, session_id, plugin_snapshot, session_operation_context, allow_pending_interpretation_placeholders
+            del user_id, session_id, plugin_snapshot, session_operation_context, allow_pending_interpretation_placeholders, blob_reads
             sink_path = state.outputs[0].options.get("path") if state.outputs else None
             if sink_path == _BROKEN_SINK_PATH:
                 return _preflight_invalid_for_placeholder_sink()

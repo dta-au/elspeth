@@ -51,7 +51,7 @@ from elspeth.contracts.errors import (
 )
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.runtime_val_manifest import build_runtime_val_manifest
-from elspeth.contracts.types import NodeID
+from elspeth.contracts.types import NodeID, SinkName
 from elspeth.core.canonical import canonical_json
 from elspeth.core.checkpoint.compatibility import CheckpointCompatibilityValidator
 from elspeth.core.checkpoint.recovery import (
@@ -76,9 +76,11 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_lifecycle_repository import _IMMUTABLE_SUCCESS_RUN_STATUSES
 from elspeth.core.landscape.schema import SOURCE_COMPLETE_LIFECYCLE_STATES, rows_table
 from elspeth.engine._best_effort import best_effort
+from elspeth.engine._tier_1_chain import raise_keeping_own_links
 from elspeth.engine.admission import record_work_prevented, shutdown_requested, work_was_prevented
 from elspeth.engine.barrier_coordination import BarrierJournalRestoreContext
 from elspeth.engine.executors.replay_sink_effect import verify_virtual_sink_members
+from elspeth.engine.executors.sink import validate_original_header_target
 from elspeth.engine.orchestrator.aggregation import check_aggregation_timeouts
 from elspeth.engine.orchestrator.authority_guard import CallerAuthorityGuard
 from elspeth.engine.orchestrator.bootstrap import prepare_for_run
@@ -93,6 +95,8 @@ from elspeth.engine.orchestrator.outcomes import (
     handle_row_union_timeouts,
 )
 from elspeth.engine.orchestrator.quarantine_router import QuarantineRouter
+from elspeth.engine.orchestrator.run_finalization import RunFinalization
+from elspeth.engine.orchestrator.run_mode_policy import configured_run_mode
 from elspeth.engine.orchestrator.run_state import (
     GraphArtifacts,
     LoopContext,
@@ -199,7 +203,7 @@ def pending_source_snapshot_rows(
             select(func.max(rows_table.c.ingest_sequence)).where(rows_table.c.run_id == run_id)
         ).scalar_one()
         for source_name, active_source in config.sources.items():
-            if active_source.config.get("snapshot_for_resume") is not True:
+            if "snapshot_for_resume" not in active_source.config or active_source.config["snapshot_for_resume"] is not True:
                 continue
             source_id = source_id_map[source_name]
             snapshot = load_committed_source_snapshot(
@@ -524,8 +528,8 @@ class ResumeCoordinator:
             leader ``coordination_token`` minted by the takeover CAS.
 
         Raises:
-            ValueError: If checkpoint_manager is not initialized.
-            OrchestrationInvariantError: If schema contract is missing from audit trail.
+            OrchestrationInvariantError: If checkpoint_manager is missing or the audit
+                trail lacks a schema contract.
             NonResumableRunError: If the resume checkpoint format is incompatible.
             NonResumableRunError: If the seat CAS loses to a live leader.
             AuditIntegrityError: If the run is terminally successful
@@ -550,7 +554,8 @@ class ResumeCoordinator:
             try:
                 pre_effect_guard()
             except BaseException:
-                snapshot.factory.run_coordination.release_seat(token=coordination_token)
+                with best_effort("Release resume seat after pre-effect refusal", run_id=snapshot.run_id):
+                    snapshot.factory.run_coordination.release_seat(token=coordination_token)
                 raise
 
         try:
@@ -608,15 +613,19 @@ class ResumeCoordinator:
             # resume() cannot own this cleanup: no ResumeState has returned to
             # it yet. Direct reconstruction callers have the same obligation.
             # No heartbeat or trace scope has started during reconstruction.
+            finalization = RunFinalization()
             try:
-                with best_effort("Failure ceremony during resume reconstruction", run_id=snapshot.run_id):
-                    self._ceremony.emit_failed_ceremony(
-                        snapshot.run_id,
-                        snapshot.factory,
-                        reconstruction_start_time,
-                        coordination_token=coordination_token,
-                    )
-                    snapshot.factory.run_coordination.release_seat(token=coordination_token)
+                try:
+                    with best_effort("Failure ceremony during resume reconstruction", run_id=snapshot.run_id):
+                        self._ceremony.emit_failed_ceremony(
+                            snapshot.run_id,
+                            snapshot.factory,
+                            reconstruction_start_time,
+                            finalization=finalization,
+                            coordination_token=coordination_token,
+                        )
+                finally:
+                    finalization.release(snapshot.factory, coordination_token=coordination_token)
             finally:
                 self._ceremony.safe_flush_telemetry()
             raise
@@ -750,6 +759,7 @@ class ResumeCoordinator:
         graph: ExecutionGraph,
         coordination_token: CoordinationToken,
         heartbeat: RunHeartbeatThread,
+        finalization: RunFinalization,
         duration_seconds: float,
     ) -> RunResult:
         """Complete the shared successful-resume ceremony."""
@@ -760,7 +770,7 @@ class ResumeCoordinator:
         assert_bound_groups_settled_from_audit(self._db, run_id, graph)
         terminal_status, audit_counters = derive_resume_terminal_status_from_audit(factory, run_id)
         heartbeat.check_and_raise()
-        factory.run_lifecycle.finalize_run(terminal_status, coordination_token=coordination_token)
+        finalization.finalize(factory, terminal_status, coordination_token=coordination_token)
         result = audit_counters.to_run_result(run_id, terminal_status)
 
         # Delete checkpoints on successful completion. LEADER WORK: the
@@ -770,12 +780,11 @@ class ResumeCoordinator:
 
         # ADR-030 §A.3: stop the heartbeat thread BEFORE releasing the
         # seat — the thread must not beat the seat after it is vacated.
-        heartbeat.stop()
+        finalization.stop_heartbeat(heartbeat)
 
         # Seat hygiene (ADR-030 §D): release the seat AFTER the terminal
         # finalize succeeded. Best-effort.
-        with best_effort("Seat release after resume finalize", run_id=run_id):
-            factory.run_coordination.release_seat(token=coordination_token)
+        finalization.release(factory, coordination_token=coordination_token)
 
         heartbeat.raise_fatal_failure()
 
@@ -832,7 +841,7 @@ class ResumeCoordinator:
             RunResult with recovery outcome
 
         Raises:
-            ValueError: If payload_store is not provided
+            OrchestrationInvariantError: If payload_store is missing.
         """
         if payload_store is None:
             raise OrchestrationInvariantError("payload_store is required for resume - row data must be retrieved from stored payloads")
@@ -868,12 +877,17 @@ class ResumeCoordinator:
         run_status, status_check = check_run_status_resumable(self._db, guarded_run_id)
         if not status_check.can_resume:
             assert status_check.reason is not None and status_check.cause is not None
+            if status_check.cause is ResumeRefusalCause.NON_LIVE_RUN:
+                raise OrchestrationInvariantError(status_check.reason)
             if run_status is not None and run_status in _IMMUTABLE_SUCCESS_RUN_STATUSES:
                 refusal_reason = f"Run is terminal (status {run_status.value!r}); successful terminal runs are immutable"
             else:
                 refusal_reason = status_check.reason
             raise NonResumableRunError(guarded_run_id, refusal_reason, cause=status_check.cause)
 
+        runtime_mode = configured_run_mode(config, settings)
+        if runtime_mode.mode is not RunMode.LIVE:
+            raise OrchestrationInvariantError(f"Resume requires live mode, received {runtime_mode.mode.value}")
         version_check = check_run_canonical_version_resumable(self._db, guarded_run_id)
         if not version_check.can_resume:
             assert version_check.reason is not None and version_check.cause is not None
@@ -928,9 +942,8 @@ class ResumeCoordinator:
                 cause=topology_check.cause,
             )
 
-        implementation_check = check_implementation_compatibility(
-            RecorderFactory(self._db, payload_store=payload_store), guarded_run_id, config, graph
-        )
+        resume_factory = RecorderFactory(self._db, payload_store=payload_store)
+        implementation_check = check_implementation_compatibility(resume_factory, guarded_run_id, config, graph)
         if not implementation_check.can_resume:
             assert implementation_check.reason is not None
             assert implementation_check.cause is not None
@@ -940,6 +953,12 @@ class ResumeCoordinator:
         if not effect_check.can_resume:
             assert effect_check.reason is not None and effect_check.cause is not None
             raise NonResumableRunError(guarded_run_id, effect_check.reason, cause=effect_check.cause)
+
+        for sink_name, sink in config.sinks.items():
+            if sink.needs_resume_field_resolution:
+                target = validate_original_header_target(resume_factory, guarded_run_id, graph.get_sink_id_map()[SinkName(sink_name)], sink)
+                if not target.valid:
+                    raise ValueError(f"Cannot resume with sink {sink_name!r}: {target.error_message}")
 
         # ---- resume() entry guard, part 3: group satisfiability (spec §8) ----
         # SAME shared implementation as the advisory can_resume() — the
@@ -992,6 +1011,7 @@ class ResumeCoordinator:
                 "a token or raise; a None result is an orchestration invariant violation."
             )
         resume_start_time = time.perf_counter()
+        finalization = RunFinalization()
         _heartbeat: RunHeartbeatThread | None = None
         resume_failure_counter_baseline: ExecutionCounters | None = None
         trace_stack = ExitStack()
@@ -1034,9 +1054,6 @@ class ResumeCoordinator:
                 graph,
             )
 
-            if state.has_restored_barrier_work:
-                resume_failure_counter_baseline = _derive_resume_failure_counter_baseline(factory, run_id)
-
             # F1 QUIESCENCE GATE: the resume's work is the run's durable
             # scheduler work — journal BLOCKED barrier rows (RESTORED into
             # executor buffers at processor construction), READY/LEASED items,
@@ -1076,9 +1093,9 @@ class ResumeCoordinator:
                 # pass, whatever its closer and whatever the group's policy.
                 has_unadopted_group_loss = bool(factory.scheduler.list_unadopted_group_losses(run_id=run_id))
             has_owed_group_work = bool(pending_empty_collector_groups or collector_groups_awaiting_verdict or has_unadopted_group_loss)
-            if has_active_scheduler_work or has_owed_group_work or snapshot_rows:
+            if state.has_restored_barrier_work or has_active_scheduler_work or has_owed_group_work or snapshot_rows:
                 resume_failure_counter_baseline = _derive_resume_failure_counter_baseline(factory, run_id)
-            if not state.has_restored_barrier_work and not has_active_scheduler_work and not has_owed_group_work and not snapshot_rows:
+            else:
                 check_combined_coordination_latch()
                 # No work and no restored barrier holds: nothing remains for a
                 # journal restore to mint, so the coverage check is complete here.
@@ -1098,6 +1115,7 @@ class ResumeCoordinator:
                     graph=graph,
                     coordination_token=coordination_token,
                     heartbeat=_heartbeat,
+                    finalization=finalization,
                     duration_seconds=0.0,
                 )
 
@@ -1176,66 +1194,42 @@ class ResumeCoordinator:
                 graph=graph,
                 coordination_token=coordination_token,
                 heartbeat=_heartbeat,
+                finalization=finalization,
                 duration_seconds=time.perf_counter() - resume_start_time,
             )
-        except GracefulShutdownError as shutdown_exc:
-            # ADR-030 §A.3: stop the heartbeat thread before the seat is released.
-            if _heartbeat is not None:
-                _heartbeat.stop()
-            caller_authority.release_on_loss(lambda: factory.run_coordination.release_seat(token=coordination_token))
-            with best_effort("Interrupted ceremony on resume graceful shutdown", run_id=run_id):
-                self._ceremony.emit_interrupted_ceremony(
-                    run_id, factory, shutdown_exc, resume_start_time, coordination_token=coordination_token
-                )
-                # Seat hygiene: only AFTER the INTERRUPTED finalize succeeded
-                # (same best_effort block); without this a failed resume's
-                # seat wedges retries for the liveness window.
-                if coordination_token is not None:
-                    factory.run_coordination.release_seat(token=coordination_token)
-            raise  # Propagate to CLI
-        except _RunFailedWithPartialResultError as failed_exc:
-            # ADR-030 §A.3: stop the heartbeat thread before the seat is released.
-            if _heartbeat is not None:
-                _heartbeat.stop()
-            caller_authority.release_on_loss(lambda: factory.run_coordination.release_seat(token=coordination_token))
-            failed_result = _resume_failure_result_from_baseline(
-                run_id,
-                baseline=resume_failure_counter_baseline,
-                partial_result=failed_exc.partial_result,
-            )
-            with best_effort("Partial-result failure ceremony on resume", run_id=run_id):
-                self._ceremony.emit_failed_ceremony(
-                    run_id,
-                    factory,
-                    resume_start_time,
-                    failed_result,
-                    coordination_token=coordination_token,
-                )
-                # Seat hygiene: after the FAILED finalize succeeded.
-                if coordination_token is not None:
-                    factory.run_coordination.release_seat(token=coordination_token)
-            raise failed_exc.original_error.with_traceback(failed_exc.original_traceback) from None
-        except BaseException:
-            # Finalize as FAILED to prevent the run from being stuck in RUNNING
-            # permanently (which blocks future resume attempts). The outer broad-except
-            # is justified — any unhandled exception during resume needs ceremony.
-            # ADR-030 §A.3: stop the heartbeat thread before the seat is released.
-            if _heartbeat is not None:
-                _heartbeat.stop()
-            caller_authority.release_on_loss(lambda: factory.run_coordination.release_seat(token=coordination_token))
-            with best_effort("Generic failure ceremony on resume", run_id=run_id):
-                self._ceremony.emit_failed_ceremony(run_id, factory, resume_start_time, coordination_token=coordination_token)
-                # Seat hygiene: after the FAILED finalize succeeded.
-                if coordination_token is not None:
-                    factory.run_coordination.release_seat(token=coordination_token)
+        except BaseException as exc:
+            with best_effort("Stop resume heartbeat during failure", run_id=run_id):
+                finalization.stop_heartbeat(_heartbeat)
+            caller_authority.raise_on_loss(exc.original_error if isinstance(exc, _RunFailedWithPartialResultError) else exc)
+            if finalization.status is RunStatus.RUNNING:
+                if isinstance(exc, GracefulShutdownError):
+                    with best_effort("Interrupted ceremony on resume", run_id=run_id):
+                        self._ceremony.emit_interrupted_ceremony(
+                            run_id, factory, exc, resume_start_time, finalization=finalization, coordination_token=coordination_token
+                        )
+                else:
+                    failed_result = None
+                    if isinstance(exc, _RunFailedWithPartialResultError):
+                        failed_result = _resume_failure_result_from_baseline(
+                            run_id, baseline=resume_failure_counter_baseline, partial_result=exc.partial_result
+                        )
+                    with best_effort("Failure ceremony on resume", run_id=run_id):
+                        self._ceremony.emit_failed_ceremony(
+                            run_id,
+                            factory,
+                            resume_start_time,
+                            failed_result,
+                            finalization=finalization,
+                            coordination_token=coordination_token,
+                        )
+            if isinstance(exc, _RunFailedWithPartialResultError):
+                raise_keeping_own_links(exc.original_error.with_traceback(exc.original_traceback))
             raise
         finally:
-            # ADR-030 §A.3: safety-net stop (idempotent) — covers any exit
-            # path that did not already stop the thread (e.g. an exception
-            # raised before any except handler ran release_seat).
             try:
-                if _heartbeat is not None:
-                    _heartbeat.stop()
+                with best_effort("Stop resume heartbeat during cleanup", run_id=run_id):
+                    finalization.stop_heartbeat(_heartbeat)
+                finalization.release(factory, coordination_token=coordination_token, authority_lost=caller_authority.lost)
             finally:
                 try:
                     self._ceremony.safe_flush_telemetry()
@@ -1243,8 +1237,7 @@ class ResumeCoordinator:
                     try:
                         trace_stack.close()
                     finally:
-                        if _heartbeat is not None:
-                            _heartbeat.raise_fatal_failure()
+                        finalization.check_final_heartbeat(_heartbeat)
 
     def process_resumed_rows(
         self,
@@ -1277,9 +1270,9 @@ class ResumeCoordinator:
         #
         # Source on_start():       Skipped (include_source_on_start=False)
         # Graph registration:     Loads from DB (setup_resume_context)
-        # Row intake:             None — no source row is re-derived; every
-        #                         ingested row (valid or quarantined) is
-        #                         already durable scheduler work
+        # Row intake:             Re-drive ingested rows from durable scheduler
+        #                         work. For a sealed snapshot, ingest any suffix
+        #                         that had yet to enter the scheduler.
         # Field resolution:       Skipped (loaded from DB in original run)
         # Schema contract:        Skipped (each work item's payload carries its own)
         # operation_id lifecycle: Not applicable (no source track_operation)
@@ -1358,6 +1351,8 @@ class ResumeCoordinator:
                         shutdown_event=shutdown_event,
                         flush_end_of_input=False,
                     )
+                    snapshot_aggregations = dict(run_ctx.agg_transform_lookup)
+                    snapshot_coalesce_nodes = dict(run_ctx.coalesce_node_map)
                 quarantine_router = QuarantineRouter(ceremony=self._ceremony)
                 for source_name, source_id, row_index, source_row in source_snapshot_rows:
                     if shutdown_requested(shutdown_event):
@@ -1390,7 +1385,7 @@ class ResumeCoordinator:
                             processor=run_ctx.processor,
                             ctx=run_ctx.ctx,
                             pending_tokens=loop_ctx.pending_tokens,
-                            agg_transform_lookup=dict(run_ctx.agg_transform_lookup),
+                            agg_transform_lookup=snapshot_aggregations,
                         )
                         loop_ctx.counters.accumulate_flush_result(timeout_result)
                         results = run_ctx.processor.process_row(
@@ -1413,13 +1408,13 @@ class ResumeCoordinator:
                             processor=run_ctx.processor,
                             ctx=run_ctx.ctx,
                             pending_tokens=loop_ctx.pending_tokens,
-                            agg_transform_lookup=dict(run_ctx.agg_transform_lookup),
+                            agg_transform_lookup=snapshot_aggregations,
                         )
                         loop_ctx.counters.accumulate_flush_result(timeout_result)
                     if run_ctx.coalesce_executor is not None:
                         handle_coalesce_timeouts(
                             coalesce_executor=run_ctx.coalesce_executor,
-                            coalesce_node_map=dict(run_ctx.coalesce_node_map),
+                            coalesce_node_map=snapshot_coalesce_nodes,
                             processor=run_ctx.processor,
                             ctx=run_ctx.ctx,
                             counters=loop_ctx.counters,

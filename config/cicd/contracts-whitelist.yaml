@@ -359,7 +359,6 @@ allowed_dict_patterns:
 
   # Result type serialization - to_dict() thaws MappingProxyType for JSON export
   - "src/elspeth/contracts/run_result.py:RunResult.to_dict:return"
-  - "src/elspeth/engine/orchestrator/types.py:AggregationFlushResult.to_dict:return"
 
   # JSON parsing - object_pairs_hook must return dict (json.loads contract)
   - "src/elspeth/contracts/json_parser.py:_reject_duplicate_keys:return"
@@ -571,15 +570,6 @@ allowed_dict_patterns:
   - "src/elspeth/telemetry/serialization.py:SyntheticReadableSpan.__init__:attributes"
 
   # ═══════════════════════════════════════════════════════════════════════════
-  # SPAN FACTORY - OTel attribute bag
-  # OpenTelemetry span attributes are inherently dict[str, Any] — the OTel SDK
-  # accepts str/bool/int/float/Sequence thereof, so a TypedDict cannot express
-  # the full attribute space. _make_span is a private helper that receives the
-  # already-validated attribute dict built by each public span method.
-  # ═══════════════════════════════════════════════════════════════════════════
-  - "src/elspeth/engine/spans.py:SpanFactory._make_span:attributes"
-
-  # ═══════════════════════════════════════════════════════════════════════════
   # STRUCTLOG PROCESSORS - Framework boundary
   # Structlog defines the event_dict type as dict[str, Any]. Processors receive
   # and return this type as part of structlog's processing pipeline.
@@ -684,18 +674,6 @@ allowed_dict_patterns:
   # Multi-query config base (JSON schema building for LLM structured output)
   - "src/elspeth/plugins/transforms/llm/multi_query.py:OutputFieldConfig.to_json_schema:return"
 
-  # ═══════════════════════════════════════════════════════════════════════════
-  # PRE-FLIGHT CONTEXT (COMMENCEMENT GATES)
-  # Gate evaluation context is a namespace dict assembled from heterogeneous
-  # probe results and dependency metadata. ExpressionParser already accepts
-  # dict[str, Any] (whitelisted above). These are the assembly and evaluation
-  # functions that build and consume the context.
-  # ═══════════════════════════════════════════════════════════════════════════
-  - "src/elspeth/engine/commencement.py:build_preflight_context:dependency_results"
-  - "src/elspeth/engine/commencement.py:build_preflight_context:collection_probes"
-  - "src/elspeth/engine/commencement.py:build_preflight_context:return"
-  - "src/elspeth/engine/commencement.py:evaluate_commencement_gates:context"
-
   # Serializer thaws MappingProxyType back to dict for Pydantic JSON round-trip
   - "src/elspeth/core/dependency_config.py:CollectionProbeConfig._serialize_provider_config:return"
 
@@ -720,14 +698,7 @@ allowed_dict_patterns:
   # to_dict() returns plain dicts for YAML/JSON serialization.
   # with_metadata() accepts partial patch dicts from LLM tool calls.
   # ═══════════════════════════════════════════════════════════════════════════
-  - "src/elspeth/web/composer/state.py:PipelineMetadata.from_dict:d"
-  - "src/elspeth/web/composer/state.py:SourceSpec.from_dict:d"
-  - "src/elspeth/web/composer/state.py:NodeSpec.from_dict:d"
-  - "src/elspeth/web/composer/state.py:EdgeSpec.from_dict:d"
-  - "src/elspeth/web/composer/state.py:OutputSpec.from_dict:d"
-  - "src/elspeth/web/composer/state.py:CompositionState.from_dict:d"
   - "src/elspeth/web/composer/state.py:CompositionState.with_metadata:patch"
-  - "src/elspeth/web/composer/state.py:CompositionState.to_dict:return"
   - "src/elspeth/web/composer/yaml_generator.py:_source_entry:source"
   - "src/elspeth/web/composer/yaml_generator.py:_source_entry:return"
   # Reads a serialized node dict from the same CompositionState shape as
@@ -821,7 +792,6 @@ allowed_dict_patterns:
   # SetPipelineArgumentsModel validates it. This helper only rejects and
   # reports invalid structure; it never rewrites the candidate.
   - "src/elspeth/web/composer/pipeline_planner.py:_validate_terminal_payload:payload"
-  - "src/elspeth/web/composer/pipeline_planner.py:_AuditedDiscoveryResult.to_dict:return"
   # Public accessor returns a defensive copy of the registered dynamic JSON
   # Schema; a TypedDict would duplicate and drift from that authority.
   - "src/elspeth/web/composer/tools/schema_contract.py:canonical_set_pipeline_schema:return"
@@ -840,7 +810,6 @@ allowed_dict_patterns:
   # args dicts come from json.loads(tool_call.function.arguments) in the
   # LLM tool-use loop. Tool JSON schemas define optional fields.
   # ═══════════════════════════════════════════════════════════════════════════
-  - "src/elspeth/web/composer/tools/_common.py:ToolResult.to_dict:return"
   - "src/elspeth/web/composer/tools/_common.py:_secret_ref_placement_error:options"
   - "src/elspeth/web/composer/tools/_dispatch.py:get_tool_definitions:return (list)"
   - "src/elspeth/web/composer/tools/_dispatch.py:execute_tool:arguments"
@@ -894,7 +863,6 @@ allowed_dict_patterns:
   - "src/elspeth/web/composer/tools/transforms.py:_execute_remove_node:args"
   - "src/elspeth/web/composer/tools/transforms.py:_execute_remove_edge:args"
   - "src/elspeth/web/composer/tools/transforms.py:_execute_set_metadata:args"
-  - "src/elspeth/web/composer/tools/outputs.py:_execute_set_output:args"
   - "src/elspeth/web/composer/tools/outputs.py:_execute_remove_output:args"
   # Handler wrappers normalize signatures for the tool registry (Sub-4x).
   # Arguments are LLM-provided JSON dicts — inherently dynamic.
@@ -1019,12 +987,10 @@ allowed_dict_patterns:
   - "src/elspeth/web/composer/tools/generation.py:_execute_list_models:args"
   - "src/elspeth/web/composer/tools/generation.py:_execute_get_audit_info:args"
   - "src/elspeth/web/composer/tools/generation.py:_execute_preview_pipeline:args"
-  - "src/elspeth/web/composer/tools/_common.py:diff_states:return"
   - "src/elspeth/web/composer/redaction.py:redact_source_storage_path:state_dict"
   - "src/elspeth/web/composer/redaction.py:redact_source_storage_path:return"
   # Planner-visible projection of a serialized CompositionState (elspeth-c67fbbbd83):
   # same serialized-state dict shape as redact_source_storage_path above.
-  - "src/elspeth/web/composer/prompts.py:project_server_owned_option_metadata:serialized"
   - "src/elspeth/web/composer/prompts.py:project_server_owned_option_metadata:return"
   - "src/elspeth/web/interpretation_state.py:project_planner_context_interpretation_requirement:return"
   - "src/elspeth/web/composer/tools/blobs.py:_execute_create_blob:arguments"
@@ -1041,12 +1007,7 @@ allowed_dict_patterns:
   # ``_serialize_node`` left this list at elspeth-e405ad7cd2 (RED5-2): its return is now the
   # ``_SetPipelineNodePayload`` TypedDict the envelope census reads, so there is no bare dict
   # pattern left to exempt.
-  - "src/elspeth/web/composer/tools/_common.py:_serialize_source:return"
-  - "src/elspeth/web/composer/tools/_common.py:_serialize_output:return"
-  - "src/elspeth/web/composer/tools/_common.py:_serialize_edge:return"
-  - "src/elspeth/web/composer/tools/generation.py:_serialize_plugin_assistance_example:return"
   # Prevalidation helpers — options dicts are user-authored plugin config (Tier 3)
-  - "src/elspeth/web/composer/tools/_common.py:_compute_validation_delta:return"
   - "src/elspeth/web/composer/tools/_common.py:_mask_pending_interpretation_placeholders_for_authoring_validation:options"
   - "src/elspeth/web/composer/tools/_common.py:_validate_sink_path:options"
   - "src/elspeth/web/composer/tools/_common.py:_prevalidate_plugin_options:options"

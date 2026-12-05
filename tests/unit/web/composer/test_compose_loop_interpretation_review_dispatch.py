@@ -94,6 +94,7 @@ from elspeth.web.interpretation_state import (
     InterpretationReviewPending,
     materialize_state_for_execution,
 )
+from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
     sessions_table,
@@ -1033,7 +1034,6 @@ async def test_content_repair_hint_preserves_graph_and_fresh_review_binding(tmp_
     assert events[0].tool_call_id == "repaired_content_review"
     assert events[0].llm_draft == repaired
     assert events[0].composition_state_id == state_id
-    from elspeth.web.sessions.converters import state_from_record
 
     current = await sessions_service.get_current_state(session_id)
     assert current is not None
@@ -2521,17 +2521,7 @@ async def test_control_fleet_graph_reaches_validatable_state(
     # The execution gate's materializer must see zero pending sites on the
     # resolved head — the exact check /validate's interpretation_review runs.
     assert resolved_state is not None
-    head = CompositionState.from_dict(
-        {
-            "source": None,
-            "nodes": list(resolved_state.nodes or []),
-            "sources": dict(resolved_state.sources or {}),
-            "edges": [],
-            "outputs": [],
-            "metadata": resolved_state.metadata_ or {},
-            "version": resolved_state.version,
-        }
-    )
+    head = state_from_record(resolved_state)
     materialized = materialize_state_for_execution(head)
     assert not isinstance(materialized, InterpretationReviewPending), materialized
 
@@ -4563,17 +4553,7 @@ async def test_stranded_prompt_template_requirements_surface_via_backstop(
         )
     assert await sessions_service.list_interpretation_events(session_id, status="pending") == []
 
-    head = CompositionState.from_dict(
-        {
-            "source": None,
-            "nodes": list(resolved_state.nodes or []),
-            "sources": dict(resolved_state.sources or {}),
-            "edges": [],
-            "outputs": [],
-            "metadata": resolved_state.metadata_ or {},
-            "version": resolved_state.version,
-        }
-    )
+    head = state_from_record(resolved_state)
     materialized = materialize_state_for_execution(head)
     assert not isinstance(materialized, InterpretationReviewPending), materialized
 

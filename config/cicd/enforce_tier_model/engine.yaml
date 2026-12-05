@@ -1,17 +1,5 @@
 per_file_rules: []
 allow_hits:
-- key: engine/barrier_coordination.py:R1:BarrierRecoveryCoordinator:_derive_restored_batch_id:fp=00772dc6d65c4e7c
-  owner: john
-  reason: |-
-    This is a sparse internal remap lookup where absence is the intended identity case, not defensive masking of corrupt Tier-1 audit data. The enclosing function documents that BUFFERED token_outcomes carry original batch ids and must be "read through the ``handle_incomplete_batches`` old->retry remap" when a crash interrupted flush. The flagged line (`src/elspeth/engine/barrier_coordination.py:1119`), `resolved = restore.batch_id_remap.get(outcome.batch_id, outcome.batch_id)`, is the prescribed old->retry-or-original resolution: if `outcome.batch_id` was retried, use the remapped batch id; if it was not retried, keep the original batch id. The code does not silently trust the result: it immediately enforces audit invariants by requiring one resolved batch for the node and then crashes if the resolved batch row is missing or belongs to another aggregation node (the `get_batch` / `aggregation_node_id` checks at the end of `_derive_restored_batch_id`). A future drift that made `batch_id_remap` exhaustive, removed the fallback-valid DRAFT/original-batch case, or stopped the subsequent `get_batch` / `aggregation_node_id` checks would invalidate this suppression.
-  safety: |-
-    Pending cicd-judge re-justification: the barrier-subsystem extraction
-    (elspeth-e76a186916) moved this function unchanged from
-    RowProcessor to BarrierRecoveryCoordinator, so the prior ACCEPTED verdict
-    (which binds to the exact code and location the judge inspected) could not
-    be carried. The rationale above was re-verified against the current code
-    at this site.
-  expires: '2026-10-06'
 - key: engine/error_boundary.py:R5:reraise_if_engine_crash_through:fp=ebeeba143fd8094a
   owner: john
   reason: |-
@@ -88,29 +76,6 @@ allow_hits:
   judge_transport: openrouter
   ast_path: 'body[5]/body[4]/test'
   judge_metadata_signature: 'hmac-sha256:v2:7b8c23f3cee61a5c278b3c9f1f065c2f2d2097533edf9bd8dd85a3010128a31f'
-- key: engine/coalesce_executor.py:R5:CoalesceExecutor:_execute_merge:fp=f887492db2ec5254
-  owner: john
-  reason: |-
-    This is a prescribed exception-type boundary, not a defensive shape check over Tier-1 audit data. In `CoalesceExecutor._execute_merge`, the local `metadata_for_audit` is initialized to `None` specifically for failures before merge metadata exists (`src/elspeth/engine/coalesce_executor.py:1123-1128`). The flagged `isinstance` at `src/elspeth/engine/coalesce_executor.py:1221` narrows a caught exception to the internal exception type that is documented to carry collision provenance: `if metadata_for_audit is None and isinstance(merge_exc, CoalesceCollisionError):`, then reads `merge_exc.metadata` at line 1222. Other exceptions do not get coerced or masked; cleanup records the original `type(merge_exc).__name__` and re-raises. This suppression should drift-invalidates if the site stops being exception-type discrimination for `CoalesceCollisionError.metadata` during coalesce failure cleanup.
-  safety: |-
-    Suppression gated by cicd-judge; see judge_rationale below.
-  expires: '2026-11-28'
-  judge_verdict: ACCEPTED
-  judge_recorded_at: '2026-08-30T10:20:41.111216+00:00'
-  judge_model: gpt-5.6-sol
-  judge_policy_hash: 'sha256:f1b6f8bf56c4aca42b0a591ca75762788c727d9c7d023b4c036a774f86691ccb'
-  judge_confidence: 0.98
-  judge_rationale: |-
-    RULE MISFIRES — the flagged `isinstance` discriminates a caught exception so collision-specific provenance can be copied into the audit metadata; it is not revalidating or concealing malformed Tier-1/Tier-2 data. The visible code preserves the original exception text and concrete type in `ExecutionError`, while non-`CoalesceCollisionError` exceptions simply retain the already-valid `metadata_for_audit` value rather than being coerced or masked. The finding is not rooted in an external function parameter, so the `@trust_boundary` structural alternative does not apply.
-  judge_signature_version: 2
-  scope_fingerprint: ec8d3c650e40e1c13d49f2ae3ec1512ba31f70abb7ceadbb546af2afb11eb0e5
-  judge_transport: codex_cli
-  ast_path: 'body[40]/body[14]/body[6]/handlers[1]/body[0]/test/values[1]'
-  judge_metadata_signature: 'hmac-sha256:v2:3a23922e0b9815377cce1ef0a6ef921ebfd4c4382dbe564f07401eb7b333d815'
-  judge_excerpt_redactions:
-    - pattern: dotenv_secret_assignment
-      byte_count: 19
-      redacted_hash: 74133c53cc38b008
 - key: engine/_best_effort.py:R4:best_effort:fp=e8640302db5e0d86
   owner: john
   reason: |-
@@ -244,32 +209,6 @@ allow_hits:
   judge_transport: openrouter
   ast_path: 'body[7]/body[6]/body[0]/body[1]/handlers[0]'
   judge_metadata_signature: 'hmac-sha256:v2:df8bf956bb08daef944c9f02b4542d89e737b25835aad91faa5813b35de60239'
-- key: engine/orchestrator/quarantine_router.py:R5:QuarantineRouter:route:fp=0cae46d1a75f9edd
-  owner: john
-  reason: |-
-    This is a legitimate Tier-3 source-quarantine boundary. `QuarantineRouter.route` receives a `SourceRow` that already failed source validation (`src/elspeth/engine/orchestrator/quarantine_router.py:82-96`) and routes it as a quarantine failure, while explicitly crashing on plugin structural bugs such as missing or invalid quarantine destination (`src/elspeth/engine/orchestrator/quarantine_router.py:103-125`) and missing quarantine error (`src/elspeth/engine/orchestrator/quarantine_router.py:158-166`). The flagged `isinstance` at `src/elspeth/engine/orchestrator/quarantine_router.py:157` is not defending a Tier-1 audit read; it normalizes the rejected source payload for the audit `input_data` field immediately after the source boundary sanitization at `src/elspeth/engine/orchestrator/quarantine_router.py:132-137`: `source_item = replace(source_item, row=sanitize_for_canonical(source_item.row))` followed by `quarantine_data = source_item.row if isinstance(source_item.row, dict) else {"_raw": source_item.row}`. Future drift should invalidate this suppression if the line is moved to a Landscape/checkpoint read path, stops operating on `source_item.row`, or starts swallowing plugin-contract bugs instead of raising `RouteValidationError`.
-  safety: |-
-    Suppression gated by cicd-judge; see judge_rationale below.
-  expires: '2026-10-06'
-  judge_verdict: ACCEPTED
-  judge_recorded_at: '2026-07-08T13:16:10.585844+00:00'
-  judge_model: anthropic/claude-4.7-opus-20260416
-  judge_policy_hash: 'sha256:08052cb8f2c263c39dc61336444e6f2b2859292e283a902510827744f18d68da'
-  judge_confidence: 0.85
-  judge_rationale: |-
-    RULE MISFIRES / PRESCRIBED FORM. The isinstance guards `source_item.row`, which is Tier-3 external data that just failed source validation — the row's shape is explicitly not contractually guaranteed (that's WHY it's being quarantined). The code normalizes it into a dict for the audit `input_data` field, wrapping non-dict payloads as `{'_raw': ...}` rather than fabricating or swallowing — the quarantine_error separately records what was wrong. This is the prescribed Tier-3 boundary shape-normalization pattern, and the rationale correctly identifies the tier and the data flow (post-sanitization of a rejected SourceRow.row). The surrounding code also raises RouteValidationError on genuine plugin-contract bugs, confirming the offensive discipline elsewhere in the function.
-  judge_signature_version: 2
-  scope_fingerprint: 78d3ba0f128d3a868cc7ab5301600024c74a5b6ec77cef83b7d51837e5f716c1
-  judge_transport: openrouter
-  ast_path: 'body[19]/body[2]/body[13]/value/test'
-  judge_metadata_signature: 'hmac-sha256:v2:1003cd898662e1a0cd3cfcd0f0cf2c9a0b085fbc41c9f585195a5a2e63ab0222'
-  judge_excerpt_redactions:
-    - pattern: dotenv_secret_assignment
-      byte_count: 56
-      redacted_hash: 1151920f72b1da59
-    - pattern: dotenv_secret_assignment
-      byte_count: 35
-      redacted_hash: f7fc2e9027b7f24a
 - key: engine/executors/gate.py:R4:_describe_untrusted_gate_value:fp=78bc6ad6f3477dd3
   owner: john
   reason: |-
@@ -498,44 +437,6 @@ allow_hits:
   judge_transport: codex_cli
   ast_path: 'body[15]/body[5]/body[2]/value'
   judge_metadata_signature: 'hmac-sha256:v2:2dee5219a9fa895311e40d99d45f5767412892d028da6161fbd9be85442e5313'
-- key: engine/orchestrator/outcomes.py:R1:accumulate_row_outcomes:fp=1129defdd1dba9b7
-  owner: john
-  reason: |-
-    engine/orchestrator/outcomes.py:229 `effect = TERMINAL_PAIR_COUNTER_EFFECTS.get(pair)` uses .get() (no value default) purely to obtain a None sentinel that the very next statement converts into a hard failure: 230-234 `if effect is None: raise OrchestrationInvariantError('Unhandled (outcome, path) pair: ... Add it to TERMINAL_PAIR_COUNTER_EFFECTS; see ADR-019 mapping table')`. An unmapped engine-owned outcome pair therefore TERMINATES execution with a structured Tier-1 invariant error; it is never treated as 'no counter effect'. This is the doctrine-prescribed form (raise a structured error when absence is never correct); the .get()+`is None`+raise idiom is the intended alternative to dict[pair]'s bare KeyError. Termination path: engine/orchestrator/outcomes.py:231 raise OrchestrationInvariantError. INVALIDATED IF: the `if effect is None: raise` guard at 230-234 is removed or weakened to a default/continue.
-  safety: |-
-    Suppression gated by cicd-judge; see judge_rationale below.
-  expires: '2026-11-28'
-  judge_verdict: ACCEPTED
-  judge_recorded_at: '2026-08-30T10:29:57.860294+00:00'
-  judge_model: gpt-5.6-sol
-  judge_policy_hash: 'sha256:f1b6f8bf56c4aca42b0a591ca75762788c727d9c7d023b4c036a774f86691ccb'
-  judge_confidence: 0.99
-  judge_rationale: |-
-    PRESCRIBED FORM — the `.get(pair)` does not silently suppress or fabricate a missing mapping: the immediately adjacent guard raises `OrchestrationInvariantError` before any counter movement when no effect exists. The visible `accumulate_row_outcomes` code independently establishes the rationale’s claimed hard-failure control, while providing a more informative invariant failure than a bare `KeyError`. This R1 site is therefore offensive invariant enforcement over engine-owned data, not forbidden defensive recovery. The decorator is inapplicable because the lookup is rooted in the engine-owned `TERMINAL_PAIR_COUNTER_EFFECTS`, not an external function parameter.
-  judge_signature_version: 2
-  scope_fingerprint: fe71d1dd1e27b5c212746aaf27dd221ab994140319e8ff2a009e8fd4664a4c04
-  judge_transport: codex_cli
-  ast_path: 'body[22]/body[1]/body[1]/value'
-  judge_metadata_signature: 'hmac-sha256:v2:83201ec3c08f90e57306d6284127f6d8b0ffcf67133f400bdc579fa33d823fc7'
-- key: engine/orchestrator/landscape_registration.py:R1:resolve_node_audit_metadata:fp=1012ee2699596fd6
-  owner: john
-  reason: |-
-    Prescribed-form offensive invariant check, not a Tier-1 audit-data violation being hidden. In `src/elspeth/engine/orchestrator/landscape_registration.py:104-109`, `plugin = plugin_by_node.get(node_id)` is immediately reified: `if plugin is None:` raises `OrchestrationInvariantError(...)` with the graph node id, node type, and plugin name. This is not tolerant fallback for missing Tier-1 state; it crashes before `NodeAuditMetadata` is written. The suppression is valid only while the `.get(node_id)` remains directly followed by the `plugin is None` invariant raise and the success path at lines 110-114 uses the resolved plugin metadata.
-  safety: |-
-    Suppression gated by cicd-judge; see judge_rationale below.
-  expires: '2026-11-28'
-  judge_verdict: ACCEPTED
-  judge_recorded_at: '2026-08-30T10:29:44.693198+00:00'
-  judge_model: gpt-5.6-sol
-  judge_policy_hash: 'sha256:f1b6f8bf56c4aca42b0a591ca75762788c727d9c7d023b4c036a774f86691ccb'
-  judge_confidence: 0.98
-  judge_rationale: |-
-    PRESCRIBED FORM — `plugin_by_node.get(node_id)` is immediately followed by an explicit `plugin is None` invariant check that raises a detailed `OrchestrationInvariantError`, so no missing-key condition is silently suppressed or defaulted. The success path constructs `NodeAuditMetadata` only after the plugin has been resolved, and the visible code independently supports the site-specific rationale. This is an informative offensive invariant failure on an internally constructed mapping, not a Tier-3 parameter boundary, so the structural decorator does not apply.
-  judge_signature_version: 2
-  scope_fingerprint: 8a55e92e9221b5f124bbabd79a189003da165ddaede7a58b612cfb1083930987
-  judge_transport: codex_cli
-  ast_path: 'body[13]/body[7]/body[3]/value'
-  judge_metadata_signature: 'hmac-sha256:v2:0293f990957ee77394b408f11fe5e94fb97708a57e97262f054e7a4a6d6e8081'
 - key: engine/executors/sink.py:R4:SinkExecutor:_best_effort_cleanup:fp=70d4ee596ad149a0
   owner: john
   reason: |-
@@ -1198,29 +1099,6 @@ allow_hits:
     - pattern: dotenv_secret_assignment
       byte_count: 39
       redacted_hash: e3859947b1ac7b5f
-- key: engine/tokens.py:R5:TokenManager:create_quarantine_token:fp=cd2f5551268df70c
-  owner: john
-  reason: |-
-    Flagged pattern: `if isinstance(source_row.row, dict):` selecting between `dict(source_row.row)` normalisation and `{"_raw": source_row.row}` envelope wrapping. This is a Tier-1 admission guard on ELSPETH's own audit-write path, not a Tier-3 parse. `SourceRow.row` is declared `Any` BY DESIGN (contracts/results.py, with the comment 'row is Any (not dict) because quarantined rows from external data may not be dicts (e.g., JSON arrays containing primitives like numbers)') — quarantine is exactly the arm that carries payloads which failed source validation, so a non-dict here is expected input, not an anomaly. The isinstance exists because the very next consumer is stricter than the field: `PipelineRow.__init__` (contracts/schema_contract.py:497) raises TypeError unless `type(data) is not dict` is false, i.e. it demands the exact builtin dict and refuses to coerce, precisely so a silently coerced list-of-tuples cannot mask corruption on a Tier-1 restore path. This branch is what makes both shapes representable in the audit trail without weakening that guard: a dict subclass (OrderedDict and friends) is flattened to a plain dict, a genuine non-mapping is preserved verbatim under `_raw` rather than being coerced or dropped. Nothing is silenced — the quarantined payload survives into `pipeline_row.to_dict()` and the epoch-fenced `create_quarantine_row_with_token` write (ADR-030 §C.4 row 9) either way. Deliberately NOT decorated: `@trust_boundary`/`@observation_boundary` is licensed only where the function 'actually parses external data', and `create_quarantine_token` parses nothing — it orchestrates a durable rows+token transaction, and this normalisation is one incidental step on the way there. Every live decorator in the tree sits on a genuine parse entry point (preflight.py, runtime_factory.py, llm/config_validation.py, llm/provider.py, aws_s3_sink.py, token_usage.from_dict); none is an engine method whose body is a DB write. A decorator would also suppress R1/R5 function-wide on every `source_row`-derived name, silently covering future `.get()` calls anywhere in this body, where the per-site entry covers exactly this one branch and falls due for judge renewal. WHAT WOULD INVALIDATE THIS: narrowing `SourceRow.row` to `dict[str, Any]` (the non-dict arm becomes dead and the guard should go); PipelineRow relaxing its exact-dict admission (the subclass-normalisation arm becomes unnecessary); or the `_raw` envelope acquiring semantics beyond opaque preservation — e.g. any consumer indexing into it — which would make this a real parse and demand a Tier-3 boundary with a malformed-input test rather than a justification.
-  safety: |-
-    Suppression gated by cicd-judge; see judge_rationale below.
-  expires: '2026-11-28'
-  judge_verdict: ACCEPTED
-  judge_recorded_at: '2026-08-30T13:26:55.530160+00:00'
-  judge_model: gpt-5.6-sol
-  judge_policy_hash: 'sha256:f1b6f8bf56c4aca42b0a591ca75762788c727d9c7d023b4c036a774f86691ccb'
-  judge_confidence: 0.96
-  judge_rationale: |-
-    RULE MISFIRES — `source_row.row` carries quarantined external-origin data whose shape was not promoted to Tier 2, and the visible comments explicitly state that non-dict malformed input is expected. The `isinstance` branch meaning-preservingly flattens dict subclasses for `PipelineRow`’s exact-dict admission while preserving genuine non-mappings verbatim under `_raw`; it neither hides a first-party contract violation nor substitutes a fabricated value. The excerpt also shows the resulting `row_data` flowing into the quarantined audit row, consistent with recorded quarantine. Because the excerpt does not show the function’s decorator region, the policy requires the no-suggestion path rather than assuming that a structural decorator is absent.
-  judge_signature_version: 2
-  scope_fingerprint: 8e70d26ffb7ddc9fc82cf6806f6114548fd3c63ee243d49f2f7485cd1e05f2f0
-  judge_transport: codex_cli
-  ast_path: 'body[16]/body[4]/body[2]/test'
-  judge_metadata_signature: 'hmac-sha256:v2:65829e1cbffeb751cd004e32b43bd25439fb07e44e7a723db7e0b8f346df0c53'
-  judge_excerpt_redactions:
-    - pattern: dotenv_secret_assignment
-      byte_count: 57
-      redacted_hash: a705e3fcd0e2df1e
 - key: engine/triggers.py:R5:TriggerEvaluator:_replay_condition_over_members:fp=ffa924250e80431e
   owner: john
   reason: |-

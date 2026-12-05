@@ -39,30 +39,9 @@ class WorkItem:
     actually block at it; its binding lives in the builder registry, never
     on this dataclass.
 
-    WS4 Task 6 / META-19: collector_name's cursor pair landed here because a
-    collector member IS such a case — an EXPAND member released from an
-    enclosing barrier still carries a bound collector destination forward
-    through BarrierEmission the same way a released fork branch carries a
-    bound coalesce/row_union destination (dispositions.py's
-    _insert_ready_emission_on projects BarrierEmission.collector_name onto
-    the durable row exactly like row_union_name; the codec's ready_fields/
-    ready_emission/work_item_from_scheduler round-trip it in full, no dropped
-    field anywhere in the mapping). The trap's rule stays intact: this is the
-    BLOCKED/READY-continuation cursor address, not a binding — the
-    group→collector binding still lives in the builder registry, never here.
-    Unlike coalesce/row_union, collector carries NO node-id companion and no
-    WorkItemNavigation resolver: adding one would extend the
-    WorkItemNavigation Protocol, and its sole production implementer
-    (processor.py's DAGNavigator, WS3-owned, outside this task's lane) does
-    not yet provide it — confirmed by a whole-tree mypy run before landing
-    this shape. barrier_key's compound "collector:<name>:<group_id>" address
-    is name-based, not node-id-based, so the bare name is sufficient; the
-    processor resolves it through ``RowProcessor._collector_node_for_cursor``.
-    The producers are the opener's expansion (token_traversal) and the
-    release cursor derivations (integration item 1/C5); the durable
-    barrier_key producer is ``RowProcessor._barrier_key_for_blocked_item``,
-    and test_collector_barrier_key_interlock.py pins the exact set of
-    ``collector_barrier_key`` call sites.
+    A collector cursor carries the collector name across release and recovery.
+    Its journal address combines the name and group ID. The processor resolves
+    the node through ``RowProcessor._collector_node_for_cursor``.
     """
 
     token: TokenInfo
@@ -122,14 +101,8 @@ class WorkItemFactory:
 
         A single supplied coalesce identity is resolved in the other direction;
         when both are supplied, they must describe the same barrier. Row-union
-        names are always resolved to their structural node ids. M-1 (fix
-        round): collector names are NOT — see the WorkItem class docstring's
-        WS4 Task 6 note for why (no WorkItemNavigation.resolve_collector_node
-        exists; adding one broke mypy against processor.py's DAGNavigator).
-        This corrects the previous version of this docstring, which claimed
-        row-union AND collector names were both always resolved — false for
-        collector, and contradicting that same class docstring three
-        paragraphs up.
+        names resolve to structural node IDs. Collector cursors carry the name
+        used to address the collector group.
         """
         resolved_coalesce_node_id = coalesce_node_id
         resolved_coalesce_name = coalesce_name

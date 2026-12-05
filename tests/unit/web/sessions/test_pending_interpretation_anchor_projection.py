@@ -35,10 +35,12 @@ receipt is required for that source), as in ``test_graph_review_facts.py``.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
@@ -61,10 +63,18 @@ from elspeth.web.interpretation_state import prompt_review_draft_from_options
 from elspeth.web.sessions.composer_operations import ComposerOperationRunning
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.inline_blob_preflight import InlinePreflightState, inline_blob_refs
-from elspeth.web.sessions.models import blobs_table, composition_states_table, interpretation_events_table
+from elspeth.web.sessions.models import (
+    blobs_table,
+    composition_states_table,
+    interpretation_events_table,
+    runs_table,
+    session_operation_fences_table,
+    session_operation_receipts_table,
+)
 from elspeth.web.sessions.protocol import CompositionStateRecord
 from elspeth.web.sessions.schemas import SendMessageRequest
 from elspeth.web.sessions.service import SessionServiceImpl
+from elspeth.web.sessions.state_envelope import envelope_state_column
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures import composer_operation_store
 from tests.fixtures.identities import wire_test_pipeline_user_authority
@@ -643,6 +653,108 @@ async def _app_commit_graph_review(app: Any, sid: UUID, state: CompositionStateR
     terminal = await finish(store, running, blocked(store, running, state))
     assert terminal.status == "completed"
     repository.release(running.session_operation_context)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reviewed", [False, True], ids=["unreviewed", "reviewed"])
+@pytest.mark.parametrize("problem", ["nontext", "missing", "hydration"], ids=["nontext-plugin", "missing-plugin", "row-hydration"])
+async def test_execute_corrupt_checkpoint_is_an_integrity_failure(tmp_path: Path, reviewed: bool, problem: str) -> None:
+    """An owned unreadable graph fails closed even when effective reads restore it before execution."""
+    app = _fork_app(tmp_path)
+    service = app.state.session_service
+    engine = app.state.session_engine
+    app.state.auth_provider.create_user("viewer", "testpass123", display_name="Viewer")
+    wire_test_pipeline_user_authority(app, identity_id="viewer", engine=engine)
+    async with (
+        LifespanManager(app),
+        AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test") as client,
+    ):
+
+        async def create_session(username: str) -> tuple[UUID, dict[str, str]]:
+            login = await client.post("/api/auth/login", json={"username": username, "password": "testpass123"})
+            assert login.status_code == 200, login.text
+            headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+            created = await client.post("/api/sessions", headers=headers, json={"title": "Execution checkpoint"})
+            assert created.status_code == 201, created.text
+            return UUID(created.json()["id"]), headers
+
+        async def execute(sid: UUID, headers: dict[str, str], checkpoint: UUID | None = None):
+            response = await client.post(
+                f"/api/sessions/{sid}/execute",
+                params={"state_id": str(checkpoint)} if checkpoint is not None else None,
+                json={"execution_key": str(uuid4())} if checkpoint is not None else None,
+                headers=headers,
+            )
+            with engine.connect() as conn:
+                fence = conn.execute(
+                    select(session_operation_fences_table).where(session_operation_fences_table.c.session_id == str(sid))
+                ).one()
+                assert fence.operation_kind == "execute"
+                assert fence.released_at is not None
+                for table in (runs_table, session_operation_receipts_table):
+                    assert conn.execute(select(table).where(table.c.session_id == str(sid))).first() is None
+            return response
+
+        owner_sid, owner_headers = await create_session("forkuser")
+        viewer_sid, viewer_headers = await create_session("viewer")
+        graph = _two_step_state(tmp_path, label_prompt=PLAIN_LABEL_PROMPT)
+        context = _app_acquire(app, owner_sid)
+        try:
+            saved = await _save_state(service, {"session_id": str(owner_sid), "operation": context}, graph)
+        finally:
+            service.session_operation_authority.release(context)
+        if reviewed:
+            await _app_commit_graph_review(app, owner_sid, saved)
+        current = await service.get_current_state(owner_sid)
+        assert current is not None and current.id == saved.id
+        assert (current.review_projection is not None) is reviewed
+        missing = await execute(viewer_sid, viewer_headers, uuid4())
+        foreign_before = await execute(viewer_sid, viewer_headers, saved.id)
+        assert missing.status_code == foreign_before.status_code == 404
+        assert missing.content == foreign_before.content == b'{"detail":"State not found"}'
+
+        canary = "STORED_PLUGIN_CANARY_DO_NOT_RENDER"
+        if problem != "hydration":
+            sources = graph.to_dict()["sources"]
+            if problem == "nontext":
+                sources["source"]["plugin"] = [canary]
+            else:
+                del sources["source"]["plugin"]
+            with engine.begin() as conn:
+                conn.execute(
+                    update(composition_states_table)
+                    .where(composition_states_table.c.id == str(saved.id))
+                    .values(sources=envelope_state_column(sources))
+                )
+        with (
+            patch(
+                "elspeth.web.execution.service.validate_semantic_contracts",
+                side_effect=AssertionError("stored corruption reached executable-state policy"),
+            ) as semantic_validation,
+            patch.object(service, "_row_to_state_record", side_effect=RecursionError(canary)) if problem == "hydration" else nullcontext(),
+        ):
+            foreign_after = await execute(viewer_sid, viewer_headers, saved.id)
+            explicit = await execute(owner_sid, owner_headers, saved.id)
+            latest = await execute(owner_sid, owner_headers)
+        semantic_validation.assert_not_called()
+        assert (foreign_after.status_code, foreign_after.content) == (missing.status_code, missing.content)
+        for response in (explicit, latest):
+            assert response.status_code == 500, response.text
+            assert response.json()["error_type"] == "audit_integrity_error"
+            assert "run_id" not in response.json()
+            assert "source.plugin" not in response.text
+            assert canary not in response.text
+
+        if reviewed and problem == "nontext":
+            # A separate existing caller catches the original restore ValueError.
+            # An execution-only integrity classification must not change its privacy contract.
+            for checkpoint in (uuid4(), saved.id):
+                validation = await client.post(
+                    f"/api/sessions/{viewer_sid}/validate",
+                    params={"state_id": str(checkpoint)},
+                    headers=viewer_headers,
+                )
+                assert (validation.status_code, validation.content) == (missing.status_code, missing.content)
 
 
 async def _seed_fork_parent(app: Any, sid: UUID) -> tuple[CompositionStateRecord, str]:

@@ -42,7 +42,6 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-import types
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -105,6 +104,7 @@ from tests.fixtures.landscape import (
     member_token_for,
     register_test_node,
 )
+from tests.helpers.run_coordination import make_worker_settings
 
 if TYPE_CHECKING:
     from scripts.state_engine_profile_reporter import RuntimeProfileReporter
@@ -159,7 +159,7 @@ def _join_follower(crashed: Any, leader_token: CoordinationToken) -> str:
         # registry (member_token_for) where a FollowerProcessor needs it.
         return orch.join_run(
             run_id=crashed.run_id,
-            settings=types.SimpleNamespace(),
+            settings=make_worker_settings(),
             window_seconds=_GUARD_LIVE_SEAT_WINDOW_SECONDS,
             **_join_inputs(),
         ).worker_id
@@ -278,7 +278,7 @@ class TestJoinRunAdmissionRefusals:
             patch("elspeth.engine.orchestrator.join_admission.resolve_config", return_value={}),
             pytest.raises(JoinRefusedError, match="canonical version" if old_version else "not finished registering its graph") as exc_info,
         ):
-            Orchestrator(setup.db).join_run(run_id=setup.run_id, settings=cast(Any, types.SimpleNamespace()), **_join_inputs())
+            Orchestrator(setup.db).join_run(run_id=setup.run_id, settings=make_worker_settings(), **_join_inputs())
         assert type(exc_info.value).__name__ == ("JoinRefusedError" if old_version else "JoinNotReadyError")
         _assert_no_follower_mutation(setup, run_id=setup.run_id, seat_before=seat_before)
         setup.db.close()
@@ -319,7 +319,7 @@ class TestJoinRunAdmissionRefusals:
             resolve_source_contracts_by_node_id(config, source_id_map),
             coordination_token=leader_token,
         )
-        settings = cast(Any, types.SimpleNamespace())
+        settings = make_worker_settings()
         with patch("elspeth.engine.orchestrator.join_admission.resolve_config", return_value={}):
             with pytest.raises(JoinNotReadyError, match="not finished registering its graph"):
                 Orchestrator(db).join_run(run_id=run_id, settings=settings, config=config, graph=graph)
@@ -436,7 +436,7 @@ class TestJoinRunAdmissionRefusals:
             patch("elspeth.engine.orchestrator.join_admission.resolve_config", return_value={}),
             pytest.raises(JoinRefusedError) as exc_info,
         ):
-            Orchestrator(db).join_run(run_id=run_id, settings=cast(Any, types.SimpleNamespace()), config=config, graph=graph)
+            Orchestrator(db).join_run(run_id=run_id, settings=make_worker_settings(), config=config, graph=graph)
         assert type(exc_info.value) is JoinRefusedError
         with db.engine.connect() as conn:
             followers = conn.execute(
@@ -603,7 +603,7 @@ class TestJoinRunAdmissionRefusals:
             patch("elspeth.engine.orchestrator.join_admission.resolve_config", return_value={}),
             pytest.raises(JoinRefusedError, match="not finished registering its graph") as exc_info,
         ):
-            Orchestrator(db).join_run(run_id=run_id, settings=cast(Any, types.SimpleNamespace()), **_join_inputs())
+            Orchestrator(db).join_run(run_id=run_id, settings=make_worker_settings(), **_join_inputs())
         assert type(exc_info.value).__name__ == "JoinNotReadyError"
         with db.engine.connect() as conn:
             statuses = (
@@ -631,7 +631,7 @@ class TestJoinRunAdmissionRefusals:
             patch("elspeth.engine.orchestrator.join_admission.stable_hash", return_value=db_hash),
             pytest.raises(JoinRefusedError, match="canonical version"),
         ):
-            _orchestrator(crashed).join_run(run_id=crashed.run_id, settings=types.SimpleNamespace(), **_join_inputs())
+            _orchestrator(crashed).join_run(run_id=crashed.run_id, settings=make_worker_settings(), **_join_inputs())
         _assert_no_follower_mutation(crashed, run_id=crashed.run_id, seat_before=seat_before)
         crashed.db.close()
 
@@ -649,7 +649,7 @@ class TestJoinRunAdmissionRefusals:
             patch("elspeth.engine.orchestrator.join_admission.resolve_config", return_value={}),
             pytest.raises(JoinRefusedError) as exc_info,
         ):
-            Orchestrator(setup.db).join_run(run_id=setup.run_id, settings=types.SimpleNamespace(), **_join_inputs())
+            Orchestrator(setup.db).join_run(run_id=setup.run_id, settings=make_worker_settings(), **_join_inputs())
         assert type(exc_info.value).__name__ == "JoinNotReadyError"
         _assert_no_follower_mutation(setup, run_id=setup.run_id, seat_before=seat_before)
         setup.db.close()
@@ -679,7 +679,7 @@ class TestJoinRunAdmissionRefusals:
             patch("elspeth.engine.orchestrator.join_admission.resolve_config", return_value={}),
             pytest.raises(JoinRefusedError) as exc_info,
         ):
-            Orchestrator(setup.db).join_run(run_id=setup.run_id, settings=cast(Any, types.SimpleNamespace()), **_join_inputs())
+            Orchestrator(setup.db).join_run(run_id=setup.run_id, settings=make_worker_settings(), **_join_inputs())
         assert type(exc_info.value) is (JoinNotReadyError if seat_live else JoinRefusedError)
         assert ("not finished registering its graph" if seat_live else "no live leader") in str(exc_info.value)
         _assert_no_follower_mutation(setup, run_id=setup.run_id, seat_before=seat_before)
@@ -768,7 +768,7 @@ class TestJoinRunAdmissionRefusals:
             patch("elspeth.engine.orchestrator.join_admission.resolve_config", return_value={}),
             pytest.raises(JoinRefusedError) as exc_info,
         ):
-            Orchestrator(db).join_run(run_id=run_id, settings=cast(Any, types.SimpleNamespace()), config=config, graph=graph)
+            Orchestrator(db).join_run(run_id=run_id, settings=make_worker_settings(), config=config, graph=graph)
         assert observed_dead
         assert type(exc_info.value) is (JoinRefusedError if plugin_mismatch else JoinNotReadyError)
         assert ("Plugin implementation changed" if plugin_mismatch else "not finished registering its graph") in exc_info.value.reason
@@ -814,7 +814,7 @@ class TestJoinRunAdmissionRefusals:
             patch("elspeth.engine.orchestrator.join_admission.stable_hash", return_value=db_hash),
             pytest.raises(JoinRefusedError, match="different node set" if mismatch == "node_set" else "Plugin implementation changed"),
         ):
-            _orchestrator(crashed).join_run(run_id=crashed.run_id, settings=types.SimpleNamespace(), **_join_inputs())
+            _orchestrator(crashed).join_run(run_id=crashed.run_id, settings=make_worker_settings(), **_join_inputs())
         _assert_no_follower_mutation(crashed, run_id=crashed.run_id, seat_before=seat_before)
         crashed.db.close()
 
@@ -835,7 +835,7 @@ class TestJoinRunAdmissionRefusals:
         ):
             _orchestrator(crashed).join_run(
                 run_id=crashed.run_id,
-                settings=types.SimpleNamespace(),
+                settings=make_worker_settings(),
                 **_join_inputs(),
             )
 
@@ -859,7 +859,7 @@ class TestJoinRunAdmissionRefusals:
         ):
             _orchestrator(crashed).join_run(
                 run_id=crashed.run_id,
-                settings=types.SimpleNamespace(),
+                settings=make_worker_settings(),
                 **_join_inputs(),
             )
 
@@ -886,7 +886,7 @@ class TestJoinRunAdmissionRefusals:
         ):
             _orchestrator(crashed).join_run(
                 run_id=crashed.run_id,
-                settings=types.SimpleNamespace(),
+                settings=make_worker_settings(),
                 **_join_inputs(),
             )
 
@@ -910,7 +910,7 @@ class TestJoinRunAdmissionRefusals:
             patch("elspeth.engine.orchestrator.join_admission.stable_hash", return_value="different-config-hash"),
             pytest.raises(JoinRefusedError, match=r"does.not.match") as exc_info,
         ):
-            Orchestrator(setup.db).join_run(run_id=setup.run_id, settings=types.SimpleNamespace(), **_join_inputs())
+            Orchestrator(setup.db).join_run(run_id=setup.run_id, settings=make_worker_settings(), **_join_inputs())
         assert type(exc_info.value) is JoinRefusedError
         _assert_no_follower_mutation(setup, run_id=setup.run_id, seat_before=seat_before)
         setup.db.close()
@@ -931,7 +931,7 @@ class TestJoinRunAdmissionRefusals:
             patch("elspeth.engine.orchestrator.join_admission.stable_hash", return_value=db_hash),
             pytest.raises(JoinRefusedError, match="status is 'failed'") as exc_info,
         ):
-            Orchestrator(setup.db).join_run(run_id=setup.run_id, settings=types.SimpleNamespace(), **_join_inputs())
+            Orchestrator(setup.db).join_run(run_id=setup.run_id, settings=make_worker_settings(), **_join_inputs())
         assert type(exc_info.value) is JoinRefusedError
         _assert_no_follower_mutation(setup, run_id=setup.run_id, seat_before=seat_before)
         setup.db.close()
@@ -959,7 +959,7 @@ class TestJoinRunAdmissionRefusals:
         ):
             _orchestrator(crashed).join_run(
                 run_id=crashed.run_id,
-                settings=types.SimpleNamespace(),
+                settings=make_worker_settings(),
                 **_join_inputs(),
             )
 
@@ -1000,7 +1000,7 @@ class TestJoinRunAdmissionRefusals:
         ):
             _orchestrator(crashed).join_run(
                 run_id=crashed.run_id,
-                settings=types.SimpleNamespace(),
+                settings=make_worker_settings(),
                 **_join_inputs(),
             )
 

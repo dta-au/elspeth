@@ -344,6 +344,21 @@ def test_authoring_serializer_fails_loudly_on_owned_requirement_contract_violati
         common_tools._serialize_authoring_options({})
 
 
+@pytest.mark.parametrize("malformed", [None, 7, {"unexpected": "row"}, "not an array"])
+def test_authoring_serializer_refuses_non_array_owned_requirements(
+    monkeypatch: pytest.MonkeyPatch,
+    malformed: object,
+) -> None:
+    monkeypatch.setattr(
+        common_tools,
+        "serialize_authoring_review_options",
+        lambda _options: {INTERPRETATION_REQUIREMENTS_KEY: malformed},
+    )
+
+    with pytest.raises(TypeError, match="Authoring interpretation requirements must be an array"):
+        common_tools._serialize_authoring_options({})
+
+
 _MALFORMED_PRESENT_VALUES: Final[tuple[Any, ...]] = (
     None,
     {},

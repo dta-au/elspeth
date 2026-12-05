@@ -86,8 +86,8 @@ logger = logging.getLogger(__name__)
 def _raise_tier_1_error_in_chain(coordination_signal: BaseException) -> None:
     """Raise a Tier-1 error carried in a coordination signal's chain as itself.
 
-    A lost claim lease, membership or leadership found while a processing
-    error propagates carries that error only in its cause or context chain.
+    A claim deadline refusal or loss of lease, membership or leadership
+    during processing can carry the original error in its cause or context chain.
     A Tier-1 error found there leaves with its own links, the signal noted on
     it. With none in the chain this returns and the caller handles the signal.
     """
@@ -95,8 +95,7 @@ def _raise_tier_1_error_in_chain(coordination_signal: BaseException) -> None:
     if tier_1_error is None:
         return
     tier_1_error.add_note(
-        "the claim's coordination was found lost while this error was propagating: "
-        f"{type(coordination_signal).__name__}: {coordination_signal}"
+        f"claim coordination raised while this error was propagating: {type(coordination_signal).__name__}: {coordination_signal}"
     )
     raise_keeping_own_links(tier_1_error)
 
@@ -303,8 +302,6 @@ class SchedulerDrainHost(Protocol):
 
     def resolve_sink_step(self) -> int: ...
 
-    def _require_coordination_token(self) -> CoordinationToken: ...
-
     def _queue_key_for_blocked_item(self, item: WorkItem) -> str | None: ...
 
 
@@ -319,7 +316,6 @@ class SchedulerDrainCoordinator:
         run_id: str,
         scheduler: TokenSchedulerRepository,
         work_codec: SchedulerWorkCodec,
-        execution: ExecutionRepository,
         barrier_restore_reads: BarrierRestoreReadModel | ExecutionRepository,
         clock: Clock,
         span_factory: SpanFactory,
@@ -343,7 +339,6 @@ class SchedulerDrainCoordinator:
         self._run_id = run_id
         self._scheduler = scheduler
         self._work_codec = work_codec
-        self._execution = execution
         self._barrier_restore_reads = barrier_restore_reads
         self._clock = clock
         self._spans = span_factory
@@ -774,6 +769,7 @@ class SchedulerDrainCoordinator:
                         # or a replay of the plugin's possible external effect.
                         self._pending_group_losses.clear()
                         exc.add_note("scheduler lease completion refused; in-flight token result was abandoned")
+                        _raise_tier_1_error_in_chain(exc)
                         raise
                     except UnstartedWorkInterrupted:
                         self._preserve_unstarted_claim(claimed)
@@ -1092,13 +1088,14 @@ class SchedulerDrainCoordinator:
             resume_attempt_offset=attempt_offset,
             resume_checkpoint_id=self._resume_checkpoint_id if attempt_offset > 0 else None,
         )
-        is_on_error_routed = scheduled.pending_path == TerminalPath.ON_ERROR_ROUTED.value
+        path = TerminalPath(scheduled.pending_path)
+        is_on_error_routed = path is TerminalPath.ON_ERROR_ROUTED
         # Error-carrying handoffs: a routed transform failure and a source
         # quarantine. Both were parked with the error hash the audit recorded
         # when the failure happened, and both replay THAT hash — never a
         # recomputed one (archived issue elspeth-d74d19f901). A source
         # quarantine carries no FailureInfo, live or replayed.
-        carries_error = is_on_error_routed or scheduled.pending_path == TerminalPath.QUARANTINED_AT_SOURCE.value
+        carries_error = is_on_error_routed or path is TerminalPath.QUARANTINED_AT_SOURCE
         if carries_error and not scheduled.pending_error_hash:
             # The parking writers always persist the originating error hash
             # for these paths, so its absence is audit corruption.
@@ -1110,14 +1107,15 @@ class SchedulerDrainCoordinator:
             token=token,
             final_data=token.row_data,
             outcome=TerminalOutcome(scheduled.pending_outcome),
-            path=TerminalPath(scheduled.pending_path),
+            path=path,
             sink_name=scheduled.pending_sink_name,
             error=FailureInfo(exception_type="ResumedPendingSink", message=scheduled.pending_error_message or "")
             if is_on_error_routed
             else None,
             scheduler_pending_sink=True,
             authoritative_error_hash=scheduled.pending_error_hash if carries_error else None,
-            join_group_id=scheduled.join_group_id,
+            # A merged token keeps its merge identity even if a later node chose the sink.
+            join_group_id=scheduled.join_group_id if path is TerminalPath.COALESCED else None,
         )
 
     # ─────────────────────────────────────────────────────────────────────────

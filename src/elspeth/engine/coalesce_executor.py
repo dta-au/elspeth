@@ -7,7 +7,7 @@ not the row id — is the collision-free key).
 """
 
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -168,21 +168,6 @@ def _resolve_first_wins(
     return new_merged, new_origins
 
 
-_MergeDataFn = Callable[
-    [CoalesceSettings, dict[str, _BranchEntry]],
-    tuple[
-        dict[str, Any],
-        dict[str, list[str]],
-        dict[str, str],
-        dict[str, list[tuple[str, Any]]],
-    ],
-]
-_MergeWithOriginalNamesFn = Callable[
-    [SchemaContract, dict[str, SchemaContract], dict[str, str]],
-    SchemaContract,
-]
-
-
 @dataclass(frozen=True, slots=True)
 class CoalesceMergePlan:
     """Pure merge plan produced before token or audit side effects."""
@@ -327,14 +312,9 @@ def build_coalesce_merge(
     now: float,
     output_schema: SchemaContract | None,
     branch_expected_fields: Mapping[str, tuple[str, ...]] | None,
-    merge_data: _MergeDataFn | None = None,
-    merge_with_original_names: _MergeWithOriginalNamesFn | None = None,
 ) -> CoalesceMergePlan:
     """Build the pure merge plan; callers apply token and audit side effects."""
-    merge_data_fn = merge_data or _merge_data
-    merge_with_original_names_fn = merge_with_original_names or _merge_with_original_names
-
-    merged_data_dict, union_collisions, field_origins, collision_values = merge_data_fn(settings, pending.branches)
+    merged_data_dict, union_collisions, field_origins, collision_values = _merge_data(settings, pending.branches)
 
     branch_contracts: dict[str, SchemaContract] = {}
     for branch_name, entry in pending.branches.items():
@@ -367,7 +347,7 @@ def build_coalesce_merge(
 
         if use_precomputed:
             assert precomputed is not None
-            merged_contract = merge_with_original_names_fn(precomputed, branch_contracts, field_origins)
+            merged_contract = _merge_with_original_names(precomputed, branch_contracts, field_origins)
         else:
             merged_contract = merge_union_contracts(
                 branch_contracts,
@@ -399,15 +379,7 @@ def build_coalesce_merge(
             raise RuntimeError(
                 f"select_branch is None for select merge strategy at coalesce '{settings.name}'. This indicates a config validation bug."
             )
-        selected_entry = pending.branches[settings.select_branch]
-        selected_contract = selected_entry.token.row_data.contract
-        if selected_contract is None:
-            raise OrchestrationInvariantError(
-                f"Token {selected_entry.token.token_id} on branch '{settings.select_branch}' has no contract. "
-                f"Cannot coalesce without contracts on all parents. "
-                f"This indicates a bug in fork or transform execution."
-            )
-        merged_contract = selected_contract
+        merged_contract = branch_contracts[settings.select_branch]
 
     else:
         raise RuntimeError(f"Unknown merge strategy: {settings.merge}")
@@ -446,7 +418,7 @@ def build_coalesce_merge(
                 merged_data_dict, first_wins_origins = _resolve_first_wins(merged_data_dict, field_origins, collision_values)
                 if use_precomputed:
                     assert precomputed is not None
-                    merged_contract = merge_with_original_names_fn(precomputed, branch_contracts, first_wins_origins)
+                    merged_contract = _merge_with_original_names(precomputed, branch_contracts, first_wins_origins)
                 coalesce_metadata = replace(
                     coalesce_metadata,
                     union_field_origins=first_wins_origins,
@@ -541,6 +513,7 @@ class CoalesceExecutor:
         self._output_schemas: dict[str, SchemaContract | None] = {}
         # Pending tokens: (coalesce_name, fork_group_id) -> _PendingCoalesce
         self._pending: dict[tuple[str, str], _PendingCoalesce] = {}
+        self._undisposed_restored_verdicts: dict[tuple[str, str], CoalesceOutcome] = {}
         # Completed coalesces: tracks keys that have already merged/failed
         # Used to detect late arrivals after merge and reject them gracefully
         # Uses OrderedDict as bounded FIFO map to prevent unbounded memory growth.
@@ -715,6 +688,7 @@ class CoalesceExecutor:
         # raised on any journal/audit disagreement (validate-before-mutate:
         # a failed restore leaves the executor's in-memory state intact).
         self._pending.clear()
+        self._undisposed_restored_verdicts.clear()
         self._completed_keys.clear()
         self._failed_without_member_state.clear()
         for completed_key in restored.completed_keys:
@@ -743,6 +717,40 @@ class CoalesceExecutor:
             run_id=self._run_id,
             resume_checkpoint_id=resume_checkpoint_id,
         )
+
+    def pending_group_keys(self) -> tuple[tuple[str, str], ...]:
+        """Snapshot pending keys for the first intake after journal restore."""
+        return (*self._undisposed_restored_verdicts, *self._pending)
+
+    def retain_recorded_failure(self, key: tuple[str, str], reason: str, members: tuple[TokenInfo, ...]) -> None:
+        """Reattach the durable verdict to intake, which owns member settlement and escalation."""
+        self._undisposed_restored_verdicts[key] = CoalesceOutcome(
+            held=False, failure_reason=reason, coalesce_name=key[0], consumed_tokens=members
+        )
+
+    def acknowledge_restored_verdict(self, key: tuple[str, str]) -> None:
+        del self._undisposed_restored_verdicts[key]
+
+    def resolve_restored_group(self, key: tuple[str, str], *, coordination_token: CoordinationToken) -> CoalesceOutcome | None:
+        """Finish the arrival or loss decision interrupted after its durable hold."""
+        if key in self._undisposed_restored_verdicts:
+            return self._undisposed_restored_verdicts[key]
+        if key not in self._pending:
+            # Settling an inner group earlier in this sweep can settle its
+            # enclosing group while propagating the loss.
+            return None
+        coalesce_name, _ = key
+        settings = self._settings[coalesce_name]
+        pending = self._pending[key]
+        node_id = self._node_ids[coalesce_name]
+        outcome = None
+        if pending.lost_branches:
+            outcome = self._evaluate_after_loss(settings, key, coordination_token=coordination_token)
+        if outcome is None and pending.branches and self._should_merge(settings, pending):
+            outcome = self._execute_merge(settings, node_id, pending, key, coalesce_name, coordination_token=coordination_token)
+        if outcome is not None:
+            self._undisposed_restored_verdicts[key] = outcome
+        return outcome
 
     def _check_landscape_for_completion(self, coalesce_name: str, fork_group_id: str) -> bool:
         """Check the Landscape for whether a coalesce key has completed.
@@ -988,7 +996,6 @@ class CoalesceExecutor:
                 settings=settings,
                 node_id=node_id,
                 pending=pending,
-                step=step,
                 key=key,
                 coalesce_name=coalesce_name,
             )
@@ -1016,47 +1023,6 @@ class CoalesceExecutor:
         )
         return decision.action is CoalesceAction.MERGE
 
-    def _get_lost_branch_expected_fields(
-        self,
-        coalesce_name: str,
-        lost_branches: dict[str, str],
-    ) -> dict[str, tuple[str, ...]] | None:
-        """Look up expected fields for lost branches.
-
-        Returns a mapping of branch name to the tuple of guaranteed field names
-        that branch would have contributed, or None in cases where field
-        information is unavailable.
-
-        Semantics of None:
-        - Branch schemas were not registered for this coalesce point (observed-mode)
-        - No branches were lost (nothing to report)
-        - Lost branches exist but none had registered schemas
-
-        An empty dict is never returned — it collapses to None for simpler
-        downstream handling (callers only need to check ``is not None``).
-
-        Args:
-            coalesce_name: Name of the coalesce configuration
-            lost_branches: Mapping of branch name to loss reason
-
-        Returns:
-            Mapping of lost branch name to its expected fields, or None if
-            field information is unavailable (see semantics above).
-        """
-        if not lost_branches:
-            return None
-
-        branch_fields = self._registered_branch_expected_fields(coalesce_name)
-        if branch_fields is None:
-            return None
-        result: dict[str, tuple[str, ...]] = {}
-        for branch_name in lost_branches:
-            if branch_name in branch_fields:
-                result[branch_name] = branch_fields[branch_name]
-            # If branch_name not in branch_fields, the branch used observed-mode
-            # schema with no declared fields — omit from result rather than crash.
-        return result if result else None
-
     def _registered_output_schema(self, coalesce_name: str) -> SchemaContract | None:
         try:
             return self._output_schemas[coalesce_name]
@@ -1079,7 +1045,6 @@ class CoalesceExecutor:
         self,
         settings: CoalesceSettings,
         key: tuple[str, str],
-        step: int,
         failure_reason: str,
         *,
         coordination_token: CoordinationToken,
@@ -1097,7 +1062,6 @@ class CoalesceExecutor:
         Args:
             settings: Coalesce settings for metadata
             key: (coalesce_name, fork_group_id) tuple
-            step: Resolved audit step index for the coalesce node
             failure_reason: Machine-readable failure reason string
             is_timeout: Whether this failure was triggered by a timeout.
                 Callers set this explicitly rather than inferring from the
@@ -1136,21 +1100,16 @@ class CoalesceExecutor:
             select_branch=select_branch,
             member_disposition=GroupSettlementReason.SCOPE_GROUP_FAILED.value,
         )
-        for _branch_name, entry in pending.branches.items():
-            self._execution.complete_node_state(
-                member_token=coordination_token.membership,
-                state_id=entry.state_id,
-                status=NodeStateStatus.FAILED,
+        if pending.branches:
+            self._execution.complete_coalesce_failure(
+                coordination_token=coordination_token,
+                node_id=self._node_ids[coalesce_name],
+                member_holds=tuple(
+                    (entry.token.token_id, entry.state_id, (now - entry.arrival_time) * 1000) for entry in pending.branches.values()
+                ),
                 error=error,
-                duration_ms=(now - entry.arrival_time) * 1000,
                 context_after=context_after,
             )
-            # Terminal write retired (WS3 Task 6, spec §6.1 item 1): this
-            # arm no longer calls record_token_outcome directly for the
-            # consumed branches. The caller terminalizes them through the
-            # settlement channel (RowProcessor._record_group_member_terminals),
-            # which also walks each one's REMAINING lineage for an
-            # enclosing bound frame.
 
         del self._pending[key]
         self._mark_completed(key, merged=False)
@@ -1163,7 +1122,9 @@ class CoalesceExecutor:
                 expected_branches=tuple(settings.branches),
                 branches_arrived=tuple(pending.branches.keys()),
                 branches_lost=pending.lost_branches,
-                lost_branch_expected_fields=self._get_lost_branch_expected_fields(coalesce_name, pending.lost_branches),
+                lost_branch_expected_fields=_lost_branch_expected_fields(
+                    self._registered_branch_expected_fields(coalesce_name), pending.lost_branches
+                ),
                 quorum_required=settings.quorum_count,
                 timeout_seconds=settings.timeout_seconds,
             )
@@ -1181,7 +1142,6 @@ class CoalesceExecutor:
         settings: CoalesceSettings,
         node_id: NodeID,
         pending: _PendingCoalesce,
-        step: int,
         key: tuple[str, str],
         coalesce_name: str,
         *,
@@ -1212,7 +1172,6 @@ class CoalesceExecutor:
             return self._fail_pending(
                 settings,
                 key,
-                step,
                 failure_reason="select_branch_not_arrived",
                 coordination_token=coordination_token,
                 select_branch=settings.select_branch,
@@ -1241,15 +1200,12 @@ class CoalesceExecutor:
                     now=now,
                     output_schema=self._registered_output_schema(settings.name),
                     branch_expected_fields=self._registered_branch_expected_fields(coalesce_name),
-                    merge_data=self._merge_data,
-                    merge_with_original_names=self._merge_with_original_names,
                 )
             except ContractMergeError as e:
                 # Type conflict between branches -- fail this row gracefully.
                 return self._fail_pending(
                     settings=settings,
                     key=key,
-                    step=step,
                     failure_reason=f"contract_type_conflict: {e}",
                     coordination_token=coordination_token,
                 )
@@ -1268,7 +1224,6 @@ class CoalesceExecutor:
                 return self._fail_pending(
                     settings=settings,
                     key=key,
-                    step=step,
                     failure_reason=UNION_FIELD_COLLISION_REASON,
                     coordination_token=coordination_token,
                     metadata=collision.metadata,
@@ -1346,7 +1301,7 @@ class CoalesceExecutor:
             # Generate error_hash once for all branches (consistent audit trail).
             error_hash = compute_error_hash(str(merge_exc), exception_type=type(merge_exc).__name__)
 
-            for _branch, entry in pending.branches.items():
+            for entry in pending.branches.values():
                 # Skip branches already completed in the happy path —
                 # overwriting COMPLETED with FAILED would corrupt the audit trail.
                 # (Happy path already recorded COALESCED outcome for these.)
@@ -1400,34 +1355,11 @@ class CoalesceExecutor:
 
             raise
 
-    def _merge_with_original_names(
-        self,
-        precomputed: SchemaContract,
-        branch_contracts: dict[str, SchemaContract],
-        field_origins: dict[str, str],
-    ) -> SchemaContract:
-        """Compatibility adapter for tests that patch executor internals."""
-        return _merge_with_original_names(precomputed, branch_contracts, field_origins)
-
-    def _merge_data(
-        self,
-        settings: CoalesceSettings,
-        branches: dict[str, _BranchEntry],
-    ) -> tuple[
-        dict[str, Any],
-        dict[str, list[str]],
-        dict[str, str],
-        dict[str, list[tuple[str, Any]]],
-    ]:
-        """Compatibility adapter for tests that patch executor internals."""
-        return _merge_data(settings, branches)
-
     def _resolve_pending(
         self,
         settings: CoalesceSettings,
         node_id: NodeID,
         pending: _PendingCoalesce,
-        step: int,
         key: tuple[str, str],
         coalesce_name: str,
         *,
@@ -1447,7 +1379,6 @@ class CoalesceExecutor:
             settings: Coalesce settings for this point
             node_id: DAG node ID for audit recording
             pending: The pending coalesce state
-            step: Resolved audit step index
             key: (coalesce_name, fork_group_id) tuple
             coalesce_name: Name of the coalesce configuration
             is_timeout: True when triggered by timeout (affects failure reasons
@@ -1467,7 +1398,6 @@ class CoalesceExecutor:
                 settings=settings,
                 node_id=node_id,
                 pending=pending,
-                step=step,
                 key=key,
                 coalesce_name=coalesce_name,
             )
@@ -1475,7 +1405,6 @@ class CoalesceExecutor:
             return self._fail_pending(
                 settings,
                 key,
-                step,
                 failure_reason=decision.require_failure_reason(),
                 is_timeout=is_timeout,
                 coordination_token=coordination_token,
@@ -1509,7 +1438,6 @@ class CoalesceExecutor:
 
         settings = self._settings[coalesce_name]
         node_id = self._node_ids[coalesce_name]
-        step = self._step_resolver(node_id)
 
         if settings.timeout_seconds is None:
             return []
@@ -1534,7 +1462,6 @@ class CoalesceExecutor:
                     settings=settings,
                     node_id=node_id,
                     pending=self._pending[key],
-                    step=step,
                     key=key,
                     coalesce_name=coalesce_name,
                     is_timeout=True,
@@ -1568,7 +1495,6 @@ class CoalesceExecutor:
             settings = self._settings[coalesce_name]
             node_id = self._node_ids[coalesce_name]
             pending = self._pending[key]
-            step = self._step_resolver(node_id)
 
             # Flush-specific invariant: zero branches AND zero lost branches
             # means the pending entry should never have been created.
@@ -1586,7 +1512,6 @@ class CoalesceExecutor:
                     node_id=node_id,
                     pending=pending,
                     coordination_token=coordination_token,
-                    step=step,
                     key=key,
                     coalesce_name=coalesce_name,
                 )
@@ -1669,8 +1594,6 @@ class CoalesceExecutor:
             return None
 
         settings = self._settings[coalesce_name]
-        node_id = self._node_ids[coalesce_name]
-        step = self._step_resolver(node_id)
 
         # Validate branch is expected
         if lost_branch not in settings.branches:
@@ -1686,7 +1609,7 @@ class CoalesceExecutor:
                 first_arrival=self._clock.monotonic(),
                 lost_branches={lost_branch: reason},
             )
-            return self._evaluate_after_loss(settings, key, step, coordination_token=coordination_token)
+            return self._evaluate_after_loss(settings, key, coordination_token=coordination_token)
 
         pending = self._pending[key]
 
@@ -1707,13 +1630,12 @@ class CoalesceExecutor:
 
         # Record the loss and re-evaluate
         pending.lost_branches[lost_branch] = reason
-        return self._evaluate_after_loss(settings, key, step, coordination_token=coordination_token)
+        return self._evaluate_after_loss(settings, key, coordination_token=coordination_token)
 
     def _evaluate_after_loss(
         self,
         settings: CoalesceSettings,
         key: tuple[str, str],
-        step: int,
         *,
         coordination_token: CoordinationToken,
     ) -> CoalesceOutcome | None:
@@ -1728,7 +1650,6 @@ class CoalesceExecutor:
         Args:
             settings: Coalesce settings for the affected point
             key: (coalesce_name, fork_group_id) tuple
-            step: Resolved audit step index for the coalesce node
 
         Returns:
             CoalesceOutcome if merge/failure triggered, None if still waiting.
@@ -1743,12 +1664,11 @@ class CoalesceExecutor:
         )
         if decision.action is CoalesceAction.MERGE:
             node_id = self._node_ids[settings.name]
-            return self._execute_merge(settings, node_id, pending, step, key, settings.name, coordination_token=coordination_token)
+            return self._execute_merge(settings, node_id, pending, key, settings.name, coordination_token=coordination_token)
         if decision.action is CoalesceAction.FAIL:
             return self._fail_pending(
                 settings,
                 key,
-                step,
                 failure_reason=decision.require_failure_reason(),
                 coordination_token=coordination_token,
             )

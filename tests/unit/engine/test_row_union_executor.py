@@ -336,7 +336,9 @@ class TestTimeouts:
         _register(executor, _make_settings(timeout_seconds=5.0))
         tok_a = _make_token(token_id="tok_a", branch_name="branch_a")
         executor.accept(tok_a, "variant_union", coordination_token=coordination_token)
-        clock.advance(10.0)
+        clock.advance(4.0)
+        assert executor.check_timeouts("variant_union", coordination_token=coordination_token) == []
+        clock.advance(1.0)
         outcomes = executor.check_timeouts("variant_union", coordination_token=coordination_token)
         assert len(outcomes) == 1
         assert outcomes[0].failure_reason == "row_union_timeout"
@@ -374,6 +376,37 @@ class TestFlushPending:
 
 
 class TestBranchLoss:
+    def test_arrival_between_durable_loss_and_replay_settles_all_held_siblings(self, coordination_token: CoordinationToken) -> None:
+        executor, execution, data_flow, _clock = _make_executor()
+        _register(executor, _make_settings(branches=["branch_a", "branch_b", "branch_c"]))
+        first = _make_token(token_id="tok_a", branch_name="branch_a")
+        second = _make_token(token_id="tok_b", branch_name="branch_b")
+        assert executor.accept(first, "variant_union", coordination_token=coordination_token).held
+
+        # The follower has committed C's loss. Intake adopts B before replaying C.
+        execution.has_group_loss.return_value = True
+        assert executor.accept(second, "variant_union", coordination_token=coordination_token).held
+        data_flow.record_token_outcome_leader.assert_not_called()
+        failed = executor.notify_branch_lost(
+            "variant_union", "fg-row-union-test", "branch_c", "error_routed", coordination_token=coordination_token
+        )
+        assert failed is not None
+        assert failed.failure_reason == "row_union_branch_lost"
+        assert failed.consumed_tokens == (first, second)
+        assert data_flow.record_token_outcome_leader.call_count == 2
+        assert executor.flush_pending(coordination_token=coordination_token) == []
+
+    def test_first_arrival_after_durable_loss_counts_the_group_once(self, coordination_token: CoordinationToken) -> None:
+        executor, execution, _data_flow, _clock = _make_executor()
+        _register(executor, _make_settings(branches=["branch_a", "branch_b", "branch_c"]))
+        execution.has_group_loss.return_value = True
+        for branch, expected_first in (("branch_a", True), ("branch_b", False)):
+            outcome = executor.accept(
+                _make_token(token_id=branch, branch_name=branch), "variant_union", coordination_token=coordination_token
+            )
+            assert outcome.failure_reason == "row_union_branch_lost"
+            assert outcome.first_failure_evidence is expected_first
+
     def test_lost_branch_fails_arrived_siblings(self, coordination_token: CoordinationToken) -> None:
         executor, _execution, data_flow, _clock = _make_executor()
         _register(executor)
@@ -391,6 +424,23 @@ class TestBranchLoss:
         assert outcome.consumed_tokens == (tok_a,)
         data_flow.record_token_outcome_leader.assert_called_once()
         assert executor.has_recorded_branch_loss("variant_union", "fg-row-union-test", "branch_b") is True
+
+    @pytest.mark.parametrize("lost_branch", ["unknown", "branch_a"])
+    def test_inconsistent_branch_loss_preserves_held_group(self, lost_branch: str, coordination_token: CoordinationToken) -> None:
+        executor, _execution, data_flow, _clock = _make_executor()
+        _register(executor)
+        first = _make_token(token_id="tok_a", branch_name="branch_a")
+        assert executor.accept(first, "variant_union", coordination_token=coordination_token).held
+        with pytest.raises(OrchestrationInvariantError, match=lost_branch):
+            executor.notify_branch_lost(
+                "variant_union", "fg-row-union-test", lost_branch, "error_routed", coordination_token=coordination_token
+            )
+        assert not executor.has_recorded_branch_loss("variant_union", "fg-row-union-test", lost_branch)
+        data_flow.record_token_outcome_leader.assert_not_called()
+        outcome = executor.accept(
+            _make_token(token_id="tok_b", branch_name="branch_b"), "variant_union", coordination_token=coordination_token
+        )
+        assert [token.token_id for token in outcome.released_tokens] == ["tok_a", "tok_b"]
 
     def test_lost_branch_with_no_pending_marks_group_dead(self, coordination_token: CoordinationToken) -> None:
         executor, _execution, _data_flow, _clock = _make_executor()
@@ -418,9 +468,7 @@ class TestBranchLoss:
         assert late.failure_reason == "row_union_branch_lost"
 
     def test_lost_branch_after_release_records_nothing(self, coordination_token: CoordinationToken) -> None:
-        # Released tokens keep branch_name, so a terminal divert downstream
-        # of the union re-enters the loss path; a released group is not a
-        # pre-barrier loss and must not pollute the loss indexes.
+        # Replaying a notification after release must preserve the group's verdict.
         executor, _execution, data_flow, _clock = _make_executor()
         _register(executor)
         executor.accept(_make_token(token_id="tok_a", branch_name="branch_a"), "variant_union", coordination_token=coordination_token)
@@ -609,14 +657,10 @@ class TestRestoreFromJournal:
         assert executor._pending == {}
 
     def test_reconcile_released_group_refuses_recorded_loss_key(self, coordination_token: CoordinationToken) -> None:
-        # Pins the pristine-group guard the coordination seam depends on: a
-        # replayed loss for the key makes the group non-pristine, so the
-        # restore path must filter stale losses BEFORE restore_branch_losses
-        # (barrier_coordination drops losses contradicted by durable release
-        # evidence) rather than expect reconcile to tolerate them.
+        # Isolate the recorded-loss check from the pending and completed keys.
         executor, _execution, _data_flow, _clock = _make_executor()
         _register(executor)
-        executor.restore_branch_losses((("variant_union", "fg-row-union-test", "branch_b"),))
+        executor._remember_branch_loss("variant_union", "fg-row-union-test", "branch_b")
 
         with pytest.raises(OrchestrationInvariantError, match="non-pristine"):
             executor.reconcile_released_group(

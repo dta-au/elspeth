@@ -143,11 +143,13 @@ def _policy_view(catalog: _SchemaCatalog | None = None) -> tuple[PolicyCatalogVi
 def _csv_state() -> CompositionState:
     return CompositionState.from_dict(
         {
-            "source": {
-                "plugin": "csv",
-                "on_success": "rows",
-                "options": {"schema": {"mode": "observed"}},
-                "on_validation_failure": "discard",
+            "sources": {
+                "source": {
+                    "plugin": "csv",
+                    "on_success": "rows",
+                    "options": {"schema": {"mode": "observed"}},
+                    "on_validation_failure": "discard",
+                }
             },
             "nodes": [],
             "edges": [],

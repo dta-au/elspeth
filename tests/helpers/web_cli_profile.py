@@ -58,6 +58,7 @@ class ProfileSessionService(SessionServiceImpl):
         *,
         session_operation_context: SessionOperationContext,
         execution_input: RunExecutionInput | None = None,
+        requested_run_id: UUID | None = None,
     ) -> RunRecord:
         assert str(session_id) == session_operation_context.fence.session_id
         record = cast(
@@ -66,7 +67,7 @@ class ProfileSessionService(SessionServiceImpl):
                 self.session_operation_authority.mutate,
                 session_operation_context,
                 lambda tx: tx.runs.create_pending_run(
-                    run_id=self.profile_run_id,
+                    run_id=requested_run_id if requested_run_id is not None else self.profile_run_id,
                     state_id=state_id,
                     pipeline_yaml=pipeline_yaml,
                     started_at=datetime.now(UTC),

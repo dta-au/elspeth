@@ -25,7 +25,7 @@ Existing material:
 - [guarantees.md § 12 Secret-reference handling](../release/guarantees.md#12-secret-reference-handling-rc-52)
 - [Configure Key Vault secrets runbook](../runbooks/configure-keyvault-secrets.md)
 - [Environment variables reference](../reference/environment-variables.md)
-- [Judge signature handoff](../judge-signature-handoff.md) — operator-held
+- [Judge-signature workflow](../../.agents/skills/judge-signature-workflow/SKILL.md) — operator-held
   signing key custody
 - [Sharing pipelines guide](../guides/sharing-pipelines.md) — shareable-link
   key and its recovery procedure
@@ -460,7 +460,7 @@ The `trust_tier.tier_model` lint allowlist seals each approved suppression
 with an HMAC signature. Because an HMAC is symmetric, anyone holding the key
 could forge an approval, so the key is held by the **operator only** — never
 by CI, never by an AI agent
-([custody rule \[O1\]](../judge-signature-handoff.md#the-custody-rule-o1),
+([custody rule \[O1\]](../../.agents/skills/judge-signature-workflow/SKILL.md#the-one-rule-everything-follows-from-o1),
 [AGENTS.md](../../AGENTS.md#operator-signature-verification-tier-model-allowlist-signing))
 [EV-221] [EV-222].
 
@@ -469,7 +469,7 @@ by CI, never by an AI agent
 | No workflow references the key | Test parses every workflow and fails on the key's name | `tests/unit/test_ci_workflow_xdist.py::test_no_workflow_references_the_operator_hmac_key` |
 | CI never signs | Test fails if a signing verb appears in a `run:` step of the judge-gate workflow | `tests/unit/elspeth_lints/test_meta_ci_never_signs.py` |
 | Agent tooling is key-free | The `elspeth-judge` MCP server refuses to start if the key is in its environment, and none of its tools signs; the judge's read-only tool server likewise refuses to start if the key, the judge override tokens or provider API keys are in its environment | `elspeth-lints/src/elspeth_lints/mcp/server.py`, `elspeth-lints/src/elspeth_lints/mcp/codex_judge_tools.py` |
-| Agents stage, the operator signs | Agents stage an unsigned worklist; the operator's keyed `sign-bundle` / `rekey` step re-derives every binding from the tree and aborts on any staleness before writing | [Judge signature handoff](../judge-signature-handoff.md) |
+| Agents stage, the operator signs | Agents stage an unsigned worklist; the operator's keyed `sign-bundle` / `rekey` step re-derives every binding from the tree and aborts on any staleness before writing | [Judge-signature workflow](../../.agents/skills/judge-signature-workflow/SKILL.md) |
 
 CI does not verify these signatures, so a green CI run makes no claim about
 them; verification is an operator step in a trusted context [EV-221].
@@ -689,7 +689,7 @@ once the authenticating key itself is compromised [EV-226] [EV-316].
 | Landscape passphrase | DEPLOYMENT-TODO: | Follow the datastore recovery decision; there is no in-product re-key | DEPLOYMENT-TODO: |
 | Database credentials | DEPLOYMENT-TODO: | Revoke at the database, replace in the store, restart and verify both runtime and schema-owner paths separately | DEPLOYMENT-TODO: |
 | Provider and cloud credentials | DEPLOYMENT-TODO: | Revoke at the provider, rotate, restart and review provider usage logs and Landscape call records | DEPLOYMENT-TODO: |
-| Signing key for a deployment-maintained fork, if any | DEPLOYMENT-TODO: or not applicable | Run `elspeth-lints rekey` by the fork's operator using the [handoff procedure](../judge-signature-handoff.md) | DEPLOYMENT-TODO: or not applicable |
+| Signing key for a deployment-maintained fork, if any | DEPLOYMENT-TODO: or not applicable | Run `elspeth-lints rekey` by the fork's operator using the [handoff procedure](../../.agents/skills/judge-signature-workflow/SKILL.md) | DEPLOYMENT-TODO: or not applicable |
 | Each deployment-owned CI secret | DEPLOYMENT-TODO: or not applicable | Revoke at its issuer, replace at the narrowest environment/repository scope and inspect affected workflow runs | DEPLOYMENT-TODO: or not applicable |
 
 ## 7. Controlled risk references

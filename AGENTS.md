@@ -125,10 +125,8 @@ working around it.
 - **STOP — read [CONTRIBUTING.md § Whole-tree gates](CONTRIBUTING.md#whole-tree-gates-and-conventions-you-will-hit)
   BEFORE writing code. This is not optional.** Whole-tree AST gates pin the
   EXACT set of dynamic-attribute sites, masquerade sites (tests included),
-  wire-shape templates, and output bytes; a locally green scoped run does not
-  cover them, and one careless `getattr` turns the branch red for
-  every sibling (this has happened — 7201beeb7). Dated incident log:
-  [docs/agents/recent-code-hints.md](docs/agents/recent-code-hints.md).
+  wire-shape templates, and output bytes. Even a single new `getattr` can
+  change the expected set, so run the relevant whole-tree gate.
 - Choose tests by the reach of the change. Run affected tests and every
   whole-tree gate whose scanned inputs could change. Run the full
   `pytest tests/` before merging changes whose effects cannot be bounded by
@@ -258,7 +256,7 @@ working around it.
 ## Validation evidence
 
 - Ready reports must cite gate, mutation, death-matrix
-  (`tests/e2e/recovery/*_process_death_matrix*.py`), depth-5 resume
+  (`tests/e2e/recovery/*_process_death_matrix*.py`), WS5 depth-5 resume
   (`tests/e2e/recovery/test_depth5_resume_post_settlement.py`) and PostgreSQL
   (`-m testcontainer`) results from the MERGED tree, not the pre-merge branch.
 - After a merge, rerun the full suite on the merged tree.
@@ -299,16 +297,18 @@ working around it.
 
 ## Process rules (standing)
 
-These bind every contributor and agent, including one that inherits work
-started by another.
+These bind every session, including multi-session agents that inherit work
+from another session.
 
-- Never add `timeout` wrappers to runner scripts.
-- Never edit a runner script while a run is live.
-- Before killing any process, test or non-test, have someone other than the
-  one doing the kill confirm that it is safe to stop.
-- Briefs for external review tools must be read-only. No write or test steps.
+- Never add `timeout` wrappers to lane runners.
+- Never edit `run.sh` or runner scripts while a run is live.
+- Cross-session verification is always required before killing processes,
+  test or non-test.
+- Briefs for external review agents (e.g. Codex) must be read-only. No write
+  or test steps.
 - Pin cleanup is 'clean as you go', not a separate removal project.
-- Before writing a memory rule, check it is not already recorded.
+- Before writing a memory rule, check whether another session already
+  recorded it.
 
 ## Commit Hygiene
 
@@ -320,9 +320,9 @@ started by another.
 - Run the lint gate (ruff) locally before pushing; do not rely on CI to
   surface unused imports or formatting.
 
-## Shared CI capacity
+## Shared CI runners
 
-CI capacity is shared and limited. Do not push a release branch (e.g.
+There are only two shared CI runners. Do not push a release branch (e.g.
 `release/0.8.N+1`) until its predecessor (`release/0.8.N`) has landed. Push
 only when the branch can actually merge, and say why the push is needed before
 doing it.
@@ -434,7 +434,7 @@ keyless finding sets before and after a change. The operator verifies and signs
 the reviewed package in a trusted context after churn has settled. Keep the
 operator-held key out of CI and agent environments.
 
-The `trust_tier.tier_model` lint allowlist seals each judge-gated suppression with an operator-held HMAC signature. Acquiring, repairing, or rotating those signatures runs across a two-actor seam: an agent **stages** a worklist key-free via the `elspeth-judge` MCP server (`mcp__elspeth-judge__*`: `stage_scan` / `stage_status` / `stage_annotate` / `verify_signatures` / `stage_preview` / `stage_rekey`), and the **operator** fires it with the key via the `elspeth-lints` CLI (`sign-bundle` / `rekey`). **Staging asserts; firing verifies** — the operator step re-derives every binding from the live tree and aborts before any write on staleness. An agent must NEVER hold `ELSPETH_JUDGE_METADATA_HMAC_KEY` (the [O1] custody rule) and signing never runs in CI. Do not hand-edit a `judge_metadata_signature` or resurrect the old per-release signing runbooks — stage a bundle and have the operator fire it. Stage a worklist only when the maintainer asks for one, then once, on the final tree; until then record tier-model signature churn in each HANDOFF as an operator obligation and stage nothing. An xfailed signature test is not a defect to fix; leave it as it is. All judging — including the final signature verdict — runs with read-only judge tool access (`--judge-tools readonly`) on whichever `--judge-transport` the operator selects: the judge explores the tree before ruling, and its rationale is secret-scrubbed before persist. The full workflow lives in the `judge-signature-workflow` skill and [docs/judge-signature-handoff.md](docs/judge-signature-handoff.md).
+The `trust_tier.tier_model` lint allowlist seals each judge-gated suppression with an operator-held HMAC signature. Acquiring, repairing, or rotating those signatures runs across a two-actor seam: an agent **stages** a worklist key-free via the `elspeth-judge` MCP server (`mcp__elspeth-judge__*`: `stage_scan` / `stage_status` / `stage_annotate` / `verify_signatures` / `stage_preview` / `stage_rekey`), and the **operator** fires it with the key via the `elspeth-lints` CLI (`sign-bundle` / `rekey`). **Staging asserts; firing verifies** — the operator step re-derives every binding from the live tree and aborts before any write on staleness. An agent must NEVER hold `ELSPETH_JUDGE_METADATA_HMAC_KEY` (the [O1] custody rule) and signing never runs in CI. Do not hand-edit a `judge_metadata_signature` or resurrect the old per-release signing runbooks — stage a bundle and have the operator fire it. Stage a worklist only when the maintainer asks for one, then once, on the final tree; until then record tier-model signature churn in each HANDOFF as an operator obligation and stage nothing. An xfailed signature test is not a defect to fix; leave it as it is. All judging — including the final signature verdict — runs with read-only judge tool access (`--judge-tools readonly`) on whichever `--judge-transport` the operator selects: the judge explores the tree before ruling, and its rationale is secret-scrubbed before persist. The full workflow lives in the [judge-signature workflow](.agents/skills/judge-signature-workflow/SKILL.md).
 
 ## Shared issue tracking
 

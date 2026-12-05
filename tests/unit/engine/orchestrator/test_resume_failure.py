@@ -21,7 +21,7 @@ import pytest
 from pydantic import BaseModel
 from sqlalchemy.exc import OperationalError
 
-from elspeth.contracts import Checkpoint, NodeID, ResumePoint, RoutingMode, RunStatus
+from elspeth.contracts import Checkpoint, NodeID, ResumePoint, RoutingMode, RunStatus, SourceRow
 from elspeth.contracts.audit import DISCARD_SINK_NAME, TokenOutcome
 from elspeth.contracts.checkpoint import ResumeCheck, ResumeRefusalCause
 from elspeth.contracts.coordination import CoordinationSnapshot, CoordinationToken
@@ -243,7 +243,8 @@ def _admit_resume_point(orch: Orchestrator, resume_point: ResumePoint) -> Any:
         pytest.param("heartbeat-constructor", RuntimeError("heartbeat construction failed"), id="heartbeat-constructor"),
     ],
 )
-def test_post_acquisition_resume_failure_finalizes_and_releases(failure_stage: str, error: BaseException) -> None:
+@pytest.mark.parametrize("summary_fails", [False, True])
+def test_post_acquisition_resume_failure_finalizes_and_releases(failure_stage: str, error: BaseException, summary_fails: bool) -> None:
     """A failed restore must relinquish the real seat immediately, before expiry."""
     from sqlalchemy import select
 
@@ -283,6 +284,7 @@ def test_post_acquisition_resume_failure_finalizes_and_releases(failure_stage: s
             side_effect=error if failure_stage == "batches" else None,
         ),
         patch("elspeth.engine.orchestrator.resume.RunHeartbeatThread") as heartbeat,
+        patch.object(orch._ceremony, "emit_run_summary", side_effect=RuntimeError("summary failed") if summary_fails else None),
         patch.object(orch._ceremony, "safe_flush_telemetry") as flush,
     ):
         if failure_stage == "heartbeat":
@@ -585,7 +587,7 @@ class TestResumeFinalizesAsFailed:
             f"Run should be finalized as FAILED when resume fails with non-shutdown exception. finalize_run calls: {finalize_calls}"
         )
 
-    @pytest.mark.parametrize("work_source", ["restored-barrier", "scheduler-only"])
+    @pytest.mark.parametrize("work_source", ["restored-barrier", "scheduler-only", "barrier-and-snapshot"])
     def test_resume_partial_failure_ceremony_reports_cumulative_audit_counters(self, work_source: str) -> None:
         """Partial-result resume failures must not emit resume-local-only counters."""
         db = make_landscape_db()
@@ -612,9 +614,13 @@ class TestResumeFinalizesAsFailed:
             run_id=run_id,
             source_names_by_source={NodeID("source"): "source"},
             source_lifecycle_by_source={NodeID("source"): "exhausted"},
-            has_restored_barrier_work=work_source == "restored-barrier",
+            has_restored_barrier_work=work_source != "scheduler-only",
             coordination_token=coordination_token,
         )
+        suffix = ()
+        if work_source == "barrier-and-snapshot":
+            row = SourceRow.valid({"x": 1}, contract=_observed_contract("x", int), source_row_index=0)
+            suffix = (("source", NodeID("source"), 0, row),)
         mock_factory.scheduler.count_active_work.return_value = int(work_source == "scheduler-only")
         resume_only_result = RunResult(
             run_id=run_id,
@@ -636,6 +642,8 @@ class TestResumeFinalizesAsFailed:
         )
         baseline_counters.routed_destinations.update({"default": 2, "failsink": 1})
         failure = RuntimeError("resume sweep failed")
+        cause = ValueError("underlying sweep failure")
+        failure.__cause__ = cause
         # The post-stamp summary derive runs for real over these audit records.
         # Its counts differ from the resume-start baseline (routed default 2)
         # and from the merged live result (succeeded 3), so the assertions
@@ -673,11 +681,12 @@ class TestResumeFinalizesAsFailed:
                 "process_resumed_rows",
                 side_effect=_RunFailedWithPartialResultError(failure, resume_only_result),
             ),
+            patch("elspeth.engine.orchestrator.resume.pending_source_snapshot_rows", return_value=(suffix, 0)),
             patch(
                 "elspeth.engine.orchestrator.resume.derive_resume_terminal_status_from_audit",
                 return_value=(RunStatus.COMPLETED_WITH_FAILURES, baseline_counters),
-            ),
-            pytest.raises(RuntimeError, match="resume sweep failed"),
+            ) as derive_baseline,
+            pytest.raises(RuntimeError, match="resume sweep failed") as raised,
         ):
             orch.resume(
                 resume_point,
@@ -686,6 +695,9 @@ class TestResumeFinalizesAsFailed:
                 payload_store=MockPayloadStore(),
             )
 
+        assert raised.value is failure
+        assert raised.value.__cause__ is cause
+        derive_baseline.assert_called_once_with(mock_factory, run_id)
         summaries = [event for event in emitted_events if isinstance(event, RunSummary)]
         assert len(summaries) == 1
         summary = summaries[0]
@@ -1221,6 +1233,7 @@ class TestResumeFinalizesAsFailed:
         assert spy_cleanup.call_args.kwargs["include_source"] is True
         assert spy_cleanup.call_args.kwargs["pending_exc"] is preflight_error
         sink.close.assert_called_once_with()
+        assert orch._checkpoints._active_graph is None
 
     def test_setup_resume_context_uses_all_source_roots(self) -> None:
         """Multi-source resume must build a full source map instead of calling graph.get_sources()[0]."""

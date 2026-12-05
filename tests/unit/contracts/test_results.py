@@ -991,6 +991,18 @@ class TestFailureInfo:
         assert info.attempts == 3
         assert info.last_error == "Connection refused"
 
+    def test_retry_failure_retains_unrenderable_provider_error(self) -> None:
+        class UnrenderableTimeout(TimeoutError):
+            def __str__(self) -> str:
+                raise ValueError("bad provider error formatter")
+
+        error = UnrenderableTimeout()
+        exhausted = MaxRetriesExceeded(attempts=2, last_error=error)
+        info = FailureInfo.from_max_retries_exceeded(exhausted)
+        assert exhausted.last_error is error
+        assert info.message == "Max retries (2) exceeded: UnrenderableTimeout"
+        assert info.last_error == "UnrenderableTimeout"
+
     def test_from_max_retries_exceeded_factory(self) -> None:
         """from_max_retries_exceeded creates FailureInfo from exception."""
         original_error = ConnectionError("Connection refused")

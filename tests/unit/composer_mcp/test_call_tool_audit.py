@@ -21,10 +21,16 @@ from pydantic import BaseModel, ConfigDict
 from pydantic import ValidationError as PydanticValidationError
 
 from elspeth.composer_mcp.server import create_server
+from elspeth.composer_mcp.session import SessionManager
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
+from elspeth.web.catalog.policy_view import PolicyCatalogView
+from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
+from elspeth.web.composer.tools._dispatch import execute_tool
 from elspeth.web.dependencies import create_catalog_service
+from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.unit.web.composer.test_state_response_contracts import state_cases
 
 
 class _ProbeRecorder:
@@ -105,6 +111,110 @@ def _assert_tool_argument_error_response_and_audit(response, probe: _ProbeRecord
         "error": call_result.content[0].text,
         "isError": True,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["full", "blob_full"])
+async def test_full_diagnostic_read_matches_web_and_preserves_saved_state(tmp_path: Path, case: str) -> None:
+    catalog = create_catalog_service()
+    snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
+    web_catalog = PolicyCatalogView.for_trained_operator(catalog, snapshot)
+    probe = _ProbeRecorder()
+    server = create_server(catalog, tmp_path, recorder=probe, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    manager = SessionManager(tmp_path)
+    saved_id, _ = manager.new_session()
+    state, _ = state_cases()[case]
+    path = manager.save(saved_id, state)
+    saved_bytes = path.read_bytes()
+    checkout = manager.checkout(saved_id)
+
+    loaded = await _call_handler(server.request_handlers, "load_session", {"session_id": saved_id})
+    assert not loaded.root.isError and json.loads(loaded.root.content[0].text)["success"]
+
+    for args, requested in (({}, None), ({"component": ""}, ""), ({"component": " ALL "}, " ALL ")):
+        mcp = await _call_handler(server.request_handlers, "get_pipeline_state", args)
+        assert not mcp.root.isError
+        response = json.loads(mcp.root.content[0].text)
+        web = execute_tool("get_pipeline_state", args, checkout.state, web_catalog, plugin_snapshot=snapshot, validate_arguments=True)
+        web_response = json.loads(serialize_admitted_discovery_result(admit_discovery_result("get_pipeline_state", web)))
+        assert response["success"] and web_response["success"]
+        assert json.dumps(response["data"]) == json.dumps(web_response["data"])
+        assert list(response["data"]) == ["sources", "nodes", "outputs", "edges", "metadata", "inspection"]
+        assert [node["id"] for node in response["data"]["nodes"]] == ["t1", "batch"]
+        assert response["data"]["outputs"][0]["sink_name"] == "out"
+        assert response["data"]["outputs"][0]["description"] is None
+        assert response["data"]["edges"][0]["label"] is None
+        assert response["data"]["inspection"] == {
+            "requested_component": requested,
+            "resolved_component": "full",
+            "accepted_full_state_aliases": ["", "full", "all", "pipeline"],
+        }
+        expected_state = checkout.state.to_dict()
+        invocation = probe.invocations[-1]
+        assert invocation.status is ComposerToolStatus.SUCCESS
+        if case == "blob_full":
+            stored_options = expected_state["sources"]["source"]["options"]
+            original_path = stored_options["path"]
+            assert original_path == "/internal/blobs/session/data.csv"
+            assert original_path in saved_bytes.decode()
+            stored_options["path"] = "<redacted-blob-source-path>"
+            assert response["data"]["sources"]["source"]["options"]["path"] == stored_options["path"]
+            assert original_path not in mcp.root.content[0].text
+            assert invocation.result_canonical is not None and original_path not in invocation.result_canonical
+        assert response["state"] == expected_state
+        assert response["state"]["outputs"][0]["name"] == "out"
+        assert "description" not in response["state"]["outputs"][0]
+        assert response["version"] == web_response["version"] == checkout.state.version
+
+    args_with_null = {"component": None}
+    rejected = await _call_handler(server.request_handlers, "get_pipeline_state", args_with_null)
+    assert rejected.root.isError and probe.invocations[-1].status == ComposerToolStatus.ARG_ERROR
+    with pytest.raises(ToolArgumentError):
+        execute_tool(
+            "get_pipeline_state",
+            args_with_null,
+            checkout.state,
+            web_catalog,
+            plugin_snapshot=snapshot,
+            validate_arguments=True,
+            raise_schema_argument_errors=True,
+        )
+    assert path.read_bytes() == saved_bytes and manager.checkout(saved_id) == checkout
+
+
+@pytest.mark.asyncio
+async def test_assistance_wire_and_mcp_audit_keep_the_restored_state_version(tmp_path: Path) -> None:
+    catalog = create_catalog_service()
+    snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
+    policy_catalog = PolicyCatalogView.for_trained_operator(catalog, snapshot)
+    probe = _ProbeRecorder()
+    server = create_server(catalog, tmp_path, recorder=probe, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    manager = SessionManager(tmp_path)
+    session_id, _ = manager.new_session()
+    state = CompositionState.from_dict({**_empty_state_dict(), "version": 17})
+    manager.save(session_id, state)
+
+    loaded = await _call_handler(server.request_handlers, "load_session", {"session_id": session_id})
+    assert not loaded.root.isError and json.loads(loaded.root.content[0].text)["success"]
+
+    name = "get_plugin_assistance"
+    args = {"plugin_type": "transform", "plugin_name": "passthrough"}
+    mcp = await _call_handler(server.request_handlers, name, args)
+    assert not mcp.root.isError
+    wire = json.loads(mcp.root.content[0].text)
+    web = execute_tool(name, args, state, policy_catalog, plugin_snapshot=snapshot, validate_arguments=True)
+    assert web.success and web.updated_state is state
+    disclosed = json.loads(serialize_admitted_discovery_result(admit_discovery_result(name, web)))
+    assert wire == {**disclosed, "state": state.to_dict()}
+    assert type(wire["version"]) is type(disclosed["version"]) is int
+    assert wire["version"] == disclosed["version"] == 17
+
+    invocation = probe.invocations[-1]
+    assert invocation.status is ComposerToolStatus.SUCCESS
+    assert invocation.tool_name == name and invocation.version_before == invocation.version_after == 17
+    canonical = json.dumps(wire, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    assert invocation.result_canonical == canonical
+    assert invocation.result_hash == hashlib.sha256(canonical.encode()).hexdigest()
 
 
 @pytest.mark.asyncio
@@ -481,6 +591,42 @@ async def test_patch_output_options_missing_patch_records_arg_error_after_existi
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("credential", [False, True], ids=["ordinary", "credential"])
+async def test_flat_mcp_refuses_malformed_plugin_with_value_free_audit_and_no_state_change(tmp_path: Path, credential: bool) -> None:
+    synthetic = "sk-" + "a" * 24
+    options = {"api_key": synthetic} if credential else {"note": "ordinary"}
+    malformed = {
+        "source": {"plugin": [], "on_success": "main", "on_validation_failure": "discard", "options": options},
+        "nodes": [],
+        "edges": [],
+        "outputs": [],
+    }
+    probe = _ProbeRecorder()
+    server = create_server(create_catalog_service(), tmp_path, recorder=probe, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    response = await _call_handler(server.request_handlers, "set_pipeline", malformed)
+    _assert_tool_argument_error_response_and_audit(response, probe, tool_name="set_pipeline")
+    (invocation,) = probe.invocations
+    assert invocation.error_category is ToolArgumentErrorCategory.SCHEMA_SHAPE
+    assert invocation.arguments_canonical is not None
+    assert json.loads(invocation.arguments_canonical) == {
+        "_redaction_status": "invalid_tool_arguments",
+        "error_class": "ToolArgumentError",
+        "field_count": len(malformed),
+    }
+    assert "SetPipelineArgumentsModel" in response.root.content[0].text
+    assert response.root.content[0].text.endswith("invalid_schema")
+    assert synthetic not in response.root.content[0].text
+    assert "api_key" not in response.root.content[0].text
+    assert synthetic not in repr(invocation)
+
+    inspection = await _call_handler(server.request_handlers, "get_pipeline_state", {})
+    assert not inspection.root.isError
+    state = json.loads(inspection.root.content[0].text)["state"]
+    assert state == _empty_state_dict()
+    assert state["version"] == invocation.version_before
+
+
+@pytest.mark.asyncio
 async def test_set_pipeline_output_without_options_preserves_collision_control_error() -> None:
     """Absent set_pipeline output options remains a control error, not ARG_ERROR."""
     catalog = create_catalog_service()
@@ -851,3 +997,229 @@ async def test_delete_session_persists_deletion_audit_record() -> None:
 
         await _call_handler(server.request_handlers, "list_sessions", {})
         assert sidecar.read_text(encoding="utf-8").splitlines() == lines
+
+
+@pytest.mark.asyncio
+async def test_diff_pipeline_uses_saved_baseline_from_sdk_on_each_read(tmp_path: Path) -> None:
+    catalog = create_catalog_service()
+    snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
+    web_catalog = PolicyCatalogView.for_trained_operator(catalog, snapshot)
+    probe = _ProbeRecorder()
+    server = create_server(catalog, tmp_path, recorder=probe, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    manager = SessionManager(tmp_path)
+    saved_id, _ = manager.new_session()
+    state, _ = state_cases()["full"]
+    path = manager.save(saved_id, state)
+    saved_bytes, saved_checkout = path.read_bytes(), manager.checkout(saved_id)
+    baseline = saved_checkout.state
+
+    loaded = await _call_handler(server.request_handlers, "load_session", {"session_id": saved_id})
+    assert not loaded.root.isError and json.loads(loaded.root.content[0].text)["success"]
+
+    for source_cleared in (False, True):
+        if source_cleared:
+            cleared = await _call_handler(server.request_handlers, "clear_source", {})
+            assert not cleared.root.isError and json.loads(cleared.root.content[0].text)["success"]
+        mcp = await _call_handler(server.request_handlers, "diff_pipeline", {})
+        assert not mcp.root.isError
+        response = json.loads(mcp.root.content[0].text)
+        current = CompositionState.from_dict(response["state"])
+        web = execute_tool(
+            "diff_pipeline",
+            {},
+            current,
+            web_catalog,
+            baseline=baseline,
+            plugin_snapshot=snapshot,
+            validate_arguments=True,
+        )
+        web_response = json.loads(serialize_admitted_discovery_result(admit_discovery_result("diff_pipeline", web)))
+        assert response["success"] and web_response["success"]
+        assert response["version"] == web_response["version"] == baseline.version + int(source_cleared)
+        assert json.dumps(response["data"]) == json.dumps(web_response["data"])
+        assert response["data"]["from_version"] == baseline.version
+        assert response["data"]["sources_changed"] is source_cleared
+        assert "baseline_kind" not in response["data"]
+        if source_cleared:
+            assert list(response["data"]["sources"]) == ["added", "removed", "modified"]
+            assert response["data"]["sources"] == {"added": [], "removed": ["source"], "modified": []}
+            assert response["data"]["total_changes"] == 1
+        else:
+            assert "sources" not in response["data"] and response["data"]["total_changes"] == 0
+        invocation = probe.invocations[-1]
+        assert invocation.status is ComposerToolStatus.SUCCESS and invocation.tool_name == "diff_pipeline"
+        assert invocation.version_before == invocation.version_after == current.version
+        canonical = json.dumps(response, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        assert invocation.result_canonical == canonical
+        assert invocation.result_hash == hashlib.sha256(canonical.encode()).hexdigest()
+
+    assert path.read_bytes() == saved_bytes and manager.checkout(saved_id) == saved_checkout
+
+
+@pytest.mark.asyncio
+async def test_audit_information_selected_data_matches_web_and_cache_readmission(tmp_path: Path) -> None:
+    from elspeth.web.composer.discovery_cache import admitted_result_from_cached_discovery_payload, cached_discovery_payload
+    from elspeth.web.composer.tools._registry import _CACHEABLE_DISCOVERY_TOOL_NAMES
+
+    catalog = create_catalog_service()
+    snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
+    web_catalog = PolicyCatalogView.for_trained_operator(catalog, snapshot)
+    probe = _ProbeRecorder()
+    server = create_server(catalog, tmp_path, recorder=probe, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    state = CompositionState.from_dict(_empty_state_dict())
+
+    tool_name = "get_audit_info"
+    mcp = await _call_handler(server.request_handlers, tool_name, {})
+    assert not mcp.root.isError
+    mcp_response = json.loads(mcp.root.content[0].text)
+    web = execute_tool(tool_name, {}, state, web_catalog, plugin_snapshot=snapshot, validate_arguments=True)
+    admitted = admit_discovery_result(tool_name, web)
+    web_response = json.loads(serialize_admitted_discovery_result(admitted))
+    assert mcp_response["success"] and web_response["success"]
+    data = web_response["data"]
+    assert json.dumps(mcp_response["data"]) == json.dumps(data)
+    assert list(data) == ["enabled", "composer_modifiable", "summary", "audit_export_summary"]
+    assert data["enabled"] is True and data["composer_modifiable"] is False
+    assert probe.invocations[-1].status == ComposerToolStatus.SUCCESS
+
+    assert tool_name in _CACHEABLE_DISCOVERY_TOOL_NAMES
+    latest = state.with_metadata({"description": "A later revision"})
+    cached = admitted_result_from_cached_discovery_payload(tool_name, latest, cached_discovery_payload(admitted))
+    cached_response = json.loads(serialize_admitted_discovery_result(cached))
+    assert json.dumps(cached_response["data"]) == json.dumps(data)
+    assert cached_response["version"] == latest.version != web_response["version"]
+
+    arguments = {"enabled": False}
+    refused = await _call_handler(server.request_handlers, tool_name, arguments)
+    _assert_tool_argument_error_response_and_audit(refused, probe, tool_name=tool_name, invocation_index=1)
+    with pytest.raises(ToolArgumentError):
+        execute_tool(
+            tool_name,
+            arguments,
+            state,
+            web_catalog,
+            plugin_snapshot=snapshot,
+            validate_arguments=True,
+            raise_schema_argument_errors=True,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error_text", "code"),
+    [
+        ("union_field_collision", None),
+        ("unknown_node_type", "unknown_node_type"),
+        ("coalesce_policy_invalid; unknown node_type. Expected a declared node kind.", "unknown_node_type"),
+        ("  Coalesce on_success must point to a sink  ", None),
+        ("LOG UNKNOWN_NODE_TYPE END. Expected a declared node kind.", "unknown_node_type"),
+        ("  An uncatalogued message with no matching pattern.  ", None),
+    ],
+    ids=["runtime-reason", "exact-code", "first-regex", "ambiguous-regex", "fuzzy-code", "fallback"],
+)
+async def test_explanation_preserves_echo_code_presence_and_order_across_surfaces(
+    tmp_path: Path, error_text: str, code: str | None
+) -> None:
+    catalog = create_catalog_service()
+    snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
+    web_catalog = PolicyCatalogView.for_trained_operator(catalog, snapshot)
+    probe = _ProbeRecorder()
+    server = create_server(catalog, tmp_path, recorder=probe, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    state = CompositionState.from_dict(_empty_state_dict())
+    name = "explain_validation_error"
+    arguments = {"error_text": error_text}
+
+    mcp = await _call_handler(server.request_handlers, name, arguments)
+    assert not mcp.root.isError
+    mcp_response = json.loads(mcp.root.content[0].text)
+    web = execute_tool(name, arguments, state, web_catalog, plugin_snapshot=snapshot, validate_arguments=True)
+    web_response = json.loads(serialize_admitted_discovery_result(admit_discovery_result(name, web)))
+    assert mcp_response["success"] and web_response["success"]
+
+    data = web_response["data"]
+    assert json.dumps(mcp_response["data"]) == json.dumps(data) == json.dumps(dict(web.data))
+    assert data["error_text"] == error_text
+    assert data.get("error_code") == code and ("error_code" in data) is (code is not None)
+    keys = ["error_text", "error_code"] if code is not None else ["error_text"]
+    assert list(data) == [*keys, "explanation", "suggested_fix"]
+    assert probe.invocations[-1].status == ComposerToolStatus.SUCCESS
+    assert mcp_response["version"] == web_response["version"] == state.version
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supplied", [False, True], ids=["omitted", "explicit-empty"])
+async def test_set_pipeline_output_option_presence_preserves_strict_web_and_flat_mcp_contracts(tmp_path: Path, supplied: bool) -> None:
+    from elspeth.contracts.composer_llm_audit import ToolContractDialect
+    from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
+    from elspeth.web.composer.tools.wire_projection import encode_semantic_arguments
+    from tests.helpers.session_fences import fenced_operation_context
+    from tests.unit.web.composer import _helpers as composer_helpers
+    from tests.unit.web.composer.test_compose_loop_persistence import _text_response, _tool_batch_response
+
+    catalog = create_catalog_service()
+    tool_name = "set_pipeline"
+    output = {"sink_name": "main", "plugin": "json", "on_write_failure": "discard"}
+    if supplied:
+        output["options"] = {}
+    arguments = {
+        "source": {"plugin": "null", "on_success": "main", "on_validation_failure": "discard"},
+        "nodes": [],
+        "edges": [],
+        "outputs": [output],
+    }
+
+    probe = _ProbeRecorder()
+    server = create_server(catalog, tmp_path, recorder=probe, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    flat = await _call_handler(server.request_handlers, tool_name, arguments)
+    assert not flat.root.isError
+    mcp_response = json.loads(flat.root.content[0].text)
+
+    settings = composer_helpers._make_settings(
+        data_dir=tmp_path,
+        composer_strict_tools="forward_to_endpoint",
+        composer_model="openai/gpt-4o",
+    )
+    service, session_id = composer_helpers._composer_service_with_session(catalog, settings)
+    assert service._planner_dialect is ToolContractDialect.OPENAI_STRICT
+    wire = encode_semantic_arguments(tool_name, ToolContractDialect.OPENAI_STRICT, arguments)
+    replies = [_admit_composer_llm_completion(_tool_batch_response(("presence", tool_name, wire)))]
+
+    async def completion(*args, **kwargs):
+        if replies:
+            return replies.pop()
+        return _text_response("No pipeline change was applied. Supply a valid output configuration before retrying.")
+
+    engine = service._session_engine
+    assert engine is not None
+    with (
+        fenced_operation_context(
+            engine, session_id, owner_instance_id=service._require_sessions_service().session_operation_owner_instance_id
+        ) as operation,
+        patch.object(service._provider_gateway, "_call_llm", new=completion),
+        patch.object(type(service._advisor_checkpoint), "_run_advisor_checkpoint", composer_helpers._clean_advisor_checkpoint),
+    ):
+        web = await service._run_one_turn_for_test(
+            session_id=session_id,
+            initial_state=CompositionState.from_dict(_empty_state_dict()),
+            session_operation_context=operation,
+        )
+
+    (web_outcome,) = web.tool_outcomes_for_assertion
+    assert not web_outcome.response.success and mcp_response["success"] is False
+    web_entry = web_outcome.response.validation.errors[0]
+    # Flat MCP enforces explicit collision policy before entering the Composer handler.
+    # Web instead retains the handler's presence-sensitive plugin-options feedback.
+    assert "collision_policy" in mcp_response["error"]
+    assert "validation" not in mcp_response
+    assert web_entry.error_code == "plugin_options_invalid"
+    assert ("Missing options." in web_entry.message) is not supplied
+    assert web_outcome.pre_version == web_outcome.post_version == mcp_response["state"]["version"]
+
+    web_invocation = next(invocation for invocation in web.tool_invocations if invocation.tool_name == tool_name)
+    for invocation in (probe.invocations[0], web_invocation):
+        assert invocation.status == ComposerToolStatus.SUCCESS
+        assert invocation.arguments_canonical is not None
+        saved_output = json.loads(invocation.arguments_canonical)["outputs"][0]
+        assert ("options" in saved_output) is supplied
+        if supplied:
+            assert saved_output["options"] == {}

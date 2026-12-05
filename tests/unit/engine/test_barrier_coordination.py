@@ -327,6 +327,7 @@ def _make_coordinator(
         failure_reason: str,
         child_items: list[WorkItem],
         losses_ride_claim: bool,
+        resume_recorded_terminals: bool = False,
     ) -> list[RowResult]:
         if settle_failed_coalesce_group_calls is not None:
             settle_failed_coalesce_group_calls.append(
@@ -2308,7 +2309,6 @@ class TestRowUnionRecovery:
         assert entries[0].token.resume_attempt_offset == 1
         assert entries[0].state_id == "state-1"
         scheduler.list_group_losses.assert_not_called()
-        row_union.restore_branch_losses.assert_not_called()
 
     def test_fully_adopted_group_commits_released_continuations(self) -> None:
         rows = [

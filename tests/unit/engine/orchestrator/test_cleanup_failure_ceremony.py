@@ -27,6 +27,7 @@ from collections.abc import Callable
 from pathlib import Path
 from types import FunctionType
 from typing import Any, cast
+from unittest.mock import patch
 
 import pytest
 import structlog.testing
@@ -597,6 +598,25 @@ class TestPartialResultCeremonySurvivesCleanupFailure:
             sinks={"default": as_sink(sink)},
         )
         return source, sink, config, graph
+
+    @pytest.mark.parametrize("interrupt", [KeyboardInterrupt(), SystemExit(7)])
+    def test_interrupt_during_startup_cleans_only_started_plugins(self, interrupt: BaseException) -> None:
+        source, sink, config, graph = self._build_pipeline()
+        with (
+            patch.object(sink, "on_start", side_effect=interrupt),
+            patch.object(source, "on_complete") as source_complete,
+            patch.object(source, "close") as source_close,
+            patch.object(sink, "close") as sink_close,
+            pytest.raises(type(interrupt)) as exc_info,
+        ):
+            Orchestrator(LandscapeDB.in_memory()).run(
+                config, graph=graph, payload_store=MockPayloadStore(), shutdown_event=threading.Event()
+            )
+
+        assert exc_info.value is interrupt
+        source_complete.assert_called_once()
+        source_close.assert_called_once_with()
+        sink_close.assert_not_called()
 
     def test_original_error_and_partial_counters_survive_failing_cleanup(self) -> None:
         db = LandscapeDB.in_memory()

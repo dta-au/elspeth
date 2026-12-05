@@ -8,6 +8,8 @@ from unittest.mock import patch
 
 import pytest
 
+from elspeth.contracts.errors import AuditIntegrityError
+
 
 @dataclass(frozen=True, slots=True)
 class _SinkConfigFake:
@@ -101,3 +103,22 @@ class TestMakeSinkFactory:
             sink2 = factory("csv_out").sink
 
         assert sink1 is not sink2
+
+    @pytest.mark.parametrize("close_failure", [None, OSError("close failed"), AuditIntegrityError("audit failed")])
+    def test_binding_failure_closes_constructed_sink(self, close_failure: Exception | None) -> None:
+        from elspeth.plugins.infrastructure.runtime_factory import make_sink_factory
+        from elspeth.plugins.sinks.json_sink import JSONSink
+
+        config = self._make_config_with_sink(plugin_name="json")
+        config.sinks["csv_out"].options["schema"] = {"mode": "observed"}
+        failure = ValueError("invalid export capability")
+        expected = close_failure if isinstance(close_failure, AuditIntegrityError) else failure
+        with (
+            patch.object(JSONSink, "_resolve_sink_effect_mode", side_effect=failure),
+            patch.object(JSONSink, "close", autospec=True, side_effect=close_failure) as close,
+            pytest.raises(type(expected)) as caught,
+        ):
+            make_sink_factory(config)("csv_out")
+
+        assert caught.value is expected
+        close.assert_called_once()

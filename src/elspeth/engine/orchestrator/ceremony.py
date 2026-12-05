@@ -12,8 +12,6 @@ from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-import structlog
-
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import GracefulShutdownError
 from elspeth.contracts.events import (
@@ -33,8 +31,7 @@ if TYPE_CHECKING:
     from elspeth.contracts.events import TelemetryEvent
     from elspeth.core.events import EventBusProtocol
     from elspeth.engine.orchestrator.ports import TelemetryManagerProtocol
-
-slog = structlog.get_logger(__name__)
+    from elspeth.engine.orchestrator.run_finalization import RunFinalization
 
 
 def _failed_result_from_audit(factory: RecorderFactory, run_id: str) -> RunResult | None:
@@ -239,6 +236,7 @@ class RunCeremony:
         shutdown_exc: GracefulShutdownError,
         start_time: float,
         *,
+        finalization: RunFinalization,
         coordination_token: CoordinationToken,
     ) -> None:
         """Emit telemetry and EventBus events for a gracefully interrupted run.
@@ -258,7 +256,7 @@ class RunCeremony:
         """
 
         total_duration = time.perf_counter() - start_time
-        factory.run_lifecycle.finalize_run(RunStatus.INTERRUPTED, coordination_token=coordination_token)
+        finalization.finalize(factory, RunStatus.INTERRUPTED, coordination_token=coordination_token)
         summary_status, exit_code = cli_completion_for(RunStatus.INTERRUPTED)
         collector_groups_failed = factory.run_status_projection.count_failed_collector_groups(run_id)
 
@@ -290,6 +288,7 @@ class RunCeremony:
         start_time: float,
         result: RunResult | None = None,
         *,
+        finalization: RunFinalization,
         coordination_token: CoordinationToken,
     ) -> None:
         """Emit telemetry and EventBus events for a failed run.
@@ -308,13 +307,17 @@ class RunCeremony:
         before the raise propagates into ``best_effort``) is the audit trace.
         """
 
+        total_duration = time.perf_counter() - start_time
+        finalization.finalize(factory, RunStatus.FAILED, coordination_token=coordination_token)
+        self.emit_failed_summary(run_id, factory, total_duration, result)
+
+    def emit_failed_summary(self, run_id: str, factory: RecorderFactory, total_duration: float, result: RunResult | None = None) -> None:
+        """Publish RunFinished and RunSummary for a durably failed run."""
         # Rows processed: the live counter is the canonical per-source-row
         # figure (one per row pulled from the source). The audit's figure counts
         # only rows with a completed outcome, which a failed run's in-flight
         # rows lack, so it is used only when there is no live result.
         live_rows_processed = None if result is None else result.rows_processed
-        total_duration = time.perf_counter() - start_time
-        factory.run_lifecycle.finalize_run(RunStatus.FAILED, coordination_token=coordination_token)
         # A Tier-1 error from this derive ends the ceremony here, before
         # RunFinished, as a Tier-1 ``finalize_run`` error does.
         failed_result = _failed_result_from_audit(factory, run_id)

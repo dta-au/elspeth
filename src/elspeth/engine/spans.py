@@ -20,7 +20,7 @@ when invoked there, and durable run correlation on resume or follower paths.
 import secrets
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, ContextDecorator, contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -34,20 +34,20 @@ if TYPE_CHECKING:
     from opentelemetry.trace import Span, Tracer
 
 
-class NoOpSpan:
+class NoOpSpan(AbstractContextManager["NoOpSpan"], ContextDecorator):
     """No-op span for when tracing is disabled."""
+
+    def __exit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None) -> None:
+        """Propagate any exception from the span body."""
 
     def set_attribute(self, key: str, value: Any) -> None:
         """No-op."""
-        pass
 
     def set_status(self, status: Any) -> None:
         """No-op."""
-        pass
 
     def record_exception(self, exception: BaseException) -> None:
         """No-op."""
-        pass
 
     def is_recording(self) -> bool:
         """Always False for no-op."""
@@ -194,7 +194,7 @@ def _new_span_id() -> str:
     return span_id
 
 
-def _bounded_span_attributes(attributes: Mapping[str, Any]) -> dict[str, str | tuple[str, ...]]:
+def _bounded_span_attributes(attributes: Mapping[str, str | list[str] | tuple[str, ...]]) -> dict[str, str | tuple[str, ...]]:
     """Project existing span attributes into the bounded telemetry wire shape."""
     bounded: dict[str, str | tuple[str, ...]] = {}
     for key, value in attributes.items():
@@ -305,8 +305,9 @@ class SpanFactory:
     def _make_span(
         self,
         name: EngineSpanName,
-        attributes: dict[str, Any],
+        attributes: dict[str, str | tuple[str, ...]],
         *,
+        token_ids: Sequence[str] | None = None,
         run_id: str | None = None,
         trace_started_at: datetime | None = None,
         register_run_root: bool = False,
@@ -315,9 +316,11 @@ class SpanFactory:
 
         Args:
             name: Span name (e.g., "run", "source:csv", "transform:field_mapper")
-            attributes: Key-value pairs to set on the span. Values must already
-                be in their final form (e.g., token_ids already converted to tuple).
+            attributes: Attributes prepared by the span builder.
+            token_ids: Batch token identifiers to capture when the context opens.
         """
+        if token_ids is not None:
+            attributes["token.ids"] = tuple(token_ids)
         if self._tracer is not None:
             with self._tracer.start_as_current_span(name.value) as tracer_span:
                 for key, value in attributes.items():
@@ -429,13 +432,12 @@ class SpanFactory:
                             raise RuntimeError("active run span binding changed before final release")
                         del self._run_traces[resolved_run_id]
 
-    @contextmanager
     def run_span(
         self,
         run_id: str,
         *,
         trace_started_at: datetime | None = None,
-    ) -> Iterator["Span | NoOpSpan | _TelemetrySpan"]:
+    ) -> AbstractContextManager["Span | NoOpSpan | _TelemetrySpan"]:
         """Create a span for the entire run.
 
         Args:
@@ -444,22 +446,22 @@ class SpanFactory:
         Yields:
             Span or NoOpSpan if tracing disabled (never None - uniform interface)
         """
-        with self._make_span(
+        if not self.enabled:
+            return self._NOOP_SPAN
+        return self._make_span(
             EngineSpanName.RUN,
             {"run.id": run_id},
             run_id=run_id,
             trace_started_at=trace_started_at,
             register_run_root=True,
-        ) as span:
-            yield span
+        )
 
-    @contextmanager
     def source_span(
         self,
         source_name: str,
         *,
         run_id: str | None = None,
-    ) -> Iterator["Span | NoOpSpan | _TelemetrySpan"]:
+    ) -> AbstractContextManager["Span | NoOpSpan | _TelemetrySpan"]:
         """Create a span for source loading.
 
         Args:
@@ -468,21 +470,21 @@ class SpanFactory:
         Yields:
             Span or NoOpSpan
         """
-        with self._make_span(
+        if not self.enabled:
+            return self._NOOP_SPAN
+        return self._make_span(
             EngineSpanName.SOURCE,
             {"plugin.name": source_name, "plugin.type": "source"},
             run_id=run_id,
-        ) as span:
-            yield span
+        )
 
-    @contextmanager
     def row_span(
         self,
         row_id: str,
         token_id: str,
         *,
         run_id: str | None = None,
-    ) -> Iterator["Span | NoOpSpan | _TelemetrySpan"]:
+    ) -> AbstractContextManager["Span | NoOpSpan | _TelemetrySpan"]:
         """Create a span for processing a row.
 
         Args:
@@ -492,14 +494,14 @@ class SpanFactory:
         Yields:
             Span or NoOpSpan
         """
-        with self._make_span(
+        if not self.enabled:
+            return self._NOOP_SPAN
+        return self._make_span(
             EngineSpanName.ROW,
             {"row.id": row_id, "token.id": token_id},
             run_id=run_id,
-        ) as span:
-            yield span
+        )
 
-    @contextmanager
     def transform_span(
         self,
         transform_name: str,
@@ -508,7 +510,7 @@ class SpanFactory:
         token_id: str | None = None,
         token_ids: Sequence[str] | None = None,
         run_id: str | None = None,
-    ) -> Iterator["Span | NoOpSpan | _TelemetrySpan"]:
+    ) -> AbstractContextManager["Span | NoOpSpan | _TelemetrySpan"]:
         """Create a span for a transform operation.
 
         Args:
@@ -528,18 +530,15 @@ class SpanFactory:
         Yields:
             Span or NoOpSpan
         """
-        attrs: dict[str, Any] = {"plugin.name": transform_name, "plugin.type": "transform"}
+        if not self.enabled:
+            return self._NOOP_SPAN
+        attrs: dict[str, str | tuple[str, ...]] = {"plugin.name": transform_name, "plugin.type": "transform"}
         if node_id is not None:
             attrs["node.id"] = node_id
-        # Token tracking for accurate child token attribution
-        if token_ids is not None:
-            attrs["token.ids"] = tuple(token_ids)
-        elif token_id is not None:
+        if token_ids is None and token_id is not None:
             attrs["token.id"] = token_id
-        with self._make_span(EngineSpanName.TRANSFORM, attrs, run_id=run_id) as span:
-            yield span
+        return self._make_span(EngineSpanName.TRANSFORM, attrs, token_ids=token_ids, run_id=run_id)
 
-    @contextmanager
     def gate_span(
         self,
         gate_name: str,
@@ -547,7 +546,7 @@ class SpanFactory:
         node_id: str | None = None,
         token_id: str | None = None,
         run_id: str | None = None,
-    ) -> Iterator["Span | NoOpSpan | _TelemetrySpan"]:
+    ) -> AbstractContextManager["Span | NoOpSpan | _TelemetrySpan"]:
         """Create a span for a gate operation.
 
         Args:
@@ -558,15 +557,15 @@ class SpanFactory:
         Yields:
             Span or NoOpSpan
         """
-        attrs: dict[str, Any] = {"plugin.name": gate_name, "plugin.type": "gate"}
+        if not self.enabled:
+            return self._NOOP_SPAN
+        attrs: dict[str, str | tuple[str, ...]] = {"plugin.name": gate_name, "plugin.type": "gate"}
         if node_id is not None:
             attrs["node.id"] = node_id
         if token_id is not None:
             attrs["token.id"] = token_id
-        with self._make_span(EngineSpanName.GATE, attrs, run_id=run_id) as span:
-            yield span
+        return self._make_span(EngineSpanName.GATE, attrs, run_id=run_id)
 
-    @contextmanager
     def aggregation_span(
         self,
         aggregation_name: str,
@@ -575,7 +574,7 @@ class SpanFactory:
         batch_id: str | None = None,
         token_ids: Sequence[str] | None = None,
         run_id: str | None = None,
-    ) -> Iterator["Span | NoOpSpan | _TelemetrySpan"]:
+    ) -> AbstractContextManager["Span | NoOpSpan | _TelemetrySpan"]:
         """Create a span for an aggregation flush.
 
         Args:
@@ -591,17 +590,15 @@ class SpanFactory:
         Yields:
             Span or NoOpSpan
         """
-        attrs: dict[str, Any] = {"plugin.name": aggregation_name, "plugin.type": "aggregation"}
+        if not self.enabled:
+            return self._NOOP_SPAN
+        attrs: dict[str, str | tuple[str, ...]] = {"plugin.name": aggregation_name, "plugin.type": "aggregation"}
         if node_id is not None:
             attrs["node.id"] = node_id
         if batch_id is not None:
             attrs["batch.id"] = batch_id
-        if token_ids is not None:
-            attrs["token.ids"] = tuple(token_ids)
-        with self._make_span(EngineSpanName.AGGREGATION, attrs, run_id=run_id) as span:
-            yield span
+        return self._make_span(EngineSpanName.AGGREGATION, attrs, token_ids=token_ids, run_id=run_id)
 
-    @contextmanager
     def sink_span(
         self,
         sink_name: str,
@@ -609,7 +606,7 @@ class SpanFactory:
         node_id: str | None = None,
         token_ids: Sequence[str] | None = None,
         run_id: str | None = None,
-    ) -> Iterator["Span | NoOpSpan | _TelemetrySpan"]:
+    ) -> AbstractContextManager["Span | NoOpSpan | _TelemetrySpan"]:
         """Create a span for a sink write.
 
         Args:
@@ -624,10 +621,9 @@ class SpanFactory:
         Yields:
             Span or NoOpSpan
         """
-        attrs: dict[str, Any] = {"plugin.name": sink_name, "plugin.type": "sink"}
+        if not self.enabled:
+            return self._NOOP_SPAN
+        attrs: dict[str, str | tuple[str, ...]] = {"plugin.name": sink_name, "plugin.type": "sink"}
         if node_id is not None:
             attrs["node.id"] = node_id
-        if token_ids is not None:
-            attrs["token.ids"] = tuple(token_ids)
-        with self._make_span(EngineSpanName.SINK, attrs, run_id=run_id) as span:
-            yield span
+        return self._make_span(EngineSpanName.SINK, attrs, token_ids=token_ids, run_id=run_id)

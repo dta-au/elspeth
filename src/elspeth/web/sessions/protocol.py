@@ -49,6 +49,7 @@ from elspeth.contracts.composer_interpretation import (
     validate_surface_provenance,
 )
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
+from elspeth.contracts.composer_state import CompositionSourcesColumn
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields, require_int
 from elspeth.contracts.hashing import canonical_json, is_lower_sha256_hex
@@ -71,6 +72,7 @@ from elspeth.web.coordination.contracts import (
 from elspeth.web.sessions.pipeline_publication import PipelineProposalSettlementResult as PipelineProposalSettlementResult
 from elspeth.web.sessions.pipeline_settlement_payloads import ComposerOperationBinding
 from elspeth.web.sessions.prompt_file_review import PromptReviewSnapshot
+from elspeth.web.sessions.state_envelope import require_empty_source_column
 
 if TYPE_CHECKING:
     from elspeth.web.composer.advisor_audit import AdvisorGraphReviewFact
@@ -1052,7 +1054,7 @@ class CompositionStateData:
     """
 
     source: InitVar[Mapping[str, Any] | None] = None
-    sources: Mapping[str, Mapping[str, Any]] | None = None
+    sources: CompositionSourcesColumn | None = None
     nodes: Sequence[Mapping[str, Any]] | None = None
     edges: Sequence[Mapping[str, Any]] | None = None
     outputs: Sequence[Mapping[str, Any]] | None = None
@@ -1156,17 +1158,17 @@ class CompositionStateRecord:
     # from ``metadata_`` which carries user-facing PipelineMetadata. ``None``
     # is honest for revert/fork paths and for non-compose write paths.
     composer_meta: Mapping[str, Any] | None = None
-    sources: Mapping[str, Mapping[str, Any]] | None = None
-    source: Mapping[str, Any] | None = None
+    sources: CompositionSourcesColumn | None = None
+    # Validate the reserved SQL column before any envelope decoding.
+    source: InitVar[object] = None
     # Effective reads retain the actual immutable row separately. Historical
     # version-list reads leave this unset and return the original snapshot.
     review_projection: CompositionStateReviewProjection | None = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, source: object) -> None:
+        require_empty_source_column(source)
         serialize_composition_validation_errors(self.validation_errors)
         non_none = []
-        if self.source is not None:
-            non_none.append("source")
         if self.sources is not None:
             non_none.append("sources")
         if self.nodes is not None:
@@ -1737,6 +1739,13 @@ class SessionNotFoundError(ValueError):
         super().__init__(f"Session not found: {session_id}")
 
 
+class CompositionStateNotFoundError(ValueError):
+    """No checkpoint matched the requested ID and any supplied session scope."""
+
+    def __init__(self, state_id: UUID) -> None:
+        super().__init__(f"State not found: {state_id}")
+
+
 class IllegalRunTransitionError(ValueError):
     """Raised when ``update_run_status`` receives a transition forbidden by
     ``LEGAL_RUN_TRANSITIONS``.
@@ -1773,6 +1782,10 @@ class RecoverySettlementSupersededError(Exception):
     def __init__(self, run_id: UUID) -> None:
         self.run_id = run_id
         super().__init__(f"User cancellation superseded the recovery settlement of run {run_id}")
+
+
+class RunNotFoundError(ValueError):
+    """The requested run ID has no durable run row."""
 
 
 class RunAlreadyActiveError(Exception):
@@ -3326,6 +3339,10 @@ class SessionServiceProtocol(Protocol):
     ) -> CompositionStateRecord:
         """Save a new immutable composition state snapshot.
 
+        Callers supply admitted current-format graph sections, normally
+        serialized by ``CompositionState.to_dict()``. Storage owns version
+        allocation, immutability, and the write fence, not authoring admission.
+
         A live, exact COMPOSE ``SessionOperationContext`` is required and
         must be validated transactionally before any state write.
 
@@ -3378,10 +3395,20 @@ class SessionServiceProtocol(Protocol):
         self,
         session_id: UUID,
         *,
+        for_execution: bool = False,
         required_work: RequiredWorkTicket | None = None,
     ) -> CompositionStateRecord | None: ...
 
-    async def get_state(self, state_id: UUID, *, required_work: RequiredWorkTicket | None = None) -> CompositionStateRecord: ...
+    async def get_state(
+        self,
+        state_id: UUID,
+        *,
+        visible_session_id: UUID | None = None,
+        for_execution: bool = False,
+        required_work: RequiredWorkTicket | None = None,
+    ) -> CompositionStateRecord:
+        """Read an effective checkpoint, treating rows outside an explicit session scope as absent."""
+        ...
 
     async def get_state_in_session(
         self,
@@ -3457,6 +3484,7 @@ class SessionServiceProtocol(Protocol):
         *,
         session_operation_context: SessionOperationContext,
         execution_input: RunExecutionInput | None = None,
+        requested_run_id: UUID | None = None,
     ) -> RunRecord: ...
 
     async def check_approval_binding(
@@ -3545,6 +3573,8 @@ class SessionServiceProtocol(Protocol):
     async def list_recoverable_run_records(self) -> tuple[RunRecord, ...]: ...
 
     async def get_run(self, run_id: UUID) -> RunRecord: ...
+
+    async def find_run(self, run_id: UUID) -> RunRecord | None: ...
 
     async def list_runs_for_session(self, session_id: UUID) -> list[RunRecord]: ...
 

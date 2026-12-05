@@ -12,7 +12,6 @@ Validations performed:
 IMPORTANT: Import Cycle Prevention
 ----------------------------------
 This module imports RouteValidationError from types.py (a leaf module).
-It imports protocols at runtime because isinstance() checks require them.
 Other imports use TYPE_CHECKING to avoid cycles.
 """
 
@@ -20,7 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Protocol
 
 # Import GateName at runtime - used in function body, not just type hints
 from elspeth.contracts import RouteDestination, RouteDestinationKind
@@ -35,6 +34,11 @@ if TYPE_CHECKING:
     from elspeth.core.config import AggregationSettings, GateSettings
     from elspeth.engine.orchestrator.plugin_types import RowPlugin
     from elspeth.engine.orchestrator.types import PipelineConfig
+
+
+class _SinkFailsinkConfig(Protocol):
+    @property
+    def on_write_failure(self) -> str | None: ...
 
 
 def validate_route_destinations(
@@ -63,10 +67,13 @@ def validate_route_destinations(
     node_id_to_gate_name: dict[str, str] = {}
 
     # Add config gates to the lookup
-    if config_gate_id_map and config_gates:
+    if config_gate_id_map is not None and config_gates:
         for gate_config in config_gates:
             # Graph must have ID for every config gate - crash if missing
-            node_id = config_gate_id_map[GateName(gate_config.name)]
+            try:
+                node_id = config_gate_id_map[GateName(gate_config.name)]
+            except KeyError as exc:
+                raise OrchestrationInvariantError(f"Configured gate {gate_config.name!r} has no graph node ID") from exc
             node_id_to_gate_name[node_id] = gate_config.name
 
     # Check each route destination
@@ -286,7 +293,7 @@ def validate_source_quarantine_destination(
 
 
 def validate_sink_failsink_destinations(
-    sink_configs: Mapping[str, Any],
+    sink_configs: Mapping[str, _SinkFailsinkConfig],
     available_sinks: set[str],
     sink_plugins: Mapping[str, str],
     allowed_failsink_plugins: frozenset[str] = FAILSINK_ELIGIBLE_SINK_PLUGINS,

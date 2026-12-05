@@ -408,11 +408,8 @@ class TestWrappedDiagnosticWireShapeLinkage:
     def test_the_round_trip_parametrization_covers_every_wrapped_template(self) -> None:
         """The case list above is hand-maintained — this is what makes it complete.
 
-        ``docs/agents/recent-code-hints.md`` claimed a new template would fail
-        the round-trip test. It would not: the parametrization is a literal
-        list, so a template added without a matching entry was simply never
-        exercised. ``_INTERPRETATION_REVIEW_HANDOFF_FINDINGS_SUFFIX_WITH_DETAIL``
-        is the case that exposed the gap (elspeth-2ed41f0a4a R2).
+        The round-trip test exercises only the cases in its parameter list.
+        Comparing that list with the declared templates catches omissions.
 
         Discovery is by AST over the module source rather than by reflection:
         resolving module attributes from parametrized NAMES is exactly the
@@ -998,3 +995,19 @@ def test_an_unknown_end_block_reason_is_refused_not_relabelled() -> None:
         _unrendered_failure_class(unknown)
     with pytest.raises(AuditIntegrityError):
         advisor_signoff_blocked_wording(reason=unknown, findings="", draft_has_content=False)
+    with pytest.raises(AuditIntegrityError, match="Pending handoff has no wording"):
+        no_tool_policy.advisor_signoff_pending_handoff_wording(reason=unknown, findings="")
+
+
+def test_every_current_end_block_reason_has_both_signoff_wordings() -> None:
+    from typing import get_args
+
+    from elspeth.web.composer.advisor_audit import AdvisorTerminalBlockReason
+    from elspeth.web.composer.advisor_policy import advisor_signoff_blocked_wording
+
+    reasons = get_args(AdvisorTerminalBlockReason)
+    assert reasons
+    for reason in reasons:
+        detail, suggestion = advisor_signoff_blocked_wording(reason=reason, findings="", draft_has_content=False)
+        assert detail and suggestion
+        assert no_tool_policy.advisor_signoff_pending_handoff_wording(reason=reason, findings="")

@@ -1735,6 +1735,10 @@ class SinkEffectContract:
     fails loudly when any required declaration or method is missing.
     """
 
+    def declared_display_headers(self) -> dict[str, str]:
+        """Most sinks render only the keys a row supplies."""
+        return {}
+
 
 class SinkEffectAuditContextCapability:
     """Nominal opt-in for an audit-context rendering representation."""

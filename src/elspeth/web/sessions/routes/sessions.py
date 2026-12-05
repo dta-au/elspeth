@@ -40,6 +40,7 @@ from elspeth.web.sessions.fork_custody import _free_text_embeds_parent_blob, _va
 from elspeth.web.sessions.operation_receipts import operation_receipt_response_hash
 from elspeth.web.sessions.prompt_file_review import prompt_file_binding_paths
 from elspeth.web.sessions.protocol import (
+    CompositionStateRecord,
     OperationReceiptFailureCode,
     OperationReceiptFence,
     OperationReceiptFenceLostError,
@@ -474,7 +475,7 @@ def _rebase_known_parent_refs(
 
 
 def _rewrite_fork_state_blob_custody(
-    state: Any,
+    state: CompositionStateRecord | None,
     blob_map: dict[UUID, BlobRecord],
     source_blob_path_map: dict[str, BlobRecord],
     *,
@@ -495,13 +496,6 @@ def _rewrite_fork_state_blob_custody(
     if state is None:
         return None
     sources = deep_thaw(state.sources) if state.sources is not None else None
-    if sources is None and state.source is not None:
-        # Mirror ``sessions/converters.py::state_from_record``: a pre-migration
-        # row carries its single source in the legacy ``source`` column. Promote
-        # it under the converter's key so the rewrite, the re-derivation below,
-        # and the returned CompositionStateData all see the same source -- not
-        # an empty source set with the legacy column silently dropped.
-        sources = {"source": deep_thaw(state.source)}
     nodes = deep_thaw(state.nodes)
     edges = deep_thaw(state.edges)
     outputs = deep_thaw(state.outputs)
@@ -585,7 +579,7 @@ def _rewrite_fork_state_blob_custody(
         rederived_state = CompositionState.from_dict(
             {
                 "version": state.version,
-                "sources": sources,
+                "sources": sources if sources is not None else {},
                 "nodes": nodes if nodes is not None else [],
                 "edges": edges if edges is not None else [],
                 "outputs": outputs if outputs is not None else [],
@@ -638,8 +632,8 @@ def _rewrite_fork_state_blob_custody(
             "-- clear the validation errors before forking this session"
         )
     # A copied strict verdict covers only the parent's content. Disclosure
-    # re-derivation alone does not change that content; custody rewrites (and
-    # legacy source promotion) do. Compare thawed values, not ``rewritten``.
+    # re-derivation alone does not change that content. Compare thawed values,
+    # not ``rewritten``, to identify custody rewrites.
     content_changed = (sources, nodes, edges, outputs, metadata) != (
         deep_thaw(state.sources),
         deep_thaw(state.nodes),

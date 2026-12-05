@@ -629,6 +629,8 @@ def make_sink_factory(config: ElspethSettings) -> Callable[[str], SinkEffectRunt
     compliant constructors defer credential and client initialization until
     after the export lifecycle capability gate.
     """
+    from elspeth.engine._best_effort import best_effort
+    from elspeth.plugins.infrastructure.base import BaseSink
     from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
     from elspeth.plugins.infrastructure.preflight import plugin_preflight_mode
 
@@ -638,32 +640,35 @@ def make_sink_factory(config: ElspethSettings) -> Callable[[str], SinkEffectRunt
         sink_config = config.sinks[sink_name]
         manager = get_shared_plugin_manager()
         sink_cls = manager.get_sink_by_name(sink_config.plugin)
-        with plugin_preflight_mode(True):
-            sink = sink_cls(dict(sink_config.options))
-        sink._on_write_failure = sink_config.on_write_failure
-        from elspeth.plugins.infrastructure.base import BaseSink
-
-        is_base_sink = issubclass(sink_cls, BaseSink)
-        resolved_mode = None
-        publication_preflight = None
-        if is_base_sink:
-            base_sink_type = cast(type[BaseSink], sink_cls)
-            resolved_mode = base_sink_type._resolve_sink_effect_mode(
-                dict(sink_config.options),
+        sink = None
+        try:
+            with plugin_preflight_mode(True):
+                sink = sink_cls(dict(sink_config.options))
+            sink._on_write_failure = sink_config.on_write_failure
+            resolved_mode = None
+            publication_preflight = None
+            if issubclass(sink_cls, BaseSink):
+                resolved_mode = sink_cls._resolve_sink_effect_mode(
+                    dict(sink_config.options),
+                    purpose=SinkEffectExecutionPurpose.AUDIT_EXPORT,
+                )
+                export_format = AuditExportFormat(config.landscape.export.format)
+                publication_preflight = cast(BaseSink, sink)._resolve_audit_export_publication_preflight(export_format)
+            if resolved_mode is not None and type(resolved_mode) is not ResolvedSinkEffectMode:
+                raise TypeError("Sink _resolve_sink_effect_mode must return ResolvedSinkEffectMode or None")
+            return SinkEffectRuntimeBinding(
+                sink_name=sink_name,
+                sink=sink,
+                sink_type=type(sink),
+                config_fingerprint=stable_hash(dict(sink_config.options)),
                 purpose=SinkEffectExecutionPurpose.AUDIT_EXPORT,
+                effect_mode=resolved_mode,
+                audit_export_publication_preflight=publication_preflight,
             )
-            export_format = AuditExportFormat(config.landscape.export.format)
-            publication_preflight = cast(BaseSink, sink)._resolve_audit_export_publication_preflight(export_format)
-        if resolved_mode is not None and type(resolved_mode) is not ResolvedSinkEffectMode:
-            raise TypeError("Sink _resolve_sink_effect_mode must return ResolvedSinkEffectMode or None")
-        return SinkEffectRuntimeBinding(
-            sink_name=sink_name,
-            sink=sink,
-            sink_type=type(sink),
-            config_fingerprint=stable_hash(dict(sink_config.options)),
-            purpose=SinkEffectExecutionPurpose.AUDIT_EXPORT,
-            effect_mode=resolved_mode,
-            audit_export_publication_preflight=publication_preflight,
-        )
+        except BaseException:
+            if sink is not None:
+                with best_effort("Close failed audit export sink"):
+                    sink.close()
+            raise
 
     return factory

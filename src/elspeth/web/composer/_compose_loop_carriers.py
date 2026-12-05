@@ -38,6 +38,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation, PrivateToolAuthoring, ToolArgumentErrorCategory
@@ -45,6 +46,7 @@ from elspeth.contracts.composer_llm_audit import ComposerLLMProviderCostSource, 
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.token_usage import TokenUsage
+from elspeth.web.composer._response_json import FrozenResponseJSON
 from elspeth.web.composer.advisor_output import AdvisorAbandonmentResponse
 from elspeth.web.composer.protocol import ComposerPluginCrashError, ComposerResult
 from elspeth.web.composer.provider_errors import ProviderRequestFailure
@@ -58,6 +60,7 @@ if TYPE_CHECKING:
     from elspeth.web.composer.turn_effects import BlobDeliveryAttempt
 
 _ToolOutcomeResponse = ToolResult | Mapping[str, Any] | None
+type _AdmittedThinkingArtifact = tuple[MappingProxyType[str, str], ...] | str | None
 
 
 class _ToolBatchCancellationRequested(Exception):
@@ -106,12 +109,14 @@ class _AdmittedLLMProviderMetadata:
     provider_cost_source: ComposerLLMProviderCostSource
     provider_request_id: str | None
     reasoning_content: str | None
-    reasoning_details: Any | None
-    thinking_blocks: Any | None
+    reasoning_details: FrozenResponseJSON
+    thinking_blocks: _AdmittedThinkingArtifact
     provider_served: str | None
     reasoning_withholds: tuple[ReasoningWithhold, ...] = ()
 
     def __post_init__(self) -> None:
+        # A read-only view can still borrow a mutable backing mapping.
+        # Preserve detachment on construction and dataclasses.replace.
         freeze_fields(self, "reasoning_details", "thinking_blocks")
 
 

@@ -115,139 +115,57 @@ class CanDropRowsContract(DeclarationContract):
         return (not passes_through_input) or (passes_through_input and not can_drop_rows)
 
     @staticmethod
-    def _verify_zero_emission_success_path(
+    def _check_emission(
+        inputs: PostEmissionInputs | BatchFlushInputs,
+        outputs: PostEmissionOutputs | BatchFlushOutputs,
         *,
-        plugin: Any,
-        plugin_name: str,
-        node_id: str,
-        run_id: str,
-        row_id: str,
-        token_id: str,
-        emitted_count: int,
-        used_success_empty: bool,
+        site: str,
     ) -> None:
-        """Reject ``success_empty()`` outside the explicit filter declaration path."""
-        if not used_success_empty:
+        plugin = inputs.plugin
+        passes = _require_bool_flag(plugin, attr_name="passes_through_input", value=plugin.passes_through_input)
+        can_drop = _require_bool_flag(plugin, attr_name="can_drop_rows", value=plugin.can_drop_rows)
+        if passes and can_drop:
             return
-        if emitted_count != 0:
+        node_id = plugin.node_id
+        if node_id is None:
+            raise OrchestrationInvariantError(f"Transform {plugin.name!r} has no node_id set at can-drop-rows {site}.")
+        if outputs.emitted_rows:
             return
-        passes_through_input = _require_bool_flag(
-            plugin,
-            attr_name="passes_through_input",
-            value=plugin.passes_through_input,
-        )
-        can_drop_rows = _require_bool_flag(plugin, attr_name="can_drop_rows", value=plugin.can_drop_rows)
-        if passes_through_input:
-            return
-
-        raise ZeroEmissionSuccessContractViolation(
-            transform=plugin_name,
-            transform_node_id=node_id,
-            run_id=run_id,
-            row_id=row_id,
-            token_id=token_id,
-            passes_through_input=passes_through_input,
-            can_drop_rows=can_drop_rows,
-            emitted_count=emitted_count,
-            message=(
-                f"Transform {plugin_name!r} (node {node_id!r}) returned "
-                f"TransformResult.success_empty() for row {row_id!r}, but zero-"
-                f"emission success is reserved for pass-through filters declaring "
-                f"passes_through_input=True and can_drop_rows=True."
-            ),
-        )
+        if passes:
+            verify_can_drop_rows(
+                plugin=plugin,
+                plugin_name=plugin.name,
+                node_id=node_id,
+                run_id=inputs.run_id,
+                row_id=inputs.row_id,
+                token_id=inputs.token_id,
+                emitted_count=0,
+            )
+        elif outputs.used_success_empty:
+            raise ZeroEmissionSuccessContractViolation(
+                transform=plugin.name,
+                transform_node_id=node_id,
+                run_id=inputs.run_id,
+                row_id=inputs.row_id,
+                token_id=inputs.token_id,
+                passes_through_input=passes,
+                can_drop_rows=can_drop,
+                emitted_count=0,
+                message=(
+                    f"Transform {plugin.name!r} (node {node_id!r}) returned "
+                    f"TransformResult.success_empty() for row {inputs.row_id!r}, but zero-"
+                    f"emission success is reserved for pass-through filters declaring "
+                    f"passes_through_input=True and can_drop_rows=True."
+                ),
+            )
 
     @implements_dispatch_site("post_emission_check")
-    def post_emission_check(
-        self,
-        inputs: PostEmissionInputs,
-        outputs: PostEmissionOutputs,
-    ) -> None:
-        if not self.applies_to(inputs.plugin):
-            return
-        transform_node_id = inputs.plugin.node_id
-        if transform_node_id is None:
-            raise OrchestrationInvariantError(f"Transform {inputs.plugin.name!r} has no node_id set at can-drop-rows check time.")
-        emitted_count = len(outputs.emitted_rows)
-        self._verify_zero_emission_success_path(
-            plugin=inputs.plugin,
-            plugin_name=inputs.plugin.name,
-            node_id=transform_node_id,
-            run_id=inputs.run_id,
-            row_id=inputs.row_id,
-            token_id=inputs.token_id,
-            emitted_count=emitted_count,
-            used_success_empty=outputs.used_success_empty,
-        )
-        if not (
-            _require_bool_flag(
-                inputs.plugin,
-                attr_name="passes_through_input",
-                value=inputs.plugin.passes_through_input,
-            )
-            and not _require_bool_flag(
-                inputs.plugin,
-                attr_name="can_drop_rows",
-                value=inputs.plugin.can_drop_rows,
-            )
-        ):
-            return
-        verify_can_drop_rows(
-            plugin=inputs.plugin,
-            plugin_name=inputs.plugin.name,
-            node_id=transform_node_id,
-            run_id=inputs.run_id,
-            row_id=inputs.row_id,
-            token_id=inputs.token_id,
-            emitted_count=emitted_count,
-        )
+    def post_emission_check(self, inputs: PostEmissionInputs, outputs: PostEmissionOutputs) -> None:
+        self._check_emission(inputs, outputs, site="check time")
 
     @implements_dispatch_site("batch_flush_check")
-    def batch_flush_check(
-        self,
-        inputs: BatchFlushInputs,
-        outputs: BatchFlushOutputs,
-    ) -> None:
-        if not self.applies_to(inputs.plugin):
-            return
-        transform_node_id = inputs.plugin.node_id
-        if transform_node_id is None:
-            raise OrchestrationInvariantError(
-                f"Transform {inputs.plugin.name!r} has no node_id set at can-drop-rows batch-flush check time."
-            )
-        emitted_count = len(outputs.emitted_rows)
-        self._verify_zero_emission_success_path(
-            plugin=inputs.plugin,
-            plugin_name=inputs.plugin.name,
-            node_id=transform_node_id,
-            run_id=inputs.run_id,
-            row_id=inputs.row_id,
-            token_id=inputs.token_id,
-            emitted_count=emitted_count,
-            used_success_empty=outputs.used_success_empty,
-        )
-        if not (
-            _require_bool_flag(
-                inputs.plugin,
-                attr_name="passes_through_input",
-                value=inputs.plugin.passes_through_input,
-            )
-            and not _require_bool_flag(
-                inputs.plugin,
-                attr_name="can_drop_rows",
-                value=inputs.plugin.can_drop_rows,
-            )
-        ):
-            return
-        verify_can_drop_rows(
-            plugin=inputs.plugin,
-            plugin_name=inputs.plugin.name,
-            node_id=transform_node_id,
-            run_id=inputs.run_id,
-            row_id=inputs.row_id,
-            token_id=inputs.token_id,
-            emitted_count=emitted_count,
-        )
+    def batch_flush_check(self, inputs: BatchFlushInputs, outputs: BatchFlushOutputs) -> None:
+        self._check_emission(inputs, outputs, site="batch-flush check time")
 
     @classmethod
     def negative_example(cls) -> ExampleBundle:

@@ -86,12 +86,10 @@
       Assess a use case
      </p>
      <h1>
-      Start with a specific task
-      <br/>
-      and a reviewable outcome.
+      Choose a workflow you can check.
      </h1>
      <p class="lead">
-      The patterns below are examples to evaluate, not claims of deployed services or validated decision systems. Begin with public or synthetic information and a person who can judge the result.
+      Pick a task with a known input, an expected output and someone who can spot a mistake. These repository examples use sample data so you can see how each approach works.
      </p>
     </div>
    </header>
@@ -106,17 +104,15 @@
       </span>
       <div>
        <h3>
-        Prepare a dataset for analysis.
+        Separate transactions by amount
        </h3>
        <p>
-        Read a structured file, map or validate fields, and route records that need attention to a separate output.
+        The threshold gate reads a CSV file and splits it into two files using an amount field. You can check each destination directly against the original row.
        </p>
        <p>
-        <strong>
-         Human responsibility:
-        </strong>
-        define acceptable values, check rejected records and verify the prepared dataset before using it.
+        Decide which threshold makes sense for your task and where a value exactly on the boundary belongs.
        </p>
+       <a href="get-started.html#cli">Run the transaction example →</a>
       </div>
      </div>
      <div class="use-case">
@@ -125,17 +121,15 @@
       </span>
       <div>
        <h3>
-        Assemble material for a reviewer.
+        Compare two reviews of each page
        </h3>
        <p>
-        Extract text from public documents and organise it for comparison or question answering with configured providers.
+        The document review panel sends each page to two simulated model reviewers and measures how far their scores differ. A document needs both scores for every page to receive a result.
        </p>
        <p>
-        <strong>
-         Human responsibility:
-        </strong>
-        verify extraction quality, follow source references and check whether a generated statement is supported.
+        Try the incomplete sample. Inspect the run status alongside its summary to see which document was left out.
        </p>
+       <a href="https://github.com/dta-au/elspeth/tree/main/examples/document_review_panel">Explore the document review panel →</a>
       </div>
      </div>
      <div class="use-case">
@@ -144,17 +138,15 @@
       </span>
       <div>
        <h3>
-        Group information for manual triage.
+        Label feedback for triage
        </h3>
        <p>
-        Apply a configured classification process to a bounded set of public records and send uncertain or failed cases to an output for review.
+        The sentiment example sends sample customer comments to a local model simulator. It writes successful responses to one file and sends rows that exhaust their retries to another.
        </p>
        <p>
-        <strong>
-         Human responsibility:
-        </strong>
-        evaluate the categories, review mistakes and decide how the result may be used. A routing gate does not make a model's classification reliable.
+        Use the simulator to test failure handling. To evaluate label quality, compare a real model’s answers with comments your reviewers have already labelled.
        </p>
+       <a href="https://github.com/dta-au/elspeth/tree/main/examples/chaosllm_sentiment">Explore the sentiment example →</a>
       </div>
      </div>
     </div>

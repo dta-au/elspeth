@@ -23,6 +23,7 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from jsonschema import Draft202012Validator
 from starlette.requests import Request
 from starlette.routing import Route
 
@@ -182,7 +183,7 @@ def _composition_state_record(
         nodes=(),
         edges=(),
         outputs=(),
-        metadata_={"name": None, "description": None},
+        metadata_={"name": "Untitled Pipeline", "description": ""},
         is_valid=True,
         validation_errors=None,
         created_at=datetime.now(UTC),
@@ -714,8 +715,46 @@ class TestValidateEndpoint:
             assert body["is_valid"] is False
 
 
+def _assert_ack_matches_openapi(app: FastAPI, body: object) -> None:
+    document = app.openapi()
+    response = document["paths"]["/api/sessions/{session_id}/execute"]["post"]["responses"]["428"]
+    schema = response["content"]["application/json"]["schema"]
+    Draft202012Validator({**schema, "components": document["components"]}).validate(body)
+
+
 class TestExecuteEndpoint:
     """POST /api/sessions/{session_id}/execute"""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("terminal_status", ["failed", "cancelled"])
+    async def test_keyed_execute_finds_completed_holder_after_acquiring_fence(
+        self, execution_fixture: ExecutionTestCustody, terminal_status: Literal["failed", "cancelled"]
+    ) -> None:
+        app = _create_test_app(execution_fixture=execution_fixture)
+        session_id, state_id, key = app.state.execute_session_id, uuid4(), uuid4()
+        seen: list[UUID] = []
+
+        def read_run(run_id: UUID) -> RunRecord | None:
+            seen.append(run_id)
+            if len(seen) == 1:
+                return None
+            return _run_record(
+                run_id=run_id,
+                session_id=session_id,
+                state_id=state_id,
+                status=terminal_status,
+                error="execution failed" if terminal_status == "failed" else None,
+            )
+
+        app.state.session_service.find_run.side_effect = read_run
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post(
+                f"/api/sessions/{session_id}/execute", params={"state_id": str(state_id)}, json={"execution_key": str(key)}
+            )
+        assert response.status_code == 202, response.text
+        assert len(seen) == 2 and seen[0] == seen[1]
+        assert response.json() == {"run_id": str(seen[0])}
+        app.state.execution_service.execute.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_execute_returns_202_with_run_id(self, execution_fixture: ExecutionTestCustody) -> None:
@@ -815,19 +854,35 @@ class TestExecuteEndpoint:
             ),
         )
         svc = _execution_service()
-        svc.execute = AsyncMock(spec=ExecutionService.execute, side_effect=ExecutionFanoutGuardRequired(guard))
+
+        async def guarded_execute(*args: Any, requested_run_id: UUID, fanout_ack_token: str | None, **kwargs: Any) -> UUID:
+            if fanout_ack_token != guard.ack_token:
+                raise ExecutionFanoutGuardRequired(guard)
+            return requested_run_id
+
+        svc.execute = AsyncMock(spec=ExecutionService.execute, side_effect=guarded_execute)
         app = _create_test_app(execution_service=svc, execution_fixture=execution_fixture)
+        app.state.session_service.find_run.return_value = None
+        key = str(uuid4())
+        path = f"/api/sessions/{app.state.execute_session_id}/execute?state_id={uuid4()}"
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            resp = await client.post(f"/api/sessions/{app.state.execute_session_id}/execute")
+            resp = await client.post(path, json={"execution_key": key})
+            accepted = await client.post(path, json={"execution_key": key, "fanout_ack_token": guard.ack_token})
 
         assert resp.status_code == 428
         detail = resp.json()["detail"]
         assert detail["error_type"] == "execution_fanout_ack_required"
+        _assert_ack_matches_openapi(app, resp.json())
         assert detail["fanout_guard"]["ack_token"] == "ack-line-explode"
         assert detail["fanout_guard"]["risks"][0]["provider"] == "openrouter"
         assert detail["fanout_guard"]["risks"][0]["model"] == "openai/gpt-4o-mini"
         assert detail["fanout_guard"]["risks"][0]["estimated_provider_calls"] is None
+        assert accepted.status_code == 202
+        launches = svc.execute.await_args_list
+        assert len(launches) == 2
+        assert launches[0].kwargs["requested_run_id"] == launches[1].kwargs["requested_run_id"]
+        assert accepted.json() == {"run_id": str(launches[1].kwargs["requested_run_id"])}
 
     @pytest.mark.asyncio
     async def test_execute_forwards_secret_ack_token_to_service(self, execution_fixture: ExecutionTestCustody) -> None:
@@ -876,6 +931,7 @@ class TestExecuteEndpoint:
         assert resp.status_code == 428
         detail = resp.json()["detail"]
         assert detail["error_type"] == "execution_secret_approval_required"
+        _assert_ack_matches_openapi(app, resp.json())
         assert detail["secret_guard"]["ack_token"] == "secret-ack-token"
         assert detail["secret_guard"]["wirings"][0]["secret_name"] == "OPENROUTER_API_KEY"
         assert detail["secret_guard"]["wirings"][0]["plugin"] == "llm"

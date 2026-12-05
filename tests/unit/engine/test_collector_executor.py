@@ -877,6 +877,40 @@ class TestLosses:
 
 
 class TestFlush:
+    @pytest.mark.parametrize(("outer_state", "outer_operation"), [("outer_state", None), (None, "source_load")])
+    def test_flush_scopes_member_ids_and_state_to_plugin_call(
+        self, collector_env: _CollectorEnv, monkeypatch: pytest.MonkeyPatch, outer_state: str | None, outer_operation: str | None
+    ) -> None:
+        env = collector_env
+        members, _ = env.seed_group(count=2)
+        env.ctx.node_id = "outer_node"
+        env.ctx.state_id = outer_state
+        env.ctx.operation_id = outer_operation
+        env.ctx.token = members[0]
+        env.ctx.contract = members[0].row_data.contract
+        env.ctx.batch_token_ids = ("outer_token",)
+        process = env.transform.process
+
+        def check_context(rows: list[PipelineRow], ctx: PluginContext) -> Any:
+            assert ctx.node_id == env.node_id
+            assert ctx.batch_token_ids == tuple(member.token_id for member in members)
+            assert ctx.state_id is not None and ctx.state_id != outer_state
+            assert ctx.operation_id is None
+            assert ctx.token is None
+            assert ctx.contract is None
+            assert env.factory.execution.get_node_state(ctx.state_id).node_id == env.node_id
+            return process(rows, ctx)
+
+        monkeypatch.setattr(env.transform, "process", check_context)
+        env.executor.accept(members[1], "stitch", ctx=env.ctx)
+        env.executor.accept(members[0], "stitch", ctx=env.ctx)
+        assert env.ctx.node_id == "outer_node"
+        assert env.ctx.state_id == outer_state
+        assert env.ctx.operation_id == outer_operation
+        assert env.ctx.token is members[0]
+        assert env.ctx.contract is members[0].row_data.contract
+        assert env.ctx.batch_token_ids == ("outer_token",)
+
     def test_flush_orders_members_by_opener_ordinal_not_arrival_order(self, collector_env: _CollectorEnv) -> None:
         env = collector_env
         members, _group_id = env.seed_group(count=3)  # ordinals 0,1,2
@@ -1549,16 +1583,17 @@ class TestFlushContractPreflight:
         assert {error["context"]["failure_reason"] for error in member_errors} == {"collector_contract_violation"}
         assert str(_NON_CANONICAL_INT) not in repr([flush_error, *member_errors])
 
-    def test_a_contract_violation_raised_by_the_plugin_fails_the_group(self, collector_env: _CollectorEnv) -> None:
+    @pytest.mark.parametrize("message", ["plugin rejected row 0", ""])
+    def test_a_contract_violation_raised_by_the_plugin_fails_the_group(self, collector_env: _CollectorEnv, message: str) -> None:
         env = collector_env
-        env.transform.raise_on_process = PluginContractViolation("plugin rejected row 0")
+        env.transform.raise_on_process = PluginContractViolation(message)
         members, _group_id = env.seed_group(count=1)
 
         outcome = env.executor.accept(members[0], "stitch", ctx=env.ctx)
 
         assert outcome.failure_reason == "collector_contract_violation"
         [flush_error] = env.failed_flush_state_errors(node="stitch", member_token_ids={members[0].token_id})
-        assert flush_error["exception"] == "plugin rejected row 0"
+        assert flush_error["exception"] == (message or "PluginContractViolation")
 
     def test_a_tier_1_contract_violation_still_aborts(self, collector_env: _CollectorEnv) -> None:
         """``SinkTransactionalInvariantError`` is a PluginContractViolation AND Tier 1;

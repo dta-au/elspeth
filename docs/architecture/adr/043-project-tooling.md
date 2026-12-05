@@ -72,7 +72,7 @@ is mandatory and `--fail-on-inert` guards against a scan that checked
 nothing). Its judge-signature stage is exposed to agents as the
 `elspeth-judge` MCP server in `.mcp.json` and to the operator as
 `elspeth-lints sign-bundle` / `rekey`, across the two-actor seam described in
-`docs/judge-signature-handoff.md` and the `judge-signature-workflow` skill.
+the [judge-signature workflow](../../../.agents/skills/judge-signature-workflow/SKILL.md).
 The first-party elspeth-lints package is *product-grade*
 under [ADR-046](046-audit-grade-is-a-product-characteristic.md): its gates,
 allowlists and signatures protect code and releases. Reference material:
@@ -90,6 +90,12 @@ New static-analysis gates belong in elspeth-lints.
 Adding an integration that carries standing agent instructions, MCP entries,
 hooks, skills, or configuration requires a recorded decision describing its
 benefit. Review installer-written changes as ordinary repository changes.
+
+The project includes the audit pipelines skill for contributors who design or
+review Landscape evidence, retention, replay and exports. Keeping the reference
+in the repository makes the same review guidance available after a clean checkout.
+Its local adaptations define custody for signed waivers and require separate
+authorization for publication. [Skill and attribution](../../../.agents/skills/using-audit-pipelines/SKILL.md)
 
 Product tests do not pin developer tooling choices, installations, local hooks,
 skill copies, or standing-instruction wording (operator ruling, 2026-09-10).

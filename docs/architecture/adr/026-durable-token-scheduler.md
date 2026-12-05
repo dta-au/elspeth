@@ -1065,7 +1065,7 @@ for the move.
 - **ADR-023** (custom Python CI analyzer) — the
   `tier-model` rule under `elspeth-lints` will see
   fingerprint rotation as scheduler-related code lands; the
-  enforcement contract and `docs/judge-signature-handoff.md` workflow apply.
+  enforcement contract and [judge-signature workflow](../../../.agents/skills/judge-signature-workflow/SKILL.md) apply.
 - **ADR-024** (delivery governance for single-maintainer
   mode) — **Retired 2026-09-13**; governance is set by the
   maintainer's organisation and the assurance posture now

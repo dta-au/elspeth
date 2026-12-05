@@ -173,4 +173,4 @@ remained `in_progress` at the 2026-08-29 checked cutoff.
 * **CICD allowlist lifecycle procedure:**
   `.agents/skills/cicd-allowlist-audit/SKILL.md`
 * **Judge-signature and fingerprint workflow:**
-  `docs/judge-signature-handoff.md`
+  [Judge-signature workflow](../../../.agents/skills/judge-signature-workflow/SKILL.md)

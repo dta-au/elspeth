@@ -687,6 +687,7 @@ async def test_fastapi_execute_orders_ownership_before_acquire_before_exact_serv
             "auth_provider_type": "local",
             "fanout_ack_token": None,
             "secret_ack_token": None,
+            "requested_run_id": None,
         }
     ]
 

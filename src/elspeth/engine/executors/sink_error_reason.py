@@ -37,6 +37,8 @@ def resolve_sink_error_reason(
         item.run_id != run_id
         or item.token_id != token_id
         or item.row_id != row_id
+        or item.pending_sink_name is None
+        or not item.pending_sink_name.strip()
         or (sink_name is not None and item.pending_sink_name != sink_name)
         or item.pending_outcome != outcome.value
         or item.pending_path != path.value

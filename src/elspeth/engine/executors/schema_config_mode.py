@@ -13,6 +13,7 @@ flag and does not inspect the config shape until the runtime check runs.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any, ClassVar
 
 from elspeth.contracts.declaration_contracts import (
@@ -33,13 +34,13 @@ from elspeth.contracts.errors import (
     SchemaConfigModePayload,
     SchemaConfigModeViolation,
 )
-from elspeth.contracts.schema import SchemaConfig
+from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import (
     FieldContract,
     PipelineRow,
     SchemaContract,
 )
-from elspeth.contracts.schema_contract_factory import create_contract_from_config, expected_runtime_output_contract
+from elspeth.contracts.schema_contract_factory import expected_runtime_output_contract, field_definition_python_type
 
 _CANONICAL_RUNTIME_MODES = frozenset({"FIXED", "FLEXIBLE", "OBSERVED"})
 
@@ -76,47 +77,46 @@ def _build_row(
     return PipelineRow(dict.fromkeys(fields, "v"), _build_contract(fields, mode=mode, locked=locked))
 
 
-def _allowed_declared_fields(output_schema_config: SchemaConfig) -> frozenset[str]:
-    declared_fields = frozenset(fd.name for fd in output_schema_config.fields) if output_schema_config.fields is not None else frozenset()
-    explicit_guarantees = frozenset(output_schema_config.guaranteed_fields or ())
-    audit_fields = frozenset(output_schema_config.audit_fields or ())
-    return declared_fields | explicit_guarantees | audit_fields
+@dataclass(frozen=True, slots=True)
+class _SchemaExpectation:
+    mode: str
+    locked: bool
+    allowed_fields: frozenset[str]
+    required_fields: frozenset[str]
+    typed_fields: tuple[tuple[FieldDefinition, type], ...]
 
 
-def _declared_field_contracts(output_schema_config: SchemaConfig) -> dict[str, FieldContract]:
-    return {field.normalized_name: field for field in create_contract_from_config(output_schema_config).fields}
+def _compile_expectation(config: SchemaConfig) -> _SchemaExpectation:
+    mode, locked = expected_runtime_output_contract(config)
+    fields = config.fields or ()
+    declared_names = frozenset(field.name for field in fields)
+    if len(declared_names) != len(fields):
+        raise ValueError("Duplicate field names in declared output schema")
+    return _SchemaExpectation(
+        mode=mode,
+        locked=locked,
+        allowed_fields=declared_names | frozenset(config.guaranteed_fields or ()) | frozenset(config.audit_fields or ()),
+        required_fields=config.get_effective_guaranteed_fields(),
+        typed_fields=tuple((field, field_definition_python_type(field)) for field in fields if field.field_type != "any"),
+    )
 
 
 def _collect_field_metadata_mismatches(
     *,
-    output_schema_config: SchemaConfig,
+    typed_fields: tuple[tuple[FieldDefinition, type], ...],
+    runtime_row_fields: frozenset[str],
     emitted_row: PipelineRow,
 ) -> list[SchemaConfigFieldMetadataMismatch]:
-    if output_schema_config.fields is None:
-        return []
-
     mismatches: list[SchemaConfigFieldMetadataMismatch] = []
-    declared_fields = _declared_field_contracts(output_schema_config)
-    runtime_row_fields = frozenset(emitted_row.keys())
-
-    for field_name, declared_field in declared_fields.items():
+    for declared_field, python_type in typed_fields:
+        field_name = declared_field.name
         if field_name not in runtime_row_fields:
-            continue
-
-        if declared_field.python_type is object:
-            # FieldDefinition 'any' — an existence guarantee with no metadata
-            # claim. The base _build_output_schema_config declares created
-            # fields this way when only their names are known, and the emitted
-            # contract carries propagation defaults (runtime-typed,
-            # inferred/optional). Presence stays enforced by the guarantees
-            # limb (missing_required_fields); only this comparison abstains
-            # (elspeth-97487736ca).
             continue
 
         observed_field = emitted_row.contract.find_field(field_name)
         if (
             observed_field is not None
-            and observed_field.python_type is declared_field.python_type
+            and observed_field.python_type is python_type
             and observed_field.required == declared_field.required
             and observed_field.nullable == declared_field.nullable
         ):
@@ -125,7 +125,7 @@ def _collect_field_metadata_mismatches(
         mismatches.append(
             {
                 "field": field_name,
-                "expected_type": declared_field.python_type.__name__,
+                "expected_type": python_type.__name__,
                 "observed_type": observed_field.python_type.__name__ if observed_field is not None else "<missing>",
                 "expected_required": declared_field.required,
                 "observed_required": observed_field.required if observed_field is not None else False,
@@ -152,14 +152,13 @@ def verify_schema_config_mode(
     if not emitted_rows:
         return
 
-    expected_mode, declared_locked = expected_runtime_output_contract(output_schema_config)
+    expectation = _compile_expectation(output_schema_config)
+    expected_mode, declared_locked = expectation.mode, expectation.locked
     # Audit payloads serialize the config-side lowercase casing (pinned by the
     # schema-config-mode serialization roundtrip tests); comparison below stays
     # in lowercase space on both sides, so the expectation source is the shared
     # ADR-014 helper while the violation payload format is unchanged.
     declared_mode = expected_mode.lower()
-    allowed_declared_fields = _allowed_declared_fields(output_schema_config)
-    required_output_fields = output_schema_config.get_effective_guaranteed_fields()
 
     for emitted_index, emitted in enumerate(emitted_rows):
         if emitted.contract is None:
@@ -169,23 +168,24 @@ def verify_schema_config_mode(
         observed_mode = observed_raw_mode.lower()
         noncanonical_runtime_mode = observed_raw_mode not in _CANONICAL_RUNTIME_MODES
         observed_locked = emitted.contract.locked
-        runtime_row_fields = frozenset(emitted.keys())
+        runtime_row_fields = frozenset(emitted)
         runtime_contract_fields = frozenset(fc.normalized_name for fc in emitted.contract.fields)
 
         undeclared_extra_fields: list[str] | None = None
         if declared_mode == "fixed":
             runtime_fields = runtime_contract_fields | runtime_row_fields
-            extras = runtime_fields - allowed_declared_fields
+            extras = runtime_fields - expectation.allowed_fields
             if extras:
                 undeclared_extra_fields = sorted(extras)
 
         missing_required_fields: list[str] | None = None
-        missing = required_output_fields - runtime_row_fields
+        missing = expectation.required_fields - runtime_row_fields
         if missing:
             missing_required_fields = sorted(missing)
 
         field_metadata_mismatches = _collect_field_metadata_mismatches(
-            output_schema_config=output_schema_config,
+            typed_fields=expectation.typed_fields,
+            runtime_row_fields=runtime_row_fields,
             emitted_row=emitted,
         )
 

@@ -84,6 +84,7 @@ from elspeth.core.landscape.execution import (
     SinkEffectRepository,
     SourceCompletionReconciler,
 )
+from elspeth.core.landscape.execution.node_states import serialize_completion_metadata
 from elspeth.core.landscape.model_loaders import (
     ArtifactLoader,
     BatchLoader,
@@ -1373,6 +1374,39 @@ class ExecutionRepository:
         if state is None or state.run_id != run_id or state.node_id != node_id:
             raise AuditIntegrityError(f"{subject} references a missing, foreign, or wrong-node state")
         return str(state.status), str(state.token_id)
+
+    def complete_coalesce_failure(
+        self,
+        *,
+        coordination_token: CoordinationToken,
+        node_id: str,
+        member_holds: Sequence[tuple[str, str, float]],
+        error: CoalesceFailureReason,
+        context_after: NodeStateContext | None,
+    ) -> None:
+        """Commit the group's failed holds together, preserving its original roster and cause for takeover."""
+        with fenced_leader_transaction(
+            self._db.engine,
+            token=coordination_token,
+            window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+            verb="complete_coalesce_failure",
+        ) as conn:
+            if len({state_id for _, state_id, _ in member_holds}) != len(member_holds):
+                raise AuditIntegrityError("Coalesce failure verdict requires distinct member hold states")
+            failures = []
+            for token_id, state_id, duration_ms in sorted(member_holds, key=lambda hold: hold[1]):
+                status, owner = self._lock_verdict_state_on(
+                    conn, run_id=coordination_token.run_id, state_id=state_id, node_id=node_id, subject="coalesce failure verdict"
+                )
+                if owner != token_id or status != NodeStateStatus.OPEN.value:
+                    raise AuditIntegrityError("Coalesce failure verdict requires each member's own OPEN hold")
+                failures.append((state_id, duration_ms, error))
+            metadata = (
+                serialize_completion_metadata(success_reason=None, context_after=context_after) if context_after is not None else None
+            )
+            self.node_states.complete_node_states_failed_many(
+                failures, conn=conn, metadata_by_state={state_id: metadata for state_id, _, _ in failures} if metadata is not None else None
+            )
 
     def complete_collector_failure(
         self,

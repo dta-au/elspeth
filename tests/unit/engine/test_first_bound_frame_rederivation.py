@@ -109,7 +109,7 @@ def test_fresh_registry_rederives_a_declared_openers_binding_from_durable_state(
     assert (frame.kind, frame.group_id, binding.closer_name, binding.opener_node_id) == (FrameKind.EXPAND, group_id, "stitch", OPENER)
     # Registered on the settling registry: the sibling's frame is now an
     # in-memory hit, no second durable read.
-    with patch.object(settling._barrier_restore_reads, "get_group_record", side_effect=AssertionError("re-read")):
+    with patch.object(settling._barrier_restore_read_model, "get_group_record", side_effect=AssertionError("re-read")):
         assert settling._first_bound_frame(children[1]) == (children[1].lineage_path[-1], binding)
 
 
@@ -119,7 +119,7 @@ def test_undeclared_expansion_stays_inert_and_is_remembered() -> None:
     settling = _make_processor(factory, node_step_map=_STEPS, group_bindings=_registry())
 
     assert settling._first_bound_frame(children[0]) is None
-    with patch.object(settling._barrier_restore_reads, "get_group_record", side_effect=AssertionError("re-read")):
+    with patch.object(settling._barrier_restore_read_model, "get_group_record", side_effect=AssertionError("re-read")):
         assert settling._first_bound_frame(children[1]) is None
 
 
@@ -127,7 +127,7 @@ def test_no_declared_openers_means_no_durable_read_at_all() -> None:
     _db, factory = _make_factory()
     children, _group_id = _mint(factory, opener_node=OPENER, registry=None)
     settling = _make_processor(factory, node_step_map=_STEPS, group_bindings=GroupBindingRegistry(bindings=()))
-    with patch.object(settling._barrier_restore_reads, "get_group_record", side_effect=AssertionError("re-read")):
+    with patch.object(settling._barrier_restore_read_model, "get_group_record", side_effect=AssertionError("re-read")):
         assert settling._first_bound_frame(children[0]) is None
 
 
@@ -170,7 +170,7 @@ def test_member_without_a_mint_step_cannot_be_classified_and_fails_closed() -> N
     settling = _make_processor(factory, node_step_map=_STEPS, group_bindings=_registry())
 
     with (
-        patch.object(settling._barrier_restore_reads, "get_token_mint_step", return_value=None),
+        patch.object(settling._barrier_restore_read_model, "get_token_mint_step", return_value=None),
         pytest.raises(AuditIntegrityError, match="records no mint step"),
     ):
         settling._first_bound_frame(children[0])
@@ -275,7 +275,7 @@ def test_group_record_of_another_kind_fails_closed() -> None:
     settling = _make_processor(factory, node_step_map=_STEPS, group_bindings=_registry())
     fork_record = SimpleNamespace(run_id="test-run", group_id=group_id, kind="fork", opener_token_id="x", member_count=2)
     with (
-        patch.object(settling._barrier_restore_reads, "get_group_record", return_value=fork_record),
+        patch.object(settling._barrier_restore_read_model, "get_group_record", return_value=fork_record),
         pytest.raises(AuditIntegrityError, match="lineage/roster disagreement"),
     ):
         settling._first_bound_frame(children[0])

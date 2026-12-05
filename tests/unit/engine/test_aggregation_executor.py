@@ -876,7 +876,8 @@ class TestAggregationExecutor:
 
         factory.execution.complete_aggregation_failure.assert_not_called()
 
-    def test_execute_flush_exception_marks_batch_failed_and_reraises(self) -> None:
+    @pytest.mark.parametrize("message", ["transform crash", ""])
+    def test_execute_flush_exception_marks_batch_failed_and_reraises(self, message: str) -> None:
         """Exception from transform marks batch as FAILED and re-raises."""
         executor, factory, nid = self._make_agg_executor(count=2)
         contract = _make_contract()
@@ -885,12 +886,16 @@ class TestAggregationExecutor:
         _accept_adopted_aggregation_row(executor, nid, _make_token(data={"value": "b"}, token_id="t2", contract=contract))
 
         transform = _make_aggregation_transform("agg_transform")
-        transform.process.side_effect = RuntimeError("transform crash")
+        failure = RuntimeError(message)
+        transform.process.side_effect = failure
         ctx = make_context()
 
-        with pytest.raises(RuntimeError, match="transform crash"):
+        with pytest.raises(RuntimeError) as caught:
             executor.execute_flush(nid, transform, ctx, TriggerType.COUNT)
 
+        assert caught.value is failure
+        recorded = _single_complete_node_state_kwargs(factory, status=NodeStateStatus.FAILED)["error"]
+        assert recorded.exception == (message or "RuntimeError")
         # Verify batch marked failed
         failed_calls = [c for c in factory.execution.complete_batch.call_args_list if c[1].get("status") == BatchStatus.FAILED]
         assert len(failed_calls) == 1
@@ -975,6 +980,10 @@ class TestAggregationExecutor:
 
             def process(self, rows: list[PipelineRow], ctx: PluginContext) -> TransformResult:
                 # ctx.aggregation_batch must be set by AggregationExecutor before process()
+                assert ctx.state_id is not None
+                assert ctx.operation_id is None
+                assert ctx.token is None
+                assert ctx.contract is None
                 if ctx.aggregation_batch is None:
                     raise AssertionError("ctx.aggregation_batch was None during transform.process()")
                 captured.append(ctx.aggregation_batch)
@@ -987,6 +996,11 @@ class TestAggregationExecutor:
         contract = _make_contract()
 
         ctx = make_context()
+        outer_token = _make_token(contract=contract)
+        ctx.state_id = None
+        ctx.operation_id = "source_load"
+        ctx.token = outer_token
+        ctx.contract = contract
 
         # === First flush: 3 rows ===
         for i, label in enumerate(("a", "b", "c"), start=1):
@@ -997,6 +1011,10 @@ class TestAggregationExecutor:
 
         # ctx must be cleared after success
         assert ctx.aggregation_batch is None
+        assert ctx.state_id is None
+        assert ctx.operation_id == "source_load"
+        assert ctx.token is outer_token
+        assert ctx.contract is contract
 
         assert len(captured) == 1
         first = captured[0]
@@ -1038,11 +1056,17 @@ class TestAggregationExecutor:
         transform = _make_aggregation_transform("agg")
         transform.process.side_effect = RuntimeError("boom")
         ctx = make_context()
+        ctx.node_id = "outer_node"
+        ctx.state_id = "outer_state"
+        ctx.batch_token_ids = ("outer_token",)
 
         with pytest.raises(RuntimeError, match="boom"):
             executor.execute_flush(nid, transform, ctx, TriggerType.COUNT)
 
         assert ctx.aggregation_batch is None
+        assert ctx.node_id == "outer_node"
+        assert ctx.state_id == "outer_state"
+        assert ctx.batch_token_ids == ("outer_token",)
 
     def test_aggregation_batch_context_resumes_pagination_after_journal_restore(self) -> None:
         """After restore, the next flush emits flush_index = M+1 and rows_seen_total = N + new_rows.
@@ -1699,29 +1723,10 @@ class TestAggregationExecutorTerminality:
 
         transform = _make_aggregation_transform("agg_transform")
         transform.process.return_value = TransformResult.success(
-            make_row({"value": "aggregated"}, contract=contract),
+            make_row({"value": 2**60}, contract=contract),
             success_reason={"action": "aggregated"},
         )
-        ctx = make_context()
-
-        # Make output hash fail (simulating NaN in transform output)
-        import elspeth.engine.executors.aggregation as agg_mod
-
-        original_hash = agg_mod.stable_hash  # type: ignore[attr-defined]
-        call_count = 0
-
-        def failing_hash(data: Any) -> str:
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                return original_hash(data)  # input hash succeeds
-            raise ValueError("NaN detected in output")
-
-        agg_mod.stable_hash = failing_hash  # type: ignore[attr-defined, assignment]
-        try:
-            result, _tokens, _batch_id = executor.execute_flush(nid, transform, ctx, TriggerType.COUNT)
-        finally:
-            agg_mod.stable_hash = original_hash  # type: ignore[attr-defined]
+        result, _tokens, _batch_id = executor.execute_flush(nid, transform, make_context(), TriggerType.COUNT)
 
         assert result.status == "error"
         assert result.reason is not None

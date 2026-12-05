@@ -9,7 +9,7 @@ import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Any, cast
+from typing import Any, Literal, TypedDict, cast
 from uuid import UUID
 
 from pydantic import JsonValue
@@ -346,6 +346,13 @@ class RecoveredPipelineCommit:
     dispatch: PipelineDispatchAuditBinding
 
 
+class _PipelineContentHashExtension(TypedDict):
+    """Commit-only fields appended to the canonical dispatch result."""
+
+    pipeline_content_hash_schema: Literal["composer.pipeline-dispatch-result.v1"]
+    pipeline_content_hash: str
+
+
 def _bind_executor_content_hash(
     invocation: ComposerToolInvocation,
     *,
@@ -361,8 +368,11 @@ def _bind_executor_content_hash(
         raise AuditIntegrityError("successful pipeline dispatch result must be a mapping")
     if "pipeline_content_hash" in payload or "pipeline_content_hash_schema" in payload:
         raise AuditIntegrityError("pipeline dispatch result uses a reserved content binding field")
-    payload["pipeline_content_hash_schema"] = "composer.pipeline-dispatch-result.v1"
-    payload["pipeline_content_hash"] = executor_content_hash
+    extension: _PipelineContentHashExtension = {
+        "pipeline_content_hash_schema": "composer.pipeline-dispatch-result.v1",
+        "pipeline_content_hash": executor_content_hash,
+    }
+    payload.update(extension)
     result_canonical, result_hash = canonical_json_and_hash(payload)
     return replace(
         invocation,

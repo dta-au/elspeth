@@ -16,17 +16,9 @@ note says so.
 
 **Read order for a new agent**
 
-[M 2026-11-23] The maintainer asked for this book to be added as a session
-start hook. `.claude/hooks/session-start-integration-book.sh` puts the short
-version below into every session at start, resume, clear and compaction,
-with this book's path. At start and after a clear it asks for the whole book
-to be read before any work; on resume and after compaction it asks for the
-sections the next step needs. Only the short version is injected because
-Claude Code caps a hook's output at 10,000 characters. When the checkout has
-no copy of the book, the hook copies it from a fixed trusted ref
-(`origin/main`, then the current integration branch named in the script, as
-last fetched) to `.claude/lanes/integration-book-copy/` and points there.
-Update that ref when the integration branch changes.
+At session start or after clearing context, follow the reading order below.
+On resume or after compaction, reread the sections needed for the next step.
+A maintainer-local session hook can display the short version as a reminder.
 
 1. The short version below (two minutes), then this book end to end (about
    35 minutes).

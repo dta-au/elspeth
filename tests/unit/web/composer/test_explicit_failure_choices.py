@@ -76,9 +76,8 @@ def test_ordinary_yaml_failure_choice_is_nonblank_private_safe(kind, route):
         _require_ordinary_failure_choice(entry, field=field, location=f"{kind}.item")
     with pytest.raises(RuntimeYamlImportError) as caught:
         composition_state_from_runtime_yaml(yaml.safe_dump(document))
-    assert f"{kind}.item." in str(caught.value)
-    assert "explicit non-empty" in str(caught.value)
-    assert "PRIVATE_" not in str(caught.value)
+    assert str(caught.value) == f"{kind}.item.{field} requires an explicit non-empty failure choice: 'discard' or an eligible named route"
+    assert (caught.value.__cause__ is not None) is (route in ("", "   "))
 
 
 @pytest.mark.parametrize("kind", ["transforms", "aggregations", "sinks"])
@@ -92,6 +91,19 @@ def test_ordinary_yaml_failure_choice_is_canonical_without_gate_policy_change(ki
         assert imported.outputs[0].on_write_failure == route.strip()
     else:
         assert next(node for node in imported.nodes if node.node_type != "gate").on_error == route.strip()
+
+
+@pytest.mark.parametrize(
+    ("kind", "code"),
+    [
+        ("transforms", "transform_on_error_unknown_sink"),
+        ("aggregations", "aggregation_on_error_unknown_sink"),
+        ("sinks", "failsink_unknown_output"),
+    ],
+)
+def test_unknown_yaml_named_choice_is_admitted_then_checked_against_the_graph(kind, code):
+    state = composition_state_from_runtime_yaml(_ordinary_failure_yaml(kind, " missing_sink "))
+    assert any(error.error_code == code and "'missing_sink'" in error.message for error in state.validate().errors)
 
 
 @pytest.mark.parametrize("choice", [None, "discard", "quarantine"])
@@ -144,8 +156,8 @@ def test_new_component_missing_choice_is_owned_semantic_rejection(tool, argument
     assert "explicit non-empty" in result.validation.errors[0].message
 
 
-@pytest.mark.parametrize("route", ["discard", "quarantine"])
-def test_upsert_preserves_omitted_existing_choice_and_rejects_null_empty(route):
+@pytest.mark.parametrize(("route", "expected"), [("discard", "discard"), (" quarantine ", "quarantine"), (None, None)])
+def test_upsert_preserves_omitted_existing_choice_and_rejects_null_empty(route, expected):
     node = NodeSpec(
         id="step",
         node_type="transform",
@@ -171,8 +183,12 @@ def test_upsert_preserves_omitted_existing_choice_and_rejects_null_empty(route):
         "options": {"schema": {"mode": "observed"}},
     }
     result = execute_tool("upsert_node", arguments, state, _mock_catalog())
-    assert result.success
-    assert result.updated_state.nodes[0].on_error == route
+    if expected is None:
+        assert not result.success and result.updated_state is state
+        assert result.validation.errors[0].error_code == "failure_route_required"
+    else:
+        assert result.success
+        assert result.updated_state.nodes[0].on_error == expected
     for invalid in (None, "   "):
         rejected = execute_tool("upsert_node", {**arguments, "on_error": invalid}, state, _mock_catalog())
         assert not rejected.success
@@ -212,8 +228,18 @@ def test_public_yaml_rejects_invalid_source_choice_without_echo(plugin, route, i
         "options": {"on_validation_failure": route if invalid_spelling == "options" else "quarantine"},
         "on_validation_failure": route if invalid_spelling == "entry" else "quarantine",
     }
-    with pytest.raises(RuntimeYamlImportError, match="on_validation_failure"):
+    with pytest.raises(RuntimeYamlImportError, match="on_validation_failure") as caught:
         _source_from_runtime_entry("source", entry)
+    if route in ("", "   "):
+        assert caught.value.__cause__ is not None
+        assert str(caught.value) == (
+            "sources.item: on_validation_failure requires an explicit non-empty failure choice for a new component. "
+            "Supply 'discard' or an eligible named route; null and empty values are not choices. "
+            "Omit the field only to preserve an existing component's choice."
+        )
+    else:
+        assert caught.value.__cause__ is None
+        assert str(caught.value) == "sources.item.on_validation_failure requires an explicit non-empty string"
 
 
 @pytest.mark.parametrize("plugin", ["csv", "null"])
@@ -280,6 +306,14 @@ def test_splice_requires_new_choice_but_preserves_omitted_idempotent_replay(rout
     refused = execute_tool("splice_transform", omitted, stale, _mock_catalog(), validate_arguments=True)
     assert not refused.success
     assert refused.updated_state is stale
+    assert refused.validation.errors[0].error_code == "failure_route_required"
+    padded = replace(
+        inserted.updated_state,
+        nodes=tuple(replace(node, on_error=f" {route} ") if node.id == "inserted" else node for node in inserted.updated_state.nodes),
+    )
+    refused = execute_tool("splice_transform", omitted, padded, _mock_catalog(), validate_arguments=True)
+    assert not refused.success and refused.updated_state is padded
+    assert refused.validation.errors[0].error_code == "splice_replay_conflict"
     changed = replace(
         inserted.updated_state,
         nodes=tuple(replace(node, on_success="other") if node.id == "before" else node for node in inserted.updated_state.nodes),

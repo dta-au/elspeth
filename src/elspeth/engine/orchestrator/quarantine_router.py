@@ -166,6 +166,7 @@ class QuarantineRouter:
             source_row_index=source_row_index,
             ingest_sequence=ingest_sequence,
             row=sanitized_row,
+            header_contract=source_item.quarantine_header_contract,
             validation_error_id=validation_error_id,
             quarantine_sink=quarantine_sink,
             quarantine_error=quarantine_error_msg,

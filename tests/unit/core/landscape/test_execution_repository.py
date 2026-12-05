@@ -3111,6 +3111,12 @@ class TestDelegationSignatureAlignment:
             id="complete_aggregation_failure",
         ),
         pytest.param(
+            "complete_coalesce_failure",
+            lambda execution: execution.complete_coalesce_failure,
+            ExecutionRepository.complete_coalesce_failure,
+            id="complete_coalesce_failure",
+        ),
+        pytest.param(
             "complete_collector_failure",
             lambda execution: execution.complete_collector_failure,
             ExecutionRepository.complete_collector_failure,

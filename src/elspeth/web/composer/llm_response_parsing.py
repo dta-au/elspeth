@@ -36,7 +36,10 @@ import re
 import time
 from collections.abc import Mapping
 from datetime import datetime, timedelta
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, TypedDict, cast
+
+from pydantic import JsonValue
 
 from elspeth.contracts.composer_llm_audit import (
     PROVIDER_SERVED_UNRECOGNISED,
@@ -66,7 +69,8 @@ from elspeth.core.llm_pricing import (
 from elspeth.core.llm_pricing import (
     provider_cost_from_response as _provider_cost_from_response,
 )
-from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMProviderMetadata
+from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMProviderMetadata, _AdmittedThinkingArtifact
+from elspeth.web.composer._response_json import FrozenResponseJSON, parse_response_json
 from elspeth.web.composer.bounded_json import (
     PROVIDER_ARTIFACT_UNAVAILABLE,
     JsonBoundaryError,
@@ -177,10 +181,13 @@ _LLM_ERROR_HIGH_RISK_FIELD_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 
+type _NativeThinkingArtifact = list[dict[str, str]] | str | None
+
+
 class _ReasoningMetadata(TypedDict):
     reasoning_content: str | None
-    reasoning_details: Any | None
-    thinking_blocks: Any | None
+    reasoning_details: JsonValue
+    thinking_blocks: _NativeThinkingArtifact
 
 
 def token_usage_from_response(response: Any | None) -> TokenUsage:
@@ -479,10 +486,10 @@ def _normalize_provider_artifact(
     budget: JsonTraversalBudget,
     depth: int,
     active_container_ids: set[int],
-) -> Any:
+) -> JsonValue:
     label = "provider artifact"
     budget.check_depth(depth, label=label)
-    if value is None or type(value) in {bool, int}:
+    if value is None or type(value) is bool or type(value) is int:
         return value
     if type(value) is float:
         if not math.isfinite(value):
@@ -498,7 +505,7 @@ def _normalize_provider_artifact(
         budget.consume_items(len(value), label=label)
         active_container_ids.add(container_id)
         try:
-            normalized: dict[str, Any] = {}
+            normalized: dict[str, JsonValue] = {}
             for key, item in value.items():
                 if type(key) is not str:
                     raise JsonBoundaryError("provider artifact contains a non-string key")
@@ -549,7 +556,7 @@ def _normalize_provider_artifact(
         active_container_ids.remove(container_id)
 
 
-def _json_safe_provider_artifact(value: Any) -> Any:
+def _json_safe_provider_artifact(value: Any) -> JsonValue:
     try:
         return _normalize_provider_artifact(
             value,
@@ -565,7 +572,7 @@ def _json_safe_provider_artifact(value: Any) -> Any:
         return PROVIDER_ARTIFACT_UNAVAILABLE
 
 
-def _native_thinking_artifact(value: object) -> object:
+def _native_thinking_artifact(value: object) -> _NativeThinkingArtifact:
     """Keep complete native replay separate from bounded diagnostic artifacts."""
     if value is None:
         return None
@@ -573,6 +580,14 @@ def _native_thinking_artifact(value: object) -> object:
         return parse_native_thinking_blocks(value)
     except ComposerAdmissionRefused:
         return PROVIDER_ARTIFACT_UNAVAILABLE
+
+
+def _freeze_native_thinking_artifact(value: _NativeThinkingArtifact) -> _AdmittedThinkingArtifact:
+    match value:
+        case list():
+            return tuple(MappingProxyType(block.copy()) for block in value)
+        case _:
+            return value
 
 
 def _reasoning_metadata_from_response(response: Any | None) -> _ReasoningMetadata:
@@ -678,8 +693,8 @@ def admit_llm_provider_metadata(
         provider_cost_source=provider_cost_source,
         provider_request_id=provider_request_id,
         reasoning_content=reasoning_metadata["reasoning_content"],
-        reasoning_details=reasoning_metadata["reasoning_details"],
-        thinking_blocks=reasoning_metadata["thinking_blocks"],
+        reasoning_details=parse_response_json(reasoning_metadata["reasoning_details"]),
+        thinking_blocks=_freeze_native_thinking_artifact(reasoning_metadata["thinking_blocks"]),
         provider_served=_admit_provider_served(_captured_field(response_fields, "provider")),
     )
 
@@ -830,12 +845,17 @@ def build_llm_call_record(
 ) -> ComposerLLMCall:
     from elspeth.web.composer.private_diagnostic_facts import capture_failure_facts
 
+    reasoning_details: JsonValue | FrozenResponseJSON
+    thinking_blocks: _NativeThinkingArtifact | _AdmittedThinkingArtifact
     if response_metadata is None:
         usage = token_usage_from_response(response)
         provider_cost, provider_cost_source = _provider_cost_from_response(
             response, pricing_model=pricing_model if pricing_model is not None else model_requested
         )
         reasoning_metadata = _reasoning_metadata_from_response(response)
+        reasoning_content = reasoning_metadata["reasoning_content"]
+        reasoning_details = reasoning_metadata["reasoning_details"]
+        thinking_blocks = reasoning_metadata["thinking_blocks"]
         model_returned = safe_response_model(response)
         finish_reason = _finish_reason_from_response(response)
         provider_request_id = _safe_provider_request_id(response)
@@ -844,11 +864,9 @@ def build_llm_call_record(
         usage = response_metadata.usage
         provider_cost = response_metadata.provider_cost
         provider_cost_source = response_metadata.provider_cost_source
-        reasoning_metadata = {
-            "reasoning_content": response_metadata.reasoning_content,
-            "reasoning_details": response_metadata.reasoning_details,
-            "thinking_blocks": response_metadata.thinking_blocks,
-        }
+        reasoning_content = response_metadata.reasoning_content
+        reasoning_details = response_metadata.reasoning_details
+        thinking_blocks = response_metadata.thinking_blocks
         model_returned = response_metadata.model_returned
         finish_reason = response_metadata.finish_reason
         provider_request_id = response_metadata.provider_request_id
@@ -856,9 +874,9 @@ def build_llm_call_record(
     scrub = require_no_credential_material_in_llm_metadata(
         content=None,
         tool_calls=(),
-        reasoning_content=reasoning_metadata["reasoning_content"],
-        reasoning_details=reasoning_metadata["reasoning_details"],
-        thinking_blocks=reasoning_metadata["thinking_blocks"],
+        reasoning_content=reasoning_content,
+        reasoning_details=reasoning_details,
+        thinking_blocks=thinking_blocks,
         model_returned=model_returned,
         provider_request_id=provider_request_id,
         finish_reason=finish_reason,

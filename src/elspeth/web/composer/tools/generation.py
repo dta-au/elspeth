@@ -20,6 +20,8 @@ from sqlalchemy import Engine
 
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.plugin_assistance import PluginAssistanceExample
+from elspeth.contracts.plugin_protocols import SinkProtocol, SourceProtocol, TransformProtocol
 from elspeth.contracts.schema import FieldDefinition, get_aggregation_contract_options, get_raw_schema_config
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
@@ -2226,6 +2228,27 @@ def explain_withheld_validation_code(code: str) -> tuple[str, str] | None:
     return _WITHHELD_VALIDATION_GUIDANCE
 
 
+class _ExplanationWithoutCodePayload(TypedDict):
+    error_text: str
+    explanation: str
+    suggested_fix: str
+
+
+class _ExplanationWithCodePayload(TypedDict):
+    error_text: str
+    error_code: str
+    explanation: str
+    suggested_fix: str
+
+
+def _explanation_without_code_payload(error_text: str, explanation: str, suggested_fix: str) -> _ExplanationWithoutCodePayload:
+    return {"error_text": error_text, "explanation": explanation, "suggested_fix": suggested_fix}
+
+
+def _explanation_with_code_payload(error_text: str, error_code: str, explanation: str, suggested_fix: str) -> _ExplanationWithCodePayload:
+    return {"error_text": error_text, "error_code": error_code, "explanation": explanation, "suggested_fix": suggested_fix}
+
+
 def _execute_explain_validation_error(
     args: dict[str, Any],
     state: CompositionState,
@@ -2243,11 +2266,11 @@ def _execute_explain_validation_error(
             updated_state=state,
             validation=validation,
             affected_nodes=(),
-            data={
-                "error_text": error_text,
-                "explanation": "A union merge encountered more than one value for the same field and its runtime collision policy failed that merge group.",
-                "suggested_fix": "Inspect the contributing branches in run diagnostics and give independent results distinct field names. The collision policy is external runtime configuration; Composer cannot author it.",
-            },
+            data=_explanation_without_code_payload(
+                error_text,
+                "A union merge encountered more than one value for the same field and its runtime collision policy failed that merge group.",
+                "Inspect the contributing branches in run diagnostics and give independent results distinct field names. The collision policy is external runtime configuration; Composer cannot author it.",
+            ),
         )
     exact = explain_validation_code(error_text)
     if exact is not None:
@@ -2257,7 +2280,7 @@ def _execute_explain_validation_error(
             updated_state=state,
             validation=validation,
             affected_nodes=(),
-            data={"error_text": error_text, "error_code": error_text, "explanation": explanation, "suggested_fix": fix},
+            data=_explanation_with_code_payload(error_text, error_text, explanation, fix),
         )
     for record in _VALIDATION_ERROR_PATTERNS:
         pattern, explanation, fix = record
@@ -2270,17 +2293,17 @@ def _execute_explain_validation_error(
                 (code for code in codes if code.lower() in error_text.lower()),
                 codes[0] if len(codes) == 1 else None,
             )
+            suggested_fix = _augment_with_expected_hint(fix, error_text)
             return ToolResult(
                 success=True,
                 updated_state=state,
                 validation=validation,
                 affected_nodes=(),
-                data={
-                    "error_text": error_text,
-                    **({"error_code": matched_code} if matched_code is not None else {}),
-                    "explanation": explanation,
-                    "suggested_fix": _augment_with_expected_hint(fix, error_text),
-                },
+                data=(
+                    _explanation_with_code_payload(error_text, matched_code, explanation, suggested_fix)
+                    if matched_code is not None
+                    else _explanation_without_code_payload(error_text, explanation, suggested_fix)
+                ),
             )
     # Fuzzy route: live planners pass junk like "ValidationError" or
     # "node:X ValidationError validation_error" instead of the message or the
@@ -2299,12 +2322,7 @@ def _execute_explain_validation_error(
                 updated_state=state,
                 validation=validation,
                 affected_nodes=(),
-                data={
-                    "error_text": error_text,
-                    "error_code": code,
-                    "explanation": explanation,
-                    "suggested_fix": _augment_with_expected_hint(fix, error_text),
-                },
+                data=_explanation_with_code_payload(error_text, code, explanation, _augment_with_expected_hint(fix, error_text)),
             )
     # No match at all — teach usage instead of an unhelpful generic. The codes
     # are a public static catalogue, so listing them leaks nothing — but ONLY
@@ -2317,15 +2335,15 @@ def _execute_explain_validation_error(
         updated_state=state,
         validation=validation,
         affected_nodes=(),
-        data={
-            "error_text": error_text,
-            "explanation": "The text does not match any known validation message or closed error_code.",
-            "suggested_fix": _augment_with_expected_hint(
+        data=_explanation_without_code_payload(
+            error_text,
+            "The text does not match any known validation message or closed error_code.",
+            _augment_with_expected_hint(
                 "Call explain_validation_error with the exact error_code string from the rejection "
                 "feedback's validation.errors[].error_code. Closed codes: " + ", ".join(_CLOSED_VALIDATION_ERROR_CODES) + ".",
                 error_text,
             ),
-        },
+        ),
     )
 
 
@@ -2353,9 +2371,24 @@ _EXPLAIN_VALIDATION_ERROR_DECLARATION = ToolDeclaration(
 )
 
 
-def _serialize_plugin_assistance_example(
-    example: Any,
-) -> dict[str, Any]:
+class _PluginAssistanceExamplePayload(TypedDict):
+    title: str
+    # Open plugin config; the selected response contract admits the JSON leaves.
+    before: dict[str, object] | None
+    after: dict[str, object] | None
+
+
+class _PluginAssistancePayload(TypedDict):
+    plugin_type: PluginKind
+    plugin_name: str
+    issue_code: str | None
+    summary: str | None
+    suggested_fixes: list[str]
+    examples: list[_PluginAssistanceExamplePayload]
+    composer_hints: list[str]
+
+
+def _serialize_plugin_assistance_example(example: PluginAssistanceExample) -> _PluginAssistanceExamplePayload:
     """Serialize a PluginAssistanceExample for LLM consumption.
 
     Mirrors the serialize-at-the-boundary pattern used by
@@ -2402,6 +2435,14 @@ def _execute_get_plugin_assistance(
     manager inconsistencies propagate through their fault owners.
     """
     validated = _validate_mutation_arguments(GetPluginAssistanceArgumentsModel, args, "get_plugin_assistance arguments")
+    return _get_plugin_assistance_admitted(validated, state, context)
+
+
+def _get_plugin_assistance_admitted(
+    validated: GetPluginAssistanceArgumentsModel,
+    state: CompositionState,
+    context: ToolContext,
+) -> ToolResult:
     plugin_type = validated.plugin_type
     plugin_name = validated.plugin_name
     issue_code = validated.issue_code
@@ -2412,8 +2453,9 @@ def _execute_get_plugin_assistance(
     context.catalog.get_schema(plugin_type, plugin_name)
 
     manager = get_shared_plugin_manager()
+    plugin_cls: type[SourceProtocol] | type[TransformProtocol] | type[SinkProtocol]
     if plugin_type == "source":
-        plugin_cls: Any = manager.get_source_by_name(plugin_name)
+        plugin_cls = manager.get_source_by_name(plugin_name)
     elif plugin_type == "transform":
         plugin_cls = manager.get_transform_by_name(plugin_name)
     else:
@@ -2424,7 +2466,7 @@ def _execute_get_plugin_assistance(
         assistance = context.catalog.project_agent_assistance(plugin_type, plugin_name, assistance)
 
     if assistance is None:
-        payload: dict[str, Any] = {
+        payload: _PluginAssistancePayload = {
             "plugin_type": plugin_type,
             "plugin_name": plugin_name,
             "issue_code": issue_code,
@@ -2504,6 +2546,15 @@ class AuditInfoResponse:
     audit_export_summary: str
 
 
+class _AuditInfoPayload(TypedDict):
+    """Fixed dictionary emitted before selected response admission."""
+
+    enabled: Literal[True]
+    composer_modifiable: Literal[False]
+    summary: str
+    audit_export_summary: str
+
+
 def _admit_audit_info(value: object) -> AuditInfoResponse:
     if type(value) is AuditInfoResponse:
         enabled = value.enabled
@@ -2555,7 +2606,7 @@ def _execute_get_audit_info(
     does not need the URL itself.
     """
     del context  # unused; signature uniformity with the other handlers.
-    payload = {
+    payload: _AuditInfoPayload = {
         "enabled": True,
         "composer_modifiable": False,
         "summary": (
@@ -2605,6 +2656,18 @@ _GET_AUDIT_INFO_DECLARATION = ToolDeclaration(
 )
 
 
+class _ModelListPayload(TypedDict):
+    models: list[str]
+    count: int
+    truncated: bool
+
+
+class _ModelProvidersPayload(TypedDict):
+    providers: dict[str, int]
+    total_models: int
+    hint: str
+
+
 def _execute_list_models(
     args: dict[str, Any],
     state: CompositionState,
@@ -2643,6 +2706,7 @@ def _execute_list_models(
     provider = validated.provider
     limit = validated.limit
 
+    data: _ModelListPayload | _ModelProvidersPayload
     if provider is not None and type(provider) is str:
         normalised = provider.rstrip("/")
         if normalised == OPENROUTER_LITELLM_PREFIX.rstrip("/"):
@@ -2660,7 +2724,7 @@ def _execute_list_models(
         else:
             filtered = [m for m in all_models if m.startswith(provider)]
         truncated = len(filtered) > limit
-        data: dict[str, Any] = {
+        data = {
             "models": filtered[:limit],
             "count": len(filtered),
             "truncated": truncated,

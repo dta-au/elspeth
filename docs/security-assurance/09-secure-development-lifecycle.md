@@ -30,7 +30,7 @@ Existing material:
 - [ADR-023 Custom Python CI analyser](../architecture/adr/023-custom-python-ci-analyzer.md),
   [ADR-043 Shared development tooling](../architecture/adr/043-project-tooling.md),
   [ADR-046 Audit grade is a product characteristic](../architecture/adr/046-audit-grade-is-a-product-characteristic.md)
-- [Judge signature handoff](../judge-signature-handoff.md)
+- [Judge-signature workflow](../../.agents/skills/judge-signature-workflow/SKILL.md)
 - Workflows in [.github/workflows/](../../.github/workflows/) [EV-004]
 - Hooks in [.pre-commit-config.yaml](../../.pre-commit-config.yaml) [EV-005]
 
@@ -305,7 +305,7 @@ exceptions live in an allowlist under `config/cicd/enforce_tier_model/`
 
 - Each judged exception carries a verdict from an LLM judge and an HMAC
   signature. The signing key is held by the operator only, never by CI or an
-  AI agent ([custody rule \[O1\]](../judge-signature-handoff.md#the-custody-rule-o1),
+  AI agent ([custody rule \[O1\]](../../.agents/skills/judge-signature-workflow/SKILL.md#the-one-rule-everything-follows-from-o1),
   [07 § 5.1](07-secrets-and-key-management.md#51-judge-metadata-hmac-key)).
 - Agents stage an unsigned review bundle through the key-free `elspeth-judge`
   tool server. The operator's keyed `sign-bundle` step re-derives every

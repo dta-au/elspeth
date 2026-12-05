@@ -3332,11 +3332,18 @@ async def test_json_encoded_pipeline_string_is_rejected_with_a_located_type_viol
         _response(("emit_pipeline_proposal", {"pipeline": json.dumps(_pipeline(tmp_path))})),
         _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
     )
+    recorder = BufferingRecorder()
 
-    proposal = await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion)
+    proposal = await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
 
     assert proposal.proposal.repair_count == 1
-    feedback = json.loads(completion.requests[1]["messages"][-1]["content"])
+    feedback_content = completion.requests[1]["messages"][-1]["content"]
+    rejected, accepted = recorder.private_candidates
+    assert type(rejected.status) is str and rejected.status == "rejected"
+    assert rejected.result_canonical == feedback_content
+    assert type(accepted.status) is str and accepted.status == "accepted"
+    assert accepted.result_canonical is None
+    feedback = json.loads(feedback_content)
     assert feedback["validation"]["errors"] == [
         {
             "component": "pipeline",
@@ -4049,6 +4056,8 @@ async def test_progressive_coalesce_repairs_do_not_stop_on_repeated_withheld_cla
     assert all(item["outputs"][0]["options"]["path"] == "outputs/result.jsonl" for item in candidates)
     private_rejections = recorder.private_candidates[:2]
     assert [item.status for item in private_rejections] == ["rejected", "rejected"]
+    assert all(type(item.status) is str for item in private_rejections)
+    assert [item.result_canonical for item in private_rejections] == [canonical_json(result.to_dict()) for result in results[:2]]
     assert [
         next(
             entry["coalesce_union_type"]["field"]
@@ -4455,8 +4464,10 @@ async def test_invalid_candidate_gets_allowlisted_feedback_then_repairs(
 async def test_safe_candidate_argument_error_gets_closed_feedback_then_repairs_without_custody(
     tmp_path: Path,
     tool_context: ToolContext,
+    request: pytest.FixtureRequest,
 ) -> None:
     engine, origin = await _session_context()
+    request.addfinalizer(engine.dispose)
     raw_canary = "RAW_INVALID_FILENAME_CONTENT_CANARY"
     invalid = _inline_pipeline(tmp_path)
     invalid["source"]["inline_blob"]["filename"] = ""
@@ -4465,11 +4476,13 @@ async def test_safe_candidate_argument_error_gets_closed_feedback_then_repairs_w
         _response(("emit_pipeline_proposal", {"pipeline": invalid})),
         _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path, session_id=origin.session_id)})),
     )
+    recorder = BufferingRecorder()
 
     proposal = await _plan(
         tmp_path=tmp_path,
         tool_context=tool_context,
         completion=completion,
+        recorder=recorder,
         repair_budget=1,
         originating_message=origin,
         custody_config=PlannerCustodyConfig(
@@ -4482,7 +4495,13 @@ async def test_safe_candidate_argument_error_gets_closed_feedback_then_repairs_w
     )
 
     assert proposal.proposal.repair_count == 1
-    feedback = json.loads(completion.requests[1]["messages"][-1]["content"])
+    feedback_content = completion.requests[1]["messages"][-1]["content"]
+    rejected, accepted = recorder.private_candidates
+    assert type(rejected.status) is str and rejected.status == "arg_error"
+    assert rejected.result_canonical == feedback_content
+    assert type(accepted.status) is str and accepted.status == "accepted"
+    assert accepted.result_canonical is None
+    feedback = json.loads(feedback_content)
     assert set(feedback) == {"success", "validation"}
     assert set(feedback["validation"]) == {"is_valid", "errors"}
     assert feedback["validation"]["is_valid"] is False
@@ -10393,12 +10412,15 @@ async def test_malformed_tool_call_arguments_stay_fatal(
     with pytest.raises(PipelinePlannerError) as excinfo:
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
 
-    assert excinfo.value.code == "MALFORMED_RESPONSE"
+    assert type(excinfo.value.code) is str and excinfo.value.code == "MALFORMED_RESPONSE"
     assert len(completion.requests) == 1
+    (call,) = recorder.llm_calls
+    assert type(call.error_message) is str and call.error_message == "MALFORMED_RESPONSE"
     (attempt,) = recorder.planner_attempts
     assert attempt.phase is ComposerPlannerAttemptPhase.RESPONSE
     assert attempt.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
     assert attempt.led_to is ComposerPlannerAttemptLedTo.TERMINAL
+    assert attempt.planner_code is ComposerPlannerCode.MALFORMED_RESPONSE
     assert excinfo.value.planner_attempts == (attempt,)  # type: ignore[attr-defined]
 
 
@@ -10427,7 +10449,7 @@ async def test_cancellation_after_response_closes_the_active_semantic_attempt(
     assert attempt.led_to is ComposerPlannerAttemptLedTo.TERMINAL
     assert caught.value.planner_attempts == (attempt,)  # type: ignore[attr-defined]
     (candidate,) = recorder.private_candidates
-    assert candidate.status == "candidate_evaluation_started"
+    assert type(candidate.status) is str and candidate.status == "candidate_evaluation_started"
     assert candidate.result_canonical is None
     assert "pipeline" in json.loads(candidate.arguments_canonical)
 

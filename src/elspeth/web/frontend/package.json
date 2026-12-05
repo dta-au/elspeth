@@ -43,6 +43,7 @@
     "react-dom": "^18.3.1",
     "react-markdown": "^10.1.0",
     "remark-gfm": "^4.0.1",
+    "uuid": "^14.0.1",
     "yaml": "^2.9.0",
     "zustand": "^5.0.3"
   },
@@ -74,7 +75,7 @@
     "vitest": "^4.1.2"
   },
   "overrides": {
-    "minimatch": "11.0.8",
+    "minimatch": "11.0.10",
     "braces": "npm:@dieub/braces-depth-guard@3.0.3-pn.2",
     "mermaid": {
       "katex": "0.18.2"

@@ -181,7 +181,14 @@ async def test_fork_validation_marker_tracks_content(engine, tmp_path: Path, sha
             }
         }
     if shape == "sink":
-        outputs = [{"name": "out", "plugin": "csv", "options": {"path": str(tmp_path / "outputs" / str(parent.id) / "out.csv")}}]
+        outputs = [
+            {
+                "name": "out",
+                "plugin": "csv",
+                "options": {"path": str(tmp_path / "outputs" / str(parent.id) / "out.csv")},
+                "on_write_failure": "discard",
+            }
+        ]
     composer_meta = {"validation_lane": "strict"}
     if shape == "disclosure_only":
         composer_meta["implicit_decisions"] = _stale_report([_entry("source.path", "stale")])
@@ -192,7 +199,7 @@ async def test_fork_validation_marker_tracks_content(engine, tmp_path: Path, sha
             nodes=[],
             edges=[],
             outputs=outputs,
-            metadata_={"name": "P", "description": None},
+            metadata_={"name": "P", "description": ""},
             is_valid=True,
             composer_meta=composer_meta,
         ),
@@ -277,7 +284,7 @@ async def test_incident_shaped_fork_settles_and_child_names_only_its_own_blob(en
                     "on_validation_failure": "quarantine",
                 }
             },
-            metadata_={"name": "P", "description": None},
+            metadata_={"name": "P", "description": ""},
             composer_meta={
                 "validation_lane": "strict",
                 "implicit_decisions": _stale_report(
@@ -358,7 +365,7 @@ async def test_settlement_rejects_rewritten_state_keyed_by_parent_blob(engine, t
                     "on_validation_failure": "quarantine",
                 }
             },
-            metadata_={"name": "P", "description": None},
+            metadata_={"name": "P", "description": ""},
             is_valid=True,
             composer_meta={"validation_lane": "strict"},
         ),
@@ -538,7 +545,7 @@ async def test_unrewritable_parent_custody_refuses_the_fork_before_any_child_row
     description = {
         "metadata": pending_blob.storage_path,
         "metadata_embedded": f"built from {pending_blob.storage_path} on Tuesday",
-    }.get(carrier)
+    }.get(carrier, "")
     expected_name = {
         "unknown_meta_value": "'some_future_subsystem'",
         "top_level_meta_key": f"'{pending_blob.id}'",
@@ -631,7 +638,7 @@ async def test_settlement_rejects_a_rewritten_state_whose_validation_errors_reta
                     "on_validation_failure": "quarantine",
                 }
             },
-            metadata_={"name": "P", "description": None},
+            metadata_={"name": "P", "description": ""},
         ),
         provenance="session_seed",
     )
@@ -682,7 +689,7 @@ async def test_settlement_rejects_a_staged_state_whose_validation_errors_retain_
         conn.execute(update(blobs_table).where(blobs_table.c.id == str(pending_blob.id)).values(status="pending"))
     state = await service.save_composition_state(
         parent.id,
-        CompositionStateData(sources={}, metadata_={"name": "P", "description": None}),
+        CompositionStateData(sources={}, metadata_={"name": "P", "description": ""}),
         provenance="session_seed",
     )
     message = await service.add_message(
@@ -717,6 +724,42 @@ async def test_settlement_rejects_a_staged_state_whose_validation_errors_retain_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rewrite", [False, True], ids=["staged", "rewritten"])
+async def test_settlement_does_not_activate_an_unreadable_graph(engine, rewrite: bool) -> None:
+    service = _service_for(engine)
+    parent = await service.create_session("alice", "Parent", "local")
+    state = await service.save_composition_state(
+        parent.id,
+        CompositionStateData(sources={}, metadata_={"name": "Draft", "description": ""}),
+        provenance="session_seed",
+    )
+    message = await service.add_message(
+        parent.id, "user", "fork here", composition_state_id=state.id, writer_principal="route_user_message"
+    )
+    authority = await _claim_fork(service, parent.id, operation_id=str(uuid4()))
+    staged = await service.fork_session(authority, fork_message_id=message.id, new_message_content="edited")
+    assert staged.state is not None and staged.blob_plan == ()
+    malformed_edges = {"_version": 1, "data": {}}
+    rewritten = None
+    if rewrite:
+        rewritten = CompositionStateData(sources={}, edges={}, metadata_=staged.state.metadata_)
+    else:
+        with engine.begin() as conn:
+            conn.execute(
+                update(composition_states_table).where(composition_states_table.c.id == str(staged.state.id)).values(edges=malformed_edges)
+            )
+
+    with pytest.raises(AuditIntegrityError, match="Saved composition state cannot be copied"):
+        await service.settle_fork_operation_receipt(_settlement_command(staged, rewritten))
+
+    assert (await service.get_session(staged.session.id)).archived_at is not None
+    with engine.connect() as conn:
+        assert conn.execute(
+            select(composition_states_table.c.edges).where(composition_states_table.c.id == str(staged.state.id))
+        ).scalar_one() == (None if rewrite else malformed_edges)
+
+
+@pytest.mark.asyncio
 async def test_forked_child_messages_never_serve_the_parent_blob_plan_row(tmp_path: Path) -> None:
     """Round-two systems finding D. The settlement verifier reads the frozen fork
     plan from a ``role="audit"`` row in the CHILD's transcript, and that row
@@ -740,7 +783,7 @@ async def test_forked_child_messages_never_serve_the_parent_blob_plan_row(tmp_pa
                     "on_validation_failure": "quarantine",
                 }
             },
-            metadata_={"name": "Parent pipeline", "description": None},
+            metadata_={"name": "Parent pipeline", "description": ""},
         ),
         provenance="session_seed",
     )

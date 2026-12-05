@@ -31,7 +31,6 @@ Cross-cutting invariants asserted for every test:
 
 from __future__ import annotations
 
-import types
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -66,6 +65,7 @@ from tests.e2e.recovery.test_follower_join_and_drain import (
     _seed_ready_row,
 )
 from tests.fixtures.landscape import expire_lease, leader_token_for, member_token_for
+from tests.helpers.run_coordination import make_worker_settings
 
 _GUARD_LIVE_SEAT_WINDOW_SECONDS = 10**9
 
@@ -166,7 +166,7 @@ class TestFollowerIsolation:
                 _orchestrator(crashed)
                 .join_run(
                     run_id=crashed.run_id,
-                    settings=types.SimpleNamespace(),
+                    settings=make_worker_settings(),
                     window_seconds=_GUARD_LIVE_SEAT_WINDOW_SECONDS,
                     **_join_inputs(),
                 )
@@ -273,7 +273,7 @@ class TestFollowerIsolation:
                 _orchestrator(crashed)
                 .join_run(
                     run_id=crashed.run_id,
-                    settings=types.SimpleNamespace(),
+                    settings=make_worker_settings(),
                     window_seconds=_GUARD_LIVE_SEAT_WINDOW_SECONDS,
                     **_join_inputs(),
                 )
@@ -348,7 +348,7 @@ class TestFollowerIsolation:
                 _orchestrator(crashed)
                 .join_run(
                     run_id=crashed.run_id,
-                    settings=types.SimpleNamespace(),
+                    settings=make_worker_settings(),
                     window_seconds=_GUARD_LIVE_SEAT_WINDOW_SECONDS,
                     **_join_inputs(),
                 )

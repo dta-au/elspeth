@@ -1087,21 +1087,18 @@ def test_llm_source_and_transform_findings_have_stable_mixed_order(
     ]
 
 
-def test_malformed_source_name_has_stable_typed_finding_without_sort_failure(
+def test_digit_only_text_source_key_keeps_its_policy_component_id(
     llm_source_policy_manager: PluginManager,
 ) -> None:
-    state = _llm_source_state(source_name="valid")
-    malformed = state.sources["valid"]
-    sources: dict[object, SourceSpec] = {
-        "rows": SourceSpec("csv", "unused", {}, "discard"),
-        7: malformed,
-    }
-    state = replace(state, sources=sources)  # type: ignore[arg-type]
+    state = _llm_source_state(
+        source_name="7",
+        other_sources={"rows": SourceSpec("csv", "unused", {}, "discard")},
+    )
 
     findings = control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
 
     assert [(finding.component_id, finding.component_type) for finding in findings] == [
-        ("source:<invalid>", "source"),
+        ("source:7", "source"),
     ]
 
 

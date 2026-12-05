@@ -412,6 +412,10 @@ LAYER_HIERARCHY: dict[str, int] = {
     "engine": 2,  # L2 — can import core, contracts
 }
 # Everything else (plugins, mcp, tui, telemetry, testing, cli*) is implicitly L3.
+# These exact public entry points compose the engine and application plugins.
+# Their implementation children (for example, orchestrator.run_lifecycle) are L2.
+ENGINE_COMPOSITION_PACKAGES = frozenset({"elspeth.engine", "elspeth.engine.orchestrator"})
+ENGINE_COMPOSITION_MODULES = ENGINE_COMPOSITION_PACKAGES | {"elspeth.engine.orchestrator.core", "elspeth.engine.orchestrator.run_modes"}
 
 LAYER_NAMES: dict[int, str] = {
     0: "L0/contracts",
@@ -427,10 +431,16 @@ def _get_file_layer(relative_path: str) -> int:
     Supports both ``--root=src/elspeth`` (paths like ``contracts/...``) and
     ``--root=src`` (paths like ``elspeth/contracts/...``).
     """
-    parts = relative_path.split("/")
-    idx = 1 if parts[0] == "elspeth" else 0
-    top = parts[idx] if idx < len(parts) else ""
-    return LAYER_HIERARCHY.get(top, 3)
+    module = _qualified_file_module(relative_path)
+    layer = _get_import_target_layer(module)
+    return layer if layer is not None else 3
+
+
+def _qualified_file_module(relative_path: str) -> str:
+    parts = Path(relative_path.removeprefix("elspeth/")).with_suffix("").parts
+    if parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(("elspeth", *parts))
 
 
 def _get_import_target_layer(module_name: str) -> int | None:
@@ -440,6 +450,8 @@ def _get_import_target_layer(module_name: str) -> int | None:
     """
     if not module_name.startswith("elspeth."):
         return None
+    if module_name in ENGINE_COMPOSITION_MODULES:
+        return 3
     parts = module_name.split(".")
     if len(parts) < 2:
         return None
@@ -2290,7 +2302,11 @@ def scan_layer_imports_file(
     relative_path = str(file_path.relative_to(root))
     source_lines = source.splitlines()
     file_fingerprint = hashlib.sha256(source_bytes).hexdigest()
-    file_layer = _get_file_layer(relative_path)
+    source_module = _qualified_file_module(relative_path)
+    is_composition = source_module in ENGINE_COMPOSITION_MODULES
+    # Public composition exports are L3 import targets, but their outgoing
+    # dependencies still follow engine rules apart from the edges below.
+    file_layer = LAYER_HIERARCHY["engine"] if is_composition else _get_file_layer(relative_path)
 
     # L3 files (plugins, mcp, tui, etc.) can import anything — skip
     if file_layer >= 3:
@@ -2318,28 +2334,35 @@ def scan_layer_imports_file(
         # Collect (module_name, line, col) targets from import nodes
         targets: list[tuple[str, int, int]] = []
         if isinstance(node, ast.ImportFrom):
-            # Resolve relative imports (level>0) and absolute ones to the target
-            # module. The layer is keyed on the resolved module's top-level
-            # package, so only the bare-``elspeth`` package-root form needs
-            # per-alias resolution.
             resolved = _resolve_relative_module(relative_path, node.level, node.module)
             if resolved is None:
                 pass
-            elif resolved == "elspeth":
+            elif resolved == "elspeth" or resolved in ENGINE_COMPOSITION_PACKAGES:
                 for alias in node.names:
-                    candidate = f"elspeth.{alias.name}"
+                    candidate = f"{resolved}.{alias.name}"
                     if _module_name_to_path(candidate, elspeth_pkg_root) is not None:
                         targets.append((candidate, node.lineno, node.col_offset))
+                    elif resolved != "elspeth":
+                        targets.append((resolved, node.lineno, node.col_offset))
             else:
                 targets.append((resolved, node.lineno, node.col_offset))
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 targets.append((alias.name, node.lineno, node.col_offset))
 
-        for module_name, line, col in targets:
+        for module_name, line, col in dict.fromkeys(targets):
             target_layer = _get_import_target_layer(module_name)
             if target_layer is None or target_layer <= file_layer:
                 continue
+            if is_composition:
+                peer = module_name in ENGINE_COMPOSITION_MODULES
+                if source_module in ENGINE_COMPOSITION_PACKAGES:
+                    # Initializers declare the lazy public exports for type checkers.
+                    if peer and line in tc_lines:
+                        continue
+                elif peer or module_name == "elspeth.plugins" or module_name.startswith("elspeth.plugins."):
+                    # The facade and run-mode adapter compose engine and plugin code.
+                    continue
 
             snippet = source_lines[line - 1].strip() if line <= len(source_lines) else "<source unavailable>"
             from_name = LAYER_NAMES[file_layer]
@@ -2484,7 +2507,7 @@ def _resolve_relative_module(
     """
     if level == 0:
         return module_name
-    pkg_parts = list(Path(relative_path).parent.parts)
+    pkg_parts = list(Path(relative_path.removeprefix("elspeth/")).parent.parts)
     # `from . import X` from a file inside `pkg/` means "X within pkg" — level=1, drop 0 parts.
     # `from .. import X` means "X within parent of pkg" — level=2, drop 1 part. Etc.
     drop = level - 1
@@ -2528,6 +2551,9 @@ def _file_subsystem(relative_path: str) -> str:
     ``plugins/__init__.py`` → ``plugins``.
     Top-level files (``cli.py``) → ``.`` (root marker).
     """
+    if _qualified_file_module(relative_path) in ENGINE_COMPOSITION_MODULES:
+        # Preserve these file nodes when their containing package also owns L2 code.
+        return relative_path
     parent = str(Path(relative_path).parent)
     return parent if parent != "." else "."
 
@@ -2612,7 +2638,8 @@ def scan_dump_edges(
             if not resolved_module.startswith("elspeth"):
                 continue
 
-            target_path = _resolve_import_target(resolved_module, alias_name if alias_name else None, root)
+            package_root = root / "elspeth" if relative.parts[0] == "elspeth" else root
+            target_path = _resolve_import_target(resolved_module, alias_name if alias_name else None, package_root)
             if target_path is None:
                 continue
 

@@ -1455,7 +1455,7 @@ def _assert_background_lease_transfer(execute_source: str, submit_source: str, o
     # branch-placement gap around the direct edges proved above. A changed
     # owner path requires a deliberate source review and repin.
     reviewed_shapes = {
-        "execute": (execute_method, "6f199e7b1043508795aea08104f17e71efc75b562fa29b88b39020adf41461e2"),
+        "execute": (execute_method, "578d693630fb3c4f8d4efcde21fcbbc650dfa423a74a686550c582cfc2679a88"),
         "_submit_owned_pipeline": (submit_method, "a358f1a5c6af74f99a0d46dc62bd51dc9bf93fb0757b0e658576da6347bdd493"),
         "_observe_pipeline_done": (observer_method, "754a630635377e47b41c2ef660ee899473b0ee8df7f9acd52a50068ba25b72c9"),
     }

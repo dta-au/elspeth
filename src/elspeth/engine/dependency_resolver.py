@@ -94,7 +94,7 @@ def detect_cycles(
     settings_path: Path,
     *,
     max_depth: int = 3,
-    _visited: set[str] | None = None,
+    _checked_depths: dict[str, int] | None = None,
     _stack: list[str] | None = None,
     _depth: int = 0,
     _allowed_root: Path | None = None,
@@ -106,19 +106,21 @@ def detect_cycles(
     """
     canonical = str(settings_path.resolve())
     allowed_root = _allowed_root if _allowed_root is not None else settings_path.parent.resolve()
-    visited = _visited if _visited is not None else set()
+    checked_depths = _checked_depths if _checked_depths is not None else {}
     stack = _stack if _stack is not None else []
-
-    if _depth >= max_depth:
-        raise ValueError(f"Dependency depth limit exceeded ({max_depth}). Chain: {' -> '.join(stack)} -> {canonical}")
 
     if canonical in stack:
         cycle_start = stack.index(canonical)
         cycle_path = [*stack[cycle_start:], canonical]
         raise ValueError(f"Circular dependency detected: {' -> '.join(cycle_path)}")
 
-    if canonical in visited:
-        return  # Already fully explored, no cycle through this node
+    if _depth >= max_depth:
+        raise ValueError(f"Dependency depth limit exceeded ({max_depth}). Chain: {' -> '.join(stack)} -> {canonical}")
+
+    # Reuse a completed traversal only if it had an equal or smaller remaining
+    # depth allowance. A deeper visit must validate its descendants again.
+    if canonical in checked_depths and checked_depths[canonical] >= _depth:
+        return
 
     stack.append(canonical)
     deps = _load_depends_on(settings_path)
@@ -133,19 +135,19 @@ def detect_cycles(
         detect_cycles(
             Path(dep_path),
             max_depth=max_depth,
-            _visited=visited,
+            _checked_depths=checked_depths,
             _stack=stack,
             _depth=_depth + 1,
             _allowed_root=allowed_root,
         )
 
     stack.pop()
-    visited.add(canonical)
+    checked_depths[canonical] = _depth
 
 
 def _hash_settings_file(path: Path) -> str:
     """SHA-256 hash of the canonical JSON representation of settings."""
-    with path.open() as f:
+    with path.open(encoding="utf-8") as f:
         data = yaml.safe_load(f)
     canonical = canonical_json(data)
     return f"sha256:{hashlib.sha256(canonical.encode()).hexdigest()}"

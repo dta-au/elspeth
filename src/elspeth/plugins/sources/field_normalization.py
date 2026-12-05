@@ -18,7 +18,7 @@ Algorithm Stability:
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -29,6 +29,7 @@ from elspeth.contracts.field_spelling import (
     header_spelling_canonical,
     normalized_field_name_or_empty,
 )
+from elspeth.contracts.schema_contract import FieldContract, SchemaContract
 
 
 class ExternalHeaderError(ValueError):
@@ -217,6 +218,15 @@ class FieldResolution:
         if self.resolution_mapping != row.field_resolution:
             raise ValueError("Field resolution does not match the validated row")
         return self
+
+    def quarantine_headers(self, row: Container[str]) -> SchemaContract | None:
+        """Describe spellings already applied to this rejected row, without asserting value types."""
+        changed = tuple(
+            FieldContract(normalized, original, object, False, "inferred", nullable=True)
+            for original, normalized in self.resolution_mapping.items()
+            if original != normalized and normalized in row
+        )
+        return SchemaContract(mode="OBSERVED", fields=changed) if changed else None
 
 
 def resolve_field_names(

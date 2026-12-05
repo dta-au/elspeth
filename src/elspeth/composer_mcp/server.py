@@ -416,7 +416,8 @@ def _dispatch_tool(
             mcp_root_authority=mcp_root_authority,
             raise_schema_argument_errors=True,
         )
-        response = result.to_dict()
+        # MCP adds its own state field to the Composer envelope.
+        response = dict(result.to_dict())
         response["state"] = result.updated_state.to_dict()
         # Discovery tools return Pydantic models (PluginSummary, PluginSchemaInfo)
         # that aren't JSON-serializable. Recursively convert them.

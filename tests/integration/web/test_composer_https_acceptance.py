@@ -89,6 +89,9 @@ def test_production_operation_survives_tls_disconnect_without_provider_replay(tm
             assert harness.composer.calls == 1
             with client.stream("GET", f"{path}/stream") as response:
                 assert response.status_code == 200, response.text
+                media_type = response.headers["content-type"].split(";")[0]
+                stream = harness.app.openapi()["paths"]["/api/sessions/{session_id}/operations/{operation_id}/stream"]["get"]
+                assert media_type in stream["responses"]["200"]["content"]
                 frames = response.iter_lines()
                 if idle_cutoff:
                     with pytest.raises(httpx.RemoteProtocolError):

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Final, TypedDict
+from typing import TYPE_CHECKING, Any, Final, NotRequired, TypedDict
 
+from elspeth.contracts.composer_audit import CanonicalValidationDiagnostic
 from elspeth.web.composer.audit import canonicalize_pydantic_cause, canonicalize_schema_violations
 from elspeth.web.composer.protocol import SchemaViolationCode, ToolArgumentError
 from elspeth.web.composer.redaction import safe_arg_error_class
@@ -25,6 +26,14 @@ class ArgErrorArgumentsProjection(TypedDict):
     _redaction_status: str
     error_class: str | None
     field_count: int
+
+
+class ComposerArgErrorPayload(TypedDict):
+    """Model feedback and audit payload for a rejected Composer argument."""
+
+    error: str
+    validation_errors: NotRequired[list[CanonicalValidationDiagnostic]]
+    repair_instruction: NotRequired[str]
 
 
 def arg_error_arguments_projection(*, error_class: str | None, field_count: int) -> ArgErrorArgumentsProjection:
@@ -73,7 +82,7 @@ _CONTENT_HASH_REPAIR: Final[Mapping[str, str]] = {
 }
 
 
-def arg_error_payload(exc: ToolArgumentError, tool_name: str) -> Mapping[str, Any]:
+def arg_error_payload(exc: ToolArgumentError, tool_name: str) -> ComposerArgErrorPayload:
     """Build the structured payload for an ARG_ERROR audit record and LLM tool message.
 
     ``validation_errors`` comes from a pydantic ``__cause__`` when there is
@@ -81,7 +90,7 @@ def arg_error_payload(exc: ToolArgumentError, tool_name: str) -> Mapping[str, An
     loop is this function's only caller, so the S-gate repair signal reaches
     only the compose loop (MCP and planner discovery build their own bodies).
     """
-    payload: dict[str, Any] = {"error": f"Tool '{tool_name}' failed: {exc.safe_message}"}
+    payload: ComposerArgErrorPayload = {"error": f"Tool '{tool_name}' failed: {exc.safe_message}"}
     validation_errors = canonicalize_pydantic_cause(exc.__cause__)
     if validation_errors is None:
         validation_errors = canonicalize_schema_violations(exc.schema_violations)

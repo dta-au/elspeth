@@ -47,6 +47,7 @@ from elspeth.core.landscape.database import (
     verify_sqlite_tier1_pragmas,
 )
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
+from elspeth.core.landscape.scheduler.group_losses import GroupLoss
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
     SQLITE_SCHEMA_EPOCH,
@@ -516,6 +517,14 @@ _PLAIN_REPOSITORY_READS: tuple[tuple[str, Callable[[LandscapeDB], Callable[[], o
         ),
     ),
     ("barrier_database_now", lambda db: _scheduler(db).barriers.database_now),
+    (
+        "has_pending_coalesce_sibling",
+        lambda db: partial(
+            _scheduler(db).group_losses.has_pending_coalesce_sibling,
+            GroupLoss("loss", RUN_ID, "closer", "group", "branch", "token", "quarantined", "worker", BASE, None),
+            node_id="closer",
+        ),
+    ),
     ("list_blocked_barrier_items", lambda db: partial(_scheduler(db).barriers.list_blocked_barrier_items, run_id=RUN_ID)),
     ("count_blocked_barrier_items", lambda db: partial(_scheduler(db).barriers.count_blocked_barrier_items, run_id=RUN_ID)),
     (

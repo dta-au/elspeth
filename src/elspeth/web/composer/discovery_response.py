@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, replace
-from typing import Final, cast
+from typing import Final, NotRequired, TypedDict
 
 from pydantic import JsonValue
 
@@ -12,7 +12,7 @@ from elspeth.contracts.errors import FrameworkBugError
 from elspeth.web.composer._producer_resolver import source_producer_id
 from elspeth.web.composer.response_contracts import AdmittedResponse, ResponseContract
 from elspeth.web.composer.state import CompositionState
-from elspeth.web.composer.tools._common import ToolResult
+from elspeth.web.composer.tools._common import ToolResult, ToolResultAugmentations, ToolValidationPayload
 from elspeth.web.composer.tools._generation_responses import PREVIEW_PIPELINE_RESPONSE_CONTRACT
 from elspeth.web.composer.tools._registry import response_contract_for
 from elspeth.web.composer.tools.generation import MalformedSourceProofClaim, ProofUnavailable, _admit_source_proof_claims
@@ -26,6 +26,18 @@ block spent the bound: a graph with enough standing errors left no room for a si
 so a prompt file could not be read until an unrelated graph error was repaired. The result of a
 file read is the file's content and its paging facts; the saved graph's findings are not part of it.
 """
+
+
+class _AdmittedDiscoveryFraming(TypedDict):
+    success: bool
+    validation: NotRequired[ToolValidationPayload]
+    affected_nodes: list[str]
+    version: int
+    data: NotRequired[JsonValue]
+
+
+class AdmittedDiscoveryPayload(_AdmittedDiscoveryFraming, ToolResultAugmentations):
+    """Selected discovery data, with validation omitted only for successful bounded reads."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,18 +64,37 @@ class AdmittedDiscoveryResult:
         """
         return self.result.success and any(self.contract is response_contract_for(name) for name in BOUNDED_READS_WITHOUT_VALIDATION)
 
-    def to_dict(self) -> dict[str, JsonValue]:
+    def to_dict(self) -> AdmittedDiscoveryPayload:
         # Build only the legacy envelope, with no traversal of original data.
-        envelope = cast(dict[str, JsonValue], self.result.to_dict(include_data=False))
+        envelope = self.result.to_dict(include_data=False)
+        payload: AdmittedDiscoveryPayload
         if self.omits_validation():
-            del envelope["validation"]
-        if self.response is None:
-            return envelope
-        payload: dict[str, JsonValue] = {}
-        for key, value in envelope.items():
-            payload[key] = value
-            if key == "version":
-                payload["data"] = self.response.to_wire()
+            payload = {
+                "success": envelope["success"],
+                "affected_nodes": envelope["affected_nodes"],
+                "version": envelope["version"],
+            }
+        else:
+            payload = {
+                "success": envelope["success"],
+                "validation": envelope["validation"],
+                "affected_nodes": envelope["affected_nodes"],
+                "version": envelope["version"],
+            }
+        if self.response is not None:
+            payload["data"] = self.response.to_wire()
+        if "runtime_preflight" in envelope:
+            payload["runtime_preflight"] = envelope["runtime_preflight"]
+        if "validation_delta" in envelope:
+            payload["validation_delta"] = envelope["validation_delta"]
+        if "post_call_hints" in envelope:
+            payload["post_call_hints"] = envelope["post_call_hints"]
+        if "plugin_schemas" in envelope:
+            payload["plugin_schemas"] = envelope["plugin_schemas"]
+        if "validation_guidance" in envelope:
+            payload["validation_guidance"] = envelope["validation_guidance"]
+        if "applied_component" in envelope:
+            payload["applied_component"] = envelope["applied_component"]
         return payload
 
 

@@ -1,13 +1,7 @@
 """Composer capability-parity live-acceptance oracle.
 
-This module is the *oracle*: given sanitized evidence exported from a single
-deployed revision, it decides whether the two-LLM colour hybrid pipeline
-actually ran end to end against a **real** provider and produced a graph and
-business output that satisfy the design contract
-(``docs/specs/2026-07-13-two-llm-colour-hybrid-pipeline-design.md``,
-sections 6.x / 8.5).
-
-It verifies, for ONE deployed revision:
+This module verifies sanitized evidence from one deployed revision of the
+two-LLM colour hybrid pipeline.
 
 * two DISTINCT LLM nodes, each covering all ten source rows;
 * a real require-all UNION coalesce over both named branches;
@@ -21,15 +15,9 @@ It verifies, for ONE deployed revision:
 * the ABSENCE of raw responses, token usage, model metadata, and branch
   bookkeeping from the business output.
 
-**The live-provider proof is intrinsic, never self-declared.** The oracle
-cannot call the provider, so its only leverage is properties a real provider
-response yields and a scripted/mock/replay/cache double cannot forge without
-literally fabricating provider request ids and usage: a non-sentinel
-``model_returned``, a non-empty ``provider_request_id``, and positive
-``prompt_tokens`` / ``completion_tokens``. A fake run that *lies* in its
-manifest (``provider.mode == "live"``) is still rejected on those intrinsic
-per-call properties. This is the acceptance bar for the whole oracle: get the
-discriminator wrong and the staging live proof validates nothing.
+The verifier checks the provider mode and the recorded model, request ID, and
+token counts for each call. Evidence provenance comes from the operator who
+collected the run.
 
 Evidence-directory hygiene is enforced on load: the resolved revision directory
 and every file under it must have restrictive permissions (no group/other
@@ -39,11 +27,7 @@ secret, or raw provider response found anywhere in the evidence is rejected —
 the exporter must have stripped them (``redact_evidence`` does so before write),
 and their presence means retention discipline failed.
 
-The module is import-safe offline: no live-run / litellm / httpx dependency is
-imported at module scope. ``run_live`` accepts an injected collector for tests
-or harnesses, while the ``run`` CLI currently selects the fail-closed default
-until a concrete collector is wired. The staging Playwright journey instead
-exports evidence and invokes the ``verify`` command.
+The CLI reads exported evidence from disk and runs offline.
 """
 
 from __future__ import annotations
@@ -55,6 +39,7 @@ import os
 import re
 import stat
 import sys
+import tempfile
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -375,6 +360,11 @@ def _reject_lax_permissions(target: Path, *, what: str) -> None:
         )
 
 
+def _check_revision_name(revision: str) -> None:
+    if not revision or "/" in revision or "\\" in revision or revision in {".", ".."}:
+        raise EvidenceHygieneError("bad_revision_token", f"revision {revision!r} is not a plain directory name")
+
+
 def resolve_revision_dir(evidence_dir: str | os.PathLike[str], revision: str) -> Path:
     """Resolve ``<evidence-dir>/<revision>``, enforcing containment + hygiene.
 
@@ -382,8 +372,7 @@ def resolve_revision_dir(evidence_dir: str | os.PathLike[str], revision: str) ->
     that is a symlink, any symlink under it, any file resolving outside it, and
     any group/other-writable permission.
     """
-    if not revision or "/" in revision or "\\" in revision or revision in {".", ".."}:
-        raise EvidenceHygieneError("bad_revision_token", f"revision {revision!r} is not a plain directory name")
+    _check_revision_name(revision)
 
     base = Path(evidence_dir).resolve(strict=True)
     revision_dir = base / revision
@@ -515,14 +504,7 @@ def _check_single_revision(evidence: Evidence) -> None:
 
 
 def _live_provider_calls(evidence: Evidence) -> list[Mapping[str, Any]]:
-    """Return the run LLM calls after proving each is a real provider success.
-
-    Intrinsic discriminator (never the self-declared ``provider.mode``): every
-    assessment call must be a SUCCESS carrying a non-sentinel ``model_returned``,
-    a non-empty non-sentinel ``provider_request_id``, and positive
-    ``prompt_tokens`` / ``completion_tokens`` usage. A scripted/mock/replay/cache
-    double cannot produce these without forging provider ids and usage.
-    """
+    """Check the declared provider mode, success status, identifiers, and usage."""
     calls = evidence.run_llm_calls
     if not calls:
         raise AcceptanceError("no_run_llm_calls", "evidence records no runtime LLM assessment calls")
@@ -530,7 +512,6 @@ def _live_provider_calls(evidence: Evidence) -> list[Mapping[str, Any]]:
     provider = _require_mapping(evidence.manifest.get("provider"), "provider_shape", "manifest.provider")
     declared_mode = provider.get("mode")
     if declared_mode != "live":
-        # An honest fake is rejected here; a lying fake is caught intrinsically below.
         raise AcceptanceError("provider_not_live", f"manifest.provider.mode must be 'live', got {declared_mode!r}")
 
     for index, call in enumerate(calls):
@@ -847,136 +828,23 @@ def verify_evidence_dir(evidence_dir: str | os.PathLike[str], revision: str) -> 
     return verify(load_evidence(evidence_dir, revision))
 
 
-# --------------------------------------------------------------------------- #
-# CLI
-# --------------------------------------------------------------------------- #
-
-
-class LiveCollectionUnavailable(RuntimeError):
-    """No staging evidence collector is wired for the requested surface.
-
-    The oracle refuses to fabricate provider evidence. A staging harness must
-    supply the concrete collector (or export evidence via the Playwright journey
-    and call ``verify``); this default declines rather than invent a run.
-    """
-
-
-class LiveEvidenceCollector:
-    """Callable that produces a sanitized evidence document from a real run.
-
-    A collector drives one deployed composer surface against ``base_url`` with
-    environment credentials, executes the derived pipeline against the live
-    provider, and reads back the committed graph, runtime LLM audit, run
-    accounting, and business outputs as the six-document evidence mapping. It
-    must NOT return credentials or raw provider responses — the export path runs
-    :func:`redact_evidence` regardless, but a collector should sanitize at the
-    source.
-    """
-
-    def __call__(
-        self,
-        *,
-        base_url: str,
-        api_key: str,
-        surface: str,
-        fixture: Path,
-        intent: Path,
-        revision: str,
-    ) -> Mapping[str, Any]:
-        raise LiveCollectionUnavailable(
-            f"no staging evidence collector is wired for surface {surface!r}; "
-            f"a staging journey must drive {base_url} and export evidence for "
-            "`live_acceptance verify`. "
-            "This oracle never fabricates provider evidence."
-        )
-
-
-def run_live(
-    *,
-    base_url: str,
-    api_key: str,
-    surface: str,
-    fixture: Path,
-    intent: Path,
-    revision: str,
-    evidence_dir: Path,
-    collector: LiveEvidenceCollector | None = None,
-) -> AcceptanceReport:
-    """Collect, redact, persist, and verify evidence for one live run.
-
-    This is the offline-testable machinery of the ``run`` command: it never
-    reads the environment and never imports a provider SDK. Tests or harnesses
-    inject a concrete collector. Without one, the default
-    :class:`LiveEvidenceCollector` declines rather than fabricating a live run.
-    A collected document is redacted and written with restrictive permissions,
-    then re-loaded and verified through the same path an operator's ``verify``
-    invocation takes.
-    """
-    active = collector if collector is not None else LiveEvidenceCollector()
-    document = active(
-        base_url=base_url,
-        api_key=api_key,
-        surface=surface,
-        fixture=fixture,
-        intent=intent,
-        revision=revision,
-    )
-    revision_dir = _write_evidence_dir(evidence_dir, revision, document)
-    return verify_evidence_dir(revision_dir.parent, revision)
-
-
-def _run_live(args: argparse.Namespace) -> int:
-    """CLI glue for ``run``: gate on env credentials, then delegate to :func:`run_live`.
-
-    Key-gated and environment-only for credentials. The deterministic test suite
-    exercises :func:`run_live` with an injected collector. The CLI currently
-    delegates to the declining default collector; staging evidence is exported
-    by the Playwright journey and checked with ``verify`` until a concrete CLI
-    collector is wired.
-    """
-    base_url = args.base_url or os.environ.get("ELSPETH_EVAL_BASE_URL")
-    if not base_url:
-        raise SystemExit("run: --base-url or $ELSPETH_EVAL_BASE_URL is required")
-    api_key = os.environ.get("ELSPETH_EVAL_API_KEY")
-    if not api_key:
-        raise SystemExit("run: provider credentials must be supplied via $ELSPETH_EVAL_API_KEY (never as an argument)")
-
-    try:
-        report = run_live(
-            base_url=base_url,
-            api_key=api_key,
-            surface=args.surface,
-            fixture=Path(args.fixture),
-            intent=Path(args.intent),
-            revision=args.revision,
-            evidence_dir=Path(args.evidence_dir),
-        )
-    except AcceptanceError as exc:
-        print(f"REJECTED [{exc.code}] {exc.message}", file=sys.stderr)
-        return 1
-    print(f"ACCEPTED surface={report.surface} revision={report.revision} checks={len(report.checks)}")
-    return 0
-
-
-def _write_evidence_dir(evidence_dir: Path, revision: str, document: Mapping[str, Any]) -> Path:
-    """Write redacted evidence with restrictive permissions and return the dir.
-
-    Shared by the live ``run`` path and available to acceptance tooling. Every
-    document is passed through :func:`redact_evidence` before write, and the
-    directory + files are chmodded so :func:`assert_no_sensitive` and the
-    permission gate pass on reload.
-    """
-    if "/" in revision or "\\" in revision:
-        raise ValueError(f"revision {revision!r} must be a plain directory name")
+def export_evidence(evidence_dir: Path, revision: str, document: Mapping[str, Any]) -> Path:
+    """Write a redacted evidence bundle in a fresh revision directory."""
+    _check_revision_name(revision)
     evidence_dir.mkdir(parents=True, exist_ok=True)
     revision_dir = evidence_dir / revision
-    revision_dir.mkdir(mode=0o700, exist_ok=True)
-    revision_dir.chmod(0o700)
-    for name in EVIDENCE_FILES:
-        payload = redact_evidence(document[name])
-        path = revision_dir / name
-        path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
-        path.chmod(0o600)
+    if revision_dir.exists(follow_symlinks=False):
+        raise FileExistsError(revision_dir)
+    with tempfile.TemporaryDirectory(dir=evidence_dir) as staging:
+        bundle = Path(staging) / "bundle"
+        bundle.mkdir(mode=0o700)
+        for name in EVIDENCE_FILES:
+            payload = redact_evidence(document[name])
+            path = bundle / name
+            path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+            path.chmod(0o600)
+        # A competing completed export is nonempty, so rename cannot replace it.
+        bundle.rename(revision_dir)
     return revision_dir
 
 
@@ -1001,25 +869,13 @@ def build_parser() -> argparse.ArgumentParser:
     verify_parser.add_argument("--evidence-dir", required=True)
     verify_parser.add_argument("--revision", required=True)
     verify_parser.add_argument("--surface", choices=sorted(ALLOWED_SURFACES), default=None)
-    verify_parser.set_defaults(func=_run_verify)
-
-    run_parser = sub.add_parser("run", help="drive one live surface, export evidence, then verify (credentials env-only)")
-    run_parser.add_argument("--surface", required=True, choices=sorted(ALLOWED_SURFACES))
-    run_parser.add_argument("--base-url", default=None, help="deployed base URL (defaults to $ELSPETH_EVAL_BASE_URL)")
-    run_parser.add_argument("--fixture", required=True, help="path to the ten-row colour CSV")
-    run_parser.add_argument("--intent", required=True, help="path to the outcome-only request text")
-    run_parser.add_argument("--revision", required=True)
-    run_parser.add_argument("--evidence-dir", required=True)
-    run_parser.set_defaults(func=_run_live)
 
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    func: Any = args.func
-    result = func(args)
-    return int(result)
+    return _run_verify(args)
 
 
 if __name__ == "__main__":  # pragma: no cover - CLI entry

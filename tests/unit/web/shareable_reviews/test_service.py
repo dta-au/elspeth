@@ -34,7 +34,6 @@ import json
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import MappingProxyType
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -66,7 +65,9 @@ from elspeth.web.sessions.models import (
     composer_completion_events_table,
     composition_states_table,
 )
+from elspeth.web.sessions.protocol import CompositionStateRecord
 from elspeth.web.sessions.schema import initialize_session_schema
+from elspeth.web.sessions.state_envelope import envelope_state_column
 from elspeth.web.sessions.telemetry import build_sessions_telemetry, observed_value
 from elspeth.web.shareable_reviews.file_manifest import SinkPathEntry
 from elspeth.web.shareable_reviews.models import CompositionStateResponse
@@ -129,31 +130,6 @@ def test_composition_snapshot_accepts_named_sources_payload() -> None:
     assert snapshot.sources["primary"].plugin == "csv"
 
 
-# ── Minimal record shims ─────────────────────────────────────────────────
-
-
-@dataclass(frozen=True, slots=True)
-class _StateRecord:
-    """Subset of CompositionStateRecord the service needs.
-
-    The real CompositionStateRecord has many more fields; this shim carries
-    only what ``state_from_record``-equivalent paths and the service's
-    blob-normalisation path touch.
-    """
-
-    id: UUID
-    session_id: UUID
-    version: int
-    metadata_: Any
-    nodes: Any
-    edges: Any
-    outputs: Any
-    source: Any
-    sources: Any
-    composer_meta: Any
-    created_at: datetime
-
-
 @dataclass(frozen=True, slots=True)
 class _SessionRecord:
     id: UUID
@@ -162,12 +138,12 @@ class _SessionRecord:
 
 @dataclass(slots=True)
 class _FakeSessionService:
-    current_state: _StateRecord | None
+    current_state: CompositionStateRecord | None
     session: _SessionRecord | None
     get_current_state_await_count: int = 0
     get_session_await_count: int = 0
 
-    async def get_current_state(self, session_id: UUID) -> _StateRecord | None:
+    async def get_current_state(self, session_id: UUID) -> CompositionStateRecord | None:
         self.get_current_state_await_count += 1
         return self.current_state
 
@@ -341,19 +317,20 @@ def session_record(session_id: UUID) -> _SessionRecord:
 
 
 @pytest.fixture
-def state_record(session_id: UUID, state_id: UUID) -> _StateRecord:
-    return _StateRecord(
+def state_record(session_id: UUID, state_id: UUID) -> CompositionStateRecord:
+    return CompositionStateRecord(
         id=state_id,
         session_id=session_id,
         version=3,
-        metadata_=MappingProxyType({"name": "Demo Pipeline", "description": ""}),
+        metadata_={"name": "Demo Pipeline", "description": ""},
         nodes=(),
         edges=(),
         outputs=(),
-        source=None,
         sources=None,
-        composer_meta=None,
+        is_valid=True,
+        validation_errors=None,
         created_at=datetime(2026, 1, 1, tzinfo=UTC),
+        derived_from_state_id=None,
     )
 
 
@@ -361,7 +338,7 @@ def state_record(session_id: UUID, state_id: UUID) -> _StateRecord:
 def session_engine_with_row(
     engine,
     session_record: _SessionRecord,
-    state_record: _StateRecord,
+    state_record: CompositionStateRecord,
     monkeypatch: pytest.MonkeyPatch,
 ):
     """Insert parent sessions + composition_states rows so FK constraints on
@@ -388,10 +365,10 @@ def session_engine_with_row(
                 version=state_record.version,
                 source=None,
                 sources=None,
-                nodes=[],
-                edges=[],
-                outputs=[],
-                metadata_={"name": "Demo Pipeline", "description": ""},
+                nodes=envelope_state_column(state_record.nodes),
+                edges=envelope_state_column(state_record.edges),
+                outputs=envelope_state_column(state_record.outputs),
+                metadata_=envelope_state_column(state_record.metadata_),
                 is_valid=True,
                 validation_errors=None,
                 composer_meta=None,
@@ -579,7 +556,7 @@ def _build_service(
     payload_store: FilesystemPayloadStore,
     signer: ShareTokenSigner,
     session_record: _SessionRecord,
-    state_record: _StateRecord,
+    state_record: CompositionStateRecord,
     validation: ValidationResult,
     readiness: AuditReadinessSnapshot,
     blob_service: _FakeBlobService | None = None,
@@ -788,16 +765,18 @@ async def test_mark_ready_for_review_yaml_strips_blob_bound_source_storage_path(
     blob_id = "98b1357d-5aab-4fb3-85b4-5ad643912e84"
     blob_state_record = replace(
         state_record,
-        source={
-            "plugin": "csv",
-            "on_success": "main",
-            "options": {
-                "path": storage_path,
-                "blob_ref": blob_id,
-                "mode": "bind_source",
-                "schema": {"mode": "observed"},
-            },
-            "on_validation_failure": "quarantine",
+        sources={
+            "source": {
+                "plugin": "csv",
+                "on_success": "main",
+                "options": {
+                    "path": storage_path,
+                    "blob_ref": blob_id,
+                    "mode": "bind_source",
+                    "schema": {"mode": "observed"},
+                },
+                "on_validation_failure": "quarantine",
+            }
         },
         outputs=[
             {
@@ -867,7 +846,6 @@ async def test_share_snapshot_uses_one_recursive_public_projection(
     }
     canary_record = replace(
         state_record,
-        source=None,
         sources={
             "blob_backed": {
                 "plugin": "csv",
@@ -1573,10 +1551,10 @@ async def test_mark_ready_for_review_rejects_state_superseded_after_readiness_wi
                     version=state_record.version + 1,
                     source=None,
                     sources=None,
-                    nodes=[],
-                    edges=[],
-                    outputs=[],
-                    metadata_={"name": "Superseding state", "description": ""},
+                    nodes=envelope_state_column([]),
+                    edges=envelope_state_column([]),
+                    outputs=envelope_state_column([]),
+                    metadata_=envelope_state_column({"name": "Superseding state", "description": ""}),
                     is_valid=True,
                     validation_errors=None,
                     composer_meta=None,
@@ -2011,19 +1989,21 @@ def _inline_marker(blob_id: UUID) -> dict[str, str]:
     return {"blob_ref": str(blob_id), "mode": "inline_content", "sha256": _INLINE_SHA}
 
 
-def _file_bound_state(state_record: _StateRecord, *, source_blob: UUID, node_value: object) -> _StateRecord:
+def _file_bound_state(state_record: CompositionStateRecord, *, source_blob: UUID, node_value: object) -> CompositionStateRecord:
     """A state whose source reads ``source_blob`` and whose node carries ``node_value``."""
     return replace(
         state_record,
-        source={
-            "plugin": "csv",
-            "on_success": "lookup_in",
-            "options": {
-                "path": f"/srv/elspeth/blobs/alice/{source_blob}.csv",
-                "blob_ref": str(source_blob),
-                "schema": {"mode": "observed"},
-            },
-            "on_validation_failure": "discard",
+        sources={
+            "source": {
+                "plugin": "csv",
+                "on_success": "lookup_in",
+                "options": {
+                    "path": f"/srv/elspeth/blobs/alice/{source_blob}.csv",
+                    "blob_ref": str(source_blob),
+                    "schema": {"mode": "observed"},
+                },
+                "on_validation_failure": "discard",
+            }
         },
         nodes=[
             {

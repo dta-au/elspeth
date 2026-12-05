@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from typing import Annotated, Any, ClassVar, Final, Literal, Self, TypeAliasType, get_args
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -289,10 +290,20 @@ class ValidationResult(_StrictResponse):
 
 
 class ExecuteRequest(_StrictResponse):
-    """Optional execution-launch acknowledgement payload."""
+    """Optional retry identity and execution acknowledgements."""
 
+    execution_key: Annotated[UUID, Field(strict=False)] | None = Field(
+        default=None,
+        description="Client-generated UUID scoped to this session. Pin state_id in the query and reuse both on retries.",
+    )
     fanout_ack_token: str | None = Field(default=None, min_length=1)
     secret_ack_token: str | None = Field(default=None, min_length=1)
+
+
+class ExecuteResponse(_StrictResponse):
+    """The admitted run ID used for status, diagnostics and outputs."""
+
+    run_id: str
 
 
 class WebSocketTicketResponse(_StrictResponse):

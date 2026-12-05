@@ -56,18 +56,28 @@ and interactive states still need browser checks.
 
 ## Composer screenshots
 
-The images are captures of the actual local Composer at source commit
-`40b0dfb66799e286c97166e08b4286fa26f3fc3f`, using an imported YAML pipeline and
-three wholly synthetic community-facility records. The example routes requests
-above 50,000 to an additional-review output; it does not determine funding
-eligibility. It uses CSV sources/sinks and a configured gate, with no external
-provider call and no pipeline execution. Model authoring was not demonstrated.
+The workspace, gate inspector and run results show one local Composer session
+captured on 3 December 2026 from the checkout at
+`295676d73f82bcbd11e6be2ba0874e28b5189ce7`. Its inputs are the shipped
+[threshold-gate settings and sample CSV](../examples/threshold_gate/).
 
-Capture used a loopback-only API and Vite instance, isolated SQLite state,
-clean environment, disabled provider boot probes and no provider credentials.
-The visible provider-unavailable notice is retained. No mocked graph, response
-or DOM replacement is used. The original captures are 1440 × 960 CSS pixels;
-WebP assets preserve that size. Links on images open the full-size assets.
+Use a fresh local session with the User role to recreate the views.
 
-The implementation handoff under `docs/reviews/public-site-085-20261011.md`
-records the scenario, captured states, checks and remaining limits.
+1. Under **Detail level**, select **Show technical detail** to reveal
+   **Import YAML**. Upload the sample `input.csv` and bind it to the `primary`
+   source when importing the example YAML. Change the sink paths to
+   `outputs/<session-id>/normal.csv` and `outputs/<session-id>/high_values.csv`
+   using the session ID from the browser URL. Omit the CLI example's
+   `landscape` section because the web service owns its audit store.
+2. Open **Workflow** with the conversation pane visible and all four nodes in
+   view. Select **amount_threshold**, then expand **Connections & schema** to
+   see the condition and both destinations.
+3. Close the inspector, choose **Run pipeline**, confirm the listed inputs and
+   outputs, then open **Run**. The capture shows eight source rows, eight
+   successful tokens, complete audit closure and both CSV files.
+
+The API and frontend ran on loopback with isolated SQLite state. The capture
+used the authenticated upload and YAML import APIs, without a provider call.
+Chromium captured each 1440 × 960 view at device scale 1. The website images
+start at the Composer toolbar. Cropping the 44-pixel service notice from the
+top of each capture produces a 1440 × 916 lossless WebP.

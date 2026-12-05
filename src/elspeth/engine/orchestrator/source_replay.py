@@ -15,6 +15,8 @@ from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
+from pydantic import ValidationError
+
 from elspeth.contracts import SourceRow
 from elspeth.contracts.audit import NodeStateFailed, ValidationErrorRecord
 from elspeth.contracts.enums import NodeType, RunMode, TerminalPath
@@ -41,6 +43,7 @@ from elspeth.core.operations import track_operation
 from elspeth.engine.orchestrator.quarantine_router import _bound_quarantine_error
 from elspeth.engine.orchestrator.schema_reconstruction import reconstruct_schema_from_json
 from elspeth.engine.orchestrator.source_read_verification import source_load_input_data, source_read_verification_policy
+from elspeth.engine.orchestrator.source_stream import managed_source_rows
 
 if TYPE_CHECKING:
     from elspeth.contracts import SourceProtocol
@@ -146,25 +149,28 @@ def _verified_rows(source: SourceProtocol, ctx: PluginContext, audited: AuditedS
     """Read one live source to EOF and reject every source-level difference."""
     rows: list[SourceRow] = []
     missing = object()
-    for ordinal, (live, recorded) in enumerate(itertools.zip_longest(source.load(ctx), audited.rows, fillvalue=missing)):
-        if live is missing or recorded is missing:
-            raise VerificationMismatchError(f"Verify source {audited.name!r}: row count differs at ordinal {ordinal}")
-        if type(live) is not SourceRow or type(recorded) is not SourceRow:
-            raise OrchestrationInvariantError(f"Verify source {audited.name!r}: source yielded a non-SourceRow value")
-        if (
-            live.source_row_index != recorded.source_row_index
-            or live.is_quarantined != recorded.is_quarantined
-            or stable_hash(sanitize_for_canonical(live.row) if live.is_quarantined else live.row) != stable_hash(recorded.row)
-            or (_bound_quarantine_error(live.quarantine_error) if live.quarantine_error is not None else None) != recorded.quarantine_error
-            or live.quarantine_destination != recorded.quarantine_destination
-            or (live.contract.version_hash() if live.contract is not None else None)
-            != (recorded.contract.version_hash() if recorded.contract is not None else None)
-        ):
-            raise VerificationMismatchError(f"Verify source {audited.name!r}: row {ordinal} differs from audited run")
-        # SourceRow is frozen, but its payload may be a mutable object reused
-        # by the source generator. Preserve the exact value we compared before
-        # advancing the generator to its next yield.
-        rows.append(replace(live, row=copy.deepcopy(live.row)))
+    with managed_source_rows(source.load(ctx)) as stream:
+        for ordinal, (live, recorded) in enumerate(itertools.zip_longest(stream, audited.rows, fillvalue=missing)):
+            if live is missing or recorded is missing:
+                raise VerificationMismatchError(f"Verify source {audited.name!r}: row count differs at ordinal {ordinal}")
+            if type(live) is not SourceRow or type(recorded) is not SourceRow:
+                raise OrchestrationInvariantError(f"Verify source {audited.name!r}: source yielded a non-SourceRow value")
+            if (
+                live.source_row_index != recorded.source_row_index
+                or live.is_quarantined != recorded.is_quarantined
+                or stable_hash(sanitize_for_canonical(live.row) if live.is_quarantined else live.row) != stable_hash(recorded.row)
+                or (_bound_quarantine_error(live.quarantine_error) if live.quarantine_error is not None else None)
+                != recorded.quarantine_error
+                or live.quarantine_destination != recorded.quarantine_destination
+                or live.quarantine_header_contract != recorded.quarantine_header_contract
+                or (live.contract.version_hash() if live.contract is not None else None)
+                != (recorded.contract.version_hash() if recorded.contract is not None else None)
+            ):
+                raise VerificationMismatchError(f"Verify source {audited.name!r}: row {ordinal} differs from audited run")
+            # SourceRow is frozen, but its payload may be a mutable object reused
+            # by the source generator. Preserve the exact value we compared before
+            # advancing the generator to its next yield.
+            rows.append(replace(live, row=copy.deepcopy(live.row)))
     return tuple(rows)
 
 
@@ -206,7 +212,7 @@ def prepare_verified_sources(
                 node_id=source_id,
                 operation_type="source_load",
                 ctx=ctx,
-                input_data=source_load_input_data(source),
+                input_data=dict(source_load_input_data(source)),
             ) as operation:
                 ctx.operation_id = operation.operation.operation_id
                 policy_scope: AbstractContextManager[None] = nullcontext()
@@ -258,7 +264,10 @@ def _quarantine_details(
     outcome = quarantined[0]
     if outcome.sink_name is None:
         raise AuditIntegrityError(f"Source replay row {row_id}: quarantine destination missing")
-    error_record = canonical_json_loads(source_failure.error_json)
+    try:
+        error_record = canonical_json_loads(source_failure.error_json)
+    except json.JSONDecodeError as exc:
+        raise AuditIntegrityError(f"Source replay row {row_id}: malformed source validation error evidence") from exc
     if type(error_record) is not dict or "exception" not in error_record:
         raise AuditIntegrityError(f"Source replay row {row_id}: malformed source validation error evidence")
     exception = error_record["exception"]
@@ -303,9 +312,12 @@ def prepare_audited_sources(
         node = nodes[record.source_node_id]
         if node.plugin_name != source.name:
             raise AuditIntegrityError(f"Source replay run {replay_from}: source {name!r} plugin identity differs")
-        audited_config = canonical_json_loads(node.config_json)
-        if type(audited_config) is not dict or stable_hash(audited_config) != node.config_hash:
-            raise AuditIntegrityError(f"Source replay run {replay_from}: source {name!r} audited config is corrupt")
+        try:
+            audited_config = canonical_json_loads(node.config_json)
+            if type(audited_config) is not dict or stable_hash(audited_config) != node.config_hash:
+                raise AuditIntegrityError(f"Source replay run {replay_from}: source {name!r} audited config is corrupt")
+        except (TypeError, ValueError):
+            raise AuditIntegrityError(f"Source replay run {replay_from}: source {name!r} audited config is corrupt") from None
         if "source_name" not in audited_config:
             raise AuditIntegrityError(f"Source replay run {replay_from}: source {name!r} audited name is missing")
         audited_name = audited_config.pop("source_name")
@@ -386,6 +398,15 @@ def prepare_audited_sources(
             data = deep_thaw(payload.data)
             quarantine = _quarantine_details(factory, replay_from, row.row_id, row.source_node_id)
             validation_error = quarantine_errors_by_row.get(row.row_id)
+            contract = None
+            if row.source_contract_json is not None:
+                try:
+                    contract_data = checkpoint_loads(row.source_contract_json)
+                    if type(contract_data) is not dict:
+                        raise AuditIntegrityError(f"Source replay row {row.row_id}: malformed source contract")
+                    contract = SchemaContract.from_checkpoint(contract_data)
+                except (TypeError, ValueError):
+                    raise AuditIntegrityError(f"Source replay row {row.row_id}: malformed source contract") from None
             if quarantine is not None:
                 if validation_error is None and row_source_name in mandatory_quarantine_ledger_sources:
                     raise AuditIntegrityError(f"Source replay row {row.row_id}: quarantine validation evidence missing")
@@ -417,30 +438,34 @@ def prepare_audited_sources(
                         raise AuditIntegrityError(f"Source replay row {row.row_id}: quarantine payload disagrees with validation evidence")
                 if validation_error is not None and stable_hash(raw_data) != validation_error.row_hash:
                     raise AuditIntegrityError(f"Source replay row {row.row_id}: quarantine payload disagrees with validation evidence")
-                source_row = SourceRow.quarantined(
-                    raw_data,
-                    quarantine[0],
-                    quarantine[1],
-                    source_row_index=row.source_row_index,
-                    validation_error_id=validation_error.error_id if validation_error is not None else None,
-                )
+                # The empty observed pipeline contract describes no original
+                # spellings, including when a rejected scalar was wrapped in _raw.
+                if contract == SchemaContract(mode="OBSERVED", fields=()):
+                    contract = None
+                try:
+                    source_row = SourceRow.quarantined(
+                        raw_data,
+                        quarantine[0],
+                        quarantine[1],
+                        source_row_index=row.source_row_index,
+                        validation_error_id=validation_error.error_id if validation_error is not None else None,
+                        header_contract=contract,
+                    )
+                except (TypeError, ValueError):
+                    raise AuditIntegrityError(f"Source replay row {row.row_id}: malformed quarantine metadata") from None
             else:
                 if validation_error is not None:
                     raise AuditIntegrityError(f"Source replay row {row.row_id}: validation evidence has no quarantine decision")
                 if row_source_name not in schema_by_source:
-                    if by_name[row_source_name].source_schema_json is None:
-                        raise AuditIntegrityError(f"Source replay run {replay_from}: source {row_source_name!r} has no schema record")
                     schema_by_source[row_source_name] = reconstruct_schema_from_json(json.loads(schema_json_by_source[row_source_name]))
-                if row.source_contract_json is None:
+                if contract is None:
                     raise AuditIntegrityError(f"Source replay row {row.row_id}: source contract missing")
                 try:
-                    contract_data = checkpoint_loads(row.source_contract_json)
-                except (UnicodeDecodeError, ValueError) as exc:
-                    raise AuditIntegrityError(f"Source replay row {row.row_id}: malformed source contract") from exc
-                if type(contract_data) is not dict:
-                    raise AuditIntegrityError(f"Source replay row {row.row_id}: malformed source contract")
-                contract = SchemaContract.from_checkpoint(contract_data)
-                validated = schema_by_source[row_source_name].model_validate(data).to_row()
+                    restored = schema_by_source[row_source_name].model_validate(data)
+                except ValidationError:
+                    # The validator's message includes raw row values.
+                    raise AuditIntegrityError(f"Source replay row {row.row_id}: payload violates its stored schema") from None
+                validated = restored.to_row()
                 if stable_hash(validated) != row.source_data_hash:
                     raise AuditIntegrityError(f"Source replay row {row.row_id}: restored payload hash mismatch")
                 source_row = SourceRow.valid(validated, contract=contract, source_row_index=row.source_row_index)

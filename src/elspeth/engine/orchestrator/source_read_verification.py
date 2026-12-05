@@ -14,6 +14,7 @@ from elspeth.contracts.source_read_verification import MAX_JSON_DEPTH, Canonical
 
 if TYPE_CHECKING:
     from elspeth.contracts import SourceProtocol
+    from elspeth.contracts.source_read_verification import CanonicalSourceReadResponse, SourceLoadInputData
 
 
 def source_read_verification_policy(source: object) -> SourceReadVerificationPolicy | None:
@@ -25,9 +26,9 @@ def source_read_verification_policy(source: object) -> SourceReadVerificationPol
     return source.source_read_verification_policy
 
 
-def source_load_input_data(source: SourceProtocol) -> dict[str, object]:
+def source_load_input_data(source: SourceProtocol) -> SourceLoadInputData:
     """Retain the selected policy in ordinary operation input evidence."""
-    data: dict[str, object] = {"source_plugin": source.name}
+    data: SourceLoadInputData = {"source_plugin": source.name}
     policy = source_read_verification_policy(source)
     if policy is not None:
         data["source_read_verification_policy"] = policy.value
@@ -36,7 +37,7 @@ def source_load_input_data(source: SourceProtocol) -> dict[str, object]:
     return data
 
 
-def canonical_source_read_response(response: Mapping[str, Any] | None, *, max_body_bytes: int) -> Mapping[str, object]:
+def canonical_source_read_response(response: Mapping[str, Any] | None, *, max_body_bytes: int) -> CanonicalSourceReadResponse:
     """Project status, JSON media type, redirects and the entire decoded JSON.
 
     Archive data is parsed independently of the client's parsed-body sidecar.

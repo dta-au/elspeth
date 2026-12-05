@@ -342,6 +342,7 @@ class BarrierIntakeCoordinator:
         # over by the executor remain held below until disposition succeeds,
         # independently of the restore flag (22ce94253 review I-1).
         self._collector_restore_sweep_owed: bool = resume_checkpoint_id is not None and collector_executor is not None
+        self._coalesce_restore_sweep_owed = resume_checkpoint_id is not None and coalesce_executor is not None
         # Aggregation nodes whose trigger must be observed again before
         # another arrival is adopted: every node after a restore (a restored
         # batch may already satisfy its trigger), and a node whose fire a
@@ -475,6 +476,18 @@ class BarrierIntakeCoordinator:
                 ready_disposition = self._fire_ready_aggregation(owed_node_id, ctx)
                 if ready_disposition is not None:
                     dispositions.append(ready_disposition)
+
+        # A restored hold can already complete its group. Publish that group's
+        # verdict before a later intake-pending member can change its roster.
+        if self._coalesce_restore_sweep_owed and self._coalesce_executor is not None:
+            for key in self._coalesce_executor.pending_group_keys():
+                if shutdown_requested(ctx.shutdown_event):
+                    return self._finish_intake_pass(dispositions, ctx)
+                outcome = self._coalesce_executor.resolve_restored_group(key, coordination_token=self._require_coordination_token())
+                if outcome is not None:
+                    dispositions.append(self._dispose_coalesce_verdict(CoalesceName(key[0]), key[1], outcome, restored=True))
+                    self._coalesce_executor.acknowledge_restored_verdict(key)
+            self._coalesce_restore_sweep_owed = False
 
         # ADR-030 §E.2 intake scan shape: only intake-pending rows
         # (barrier_adopted_epoch IS NULL).  The SQL predicate avoids
@@ -1316,9 +1329,20 @@ class BarrierIntakeCoordinator:
             return dispositions
         coordination_token = self._require_coordination_token()
         collector_names = {str(name) for name in self._collector_node_ids}
+        row_union_names = {str(name) for name in self._row_union_node_ids}
         for loss in losses:
             if ctx is not None and shutdown_requested(ctx.shutdown_event):
                 return dispositions
+            # An intake-staged escalation is replayed after sibling arrivals. A
+            # takeover may have interrupted the claim that would have parked a
+            # sibling already at this closer. Let that claim reach intake first.
+            coalesce_name = CoalesceName(loss.closer_name)
+            if (
+                loss.reason == GROUP_FAILED_REASON
+                and coalesce_name in self._coalesce_node_ids
+                and self._scheduler.group_losses.has_pending_coalesce_sibling(loss, node_id=self._coalesce_node_ids[coalesce_name])
+            ):
+                continue
             # Mark only the loss this iteration will notify. Once the mark
             # commits, finish that notification even if shutdown arrived in
             # the transaction; collector close defers its fresh plugin arm.
@@ -1354,7 +1378,7 @@ class BarrierIntakeCoordinator:
                 if collector_disposition is not None:
                     dispositions.append(collector_disposition)
                 continue
-            if loss.closer_name in {str(name) for name in self._row_union_node_ids}:
+            if loss.closer_name in row_union_names:
                 if self._row_union_executor is None or self._complete_row_union_fire is None:
                     raise OrchestrationInvariantError(
                         f"Durable group loss {loss.loss_id!r} targets row_union {loss.closer_name!r}, "
@@ -1408,42 +1432,29 @@ class BarrierIntakeCoordinator:
             )
             if outcome is None:
                 continue
-            coalesce_name = CoalesceName(loss.closer_name)
-            if outcome.merged_token is not None:
-                dispositions.append(self._fire_coalesce_merge(coalesce_name, outcome, scope_row_id=row_id))
-                continue
-            if outcome.failure_reason:
-                # Replayed must-fail (§6.2: a must-fail group fails within one
-                # drain iteration of the loss becoming visible): the SAME
-                # failed-group seam as the live notification and the intake
-                # arm — one result per consumed held sibling. Out-of-claim
-                # (Ruling 43): an escalated loss the settlement walk stages is
-                # drained into this release's transaction. loss.group_id IS
-                # the failed group's own id — no need to re-derive it from a
-                # consumed token's lineage.
-                self.note_group_failed(closer_name=loss.closer_name, group_id=loss.group_id, reason=outcome.failure_reason)
-                replay_child_items: list[WorkItem] = []
-                replay_results = self._settle_failed_coalesce_group(
-                    tuple(outcome.consumed_tokens),
-                    coalesce_name=coalesce_name,
-                    group_id=loss.group_id,
-                    failure_reason=outcome.failure_reason,
-                    child_items=replay_child_items,
-                    losses_ride_claim=False,
-                )
-                dispositions.append(
-                    BarrierIntakeDisposition(
-                        kind=BarrierIntakeDispositionKind.TERMINAL,
-                        results=tuple(replay_results),
-                        child_items=tuple(replay_child_items),
-                    )
-                )
-                continue
-            raise OrchestrationInvariantError(
-                f"Replayed group loss {loss.loss_id!r} ({loss.closer_name!r}/{row_id!r}/{loss.member_key!r}) "
-                f"produced an invalid CoalesceOutcome: held={outcome.held}, merged=None, failure_reason=None."
-            )
+            dispositions.append(self._dispose_coalesce_verdict(CoalesceName(loss.closer_name), loss.group_id, outcome))
         return dispositions
+
+    def _dispose_coalesce_verdict(
+        self, coalesce_name: CoalesceName, group_id: str, outcome: CoalesceOutcome, *, restored: bool = False
+    ) -> BarrierIntakeDisposition:
+        """Publish one restored or loss-triggered group verdict through the normal settlement channel."""
+        if outcome.merged_token is not None:
+            return self._fire_coalesce_merge(coalesce_name, outcome, scope_row_id=outcome.merged_token.row_id)
+        if not outcome.failure_reason:
+            raise OrchestrationInvariantError(f"Coalesce {coalesce_name!r} group {group_id!r} produced no merge or failure verdict")
+        self.note_group_failed(closer_name=str(coalesce_name), group_id=group_id, reason=outcome.failure_reason)
+        child_items: list[WorkItem] = []
+        results = self._settle_failed_coalesce_group(
+            tuple(outcome.consumed_tokens),
+            coalesce_name=coalesce_name,
+            group_id=group_id,
+            failure_reason=outcome.failure_reason,
+            child_items=child_items,
+            losses_ride_claim=False,
+            resume_recorded_terminals=restored,
+        )
+        return BarrierIntakeDisposition(kind=BarrierIntakeDispositionKind.TERMINAL, results=tuple(results), child_items=tuple(child_items))
 
     def replay_durable_group_losses(self, ctx: PluginContext | None = None) -> tuple[BarrierIntakeDisposition, ...]:
         """Replay committed loss-ledger entries after their producer commits.
@@ -1842,7 +1853,7 @@ class BarrierRecoveryCoordinator:
         ambiguous = (coalesce_keys & aggregation_keys) | (row_union_keys & aggregation_keys) | (coalesce_keys & row_union_keys)
         if ambiguous:
             raise OrchestrationInvariantError(
-                f"Barrier-key namespace collision between coalesce names and aggregation node ids: {sorted(ambiguous)}. "
+                f"Barrier-key namespace collision among coalesce names, row_union names and aggregation node ids: {sorted(ambiguous)}. "
                 "The journal restore partition cannot disambiguate BLOCKED rows for these keys."
             )
 
@@ -1964,6 +1975,7 @@ class BarrierRecoveryCoordinator:
         committed_aggregation_output_plans: list[_PreparedAggregationRoute] = []
         recorded_failure_plans: list[_FailedFlushDisposition] = []
         committed_coalesce_plans: list[tuple[CommittedCoalesceResidual, tuple[TokenWorkItem, ...]]] = []
+        failed_coalesce_plans: list[tuple[tuple[str, str], str, tuple[TokenInfo, ...]]] = []
         if self._aggregation_settings:
             members_by_batch: dict[str, list[str]] = {}
             for member in self._execution.get_all_batch_members_for_run(self._run_id):
@@ -2289,15 +2301,17 @@ class BarrierRecoveryCoordinator:
                     for item in released_candidates
                     if item.token_id in member_token_ids
                 }
-                for released_key in sorted(member_keys):
-                    row_union_released_groups.append(
-                        [
-                            item
-                            for item in row_union_items
-                            if (str(item.barrier_key), fork_group_id_by_token_id[item.token_id]) == released_key
-                            and item.token_id not in residual_token_ids
-                        ]
-                    )
+                released_members: dict[tuple[str, str], list[TokenWorkItem]] = {key: [] for key in member_keys}
+                surviving_row_union_items: list[TokenWorkItem] = []
+                for item in row_union_items:
+                    member_key = (str(item.barrier_key), fork_group_id_by_token_id[item.token_id])
+                    if member_key in released_members:
+                        if item.token_id not in residual_token_ids:
+                            released_members[member_key].append(item)
+                    elif item.token_id in row_union_state_ids:
+                        surviving_row_union_items.append(item)
+                row_union_released_groups.extend(released_members[key] for key in sorted(released_members))
+                row_union_items = surviving_row_union_items
                 # A residual without a recorded terminal outcome (crash before
                 # record_token_outcome, or adoption committed but accept()
                 # never ran) has an incomplete audit trail: reset it to
@@ -2309,12 +2323,6 @@ class BarrierRecoveryCoordinator:
                     for item in holdless
                     if (str(item.barrier_key), fork_group_id_by_token_id[item.token_id]) not in released_group_keys
                     or (item.token_id in residual_token_ids and item.token_id not in residual_terminal_ids)
-                ]
-                row_union_items = [
-                    item
-                    for item in row_union_items
-                    if item.token_id in row_union_state_ids
-                    and (str(item.barrier_key), fork_group_id_by_token_id[item.token_id]) not in member_keys
                 ]
 
             if row_union_holdless_items:
@@ -2368,7 +2376,10 @@ class BarrierRecoveryCoordinator:
         # accept() never wrote the PENDING hold node_state (the leader died
         # between steps 1 and 2 of the coalesce intake adoption).
         #
-        # Two sub-cases, identified by whether the group's (coalesce_name,
+        # First recover a committed merge receipt or a failed group whose
+        # recorded member roster is still BLOCKED. Both precede late-row
+        # classification: the group's own members must finish its disposition.
+        # The remaining rows have two sub-cases, identified by whether the group's (coalesce_name,
         # fork_group_id) key is Landscape-completed via
         # get_completed_group_ids_for_nodes — re-keyed (elspeth-14660ce1c0,
         # F-1): the a195a3512 checkpoint report flagged this classification
@@ -2395,29 +2406,27 @@ class BarrierRecoveryCoordinator:
         coalesce_holdless_items: list[TokenWorkItem] = []
         if coalesce_items:
             recovered_coalesce_member_ids: set[str] = set()
+            # Sibling forks may share a source row. Partition by the same
+            # closer and fork identity used by the durable receipt lookup.
+            groups_by_node: dict[str, dict[str, list[TokenWorkItem]]] = {str(name): {} for name in self._coalesce_node_ids}
+            coalesce_fork_group_id_by_token_id: dict[str, str] = {}
+            for item in coalesce_items:
+                group_id = path_fork_group_id(item.lineage_path)
+                if group_id is None:
+                    raise AuditIntegrityError(
+                        f"Restore reconcile: coalesce journal item for token {item.token_id!r} at "
+                        f"{item.barrier_key!r} (run {self._run_id!r}) has no innermost FORK frame — "
+                        "only forked branch tokens block at a coalesce barrier; journal corruption."
+                    )
+                coalesce_fork_group_id_by_token_id[item.token_id] = group_id
+                node_groups = groups_by_node[str(item.barrier_key)]
+                if group_id not in node_groups:
+                    node_groups[group_id] = []
+                node_groups[group_id].append(item)
             for coalesce_name, coalesce_node_id in self._coalesce_node_ids.items():
-                node_items = [item for item in coalesce_items if item.barrier_key == str(coalesce_name)]
-                # elspeth-8655045f98 (arch-M1 site #4): group identity, not
-                # row_id — two sibling fork groups can share row_id and each
-                # commit their own completed coalesce_effects row at this
-                # node; a row_id-keyed loop lumps their BLOCKED items
-                # together and asks get_committed_coalesce_residual a
-                # row-scoped question the durable ledger can no longer
-                # answer with one row. Same derivation shape as the
-                # holdless-reconcile classification below.
-                coalesce_residual_group_ids_by_token_id: dict[str, str] = {}
-                for item in node_items:
-                    group_id = path_fork_group_id(item.lineage_path)
-                    if group_id is None:
-                        raise AuditIntegrityError(
-                            f"Restore reconcile: coalesce journal item for token {item.token_id!r} at "
-                            f"{item.barrier_key!r} (run {self._run_id!r}) has no innermost FORK frame — "
-                            "only forked branch tokens block at a coalesce barrier; journal corruption."
-                        )
-                    coalesce_residual_group_ids_by_token_id[item.token_id] = group_id
-                group_ids = sorted(set(coalesce_residual_group_ids_by_token_id.values()))
-                for group_id in group_ids:
-                    group_items = tuple(item for item in node_items if coalesce_residual_group_ids_by_token_id[item.token_id] == group_id)
+                node_groups = groups_by_node[str(coalesce_name)]
+                for group_id in sorted(node_groups):
+                    group_items = node_groups[group_id]
                     coalesce_residual = self._barrier_restore_reads.get_committed_coalesce_residual(
                         self._run_id,
                         coalesce_node_id=str(coalesce_node_id),
@@ -2426,6 +2435,22 @@ class BarrierRecoveryCoordinator:
                         blocked_token_ids=tuple(item.token_id for item in group_items),
                     )
                     if coalesce_residual is None:
+                        if any(item.token_id not in coalesce_state_ids for item in group_items):
+                            failure = self._barrier_restore_reads.get_recorded_coalesce_failure(
+                                self._run_id, str(coalesce_node_id), group_items
+                            )
+                            if failure is not None:
+                                reason, member_items = failure
+                                members = tuple(
+                                    token_from_journal_item(
+                                        item,
+                                        attempt_offset=attempt_offsets[item.token_id],
+                                        resume_checkpoint_id=restore.resume_checkpoint_id,
+                                    )
+                                    for item in member_items
+                                )
+                                failed_coalesce_plans.append(((str(coalesce_name), group_id), reason, members))
+                                recovered_coalesce_member_ids.update(item.token_id for item in member_items)
                         continue
                     if self._complete_committed_coalesce_residual is None:
                         raise OrchestrationInvariantError(
@@ -2444,20 +2469,6 @@ class BarrierRecoveryCoordinator:
 
             holdless = [item for item in coalesce_items if item.token_id not in coalesce_state_ids]
             if holdless:
-                # Group identity for classification (F-1): derived from each
-                # item's innermost FORK frame, not row_id. scope_row_id below
-                # stays item.row_id deliberately — a different, row-scoped
-                # concept, same split as the coalesce/row_union live paths.
-                coalesce_fork_group_id_by_token_id: dict[str, str] = {}
-                for item in holdless:
-                    group_id = path_fork_group_id(item.lineage_path)
-                    if group_id is None:
-                        raise AuditIntegrityError(
-                            f"Restore reconcile: coalesce journal item for token {item.token_id!r} at "
-                            f"{item.barrier_key!r} (run {self._run_id!r}) has no innermost FORK frame — "
-                            "only forked branch tokens block at a coalesce barrier; journal corruption."
-                        )
-                    coalesce_fork_group_id_by_token_id[item.token_id] = group_id
                 # Resolve the Landscape completed set once for all holdless groups.
                 node_id_to_coalesce_name: dict[str, str] = {str(nid): str(name) for name, nid in self._coalesce_node_ids.items()}
                 completed_pairs = self._barrier_restore_reads.get_completed_group_ids_for_nodes(
@@ -2533,9 +2544,9 @@ class BarrierRecoveryCoordinator:
         # spec §6.2/§E.4: the durable group_losses ledger is the restore
         # source of truth for lost_branches across takeover — read the FULL
         # table regardless of adopted_epoch (stated requirement); the D3
-        # checkpoint scalar is retained as a cross-check only (union, table
-        # wins on a reason disagreement — the first durable record may
-        # already have fired a must-fail policy).
+        # checkpoint scalar is retained as a cross-check (the ledger wins
+        # on a reason disagreement). Intake owns delivery of an escalation
+        # whose adoption has not committed.
         durable_group_losses = (
             self._scheduler.list_group_losses(
                 run_id=self._run_id,
@@ -2547,7 +2558,9 @@ class BarrierRecoveryCoordinator:
         effective_coalesce_scalars: dict[tuple[str, str], CoalescePendingScalars] = dict(scalars.coalesce)
         if self._coalesce_executor is not None:
             for loss in durable_group_losses:
-                if loss.closer_name in row_union_keys:
+                # Seeding an undelivered escalation could close the group in
+                # the restore sweep before intake adopts a scheduled sibling.
+                if loss.reason == GROUP_FAILED_REASON and loss.adopted_epoch is None:
                     continue
                 # WS4 Task 9 (C-2): keyed directly on loss.group_id — the
                 # durable group_losses ledger already carries the group id
@@ -2645,6 +2658,8 @@ class BarrierRecoveryCoordinator:
                 resume_checkpoint_id=restore.resume_checkpoint_id,
                 now=now,
             )
+            for key, reason, members in failed_coalesce_plans:
+                self._coalesce_executor.retain_recorded_failure(key, reason, members)
 
         if self._row_union_executor is not None:
             from elspeth.engine.row_union_executor import RowUnionRestoreEntry

@@ -97,7 +97,8 @@ import time
 from datetime import datetime
 from typing import TYPE_CHECKING, Protocol
 
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DisconnectionError, InterfaceError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from elspeth.contracts.coordination import (
     DEFAULT_RUN_HEARTBEAT_SECONDS,
@@ -130,10 +131,6 @@ logger = logging.getLogger(__name__)
 
 # How long to wait between idle polls (no READY work found).
 _IDLE_POLL_SECONDS: float = 2.0
-
-# After no live leader is detected, allow up to this many seconds for the
-# current claim to complete before taking no further claims.
-_SEAT_DEAD_GRACE_SECONDS: float = 5.0
 
 
 class FollowerWorkSource(Protocol):
@@ -188,8 +185,6 @@ class FollowerProcessor:
         polling.
     factory:
         :class:`RecorderFactory` for run-status read-backs.
-    clock:
-        Optional clock injection for tests.
     heartbeat_seconds:
         Beat cadence for the heartbeat thread (default 15 s).
     window_seconds:
@@ -213,7 +208,6 @@ class FollowerProcessor:
         member_token: WorkerMembershipToken,
         run_coordination: RunCoordinationRepository,
         factory: RecorderFactory,
-        clock: Clock | None = None,
         heartbeat_seconds: float = DEFAULT_RUN_HEARTBEAT_SECONDS,
         window_seconds: float = DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
         idle_poll_seconds: float = _IDLE_POLL_SECONDS,
@@ -229,10 +223,8 @@ class FollowerProcessor:
         self._window_seconds = window_seconds
         self._idle_poll_seconds = idle_poll_seconds
         self._wait_fn: Callable[[float], None] = wait_fn if wait_fn is not None else time.sleep
-        from elspeth.engine.clock import DEFAULT_CLOCK
         from elspeth.engine.spans import SpanFactory
 
-        self._clock = clock if clock is not None else DEFAULT_CLOCK
         self._span_factory = span_factory if span_factory is not None else SpanFactory()
         self._trace_started_at = trace_started_at
         # The terminal status the last _run_is_terminal() read; None until a
@@ -275,32 +267,35 @@ class FollowerProcessor:
         Any other exception stops the heartbeat, departs the worker, and
         propagates unchanged through the common teardown seam.
         """
-        if self._trace_started_at is None:
-            # Direct test construction predates telemetry-backed spans. The
-            # production builder always supplies the durable run start below.
-            return self._run_bound(ctx)
+        heartbeat: RunHeartbeatThread | None = None
+        try:
+            heartbeat = RunHeartbeatThread(
+                self._run_coordination,
+                member_token=self._token,
+                heartbeat_seconds=self._heartbeat_seconds,
+                window_seconds=self._window_seconds,
+            )
+            if self._trace_started_at is None:
+                return self._run_bound(ctx, heartbeat)
+            with self._span_factory.trace_scope(self._token.run_id, self._trace_started_at):
+                return self._run_bound(ctx, heartbeat)
+        finally:
+            # Admission predates trace binding and heartbeat startup.
+            try:
+                self._best_effort_depart()
+            finally:
+                if heartbeat is not None:
+                    heartbeat.raise_fatal_failure()
 
-        # Followers do not fabricate a leader/run parent. The scope binds the
-        # joined run's durable trace identity so follower row spans are honest
-        # roots in the same trace even though they execute in another process.
-        with self._span_factory.trace_scope(self._token.run_id, self._trace_started_at):
-            return self._run_bound(ctx)
-
-    def _run_bound(self, ctx: PluginContext) -> RunStatus | None:
+    def _run_bound(self, ctx: PluginContext, heartbeat: RunHeartbeatThread) -> RunStatus | None:
         """Drive the follower while any production trace scope is active."""
-        heartbeat = RunHeartbeatThread(
-            self._run_coordination,
-            member_token=self._token,
-            heartbeat_seconds=self._heartbeat_seconds,
-            window_seconds=self._window_seconds,
-        )
-        heartbeat.start()
         terminal_exit = False
         # A Tier-1 error found inside a membership loss, and its own cause,
         # context and suppression flag as the processing raised it.
         tier_1_error: BaseException | None = None
         tier_1_links: tuple[BaseException | None, BaseException | None, bool] = (None, None, False)
         try:
+            heartbeat.start()
             self._drain_loop(ctx, heartbeat)
         except RunMembershipLostError as exc:
             # A drain pass can lose membership mid-pass when the leader's
@@ -389,20 +384,10 @@ class FollowerProcessor:
                 # processing raised it, and a cleanup failure below that
                 # supersedes it still carries it, chain and all, as context.
                 tier_1_error.__cause__, tier_1_error.__context__, tier_1_error.__suppress_context__ = tier_1_links
-            try:
-                if terminal_exit:
-                    heartbeat.stop(final_beat=False)
-                else:
-                    heartbeat.stop()
-            finally:
-                # Every exit abandons this single-use worker identity. The
-                # named exception arms above deliberately do not depart on
-                # their own: one teardown seam keeps expected and unexpected
-                # traversal failures from leaving an ACTIVE registry row.
-                try:
-                    self._best_effort_depart()
-                finally:
-                    heartbeat.raise_fatal_failure()
+            if terminal_exit:
+                heartbeat.stop(final_beat=False)
+            else:
+                heartbeat.stop()
 
     def _tier_1_error_noting_membership_loss(self, membership_loss: BaseException) -> BaseException | None:
         """Return a Tier-1 error from the membership loss's chain, noted with the loss, or None."""
@@ -542,11 +527,9 @@ class FollowerProcessor:
         ``depart_worker`` is atomic (one membership-fenced transaction: fence,
         departure CAS, event insert) and reifies the benign "finalize already
         departed this row" race as a normal return (the fence's refusal is the
-        verb's declared no-op), so the only residual failure it is entitled to
-        contain is an ``OperationalError`` (including lock contention and
-        connection loss; the class does not prove transience). It is recorded at
-        WARNING and contained: coordination-event writes are loss-tolerant, and
-        a worker whose depart did not persist is reclaimed by lease expiry.
+        verb's declared no-op). Operational, driver connection, and pool
+        failures are recorded at WARNING. Lease expiry reclaims a worker
+        whose departure could not persist.
         Anything else — an ``IntegrityError`` (the CAS and audit-event insert
         share one transaction, so a constraint failure there is corruption
         evidence, not an established race), Tier-1 audit-integrity errors,
@@ -554,7 +537,7 @@ class FollowerProcessor:
         """
         try:
             self._run_coordination.depart_worker(member_token=self._token)
-        except OperationalError:
+        except (OperationalError, InterfaceError, DisconnectionError, PoolTimeoutError):
             logger.warning(
                 "follower %r: depart_worker hit an operational DB failure; lease expiry will reclaim the seat",
                 self._token.worker_id,
@@ -722,7 +705,6 @@ def build_follower_processor(
         member_token=member_token,
         run_coordination=factory.run_coordination,
         factory=factory,
-        clock=clock,
         span_factory=span_factory,
         trace_started_at=durable_run.started_at,
     )

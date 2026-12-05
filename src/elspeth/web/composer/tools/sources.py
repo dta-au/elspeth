@@ -56,6 +56,7 @@ from elspeth.web.composer.tools._common import (
     _STEP_DESCRIPTION_DESCRIPTION,
     EmptyToolArgumentsModel,
     FailureRouteChoiceError,
+    OmittedFailureRoute,
     ToolContext,
     ToolResult,
     _apply_merge_patch,
@@ -83,6 +84,7 @@ from elspeth.web.composer.tools._common import (
     _validate_source_path,
     resolve_failure_route_choice,
     review_reconciliation_failure_message,
+    supplied_failure_route,
 )
 from elspeth.web.composer.tools.blobs import (
     _BLOB_ID_UUID_ERROR,
@@ -1151,11 +1153,11 @@ def _execute_set_source(
 
     try:
         on_vf = resolve_failure_route_choice(
-            validated.on_validation_failure,
-            supplied="on_validation_failure" in validated.model_fields_set,
+            supplied_failure_route(validated.on_validation_failure)
+            if "on_validation_failure" in validated.model_fields_set
+            else OmittedFailureRoute(previous=state.sources[source_name].on_validation_failure if source_name in state.sources else None),
             field="on_validation_failure",
-            previous=state.sources[source_name].on_validation_failure if source_name in state.sources else None,
-        )
+        ).value
     except FailureRouteChoiceError as exc:
         return _saved_graph_rejection_result(
             state, str(exc), error_code="failure_route_required", rejected_component=_source_component_id(source_name)
@@ -1296,11 +1298,11 @@ def _execute_set_source_from_blob(
 
     try:
         on_vf = resolve_failure_route_choice(
-            validated.on_validation_failure,
-            supplied="on_validation_failure" in validated.model_fields_set,
+            supplied_failure_route(validated.on_validation_failure)
+            if "on_validation_failure" in validated.model_fields_set
+            else OmittedFailureRoute(previous=state.sources[source_name].on_validation_failure if source_name in state.sources else None),
             field="on_validation_failure",
-            previous=state.sources[source_name].on_validation_failure if source_name in state.sources else None,
-        )
+        ).value
     except FailureRouteChoiceError as exc:
         return _saved_graph_rejection_result(
             state, str(exc), error_code="failure_route_required", rejected_component=_source_component_id(source_name)
@@ -1591,11 +1593,11 @@ def _execute_set_source_from_blobs(
         )
     try:
         on_vf = resolve_failure_route_choice(
-            validated.on_validation_failure,
-            supplied="on_validation_failure" in validated.model_fields_set,
+            supplied_failure_route(validated.on_validation_failure)
+            if "on_validation_failure" in validated.model_fields_set
+            else OmittedFailureRoute(previous=state.sources[source_name].on_validation_failure if source_name in state.sources else None),
             field="on_validation_failure",
-            previous=state.sources[source_name].on_validation_failure if source_name in state.sources else None,
-        )
+        ).value
     except FailureRouteChoiceError as exc:
         return _saved_graph_rejection_result(
             state, str(exc), error_code="failure_route_required", rejected_component=_source_component_id(source_name)

@@ -853,3 +853,33 @@ async def test_owned_physical_receipt_reaches_private_sql_read_without_reaccount
     finally:
         authority.release(context)
         engine.dispose()
+
+
+def test_diagnostic_evidence_identity_keeps_domain_and_raw_utf8_correlation() -> None:
+    from elspeth.web.composer.diagnostic_evidence import diagnostic_evidence_identity
+
+    correlation = " provider:雪/row \n"
+    digest = "9a2423fba1f3fc65652dc79bf8aa288f015850e025382be2ecb0c94f336360ff"
+    identities = {
+        "tool-authoring": diagnostic_evidence_identity("tool-authoring", correlation),
+        "tool-failure": diagnostic_evidence_identity("tool-failure", correlation),
+        "provider-failure": diagnostic_evidence_identity("provider-failure", correlation),
+        "provider-request": diagnostic_evidence_identity("provider-request", correlation),
+        "planner-candidate": diagnostic_evidence_identity("planner-candidate", correlation),
+        "operation-failure": diagnostic_evidence_identity("operation-failure", correlation),
+    }
+    assert identities == {domain: f"{domain}:{digest}" for domain in identities}
+    bad_domain = json.loads('"planner-candiate"')
+    with pytest.raises(AuditIntegrityError, match="Unknown private evidence identity domain"):
+        diagnostic_evidence_identity(bad_domain, correlation)
+
+
+def test_each_declared_private_evidence_domain_is_accepted_by_the_runtime_guard() -> None:
+    from typing import get_args
+
+    from elspeth.web.composer.diagnostic_evidence import DiagnosticEvidenceDomain, diagnostic_evidence_identity
+
+    domains = get_args(DiagnosticEvidenceDomain.__value__)
+    assert domains
+    for domain in domains:
+        assert diagnostic_evidence_identity(domain, "").split(":", maxsplit=1)[0] == domain

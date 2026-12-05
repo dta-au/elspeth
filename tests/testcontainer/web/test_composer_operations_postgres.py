@@ -147,7 +147,7 @@ from tests.unit.web.coordination.test_graph_recovery_persistence import (
     test_park_preserves_current_unpersisted_candidate as test_park_preserves_current_unpersisted_candidate,
 )
 from tests.unit.web.coordination.test_graph_recovery_persistence import (
-    test_safe_checkpoint_skips_lossy_unknown_graph_fields as test_safe_checkpoint_skips_lossy_unknown_graph_fields,
+    test_safe_checkpoint_skips_unreadable_draft_without_rewriting_it as test_safe_checkpoint_skips_unreadable_draft_without_rewriting_it,
 )
 from tests.unit.web.coordination.test_graph_recovery_persistence import (
     test_safe_reset_empty_fallback_and_terminal_are_atomic as test_safe_reset_empty_fallback_and_terminal_are_atomic,
