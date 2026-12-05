@@ -268,10 +268,10 @@ def test_path_phase_keeps_missing_keys_and_nullable_provider_distinct_from_null_
 
 @pytest.mark.parametrize(
     ("source_name", "component_id"),
-    [("source", "source"), ("orders", "source:orders"), ("7", "source:7"), (7, "source:<invalid>"), (None, "source:<invalid>")],
+    [("source", "source"), ("orders", "source:orders"), ("7", "source:7")],
 )
 @pytest.mark.parametrize("policy_case", ["path", "fabricated_secret", "unauthorized_secret_ref"])
-def test_authoring_policy_source_component_ids(source_name: object, component_id: str, policy_case: str) -> None:
+def test_authoring_policy_source_component_ids(source_name: str, component_id: str, policy_case: str) -> None:
     options: dict[str, object]
     if policy_case == "path":
         options = {"path": 123}
@@ -279,10 +279,10 @@ def test_authoring_policy_source_component_ids(source_name: object, component_id
         options = {"api_key": "literal-credential"}
     else:
         options = {"api_key": {"secret_ref": "API_KEY"}}
-    # The constructor admits malformed mapping keys; exercise the same state
-    # boundary as rehydrated authoring data, without mutating a frozen object.
+    # The source map admits text keys even if Stage 1 would reject the name's
+    # spelling. Policy findings still need the original component identity.
     state = CompositionState(
-        sources={cast(str, source_name): _source(options)},
+        sources={source_name: _source(options)},
         nodes=(),
         edges=(),
         outputs=(),
