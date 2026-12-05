@@ -77,3 +77,67 @@ def test_scanner_flags_broad_handlers_but_not_typed_handlers(caught: str, outcom
 
 def test_execution_route_not_found_requires_more_than_value_error() -> None:
     assert _broad_not_found_lines(_ROUTES.read_text(encoding="utf-8")) == []
+
+
+# Every handler in the execution routes that catches ValueError, by enclosing function and caught types, in
+# source order. The outcome scan above sees only a not-found answer written inside the handler; a handler that
+# sets a flag and answers not-found after the ``try`` is invisible to it. Pinning the exact set means any new or
+# widened ValueError handler fails here until it is reviewed for the same defect.
+_REVIEWED_VALUE_ERROR_HANDLERS: tuple[tuple[str, str], ...] = (
+    # Client Range header parse -> 416.
+    ("_parse_single_range", "ValueError"),
+    # Landscape accounting loader failure -> run integrity error (500).
+    ("_load_run_status_snapshot_with_accounting", "ValueError"),
+    # Ownership read fault -> log, close 1011, re-raise.
+    ("create_execution_router.websocket_run_progress", "ValueError"),
+    # Seed and idle status projection faults -> log, close 1011, re-raise.
+    ("create_execution_router.websocket_run_progress", "(ValueError, _RunStatusIntegrityError)"),
+    ("create_execution_router.websocket_run_progress", "(ValueError, _RunStatusIntegrityError)"),
+    # Client run id parse only (the try holds nothing else) -> 4004.
+    ("_poll_durable_run_progress", "ValueError"),
+    # Durable poll internal faults -> log, close 1011, re-raise.
+    (
+        "_poll_durable_run_progress",
+        "(ValueError, contract_errors.AuditIntegrityError, _RunStatusIntegrityError, RunSessionIntegrityError)",
+    ),
+)
+
+
+def _value_error_handlers(source: str) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+
+    def visit(node: ast.AST, scope: tuple[str, ...]) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                visit(child, (*scope, child.name))
+                continue
+            if (
+                isinstance(child, ast.ExceptHandler)
+                and child.type is not None
+                and any(_named(caught, "ValueError") for caught in ast.walk(child.type))
+            ):
+                found.append((".".join(scope), ast.unparse(child.type)))
+            visit(child, scope)
+
+    visit(ast.parse(source), ())
+    return found
+
+
+def test_value_error_handler_inventory_detects_a_flag_form_not_found() -> None:
+    source = dedent("""\
+        async def probe():
+            try:
+                owned = await read_run()
+            except RunNotFoundError:
+                owned = False
+            if not owned:
+                await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE)
+        """)
+    widened = source.replace("except RunNotFoundError:", "except ValueError:")
+    assert _broad_not_found_lines(widened) == []
+    assert _value_error_handlers(source) == []
+    assert _value_error_handlers(widened) == [("probe", "ValueError")]
+
+
+def test_execution_route_value_error_handlers_are_the_reviewed_set() -> None:
+    assert tuple(_value_error_handlers(_ROUTES.read_text(encoding="utf-8"))) == _REVIEWED_VALUE_ERROR_HANDLERS
