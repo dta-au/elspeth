@@ -171,7 +171,7 @@ def compose_review_reply_unavailable_message(content: str) -> str:
 # Every END block reason, explicitly: a review that could not finish, or one
 # that ran and did not admit the reply. A reason missing here raises rather
 # than claiming the review ran.
-_REVIEW_REPLY_SUFFIX_BY_REASON: Final[Mapping[str, str]] = MappingProxyType(
+_REVIEW_REPLY_SUFFIX_BY_REASON: Final[Mapping[AdvisorTerminalBlockReason, str]] = MappingProxyType(
     {
         "unavailable": _REVIEW_REPLY_UNREVIEWED_SUFFIX,
         "malformed": _REVIEW_REPLY_UNREVIEWED_SUFFIX,
@@ -1280,7 +1280,9 @@ def compose_interpretation_review_handoff_message(
     return content + suffix
 
 
-def advisor_signoff_pending_handoff_wording(*, reason: str, findings: str, findings_backend_authored: bool = False) -> str:
+def advisor_signoff_pending_handoff_wording(
+    *, reason: AdvisorTerminalBlockReason, findings: str, findings_backend_authored: bool = False
+) -> str:
     """Return the appended check's detail for a PRESERVED pending handoff.
 
     Deliberately not ``_advisor_signoff_blocked_wording``: that pair is shared
@@ -1308,7 +1310,9 @@ def advisor_signoff_pending_handoff_wording(*, reason: str, findings: str, findi
         if findings_backend_authored and findings:
             return f"{_ADVISOR_SIGNOFF_PENDING_HANDOFF_FLAGGED_DETAIL} {findings}"
         return _ADVISOR_SIGNOFF_PENDING_HANDOFF_FLAGGED_DETAIL
-    return f"{_ADVISOR_SIGNOFF_PENDING_HANDOFF_UNRENDERED_DETAIL} {findings}"
+    if reason in {"unavailable", "request_rejected", "malformed", "budget_exhausted", "prior_call_cost_unknown", "publication_withheld"}:
+        return f"{_ADVISOR_SIGNOFF_PENDING_HANDOFF_UNRENDERED_DETAIL} {findings}"
+    raise AuditIntegrityError(f"Pending handoff has no wording for END block reason {reason!r}")
 
 
 def _tool_failure_detail(payload: Mapping[str, Any]) -> str:
