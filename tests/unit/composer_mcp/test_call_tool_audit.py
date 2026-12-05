@@ -1010,7 +1010,12 @@ async def test_diff_pipeline_uses_saved_baseline_from_sdk_on_each_read(tmp_path:
             assert response["data"]["total_changes"] == 1
         else:
             assert "sources" not in response["data"] and response["data"]["total_changes"] == 0
-        assert probe.invocations[-1].status == ComposerToolStatus.SUCCESS
+        invocation = probe.invocations[-1]
+        assert invocation.status is ComposerToolStatus.SUCCESS and invocation.tool_name == "diff_pipeline"
+        assert invocation.version_before == invocation.version_after == current.version
+        canonical = json.dumps(response, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        assert invocation.result_canonical == canonical
+        assert invocation.result_hash == hashlib.sha256(canonical.encode()).hexdigest()
 
     assert path.read_bytes() == saved_bytes and manager.checkout(saved_id) == saved_checkout
 
