@@ -22,6 +22,7 @@ from elspeth.web.composer.pipeline_proposal import (
     OWNED_COMPOSITION_STATE_AUTHORITY,
     AbsentBase,
     PipelineProposal,
+    _project_owned_composition_state,
     is_owned_composition_state_authority,
     owned_composition_state_authority,
     owned_composition_state_execution_arguments,
@@ -185,8 +186,7 @@ def test_owned_state_review_projection_does_not_mutate_serialized_options(monkey
 
 @pytest.mark.parametrize("mutation", ["extra", "missing", "wrong_kind", "bad_version"])
 def test_owned_state_authority_rejects_malformed_closed_shapes(mutation: str) -> None:
-    authority = owned_composition_state_authority(_state())
-    malformed = deepcopy(authority)
+    malformed = _project_owned_composition_state(_state())
     version: object = 1
     if mutation == "extra":
         malformed["version"] = 7

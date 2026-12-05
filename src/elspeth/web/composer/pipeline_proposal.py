@@ -30,6 +30,7 @@ from elspeth.contracts.composer_state import (
     CompositionSourcePayload,
     CompositionStatePayload,
 )
+from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import FrozenJsonArray, deep_thaw, freeze_fields
 from elspeth.core.canonical import canonical_json, stable_hash
@@ -49,25 +50,6 @@ _DRAFT_HASH_SCHEMA = "composer.pipeline-proposal-envelope.v4"
 _REVIEWED_ANCHOR_SCHEMA = "composer.reviewed-anchors.v1"
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 OWNED_COMPOSITION_STATE_AUTHORITY: Final = "owned_composition_state.v1"
-_OWNED_COMPOSITION_STATE_FIELDS = frozenset(
-    {
-        "authority_kind",
-        "sources",
-        "nodes",
-        "edges",
-        "outputs",
-        "metadata",
-    }
-)
-_PROPOSAL_FIELDS = frozenset(
-    {
-        "pipeline",
-        "draft_hash",
-        "base",
-        "repair_count",
-        "skill_hash",
-    }
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +96,17 @@ class OwnedCompositionStateAuthorityData(CompositionContentPayload):
     """Closed proposer-owned state after its current shape and exact round trip."""
 
     authority_kind: Literal["owned_composition_state.v1"]
+
+
+def _payload_field_names(schema: type) -> frozenset[str]:
+    required, optional = resolve_payload_schema_key_sets(schema)
+    return required | optional
+
+
+_OWNED_COMPOSITION_STATE_FIELDS = _payload_field_names(OwnedCompositionStateAuthorityData)
+_PROPOSAL_FIELDS = _payload_field_names(PipelineProposalData)
+_ABSENT_BASE_FIELDS = frozenset(field.name for field in dataclass_fields(AbsentBase))
+_PRESENT_BASE_FIELDS = frozenset(field.name for field in dataclass_fields(PresentBase))
 
 
 class _OwnedCompositionExecutionOutput(TypedDict):
@@ -681,11 +674,11 @@ class PipelineProposal:
         base_mapping = cast(Mapping[str, Any], raw_base)
         base_kind = base_mapping["kind"] if "kind" in base_mapping else None
         if base_kind == "absent":
-            if set(base_mapping) != {"kind"}:
+            if set(base_mapping) != _ABSENT_BASE_FIELDS:
                 raise AuditIntegrityError("AbsentBase persisted fields are malformed")
             base: ProposalBase = AbsentBase()
         elif base_kind == "present":
-            if set(base_mapping) != {"kind", "state_id", "composition_content_hash"}:
+            if set(base_mapping) != _PRESENT_BASE_FIELDS:
                 raise AuditIntegrityError("PresentBase persisted fields are malformed")
             state_id_text = _canonical_uuid_text(base_mapping["state_id"], "base.state_id")
             base = PresentBase(
