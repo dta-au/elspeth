@@ -114,7 +114,8 @@ def _assert_tool_argument_error_response_and_audit(response, probe: _ProbeRecord
 
 
 @pytest.mark.asyncio
-async def test_full_diagnostic_read_matches_web_and_preserves_saved_state(tmp_path: Path) -> None:
+@pytest.mark.parametrize("case", ["full", "blob_full"])
+async def test_full_diagnostic_read_matches_web_and_preserves_saved_state(tmp_path: Path, case: str) -> None:
     catalog = create_catalog_service()
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
     web_catalog = PolicyCatalogView.for_trained_operator(catalog, snapshot)
@@ -122,7 +123,7 @@ async def test_full_diagnostic_read_matches_web_and_preserves_saved_state(tmp_pa
     server = create_server(catalog, tmp_path, recorder=probe, runtime_preflight=None, runtime_preflight_settings_hash=None)
     manager = SessionManager(tmp_path)
     saved_id, _ = manager.new_session()
-    state, _ = state_cases()["full"]
+    state, _ = state_cases()[case]
     path = manager.save(saved_id, state)
     saved_bytes = path.read_bytes()
     checkout = manager.checkout(saved_id)
@@ -148,11 +149,22 @@ async def test_full_diagnostic_read_matches_web_and_preserves_saved_state(tmp_pa
             "resolved_component": "full",
             "accepted_full_state_aliases": ["", "full", "all", "pipeline"],
         }
-        assert response["state"] == checkout.state.to_dict()
+        expected_state = checkout.state.to_dict()
+        invocation = probe.invocations[-1]
+        assert invocation.status is ComposerToolStatus.SUCCESS
+        if case == "blob_full":
+            stored_options = expected_state["sources"]["source"]["options"]
+            original_path = stored_options["path"]
+            assert original_path == "/internal/blobs/session/data.csv"
+            assert original_path in saved_bytes.decode()
+            stored_options["path"] = "<redacted-blob-source-path>"
+            assert response["data"]["sources"]["source"]["options"]["path"] == stored_options["path"]
+            assert original_path not in mcp.root.content[0].text
+            assert invocation.result_canonical is not None and original_path not in invocation.result_canonical
+        assert response["state"] == expected_state
         assert response["state"]["outputs"][0]["name"] == "out"
         assert "description" not in response["state"]["outputs"][0]
         assert response["version"] == web_response["version"] == checkout.state.version
-        assert probe.invocations[-1].status == ComposerToolStatus.SUCCESS
 
     args_with_null = {"component": None}
     rejected = await _call_handler(server.request_handlers, "get_pipeline_state", args_with_null)

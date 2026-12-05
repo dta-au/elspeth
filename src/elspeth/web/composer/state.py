@@ -23,6 +23,7 @@ from pydantic import TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
 
 from elspeth.contracts.composer_state import (
+    CompositionEdgePayload,
     CompositionJsonObject,
     CompositionNodePayload,
     CompositionObjectPayload,
@@ -8848,6 +8849,89 @@ def _deferred_sink_notice(output: OutputSpec) -> ValidationEntry:
     )
 
 
+def _serialize_composition_source(source: SourceSpec) -> CompositionSourcePayload:
+    source_dict: CompositionSourcePayload = {
+        "plugin": _restore_text(source.plugin, "source.plugin"),
+        "on_success": _restore_text(source.on_success, "source.on_success"),
+        "options": _write_config_object(source.options, "source.options"),
+        "on_validation_failure": _restore_text(source.on_validation_failure, "source.on_validation_failure"),
+    }
+    # Optional fields serialise only when present so states authored
+    # before ``description`` existed keep byte-identical dicts (and
+    # therefore stable composition_content_hash values).
+    if source.description is not None:
+        source_dict["description"] = _restore_text(source.description, "source.description")
+    return source_dict
+
+
+def _serialize_composition_node(node: NodeSpec) -> CompositionNodePayload:
+    node_dict: CompositionNodePayload = {
+        "id": _restore_text(node.id, "node.id"),
+        "node_type": _restore_node_type(node.node_type),
+        "plugin": _restore_nullable_text(node.plugin, "node.plugin"),
+        "input": _restore_text(node.input, "node.input"),
+        "on_success": _restore_nullable_text(node.on_success, "node.on_success"),
+        "on_error": _restore_nullable_text(node.on_error, "node.on_error"),
+        "options": _write_config_object(node.options, "node.options"),
+    }
+    if node_dict["node_type"] == "coalesce" and (node.policy is None or node.merge is None):
+        raise CompositionNormalizationMismatchError("stored coalesce node must carry its explicit policy and merge")
+    if node.condition is not None:
+        node_dict["condition"] = _restore_text(node.condition, "node.condition")
+    if node.routes is not None:
+        node_dict["routes"] = _project_text_map(node.routes, "node.routes")
+    if node.fork_to is not None:
+        node_dict["fork_to"] = _project_text_array(node.fork_to, "node.fork_to")
+    if node.branches is not None:
+        branches = _serialize_branches(node.branches)
+        if node_dict["node_type"] == "row_union" and type(branches) is list and len(branches) == len(set(branches)):
+            raise CompositionNormalizationMismatchError("stored distinct row-union branches must be an object")
+        node_dict["branches"] = branches
+    if node.policy is not None:
+        node_dict["policy"] = _restore_text(node.policy, "node.policy")
+    if node.merge is not None:
+        node_dict["merge"] = _restore_text(node.merge, "node.merge")
+    if node.trigger is not None:
+        node_dict["trigger"] = _write_config_object(node.trigger, "node.trigger")
+    if node.output_mode is not None:
+        node_dict["output_mode"] = _restore_text(node.output_mode, "node.output_mode")
+    if node.expected_output_count is not None:
+        node_dict["expected_output_count"] = _restore_integer(node.expected_output_count, "node.expected_output_count")
+    if node.timeout_seconds is not None:
+        node_dict["timeout_seconds"] = _restore_finite_number(node.timeout_seconds, "node.timeout_seconds")
+    if node.description is not None:
+        node_dict["description"] = _restore_text(node.description, "node.description")
+    if node.scope_name is not None:
+        node_dict["scope_name"] = _restore_text(node.scope_name, "node.scope_name")
+    if node.scope_opener is not None:
+        node_dict["scope_opener"] = _restore_text(node.scope_opener, "node.scope_opener")
+    if node.scope_policy is not None:
+        node_dict["scope_policy"] = _restore_text(node.scope_policy, "node.scope_policy")
+    return node_dict
+
+
+def _serialize_composition_edge(edge: EdgeSpec) -> CompositionEdgePayload:
+    return {
+        "id": _restore_text(edge.id, "edge.id"),
+        "from_node": _restore_text(edge.from_node, "edge.from_node"),
+        "to_node": _restore_text(edge.to_node, "edge.to_node"),
+        "edge_type": _restore_edge_type(edge.edge_type),
+        "label": _restore_nullable_text(edge.label, "edge.label"),
+    }
+
+
+def _serialize_composition_output(output: OutputSpec) -> CompositionOutputPayload:
+    output_dict: CompositionOutputPayload = {
+        "name": _restore_text(output.name, "output.name"),
+        "plugin": _restore_text(output.plugin, "output.plugin"),
+        "options": _write_config_object(output.options, "output.options"),
+        "on_write_failure": _restore_text(output.on_write_failure, "output.on_write_failure"),
+    }
+    if output.description is not None:
+        output_dict["description"] = _restore_text(output.description, "output.description")
+    return output_dict
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class CompositionState:
     """Immutable, versioned snapshot of a pipeline under construction.
@@ -9012,100 +9096,17 @@ class CompositionState:
         containers as plain JSON. Graph and plugin semantics are not checked.
         """
 
-        result: CompositionStatePayload = {
+        return {
             "version": self.version,
             "metadata": {
                 "name": _restore_metadata_name(self.metadata.name),
                 "description": _restore_text(self.metadata.description, "metadata.description"),
             },
-            "sources": {},
-            "nodes": [],
-            "edges": [],
-            "outputs": [],
+            "sources": {name: _serialize_composition_source(source) for name, source in self.sources.items()},
+            "nodes": [_serialize_composition_node(node) for node in self.nodes],
+            "edges": [_serialize_composition_edge(edge) for edge in self.edges],
+            "outputs": [_serialize_composition_output(output) for output in self.outputs],
         }
-
-        for source_name, source in self.sources.items():
-            source_dict: CompositionSourcePayload = {
-                "plugin": _restore_text(source.plugin, "source.plugin"),
-                "on_success": _restore_text(source.on_success, "source.on_success"),
-                "options": _write_config_object(source.options, "source.options"),
-                "on_validation_failure": _restore_text(source.on_validation_failure, "source.on_validation_failure"),
-            }
-            # Optional fields serialise only when present so states authored
-            # before ``description`` existed keep byte-identical dicts (and
-            # therefore stable composition_content_hash values).
-            if source.description is not None:
-                source_dict["description"] = _restore_text(source.description, "source.description")
-            result["sources"][source_name] = source_dict
-
-        for node in self.nodes:
-            node_dict: CompositionNodePayload = {
-                "id": _restore_text(node.id, "node.id"),
-                "node_type": _restore_node_type(node.node_type),
-                "plugin": _restore_nullable_text(node.plugin, "node.plugin"),
-                "input": _restore_text(node.input, "node.input"),
-                "on_success": _restore_nullable_text(node.on_success, "node.on_success"),
-                "on_error": _restore_nullable_text(node.on_error, "node.on_error"),
-                "options": _write_config_object(node.options, "node.options"),
-            }
-            if node_dict["node_type"] == "coalesce" and (node.policy is None or node.merge is None):
-                raise CompositionNormalizationMismatchError("stored coalesce node must carry its explicit policy and merge")
-            if node.condition is not None:
-                node_dict["condition"] = _restore_text(node.condition, "node.condition")
-            if node.routes is not None:
-                node_dict["routes"] = _project_text_map(node.routes, "node.routes")
-            if node.fork_to is not None:
-                node_dict["fork_to"] = _project_text_array(node.fork_to, "node.fork_to")
-            if node.branches is not None:
-                branches = _serialize_branches(node.branches)
-                if node_dict["node_type"] == "row_union" and type(branches) is list and len(branches) == len(set(branches)):
-                    raise CompositionNormalizationMismatchError("stored distinct row-union branches must be an object")
-                node_dict["branches"] = branches
-            if node.policy is not None:
-                node_dict["policy"] = _restore_text(node.policy, "node.policy")
-            if node.merge is not None:
-                node_dict["merge"] = _restore_text(node.merge, "node.merge")
-            if node.trigger is not None:
-                node_dict["trigger"] = _write_config_object(node.trigger, "node.trigger")
-            if node.output_mode is not None:
-                node_dict["output_mode"] = _restore_text(node.output_mode, "node.output_mode")
-            if node.expected_output_count is not None:
-                node_dict["expected_output_count"] = _restore_integer(node.expected_output_count, "node.expected_output_count")
-            if node.timeout_seconds is not None:
-                node_dict["timeout_seconds"] = _restore_finite_number(node.timeout_seconds, "node.timeout_seconds")
-            if node.description is not None:
-                node_dict["description"] = _restore_text(node.description, "node.description")
-            if node.scope_name is not None:
-                node_dict["scope_name"] = _restore_text(node.scope_name, "node.scope_name")
-            if node.scope_opener is not None:
-                node_dict["scope_opener"] = _restore_text(node.scope_opener, "node.scope_opener")
-            if node.scope_policy is not None:
-                node_dict["scope_policy"] = _restore_text(node.scope_policy, "node.scope_policy")
-            result["nodes"].append(node_dict)
-
-        for edge in self.edges:
-            result["edges"].append(
-                {
-                    "id": _restore_text(edge.id, "edge.id"),
-                    "from_node": _restore_text(edge.from_node, "edge.from_node"),
-                    "to_node": _restore_text(edge.to_node, "edge.to_node"),
-                    "edge_type": _restore_edge_type(edge.edge_type),
-                    "label": _restore_nullable_text(edge.label, "edge.label"),
-                }
-            )
-
-        for output in self.outputs:
-            output_dict: CompositionOutputPayload = {
-                "name": _restore_text(output.name, "output.name"),
-                "plugin": _restore_text(output.plugin, "output.plugin"),
-                "options": _write_config_object(output.options, "output.options"),
-                "on_write_failure": _restore_text(output.on_write_failure, "output.on_write_failure"),
-            }
-            if output.description is not None:
-                output_dict["description"] = _restore_text(output.description, "output.description")
-            result["outputs"].append(output_dict)
-
-        return result
 
     @classmethod
     def from_dict(cls, data: object) -> Self:

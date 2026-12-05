@@ -39,7 +39,7 @@ from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
-from elspeth.contracts.composer_state import CompositionEdgePayload
+from elspeth.contracts.composer_state import CompositionEdgePayload, CompositionJsonObject, CompositionMetadataPayload, NodeType
 from elspeth.contracts.emitted_option import emitted_option_values, env_placeholders_in
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
@@ -70,6 +70,7 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService, PluginKind
 from elspeth.web.catalog.schemas import PluginSchemaInfo, PluginSummary
 from elspeth.web.composer._producer_resolver import published_success_connection
+from elspeth.web.composer._state_json import project_composition_json_object
 from elspeth.web.composer._validation_probe import is_deferred_blob_error, is_inline_content_reference
 from elspeth.web.composer.plugin_policy_disclosure import (
     WEB_PROHIBITED_PLUGIN_EXPLANATION,
@@ -81,7 +82,6 @@ from elspeth.web.composer.redaction import redact_source_storage_path
 from elspeth.web.composer.state import (
     CandidateReviewReferenceFacts,
     CompositionState,
-    EdgeSpec,
     NodeSpec,
     OutputSpec,
     PipelineMetadata,
@@ -92,8 +92,11 @@ from elspeth.web.composer.state import (
     _coalesce_branch_connections,
     _coalesce_branch_names,
     _connection_consumer_claims,
-    _serialize_branches,
+    _serialize_composition_node,
+    _serialize_composition_output,
+    _serialize_composition_source,
 )
+from elspeth.web.composer.state import _serialize_composition_edge as _serialize_edge
 from elspeth.web.composer.tool_result_envelope import APPLIED_COMPONENT_KEYS, ValidationGuidance
 from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.interpretation_state import (
@@ -643,13 +646,6 @@ class _SemanticEdgeContractPayload(TypedDict):
     requirement_code: str
 
 
-class _FullPipelineStateMetadataPayload(TypedDict):
-    """Metadata payload nested in full get_pipeline_state responses."""
-
-    name: object
-    description: object
-
-
 class _FullPipelineStateInspectionPayload(TypedDict):
     """Inspection payload documenting how a full-state alias resolved."""
 
@@ -661,31 +657,31 @@ class _FullPipelineStateInspectionPayload(TypedDict):
 class _DiagnosticSourceStatePayload(TypedDict):
     """A diagnostic source, including an explicit description even when absent from storage."""
 
-    plugin: object
-    on_success: object
-    options: object
-    on_validation_failure: object
-    description: object
+    plugin: str
+    on_success: str
+    options: CompositionJsonObject
+    on_validation_failure: str
+    description: str | None
 
 
 class _DiagnosticOutputStatePayload(TypedDict):
     """A diagnostic sink, with an explicit description unlike the execution view."""
 
-    sink_name: object
-    plugin: object
-    options: object
-    on_write_failure: object
-    description: object
+    sink_name: str
+    plugin: str
+    options: CompositionJsonObject
+    on_write_failure: str
+    description: str | None
 
 
 class _FullPipelineStatePayload(TypedDict):
     """Full diagnostic state, with source names and values retained from stored state."""
 
-    sources: dict[object, _DiagnosticSourceStatePayload]
+    sources: dict[str, _DiagnosticSourceStatePayload]
     nodes: list[_SetPipelineNodePayload]
     outputs: list[_DiagnosticOutputStatePayload]
     edges: list[CompositionEdgePayload]
-    metadata: _FullPipelineStateMetadataPayload
+    metadata: CompositionMetadataPayload
     inspection: _FullPipelineStateInspectionPayload
 
 
@@ -1855,12 +1851,13 @@ def _serialize_source(source: SourceSpec) -> _DiagnosticSourceStatePayload:
     ``_drop_echoed_source_authoring`` accepts an exact echo of the stored
     value, and only a non-matching one rejects.
     """
+    stored = _serialize_composition_source(source)
     return {
-        "plugin": source.plugin,
-        "on_success": source.on_success,
-        "options": deep_thaw(source.options),
-        "on_validation_failure": source.on_validation_failure,
-        "description": source.description,
+        "plugin": stored["plugin"],
+        "on_success": stored["on_success"],
+        "options": stored["options"],
+        "on_validation_failure": stored["on_validation_failure"],
+        "description": stored.get("description"),
     }
 
 
@@ -1878,50 +1875,42 @@ def _serialize_node(node: NodeSpec) -> _SetPipelineNodePayload:
     holds the two equal; consumers wanting a plain mapping widen at their own
     call site.
     """
+    stored = _serialize_composition_node(node)
+    # Keep the diagnostic treatment of empty optional containers as null.
     return {
-        "id": node.id,
-        "node_type": node.node_type,
-        "plugin": node.plugin,
-        "input": node.input,
-        "on_success": node.on_success,
-        "on_error": node.on_error,
-        "options": deep_thaw(node.options),
-        "condition": node.condition,
-        "routes": deep_thaw(node.routes) if node.routes else None,
-        "fork_to": list(node.fork_to) if node.fork_to else None,
-        "branches": _serialize_branches(node.branches) if node.branches else None,
-        "policy": node.policy,
-        "merge": node.merge,
-        "trigger": deep_thaw(node.trigger) if node.trigger else None,
-        "output_mode": node.output_mode,
-        "expected_output_count": node.expected_output_count,
-        "timeout_seconds": node.timeout_seconds,
-        "description": node.description,
-        "scope_name": node.scope_name,
-        "scope_opener": node.scope_opener,
-        "scope_policy": node.scope_policy,
+        "id": stored["id"],
+        "node_type": stored["node_type"],
+        "plugin": stored["plugin"],
+        "input": stored["input"],
+        "on_success": stored["on_success"],
+        "on_error": stored["on_error"],
+        "options": stored["options"],
+        "condition": stored.get("condition"),
+        "routes": stored.get("routes") or None,
+        "fork_to": stored.get("fork_to") or None,
+        "branches": stored.get("branches") or None,
+        "policy": stored.get("policy"),
+        "merge": stored.get("merge"),
+        "trigger": stored.get("trigger") or None,
+        "output_mode": stored.get("output_mode"),
+        "expected_output_count": stored.get("expected_output_count"),
+        "timeout_seconds": stored.get("timeout_seconds"),
+        "description": stored.get("description"),
+        "scope_name": stored.get("scope_name"),
+        "scope_opener": stored.get("scope_opener"),
+        "scope_policy": stored.get("scope_policy"),
     }
 
 
 def _serialize_output(output: OutputSpec) -> _DiagnosticOutputStatePayload:
     """Serialize an OutputSpec for diagnostic inspection."""
+    stored = _serialize_composition_output(output)
     return {
-        "sink_name": output.name,
-        "plugin": output.plugin,
-        "options": deep_thaw(output.options),
-        "on_write_failure": output.on_write_failure,
-        "description": output.description,
-    }
-
-
-def _serialize_edge(edge: EdgeSpec) -> CompositionEdgePayload:
-    """Serialize an EdgeSpec with the same explicit keys as the stored record."""
-    return {
-        "id": edge.id,
-        "from_node": edge.from_node,
-        "to_node": edge.to_node,
-        "edge_type": edge.edge_type,
-        "label": edge.label,
+        "sink_name": stored["name"],
+        "plugin": stored["plugin"],
+        "options": stored["options"],
+        "on_write_failure": stored["on_write_failure"],
+        "description": stored.get("description"),
     }
 
 
@@ -4154,32 +4143,32 @@ def normalize_tool_result_validation(
 
 
 class _SetPipelineNodePayload(TypedDict):
-    """Exact projection keys, with leaves that may come from a stored node."""
+    """The node projection includes nullable keys that the state writer omits."""
 
-    id: object
-    node_type: object
-    plugin: object
-    input: object
-    on_success: object
-    on_error: object
-    options: object
-    condition: object
-    routes: object
-    fork_to: list[object] | None
+    id: str
+    node_type: NodeType
+    plugin: str | None
+    input: str
+    on_success: str | None
+    on_error: str | None
+    options: CompositionJsonObject
+    condition: str | None
+    routes: dict[str, str] | None
+    fork_to: list[str] | None
     branches: list[str] | dict[str, str] | None
-    policy: object
-    merge: object
-    trigger: object
-    output_mode: object
-    expected_output_count: object
-    timeout_seconds: object
-    description: object
-    scope_name: object
-    scope_opener: object
-    scope_policy: object
+    policy: str | None
+    merge: str | None
+    trigger: CompositionJsonObject | None
+    output_mode: str | None
+    expected_output_count: int | None
+    timeout_seconds: float | None
+    description: str | None
+    scope_name: str | None
+    scope_opener: str | None
+    scope_policy: str | None
 
 
-def _serialize_authoring_options(options: Mapping[str, Any]) -> dict[str, JsonValue]:
+def _serialize_authoring_options(options: Mapping[str, Any]) -> CompositionJsonObject:
     """Strip all resolver-owned review fields from public authoring shells.
 
     On a step with ``prompt_template_parts`` the prompt-review row is left out
@@ -4190,20 +4179,26 @@ def _serialize_authoring_options(options: Mapping[str, Any]) -> dict[str, JsonVa
     row gives the model nothing to act on. A step without parts keeps the row.
     Stored state is never built from this projection.
     """
-    serialized = cast(dict[str, JsonValue], deep_thaw(serialize_authoring_review_options(options)))
+    serialized = project_composition_json_object(serialize_authoring_review_options(options), "authoring options")
     if INTERPRETATION_REQUIREMENTS_KEY in serialized:
-        requirements = cast(list[dict[str, JsonValue]], serialized[INTERPRETATION_REQUIREMENTS_KEY])
+        requirements = serialized[INTERPRETATION_REQUIREMENTS_KEY]
+        if type(requirements) is not list:
+            raise ValueError("Authoring interpretation requirements must be an array")
         server_derives_prompt = "prompt_template_parts" in serialized and serialized["prompt_template_parts"] is not None
-        serialized[INTERPRETATION_REQUIREMENTS_KEY] = [
-            {
-                "kind": requirement["kind"],
-                "user_term": requirement["user_term"],
-                "draft": requirement["draft"],
-                **({"display_title": requirement["display_title"]} if "display_title" in requirement else {}),
-            }
-            for requirement in requirements
-            if not (server_derives_prompt and requirement["kind"] == InterpretationKind.LLM_PROMPT_TEMPLATE.value)
-        ]
+        shells: list[JsonValue] = []
+        for requirement in requirements:
+            if type(requirement) is not dict:
+                raise ValueError("An authoring interpretation requirement must be an object")
+            if not (server_derives_prompt and requirement["kind"] == InterpretationKind.LLM_PROMPT_TEMPLATE.value):
+                shells.append(
+                    {
+                        "kind": requirement["kind"],
+                        "user_term": requirement["user_term"],
+                        "draft": requirement["draft"],
+                        **({"display_title": requirement["display_title"]} if "display_title" in requirement else {}),
+                    }
+                )
+        serialized[INTERPRETATION_REQUIREMENTS_KEY] = shells
     return serialized
 
 
