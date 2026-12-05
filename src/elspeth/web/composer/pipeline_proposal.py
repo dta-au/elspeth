@@ -469,24 +469,16 @@ def restore_owned_composition_state_authority(
 ) -> CompositionState:
     """Restore and exact-round-trip one private owned-state authority.
 
-    Fail-closed on anything the current serialiser would not re-emit verbatim.
-    The three rejections are deliberately distinct, because they are materially
-    different conditions that used to share one message and one remedy:
+    Undeclared fields are refused before reconstruction. If a field fails strict
+    admission, report that failure without examining later fields. In particular,
+    an explicitly null optional field is refused with its own error and the field
+    path as the cause. This does not establish that all later fields are valid.
 
-    * an undeclared field is silently DROPPED on restore, so the authored bytes
-      and the restored state disagree about content (see the helper above);
-    * an explicit null encodes an absence the serialiser writes by omission —
-      faithful, and REMOVABLE, which is why this class is claimed only when
-      removing the nulls actually makes the payload restore;
-    * anything else means the payload does not round-trip under the composer
-      state normalisation THIS build applies.
+    A record that constructs must still round-trip verbatim. In that comparison,
+    only report a written-out null if dropping it makes the bytes match exactly.
+    An unrelated round-trip mismatch means the authority is stale instead.
 
-    The order matters as much as the split. A payload that is both null-shaped
-    and stale must report as stale, because "remove the null" is a remedy that
-    would not work; a message the operator can act on and still fail is worse
-    than the single uninformative one this replaced.
-
-    The last class is why stale bytes stay fatal rather than being tolerated.
+    Stale bytes stay fatal rather than being tolerated.
     ``NodeSpec.__post_init__`` reads its coalesce defaults from
     ``CoalesceSettings.model_fields`` precisely so composer state tracks the
     runtime, so a payload that omits ``merge``/``policy`` carries no record of
@@ -496,7 +488,7 @@ def restore_owned_composition_state_authority(
     never be rewritten, so an authority that predates a normalisation is
     quarantined, not migrated (elspeth-da00e1c1cb).
     """
-    from elspeth.web.composer.state import CompositionState
+    from elspeth.web.composer.state import CompositionOptionalNullError, CompositionState
 
     if type(version) is not int or version < 1:
         raise AuditIntegrityError("owned composition-state version must be a positive exact integer")
@@ -513,6 +505,8 @@ def restore_owned_composition_state_authority(
     _reject_undeclared_owned_composition_state_fields(state_payload)
     try:
         state = CompositionState.from_dict({**state_payload, "version": version})
+    except CompositionOptionalNullError as exc:
+        raise AuditIntegrityError("owned composition-state authority encodes an absent optional field as an explicit null") from exc
     except (KeyError, TypeError, ValueError) as exc:
         raise AuditIntegrityError("owned composition-state authority payload is malformed") from exc
     emitted = _project_owned_composition_state(state)

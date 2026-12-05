@@ -571,8 +571,8 @@ async def test_create_pipeline_proposal_writes_closed_bound_creation_event_and_r
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("options", [pytest.param({}, id="reviewable"), pytest.param(2, id="opaque-source-options")])
-async def test_owned_source_proposal_staging_does_not_publish_on_review_refusal(service, options: object) -> None:
+@pytest.mark.parametrize("options", [pytest.param({}, id="reviewable"), pytest.param(2, id="malformed-source-options")])
+async def test_owned_source_proposal_does_not_publish_on_restore_refusal(service, options: object) -> None:
     session_id = (await service.create_session("alice", "Owned source proposal", "local")).id
     standing = await service.save_composition_state(
         session_id, CompositionStateData(metadata_={"name": "Before", "description": ""}), provenance="session_seed"
@@ -589,40 +589,36 @@ async def test_owned_source_proposal_staging_does_not_publish_on_review_refusal(
     public = redact_tool_call_arguments(
         "set_pipeline", owned_composition_state_review_arguments(reviewable), telemetry=NoopRedactionTelemetry()
     )
-    plan = _pipeline_plan_result(
-        pipeline={**reviewable, "sources": {"source": {**source, "options": options}}},
-        base=PresentBase(state_id=standing.id, composition_content_hash=composition_content_hash(state_from_record(standing))),
-    )
-    # Proposal restore accepts the opaque value. Staging must still pass its
-    # separate review projection before it can publish a row or an event.
-    assert plan.proposal.pipeline["sources"]["source"]["options"] == options
+    submitted = {**reviewable, "sources": {"source": {**source, "options": options}}}
+    base = PresentBase(state_id=standing.id, composition_content_hash=composition_content_hash(state_from_record(standing)))
     before = (await service.list_composition_proposals(session_id), await service.list_proposal_events(session_id))
+    if type(options) is int:
+        with pytest.raises(AuditIntegrityError, match=r"^owned composition-state authority payload is malformed$") as error:
+            _pipeline_plan_result(pipeline=submitted, base=base)
+        assert str(error.value.__cause__) == "source.options must be an object with text keys"
+        assert (await service.list_composition_proposals(session_id), await service.list_proposal_events(session_id)) == before
+        assert await service.get_current_state(session_id) == standing
+        return
+
+    plan = _pipeline_plan_result(pipeline=submitted, base=base)
+    assert plan.proposal.pipeline["sources"]["source"]["options"] == options
 
     async with _session_operation_context(service, session_id, SessionOperationKind.COMPOSE) as context:
-
-        async def stage():
-            return await service.create_pipeline_composition_proposal(
-                session_id=session_id,
-                plan=plan,
-                summary="Replace the pipeline.",
-                rationale="Requested by the user.",
-                affects=("graph",),
-                arguments_redacted_json=public,
-                actor="composer-web:user-alice",
-                composer_model_identifier="planner-model",
-                composer_model_version="planner-model-v1",
-                composer_provider="provider",
-                session_operation_context=context,
-            )
-
-        if type(options) is int:
-            with pytest.raises(TypeError, match="argument of type 'int'"):
-                await stage()
-            assert (await service.list_composition_proposals(session_id), await service.list_proposal_events(session_id)) == before
-        else:
-            staged = await stage()
-            assert [row.id for row in await service.list_composition_proposals(session_id)] == [staged.id]
-            assert [event.event_type for event in await service.list_proposal_events(session_id)] == ["proposal.created"]
+        staged = await service.create_pipeline_composition_proposal(
+            session_id=session_id,
+            plan=plan,
+            summary="Replace the pipeline.",
+            rationale="Requested by the user.",
+            affects=("graph",),
+            arguments_redacted_json=public,
+            actor="composer-web:user-alice",
+            composer_model_identifier="planner-model",
+            composer_model_version="planner-model-v1",
+            composer_provider="provider",
+            session_operation_context=context,
+        )
+        assert [row.id for row in await service.list_composition_proposals(session_id)] == [staged.id]
+        assert [event.event_type for event in await service.list_proposal_events(session_id)] == ["proposal.created"]
 
     assert await service.get_current_state(session_id) == standing
 

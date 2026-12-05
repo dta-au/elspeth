@@ -24,6 +24,7 @@ from pydantic import ValidationError as PydanticValidationError
 from elspeth.contracts.composer_state import (
     CompositionEdgePayload,
     CompositionNodePayload,
+    CompositionObjectPayload,
     CompositionOutputPayload,
     CompositionSourcePayload,
     CompositionStatePayload,
@@ -683,14 +684,32 @@ class PipelineMetadata:
         )
 
 
-class _SourceReadFields(TypedDict):
-    """Selected source fields, not an admission of their stored values."""
+class CompositionRestoreError(ValueError):
+    """A composition cannot be stored or restored in its given shape."""
 
-    plugin: object
-    on_success: object
-    options: object
-    on_validation_failure: object
-    description: object
+
+class CompositionOptionalNullError(CompositionRestoreError):
+    """An absent optional field was written out instead of being omitted."""
+
+
+def _restore_object(value: object, field: str, *, allowed_fields: set[str] | None = None) -> CompositionObjectPayload:
+    if type(value) is not dict or any(type(key) is not str for key in value):
+        raise CompositionRestoreError(f"{field} must be an object with text keys")
+    if allowed_fields is not None and set(value) - allowed_fields:
+        raise CompositionRestoreError(f"{field} contains undeclared fields")
+    return value
+
+
+def _restore_text(value: object, field: str) -> str:
+    if type(value) is not str:
+        raise CompositionRestoreError(f"{field} must be text")
+    return value
+
+
+def _restore_omittable_text(value: object, field: str) -> str:
+    if value is None:
+        raise CompositionOptionalNullError(f"{field} must be omitted when absent")
+    return _restore_text(value, field)
 
 
 @dataclass(frozen=True, slots=True)
@@ -717,24 +736,16 @@ class SourceSpec:
         freeze_fields(self, "options")
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> Self:
-        """Reconstruct from a plain dict (inverse of to_dict serialisation).
-
-        ``description`` defaults to None when absent so sessions persisted
-        before the field existed deserialise unchanged.
-        """
-        fields: _SourceReadFields = {
-            "plugin": d["plugin"],
-            "on_success": d["on_success"],
-            "options": d["options"],
-            "on_validation_failure": d["on_validation_failure"],
-            "description": d["description"] if "description" in d else None,
-        }
-        # Historical reads pass opaque values through the authored constructor.
-        # Keep that compatibility here, including inherited constructors, without
-        # granting callers of the extracted fields the authored leaf types.
-        legacy_constructor: Callable[..., Self] = cls
-        return legacy_constructor(**fields)
+    def from_dict(cls, data: object) -> Self:
+        """Admit the current stored source shape before constructing a spec."""
+        d = _restore_object(data, "source", allowed_fields={"plugin", "on_success", "options", "on_validation_failure", "description"})
+        return cls(
+            plugin=_restore_text(d["plugin"], "source.plugin"),
+            on_success=_restore_text(d["on_success"], "source.on_success"),
+            options=_restore_object(d["options"], "source.options"),
+            on_validation_failure=_restore_text(d["on_validation_failure"], "source.on_validation_failure"),
+            description=_restore_omittable_text(d["description"], "source.description") if "description" in d else None,
+        )
 
 
 class _NodeReadFields(TypedDict):
@@ -8924,16 +8935,16 @@ class CompositionState:
 
         for source_name, source in self.sources.items():
             source_dict: CompositionSourcePayload = {
-                "plugin": source.plugin,
-                "on_success": source.on_success,
-                "options": deep_thaw(source.options),
-                "on_validation_failure": source.on_validation_failure,
+                "plugin": _restore_text(source.plugin, "source.plugin"),
+                "on_success": _restore_text(source.on_success, "source.on_success"),
+                "options": _restore_object(deep_thaw(source.options), "source.options"),
+                "on_validation_failure": _restore_text(source.on_validation_failure, "source.on_validation_failure"),
             }
             # Optional fields serialise only when present so states authored
             # before ``description`` existed keep byte-identical dicts (and
             # therefore stable composition_content_hash values).
             if source.description is not None:
-                source_dict["description"] = source.description
+                source_dict["description"] = _restore_text(source.description, "source.description")
             result["sources"][source_name] = source_dict
 
         for node in self.nodes:

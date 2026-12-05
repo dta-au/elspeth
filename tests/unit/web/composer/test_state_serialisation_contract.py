@@ -100,6 +100,24 @@ def _from_dict_payload_reads(from_dict: ast.FunctionDef) -> dict[ast.expr, str]:
 def _assert_from_dict_reads(class_def: ast.ClassDef, declared: set[str], *, pin_raw_references: bool) -> None:
     from_dict = next(node for node in class_def.body if type(node) is ast.FunctionDef and node.name == "from_dict")
     reads = _from_dict_payload_reads(from_dict)
+    if class_def.name == "SourceSpec":
+        args = [*from_dict.args.posonlyargs, *from_dict.args.args]
+        assert len(args) == 2, "The source reader has one raw input parameter"
+        raw_name = args[1].arg
+        admitted_names = [
+            node for node in ast.walk(from_dict) if type(node) is ast.Name and node.id == _PAYLOAD_PARAMETER and type(node.ctx) is ast.Store
+        ]
+        assert len(admitted_names) == 1, "The source record has one admitted binding"
+        admission = next(node for node in from_dict.body if type(node) is ast.Assign and node.targets == admitted_names)
+        assert type(admission.value) is ast.Call
+        assert type(admission.value.func) is ast.Name and admission.value.func.id == "_restore_object"
+        raw_refs = {node for node in ast.walk(from_dict) if type(node) is ast.Name and node.id == raw_name}
+        raw_arg = admission.value.args[0]
+        assert type(raw_arg) is ast.Name and raw_arg.id == raw_name, "Actual raw input must be the admission argument"
+        assert raw_refs == {raw_arg}, "Unadmitted source data must stay at the exact admission call"
+        assert len(admission.value.keywords) == 1 and admission.value.keywords[0].arg == "allowed_fields"
+        allowed = admission.value.keywords[0].value
+        assert type(allowed) is ast.Set and ast.literal_eval(allowed) == declared, "Admission keys must match the declared source fields"
     if pin_raw_references:
         payload_refs = {
             node for node in ast.walk(from_dict) if type(node) is ast.Name and type(node.ctx) is ast.Load and _reads_the_payload(node)
@@ -142,6 +160,33 @@ def test_strict_read_key_gate_discriminates_mutations(spec: type, mutation: str,
 
     reader = next(node for node in class_def.body if type(node) is ast.FunctionDef and node.name == "from_dict")
     reader.body.insert(1, ast.parse(mutation).body[0])
+    with pytest.raises(AssertionError, match=diagnosis):
+        _assert_from_dict_reads(class_def, declared, pin_raw_references=True)
+
+
+@pytest.mark.parametrize("mutation", ["raw-escape", "guard-widening", "admitted-rebinding", "renamed-input", "raw-rebinding"])
+def test_source_admission_gate_rejects_bypasses(mutation: str) -> None:
+    class_def = ast.parse(inspect.getsource(SourceSpec)).body[0]
+    assert type(class_def) is ast.ClassDef
+    declared = {field.name for field in dataclass_fields(SourceSpec)}
+    _assert_from_dict_reads(class_def, declared, pin_raw_references=True)
+    reader = next(node for node in class_def.body if type(node) is ast.FunctionDef and node.name == "from_dict")
+    if mutation == "guard-widening":
+        admission = next(node.value for node in reader.body if type(node) is ast.Assign)
+        assert type(admission) is ast.Call and type(admission.keywords[0].value) is ast.Set
+        admission.keywords[0].value.elts.append(ast.Constant(value="extra"))
+        diagnosis = "Admission keys must match"
+    elif mutation == "renamed-input":
+        reader.args.args[1].arg = "raw"
+        reader.body.insert(1, ast.parse("data = normalize(raw)").body[0])
+        diagnosis = "Actual raw input must be the admission argument"
+    elif mutation == "raw-rebinding":
+        reader.body.insert(1, ast.parse("data = normalize(data)").body[0])
+        diagnosis = "Unadmitted source data"
+    else:
+        injected = "consume(data)" if mutation == "raw-escape" else "d = unadmitted"
+        reader.body.insert(1, ast.parse(injected).body[0])
+        diagnosis = "Unadmitted source data" if mutation == "raw-escape" else "one admitted binding"
     with pytest.raises(AssertionError, match=diagnosis):
         _assert_from_dict_reads(class_def, declared, pin_raw_references=True)
 
@@ -254,126 +299,68 @@ def test_ordered_writer_retains_release_bytes_and_detaches_options() -> None:
     assert CompositionState.from_dict(state.to_dict()) == state
 
 
-def _historical_writer_payload() -> dict[str, Any]:
-    return {
-        "version": 1,
-        "metadata": {"name": 123, "description": None},
-        "sources": {
-            "source": {"plugin": 17, "on_success": False, "options": 2, "on_validation_failure": 3, "description": 4},
-        },
-        "nodes": [
-            {
-                "id": 5,
-                "node_type": 6,
-                "plugin": 7,
-                "input": 8,
-                "on_success": 9,
-                "on_error": None,
-                "options": 10,
-                "routes": 11,
-                "fork_to": [12, {"branch": True}],
-                "branches": [13, False],
-                "trigger": 14,
-            }
-        ],
-        "edges": [{"id": 15, "from_node": 16, "to_node": 17, "edge_type": 18, "label": None}],
-        "outputs": [{"name": 19, "plugin": 20, "options": 21, "on_write_failure": 22, "description": 23}],
-    }
-
-
-def test_historical_scalars_keep_state_and_proposal_bytes() -> None:
-    incoming = _historical_writer_payload()
-    state = CompositionState.from_dict(incoming)
-    before = json.dumps(incoming, ensure_ascii=False, separators=(",", ":"))
-
-    assert _writer_bytes(state) == before
-    assert composition_content_hash(state) == "f622112f5bbe32361754a6c7436837a7ae43a05c91232db972438526c233a7de"
-
+def test_current_state_keeps_proposal_bytes_and_distinct_review_projection() -> None:
+    state = _ordered_writer_state()
     authority = owned_composition_state_authority(state)
     proposal = PipelineProposal.create(pipeline=authority, base=AbsentBase(), repair_count=0, skill_hash=stable_hash("composer-skill"))
-    assert proposal.draft_hash == "1c2146b8c7c3ab4a2ddf1a595640f805c86d1f6e1d45c80cdb2ed46c6488ce78"
+    assert proposal.draft_hash == "83b9c978c3dbbb473649b6274b0d929d3e88f075b30e1213e464761367b4a44b"
     recovered_proposal = PipelineProposal.from_dict(proposal.to_dict())
-    recovered = restore_owned_composition_state_authority(recovered_proposal.pipeline, version=1)
-    assert _writer_bytes(recovered) == before
+    recovered = restore_owned_composition_state_authority(recovered_proposal.pipeline, version=state.version)
+    assert _writer_bytes(recovered) == _writer_bytes(state)
 
-    # Execution changes the spelling of only the sink's name. Neither the
-    # exact proposal round trip nor the projection validates these leaves.
     execution = owned_composition_state_execution_arguments_from_restored(recovered)
-    assert execution["outputs"][0] == {"sink_name": 19, "plugin": 20, "options": 21, "on_write_failure": 22, "description": 23}
+    review = owned_composition_state_review_arguments(authority)
     assert list(execution["outputs"][0]) == ["sink_name", "plugin", "options", "on_write_failure", "description"]
-    assert execution["metadata"] == incoming["metadata"]
-    assert execution["sources"] == incoming["sources"]
-
-    # Review already has a separate redaction step and expects source option
-    # containers. That step is not evidence about the other authored values.
-    incoming["sources"]["source"]["options"] = {"path": "withheld.csv", "schema": {"fields": ["a"]}}
-    review = owned_composition_state_review_arguments(owned_composition_state_authority(CompositionState.from_dict(incoming)))
-    assert review["metadata"] == incoming["metadata"]
-    assert review["sources"]["source"] == {
-        "plugin": 17,
-        "on_success": False,
-        "options": {"schema": {"fields": ["a"]}},
-        "on_validation_failure": 3,
-    }
+    assert execution["metadata"] == review["metadata"] == state.to_dict()["metadata"]
+    assert execution["sources"] == state.to_dict()["sources"]
+    assert "path" not in review["sources"]["zeta"]["options"]
+    assert review["sources"]["zeta"]["options"] == {"schema": {"fields": ["a"]}}
     assert review["outputs"] == execution["outputs"]
 
 
-def test_full_state_tool_projection_keeps_unchecked_values() -> None:
-    incoming = _historical_writer_payload()
-    incoming["sources"][42] = incoming["sources"].pop("source")
-    incoming["sources"]["secondary"] = {"plugin": 24, "on_success": 25, "options": {"nested": [1]}, "on_validation_failure": 26}
-    del incoming["outputs"][0]["description"]
-    state = CompositionState.from_dict(incoming)
+def test_full_state_tool_projection_keeps_current_wire_bytes() -> None:
+    state = _ordered_writer_state()
     before = _writer_bytes(state)
-
     projected = _serialize_full_pipeline_state(state, requested_component=" ALL ")
-    assert list(projected["sources"]) == [42, "secondary"]
-    assert projected["nodes"] == [_serialize_node(state.nodes[0])]
+    assert list(projected["sources"]) == ["zeta", "alpha"]
+    assert projected["nodes"] == [_serialize_node(node) for node in state.nodes]
     assert json.dumps(projected, separators=(",", ":")) == (
-        '{"sources":{"42":{"plugin":17,"on_success":false,"options":2,"on_validation_failure":3,"description":4},'
-        '"secondary":{"plugin":24,"on_success":25,"options":{"nested":[1]},"on_validation_failure":26,"description":null}},'
-        '"nodes":[{"id":5,"node_type":6,"plugin":7,"input":8,"on_success":9,"on_error":null,"options":10,"condition":null,'
-        '"routes":11,"fork_to":[12,{"branch":true}],"branches":[13,false],"policy":null,"merge":null,"trigger":14,"output_mode":null,'
-        '"expected_output_count":null,"timeout_seconds":null,"description":null,"scope_name":null,"scope_opener":null,"scope_policy":null}],'
-        '"outputs":[{"sink_name":19,"plugin":20,"options":21,"on_write_failure":22,"description":null}],'
-        '"edges":[{"id":15,"from_node":16,"to_node":17,"edge_type":18,"label":null}],'
-        '"metadata":{"name":123,"description":null},'
-        '"inspection":{"requested_component":" ALL ","resolved_component":"full","accepted_full_state_aliases":["","full","all","pipeline"]}}'
+        '{"sources":{"zeta":{"plugin":"csv","on_success":"rows","options":{"path":"zeta.csv","schema":{"fields":["a"]}},"on_val'
+        'idation_failure":"discard","description":"First source"},"alpha":{"plugin":"csv","on_success":"rows","options":{"path"'
+        ':"alpha.csv"},"on_validation_failure":"discard","description":null}},"nodes":[{"id":"page_stitcher","node_type":"colle'
+        'ctor","plugin":"batch_stats","input":"pages","on_success":"out","on_error":null,"options":{},"condition":null,"routes"'
+        ':null,"fork_to":null,"branches":null,"policy":null,"merge":null,"trigger":null,"output_mode":null,"expected_output_cou'
+        'nt":null,"timeout_seconds":null,"description":"Collect pages","scope_name":"document_pages","scope_opener":"explode","'
+        'scope_policy":"require_all"},{"id":"union_rows","node_type":"row_union","plugin":null,"input":"rows","on_success":"out'
+        '","on_error":null,"options":{},"condition":null,"routes":null,"fork_to":null,"branches":{"right":"right","left":"left"'
+        '},"policy":null,"merge":null,"trigger":null,"output_mode":null,"expected_output_count":null,"timeout_seconds":null,"de'
+        'scription":null,"scope_name":null,"scope_opener":null,"scope_policy":null}],"outputs":[{"sink_name":"out","plugin":"js'
+        'on","options":{},"on_write_failure":"discard","description":"Write rows"}],"edges":[{"id":"e1","from_node":"zeta","to_'
+        'node":"page_stitcher","edge_type":"on_success","label":null}],"metadata":{"name":"Pinned","description":"Serialisation'
+        ' contract"},"inspection":{"requested_component":" ALL ","resolved_component":"full","accepted_full_state_aliases":["",'
+        '"full","all","pipeline"]}}'
     )
     written = state.to_dict()
     executed = owned_composition_state_execution_arguments_from_restored(state)
-    assert "description" not in written["sources"]["secondary"] and "description" not in executed["sources"]["secondary"]
-    assert "description" not in written["outputs"][0] and "description" not in executed["outputs"][0]
+    assert "description" not in written["sources"]["alpha"] and "description" not in executed["sources"]["alpha"]
     assert "name" in written["outputs"][0] and "sink_name" in executed["outputs"][0]
-    options = projected["sources"]["secondary"]["options"]
-    assert type(options) is dict and type(options["nested"]) is list
-    options["nested"].append(2)
+    options = projected["sources"]["zeta"]["options"]
+    assert type(options) is dict and type(options["schema"]["fields"]) is list
+    options["schema"]["fields"].append("changed")
     assert _writer_bytes(state) == before
 
 
-@pytest.mark.parametrize("direct_version", [True, 1.5])
-def test_direct_reader_keeps_opaque_values_while_authority_validates_its_own_boundary(direct_version: bool | float) -> None:
-    payload = _historical_writer_payload()
-    source = payload["sources"]["source"]
-    opaque = object()
-    payload["version"] = direct_version
-    payload["metadata"]["name"] = opaque
-    payload["sources"] = {42: source}
-    payload["nodes"][0]["fork_to"] = [opaque]
-    payload["nodes"][0]["branches"] = {43: opaque}
-
-    written = CompositionState.from_dict(payload).to_dict()
-    assert written["version"] is direct_version
-    assert written["metadata"]["name"] is opaque
-    assert list(written["sources"]) == [42]
-    assert written["nodes"][0]["fork_to"] == [opaque]
-    assert written["nodes"][0]["branches"] == {43: opaque}
-
-    valid_authority = owned_composition_state_authority(CompositionState.from_dict(_historical_writer_payload()))
+@pytest.mark.parametrize("version", [True, 1.5])
+def test_owned_authority_refuses_invalid_version(version: bool | float) -> None:
+    authority = owned_composition_state_authority(_ordered_writer_state())
     with pytest.raises(AuditIntegrityError, match="version must be a positive exact integer"):
-        restore_owned_composition_state_authority(valid_authority, version=direct_version)
+        restore_owned_composition_state_authority(authority, version=version)
+
+
+def test_owned_authority_refuses_non_text_source_keys() -> None:
+    authority = owned_composition_state_authority(_ordered_writer_state())
     with pytest.raises(AuditIntegrityError, match="authority sections are malformed"):
-        owned_composition_state_authority(CompositionState.from_dict(payload))
+        restore_owned_composition_state_authority({**authority, "sources": {42: authority["sources"]["alpha"]}}, version=1)
 
 
 @pytest.mark.parametrize(

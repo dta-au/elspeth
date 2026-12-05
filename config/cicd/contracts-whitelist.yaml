@@ -698,7 +698,6 @@ allowed_dict_patterns:
   # to_dict() returns plain dicts for YAML/JSON serialization.
   # with_metadata() accepts partial patch dicts from LLM tool calls.
   # ═══════════════════════════════════════════════════════════════════════════
-  - "src/elspeth/web/composer/state.py:SourceSpec.from_dict:d"
   - "src/elspeth/web/composer/state.py:NodeSpec.from_dict:d"
   - "src/elspeth/web/composer/state.py:EdgeSpec.from_dict:d"
   - "src/elspeth/web/composer/state.py:OutputSpec.from_dict:d"

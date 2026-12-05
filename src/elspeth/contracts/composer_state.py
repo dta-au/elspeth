@@ -1,8 +1,7 @@
 """Writer records for Composer state and its private proposal projections.
 
-The stored reader accepts historical field values without validating their
-types. The writer owns the keys and the containers it builds, not the types
-of the stored leaves. A proposal's exact round trip does not validate them.
+Scalar types are recorded where the writer verifies them. Source options
+report their object container but remain open to plugin-specific values.
 """
 
 from __future__ import annotations
@@ -17,6 +16,7 @@ EdgeType = Literal["on_success", "on_error", "route_true", "route_false", "fork"
 # In-memory snapshots can also retain non-string keys, so keep both outer
 # key types expressible (Mapping's key type is invariant).
 type CompositionSourcesColumn = Mapping[str, object] | Mapping[object, object]
+type CompositionObjectPayload = dict[str, object]
 
 
 class CompositionMetadataPayload(TypedDict):
@@ -25,11 +25,11 @@ class CompositionMetadataPayload(TypedDict):
 
 
 class CompositionSourcePayload(TypedDict):
-    plugin: object
-    on_success: object
-    options: object
-    on_validation_failure: object
-    description: NotRequired[object]
+    plugin: str
+    on_success: str
+    options: CompositionObjectPayload
+    on_validation_failure: str
+    description: NotRequired[str]
 
 
 class CompositionNodePayload(TypedDict):
