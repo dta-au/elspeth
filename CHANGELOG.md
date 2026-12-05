@@ -16,6 +16,7 @@ The full history is in the repository's releases and commit history.
 - Restore checks the snapshot's fields and their types, including the positive integer version, text metadata, and component records. An optional field whose writer omits `None` must be absent when it has no value. Required nullable fields still accept `null`. Partially configured graphs can still be saved and reopened when their fields have the current shapes.
 - Inspect affected saved drafts and proposal snapshots before upgrading. Reconstruct records that use the retired singular storage form or malformed fields from their original authoring inputs. This release does not migrate stored graphs or refresh their hashes.
 - A shared import with a non-text pipeline name returns HTTP 422 before creating the recipient's session.
+- Execution refuses an existing unreadable saved graph with HTTP 500 (`audit_integrity_error`) before starting a run. A missing state still returns HTTP 404, and policy refusals for readable graphs keep their existing status.
 
 ## 0.8.20 - 2026-12-01
 
