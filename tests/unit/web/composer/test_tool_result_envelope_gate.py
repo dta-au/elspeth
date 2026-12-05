@@ -2825,6 +2825,19 @@ def test_implicit_declarative_envelope_covers_every_required_key() -> None:
     assert set(env.TOOL_RESULT_REQUIRED_KEYS) <= redaction._TOOL_RESULT_ENVELOPE_KEYS
 
 
+@pytest.mark.parametrize(
+    "carrier",
+    [
+        common.ToolResultPayload,
+        discovery_response.AdmittedDiscoveryPayload,
+        provider_discovery_response.ClosedProviderDiscoveryEnvelope,
+        provider_discovery_response._ClosedProviderDiscoveryPayload,
+    ],
+)
+def test_state_version_stays_integer_across_tool_result_framing(carrier: type) -> None:
+    assert typing.get_type_hints(carrier)["version"] is int
+
+
 @pytest.mark.parametrize("include_data", [False, True])
 def test_closed_provider_discovery_payload_is_a_subset_of_the_registry(include_data: bool) -> None:
     validation = provider_discovery_response.ClosedProviderValidation(True, (), (), ())

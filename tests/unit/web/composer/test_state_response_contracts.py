@@ -46,7 +46,7 @@ def state_cases():
         nodes=(node, aggregation),
         edges=(EdgeSpec("e1", "source", "t1", "on_success", None),),
         outputs=(output,),
-        metadata=PipelineMetadata(name="Example é", description=None),
+        metadata=PipelineMetadata(name="Example é", description="Pipeline purpose"),
         version=7,
     )
     empty = CompositionState(sources={}, nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1)
@@ -110,7 +110,7 @@ LEGACY_WIRES = {
     '"out", "plugin": "json", "options": {"path": "result.json", "schema": {"mode": "observed"}}, '
     '"on_write_failure": "discard", "description": null}], "edges": [{"id": "e1", "from_node": '
     '"source", "to_node": "t1", "edge_type": "on_success", "label": null}], "metadata": {"name": '
-    '"Example \\u00e9", "description": null}, "inspection": {"requested_component": null, '
+    '"Example \\u00e9", "description": "Pipeline purpose"}, "inspection": {"requested_component": null, '
     '"resolved_component": "full", "accepted_full_state_aliases": ["", "full", "all", "pipeline"]}}',
     "full_alias": '{"sources": {"source": {"plugin": "csv", "on_success": "rows", "options": {"path": '
     '"input.csv", "schema": {"mode": "observed"}, "custom": [null, true, 1, 1.5, "\\u00e9"]}, '
@@ -129,7 +129,7 @@ LEGACY_WIRES = {
     '"plugin": "json", "options": {"path": "result.json", "schema": {"mode": "observed"}}, '
     '"on_write_failure": "discard", "description": null}], "edges": [{"id": "e1", "from_node": '
     '"source", "to_node": "t1", "edge_type": "on_success", "label": null}], "metadata": {"name": '
-    '"Example \\u00e9", "description": null}, "inspection": {"requested_component": " ALL ", '
+    '"Example \\u00e9", "description": "Pipeline purpose"}, "inspection": {"requested_component": " ALL ", '
     '"resolved_component": "full", "accepted_full_state_aliases": ["", "full", "all", '
     '"pipeline"]}}',
     "sources": '{"sources": {"source": {"plugin": "csv", "on_success": "rows", "options": {"path": "input.csv", '
@@ -162,7 +162,7 @@ LEGACY_WIRES = {
     '"from_node": "source", "to_node": "t1", "edge_type": "on_success", "label": null}], '
     '"outputs": [{"sink_name": "out", "plugin": "json", "options": {"path": "result.json", '
     '"schema": {"mode": "observed"}}, "on_write_failure": "discard", "description": null}], '
-    '"metadata": {"name": "Example \\u00e9", "description": null}, "source": {"plugin": "csv", '
+    '"metadata": {"name": "Example \\u00e9", "description": "Pipeline purpose"}, "source": {"plugin": "csv", '
     '"on_success": "rows", "options": {"path": "input.csv", "schema": {"mode": "observed"}, '
     '"custom": [null, true, 1, 1.5, "\\u00e9"]}, "on_validation_failure": "discard", '
     '"description": "Read source"}}',
@@ -186,7 +186,7 @@ LEGACY_WIRES = {
     '{"path": "result.json", "schema": {"mode": "observed"}}, "on_write_failure": "discard", '
     '"description": null}], "edges": [{"id": "e1", "from_node": "source", "to_node": "t1", '
     '"edge_type": "on_success", "label": null}], "metadata": {"name": "Example \\u00e9", '
-    '"description": null}, "inspection": {"requested_component": null, "resolved_component": '
+    '"description": "Pipeline purpose"}, "inspection": {"requested_component": null, "resolved_component": '
     '"full", "accepted_full_state_aliases": ["", "full", "all", "pipeline"]}}',
     "named_authoring": '{"nodes": [{"id": "t1", "node_type": "transform", "plugin": "passthrough", "input": '
     '"rows", "on_success": "out", "on_error": "discard", "options": {"schema": {"mode": '
@@ -203,7 +203,7 @@ LEGACY_WIRES = {
     '"source", "to_node": "t1", "edge_type": "on_success", "label": null}], "outputs": '
     '[{"sink_name": "out", "plugin": "json", "options": {"path": "result.json", "schema": '
     '{"mode": "observed"}}, "on_write_failure": "discard", "description": null}], '
-    '"metadata": {"name": "Example \\u00e9", "description": null}, "sources": {"first": '
+    '"metadata": {"name": "Example \\u00e9", "description": "Pipeline purpose"}, "sources": {"first": '
     '{"plugin": "csv", "on_success": "rows", "options": {"path": "input.csv", "schema": '
     '{"mode": "observed"}, "custom": [null, true, 1, 1.5, "\\u00e9"]}, '
     '"on_validation_failure": "discard", "description": "Read source"}, "second": {"plugin": '
@@ -228,7 +228,7 @@ LEGACY_WIRES = {
     '{"path": "result.json", "schema": {"mode": "observed"}}, "on_write_failure": "discard", '
     '"description": null}], "edges": [{"id": "e1", "from_node": "source", "to_node": "t1", '
     '"edge_type": "on_success", "label": null}], "metadata": {"name": "Example \\u00e9", '
-    '"description": null}, "inspection": {"requested_component": null, "resolved_component": '
+    '"description": "Pipeline purpose"}, "inspection": {"requested_component": null, "resolved_component": '
     '"full", "accepted_full_state_aliases": ["", "full", "all", "pipeline"]}}',
     "blob_authoring": '{"nodes": [{"id": "t1", "node_type": "transform", "plugin": "passthrough", "input": '
     '"rows", "on_success": "out", "on_error": "discard", "options": {"schema": {"mode": '
@@ -245,7 +245,7 @@ LEGACY_WIRES = {
     '"source", "to_node": "t1", "edge_type": "on_success", "label": null}], "outputs": '
     '[{"sink_name": "out", "plugin": "json", "options": {"path": "result.json", "schema": '
     '{"mode": "observed"}}, "on_write_failure": "discard", "description": null}], "metadata": '
-    '{"name": "Example \\u00e9", "description": null}, "source": {"plugin": "csv", '
+    '{"name": "Example \\u00e9", "description": "Pipeline purpose"}, "source": {"plugin": "csv", '
     '"on_success": "rows", "blob_id": "blob-123", "options": {"schema": {"mode": '
     '"observed"}}, "on_validation_failure": "discard", "description": "Read source"}}',
     "node_alias_collision": '{"node": {"id": "full", "node_type": "transform", "plugin": "passthrough", '

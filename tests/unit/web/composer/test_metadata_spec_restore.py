@@ -29,6 +29,14 @@ def test_metadata_restore_rejects_bad_description_and_unknown_fields() -> None:
         CompositionState.from_dict({**_current().to_dict(), "metadata": {"name": "Example", "description": "", "extra": 17}})
 
 
+def test_owned_and_restored_composition_refuse_null_metadata_description() -> None:
+    null_description: Any = None
+    with pytest.raises(ValueError, match=r"metadata\.description must be text"):
+        PipelineMetadata(name="Example", description=null_description)
+    with pytest.raises(ValueError, match=r"metadata\.description must be text"):
+        CompositionState.from_dict({**_current().to_dict(), "metadata": {"name": "Example", "description": null_description}})
+
+
 def test_authored_and_restored_metadata_remain_nominal_and_keep_exact_text() -> None:
     class DerivedMetadata(PipelineMetadata):
         pass

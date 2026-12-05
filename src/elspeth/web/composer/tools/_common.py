@@ -904,9 +904,8 @@ class _ToolResultFraming(TypedDict):
     success: bool
     validation: ToolValidationPayload
     affected_nodes: list[str]
-    # Serialization copies the state version. Historical restore only
-    # compares it with 1 and does not establish its type.
-    version: object
+    # Copied from the admitted CompositionState, not the raw tool data.
+    version: int
 
 
 class _ToolResultDataField(TypedDict):

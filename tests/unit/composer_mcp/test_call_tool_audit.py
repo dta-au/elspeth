@@ -171,6 +171,41 @@ async def test_full_diagnostic_read_matches_web_and_preserves_saved_state(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_assistance_wire_and_mcp_audit_keep_the_restored_state_version(tmp_path: Path) -> None:
+    catalog = create_catalog_service()
+    snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
+    policy_catalog = PolicyCatalogView.for_trained_operator(catalog, snapshot)
+    probe = _ProbeRecorder()
+    server = create_server(catalog, tmp_path, recorder=probe, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    manager = SessionManager(tmp_path)
+    session_id, _ = manager.new_session()
+    state = CompositionState.from_dict({**_empty_state_dict(), "version": 17})
+    manager.save(session_id, state)
+
+    loaded = await _call_handler(server.request_handlers, "load_session", {"session_id": session_id})
+    assert not loaded.root.isError and json.loads(loaded.root.content[0].text)["success"]
+
+    name = "get_plugin_assistance"
+    args = {"plugin_type": "transform", "plugin_name": "passthrough"}
+    mcp = await _call_handler(server.request_handlers, name, args)
+    assert not mcp.root.isError
+    wire = json.loads(mcp.root.content[0].text)
+    web = execute_tool(name, args, state, policy_catalog, plugin_snapshot=snapshot, validate_arguments=True)
+    assert web.success and web.updated_state is state
+    disclosed = json.loads(serialize_admitted_discovery_result(admit_discovery_result(name, web)))
+    assert wire == {**disclosed, "state": state.to_dict()}
+    assert type(wire["version"]) is type(disclosed["version"]) is int
+    assert wire["version"] == disclosed["version"] == 17
+
+    invocation = probe.invocations[-1]
+    assert invocation.status is ComposerToolStatus.SUCCESS
+    assert invocation.tool_name == name and invocation.version_before == invocation.version_after == 17
+    canonical = json.dumps(wire, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    assert invocation.result_canonical == canonical
+    assert invocation.result_hash == hashlib.sha256(canonical.encode()).hexdigest()
+
+
+@pytest.mark.asyncio
 async def test_success_path_records_before_return() -> None:
     """Successful dispatch must produce exactly one SUCCESS invocation."""
     catalog = create_catalog_service()

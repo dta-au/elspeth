@@ -32,8 +32,7 @@ class _AdmittedDiscoveryFraming(TypedDict):
     success: bool
     validation: NotRequired[ToolValidationPayload]
     affected_nodes: list[str]
-    # The selected contract admits data, not the copied state version.
-    version: object
+    version: int
     data: NotRequired[JsonValue]
 
 

@@ -96,7 +96,7 @@ class _ClosedProviderDiscoveryPayload(TypedDict):
     success: bool
     validation: dict[str, JsonValue]
     affected_nodes: list[str]
-    version: object
+    version: int
     data: NotRequired[JsonValue]
 
 
@@ -105,8 +105,7 @@ class ClosedProviderDiscoveryEnvelope:
     success: bool
     validation: ClosedProviderValidation
     affected_nodes: tuple[str, ...]
-    # Neither this projection nor its selected data admits the state version.
-    version: object
+    version: int
     data: AdmittedResponse | None
 
     def to_wire(self) -> _ClosedProviderDiscoveryPayload:
