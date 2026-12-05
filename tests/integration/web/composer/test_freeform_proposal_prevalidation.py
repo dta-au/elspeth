@@ -282,6 +282,26 @@ def _valid_pipeline_args(tmp_path: Path, *, metadata_name: str = "proposal-valid
     }
 
 
+def _stored_pipeline_state(arguments: dict[str, Any], *, sources: dict[str, Any], version: int) -> CompositionState:
+    """Seed the current writer shape independently of set_pipeline admission."""
+    outputs = []
+    for output in arguments["outputs"]:
+        stored_output = dict(output)
+        stored_output["name"] = stored_output.pop("sink_name")
+        outputs.append(stored_output)
+    payload = {
+        "version": version,
+        "sources": sources,
+        "nodes": arguments["nodes"],
+        "edges": arguments["edges"],
+        "outputs": outputs,
+        "metadata": {"description": "", **arguments["metadata"]},
+    }
+    state = CompositionState.from_dict(payload)
+    assert state.to_dict() == payload
+    return state
+
+
 def _tool_turn(call_id: str, tool_name: str, arguments: dict[str, Any]) -> _AdmittedLLMCompletion:
     return _fake_llm_response(
         tool_calls=(
@@ -1709,16 +1729,11 @@ async def test_identical_canonical_candidate_returns_unchanged_without_proposal(
         UUID(harness.session_id), trust_mode=trust_mode, density_default="high", actor="user:proposal-prevalidation-user"
     )
     arguments = _valid_pipeline_args(tmp_path)
+    sources = {"orders" if named_sources else "source": arguments["source"]}
     if named_sources:
-        arguments["sources"] = {"orders": arguments.pop("source")}
-    state = CompositionState.from_dict(
-        {
-            **arguments,
-            "version": 7,
-            "metadata": {"description": "", **arguments["metadata"]},
-            "outputs": [{"name": output["sink_name"], **output} for output in arguments["outputs"]],
-        }
-    )
+        del arguments["source"]
+        arguments["sources"] = sources
+    state = _stored_pipeline_state(arguments, sources=sources, version=7)
     llm = _ScriptedLLM(
         _tool_turn("call_identical", "set_pipeline", arguments),
         _fake_llm_response(content="The pipeline is unchanged."),
@@ -1751,7 +1766,10 @@ async def test_identical_canonical_candidate_returns_unchanged_without_proposal(
     executor.assert_not_called()
     record_failure.assert_not_called()
     record_success.assert_not_called()
-    assert len(result.tool_invocations) == 1
+    (invocation,) = result.tool_invocations
+    assert invocation.arguments_canonical == canonical_json(arguments)
+    assert invocation.arguments_hash == stable_hash(arguments)
+    assert invocation.authority_arguments_hash == composer_authority_hash(arguments)
     outcome = batches[0][0]
     assert outcome.response.success is True
     assert outcome.response.updated_state is state
@@ -1775,14 +1793,7 @@ async def test_auto_equal_shaped_candidate_with_profile_objection_retains_valida
         actor="user:proposal-prevalidation-user",
     )
     arguments = _valid_pipeline_args(tmp_path, metadata_name="final-profile-reject")
-    state = CompositionState.from_dict(
-        {
-            **arguments,
-            "version": 7,
-            "metadata": {"description": "", **arguments["metadata"]},
-            "outputs": [{"name": output["sink_name"], **output} for output in arguments["outputs"]],
-        }
-    )
+    state = _stored_pipeline_state(arguments, sources={"source": arguments["source"]}, version=7)
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(harness.catalog)
     catalog = _FinalRejectingCatalog.for_trained_operator(harness.catalog, snapshot)
     llm = _ScriptedLLM(
@@ -1839,14 +1850,7 @@ async def test_semantic_admission_across_incremental_mutation_families(
         }
     ]
     pipeline["edges"] = [{"id": "incoming", "from_node": "source", "to_node": "map", "edge_type": "on_success", "label": None}]
-    state = CompositionState.from_dict(
-        {
-            **pipeline,
-            "version": 7,
-            "metadata": {"description": "", **pipeline["metadata"]},
-            "outputs": [{"name": output["sink_name"], **output} for output in pipeline["outputs"]],
-        }
-    )
+    state = _stored_pipeline_state(pipeline, sources={"source": pipeline["source"]}, version=7)
     cases = {
         "metadata": ("set_metadata", {"patch": {"name": "changed" if changed else "proposal-valid"}}),
         "source": ("patch_source_options", {"patch": {"delimiter": ";"} if changed else {}}),
@@ -2221,14 +2225,7 @@ async def test_canonical_source_order_change_remains_stageable(tmp_path: Path) -
             "options": {**arguments["outputs"][0]["options"], "path": str(tmp_path / "outputs" / harness.session_id / "refunds.jsonl")},
         }
     )
-    state = CompositionState.from_dict(
-        {
-            **arguments,
-            "version": 4,
-            "metadata": {"description": "", **arguments["metadata"]},
-            "outputs": [{"name": output["sink_name"], **output} for output in arguments["outputs"]],
-        }
-    )
+    state = _stored_pipeline_state(arguments, sources=arguments["sources"], version=4)
     arguments["sources"] = dict(reversed(tuple(arguments["sources"].items())))
     llm = _ScriptedLLM(_tool_turn("call_reorder", "set_pipeline", arguments), _fake_llm_response(content="Order change awaits approval."))
     with patch.object(harness.service._provider_gateway, "_call_llm", new=llm):
