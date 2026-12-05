@@ -3332,6 +3332,10 @@ class SessionServiceProtocol(Protocol):
     ) -> CompositionStateRecord:
         """Save a new immutable composition state snapshot.
 
+        Callers supply admitted current-format graph sections, normally
+        serialized by ``CompositionState.to_dict()``. Storage owns version
+        allocation, immutability, and the write fence, not authoring admission.
+
         A live, exact COMPOSE ``SessionOperationContext`` is required and
         must be validated transactionally before any state write.
 

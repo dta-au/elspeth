@@ -33,6 +33,7 @@ from elspeth.web.sessions.models import (
     blobs_table,
     chat_messages_table,
     composition_states_table,
+    interpretation_events_table,
     message_ingress_receipts_table,
     session_operation_fences_table,
     session_operation_receipts_table,
@@ -151,6 +152,44 @@ async def _fork_session(
 
 class TestForkSession:
     """Tests for SessionServiceImpl.fork_session."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "envelope",
+        [
+            pytest.param({"_version": True, "data": []}, id="boolean-version"),
+            pytest.param({"_version": 1.0, "data": []}, id="float-version"),
+            pytest.param({"_version": 1, "data": [], "extra": None}, id="extra-field"),
+            pytest.param({"_version": 1, "data": None}, id="wrapped-null"),
+        ],
+    )
+    async def test_fork_refuses_a_noncanonical_state_envelope_without_staging(self, service, engine, envelope: object) -> None:
+        session = await service.create_session("alice", "Parent", "local")
+        saved = await service.save_composition_state(
+            session.id, CompositionStateData(metadata_={"name": "Draft", "description": ""}), provenance="session_seed"
+        )
+        message = await service.add_message(
+            session.id, "user", "Continue the draft", composition_state_id=saved.id, writer_principal="route_user_message"
+        )
+        with engine.begin() as conn:
+            conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(saved.id)).values(edges=envelope))
+
+        tables = (sessions_table, composition_states_table, chat_messages_table, interpretation_events_table)
+        with engine.connect() as conn:
+            before = tuple(conn.execute(select(table).order_by(table.c.id)).all() for table in tables)
+
+        with pytest.raises(AuditIntegrityError, match="Saved composition state column has"):
+            await _fork_session(
+                service,
+                source_session_id=session.id,
+                fork_message_id=message.id,
+                new_message_content="Continue here instead",
+                user_id="alice",
+                auth_provider_type="local",
+            )
+
+        with engine.connect() as conn:
+            assert tuple(conn.execute(select(table).order_by(table.c.id)).all() for table in tables) == before
 
     @pytest.mark.asyncio
     async def test_fork_refuses_populated_singular_source_before_staging_a_child(self, service, engine) -> None:
