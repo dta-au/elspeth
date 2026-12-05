@@ -175,7 +175,7 @@ def _graph(
     client: SyncASGITestClient,
     session_id: UUID,
     *,
-    name: str,
+    name: object,
     csv_blob: dict[str, Any],
     reference_blob: dict[str, Any],
     row_blobs: list[dict[str, Any]] | None = None,
@@ -261,7 +261,7 @@ def _tom_shares(
     client: SyncASGITestClient,
     actor: _Actor,
     *,
-    name: str = "Customer regions",
+    name: object = "Customer regions",
     with_rows: bool = False,
     same_file_twice: bool = False,
     allow_import: bool = True,
@@ -367,7 +367,7 @@ def _current_state(client: SyncASGITestClient, session_id: str) -> Any:
 
 
 def test_import_copies_files_and_rebinds_every_binding(client: SyncASGITestClient, actor: _Actor) -> None:
-    shared = _tom_shares(client, actor, with_rows=True)
+    shared = _tom_shares(client, actor, name="  Customer regions  ", with_rows=True)
 
     response = _import(client, actor, shared.token)
 
@@ -643,11 +643,12 @@ def test_import_corrupt_frozen_file_raises_and_creates_no_session(
     assert created_sessions == []
 
 
+@pytest.mark.parametrize("name", ["Customer regions", 17], ids=["text-name", "numeric-name"])
 def test_import_oversized_yaml_is_refused_and_creates_no_session(
-    client: SyncASGITestClient, actor: _Actor, created_sessions: list[UUID], monkeypatch: pytest.MonkeyPatch
+    client: SyncASGITestClient, actor: _Actor, created_sessions: list[UUID], monkeypatch: pytest.MonkeyPatch, name: object
 ) -> None:
-    """A public YAML over the import cap is refused before any session exists."""
-    shared = _tom_shares(client, actor)
+    """The YAML cap is checked before the stored name and any session write."""
+    shared = _tom_shares(client, actor, name=name)
     oversized = "#" * (MAX_RUNTIME_YAML_IMPORT_CHARS + 1)
     monkeypatch.setattr(importer_module, "generate_public_yaml", lambda _state: oversized)
     created_sessions.clear()
@@ -659,6 +660,23 @@ def test_import_oversized_yaml_is_refused_and_creates_no_session(
     _assert_matches_frontend_fixture(response, "yaml_too_large")
     assert created_sessions == []
     assert _stored_session_ids(client, _CHRIS) == stored_before
+
+
+@pytest.mark.parametrize("name", [17, None], ids=["numeric-name", "null-name"])
+def test_import_non_text_pipeline_name_is_refused_without_creating_a_session(
+    client: SyncASGITestClient, actor: _Actor, created_sessions: list[UUID], name: object
+) -> None:
+    shared = _tom_shares(client, actor, name=name)
+    record = _current_state(client, str(shared.session_id))
+    assert record.metadata_["name"] == name
+    before = _stored_session_ids(client, _CHRIS)
+    created_sessions.clear()
+
+    response = _import(client, actor, shared.token)
+
+    _assert_matches_frontend_fixture(response, "non_text_pipeline_name")
+    assert created_sessions == []
+    assert _stored_session_ids(client, _CHRIS) == before
 
 
 def test_import_invalid_token_is_401(client: SyncASGITestClient, actor: _Actor, created_sessions: list[UUID]) -> None:

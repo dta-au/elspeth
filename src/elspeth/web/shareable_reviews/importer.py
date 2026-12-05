@@ -291,8 +291,9 @@ async def import_shared_snapshot(*, token: str, request: Request, user: UserIden
         IntegrityError: a frozen file's bytes no longer match its sha256.
         AuditIntegrityError: the snapshot's file or sink path manifest is
             inconsistent (raised before any session exists).
-        HTTPException: 503 when seeding is unwired, the quota refusals of
-            the upload route, and every refusal the YAML seeder raises.
+        HTTPException: 422 for an oversized pipeline or a saved name that is
+            not text, 503 when seeding is unwired, the quota refusals of the
+            upload route, and every refusal the YAML seeder raises.
 
     Everything up to the session's creation only reads. Any failure after
     it archives the new session and re-raises the original failure, even
@@ -319,7 +320,13 @@ async def import_shared_snapshot(*, token: str, request: Request, user: UserIden
             status_code=422,
             detail=exc.errors(include_url=False, include_input=False, include_context=False),
         ) from None
-    name = composition.metadata.name.strip()
+    stored_name: object = composition.metadata.name
+    if not isinstance(stored_name, str):
+        raise HTTPException(
+            status_code=422,
+            detail={"error_type": "shared_pipeline_name_not_text", "detail": "The shared pipeline name must be text."},
+        )
+    name = stored_name.strip()
     title = f"Copy of {name}" if name else _FALLBACK_TITLE
     # Resolve the seeder before creating a session, so incomplete wiring
     # cannot strand one (library-fork precedent).
