@@ -966,3 +966,51 @@ async def test_diff_pipeline_uses_saved_baseline_from_sdk_on_each_read(tmp_path:
         assert probe.invocations[-1].status == ComposerToolStatus.SUCCESS
 
     assert path.read_bytes() == saved_bytes and manager.checkout(saved_id) == saved_checkout
+
+
+@pytest.mark.asyncio
+async def test_audit_information_selected_data_matches_web_and_cache_readmission(tmp_path: Path) -> None:
+    from elspeth.web.composer.discovery_cache import admitted_result_from_cached_discovery_payload, cached_discovery_payload
+    from elspeth.web.composer.tools._registry import _CACHEABLE_DISCOVERY_TOOL_NAMES
+
+    catalog = create_catalog_service()
+    snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
+    web_catalog = PolicyCatalogView.for_trained_operator(catalog, snapshot)
+    probe = _ProbeRecorder()
+    server = create_server(catalog, tmp_path, recorder=probe, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    state = CompositionState.from_dict(_empty_state_dict())
+
+    tool_name = "get_audit_info"
+    mcp = await _call_handler(server.request_handlers, tool_name, {})
+    assert not mcp.root.isError
+    mcp_response = json.loads(mcp.root.content[0].text)
+    web = execute_tool(tool_name, {}, state, web_catalog, plugin_snapshot=snapshot, validate_arguments=True)
+    admitted = admit_discovery_result(tool_name, web)
+    web_response = json.loads(serialize_admitted_discovery_result(admitted))
+    assert mcp_response["success"] and web_response["success"]
+    data = web_response["data"]
+    assert json.dumps(mcp_response["data"]) == json.dumps(data)
+    assert list(data) == ["enabled", "composer_modifiable", "summary", "audit_export_summary"]
+    assert data["enabled"] is True and data["composer_modifiable"] is False
+    assert probe.invocations[-1].status == ComposerToolStatus.SUCCESS
+
+    assert tool_name in _CACHEABLE_DISCOVERY_TOOL_NAMES
+    latest = state.with_metadata({"description": "A later revision"})
+    cached = admitted_result_from_cached_discovery_payload(tool_name, latest, cached_discovery_payload(admitted))
+    cached_response = json.loads(serialize_admitted_discovery_result(cached))
+    assert json.dumps(cached_response["data"]) == json.dumps(data)
+    assert cached_response["version"] == latest.version != web_response["version"]
+
+    arguments = {"enabled": False}
+    refused = await _call_handler(server.request_handlers, tool_name, arguments)
+    _assert_tool_argument_error_response_and_audit(refused, probe, tool_name=tool_name, invocation_index=1)
+    with pytest.raises(ToolArgumentError):
+        execute_tool(
+            tool_name,
+            arguments,
+            state,
+            web_catalog,
+            plugin_snapshot=snapshot,
+            validate_arguments=True,
+            raise_schema_argument_errors=True,
+        )

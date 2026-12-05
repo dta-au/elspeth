@@ -2530,6 +2530,15 @@ class AuditInfoResponse:
     audit_export_summary: str
 
 
+class _AuditInfoPayload(TypedDict):
+    """Fixed dictionary emitted before selected response admission."""
+
+    enabled: Literal[True]
+    composer_modifiable: Literal[False]
+    summary: str
+    audit_export_summary: str
+
+
 def _admit_audit_info(value: object) -> AuditInfoResponse:
     if type(value) is AuditInfoResponse:
         enabled = value.enabled
@@ -2581,7 +2590,7 @@ def _execute_get_audit_info(
     does not need the URL itself.
     """
     del context  # unused; signature uniformity with the other handlers.
-    payload = {
+    payload: _AuditInfoPayload = {
         "enabled": True,
         "composer_modifiable": False,
         "summary": (
