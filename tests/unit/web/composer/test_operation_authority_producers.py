@@ -14,9 +14,9 @@ from elspeth.web.composer import pipeline_planner
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.tools import _dispatch
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
+from elspeth.web.composer.tools.binding import BoundToolCall
 from elspeth.web.composer.tools.generation import ProofNotApplicable
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
-from tests.helpers.composer_tool_calls import replace_raw_handler
 from tests.unit.web.composer.test_pipeline_planner import (
     _custody,
     _empty_state,
@@ -51,17 +51,14 @@ def test_dispatch_preserves_operation_context_and_authority(
     engine = create_engine("sqlite://")
     authority = SQLiteLocalSessionOperationAuthority(engine)
     observed: list[ToolContext] = []
-    declaration = _dispatch._DISCOVERY_TOOLS["get_pipeline_state"]
-    handler = declaration.handler
-    assert handler is not None
+    run = BoundToolCall.run
 
-    def observe(arguments: dict[str, Any], state: pipeline_planner.CompositionState, request_context: ToolContext) -> ToolResult:
+    def observe(call: BoundToolCall, state: pipeline_planner.CompositionState, request_context: ToolContext) -> ToolResult:
+        assert call.tool_name == "get_pipeline_state"
         observed.append(request_context)
-        return handler(arguments, state, request_context)
+        return run(call, state, request_context)
 
-    monkeypatch.setattr(
-        _dispatch, "_DISCOVERY_TOOLS", {**_dispatch._DISCOVERY_TOOLS, "get_pipeline_state": replace_raw_handler(declaration, observe)}
-    )
+    monkeypatch.setattr(BoundToolCall, "run", observe)
     try:
         result = _dispatch.execute_tool(
             "get_pipeline_state",

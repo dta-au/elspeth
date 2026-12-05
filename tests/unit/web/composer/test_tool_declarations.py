@@ -21,6 +21,12 @@ from pathlib import Path
 import pytest
 
 from elspeth.contracts.blobs import ALLOWED_MIME_TYPES
+from elspeth.web.composer.redaction import (
+    CreateBlobArgumentsModel,
+    SetSourceArgumentsModel,
+    SetSourceFromBlobArgumentsModel,
+    UpdateBlobArgumentsModel,
+)
 from elspeth.web.composer.tools._dispatch import get_tool_definitions
 from elspeth.web.composer.tools.blobs import (
     _CREATE_BLOB_DECLARATION,
@@ -28,9 +34,7 @@ from elspeth.web.composer.tools.blobs import (
     _LIST_COMPOSER_BLOBS_DECLARATION,
     _UPDATE_BLOB_DECLARATION,
     _WIRE_BLOB_INLINE_REF_DECLARATION,
-    _execute_create_blob,
-    _execute_delete_blob,
-    _execute_update_blob,
+    BlobIdArgumentsModel,
 )
 from elspeth.web.composer.tools.declarations import (
     ToolDeclaration,
@@ -42,10 +46,7 @@ from elspeth.web.composer.tools.declarations import (
     derive_name_set_for,
     derive_tool_definitions_by_name,
 )
-from elspeth.web.composer.tools.sources import (
-    _SET_SOURCE_FROM_BLOB_DECLARATION,
-    _execute_set_source_from_blob,
-)
+from elspeth.web.composer.tools.sources import _SET_SOURCE_FROM_BLOB_DECLARATION
 
 _EXPECTED_CREATE_BLOB_DEFINITION: dict[str, object] = {
     "name": "create_blob",
@@ -133,9 +134,8 @@ class TestCreateBlobMigration:
         create_blob = next(d for d in definitions if d["name"] == "create_blob")
         assert create_blob == _EXPECTED_CREATE_BLOB_DEFINITION
 
-    def test_declaration_handler_is_execute_create_blob(self) -> None:
-        """The declaration's handler is the same callable the registry holds."""
-        assert _CREATE_BLOB_DECLARATION.handler is _execute_create_blob
+    def test_declaration_binds_create_blob_arguments_model(self) -> None:
+        assert _CREATE_BLOB_DECLARATION.binding.model is CreateBlobArgumentsModel
 
     def test_declaration_kind_is_blob_mutation(self) -> None:
         assert _CREATE_BLOB_DECLARATION.kind is ToolKind.BLOB_MUTATION
@@ -157,8 +157,8 @@ class TestUpdateBlobMigration:
         update_blob = next(d for d in definitions if d["name"] == "update_blob")
         assert update_blob == _EXPECTED_UPDATE_BLOB_DEFINITION
 
-    def test_declaration_handler_matches(self) -> None:
-        assert _UPDATE_BLOB_DECLARATION.handler is _execute_update_blob
+    def test_declaration_binds_update_blob_arguments_model(self) -> None:
+        assert _UPDATE_BLOB_DECLARATION.binding.model is UpdateBlobArgumentsModel
 
     def test_declaration_kind_is_blob_mutation(self) -> None:
         assert _UPDATE_BLOB_DECLARATION.kind is ToolKind.BLOB_MUTATION
@@ -176,8 +176,8 @@ class TestDeleteBlobMigration:
         delete_blob = next(d for d in definitions if d["name"] == "delete_blob")
         assert delete_blob == _EXPECTED_DELETE_BLOB_DEFINITION
 
-    def test_declaration_handler_matches(self) -> None:
-        assert _DELETE_BLOB_DECLARATION.handler is _execute_delete_blob
+    def test_declaration_binds_blob_id_arguments_model(self) -> None:
+        assert _DELETE_BLOB_DECLARATION.binding.model is BlobIdArgumentsModel
 
     def test_declaration_blob_kwarg_shape(self) -> None:
         """delete_blob removes a row; blob-store-only (never advances CompositionState)."""
@@ -243,8 +243,8 @@ class TestSetSourceFromBlobMigration:
         emitted = next(d for d in definitions if d["name"] == "set_source_from_blob")
         assert emitted == expected
 
-    def test_declaration_handler_matches(self) -> None:
-        assert _SET_SOURCE_FROM_BLOB_DECLARATION.handler is _execute_set_source_from_blob
+    def test_declaration_binds_set_source_from_blob_arguments_model(self) -> None:
+        assert _SET_SOURCE_FROM_BLOB_DECLARATION.binding.model is SetSourceFromBlobArgumentsModel
 
     def test_declaration_kind_is_blob_mutation(self) -> None:
         """Despite changing CompositionState, set_source_from_blob is dispatched via the blob path
@@ -659,11 +659,11 @@ class TestStep3MutationTierMigration:
     def _get(self, name: str) -> dict[str, object]:
         return next(d for d in get_tool_definitions() if d["name"] == name)
 
-    def test_set_source_kind_and_handler(self) -> None:
-        from elspeth.web.composer.tools.sources import _SET_SOURCE_DECLARATION, _handle_set_source
+    def test_set_source_kind_and_model(self) -> None:
+        from elspeth.web.composer.tools.sources import _SET_SOURCE_DECLARATION
 
         assert _SET_SOURCE_DECLARATION.kind is ToolKind.MUTATION
-        assert _SET_SOURCE_DECLARATION.handler is _handle_set_source
+        assert _SET_SOURCE_DECLARATION.binding.model is SetSourceArgumentsModel
         assert _SET_SOURCE_DECLARATION.cacheable is False
 
     def test_clear_source(self) -> None:
@@ -1210,7 +1210,7 @@ class TestToolDeclarationInvariants:
     def _make(**overrides: object) -> ToolDeclaration:
         defaults: dict[str, object] = {
             "name": "test_tool",
-            "handler": _execute_create_blob,  # any callable with the right signature
+            "binding": _CREATE_BLOB_DECLARATION.binding,
             "kind": ToolKind.DISCOVERY,
             "description": "A test tool.",
             "json_schema": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},

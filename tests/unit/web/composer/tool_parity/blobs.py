@@ -19,8 +19,6 @@ from tests.unit.web.composer.test_set_pipeline_candidate import _trained_context
 from tests.unit.web.composer.test_tools import _blob_operation, _empty_state, _insert_user_message, _session_engine_with_session
 from tests.unit.web.composer.tool_parity import Admission, ArgumentErrorFields, ExpectedOutcome, PathOutcomes, ToolParityFixture, ToolPath
 
-PENDING: frozenset[str] = frozenset()
-
 _BLOB_ID = "00000000-0000-4000-8000-000000000001"
 _MISSING_BLOB_ID = "00000000-0000-4000-8000-000000000002"
 _BLOB_SELECTOR: dict[str, object] = {"blob_id": _BLOB_ID}

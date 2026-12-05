@@ -82,6 +82,7 @@ from elspeth.web.composer.state import (
 from elspeth.web.composer.tools import ToolResult
 from elspeth.web.composer.tools import _registry as tool_registry
 from elspeth.web.composer.tools import execute_tool as _strict_execute_tool
+from elspeth.web.composer.tools.binding import BoundToolCall
 from elspeth.web.composer.turn_effects import AdvisorPublicationReview, TurnEvidence
 from elspeth.web.composer.withheld_replies import COMPOSER_WITHHELD_REPLY_KIND
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
@@ -1101,14 +1102,8 @@ def test_effect_resolution_and_summaries_never_write_seeded_blob_storage(tmp_pat
     with engine.connect() as conn:
         rows_before = conn.execute(select(blobs_table)).all()
     files_before = {path.relative_to(tmp_path): path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
-    declarations = dict(tool_registry._DECLARATIONS_BY_NAME)
-    spies = []
-    for name in ("create_blob", "update_blob", "delete_blob", "set_pipeline"):
-        declaration = declarations[name]
-        spy = create_autospec(declaration.handler, side_effect=AssertionError("effect resolution invoked mutation handler"))
-        spies.append(spy)
-        declarations[name] = replace(declaration, handler=spy, json_schema=deep_thaw(declaration.json_schema))
-    monkeypatch.setattr(tool_registry, "_DECLARATIONS_BY_NAME", declarations)
+    run = create_autospec(BoundToolCall.run, side_effect=AssertionError("effect resolution invoked mutation handler"))
+    monkeypatch.setattr(BoundToolCall, "run", run)
     for name, arguments in (
         ("create_blob", {"filename": "SECRET_SENTINEL_RAW", "content": "SECRET_SENTINEL_RAW"}),
         ("update_blob", {"blob_id": blob_id, "content": "SECRET_SENTINEL_RAW"}),
@@ -1119,8 +1114,7 @@ def test_effect_resolution_and_summaries_never_write_seeded_blob_storage(tmp_pat
         assert tool_registry.resolve_tool_effects(name, owned).domains
         summary = build_tool_proposal_summary(tool_name=name, arguments=owned, redacted_arguments={"blob_id": "safe-file"})
         assert "SECRET_SENTINEL_RAW" not in repr(summary)
-    for spy in spies:
-        spy.assert_not_called()
+    run.assert_not_called()
     with engine.connect() as conn:
         assert conn.execute(select(blobs_table)).all() == rows_before
     assert {path.relative_to(tmp_path): path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == files_before

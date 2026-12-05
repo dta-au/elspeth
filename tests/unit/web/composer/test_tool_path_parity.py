@@ -7,12 +7,13 @@ from copy import deepcopy
 import pytest
 from pydantic import BaseModel
 
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools import execute_tool
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.composer.tools._dispatch import execute_discovery_tool_with_context
-from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME, resolve_tool_effects
+from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
 from elspeth.web.composer.tools.binding import BoundToolCall, ReceivedToolArguments, ToolArgumentBinding
 from elspeth.web.composer.tools.declarations import ToolEffects
 from tests.unit.web.composer.tool_parity import (
@@ -91,7 +92,7 @@ def run_parity_case(
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Use this same oracle to characterize a raw tool before converting it."""
+    """Check the public path, model admission, and bound effects together."""
     name = fixture.tool_name
     declaration = _DECLARATIONS_BY_NAME[name]
     binding = declaration.binding
@@ -105,29 +106,31 @@ def run_parity_case(
     parser_calls = 0
     models: list[BaseModel] = []
     with monkeypatch.context() as spy:
-        if binding is not None:
-            original_admit = ToolArgumentBinding.admit
-            original_validate = binding.model.model_validate
+        original_admit = ToolArgumentBinding.admit
+        original_validate = binding.model.model_validate
 
-            def observe_admit(self, tool_name, received: ReceivedToolArguments, prior, ctx, *, default_effects):
-                if self is binding:
-                    calls.append(tool_name)
-                    assert received.value is arguments
-                admitted = original_admit(self, tool_name, received, prior, ctx, default_effects=default_effects)
-                if self is binding:
-                    admissions.append(admitted)
-                return admitted
+        def observe_admit(self, tool_name, received: ReceivedToolArguments, prior, ctx, *, default_effects):
+            if self is binding:
+                calls.append(tool_name)
+                assert received.value is not arguments
+                assert deep_thaw(received.value) == arguments
+            admitted = original_admit(self, tool_name, received, prior, ctx, default_effects=default_effects)
+            if self is binding:
+                admissions.append(admitted)
+            return admitted
 
-            def observe_model(raw, *args, **kwargs):
-                nonlocal parser_calls
-                parser_calls += 1
-                assert raw is arguments
-                model = original_validate(raw, *args, **kwargs)
-                models.append(model)
-                return model
+        def observe_model(raw, *args, **kwargs):
+            nonlocal parser_calls
+            parser_calls += 1
+            assert type(raw) is dict
+            assert raw is not arguments
+            assert raw == arguments
+            model = original_validate(raw, *args, **kwargs)
+            models.append(model)
+            return model
 
-            spy.setattr(ToolArgumentBinding, "admit", observe_admit)
-            spy.setattr(binding.model, "model_validate", observe_model)
+        spy.setattr(ToolArgumentBinding, "admit", observe_admit)
+        spy.setattr(binding.model, "model_validate", observe_model)
 
         if expected.argument_error is not None:
             with pytest.raises(ToolArgumentError) as caught:
@@ -146,11 +149,6 @@ def run_parity_case(
                 assert entry.error_code == expected.error_code
                 if expected.error_message is not None:
                     assert entry.message == expected.error_message
-
-    if binding is None:
-        if expected.effects is not None:
-            assert resolve_tool_effects(name, arguments) == expected.effects
-        return
 
     assert calls == ([] if expected.admission is Admission.NOT_REACHED else [name])
     assert parser_calls == int(expected.admission in (Admission.MODEL_ADMITTED, Admission.MODEL_REJECTED))

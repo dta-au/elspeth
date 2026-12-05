@@ -11,8 +11,6 @@ from tests.unit.web.composer.test_output_rejection_contracts import _context, _o
 from tests.unit.web.composer.test_tools import _empty_state
 from tests.unit.web.composer.tool_parity import Admission, ArgumentErrorFields, ExpectedOutcome, PathOutcomes, ToolParityFixture, ToolPath
 
-PENDING: frozenset[str] = frozenset()
-
 
 def _plain(request: pytest.FixtureRequest) -> tuple[CompositionState, ToolContext]:
     return _empty_state(), _context(data_dir=str(request.getfixturevalue("tmp_path")), session_id="test-session")

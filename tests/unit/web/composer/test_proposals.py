@@ -199,7 +199,7 @@ def test_unknown_tool_rejects_summary_and_effect_lookup() -> None:
 def test_effect_resolution_rejects_corrupted_owned_kind() -> None:
     declaration = ToolDeclaration(
         name="corrupted",
-        handler=_REGISTERED_TOOLS[0].handler,
+        binding=_REGISTERED_TOOLS[0].binding,
         kind=ToolKind.DISCOVERY,
         description="Exercise an owned declaration corrupted after admission.",
         json_schema={"type": "object", "properties": {}, "additionalProperties": False},

@@ -3211,7 +3211,7 @@ async def test_11_llm_draft_bearer_token_raises(service: SessionServiceImpl) -> 
 
 def test_13_dual_registry_invariant() -> None:
     """Spec test 13 (F-18): every tool name appears in EXACTLY one registry
-    and every session-aware handler is async (and vice versa)."""
+    and every session-aware handler is async."""
     sync_registries = {
         "_DISCOVERY_TOOLS": _DISCOVERY_TOOLS,
         "_MUTATION_TOOLS": _MUTATION_TOOLS,
@@ -3233,13 +3233,6 @@ def test_13_dual_registry_invariant() -> None:
     # Async-ness contract.
     for tool_name, handler in _SESSION_AWARE_TOOL_HANDLERS.items():
         assert inspect.iscoroutinefunction(handler), f"_SESSION_AWARE_TOOL_HANDLERS[{tool_name!r}] is not a coroutine function"
-    for registry_name, registry in sync_registries.items():
-        for tool_name, declaration in registry.items():
-            if declaration.handler is not None:
-                assert not inspect.iscoroutinefunction(declaration.handler), (
-                    f"{registry_name}[{tool_name!r}] is async; belongs in _SESSION_AWARE_TOOL_HANDLERS"
-                )
-
     # is_session_aware_tool helper agrees with the registry.
     assert is_session_aware_tool("request_interpretation_review")
     assert not is_session_aware_tool("upsert_node")

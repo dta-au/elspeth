@@ -32,16 +32,14 @@ from here without cycle:
     plane modules → declarations.py (pure leaf)
     plane modules ← _registry.py (aggregates planes)
     _registry.py ← discovery.py (derives name frozensets)
-    _registry.py ← _dispatch.py (derives handler maps)
+    _registry.py ← _dispatch.py (consumes declaration maps)
     discovery.py ← _dispatch.py
 
 ``request_interpretation_review`` (the session-aware async carve-out) is
 intentionally NOT in ``_REGISTERED_TOOLS`` — see ``declarations.py`` and
 ticket ``elspeth-f5da936747`` for the design rationale. Its
 session-aware classification lives in ``discovery._SESSION_AWARE_TOOL_NAMES``
-as a hand-maintained one-element frozenset; widening
-``ToolDeclaration.handler`` to admit async handlers is deferred to a later
-ticket.
+as a hand-maintained one-element frozenset.
 """
 
 from __future__ import annotations
