@@ -131,8 +131,8 @@ with one of them, tell the lead integrator.
 12. Flaky means diagnose, never just rerun. (6)
 13. Pins: rebaseline by measurement, clean as you go. (6)
 14. Exit codes from files, never from pipes. (6)
-15. One broad run at a time, through the custody holder's runner, whose
-    config holds the box limits. (7)
+15. Tests run through the custody holder's runner, whose config holds the box
+    limits; ask the custody holder only for exceptions. (7)
 16. Temp under `~/.pt/<session>/<lane>`, pruned on green; never `/tmp`. (7)
 17. No `timeout` wrappers; no pgrep waiters (wait on `.exit` files); stop
     files in chains; swap a script by writing a new file and `mv`-ing it
@@ -200,8 +200,9 @@ with one of them, tell the lead integrator.
   already has its own integrator. Route each question or HANDOFF to the
   integrator of the release it belongs to.
 - **Box custody** is held by exactly one integrator at a time, even when two
-  are live. Every session asks the custody holder for slots and uses the
-  shared locks. When the custody holder declares done, the
+  are live. Every session runs tests through the custody holder's runner,
+  which takes the shared lock, and asks the custody holder only for
+  exceptions (section 7). When the custody holder declares done, the
   maintainer confirms who takes custody next.
 - **Sole memory editor.** [M 2026-11-23] The identified integrator is the
   editor of memory; all other agents relay directions through to the
@@ -497,8 +498,8 @@ Never use the question dialog tool.
 
 **From lane to integrator**
 
-1. Ask the integrator for the base commit and a box slot. Cut one branch per
-   fix, in its own worktree under `.claude/worktrees/`, from that base.
+1. Get the base commit from the integrator. Cut one branch per fix, in its
+   own worktree under `.claude/worktrees/`, from that base.
 2. Build, test (through the runner) and commit. Commit validated work at
    once: an uncommitted tree once held four finished fixes for three hours.
 3. Hand over with a `HANDOFF.md` (contents below). Never merge into the
@@ -895,8 +896,10 @@ the integrator's order rules [I] unless marked [M].
   one place: the runner's config file, `run.conf`. This book does not restate
   the numbers. When the limits change, the custody holder changes `run.conf`,
   and the next run picks them up.
-- One broad test run at a time across all sessions, and only through the
-  custody holder, who grants a slot for each run.
+- One broad test run at a time across all sessions.
+- Run tests through the runner. Ask the custody holder only for exceptions:
+  more than one broad run, exclusive use of the box, or a run outside the
+  runner.
 - At least 12 GB of memory available (`free -g`, the "available" column)
   before a broad run starts. [M 2026-11-23] The figure means memory; the disk
   shortage that once also applied has been fixed. Still read `df -h /` before
@@ -911,7 +914,7 @@ the integrator's order rules [I] unless marked [M].
 - Use the lock path the runner uses. Why: a brief once used a
   different path for the same lock name, and runs went unserialised for a
   day.
-- Measure the machine total with `ps` before granting slots.
+- Measure the machine total with `ps` before granting an exception.
 
 **The coordinator owns the runner**
 
@@ -1282,7 +1285,7 @@ Every brief names:
   before you hand off. Record each finding as CONFIRMED or REJECTED with
   evidence; only confirmed findings get a fix round.
 - A "no finding" from a weak reviewer is not assurance on its own.
-- Read-only subagents take no box slot. A subagent that runs pytest
+- Read-only subagents use no box resources. A subagent that runs pytest
   runs it through the runner; one that runs a build or Docker counts as a
   lane on the box.
 
@@ -1296,8 +1299,8 @@ Every brief names:
   analyses and reviews at medium reasoning effort at least, high for
   important code (credentials, persistence, provider request building,
   audit). The model ids are in memory.
-- Ask the custody holder before every Codex launch. A granted slot belongs to
-  the lane through its whole build-review-fix loop.
+- A Codex launch needs no slot; its tests go through the runner like any
+  lane's. Ask the custody holder only for an exception (section 7).
 - Codex runs pytest only on named test files, never a directory, and stops
   rather than start anything expected to take more than a few minutes. Broad
   gates run outside the sandbox.
@@ -1413,8 +1416,7 @@ and there are no tutorial-special paths. Read them there.
 
 - [ ] Identify your release's integrator by listed name. None? Stop and ask
       the maintainer.
-- [ ] Get the base commit and a box slot from the integrator or the custody
-      holder.
+- [ ] Get the base commit from the integrator.
 - [ ] Create a worktree under `.claude/worktrees/`, link `.venv`, and confirm
       `elspeth.__file__` resolves inside it, with both source roots on
       PYTHONPATH (section 6).
@@ -1446,7 +1448,7 @@ and there are no tutorial-special paths. Read them there.
       diff check.
 - [ ] Commit messages checked against section 10.
 - [ ] `HANDOFF.md` complete (section 5): the six items.
-- [ ] Basetemps pruned on green; no stray processes; release the box slot.
+- [ ] Basetemps pruned on green; no stray processes.
 - [ ] Tell the integrator by listed name, with the HANDOFF path.
 
 **Landing a lane (integrator)**
