@@ -53,7 +53,8 @@ from elspeth.web.composer.state import (
 from elspeth.web.composer.tools._common import _serialize_full_pipeline_state, _serialize_node
 
 _OWNED_STATE_SPECS = (PipelineMetadata, SourceSpec, NodeSpec, EdgeSpec, OutputSpec)
-_STRICT_RAW_READ_SPECS = (SourceSpec, NodeSpec, EdgeSpec, OutputSpec)
+_STRICT_RAW_READ_SPECS = _OWNED_STATE_SPECS
+_ADMITTED_READ_SPEC_NAMES = {"SourceSpec", "PipelineMetadata"}
 
 
 _PAYLOAD_PARAMETER = "d"
@@ -100,24 +101,24 @@ def _from_dict_payload_reads(from_dict: ast.FunctionDef) -> dict[ast.expr, str]:
 def _assert_from_dict_reads(class_def: ast.ClassDef, declared: set[str], *, pin_raw_references: bool) -> None:
     from_dict = next(node for node in class_def.body if type(node) is ast.FunctionDef and node.name == "from_dict")
     reads = _from_dict_payload_reads(from_dict)
-    if class_def.name == "SourceSpec":
+    if class_def.name in _ADMITTED_READ_SPEC_NAMES:
         args = [*from_dict.args.posonlyargs, *from_dict.args.args]
-        assert len(args) == 2, "The source reader has one raw input parameter"
+        assert len(args) == 2, "The spec reader has one raw input parameter"
         raw_name = args[1].arg
         admitted_names = [
             node for node in ast.walk(from_dict) if type(node) is ast.Name and node.id == _PAYLOAD_PARAMETER and type(node.ctx) is ast.Store
         ]
-        assert len(admitted_names) == 1, "The source record has one admitted binding"
+        assert len(admitted_names) == 1, "The spec record has one admitted binding"
         admission = next(node for node in from_dict.body if type(node) is ast.Assign and node.targets == admitted_names)
         assert type(admission.value) is ast.Call
         assert type(admission.value.func) is ast.Name and admission.value.func.id == "_restore_object"
         raw_refs = {node for node in ast.walk(from_dict) if type(node) is ast.Name and node.id == raw_name}
         raw_arg = admission.value.args[0]
         assert type(raw_arg) is ast.Name and raw_arg.id == raw_name, "Actual raw input must be the admission argument"
-        assert raw_refs == {raw_arg}, "Unadmitted source data must stay at the exact admission call"
+        assert raw_refs == {raw_arg}, "Unadmitted data must stay at the exact admission call"
         assert len(admission.value.keywords) == 1 and admission.value.keywords[0].arg == "allowed_fields"
         allowed = admission.value.keywords[0].value
-        assert type(allowed) is ast.Set and ast.literal_eval(allowed) == declared, "Admission keys must match the declared source fields"
+        assert type(allowed) is ast.Set and ast.literal_eval(allowed) == declared, "Admission keys must match the declared spec fields"
     if pin_raw_references:
         payload_refs = {
             node for node in ast.walk(from_dict) if type(node) is ast.Name and type(node.ctx) is ast.Load and _reads_the_payload(node)
@@ -165,10 +166,11 @@ def test_strict_read_key_gate_discriminates_mutations(spec: type, mutation: str,
 
 
 @pytest.mark.parametrize("mutation", ["raw-escape", "guard-widening", "admitted-rebinding", "renamed-input", "raw-rebinding"])
-def test_source_admission_gate_rejects_bypasses(mutation: str) -> None:
-    class_def = ast.parse(inspect.getsource(SourceSpec)).body[0]
+@pytest.mark.parametrize("spec", (SourceSpec, PipelineMetadata), ids=lambda spec: spec.__name__)
+def test_spec_admission_gate_rejects_bypasses(spec: type, mutation: str) -> None:
+    class_def = ast.parse(inspect.getsource(spec)).body[0]
     assert type(class_def) is ast.ClassDef
-    declared = {field.name for field in dataclass_fields(SourceSpec)}
+    declared = {field.name for field in dataclass_fields(spec)}
     _assert_from_dict_reads(class_def, declared, pin_raw_references=True)
     reader = next(node for node in class_def.body if type(node) is ast.FunctionDef and node.name == "from_dict")
     if mutation == "guard-widening":
@@ -182,11 +184,11 @@ def test_source_admission_gate_rejects_bypasses(mutation: str) -> None:
         diagnosis = "Actual raw input must be the admission argument"
     elif mutation == "raw-rebinding":
         reader.body.insert(1, ast.parse("data = normalize(data)").body[0])
-        diagnosis = "Unadmitted source data"
+        diagnosis = "Unadmitted data"
     else:
         injected = "consume(data)" if mutation == "raw-escape" else "d = unadmitted"
         reader.body.insert(1, ast.parse(injected).body[0])
-        diagnosis = "Unadmitted source data" if mutation == "raw-escape" else "one admitted binding"
+        diagnosis = "Unadmitted data" if mutation == "raw-escape" else "one admitted binding"
     with pytest.raises(AssertionError, match=diagnosis):
         _assert_from_dict_reads(class_def, declared, pin_raw_references=True)
 

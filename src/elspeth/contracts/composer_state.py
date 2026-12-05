@@ -20,8 +20,8 @@ type CompositionObjectPayload = dict[str, object]
 
 
 class CompositionMetadataPayload(TypedDict):
-    name: object
-    description: object
+    name: str
+    description: str
 
 
 class CompositionSourcePayload(TypedDict):

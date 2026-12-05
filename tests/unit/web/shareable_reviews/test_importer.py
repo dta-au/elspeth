@@ -27,6 +27,7 @@ from structlog.testing import capture_logs
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.payload_store import IntegrityError
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
@@ -39,12 +40,14 @@ from elspeth.web.sessions.composer_app_services import composer_app_services
 from elspeth.web.sessions.models import blobs_table, sessions_table
 from elspeth.web.sessions.protocol import CompositionStateData, SessionNotFoundError
 from elspeth.web.shareable_reviews import importer as importer_module
+from elspeth.web.shareable_reviews.signer import ShareTokenSigner
 from tests.fixtures.identities import wire_test_pipeline_user_authority
 from tests.integration.web.conftest import _lifespan_test_client, _save_composition_state_with_compose_authority
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
 
 _TOM = "alice"
 _CHRIS = "bob"
+_TEST_SHARE_SIGNING_KEY = b"\x00" * 32
 # Carries a ``region`` column so the same file can also serve as the
 # reference table (the one-file-bound-twice case).
 _CSV_A = b"id,name,region\n1,Ada,North\n"
@@ -99,7 +102,7 @@ def client(tmp_path: Path, actor: _Actor) -> Iterator[SyncASGITestClient]:
         composer_timeout_seconds=85.0,
         composer_boot_probe_enabled=False,
         composer_rate_limit_per_minute=10,
-        shareable_link_signing_key=b"\x00" * 32,
+        shareable_link_signing_key=_TEST_SHARE_SIGNING_KEY,
         plugin_allowlist=("transform:passthrough", "source:blob_rows"),
     )
     app: FastAPI = create_app(settings=settings)
@@ -175,7 +178,7 @@ def _graph(
     client: SyncASGITestClient,
     session_id: UUID,
     *,
-    name: object,
+    name: str,
     csv_blob: dict[str, Any],
     reference_blob: dict[str, Any],
     row_blobs: list[dict[str, Any]] | None = None,
@@ -261,7 +264,7 @@ def _tom_shares(
     client: SyncASGITestClient,
     actor: _Actor,
     *,
-    name: object = "Customer regions",
+    name: str = "Customer regions",
     with_rows: bool = False,
     same_file_twice: bool = False,
     allow_import: bool = True,
@@ -643,12 +646,11 @@ def test_import_corrupt_frozen_file_raises_and_creates_no_session(
     assert created_sessions == []
 
 
-@pytest.mark.parametrize("name", ["Customer regions", 17], ids=["text-name", "numeric-name"])
 def test_import_oversized_yaml_is_refused_and_creates_no_session(
-    client: SyncASGITestClient, actor: _Actor, created_sessions: list[UUID], monkeypatch: pytest.MonkeyPatch, name: object
+    client: SyncASGITestClient, actor: _Actor, created_sessions: list[UUID], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The YAML cap is checked before the stored name and any session write."""
-    shared = _tom_shares(client, actor, name=name)
+    """The YAML cap is checked before any session write for a valid snapshot."""
+    shared = _tom_shares(client, actor)
     oversized = "#" * (MAX_RUNTIME_YAML_IMPORT_CHARS + 1)
     monkeypatch.setattr(importer_module, "generate_public_yaml", lambda _state: oversized)
     created_sessions.clear()
@@ -666,13 +668,20 @@ def test_import_oversized_yaml_is_refused_and_creates_no_session(
 def test_import_non_text_pipeline_name_is_refused_without_creating_a_session(
     client: SyncASGITestClient, actor: _Actor, created_sessions: list[UUID], name: object
 ) -> None:
-    shared = _tom_shares(client, actor, name=name)
-    record = _current_state(client, str(shared.session_id))
-    assert record.metadata_["name"] == name
+    # Current writers refuse this state. Store an example of malformed
+    # pre-existing bytes under their real digest and run the ordinary loader.
+    shared = _tom_shares(client, actor)
+    store = client.app.state.share_payload_store
+    saved = json.loads(store.retrieve(shared.payload_digest.removeprefix("sha256:")))
+    saved["composition_snapshot"]["metadata"]["name"] = name
+    saved["pipeline_metadata"]["name"] = name
+    digest = store.store(canonical_json(saved).encode("utf-8"))
+    signer = ShareTokenSigner(_TEST_SHARE_SIGNING_KEY)
+    token = signer.sign(replace(signer.verify(shared.token), payload_digest=f"sha256:{digest}"))
     before = _stored_session_ids(client, _CHRIS)
     created_sessions.clear()
 
-    response = _import(client, actor, shared.token)
+    response = _import(client, actor, token)
 
     _assert_matches_frontend_fixture(response, "non_text_pipeline_name")
     assert created_sessions == []

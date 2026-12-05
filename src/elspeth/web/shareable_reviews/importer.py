@@ -53,7 +53,7 @@ from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.auth.models import UserIdentity
-from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.state import CompositionMetadataNameError, CompositionState
 from elspeth.web.composer.yaml_generator import generate_public_yaml
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.lifecycle import SessionOperationLease
@@ -308,7 +308,13 @@ async def import_shared_snapshot(*, token: str, request: Request, user: UserIden
         for entry in snapshot.files
     ]
     plan = _plan_bindings(snapshot.files, snapshot.sink_paths)
-    composition = CompositionState.from_dict(snapshot.blob["composition_snapshot"])
+    try:
+        composition = CompositionState.from_dict(snapshot.blob["composition_snapshot"])
+    except CompositionMetadataNameError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"error_type": "shared_pipeline_name_not_text", "detail": "The shared pipeline name must be text."},
+        ) from exc
     public_yaml = generate_public_yaml(composition)
     # Validate the request shape that does not depend on the new blob ids
     # (the YAML length cap) before anything is created. 422 matches what
@@ -320,13 +326,7 @@ async def import_shared_snapshot(*, token: str, request: Request, user: UserIden
             status_code=422,
             detail=exc.errors(include_url=False, include_input=False, include_context=False),
         ) from None
-    stored_name: object = composition.metadata.name
-    if not isinstance(stored_name, str):
-        raise HTTPException(
-            status_code=422,
-            detail={"error_type": "shared_pipeline_name_not_text", "detail": "The shared pipeline name must be text."},
-        )
-    name = stored_name.strip()
+    name = composition.metadata.name.strip()
     title = f"Copy of {name}" if name else _FALLBACK_TITLE
     # Resolve the seeder before creating a session, so incomplete wiring
     # cannot strand one (library-fork precedent).

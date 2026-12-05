@@ -658,13 +658,6 @@ def _composer_source_name_validation_message(source_name: str) -> str | None:
     return None
 
 
-class _PipelineMetadataReadFields(TypedDict):
-    """The two observed keys, with the legacy reader's uncoerced values."""
-
-    name: Any
-    description: Any
-
-
 @dataclass(frozen=True, slots=True)
 class PipelineMetadata:
     """Pipeline-level metadata.
@@ -675,12 +668,17 @@ class PipelineMetadata:
     name: str = "Untitled Pipeline"
     description: str = ""
 
+    def __post_init__(self) -> None:
+        _restore_metadata_name(self.name)
+        _restore_text(self.description, "metadata.description")
+
     @classmethod
-    def from_dict(cls, d: _PipelineMetadataReadFields) -> Self:
-        """Reconstruct from a plain dict (inverse of to_dict serialisation)."""
+    def from_dict(cls, data: object) -> Self:
+        """Admit both required text fields before constructing owned metadata."""
+        d = _restore_object(data, "metadata", allowed_fields={"name", "description"})
         return cls(
-            name=d["name"],
-            description=d["description"],
+            name=_restore_metadata_name(d["name"]),
+            description=_restore_text(d["description"], "metadata.description"),
         )
 
 
@@ -690,6 +688,16 @@ class CompositionRestoreError(ValueError):
 
 class CompositionOptionalNullError(CompositionRestoreError):
     """An absent optional field was written out instead of being omitted."""
+
+
+class CompositionMetadataNameError(CompositionRestoreError):
+    """A saved pipeline name is not text."""
+
+
+def _restore_metadata_name(value: object) -> str:
+    if type(value) is not str:
+        raise CompositionMetadataNameError("metadata.name must be text")
+    return value
 
 
 def _restore_object(value: object, field: str, *, allowed_fields: set[str] | None = None) -> CompositionObjectPayload:
@@ -8924,8 +8932,8 @@ class CompositionState:
         result: CompositionStatePayload = {
             "version": self.version,
             "metadata": {
-                "name": self.metadata.name,
-                "description": self.metadata.description,
+                "name": _restore_metadata_name(self.metadata.name),
+                "description": _restore_text(self.metadata.description, "metadata.description"),
             },
             "sources": {},
             "nodes": [],
@@ -9039,19 +9047,12 @@ class CompositionState:
         nodes = tuple(NodeSpec.from_dict(node) for node in d["nodes"])
         edges = tuple(EdgeSpec.from_dict(edge) for edge in d["edges"])
         outputs = tuple(OutputSpec.from_dict(output) for output in d["outputs"])
-        raw_metadata = d["metadata"]
-        # Only the required keys are admitted here. Legacy values are not
-        # coerced, even when the authored metadata expects strings.
-        metadata_fields: _PipelineMetadataReadFields = {
-            "name": raw_metadata["name"],
-            "description": raw_metadata["description"],
-        }
         return cls(
             sources=sources,
             nodes=nodes,
             edges=edges,
             outputs=outputs,
-            metadata=PipelineMetadata.from_dict(metadata_fields),
+            metadata=PipelineMetadata.from_dict(d["metadata"]),
             version=d["version"],
         )
 
