@@ -228,12 +228,6 @@ async def test_runtime_handoff_cross_db_hash_anchored() -> None:
                 "prompt_template": raw_template,
                 "model": "stub-model",
             },
-            "condition": None,
-            "routes": None,
-            "fork_to": None,
-            "branches": None,
-            "policy": None,
-            "merge": None,
         }
     ]
     state = await _save_composition_state_with_compose_authority(
@@ -638,12 +632,6 @@ async def test_session_db_records_match_runtime_landscape_join() -> None:
             "on_success": "out",
             "on_error": "quarantine",
             "options": {"prompt_template": raw_template, "model": "stub"},
-            "condition": None,
-            "routes": None,
-            "fork_to": None,
-            "branches": None,
-            "policy": None,
-            "merge": None,
         }
     ]
     state = await _save_composition_state_with_compose_authority(
