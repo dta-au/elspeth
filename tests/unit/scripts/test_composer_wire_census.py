@@ -190,25 +190,14 @@ def test_redaction_model_is_a_separate_observation(module_factory: Callable[[str
         "def nested():\n        return Model.model_validate(arguments)\n    return nested()",
     ],
 )
-def test_unsupported_processing_is_unresolved(
-    module_factory: Callable[[str, str], ModuleType], monkeypatch: pytest.MonkeyPatch, body: str
-) -> None:
-    from dataclasses import replace
-
-    from scripts.cicd import composer_wire_census as census
-
-    from elspeth.contracts.freeze import deep_thaw
-    from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS
-
+def test_unsupported_processing_is_unresolved(module_factory: Callable[[str, str], ModuleType], body: str) -> None:
     module = module_factory(
         "census_processing",
         "class Model(BaseModel):\n    a: str\ndef validate(payload):\n    return Model.model_validate(payload)\n"
         "def arbitrary_name(arguments):\n    " + body + "\n",
     )
-    declaration = next(item for item in _REGISTERED_TOOLS if item.name == "list_blobs")
-    replacement = replace(declaration, handler=handler(module), json_schema=deep_thaw(declaration.json_schema))
-    monkeypatch.setattr(census, "_REGISTERED_TOOLS", tuple(replacement if item is declaration else item for item in _REGISTERED_TOOLS))
-    assert census.census_model_wire()["list_blobs"].site.startswith("unresolved:")
+    with pytest.raises(CensusError):
+        _model_for_handler(handler(module))
 
 
 @pytest.mark.parametrize("change", ["duplicate", "missing_handler", "missing_advisor", "unexpected"])
@@ -878,10 +867,10 @@ def test_read_set_pipeline_direct_path_fields_are_read_in_candidate_builder() ->
     from scripts.cicd import composer_wire_census as census
 
     # MEASURED on base 019a98e15: the set_pipeline READ set, all extracted in
-    # build_set_pipeline_candidate. The inline prompt limit adds no top-level key
+    # the candidate builder. The inline prompt limit adds no top-level key
     # (its prompt fields live in nodes[].options), so the set is unchanged.
     base_read = frozenset({"edges", "metadata", "nodes", "outputs", "source", "sources"})
-    builder = "elspeth.web.composer.tools.sessions.build_set_pipeline_candidate"
+    builder = "elspeth.web.composer.tools.sessions._build_set_pipeline_candidate"
     direct_path = "elspeth.web.composer.tools.sessions._execute_set_pipeline"
     row = census.census_read_wire()["set_pipeline"]
     assert not row.unresolved, row.unresolved
