@@ -3,26 +3,42 @@
 Reads the hook JSON on stdin and refuses (exit 2, reason on stderr) commands
 that agents have run by mistake with wide damage:
 
-- ``git commit --amend`` and ``git checkout -- <path>``;
 - broad or pattern-based process kills. An agent that meant to stop its own
   run has more than once stopped every other session's processes instead.
+  A kill of explicit numeric PIDs (``kill -TERM 12345``) is allowed: that is
+  the form the integration book's kill procedure uses once the lead
+  integrator has authorised it. Python fed to the interpreter (``python -c``
+  or a heredoc) is parsed, and only a real ``killpg`` or ``os.kill`` call on
+  a group or on every process is refused; code that will not parse is checked
+  as text instead.
+- ``git commit --amend`` when HEAD is published (on any remote-tracking ref)
+  or when that cannot be established. Amending unpublished work is allowed.
+- in the MAIN checkout only, git commands that discard uncommitted work:
+  ``checkout -- <path>`` (also ``checkout <ref> -- <path>``, ``checkout .``
+  and ``checkout -f``), ``restore`` (except ``--staged`` alone), ``reset
+  --hard``, ``stash`` (except ``list`` and ``show``) and ``clean`` (except
+  ``-n``). The main checkout is shared; in a worktree an agent owns, these are
+  left to the harness's own permission classifier.
 
-A kill of explicit numeric PIDs (``kill -TERM 12345``) is allowed: that is the
-form the integration book's kill procedure uses once the lead integrator has
-authorised it.
+The repository a git command acts on is read from ``git -C <dir>``, else
+from a preceding ``cd <dir>``, else from the hook's ``cwd``. When it cannot
+be read (a variable, an unreadable segment) it is treated as the main
+checkout, and an amend as published.
 
 Only what the shell would run is checked. Quoted text, heredoc bodies and
 comments are removed first, so a commit message, a document or a grep that
-mentions these commands is not refused. The exception is ``python -c``, whose
-quoted code is checked for ``killpg`` and ``os.kill`` on a group or on every
-process. This is a backstop for slips: it does not see Codex, scripts that
-stop their own children, or commands typed by hand.
+mentions these commands is not refused. This is a backstop for slips: it does
+not see Codex, scripts that stop their own children, or commands typed by hand.
 """
 
 from __future__ import annotations
 
+import ast
 import json
+import os
 import re
+import shlex
+import subprocess
 import sys
 
 BOOK = 'docs/maintainer/integration-book.md, section 8, "How to kill a process"'
@@ -105,11 +121,11 @@ def _restore_live_words(live: str, original: str) -> str:
     return live
 
 
-GIT_SHAPES = [
+# Text shapes used only for a segment that will not tokenize: the old rules,
+# applied wherever the segment runs (fail closed).
+FALLBACK_GIT_SHAPES = [
     re.compile(rf"{_CP}git\s+(?:-\S+\s+)*commit\b[^\n;&|]*\s--amend\b", re.M),
-    # Both `git checkout -- <path>` and `git checkout <ref> -- <path>`: each
-    # overwrites uncommitted work in those paths, which has lost work before.
-    re.compile(rf"{_CP}git\s+(?:-\S+\s+)*checkout\b[^\n;&|]*\s--(?:\s|$)", re.M),
+    re.compile(rf"{_CP}git\s+(?:-\S+\s+)*(?:checkout\b[^\n;&|]*\s--(?:\s|$)|restore\b|reset\b[^\n;&|]*--hard\b|stash\b|clean\b)", re.M),
 ]
 PYTHON_C = re.compile(r"\bpython[0-9.]*\s+(?:-\S+\s+)*-c\b")
 PYTHON_KILL = re.compile(r"\bkillpg\s*\(|\bos\.kill\(\s*(?:-|0\s*[,)])")
@@ -198,38 +214,235 @@ def _drop_quotes_and_comments(text: str) -> str:
     return "".join(out)
 
 
-def refusal(command: str, depth: int = 0) -> str | None:
+AMEND_MESSAGE = (
+    "git commit --amend is refused: HEAD is on a remote-tracking ref (published), or "
+    "that could not be established for this repository. Amending published history "
+    "rewrites what others have. Make a new commit instead, or ask the lead integrator."
+)
+DISCARD_MESSAGE = (
+    "this git command discards uncommitted work, and its target is the MAIN checkout "
+    "(or the target could not be read), which other sessions share. Work in your own "
+    "worktree under .claude/worktrees/, or ask the lead integrator. Refused class: "
+    "checkout -- <path> / checkout . / checkout -f, restore (except --staged alone), "
+    "reset --hard, stash (except list/show), clean (except -n)."
+)
+_GIT_PROBE_SECONDS = 5
+
+
+def _python_kills(code: str) -> bool:
+    """True when Python source calls killpg, or os.kill on a group (negative pid) or on 0.
+
+    Parsed, not matched: a string or comment that mentions killpg is not a call.
+    Source that does not parse is checked as text (fail closed).
+    """
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError):
+        return PYTHON_KILL.search(code) is not None
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+        if name == "killpg":
+            return True
+        if name == "kill" and node.args:
+            first = node.args[0]
+            if isinstance(first, ast.UnaryOp) and isinstance(first.op, ast.USub):
+                return True
+            if isinstance(first, ast.Constant) and isinstance(first.value, int) and first.value <= 0:
+                return True
+    return False
+
+
+def _git(directory: str, *args: str) -> str | None:
+    """Run a read-only git query in ``directory``; None on any failure or timeout."""
+    try:
+        done = subprocess.run(
+            ["git", "-C", directory, *args],
+            capture_output=True,
+            text=True,
+            timeout=_GIT_PROBE_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def _is_linked_worktree(directory: str | None) -> bool:
+    """True only when ``directory`` is provably inside a linked worktree (not the main checkout)."""
+    if directory is None:
+        return False
+    out = _git(directory, "rev-parse", "--absolute-git-dir", "--git-common-dir")
+    if out is None:
+        return False
+    lines = out.splitlines()
+    if len(lines) != 2:
+        return False
+    git_dir = os.path.realpath(lines[0])
+    common = os.path.realpath(os.path.join(directory, lines[1]) if not os.path.isabs(lines[1]) else lines[1])
+    return git_dir != common
+
+
+def _head_is_unpublished(directory: str | None) -> bool:
+    """True only when HEAD provably sits on no remote-tracking ref."""
+    if directory is None:
+        return False
+    out = _git(directory, "for-each-ref", "--contains", "HEAD", "--format=%(refname)", "refs/remotes")
+    return out is not None and out.strip() == ""
+
+
+def _resolve_dir(word: str, base: str | None) -> str | None:
+    """A directory named on the command line, resolved against ``base``; None if not literal."""
+    if base is None or not word or "$" in word or "`" in word or "*" in word:
+        return None
+    path = os.path.expanduser(word)
+    return os.path.normpath(path if os.path.isabs(path) else os.path.join(base, path))
+
+
+_WRAPPERS = {"sudo", "nohup", "exec", "command", "time", "setsid", "env", "nice", "ionice", "stdbuf", "do", "then", "else"}
+_GIT_GLOBAL_WITH_VALUE = {"-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"}
+
+
+def _git_refusal(argv: list[str], directory: str | None) -> str | None:
+    """Judge one tokenized git invocation (``argv[0]`` is git) run in ``directory``."""
+    i = 1
+    target = directory
+    while i < len(argv) and argv[i].startswith("-"):
+        opt = argv[i]
+        if opt == "-C" and i + 1 < len(argv):
+            target = _resolve_dir(argv[i + 1], target)
+            i += 2
+            continue
+        if opt in _GIT_GLOBAL_WITH_VALUE and i + 1 < len(argv):
+            if opt in ("--git-dir", "--work-tree"):
+                target = None  # a redirected repository is not read; treat as unknown
+            i += 2
+            continue
+        if opt.startswith(("--git-dir=", "--work-tree=")):
+            target = None
+        i += 1
+    if i >= len(argv):
+        return None
+    sub, args = argv[i], argv[i + 1 :]
+    if sub == "commit" and any(a == "--amend" for a in args):
+        return None if _head_is_unpublished(target) else AMEND_MESSAGE
+    if not _discards(sub, args):
+        return None
+    return None if _is_linked_worktree(target) else DISCARD_MESSAGE
+
+
+def _discards(sub: str, args: list[str]) -> bool:
+    if sub == "checkout":
+        return "--" in args or "." in args or "-f" in args or "--force" in args
+    if sub == "restore":
+        flags = {a for a in args if a.startswith("-")}
+        staged_only = bool(flags & {"--staged", "-S"}) and not flags & {"--worktree", "-W"}
+        return not staged_only
+    if sub == "reset":
+        return "--hard" in args
+    if sub == "stash":
+        return not args or args[0] not in ("list", "show")
+    if sub == "clean":
+        return not any(a in ("-n", "--dry-run") or (a.startswith("-") and not a.startswith("--") and "n" in a) for a in args)
+    return False
+
+
+# Segment boundaries in the blanked text: separators the shell acts on.
+_SEGMENT_SPLIT = re.compile(r"&&|\|\||[;&|\n(){}`]")
+
+
+def _segments(live: str, original: str) -> list[tuple[str, str]]:
+    """(separator before, original text) for each simple-command segment."""
+    out: list[tuple[str, str]] = []
+    pos, sep = 0, ""
+    for match in _SEGMENT_SPLIT.finditer(live):
+        out.append((sep, original[pos : match.start()]))
+        sep, pos = match.group(0), match.end()
+    out.append((sep, original[pos:]))
+    # Empty segments are kept: a ")" between ")" and ";" carries the subshell end.
+    return out
+
+
+def _strip_wrappers(argv: list[str]) -> list[str]:
+    i = 0
+    while i < len(argv):
+        word = argv[i]
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", word) or word in _WRAPPERS:
+            i += 1
+            while word in ("sudo", "env", "nice", "ionice", "stdbuf") and i < len(argv) and argv[i].startswith("-"):
+                i += 1
+            continue
+        break
+    return argv[i:]
+
+
+def _commands_refusal(live: str, original: str, cwd: str | None) -> str | None:
+    """Tokenize each segment and judge git and python -c invocations."""
+    directory = cwd
+    # A cd inside ( ... ) or $( ... ) ends with the subshell: restore the directory
+    # in force when it opened.
+    opened: list[str | None] = []
+    for sep, text in _segments(live, original):
+        if sep == "(":
+            opened.append(directory)
+        elif sep == ")" and opened:
+            directory = opened.pop()
+        if not text.strip():
+            continue
+        try:
+            argv = _strip_wrappers(shlex.split(text, comments=True, posix=True))
+        except ValueError:
+            seg_live = _drop_quotes_and_comments(text)
+            if any(shape.search(seg_live) for shape in FALLBACK_GIT_SHAPES):
+                return DISCARD_MESSAGE if "--amend" not in seg_live else AMEND_MESSAGE
+            if PYTHON_C.search(seg_live) and PYTHON_KILL.search(text):
+                return KILL_MESSAGE
+            continue
+        if not argv:
+            continue
+        name = os.path.basename(argv[0])
+        if name == "cd":
+            directory = _resolve_dir(argv[1], directory) if len(argv) > 1 else os.path.expanduser("~")
+            continue
+        if name == "git":
+            reason = _git_refusal(argv, directory)
+            if reason is not None:
+                return reason
+        # Any python word followed by -c, wherever it sits (uv run python -c ...).
+        for at, word in enumerate(argv):
+            if re.fullmatch(r"python[0-9.]*", os.path.basename(word)) and "-c" in argv[at + 1 :]:
+                code_at = argv.index("-c", at + 1) + 1
+                if code_at < len(argv) and _python_kills(argv[code_at]):
+                    return KILL_MESSAGE
+                break
+    return None
+
+
+def refusal(command: str, depth: int = 0, cwd: str | None = None) -> str | None:
     """Return the reason to refuse ``command``, or None to let it run."""
     without_heredocs, bodies = _split_heredocs(command)
     live = _restore_live_words(_drop_quotes_and_comments(without_heredocs), without_heredocs)
     for opener, body in bodies:
         opener_live = _drop_quotes_and_comments(opener)
-        if PYTHON_FED.search(opener_live) and PYTHON_KILL.search(body):
+        if PYTHON_FED.search(opener_live) and _python_kills(body):
             return KILL_MESSAGE
         if depth < 3 and SHELL_FED.search(opener_live):
-            inner = refusal(body, depth + 1)
+            inner = refusal(body, depth + 1, cwd)
             if inner is not None:
                 return inner
     if depth < 3:
         # Found in the blanked text, so only a shell actually being run counts;
         # its argument is then read back from the original at the same offsets.
         for match in SHELL_C.finditer(live):
-            inner = refusal(without_heredocs[match.start(2) : match.end(2)], depth + 1)
+            inner = refusal(without_heredocs[match.start(2) : match.end(2)], depth + 1, cwd)
             if inner is not None:
                 return inner
-    for shape in GIT_SHAPES:
-        if shape.search(live):
-            return (
-                "git commit --amend and git checkout [<ref>] -- <path> are refused here: "
-                "the first rewrites a commit, the second overwrites uncommitted work in "
-                "those paths. If you need one, ask the lead integrator."
-            )
     for shape in KILL_SHAPES:
         if shape.search(live):
             return KILL_MESSAGE
-    if PYTHON_C.search(live) and PYTHON_KILL.search(command):
-        return KILL_MESSAGE
-    return None
+    return _commands_refusal(live, without_heredocs, cwd)
 
 
 def main() -> int:
@@ -241,7 +454,8 @@ def main() -> int:
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
     if not isinstance(command, str) or not command:
         return 0
-    reason = refusal(command)
+    cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else os.getcwd()
+    reason = refusal(command, cwd=cwd)
     if reason is None:
         return 0
     sys.stderr.write(f"BLOCKED by .claude/hooks/bash_guard.py: {reason}\n")

@@ -1,0 +1,222 @@
+"""The Bash guard (.claude/hooks/bash_guard.py): one refusal and one negative control per command class."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import sys
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+GUARD = Path(__file__).resolve().parents[3] / ".claude" / "hooks" / "bash_guard.py"
+
+
+def _load() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("bash_guard", GUARD)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+guard = _load()
+
+
+@pytest.fixture(autouse=True)
+def isolated_git_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = tmp_path / "gitconfig"
+    config.write_text("[user]\n\tname = Guard Test\n\temail = g@example.invalid\n[commit]\n\tgpgsign = false\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(config))
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True)
+
+
+@pytest.fixture
+def repos(tmp_path: Path) -> dict[str, Path]:
+    """main (HEAD published to a bare remote) and a linked worktree whose HEAD is unpublished."""
+    remote = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--quiet", "--bare", str(remote)], check=True)
+    main = tmp_path / "main"
+    main.mkdir()
+    _git(main, "init", "--quiet", "--initial-branch=dev")
+    _git(main, "config", "core.hooksPath", str(tmp_path / "no-hooks"))
+    (main / "a.txt").write_text("a", encoding="utf-8")
+    _git(main, "add", "a.txt")
+    _git(main, "commit", "--quiet", "-m", "a")
+    _git(main, "remote", "add", "origin", str(remote))
+    _git(main, "push", "--quiet", "origin", "dev")
+    wt = tmp_path / "wt"
+    _git(main, "worktree", "add", "--quiet", "-b", "task", str(wt))
+    (wt / "b.txt").write_text("b", encoding="utf-8")
+    _git(wt, "add", "b.txt")
+    _git(wt, "commit", "--quiet", "-m", "b")
+    return {"main": main, "wt": wt, "tmp": tmp_path}
+
+
+def _refused(command: str, cwd: Path | str | None = None) -> str | None:
+    return guard.refusal(command, cwd=str(cwd) if cwd is not None else None)
+
+
+# --- kills: unchanged rules; Python is parsed, not matched ---------------------------------
+
+
+@pytest.mark.parametrize("command", ["pkill -f pytest", "killall python", "kill -- -1234", "kill 0", "ps | xargs kill"])
+def test_broad_kills_are_refused(command: str) -> None:
+    assert _refused(command) == guard.KILL_MESSAGE
+
+
+def test_kill_of_explicit_pids_is_allowed() -> None:
+    assert _refused("kill -TERM 12345 12346") is None
+
+
+def test_python_heredoc_that_only_mentions_killpg_is_allowed() -> None:
+    """The false positive this rework removes: an editing script whose text contains killpg."""
+    command = "python3 - <<'EOF'\nsrc = 'os.killpg(proc.pid, 9)'\nprint(src.replace('9', '15'))\nEOF\n"
+    assert _refused(command) is None
+
+
+def test_python_heredoc_that_calls_killpg_is_refused() -> None:
+    command = "python3 - <<'EOF'\nimport os\nos.killpg(4242, 9)\nEOF\n"
+    assert _refused(command) == guard.KILL_MESSAGE
+
+
+@pytest.mark.parametrize(
+    ("code", "refused"),
+    [
+        ("import os; os.kill(-4242, 9)", True),
+        ("import os; os.kill(0, 9)", True),
+        ("import os; os.kill(4242, 15)", False),
+        ("print('killpg')", False),
+    ],
+)
+def test_python_c_is_parsed(code: str, refused: bool) -> None:
+    for prefix in ("python3 -c", "uv run python -c"):
+        result = _refused(f'{prefix} "{code}"')
+        assert (result == guard.KILL_MESSAGE) is refused, (prefix, code, result)
+
+
+def test_unparseable_python_falls_back_to_text() -> None:
+    assert _refused("python3 - <<'EOF'\nos.killpg(1 2\nEOF\n") == guard.KILL_MESSAGE
+
+
+# --- amend: allowed only on provably unpublished HEAD ---------------------------------------
+
+
+def test_amend_of_unpublished_head_is_allowed(repos: dict[str, Path]) -> None:
+    assert _refused("git commit --amend --no-edit", repos["wt"]) is None
+
+
+def test_amend_of_published_head_is_refused(repos: dict[str, Path]) -> None:
+    assert _refused("git commit --amend --no-edit", repos["main"]) == guard.AMEND_MESSAGE
+
+
+def test_amend_target_is_read_from_dash_c_and_cd(repos: dict[str, Path]) -> None:
+    elsewhere = repos["tmp"]
+    assert _refused(f"git -C {repos['wt']} commit --amend --no-edit", elsewhere) is None
+    assert _refused(f"git -C {repos['main']} commit --amend --no-edit", repos["wt"]) == guard.AMEND_MESSAGE
+    assert _refused(f"cd {repos['wt']} && git commit --amend --no-edit", elsewhere) is None
+    assert _refused(f"cd {repos['main']} && git commit --amend --no-edit", repos["wt"]) == guard.AMEND_MESSAGE
+
+
+def test_amend_with_an_unreadable_target_is_refused(repos: dict[str, Path]) -> None:
+    assert _refused('cd "$WT" && git commit --amend', repos["wt"]) == guard.AMEND_MESSAGE
+    assert _refused("git commit --amend", None) == guard.AMEND_MESSAGE
+
+
+def test_ordinary_commit_is_allowed(repos: dict[str, Path]) -> None:
+    assert _refused("git commit -m 'fix --amend docs'", repos["main"]) is None
+
+
+# --- discard class: refused in the main checkout only --------------------------------------
+
+DISCARDS = [
+    "git checkout -- a.txt",
+    "git checkout dev -- a.txt",
+    "git checkout .",
+    "git checkout -f dev",
+    "git restore a.txt",
+    "git restore --staged --worktree a.txt",
+    "git reset --hard HEAD",
+    "git stash",
+    "git stash push -m x",
+    "git stash pop",
+    "git clean -fd",
+]
+READ_ONLY_FORMS = [
+    "git restore --staged a.txt",
+    "git stash list",
+    "git stash show",
+    "git clean -n",
+    "git clean -fdn",
+    "git reset --soft HEAD~1",
+]
+
+
+@pytest.mark.parametrize("command", DISCARDS)
+def test_discard_class_is_refused_in_main(repos: dict[str, Path], command: str) -> None:
+    assert _refused(command, repos["main"]) == guard.DISCARD_MESSAGE
+
+
+@pytest.mark.parametrize("command", DISCARDS)
+def test_discard_class_is_left_to_the_harness_in_a_worktree(repos: dict[str, Path], command: str) -> None:
+    assert _refused(command, repos["wt"]) is None
+
+
+@pytest.mark.parametrize("command", READ_ONLY_FORMS)
+def test_non_discarding_forms_are_allowed_in_main(repos: dict[str, Path], command: str) -> None:
+    assert _refused(command, repos["main"]) is None
+
+
+def test_discard_target_follows_cd_and_subshells(repos: dict[str, Path]) -> None:
+    assert _refused(f"cd {repos['wt']} && git stash", repos["main"]) is None
+    assert _refused(f"cd {repos['main']} && git stash", repos["wt"]) == guard.DISCARD_MESSAGE
+    # A cd inside a subshell does not move the commands after it.
+    assert _refused(f"(cd {repos['wt']}); git stash", repos["main"]) == guard.DISCARD_MESSAGE
+    assert _refused(f"(cd {repos['wt']} && git stash)", repos["main"]) is None
+
+
+def test_discard_with_an_unreadable_target_is_refused(repos: dict[str, Path]) -> None:
+    assert _refused('cd "$WT" && git reset --hard', repos["wt"]) == guard.DISCARD_MESSAGE
+    assert _refused(f"git --git-dir={repos['wt']}/.git reset --hard", repos["wt"]) == guard.DISCARD_MESSAGE
+    assert _refused("git stash", repos["tmp"] / "not-a-repo") == guard.DISCARD_MESSAGE
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo 'git reset --hard'",
+        "git commit -m 'git stash and git clean -fd explained'",
+        "grep -n 'git checkout --' AGENTS.md",
+        "cat <<'EOF'\ngit reset --hard\nEOF\n",
+        "git log --oneline -3  # git stash",
+    ],
+)
+def test_text_that_mentions_a_discard_is_not_refused(repos: dict[str, Path], command: str) -> None:
+    assert _refused(command, repos["main"]) is None
+
+
+def test_shell_c_and_fed_shells_are_checked(repos: dict[str, Path]) -> None:
+    assert _refused("bash -c 'git stash'", repos["main"]) == guard.DISCARD_MESSAGE
+    assert _refused("bash <<'EOF'\ngit reset --hard\nEOF\n", repos["main"]) == guard.DISCARD_MESSAGE
+    assert _refused("bash -c 'git stash'", repos["wt"]) is None
+
+
+# --- the hook entry point -----------------------------------------------------------------
+
+
+def test_hook_exit_codes_and_cwd_from_payload(repos: dict[str, Path]) -> None:
+    def run(command: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+        payload = json.dumps({"tool_input": {"command": command}, "cwd": str(cwd)})
+        return subprocess.run([sys.executable, "-I", str(GUARD)], input=payload, capture_output=True, text=True, check=False, timeout=60)
+
+    refused = run("git stash", repos["main"])
+    assert refused.returncode == 2
+    assert refused.stderr.startswith("BLOCKED by .claude/hooks/bash_guard.py:")
+    assert run("git stash", repos["wt"]).returncode == 0
+    assert run("ls", repos["main"]).returncode == 0
