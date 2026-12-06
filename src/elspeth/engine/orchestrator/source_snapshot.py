@@ -78,16 +78,19 @@ def capture_source_snapshot_rows(
     Consume provenance before requesting the next emission, while the source's
     context still owns the pending error. Equal payloads remain separate
     emissions with separate IDs; resume never reconstructs identity from data.
-    ``check_advance`` may refuse an advance or exhausted capture by raising;
-    its exception propagates rather than presenting a truncated stream as EOF.
+    Check admission before acquiring the iterator, before each subsequent
+    advance, and again at exhaustion. If supplied, ``check_advance`` runs
+    first at each check and its exception propagates rather than appearing as EOF.
     """
-    source_iterator = iter(rows)
+    source_iterator: Iterator[SourceRow] | None = None
     while True:
         if check_advance is not None:
             check_advance()
         permit = admit_work(ctx.shutdown_event)
         if permit is None:
             raise WorkAdmissionRefused("shutdown requested during source snapshot capture")
+        if source_iterator is None:
+            source_iterator = iter(rows)
         try:
             source_row = advance_source(permit, source_iterator)
         except StopIteration:
