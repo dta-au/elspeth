@@ -776,7 +776,9 @@ def test_each_secret_site_refusal_kind_says_its_own_reason() -> None:
     }
     assert len({(error.message, error.suggestion) for error in errors.values()}) == 3
     assert [kind for kind, error in errors.items() if "did not write" in error.message] == ["unaccounted"]
-    assert "not a string" in errors["unaddressable"].message
+    assert "the whole options value, or under a key that is not text, contains a dot, or is spelled like a list position" in (
+        errors["unaddressable"].message
+    )
 
 
 def test_secret_phase_preserves_missing_reference_failure() -> None:

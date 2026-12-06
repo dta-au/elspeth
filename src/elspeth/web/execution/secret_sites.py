@@ -11,7 +11,8 @@ admitted at one position only when every verdict agrees:
   option written to output);
 - authorization: the author's reference matches the server-authored wiring
   allowlist, or operator-profile lowering itself placed it (reported by the
-  lowering seam, never inferred from the document);
+  lowering seam, which compares each profiled component's options before and
+  after lowering; never inferred from the runtime document);
 - accounting: every reference in the lowered options is either the author's,
   at the same path with the same name, scope and form, or the seam's;
 - emission: lowering writes that option into the runtime document. An option
@@ -86,7 +87,9 @@ class SecretSiteRefusal:
     ``outside_options``: the reference sits outside every component's options.
     ``unaccounted``: the lowered options hold a reference that is neither the
     author's nor placed by operator-profile lowering. ``unaddressable``: the
-    reference sits under a non-string mapping key no document position can name.
+    reference sits where the wiring rules cannot name it: under a key that is
+    not text, contains a dot or is spelled like a list position ``[N]``, or in
+    place of the whole options value.
     """
 
     kind: SecretSiteRefusalKind

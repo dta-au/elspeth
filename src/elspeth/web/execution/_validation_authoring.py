@@ -773,9 +773,14 @@ def _secret_site_refusal_error(refusal: SecretSiteRefusal) -> ValidationError:
             component_type=refusal.component_type,
             message=(
                 f"{refusal.component_type} '{refusal.component_id}' option '{refusal.field_path}' holds a reference to "
-                f"secret '{refusal.secret_name}' under a key that is not a string, so the secret cannot be wired there."
+                f"secret '{refusal.secret_name}' at a position no wiring rule can name: the whole options value, or "
+                "under a key that is not text, contains a dot, or is spelled like a list position such as [0]. The "
+                "secret cannot be wired there."
             ),
-            suggestion="Use string keys on the path to the credential field, then wire the secret with wire_secret_ref.",
+            suggestion=(
+                "Use text keys without dots or list-position spellings on the path to the credential field, then wire "
+                "the secret with wire_secret_ref."
+            ),
             error_code=SECRET_REF_UNADDRESSABLE,
         )
     return ValidationError(

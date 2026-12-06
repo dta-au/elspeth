@@ -230,8 +230,12 @@ class OptionSecretReference:
 
     ``option_path`` steps are mapping keys (``str``) and list indexes
     (``int``). ``addressable`` is False when a step is a non-string mapping
-    key, which no generated document position can name; admission refuses
-    such a reference rather than guess where it lands.
+    key, which no generated document position can name, or a string key
+    the dotted ``field_path`` the wiring allowlist matches cannot tell apart
+    from another path (one containing a dot reads as nested keys, one spelled
+    ``[N]`` as a list item), or the whole options value, whose path reads as
+    ``<root>``; admission refuses such a reference rather than guess where it
+    lands.
     """
 
     option_path: tuple[str | int, ...]

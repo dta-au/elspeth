@@ -27,8 +27,10 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import itertools
 import json
 import secrets as pysecrets
+import sys
 from collections import Counter
 from collections.abc import Iterator, Mapping
 from dataclasses import replace
@@ -44,6 +46,7 @@ from elspeth.contracts.secrets import (
     AdmittedSecretSites,
     DocumentPathSegment,
     NamedListEntry,
+    OptionSecretReference,
     ResolvedSecret,
     ScopedSecretResolverContract,
     SecretInventoryItem,
@@ -127,12 +130,16 @@ def _node(node_id: str, node_type: str, **fields: Any) -> NodeSpec:
     return NodeSpec(**base)
 
 
-def _authored() -> CompositionState:
+def _authored(source_options: Mapping[str, object] | None = None) -> CompositionState:
     return CompositionState(
         source=SourceSpec(
             plugin="csv",
             on_success="rows",
-            options={"path": "in.csv", "api_key": {"secret_ref": SOURCE_KEY}, "schema": {"mode": "observed"}},
+            options=(
+                {"path": "in.csv", "api_key": {"secret_ref": SOURCE_KEY}, "schema": {"mode": "observed"}}
+                if source_options is None
+                else source_options
+            ),
             on_validation_failure="discard",
             description="reads rows",
         ),
@@ -397,6 +404,139 @@ def test_baseline_admits_exactly_the_four_sites_and_resolves_each_once() -> None
     assert _resolved_at_sites(resolved, admission.sites, resolver.values)
     assert _leaks(resolved, admission.sites, resolver.values) == []
     assert sorted(resolution.name for resolution in resolutions) == sorted(ADMITTED_SCOPES)
+
+
+def test_a_dotted_key_is_never_admitted_as_the_nested_path_a_rule_names() -> None:
+    """A rule for ``auth.api_key`` names a nested path; a top-level key spelled ``auth.api_key`` is refused, not admitted."""
+    authored = _authored({"path": "in.csv", "auth.api_key": {"secret_ref": SOURCE_KEY}, "schema": {"mode": "observed"}})
+    lowering = _lower(authored)
+    assert lowering is not None
+    lowered, references = lowering
+    nested_rule = SecretWiringRule(secret=SOURCE_KEY, component_type="source", plugin="csv", option_key="auth.api_key")
+    admission = admit_secret_sites(
+        authored=authored,
+        lowered=lowered,
+        operator_profile_references=references,
+        inventory_names=frozenset(ADMITTED_SCOPES),
+        secret_wiring_policy=SecretWiringPolicy(rules=(*WIRING.rules, nested_rule)),
+    )
+    assert [site for site in admission.sites.sites if site.secret_name == SOURCE_KEY] == []
+    assert [(refusal.kind, refusal.field_path) for refusal in admission.refusals if refusal.secret_name == SOURCE_KEY] == [
+        ("unaddressable", "auth.api_key")
+    ]
+
+
+def test_a_key_spelled_as_a_list_position_is_never_admitted_as_that_position() -> None:
+    """A rule for ``auth.[0]`` names the first item of a list; a mapping key spelled ``[0]`` is refused, not admitted."""
+    authored = _authored({"path": "in.csv", "auth": {"[0]": {"secret_ref": SOURCE_KEY}}, "schema": {"mode": "observed"}})
+    lowering = _lower(authored)
+    assert lowering is not None
+    lowered, references = lowering
+    list_rule = SecretWiringRule(secret=SOURCE_KEY, component_type="source", plugin="csv", option_key="auth.[0]")
+    admission = admit_secret_sites(
+        authored=authored,
+        lowered=lowered,
+        operator_profile_references=references,
+        inventory_names=frozenset(ADMITTED_SCOPES),
+        secret_wiring_policy=SecretWiringPolicy(rules=(*WIRING.rules, list_rule)),
+    )
+    assert [site for site in admission.sites.sites if site.secret_name == SOURCE_KEY] == []
+    assert [(refusal.kind, refusal.field_path) for refusal in admission.refusals if refusal.secret_name == SOURCE_KEY] == [
+        ("unaddressable", "auth.[0]")
+    ]
+
+
+_ADVERSARIAL_KEYS: tuple[str, ...] = (
+    *(".", "[", "]", "", "0", "a", "a.", ".a", "a[0]", "[0].b", "a.[0]", "[[0]]", "x[1]", "[1]x"),
+    *("[0]", "[12]", "[01]", "[-1]", "[\u0663]", "<root>", "<int>"),
+)
+_PATH_STEPS: tuple[str | int, ...] = (*_ADVERSARIAL_KEYS, 0, 1, 12)
+
+
+def _options_holding_a_reference_at(path: tuple[str | int, ...]) -> object:
+    node: object = {"secret_ref": SOURCE_KEY}
+    for step in reversed(path):
+        node = {step: node} if isinstance(step, str) else [*([None] * step), node]
+    return node
+
+
+def _every_reference_up_to_three_steps() -> list[OptionSecretReference]:
+    references = []
+    for length in range(4):
+        for path in itertools.product(_PATH_STEPS, repeat=length):
+            (reference,) = collect_option_secret_references(_options_holding_a_reference_at(path))
+            assert reference.option_path == path
+            references.append(reference)
+    return references
+
+
+def _path_read_back(field_path: str) -> tuple[str | int, ...]:
+    """The one typed path a dotted field path reads as, steps split at dots and ``[N]`` read as list index ``N``."""
+    steps: list[str | int] = []
+    for text in field_path.split("."):
+        index = text[1:-1]
+        is_index = text[:1] == "[" and text[-1:] == "]" and index.isascii() and index.isdecimal() and f"[{int(index)}]" == text
+        steps.append(int(index) if is_index else text)
+    return tuple(steps)
+
+
+def test_no_two_addressable_paths_read_as_the_same_dotted_path() -> None:
+    """The wiring allowlist matches dotted paths, so an addressable path must be the only one its dotted path names."""
+    paths_by_text: dict[str, set[tuple[str | int, ...]]] = {}
+    for reference in _every_reference_up_to_three_steps():
+        if reference.addressable:
+            paths_by_text.setdefault(reference.field_path, set()).add(reference.option_path)
+    assert {text: paths for text, paths in paths_by_text.items() if len(paths) > 1} == {}
+    assert len(paths_by_text) > 5_000
+
+
+def test_a_path_is_refused_only_when_another_path_reads_the_same() -> None:
+    """Each refused path has a distinct witness with the same dotted path; an addressable one reads back as itself."""
+    refused = 0
+    for reference in _every_reference_up_to_three_steps():
+        read_back = _path_read_back(reference.field_path)
+        if reference.addressable:
+            assert read_back == reference.option_path
+        else:
+            refused += 1
+            assert read_back != reference.option_path
+            assert replace(reference, option_path=read_back).field_path == reference.field_path
+    assert refused > 0
+
+
+def test_a_key_spelled_as_an_index_too_long_for_int_is_refused_without_raising() -> None:
+    """Deciding whether a key spells an index never converts it: past int()'s digit limit the walk still answers."""
+    # The limit is set here, not read: the environment can change or disable it.
+    previous_limit = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(4300)
+    try:
+        digits = "1" * 4301
+        with pytest.raises(ValueError):
+            int(digits)  # control: the conversion itself refuses this length
+        (index_spelled,) = collect_option_secret_references({"auth": {f"[{digits}]": {"secret_ref": SOURCE_KEY}}})
+        (leading_zero,) = collect_option_secret_references({"auth": {f"[0{digits}]": {"secret_ref": SOURCE_KEY}}})
+    finally:
+        sys.set_int_max_str_digits(previous_limit)
+    assert index_spelled.addressable is False
+    assert leading_zero.addressable is True
+
+
+def test_a_list_position_stays_addressable_by_the_rule_that_names_it() -> None:
+    """The control for the test above: the same rule admits the list item it names."""
+    authored = _authored({"path": "in.csv", "auth": [{"secret_ref": SOURCE_KEY}], "schema": {"mode": "observed"}})
+    lowering = _lower(authored)
+    assert lowering is not None
+    lowered, references = lowering
+    list_rule = SecretWiringRule(secret=SOURCE_KEY, component_type="source", plugin="csv", option_key="auth.[0]")
+    admission = admit_secret_sites(
+        authored=authored,
+        lowered=lowered,
+        operator_profile_references=references,
+        inventory_names=frozenset(ADMITTED_SCOPES),
+        secret_wiring_policy=SecretWiringPolicy(rules=(*WIRING.rules, list_rule)),
+    )
+    assert [refusal for refusal in admission.refusals if refusal.secret_name == SOURCE_KEY] == []
+    assert [site.secret_name for site in admission.sites.sites if site.secret_name == SOURCE_KEY] == [SOURCE_KEY]
 
 
 # --- admission: plant through the authored state ----------------------------------------------------------------

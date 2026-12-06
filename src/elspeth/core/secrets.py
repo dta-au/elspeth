@@ -396,6 +396,23 @@ def collect_option_secret_references(
     return references
 
 
+def option_key_reads_as_one_step(key: str) -> bool:
+    """Whether a mapping key reads back as itself in the dotted path the wiring allowlist matches.
+
+    A key with a dot reads as nested keys, and a key spelled ``[N]`` reads as
+    the list item at index ``N``: no rule can name either one alone. Admission
+    and ``wire_secret_ref`` both judge option keys with this one rule.
+    """
+    if "." in key:
+        return False
+    # The renderer writes a list index as ``[N]``: ASCII decimal digits, no
+    # leading zero except "0" itself. Decided without int(), which refuses a
+    # long enough digit string and would make this walk raise.
+    index = key[1:-1]
+    spells_an_index = key[:1] == "[" and key[-1:] == "]" and index.isascii() and index.isdecimal() and (index == "0" or index[:1] != "0")
+    return not spells_an_index
+
+
 @trust_boundary(
     tier=3,
     source=("one node of a raw web-authored or YAML-authored config tree — an untyped value ELSPETH does not own"),
@@ -416,25 +433,34 @@ def _collect_secret_ref_marker_sites(
     addressable: bool,
     references: list[OptionSecretReference],
 ) -> None:
+    # A reference standing for the whole options value is never addressable:
+    # its path reads as "<root>", as a top-level key of that name does.
+    at_named_position = addressable and bool(path)
     marker = parse_secret_ref_marker(obj)
     if marker is not None:
         references.append(
             OptionSecretReference(
-                option_path=path, addressable=addressable, secret_name=marker[0], requested_scope=marker[1], form="marker"
+                option_path=path, addressable=at_named_position, secret_name=marker[0], requested_scope=marker[1], form="marker"
             )
         )
         return
     env_name = _is_secret_env_ref(obj, env_ref_names)
     if env_name is not None:
         references.append(
-            OptionSecretReference(option_path=path, addressable=addressable, secret_name=env_name, requested_scope=None, form="env")
+            OptionSecretReference(option_path=path, addressable=at_named_position, secret_name=env_name, requested_scope=None, form="env")
         )
         return
 
     if isinstance(obj, Mapping):
         for key, value in obj.items():
             if isinstance(key, str):
-                _collect_secret_ref_marker_sites(value, env_ref_names, path=(*path, key), addressable=addressable, references=references)
+                _collect_secret_ref_marker_sites(
+                    value,
+                    env_ref_names,
+                    path=(*path, key),
+                    addressable=addressable and option_key_reads_as_one_step(key),
+                    references=references,
+                )
             else:
                 _collect_secret_ref_marker_sites(
                     value, env_ref_names, path=(*path, f"<{type(key).__name__}>"), addressable=False, references=references
