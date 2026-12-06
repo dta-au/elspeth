@@ -15,7 +15,6 @@ from elspeth.web.composer.discovery_cache import tool_result_mutated_composition
 from elspeth.web.composer.source_demand import SOURCE_DATA_CONTRACT_USER_TERM, build_source_data_contract_draft
 from elspeth.web.composer.state import CompositionRestoreError, CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tools import ToolContext, ToolResult, execute_tool
-from elspeth.web.composer.tools.sources import _handle_patch_source_options
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
@@ -24,6 +23,7 @@ from elspeth.web.interpretation_state import (
     prompt_review_anchor_hash_from_options,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.unit.web.composer.test_authoring_reconciliation import _reconciler_stale_hash_state
 
 Surface = Literal["handler", "dispatch"]
@@ -72,7 +72,7 @@ def _state(*, source_name: str = "source", options: dict[str, object] | None = N
 
 def _patch(surface: Surface, arguments: dict[str, object], state: CompositionState, context: ToolContext) -> ToolResult:
     if surface == "handler":
-        return _handle_patch_source_options(arguments, state, context)
+        return call_declared_tool("patch_source_options", arguments, state, context)
     return execute_tool(
         "patch_source_options",
         arguments,

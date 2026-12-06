@@ -29,6 +29,7 @@ from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tools import sources, transforms
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.composer_tool_calls import call_declared_tool
 
 # Actual handler captures from clean a6c58c68fe99c726805937f297a156af8f2cd3ef.
 # JSON spacing, escaping, object order and array order are part of this witness.
@@ -67,7 +68,7 @@ def test_inventory_real_handlers_preserve_baseline_bytes(tool: str, kind: str) -
     }
     declaration = declarations[tool]
     assert declaration.response_contract is PLUGIN_INVENTORY_RESPONSE_CONTRACT
-    result = declaration.handler({}, _state(), _context(catalog))
+    result = call_declared_tool(tool, {}, _state(), _context(catalog))
     assert result.success
     admitted = PLUGIN_INVENTORY_RESPONSE_CONTRACT.admit(result.data)
     expected = _GOLDEN_INVENTORY.replace('"plugin_type": "source"', f'"plugin_type": "{kind}"')
@@ -97,7 +98,7 @@ def test_inspection_real_handler_preserves_baseline_bytes(tmp_path: Path, monkey
         session_engine=MagicMock(spec=Engine),
         session_id="00000000-0000-0000-0000-000000000002",
     )
-    result = sources._INSPECT_SOURCE_DECLARATION.handler({"blob_id": blob_id}, _state(), context)
+    result = call_declared_tool("inspect_source", {"blob_id": blob_id}, _state(), context)
     assert result.success
     assert sources._INSPECT_SOURCE_DECLARATION.response_contract is SOURCE_INSPECTION_RESPONSE_CONTRACT
     admitted = SOURCE_INSPECTION_RESPONSE_CONTRACT.admit(result.data)
@@ -203,7 +204,7 @@ def test_corrupt_catalog_item_from_actual_handler_fails_closed() -> None:
     catalog = MagicMock(spec=PolicyCatalogView)
     catalog.list_sources.return_value = [summary]
     catalog.list_prohibited_sources.return_value = []
-    result = sources._handle_list_sources({}, _state(), _context(catalog))
+    result = call_declared_tool("list_sources", {}, _state(), _context(catalog))
     with pytest.raises(FrameworkBugError, match="Plugin inventory producer returned malformed data"):
         PLUGIN_INVENTORY_RESPONSE_CONTRACT.admit(result.data)
 

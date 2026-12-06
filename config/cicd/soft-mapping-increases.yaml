@@ -1,0 +1,97 @@
+# Hand-maintained review reasons for new scoped sites against the named census base.
+# Include file, context, position, form, boundary, count, and a non-empty reason
+# for each increase, including new boundary and bare-annotation sites.
+# Reasons unchanged from the named base are carried and may be removed, while
+# new or changed reasons must account for the current scoped additions exactly.
+# The generated census pin remains separate.
+# Scope entries ending in '/' name directories. Others are filename prefixes.
+scope:
+  - src/elspeth/web/composer/
+  - src/elspeth/web/sessions/
+  - src/elspeth/web/execution/
+  - src/elspeth/composer_mcp/
+  - src/elspeth/web/shareable_reviews/
+  - src/elspeth/contracts/composer
+reasons:
+  - file: src/elspeth/web/composer/tools/binding.py
+    context: ReceivedToolArguments
+    position: annassign:value
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      The one owned carrier for the received, unadmitted tool arguments (Tier-3 input), held deep-frozen. It feeds
+      model admission and the set_pipeline custody hash preimage, which must stay byte-identical; every other
+      binding signature takes the carrier instead of a mapping.
+  - file: src/elspeth/web/composer/tools/sessions.py
+    context: _build_set_pipeline_candidate
+    position: annassign:canonical_node_options
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Moved unchanged with the candidate body from build_set_pipeline_candidate into its typed core; the
+      same site is removed under the old name, so the file's count does not grow.
+  - file: src/elspeth/web/composer/tools/sessions.py
+    context: _build_set_pipeline_candidate
+    position: annassign:data
+    form: dict[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Moved unchanged with the candidate body from build_set_pipeline_candidate into its typed core; the
+      same site is removed under the old name, so the file's count does not grow.
+  - file: src/elspeth/web/composer/tools/sessions.py
+    context: _build_set_pipeline_candidate
+    position: annassign:node_options
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Moved unchanged with the candidate body from build_set_pipeline_candidate into its typed core; the
+      same site is removed under the old name, so the file's count does not grow.
+  - file: src/elspeth/web/composer/tools/sessions.py
+    context: _build_set_pipeline_candidate
+    position: annassign:prompt_sites
+    form: dict[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Moved unchanged with the candidate body from build_set_pipeline_candidate into its typed core; the
+      same site is removed under the old name, so the file's count does not grow.
+  - file: src/elspeth/web/composer/tools/sessions.py
+    context: _build_set_pipeline_candidate._legacy_source_rejection
+    position: annassign:legacy_src_options
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Moved unchanged with the candidate body from build_set_pipeline_candidate into its typed core; the
+      same site is removed under the old name, so the file's count does not grow.
+  - file: src/elspeth/web/composer/tools/sessions.py
+    context: _build_set_pipeline_candidate._reviewed_source_options
+    position: annassign:reviewed_options
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Moved unchanged with the candidate body from build_set_pipeline_candidate into its typed core; the
+      same site is removed under the old name, so the file's count does not grow.
+  - file: src/elspeth/web/composer/tools/sessions.py
+    context: _build_set_pipeline_candidate._reviewed_source_options
+    position: param:options
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Moved unchanged with the candidate body from build_set_pipeline_candidate into its typed core; the
+      same site is removed under the old name, so the file's count does not grow.
+  - file: src/elspeth/web/composer/tools/sessions.py
+    context: _build_set_pipeline_candidate._reviewed_source_options
+    position: return
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Moved unchanged with the candidate body from build_set_pipeline_candidate into its typed core; the
+      same site is removed under the old name, so the file's count does not grow.

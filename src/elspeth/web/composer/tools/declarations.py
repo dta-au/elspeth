@@ -48,7 +48,7 @@ every plane has finished loading.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from types import MappingProxyType
@@ -61,7 +61,7 @@ from elspeth.contracts.freeze import freeze_fields
 from elspeth.web.composer.response_contracts import ResponseContract
 
 if TYPE_CHECKING:
-    from elspeth.web.composer.tools._common import ToolHandler
+    from elspeth.web.composer.tools.binding import ToolArgumentBinding
 
 
 class ToolKind(Enum):
@@ -75,8 +75,8 @@ class ToolKind(Enum):
 
     Session-aware async tools do NOT have a ``ToolKind`` member today —
     they are dispatched outside ``execute_tool`` via the async session
-    path and do not carry a ``ToolDeclaration`` because the declaration's
-    ``handler`` is typed synchronously. Widening to admit async is tracked
+    path and do not carry a ``ToolDeclaration`` because argument bindings
+    are synchronous. Widening to admit async is tracked
     under ``elspeth-f5da936747``; when that lands, a ``SESSION_AWARE`` kind
     will be re-added concurrently with the first declaration that uses it.
     Advertising an enum value with no callers today would be a dead
@@ -131,8 +131,8 @@ class ToolDeclaration:
         name: The tool name as the LLM sees it. Must equal the dict key the
             tool is dispatched under and the name in the corresponding
             ``discovery.py`` name-set.
-        handler: The synchronous ``ToolHandler`` callable
-            ``(arguments, state, context) -> ToolResult``.
+        binding: The required argument admission model and its typed handler.
+            The binding can also derive prospective effects from the admitted model.
         kind: A ``ToolKind`` category. Determines the
             dispatch path and the name-set the tool's name must appear in.
         description: The LLM-facing description prose. This is the
@@ -157,9 +157,6 @@ class ToolDeclaration:
             never advances ``CompositionState``. Approval policy separately
             admits creation immediately and intercepts destructive writes.
             Only meaningful for ``BLOB_MUTATION``.
-        argument_effects: Optional pure resolver for argument-dependent
-            prospective effects, co-located with the declaration. It must
-            never execute handlers or prepare external writes.
         augments_on_failure: True if a failure result from this tool should be
             decorated with inline plugin schemas via
             ``build_plugin_schemas_for_failure``. Set on mutation tools that
@@ -175,20 +172,23 @@ class ToolDeclaration:
     """
 
     name: str
-    handler: ToolHandler
     kind: ToolKind
     description: str
     json_schema: Mapping[str, Any]
+    binding: ToolArgumentBinding
     cacheable: bool = False
     blob_store_only: bool = False
     augments_on_failure: bool = False
-    argument_effects: Callable[[Mapping[str, Any]], ToolEffects] | None = None
     response_contract: ResponseContract | None = None
 
     def resolve_effects(self, arguments: Mapping[str, Any]) -> ToolEffects:
         """Resolve effects purely from declaration metadata and argument shape."""
-        if self.argument_effects is not None:
-            return self.argument_effects(arguments)
+        from elspeth.web.composer.tools.binding import ReceivedToolArguments
+
+        return self.binding.effects_of_received(self.name, ReceivedToolArguments(dict(arguments)), default_effects=self.default_effects())
+
+    def default_effects(self) -> ToolEffects:
+        """Return the effects implied by the kind when none are declared explicitly."""
         match self.kind:
             case ToolKind.DISCOVERY | ToolKind.BLOB_DISCOVERY | ToolKind.SECRET_DISCOVERY:
                 return ToolEffects()
@@ -199,6 +199,8 @@ class ToolDeclaration:
         raise AssertionError("Unsupported tool kind for effect resolution.")
 
     def __post_init__(self) -> None:
+        from elspeth.web.composer.tools.binding import ToolArgumentBinding
+
         if self.response_contract is not None and self.kind not in {
             ToolKind.DISCOVERY,
             ToolKind.BLOB_DISCOVERY,
@@ -210,6 +212,9 @@ class ToolDeclaration:
 
         if not isinstance(self.kind, ToolKind):
             raise TypeError(f"ToolDeclaration({self.name!r}).kind must be a ToolKind member, got {type(self.kind).__name__}.")
+
+        if not isinstance(self.binding, ToolArgumentBinding):
+            raise TypeError(f"ToolDeclaration({self.name!r}).binding must be a ToolArgumentBinding.")
 
         # Cacheability invariant — only DISCOVERY tools may be cacheable.
         # Inverted (against the previous ``kind in _MUTATION_KINDS`` check)
@@ -298,9 +303,9 @@ class ToolDeclaration:
 # ---------------------------------------------------------------------------
 
 
-def derive_handler_map_for(tools: Iterable[ToolDeclaration], kind: ToolKind) -> Mapping[str, ToolHandler]:
-    """Return the name → handler map for declarations of one kind."""
-    return MappingProxyType({decl.name: decl.handler for decl in tools if decl.kind is kind})
+def derive_handler_map_for(tools: Iterable[ToolDeclaration], kind: ToolKind) -> Mapping[str, ToolDeclaration]:
+    """Return the name → declaration dispatch map for one kind."""
+    return MappingProxyType({decl.name: decl for decl in tools if decl.kind is kind})
 
 
 def derive_name_set_for(tools: Iterable[ToolDeclaration], kind: ToolKind) -> frozenset[str]:

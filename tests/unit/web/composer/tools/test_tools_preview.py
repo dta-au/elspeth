@@ -20,6 +20,7 @@ from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperatio
 from elspeth.web.execution.schemas import ValidationCheck, ValidationError, ValidationReadiness, ValidationResult
 from elspeth.web.sessions.models import blobs_table
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.unit.web.composer.test_tools import (
     _PREVIEW_DATA_KEYS,
     _blob_operation,
@@ -110,11 +111,10 @@ class TestPreviewPipelineSemanticContracts:
     """A preview's envelope ``validation`` carries semantic_contracts; ``data`` does not twin them (R4)."""
 
     def test_envelope_validation_includes_semantic_contracts(self) -> None:
-        from elspeth.web.composer.tools import _execute_preview_pipeline
         from tests.unit.web.composer.test_semantic_validator import _wardline_state
 
         state = _wardline_state(text_separator=" ")
-        result = _execute_preview_pipeline({}, state, _trained_tool_context())
+        result = call_declared_tool("preview_pipeline", {}, state, _trained_tool_context())
         contracts = result.to_dict()["validation"]["semantic_contracts"]
         assert len(contracts) == 1
         assert contracts[0]["outcome"] == "conflict"

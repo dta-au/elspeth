@@ -32,10 +32,16 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Any, Final, Protocol, TypedDict, cast
+from typing import Any, Final, Literal, Protocol, TypedDict
 
 import yaml
 
+from elspeth.contracts.composer_state import (
+    CompositionJsonObject,
+    CompositionNodePayload,
+    CompositionSourcePayload,
+    CompositionStatePayload,
+)
 from elspeth.contracts.enums import OutputMode
 from elspeth.contracts.errors import PipelineLoweringError
 from elspeth.contracts.trust_boundary import observation_boundary
@@ -54,17 +60,6 @@ _WEB_ONLY_OPTION_KEYS = frozenset({"blob_ref"}) | AUTHORING_METADATA_OPTION_KEYS
 _PUBLIC_RECURSIVE_FORBIDDEN_OPTION_KEYS = _WEB_ONLY_OPTION_KEYS | frozenset(NESTED_LOCAL_PATH_OPTION_KEYS) | frozenset({"blob_id"})
 _PUBLIC_STORAGE_OPTION_KEYS = frozenset(SOURCE_LOCAL_PATH_OPTION_KEYS) | frozenset(SINK_LOCAL_PATH_OPTION_KEYS)
 _PUBLIC_CUSTODY_SUBTREE_KEYS = frozenset({"custody", "provider_config"})
-
-
-class PublicCompositionDict(TypedDict):
-    """Composition-state wire shape after recursive public projection."""
-
-    version: int
-    metadata: dict[str, str]
-    sources: dict[str, dict[str, Any]]
-    nodes: list[dict[str, Any]]
-    edges: list[dict[str, Any]]
-    outputs: list[dict[str, Any]]
 
 
 @observation_boundary(
@@ -89,8 +84,12 @@ def _has_bind_source_mode(options: dict[str, Any]) -> bool:
     return options.get("mode") == "bind_source"
 
 
-def _require_node_key(node: dict[str, Any], key: str, node_kind: str) -> Any:
-    """Read a node field that ``node_type`` makes mandatory, or refuse to lower.
+def _require_node_key(
+    node: CompositionNodePayload,
+    key: Literal["condition", "routes", "branches", "policy", "merge", "scope_name", "scope_opener", "scope_policy"],
+    node_kind: str,
+) -> None:
+    """Require a field that ``node_type`` makes mandatory before reading it.
 
     The message repeats Stage 1's phrasing verbatim so the composer repair hints
     (tools/generation.py) match it and the authoring LLM gets the same guidance
@@ -98,7 +97,6 @@ def _require_node_key(node: dict[str, Any], key: str, node_kind: str) -> Any:
     """
     if key not in node:
         raise PipelineLoweringError(f"{node_kind} '{node['id']}' is missing required field '{key}'.")
-    return node[key]
 
 
 def _strip_web_metadata(options: dict[str, Any], *, omit_source_paths: bool = False) -> dict[str, Any]:
@@ -118,7 +116,7 @@ def _strip_web_metadata(options: dict[str, Any], *, omit_source_paths: bool = Fa
     return stripped
 
 
-def _strip_profile_lowering_provenance(plugin: str, options: dict[str, Any]) -> dict[str, Any]:
+def _strip_profile_lowering_provenance(plugin: str | None, options: dict[str, Any]) -> dict[str, Any]:
     """Drop server-authored prompt provenance from profile-selecting llm nodes.
 
     ``approved_prompt_artifact_hash`` is in ``LLM_PROFILE_PRIVATE_FIELDS``, so
@@ -139,9 +137,17 @@ def _strip_profile_lowering_provenance(plugin: str, options: dict[str, Any]) -> 
     return options
 
 
-def _source_entry(source: dict[str, Any], *, omit_source_paths: bool) -> dict[str, Any]:
+class LoweredSourceEntry(TypedDict):
+    """One named source's entry in the lowered runtime document."""
+
+    plugin: str
+    on_success: str
+    options: CompositionJsonObject
+
+
+def _source_entry(source: CompositionSourcePayload, *, omit_source_paths: bool) -> LoweredSourceEntry:
     """Convert a serialized SourceSpec dict into runtime YAML shape."""
-    source_options = _strip_profile_lowering_provenance(
+    source_options: CompositionJsonObject = _strip_profile_lowering_provenance(
         source["plugin"],
         _strip_web_metadata(
             dict(source["options"]),
@@ -161,7 +167,7 @@ class LoweredPipelineDocument(TypedDict, total=False):
     of top-level sections, in the order the generator emits them. Each entry
     is a plugin-shaped mapping whose keys the per-kind lowering owns."""
 
-    sources: dict[str, dict[str, Any]]
+    sources: dict[str, LoweredSourceEntry]
     queues: dict[str, dict[str, Any]]
     transforms: list[dict[str, Any]]
     gates: list[dict[str, Any]]
@@ -174,10 +180,10 @@ class LoweredPipelineDocument(TypedDict, total=False):
 
 
 class _NodeKindLowering(Protocol):
-    def __call__(self, doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: PublicCompositionDict) -> None: ...
+    def __call__(self, doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: CompositionStatePayload) -> None: ...
 
 
-def _lower_queue_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: PublicCompositionDict) -> None:
+def _lower_queue_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: CompositionStatePayload) -> None:
     # Queues — structural pass-through fan-in points (elspeth-a5b86149d4).
     # Emitted after sources and before executable node lists so the YAML reads
     # source -> queues -> transforms -> ... Queue nodes are in COMPOSER_NODE_TYPES
@@ -200,7 +206,7 @@ def _lower_queue_nodes(doc: LoweredPipelineDocument, *, state: CompositionState,
         doc["queues"] = queues_doc
 
 
-def _lower_transform_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: PublicCompositionDict) -> None:
+def _lower_transform_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: CompositionStatePayload) -> None:
     # Transforms — filter nodes by type, access always-present fields directly.
     transforms = [n for n in state_dict["nodes"] if n["node_type"] == "transform"]
     if transforms:
@@ -224,7 +230,7 @@ def _lower_transform_nodes(doc: LoweredPipelineDocument, *, state: CompositionSt
             doc["transforms"].append(entry)
 
 
-def _lower_gate_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: PublicCompositionDict) -> None:
+def _lower_gate_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: CompositionStatePayload) -> None:
     # Gates — condition and routes are conditionally present (only on gates).
     # to_dict() emits them when not None, so a Stage-1-invalid state can reach
     # here with either absent; the guarded accessor refuses to lower it.
@@ -232,11 +238,13 @@ def _lower_gate_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, 
     if gates:
         doc["gates"] = []
         for g in gates:
-            entry = {
+            _require_node_key(g, "condition", "Gate")
+            _require_node_key(g, "routes", "Gate")
+            entry: dict[str, str | dict[str, str] | list[str]] = {
                 "name": g["id"],
                 "input": g["input"],
-                "condition": _require_node_key(g, "condition", "Gate"),
-                "routes": _require_node_key(g, "routes", "Gate"),
+                "condition": g["condition"],
+                "routes": g["routes"],
             }
             if g["on_error"] is not None:
                 entry["on_error"] = g["on_error"]
@@ -246,7 +254,7 @@ def _lower_gate_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, 
             doc["gates"].append(entry)
 
 
-def _lower_row_union_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: PublicCompositionDict) -> None:
+def _lower_row_union_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: CompositionStatePayload) -> None:
     # Row unions — structural N-to-N barriers. ``input`` is a Composer-only
     # placeholder derived from the first branch connection; runtime consumes
     # only the ordered branches mapping.
@@ -254,9 +262,10 @@ def _lower_row_union_nodes(doc: LoweredPipelineDocument, *, state: CompositionSt
     if row_unions:
         doc["row_unions"] = []
         for row_union in row_unions:
-            entry = {
+            _require_node_key(row_union, "branches", "row_union")
+            entry: dict[str, str | list[str] | dict[str, str] | int | float | None] = {
                 "name": row_union["id"],
-                "branches": _require_node_key(row_union, "branches", "row_union"),
+                "branches": row_union["branches"],
                 "on_success": row_union["on_success"],
             }
             if "timeout_seconds" in row_union:
@@ -264,7 +273,7 @@ def _lower_row_union_nodes(doc: LoweredPipelineDocument, *, state: CompositionSt
             doc["row_unions"].append(entry)
 
 
-def _lower_aggregation_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: PublicCompositionDict) -> None:
+def _lower_aggregation_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: CompositionStatePayload) -> None:
     # Aggregations
     for node in state.nodes:
         if node.node_type == "aggregation" and (node.output_mode is None or node.output_mode in OutputMode):
@@ -282,7 +291,7 @@ def _lower_aggregation_nodes(doc: LoweredPipelineDocument, *, state: Composition
                     f"upsert_node must default this at the mutation boundary, "
                     f"not leave it for the YAML generator to fabricate"
                 )
-            entry = {
+            entry: dict[str, str | CompositionJsonObject | int | None] = {
                 "name": a["id"],
                 "plugin": a["plugin"],
                 "input": a["input"],
@@ -304,7 +313,7 @@ def _lower_aggregation_nodes(doc: LoweredPipelineDocument, *, state: Composition
             doc["aggregations"].append(entry)
 
 
-def _lower_coalesce_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: PublicCompositionDict) -> None:
+def _lower_coalesce_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: CompositionStatePayload) -> None:
     # Coalesce — branches, policy, merge are conditionally present. Where the
     # runtime has a default, NodeSpec.__post_init__ already records it, so an
     # absence here proves a state_dict that never crossed that boundary. Raise
@@ -316,11 +325,14 @@ def _lower_coalesce_nodes(doc: LoweredPipelineDocument, *, state: CompositionSta
         for c in coalesces:
             if c["options"]:
                 raise PipelineLoweringError(f"Coalesce '{c['id']}' does not accept options; remove them before runtime lowering.")
-            entry = {
+            _require_node_key(c, "branches", "Coalesce")
+            _require_node_key(c, "policy", "Coalesce")
+            _require_node_key(c, "merge", "Coalesce")
+            entry: dict[str, str | list[str] | dict[str, str] | int | float] = {
                 "name": c["id"],
-                "branches": _require_node_key(c, "branches", "Coalesce"),
-                "policy": _require_node_key(c, "policy", "Coalesce"),
-                "merge": _require_node_key(c, "merge", "Coalesce"),
+                "branches": c["branches"],
+                "policy": c["policy"],
+                "merge": c["merge"],
             }
             if c["on_success"] is not None:
                 entry["on_success"] = c["on_success"]
@@ -329,7 +341,7 @@ def _lower_coalesce_nodes(doc: LoweredPipelineDocument, *, state: CompositionSta
             doc["coalesce"].append(entry)
 
 
-def _lower_collector_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: PublicCompositionDict) -> None:
+def _lower_collector_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: CompositionStatePayload) -> None:
     # Collectors — EXPAND-group closers (barrier-scopes spec §3). Each
     # collector NodeSpec lowers to ONE collectors: entry plus ONE scopes:
     # entry derived from its scope binding fields; the scope's closer is the
@@ -355,7 +367,7 @@ def _lower_collector_nodes(doc: LoweredPipelineDocument, *, state: CompositionSt
                     f"Collector '{c['id']}' does not accept on_error — collector failures are "
                     "whole-group verdicts settled through scope policy and nesting"
                 )
-            entry = {
+            entry: dict[str, str | CompositionJsonObject] = {
                 "name": c["id"],
                 "plugin": c["plugin"],
                 "input": c["input"],
@@ -364,12 +376,15 @@ def _lower_collector_nodes(doc: LoweredPipelineDocument, *, state: CompositionSt
             if c["options"]:
                 entry["options"] = _strip_web_metadata(dict(c["options"]))
             doc["collectors"].append(entry)
+            _require_node_key(c, "scope_name", "Collector")
+            _require_node_key(c, "scope_opener", "Collector")
+            _require_node_key(c, "scope_policy", "Collector")
             doc["scopes"].append(
                 {
-                    "name": _require_node_key(c, "scope_name", "Collector"),
-                    "opener": _require_node_key(c, "scope_opener", "Collector"),
+                    "name": c["scope_name"],
+                    "opener": c["scope_opener"],
                     "closer": c["id"],
-                    "policy": _require_node_key(c, "scope_policy", "Collector"),
+                    "policy": c["scope_policy"],
                 }
             )
 
@@ -410,7 +425,7 @@ def _generate_pipeline_dict(
     state: CompositionState,
     *,
     omit_source_paths: bool,
-    state_dict: PublicCompositionDict | None = None,
+    state_dict: CompositionStatePayload | None = None,
 ) -> LoweredPipelineDocument:
     """Convert a CompositionState to ELSPETH's canonical pipeline dict.
 
@@ -431,7 +446,7 @@ def _generate_pipeline_dict(
     # Unwrap frozen containers to plain Python types (R4).
     # to_dict() recursively converts MappingProxyType -> dict,
     # tuple -> list. Without this, yaml.dump() raises RepresenterError.
-    state_dict = cast(PublicCompositionDict, state.to_dict()) if state_dict is None else state_dict
+    state_dict = state.to_dict() if state_dict is None else state_dict
 
     lowered = _lowered_node_types()
     if lowered != COMPOSER_NODE_TYPES:
@@ -551,7 +566,7 @@ def _recursive_public_option_projection(
     return value
 
 
-def generate_public_composition_dict(state: CompositionState) -> PublicCompositionDict:
+def generate_public_composition_dict(state: CompositionState) -> CompositionStatePayload:
     """Return the single recursive public projection of composer state.
 
     The shape remains ``CompositionState.to_dict()`` compatible so graph
@@ -560,7 +575,7 @@ def generate_public_composition_dict(state: CompositionState) -> PublicCompositi
     blob identifiers, bind-source markers, and recursively nested authoring
     metadata are excluded.
     """
-    projected = cast(PublicCompositionDict, state.to_dict())
+    projected = state.to_dict()
 
     for source in projected["sources"].values():
         source["options"] = _recursive_public_option_projection(

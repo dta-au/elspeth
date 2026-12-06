@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import replace
 
 import pytest
@@ -33,6 +34,7 @@ from elspeth.web.composer.yaml_generator import (
     generate_yaml,
     public_export_redaction,
     public_export_redaction_header,
+    public_projection_digest,
 )
 from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, PROMPT_TEMPLATE_PARTS_KEY, SOURCE_AUTHORING_KEY
@@ -296,6 +298,115 @@ def _make_named_sources_pipeline() -> CompositionState:
         metadata=PipelineMetadata(),
         version=1,
     )
+
+
+def _make_blob_bound_named_sources_pipeline() -> CompositionState:
+    state = _make_named_sources_pipeline()
+    customers = state.sources["customers"]
+    bound_customers = replace(
+        customers,
+        options={**customers.options, "mode": "bind_source", "blob_ref": "98b1357d-5aab-4fb3-85b4-5ad643912e84"},
+    )
+    return replace(state, sources={**state.sources, "customers": bound_customers})
+
+
+@pytest.mark.parametrize(
+    ("state", "expected"),
+    [
+        pytest.param(
+            _make_linear_pipeline(),
+            b"""sources:
+  source:
+    plugin: csv
+    on_success: transform_1
+    options:
+      schema:
+        fields:
+        - name
+        - age
+      on_validation_failure: quarantine
+transforms:
+- name: transform_1
+  plugin: passthrough
+  input: source_out
+  on_success: main_output
+  on_error: discard
+  options:
+    field: name
+sinks:
+  main_output:
+    plugin: csv
+    on_write_failure: quarantine
+""",
+            id="single-source",
+        ),
+        pytest.param(
+            _make_blob_bound_named_sources_pipeline(),
+            b"""sources:
+  customers:
+    plugin: csv
+    on_success: customer_rows
+    options:
+      schema:
+        mode: observed
+      on_validation_failure: discard
+  orders:
+    plugin: json
+    on_success: order_rows
+    options:
+      schema:
+        mode: observed
+      on_validation_failure: bad_orders
+sinks:
+  customer_rows:
+    plugin: json
+    on_write_failure: discard
+  order_rows:
+    plugin: json
+    on_write_failure: discard
+  bad_orders:
+    plugin: json
+    on_write_failure: discard
+""",
+            id="named-blob-bound-sources",
+        ),
+        pytest.param(
+            _make_fork_coalesce_pipeline(),
+            b"""sources:
+  source:
+    plugin: csv
+    on_success: fork_gate
+    options:
+      on_validation_failure: quarantine
+gates:
+- name: fork_gate
+  input: source_out
+  condition: 'True'
+  routes:
+    all: fork
+  fork_to:
+  - path_a
+  - path_b
+coalesce:
+- name: merge_point
+  branches:
+  - path_a
+  - path_b
+  policy: require_all
+  merge: nested
+  on_success: main_output
+sinks:
+  main_output:
+    plugin: csv
+    on_write_failure: discard
+""",
+            id="gate-fork-coalesce",
+        ),
+    ],
+)
+def test_public_yaml_bytes_and_digest(state: CompositionState, expected: bytes) -> None:
+    assert generate_public_yaml(state).encode("utf-8") == expected
+    assert public_projection_digest(state) == hashlib.sha256(expected).hexdigest()
 
 
 class TestGenerateYaml:

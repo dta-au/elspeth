@@ -50,6 +50,7 @@ from xml.etree import ElementTree
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
+from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.trust_boundary import trust_boundary
 
 from .errors import AcceptanceCheckError, AcceptanceInputError
@@ -139,7 +140,7 @@ class TestcontainerRunReceipt(TypedDict):
     recorded_at: str
 
 
-_RECEIPT_FIELDS: Final[frozenset[str]] = frozenset(TestcontainerRunReceipt.__required_keys__)
+_RECEIPT_FIELDS: Final[frozenset[str]] = resolve_payload_schema_key_sets(TestcontainerRunReceipt)[0]
 """The closed field set, derived from the owned type so the validator cannot drift from it."""
 
 

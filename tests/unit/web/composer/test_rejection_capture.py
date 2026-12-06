@@ -28,7 +28,7 @@ from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata, ValidationEntry, ValidationSummary
 from elspeth.web.composer.tools._common import ToolResult
-from elspeth.web.composer.tools.generation import _execute_explain_validation_error
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.unit.web.composer._helpers import _stub_advisor_end_gate_clean  # noqa: F401  (autouse end-gate CLEAN stub)
 
 
@@ -220,7 +220,8 @@ class TestExplainNoMatchProjection:
         """The no-match branch must fit the persisted projection: the
         known_codes array (117 wide > 64 cap) is dropped; the codes still
         reach the planner inside suggested_fix."""
-        result = _execute_explain_validation_error(
+        result = call_declared_tool(
+            "explain_validation_error",
             {"error_text": "complete gibberish that matches nothing zzqx"},
             _empty_state(),
             tool_context,

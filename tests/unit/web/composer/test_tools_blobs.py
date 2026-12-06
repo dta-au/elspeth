@@ -2909,7 +2909,7 @@ class TestGetBlobContentGuards:
                 session_operation_authority=authority,
                 session_operation_context=operation,
             )
-            initial = blobs._execute_get_blob_content({"blob_id": self.blob_id}, _empty_state(), context)
+            initial = blobs._execute_get_blob_content(blobs.GetBlobContentArgumentsModel(blob_id=self.blob_id), _empty_state(), context)
         assert initial.success
         assert initial.data["content_hash"] == digest
         replacement_digest = self._replace_content("after")
@@ -2922,12 +2922,12 @@ class TestGetBlobContentGuards:
                 session_operation_context=operation,
             )
             stale = blobs._execute_get_blob_content(
-                {"blob_id": self.blob_id, "offset_chars": 1, "expected_content_hash": digest},
+                blobs.GetBlobContentArgumentsModel(blob_id=self.blob_id, offset_chars=1, expected_content_hash=digest),
                 _empty_state(),
                 context,
             )
             fresh = blobs._execute_get_blob_content(
-                {"blob_id": self.blob_id, "offset_chars": 1, "expected_content_hash": replacement_digest},
+                blobs.GetBlobContentArgumentsModel(blob_id=self.blob_id, offset_chars=1, expected_content_hash=replacement_digest),
                 _empty_state(),
                 context,
             )

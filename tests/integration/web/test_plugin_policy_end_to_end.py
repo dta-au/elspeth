@@ -33,9 +33,6 @@ from elspeth.web.catalog.schemas import PluginKind, PluginPolicyResponse, Plugin
 from elspeth.web.composer.prompts import build_catalog_context_string, build_context_string
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tools._common import ToolContext
-from elspeth.web.composer.tools.generation import _execute_get_plugin_assistance, _handle_get_plugin_schema
-from elspeth.web.composer.tools.sources import _handle_list_sources
-from elspeth.web.composer.tools.transforms import _handle_list_sinks, _handle_list_transforms, _handle_upsert_node
 from elspeth.web.composer.yaml_generator import generate_public_yaml
 from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
 from elspeth.web.config import WebSettings
@@ -63,6 +60,7 @@ from elspeth.web.sessions.models import blobs_table, sessions_table
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers import execution_custody
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.tree_gate import iter_gate_files, iter_gate_sources
 
@@ -419,9 +417,9 @@ def test_policy_surface_parity_matrix(case: _MatrixCase, tmp_path: Path) -> None
     context = ToolContext(catalog=view, plugin_snapshot=snapshot, session_engine=engine, session_id=session_id)
 
     catalog_api, policy_wire = asyncio.run(_catalog_http_surfaces(snapshot=snapshot, policy=policy, profiles=profiles))
-    source_result = _handle_list_sources({}, empty_state, context)
-    transform_result = _handle_list_transforms({}, empty_state, context)
-    sink_result = _handle_list_sinks({}, empty_state, context)
+    source_result = call_declared_tool("list_sources", {}, empty_state, context)
+    transform_result = call_declared_tool("list_transforms", {}, empty_state, context)
+    sink_result = call_declared_tool("list_sinks", {}, empty_state, context)
     # list_transforms returns a selection index: each entry is a mapping with a
     # name and no plugin_type, because the tool itself fixes the kind.
     tool_discovery = frozenset(
@@ -485,12 +483,14 @@ def test_policy_surface_parity_matrix(case: _MatrixCase, tmp_path: Path) -> None
     )
 
     for plugin_id in _CORE_IDS | _ALL_CONTROLS:
-        schema_result = _handle_get_plugin_schema(
+        schema_result = call_declared_tool(
+            "get_plugin_schema",
             {"plugin_type": plugin_id.kind, "name": plugin_id.name},
             empty_state,
             context,
         )
-        assistance_result = _execute_get_plugin_assistance(
+        assistance_result = call_declared_tool(
+            "get_plugin_assistance",
             {"plugin_type": plugin_id.kind, "plugin_name": plugin_id.name},
             empty_state,
             context,
@@ -522,7 +522,8 @@ def test_policy_surface_parity_matrix(case: _MatrixCase, tmp_path: Path) -> None
             profile_registry=profiles,
             catalog=create_catalog_service(),
         )
-        direct_tool = _handle_upsert_node(
+        direct_tool = call_declared_tool(
+            "upsert_node",
             {
                 "id": "control_probe",
                 "node_type": "transform",

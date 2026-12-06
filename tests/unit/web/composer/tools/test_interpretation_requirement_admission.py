@@ -1431,7 +1431,6 @@ def test_public_composition_mutations_reject_preexisting_output_review_metadata(
 
 
 def test_composition_gate_registry_covers_every_public_state_mutation() -> None:
-    from elspeth.web.composer.redaction import SetPipelineArgumentsModel
     from elspeth.web.composer.tools._registry import (
         _MUTATION_TOOL_NAMES,
         _REGISTERED_TOOLS,
@@ -1439,18 +1438,13 @@ def test_composition_gate_registry_covers_every_public_state_mutation() -> None:
         resolve_tool_effects,
     )
     from elspeth.web.composer.tools.declarations import EffectDomain
+    from tests.unit.web.composer.test_tool_path_parity import FIXTURES
 
-    pipeline_arguments = {
-        "source": {"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard"},
-        "nodes": [],
-        "edges": [],
-        "outputs": [],
-    }
-    SetPipelineArgumentsModel.model_validate(pipeline_arguments)
+    arguments_by_name = {fixture.tool_name: fixture.valid_arguments for fixture in FIXTURES}
     covered = frozenset(
         decl.name
         for decl in _REGISTERED_TOOLS
-        if EffectDomain.GRAPH in resolve_tool_effects(decl.name, pipeline_arguments if decl.name == "set_pipeline" else {}).domains
+        if EffectDomain.GRAPH in resolve_tool_effects(decl.name, arguments_by_name[decl.name]).domains
     )
 
     assert covered == (

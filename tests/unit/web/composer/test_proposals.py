@@ -54,7 +54,18 @@ def test_set_pipeline_summary_is_plain_language() -> None:
 
 @pytest.mark.parametrize("declaration", _REGISTERED_TOOLS, ids=lambda declaration: declaration.name)
 def test_every_declared_tool_has_owned_effects(declaration: ToolDeclaration) -> None:
-    arguments = _pipeline_arguments() if declaration.name == "set_pipeline" else {}
+    if declaration.name == "set_pipeline":
+        arguments = _pipeline_arguments()
+    elif declaration.name == "change_substring":
+        # Its effects come from the admitted model; arguments the model refuses carry none.
+        arguments = {
+            "target": {"kind": "prompt_part", "node_id": "n", "part_index": 0},
+            "expected_sha256": "0" * 64,
+            "expected_state_id": None,
+            "edits": [{"old": "a", "replacement": "b", "replace_all": False}],
+        }
+    else:
+        arguments = {}
     effects = resolve_tool_effects(declaration.name, arguments)
     assert all(isinstance(domain, EffectDomain) for domain in effects.domains)
     if declaration.kind in {ToolKind.DISCOVERY, ToolKind.BLOB_DISCOVERY, ToolKind.SECRET_DISCOVERY}:
@@ -212,7 +223,7 @@ def test_unknown_tool_rejects_summary_and_effect_lookup() -> None:
 def test_effect_resolution_rejects_corrupted_owned_kind() -> None:
     declaration = ToolDeclaration(
         name="corrupted",
-        handler=_REGISTERED_TOOLS[0].handler,
+        binding=_REGISTERED_TOOLS[0].binding,
         kind=ToolKind.DISCOVERY,
         description="Exercise an owned declaration corrupted after admission.",
         json_schema={"type": "object", "properties": {}, "additionalProperties": False},

@@ -1,9 +1,14 @@
 """Tests for contracts enforcement script."""
 
 import inspect
+import os
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+import yaml
 from scripts.check_contracts import (
     CENSUS_METHOD,
     SOFT_MAPPING_FORMS,
@@ -2200,3 +2205,288 @@ def test_check_soft_mapping_census_fails_on_drift_and_repins_on_request(tmp_path
     repinned = check_soft_mapping_census(src_dir, census_path, DictAliasIndex.build(src_dir), write=True)
     assert repinned.ok is True
     assert repinned.totals["soft"] == 2
+
+
+_RATCHET_SCOPE = "src/elspeth/web/composer/"
+_RATCHET_FILE = f"{_RATCHET_SCOPE}probe.py"
+_RATCHET_CONFIG = Path("config/cicd/soft-mapping-increases.yaml")
+_RATCHET_PIN = Path("config/cicd/soft-mapping-census.yaml")
+_SOFT_LOCAL = "    previous: dict[str, Any] = {}\n"
+_BASE_PROBE = (
+    "from typing import Any\n"
+    "raise RuntimeError('census source must not be executed')\n"
+    "def existing() -> None:\n"
+    f"{_SOFT_LOCAL}"
+    "    return None\n"
+    "def handler(value: dict[str, Any]) -> None: ...\n"
+)
+_SOFT_PARAM = "def added(value: dict[str, Any]) -> None: ...\n"
+
+
+def _ratchet_git(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-c", "user.name=Census Tests", "-c", "user.email=census@example.invalid", *args],
+        cwd=repo,
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout.strip()
+
+
+def _ratchet_commit(repo: Path, message: str, parent: str | None = None) -> str:
+    _ratchet_git(repo, "add", ".")
+    ancestry = ("-p", parent) if parent is not None else ()
+    commit = _ratchet_git(repo, "commit-tree", _ratchet_git(repo, "write-tree"), *ancestry, "-m", message)
+    _ratchet_git(repo, "update-ref", "HEAD", commit)
+    return commit
+
+
+def _ratchet_cli(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    project = Path(__file__).resolve().parents[3]
+    return subprocess.run(
+        [sys.executable, str(project / "scripts/check_contracts.py"), *args],
+        cwd=repo,
+        env=os.environ | {"PYTHONPATH": str(project / "src")},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+def _write_ratchet_probe(repo: Path, source: str, path: str = _RATCHET_FILE) -> None:
+    module = repo / path
+    module.parent.mkdir(parents=True, exist_ok=True)
+    module.write_text(source)
+
+
+def _write_ratchet_policy(repo: Path, *reasons: dict[str, str | bool | int]) -> None:
+    (repo / _RATCHET_CONFIG).write_text(
+        yaml.safe_dump({"scope": [_RATCHET_SCOPE, "src/elspeth/contracts/composer"], "reasons": list(reasons)})
+    )
+
+
+def _ratchet_reason(count: int = 1) -> dict[str, str | bool | int]:
+    return {
+        "file": _RATCHET_FILE,
+        "context": "added",
+        "position": "param:value",
+        "form": "dict[str, Any]",
+        "boundary": False,
+        "count": count,
+        "reason": "The example consumes open metadata.",
+    }
+
+
+@pytest.fixture
+def ratchet_base(tmp_path: Path) -> str:
+    _ratchet_git(tmp_path, "init", "--quiet")
+    _write_ratchet_probe(tmp_path, _BASE_PROBE)
+    _write_ratchet_probe(tmp_path, "from typing import Any\nAlias = dict[str, Any]\n", f"{_RATCHET_SCOPE}types.py")
+    _write_ratchet_probe(tmp_path, "", "src/elspeth/core/config.py")
+    _write_ratchet_probe(tmp_path, "", "src/elspeth/contracts/config/runtime.py")
+    config = tmp_path / "config/cicd"
+    config.mkdir(parents=True)
+    (config / "contracts-whitelist.yaml").write_text(f"allowed_dict_patterns:\n  - {_RATCHET_FILE}:handler:value\n")
+    _write_ratchet_policy(tmp_path)
+    pin = _ratchet_cli(tmp_path, "--write-census")
+    assert pin.returncode == 0, pin.stdout + pin.stderr
+    return _ratchet_commit(tmp_path, "fixture base")
+
+
+def _repin_ratchet_head(repo: Path, base: str, *, allow_added: bool = False) -> str:
+    if allow_added:
+        whitelist = repo / "config/cicd/contracts-whitelist.yaml"
+        whitelist.write_text(whitelist.read_text() + f"  - {_RATCHET_FILE}:added:value\n")
+    pin = _ratchet_cli(repo, "--write-census")
+    assert pin.returncode == 0, pin.stdout + pin.stderr
+    head = _ratchet_commit(repo, "fixture head", base)
+    exact = _ratchet_cli(repo)
+    assert exact.returncode == 0, exact.stdout + exact.stderr
+    return head
+
+
+@pytest.fixture
+def reasoned_ratchet_base(tmp_path: Path, ratchet_base: str) -> str:
+    _write_ratchet_probe(tmp_path, _BASE_PROBE + _SOFT_PARAM)
+    _write_ratchet_policy(tmp_path, _ratchet_reason())
+    return _repin_ratchet_head(tmp_path, ratchet_base, allow_added=True)
+
+
+def test_census_without_a_base_does_not_read_ratchet_policy(tmp_path: Path, ratchet_base: str) -> None:
+    (tmp_path / _RATCHET_CONFIG).write_text("not a policy")
+    exact = _ratchet_cli(tmp_path)
+    assert exact.returncode == 0, exact.stdout + exact.stderr
+    assert "Soft-mapping census matches" in exact.stdout
+
+
+@pytest.mark.parametrize("offset", [False, True], ids=["repinned-addition", "offsetting-removal"])
+def test_census_ratchet_rejects_unexplained_soft_addition(tmp_path: Path, ratchet_base: str, offset: bool) -> None:
+    head = _BASE_PROBE + _SOFT_PARAM
+    if offset:
+        head = head.replace(_SOFT_LOCAL, "")
+    _write_ratchet_probe(tmp_path, head)
+    _repin_ratchet_head(tmp_path, ratchet_base, allow_added=True)
+    if offset:
+        assert (tmp_path / _RATCHET_PIN).read_text() == _ratchet_git(tmp_path, "show", f"{ratchet_base}:{_RATCHET_PIN}") + "\n"
+
+    result = _ratchet_cli(tmp_path, "--census-base", ratchet_base)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Unexplained addition" in result.stdout and "added param:value" in result.stdout
+    if offset:
+        assert "-1" in result.stdout and "existing annassign:previous" in result.stdout
+        assert "net +0" in result.stdout
+
+
+def test_census_ratchet_rejects_unexplained_boundary_movement(tmp_path: Path, ratchet_base: str) -> None:
+    _write_ratchet_probe(tmp_path, _BASE_PROBE.replace("def handler", '@trust_boundary(source_param="value")\ndef handler'))
+    _repin_ratchet_head(tmp_path, ratchet_base)
+    result = _ratchet_cli(tmp_path, "--census-base", ratchet_base)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Boundary movement" in result.stdout and "handler param:value" in result.stdout
+    assert "Unexplained addition" in result.stdout and "boundary" in result.stdout
+
+
+def test_census_ratchet_accepts_owned_parameter_and_line_shifts(tmp_path: Path, ratchet_base: str) -> None:
+    _write_ratchet_probe(
+        tmp_path,
+        "from dataclasses import dataclass\n\n" + _BASE_PROBE + "\n@dataclass(frozen=True)\nclass Payload:\n    name: str\n"
+        "async def added(value: Payload) -> None: ...\n",
+    )
+    _repin_ratchet_head(tmp_path, ratchet_base)
+    result = _ratchet_cli(tmp_path, "--census-base", ratchet_base)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "0 additions, 0 removals" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("case", "count", "expected"),
+    [("matched", 1, 0), ("stale", 1, 1), ("overstated", 2, 1), ("understated", 1, 1), ("blank", 1, 1)],
+)
+def test_census_ratchet_requires_exact_reason_counts(tmp_path: Path, ratchet_base: str, case: str, count: int, expected: int) -> None:
+    reason = _ratchet_reason(count)
+    if case == "blank":
+        reason["reason"] = "  "
+    _write_ratchet_policy(tmp_path, reason)
+    if case == "understated":
+        _write_ratchet_probe(tmp_path, _BASE_PROBE + "def added(value: tuple[dict[str, Any], dict[str, Any]]) -> None: ...\n")
+    elif case != "stale":
+        _write_ratchet_probe(tmp_path, _BASE_PROBE + _SOFT_PARAM)
+    _repin_ratchet_head(tmp_path, ratchet_base, allow_added=case not in {"stale", "understated"})
+    result = _ratchet_cli(tmp_path, "--census-base", ratchet_base)
+    assert result.returncode == expected, result.stdout + result.stderr
+    expected_text = {
+        "matched": "Recorded reason",
+        "stale": "Stale reason",
+        "overstated": "Stale reason",
+        "understated": "Unexplained addition",
+        "blank": "non-empty reason",
+    }
+    assert expected_text[case] in result.stdout
+
+
+def test_census_ratchet_ignores_unchanged_carried_reason(tmp_path: Path, reasoned_ratchet_base: str) -> None:
+    _ratchet_commit(tmp_path, "fixture head with unchanged site and reason", reasoned_ratchet_base)
+    result = _ratchet_cli(tmp_path, "--census-base", reasoned_ratchet_base)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "0 additions, 0 removals" in result.stdout
+    assert "Carried reason entries: 1" in result.stdout
+    assert "Recorded reason" not in result.stdout
+
+
+def test_census_ratchet_carried_reason_does_not_cover_another_identical_site(tmp_path: Path, reasoned_ratchet_base: str) -> None:
+    _write_ratchet_probe(tmp_path, _BASE_PROBE + _SOFT_PARAM * 2)
+    _repin_ratchet_head(tmp_path, reasoned_ratchet_base)
+    result = _ratchet_cli(tmp_path, "--census-base", reasoned_ratchet_base)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Carried reason entries: 1" in result.stdout
+    assert "Unexplained addition" in result.stdout and "added param:value" in result.stdout
+
+
+def test_census_ratchet_rejects_new_reason_for_carried_site_without_additions(tmp_path: Path, reasoned_ratchet_base: str) -> None:
+    reason = _ratchet_reason()
+    new_reason = reason | {"reason": "A different explanation for the same site."}
+    _write_ratchet_policy(tmp_path, reason, new_reason)
+    _ratchet_commit(tmp_path, "fixture head with new unmatched reason", reasoned_ratchet_base)
+    result = _ratchet_cli(tmp_path, "--census-base", reasoned_ratchet_base)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Carried reason entries: 1" in result.stdout
+    assert "Stale reason" in result.stdout and "recorded 1, scoped additions 0" in result.stdout
+
+
+def test_census_ratchet_allows_deleting_carried_reason(tmp_path: Path, reasoned_ratchet_base: str) -> None:
+    _write_ratchet_policy(tmp_path)
+    _ratchet_commit(tmp_path, "fixture head without the carried reason", reasoned_ratchet_base)
+    result = _ratchet_cli(tmp_path, "--census-base", reasoned_ratchet_base)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "0 additions, 0 removals" in result.stdout
+    assert "Carried reason entries: 0" in result.stdout
+
+
+@pytest.mark.parametrize("policy", ["scope: [", "scope: []\nreasons: []\n"], ids=["yaml-syntax", "invalid-schema"])
+def test_census_ratchet_rejects_malformed_base_policy(tmp_path: Path, ratchet_base: str, policy: str) -> None:
+    policy_path = tmp_path / _RATCHET_CONFIG
+    valid = policy_path.read_text()
+    policy_path.write_text(policy)
+    malformed_base = _ratchet_commit(tmp_path, "fixture base with malformed reasons policy", ratchet_base)
+    policy_path.write_text(valid)
+    _ratchet_commit(tmp_path, "fixture head with valid reasons policy", malformed_base)
+    result = _ratchet_cli(tmp_path, "--census-base", malformed_base)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Cannot read census base reasons policy" in result.stdout
+    assert str(_RATCHET_CONFIG) in result.stdout and malformed_base in result.stdout
+
+
+def test_census_ratchet_matches_carried_rows_with_multiplicity(tmp_path: Path, reasoned_ratchet_base: str) -> None:
+    _write_ratchet_probe(tmp_path, _BASE_PROBE + _SOFT_PARAM * 2)
+    _write_ratchet_policy(tmp_path, _ratchet_reason(), _ratchet_reason())
+    _repin_ratchet_head(tmp_path, reasoned_ratchet_base)
+    result = _ratchet_cli(tmp_path, "--census-base", reasoned_ratchet_base)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Carried reason entries: 1" in result.stdout
+    assert "Recorded reason" in result.stdout and "added param:value" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("file", "signature", "form", "expected"),
+    [
+        (_RATCHET_FILE, "def added(value: object) -> None: ...", "object", 1),
+        ("src/elspeth/outside.py", "def added(value: object) -> None: ...", "object", 0),
+        ("src/elspeth/contracts/composer_types.py", "def added(value: Any) -> None: ...", "Any", 1),
+        ("src/elspeth/contracts/composer_lab/inside.py", "def added(value: Any) -> None: ...", "Any", 0),
+        (_RATCHET_FILE, "def added() -> dict: ...", "dict", 1),
+        (_RATCHET_FILE, "def added() -> Mapping: ...", "Mapping", 1),
+    ],
+)
+def test_census_ratchet_reports_erasure_without_changing_pin(
+    tmp_path: Path, ratchet_base: str, file: str, signature: str, form: str, expected: int
+) -> None:
+    pin = (tmp_path / _RATCHET_PIN).read_bytes()
+    _write_ratchet_probe(tmp_path, "from typing import Any, Mapping\n" + signature + "\n", file.replace("probe.py", "erased.py"))
+    _repin_ratchet_head(tmp_path, ratchet_base)
+    assert (tmp_path / _RATCHET_PIN).read_bytes() == pin
+    result = _ratchet_cli(tmp_path, "--census-base", ratchet_base)
+    assert result.returncode == expected, result.stdout + result.stderr
+    assert f"erasure:{form}" in result.stdout
+    assert ("Unexplained addition" if expected else "outside scope") in result.stdout
+
+
+def test_census_ratchet_reports_form_swap_using_base_alias_index(tmp_path: Path, ratchet_base: str) -> None:
+    head = _BASE_PROBE.replace("from typing import Any", "from typing import Any, Mapping\nfrom .types import Alias")
+    head = head.replace("previous: dict[str, Any]", "previous: Alias")
+    _write_ratchet_probe(tmp_path, head)
+    alias_base = _ratchet_commit(tmp_path, "fixture base with imported alias", ratchet_base)
+    _write_ratchet_probe(tmp_path, head.replace("previous: Alias", "previous: Mapping[str, Any]"))
+    (tmp_path / _RATCHET_SCOPE / "types.py").write_text("Alias = str\n")
+    _repin_ratchet_head(tmp_path, alias_base)
+    result = _ratchet_cli(tmp_path, "--census-base", alias_base)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Form swap" in result.stdout and "dict[str, Any] -> Mapping[str, Any]" in result.stdout
+
+
+def test_census_ratchet_rejects_missing_base_history(tmp_path: Path, ratchet_base: str) -> None:
+    _repin_ratchet_head(tmp_path, ratchet_base)
+    shallow = tmp_path / "shallow"
+    _ratchet_git(tmp_path, "clone", "--quiet", "--depth", "1", tmp_path.as_uri(), str(shallow))
+    result = _ratchet_cli(shallow, "--census-base", ratchet_base)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "Cannot resolve census base" in result.stdout and ratchet_base in result.stdout

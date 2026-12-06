@@ -5,6 +5,7 @@ Decomposed package. Plane modules:
 - ``_common`` — ``ToolResult``, response helpers, repair-suggestion synthesis,
   validation helpers, base serialisation, type aliases. The shared toolkit
   every other plane imports from.
+- ``binding`` — argument admission and typed handlers for synchronous tools.
 - ``blobs`` — session-scoped binary blob storage handlers.
 - ``sources`` — source-spec mutation handlers and source-from-blob bridge.
 - ``transforms`` — node, edge, metadata graph-mutation handlers, plus sink
@@ -13,7 +14,8 @@ Decomposed package. Plane modules:
 - ``secrets`` — secret-reference discovery, validation, and wiring handlers.
 - ``sessions`` — pipeline-state and interpretation-review handlers.
 - ``generation`` — preview, diff, explain, plugin schema, proof diagnostics.
-- ``_dispatch`` — merged registries, ``execute_tool``, predicates, definitions.
+- ``_registry`` — aggregated tool declarations and derived registries.
+- ``_dispatch`` — synchronous execution and advertised definitions.
 
 This ``__init__`` re-exports only the names that have at least one external
 importer (``from elspeth.web.composer.tools import X``). Every entry below is
@@ -90,11 +92,9 @@ from elspeth.web.composer.tools.discovery import (
 from elspeth.web.composer.tools.generation import (
     _BLOCKING_DIAGNOSTIC_CODES,
     _blocking_diagnostic,
-    _execute_preview_pipeline,
     compute_proof_diagnostics,
     get_expression_grammar,
 )
-from elspeth.web.composer.tools.outputs import _execute_patch_output_options
 from elspeth.web.composer.tools.sessions import (
     _SESSION_AWARE_TOOL_HANDLERS,
     ADVISOR_TRIGGER_DETERMINISTIC_EARLY,
@@ -105,18 +105,9 @@ from elspeth.web.composer.tools.sessions import (
     SetPipelineCandidate,
     _check_interpretation_rate_limits,
     _detect_unresolved_interpretation_placeholders_typed,
-    _execute_set_pipeline,
     _handle_request_interpretation_review,
     _utc_day_start,
     build_set_pipeline_candidate,
-)
-from elspeth.web.composer.tools.sources import (
-    _execute_patch_source_options,
-    _execute_set_source,
-    _execute_set_source_from_blob,
-)
-from elspeth.web.composer.tools.transforms import (
-    _execute_patch_node_options,
 )
 
 __all__ = [
@@ -147,13 +138,6 @@ __all__ = [
     "_credential_wiring_contract_failure",
     "_detect_unresolved_interpretation_placeholders_typed",
     "_execute_create_blob",
-    "_execute_patch_node_options",
-    "_execute_patch_output_options",
-    "_execute_patch_source_options",
-    "_execute_preview_pipeline",
-    "_execute_set_pipeline",
-    "_execute_set_source",
-    "_execute_set_source_from_blob",
     "_execute_update_blob",
     "_failure_result",
     "_handle_request_interpretation_review",

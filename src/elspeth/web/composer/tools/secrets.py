@@ -4,16 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Any, Literal, TypedDict
+from typing import Literal, TypedDict
 
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
 
-from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.secrets import SecretInventoryItem, SecretScope, SecretUnavailabilityReason
-from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.redaction import _OmittableString
 from elspeth.web.composer.response_contracts import SelectedResponseContract
 from elspeth.web.composer.state import (
@@ -28,9 +27,9 @@ from elspeth.web.composer.tools._common import (
     _mutation_result,
     _saved_graph_rejection_result,
     _secret_ref_placement_error,
-    _validate_mutation_arguments,
     review_reconciliation_failure_message,
 )
+from elspeth.web.composer.tools.binding import bind_arguments
 from elspeth.web.composer.tools.declarations import (
     ToolDeclaration,
     ToolKind,
@@ -48,16 +47,7 @@ from elspeth.web.secrets.wiring_policy import secret_wiring_authorization_error
 # ONLY for shape validation; they are intentionally NOT registered in the
 # redaction MANIFEST so the declarative reason struct is preserved.
 #
-# Every other tier module wraps LLM-supplied ``arguments`` with
-# ``Model.model_validate`` → ``except ValidationError: raise ToolArgumentError``
-# (sources.py:279, blobs.py:553, outputs.py:205, sessions.py:181).  Secrets
-# previously omitted this layer: presence-of-required-keys is upstream-guarded
-# by ``_TOOL_REQUIRED_PATHS`` (``service.py:2516``) so a literal missing key
-# does not reach the handler, but type-mismatch (``name: 42``), extra fields,
-# and the ``target`` enum constraint were unenforced — type-mismatch in
-# particular could crash deep in ``secret_service.has_ref(user_id, 42)`` and
-# be laundered into ``ComposerPluginCrashError`` → HTTP 500 instead of a
-# recoverable ARG_ERROR the LLM can act on.
+# The bindings admit these models before the reference inventory is queried.
 class _ValidateSecretRefArgumentsModel(BaseModel):
     """Tier-3 shape contract for ``validate_secret_ref``.
 
@@ -117,6 +107,7 @@ def _inventory_item_payload(item: SecretInventoryItem) -> _SecretInventoryItemPa
 
 _SECRET_SCOPE_ADAPTER: TypeAdapter[SecretScope] = TypeAdapter(SecretScope)
 _SECRET_REASON_ADAPTER: TypeAdapter[SecretUnavailabilityReason | None] = TypeAdapter(SecretUnavailabilityReason | None)
+_SECRET_INVENTORY_ITEM_REQUIRED_FIELDS = resolve_payload_schema_key_sets(_SecretInventoryItemPayload)[0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,7 +120,7 @@ def _admit_secret_inventory_item(value: object) -> SecretInventoryItem:
     """Reconstruct immutable metadata after checking every owned field."""
     if type(value) is SecretInventoryItem:
         name, scope, available, source_kind, reason = value.name, value.scope, value.available, value.source_kind, value.reason
-    elif isinstance(value, (dict, MappingProxyType)) and set(value) == _SecretInventoryItemPayload.__required_keys__:
+    elif isinstance(value, (dict, MappingProxyType)) and set(value) == _SECRET_INVENTORY_ITEM_REQUIRED_FIELDS:
         name, scope, available, source_kind, reason = (
             value["name"],
             value["scope"],
@@ -193,19 +184,28 @@ def _live_validation_failure_reason(item: SecretInventoryItem) -> SecretUnavaila
     return "value_decryption_failed"
 
 
+def _secret_context_refusal(state: CompositionState) -> ToolResult:
+    return _saved_graph_rejection_result(
+        state,
+        "Secret tools require secret service context.",
+        error_code="secret_context_unavailable",
+        rejected_component=None,
+    )
+
+
+def _secret_context_precondition(state: CompositionState, context: ToolContext) -> ToolResult | None:
+    if context.secret_service is None or context.user_id is None:
+        return _secret_context_refusal(state)
+    return None
+
+
 def _handle_list_secret_refs(
-    arguments: dict[str, Any],
+    _validated: EmptyToolArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    _validate_mutation_arguments(EmptyToolArgumentsModel, arguments, "list_secret_refs arguments")
     if context.secret_service is None or context.user_id is None:
-        return _saved_graph_rejection_result(
-            state,
-            "Secret tools require secret service context.",
-            error_code="secret_context_unavailable",
-            rejected_component=None,
-        )
+        return _secret_context_refusal(state)
     items = context.secret_service.list_refs(context.user_id)
     # Return inventory dicts — NEVER include values
     data = [_inventory_item_payload(item) for item in items]
@@ -214,7 +214,7 @@ def _handle_list_secret_refs(
 
 _LIST_SECRET_REFS_DECLARATION = ToolDeclaration(
     name="list_secret_refs",
-    handler=_handle_list_secret_refs,
+    binding=bind_arguments(EmptyToolArgumentsModel, _handle_list_secret_refs, label="list_secret_refs arguments"),
     kind=ToolKind.SECRET_DISCOVERY,
     response_contract=_SECRET_INVENTORY_RESPONSE,
     description=(
@@ -227,26 +227,11 @@ _LIST_SECRET_REFS_DECLARATION = ToolDeclaration(
 
 
 def _handle_validate_secret_ref(
-    arguments: dict[str, Any],
+    validated: _ValidateSecretRefArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    if context.secret_service is None or context.user_id is None:
-        return _saved_graph_rejection_result(
-            state,
-            "Secret tools require secret service context.",
-            error_code="secret_context_unavailable",
-            rejected_component=None,
-        )
-    try:
-        validated = _ValidateSecretRefArgumentsModel.model_validate(arguments)
-    except PydanticValidationError as exc:
-        raise ToolArgumentError(
-            argument="validate_secret_ref arguments",
-            expected="object conforming to _ValidateSecretRefArgumentsModel",
-            actual_type=type(exc).__name__,
-            category=ToolArgumentErrorCategory.MODEL_VALIDATION,
-        ) from exc
+    assert context.secret_service is not None and context.user_id is not None
     name = validated.name
     matching_item: SecretInventoryItem | None = None
     for item in context.secret_service.list_refs(context.user_id):
@@ -265,7 +250,12 @@ def _handle_validate_secret_ref(
 
 _VALIDATE_SECRET_REF_DECLARATION = ToolDeclaration(
     name="validate_secret_ref",
-    handler=_handle_validate_secret_ref,
+    binding=bind_arguments(
+        _ValidateSecretRefArgumentsModel,
+        _handle_validate_secret_ref,
+        label="validate_secret_ref arguments",
+        precondition=_secret_context_precondition,
+    ),
     kind=ToolKind.SECRET_DISCOVERY,
     response_contract=_SECRET_STATUS_RESPONSE,
     description=(
@@ -321,27 +311,11 @@ def _reconciled_secret_wire_result(
 
 
 def _execute_wire_secret_ref(
-    arguments: dict[str, Any],
+    validated: _WireSecretRefArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    if context.secret_service is None or context.user_id is None:
-        return _saved_graph_rejection_result(
-            state,
-            "Secret tools require secret service context.",
-            error_code="secret_context_unavailable",
-            rejected_component=None,
-        )
-
-    try:
-        validated = _WireSecretRefArgumentsModel.model_validate(arguments)
-    except PydanticValidationError as exc:
-        raise ToolArgumentError(
-            argument="wire_secret_ref arguments",
-            expected="object conforming to _WireSecretRefArgumentsModel",
-            actual_type=type(exc).__name__,
-            category=ToolArgumentErrorCategory.MODEL_VALIDATION,
-        ) from exc
+    assert context.secret_service is not None and context.user_id is not None
 
     name = validated.name
     target = validated.target
@@ -536,7 +510,12 @@ def _execute_wire_secret_ref(
 
 _WIRE_SECRET_REF_DECLARATION = ToolDeclaration(
     name="wire_secret_ref",
-    handler=_execute_wire_secret_ref,
+    binding=bind_arguments(
+        _WireSecretRefArgumentsModel,
+        _execute_wire_secret_ref,
+        label="wire_secret_ref arguments",
+        precondition=_secret_context_precondition,
+    ),
     kind=ToolKind.SECRET_MUTATION,
     description=(
         "Place a secret reference marker in the pipeline config. The secret will be resolved at execution time. "

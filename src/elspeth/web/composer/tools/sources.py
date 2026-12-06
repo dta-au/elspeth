@@ -14,10 +14,8 @@ from typing import Any, Final, Literal, TypedDict
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
-from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import Engine, select
 
-from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.enums import CreationModality, is_llm_authored_creation_modality
 from elspeth.contracts.errors import AuditIntegrityError
@@ -80,12 +78,12 @@ from elspeth.web.composer.tools._common import (
     _saved_graph_plugin_policy_failure,
     _saved_graph_rejection_result,
     _source_review_requirement_id,
-    _validate_mutation_arguments,
     _validate_source_path,
     resolve_failure_route_choice,
     review_reconciliation_failure_message,
     supplied_failure_route,
 )
+from elspeth.web.composer.tools.binding import bind_arguments
 from elspeth.web.composer.tools.blobs import (
     _BLOB_ID_UUID_ERROR,
     BlobToolRecord,
@@ -174,11 +172,10 @@ class ClearSourceArgumentsModel(BaseModel):
 
 
 def _handle_list_sources(
-    arguments: dict[str, Any],
+    _validated: EmptyToolArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    _validate_mutation_arguments(EmptyToolArgumentsModel, arguments, "list_sources arguments")
     return _discovery_result(
         state,
         {
@@ -191,7 +188,7 @@ def _handle_list_sources(
 _LIST_SOURCES_DECLARATION = ToolDeclaration(
     name="list_sources",
     response_contract=PLUGIN_INVENTORY_RESPONSE_CONTRACT,
-    handler=_handle_list_sources,
+    binding=bind_arguments(EmptyToolArgumentsModel, _handle_list_sources, label="list_sources arguments"),
     kind=ToolKind.DISCOVERY,
     description=(
         "List available source plugins. Each entry carries its full `config_fields` "
@@ -209,14 +206,14 @@ _LIST_SOURCES_DECLARATION = ToolDeclaration(
 
 
 def _handle_set_source(
-    arguments: dict[str, Any],
+    validated: SetSourceArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    result = _execute_set_source(arguments, state, context)
+    result = _execute_set_source(validated, state, context)
     if not result.success:
         return result
-    source_name = SetSourceArgumentsModel.model_validate(arguments).source_name
+    source_name = validated.source_name
     if source_name not in result.updated_state.sources:
         return result
     source = result.updated_state.sources[source_name]
@@ -232,7 +229,7 @@ def _handle_set_source(
 
 _SET_SOURCE_DECLARATION = ToolDeclaration(
     name="set_source",
-    handler=_handle_set_source,
+    binding=bind_arguments(SetSourceArgumentsModel, _handle_set_source, label="set_source arguments"),
     kind=ToolKind.MUTATION,
     description="Set or replace a named pipeline source.",
     json_schema={
@@ -996,35 +993,11 @@ def _reject_manual_source_blob_ref(
 
 
 def _execute_set_source(
-    args: dict[str, Any],
+    validated: SetSourceArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    """Set or replace the pipeline source.
-
-    Tier-3 boundary: ``args`` is an LLM-supplied dict.  Validated via the
-    Pydantic redaction-bearing model :class:`SetSourceArgumentsModel` (the
-    single source of truth for the argument schema — supersedes the
-    deleted ``_TOOL_REQUIRED_PATHS["set_source"]`` entry in ``service.py``,
-    rev-3 N7 / rev-4 M1).
-
-    On :class:`pydantic.ValidationError` the handler re-raises as
-    :class:`ToolArgumentError` so the compose loop's ARG_ERROR routing at
-    ``service.py:2480`` receives the right exception class.  A bare
-    ``ValidationError`` would escape into the catch-all
-    (``ComposerPluginCrashError`` → HTTP 500) — wrong disposition for
-    Tier-3 input.  Pattern: ``tools.py:2668, 2761, 2767, 2773, 2787, 2801``.
-    """
-    try:
-        validated = SetSourceArgumentsModel.model_validate(args)
-    except PydanticValidationError as exc:
-        raise ToolArgumentError(
-            argument="set_source arguments",
-            expected="object conforming to SetSourceArgumentsModel",
-            actual_type=type(exc).__name__,
-            category=ToolArgumentErrorCategory.MODEL_VALIDATION,
-        ) from exc
-
+    """Set or replace the pipeline source."""
     plugin = validated.plugin
     options: Mapping[str, Any] = validated.options
     source_name = validated.source_name
@@ -1209,46 +1182,15 @@ def _kept_description_hints(source_name: str, source: SourceSpec) -> tuple[str, 
 
 
 def _execute_set_source_from_blob(
-    arguments: dict[str, Any],
+    validated: SetSourceFromBlobArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
     """Bind the pipeline source to an existing blob.
 
-    Tier-3 boundary: ``arguments`` is an LLM-supplied dict.  Validated
-    via :class:`SetSourceFromBlobArgumentsModel` (the single source of
-    truth for the argument schema — supersedes the deleted
-    ``_TOOL_REQUIRED_PATHS["set_source_from_blob"]`` entry in
-    ``service.py``, rev-3 N7 / rev-4 M1).  On
-    :class:`pydantic.ValidationError` we re-raise as
-    :class:`ToolArgumentError` so the compose loop's ARG_ERROR routing
-    at ``service.py:2480`` receives the right exception class.
-
-    The prior in-handler ``isinstance(caller_options, dict)`` guard at
-    this site is superseded by the Pydantic model's ``options: dict[str,
-    Any]`` validation: a non-dict (or missing-required-fields) input now
-    raises a structured ValidationError that the handler re-raises as
-    ToolArgumentError before any blob-lookup work is done.
-
-    Optional-field semantics (mirrors the JSON schema's `required`):
-      * ``options`` defaults to ``{}`` (matches the prior
-        ``arguments.get("options", {})``).
-      * ``plugin`` and ``on_validation_failure`` remain ``str | None``
-        so the handler can distinguish operator-omitted from
-        operator-specified using model_fields_set. Omission preserves
-        an existing named source's choice; a new source requires an
-        explicit non-empty choice. Null and empty never select discard.
+    An omitted failure route preserves the existing named source's choice.
+    A new source requires an explicit non-empty choice.
     """
-    try:
-        validated = SetSourceFromBlobArgumentsModel.model_validate(arguments)
-    except PydanticValidationError as exc:
-        raise ToolArgumentError(
-            argument="set_source_from_blob arguments",
-            expected="object conforming to SetSourceFromBlobArgumentsModel",
-            actual_type=type(exc).__name__,
-            category=ToolArgumentErrorCategory.MODEL_VALIDATION,
-        ) from exc
-
     source_name = validated.source_name
     _validate_source_name_argument(source_name)
 
@@ -1522,27 +1464,11 @@ def _resolve_source_blobs(
 
 
 def _execute_set_source_from_blobs(
-    arguments: dict[str, Any],
+    validated: SetSourceFromBlobsArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    """Bind one or more existing blobs to a blob_rows source, atomically.
-
-    Tier-3 boundary: ``arguments`` is an LLM-supplied dict, validated via
-    :class:`SetSourceFromBlobsArgumentsModel`; ValidationError re-raises as
-    ToolArgumentError for the compose loop's ARG_ERROR routing (same
-    discipline as the singular handler above).
-    """
-    try:
-        validated = SetSourceFromBlobsArgumentsModel.model_validate(arguments)
-    except PydanticValidationError as exc:
-        raise ToolArgumentError(
-            argument="set_source_from_blobs arguments",
-            expected="object conforming to SetSourceFromBlobsArgumentsModel",
-            actual_type=type(exc).__name__,
-            category=ToolArgumentErrorCategory.MODEL_VALIDATION,
-        ) from exc
-
+    """Bind one or more existing blobs to a blob_rows source, atomically."""
     source_name = validated.source_name
     _validate_source_name_argument(source_name)
 
@@ -1646,7 +1572,7 @@ def _execute_set_source_from_blobs(
 
 _SET_SOURCE_FROM_BLOBS_DECLARATION = ToolDeclaration(
     name="set_source_from_blobs",
-    handler=_execute_set_source_from_blobs,
+    binding=bind_arguments(SetSourceFromBlobsArgumentsModel, _execute_set_source_from_blobs, label="set_source_from_blobs arguments"),
     kind=ToolKind.BLOB_MUTATION,
     description=(
         "Wire one or more READY session blobs as a blob_rows source: one blob becomes one row "
@@ -1697,7 +1623,7 @@ _SET_SOURCE_FROM_BLOBS_DECLARATION = ToolDeclaration(
 
 _SET_SOURCE_FROM_BLOB_DECLARATION = ToolDeclaration(
     name="set_source_from_blob",
-    handler=_execute_set_source_from_blob,
+    binding=bind_arguments(SetSourceFromBlobArgumentsModel, _execute_set_source_from_blob, label="set_source_from_blob arguments"),
     kind=ToolKind.BLOB_MUTATION,
     description=(
         "Wire a blob as the pipeline source. Resolves the blob's storage path "
@@ -1906,8 +1832,14 @@ def _header_only_inline_csv_conflict(
     )
 
 
+def _inspect_source_precondition(state: CompositionState, context: ToolContext) -> ToolResult | None:
+    if context.session_engine is None or context.session_id is None:
+        return _failure_result(state, "Blob tools require session context.")
+    return None
+
+
 def _execute_inspect_source(
-    arguments: dict[str, Any],
+    validated: InspectSourceArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
@@ -1922,18 +1854,7 @@ def _execute_inspect_source(
     Never returns raw row content — only summary facts (headers, inferred
     types, URL candidates, warnings, redacted identity).
     """
-    if context.session_engine is None or context.session_id is None:
-        return _failure_result(state, "Blob tools require session context.")
-
-    try:
-        validated = InspectSourceArgumentsModel.model_validate(arguments)
-    except PydanticValidationError as exc:
-        raise ToolArgumentError(
-            argument="inspect_source arguments",
-            expected="object conforming to InspectSourceArgumentsModel",
-            actual_type=type(exc).__name__,
-            category=ToolArgumentErrorCategory.MODEL_VALIDATION,
-        ) from exc
+    assert context.session_engine is not None and context.session_id is not None, "inspect_source requires admitted session context"
 
     blob_id = canonical_resource_uuid(validated.blob_id)
     if blob_id is None:
@@ -2008,7 +1929,9 @@ def _execute_inspect_source(
 _INSPECT_SOURCE_DECLARATION = ToolDeclaration(
     name="inspect_source",
     response_contract=SOURCE_INSPECTION_RESPONSE_CONTRACT,
-    handler=_execute_inspect_source,
+    binding=bind_arguments(
+        InspectSourceArgumentsModel, _execute_inspect_source, label="inspect_source arguments", precondition=_inspect_source_precondition
+    ),
     kind=ToolKind.BLOB_DISCOVERY,
     description=(
         "Return bounded structural facts about a blob-backed source: `source_kind`, "
@@ -2052,34 +1975,11 @@ _INSPECT_SOURCE_DECLARATION = ToolDeclaration(
 
 
 def _execute_patch_source_options(
-    args: dict[str, Any],
+    validated: PatchSourceOptionsArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    """Apply a merge-patch to the current source options.
-
-    Tier-3 boundary: ``args`` is an LLM-supplied dict.  Validated via the
-    Pydantic redaction-bearing model :class:`PatchSourceOptionsArgumentsModel`
-    (the single source of truth for the argument schema — supersedes the
-    deleted ``_TOOL_REQUIRED_PATHS["patch_source_options"]`` entry in
-    ``service.py``, rev-3 N7 / rev-4 M1).
-
-    On :class:`pydantic.ValidationError` the handler re-raises as
-    :class:`ToolArgumentError` so the compose loop's ARG_ERROR routing at
-    ``service.py:2480`` receives the right exception class.  A bare
-    ``ValidationError`` would escape into the catch-all
-    (``ComposerPluginCrashError`` → HTTP 500) — wrong disposition for
-    Tier-3 input.
-    """
-    try:
-        validated = PatchSourceOptionsArgumentsModel.model_validate(args)
-    except PydanticValidationError as exc:
-        raise ToolArgumentError(
-            argument="patch_source_options arguments",
-            expected="object conforming to PatchSourceOptionsArgumentsModel",
-            actual_type=type(exc).__name__,
-            category=ToolArgumentErrorCategory.MODEL_VALIDATION,
-        ) from exc
+    """Apply a merge-patch to the current source options."""
     source_name = validated.source_name
     if source_name not in state.sources:
         return _saved_graph_rejection_result(
@@ -2290,14 +2190,13 @@ def _execute_patch_source_options(
 
 
 def _handle_patch_source_options(
-    arguments: dict[str, Any],
+    validated: PatchSourceOptionsArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    result = _execute_patch_source_options(arguments, state, context)
+    result = _execute_patch_source_options(validated, state, context)
     if not result.success:
         return result
-    validated = PatchSourceOptionsArgumentsModel.model_validate(arguments)
     source_name = validated.source_name
     if source_name not in result.updated_state.sources:
         return result
@@ -2315,7 +2214,7 @@ def _handle_patch_source_options(
 
 _PATCH_SOURCE_OPTIONS_DECLARATION = ToolDeclaration(
     name="patch_source_options",
-    handler=_handle_patch_source_options,
+    binding=bind_arguments(PatchSourceOptionsArgumentsModel, _handle_patch_source_options, label="patch_source_options arguments"),
     kind=ToolKind.MUTATION,
     description="Apply a shallow merge-patch to a named source's options. "
     "Keys in the patch overwrite existing keys. "
@@ -2340,13 +2239,12 @@ _PATCH_SOURCE_OPTIONS_DECLARATION = ToolDeclaration(
 
 
 def _execute_clear_source(
-    args: dict[str, Any],
+    validated: ClearSourceArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
     """Remove the pipeline source."""
     del context  # unused; signature uniformity with the other handlers.
-    validated = _validate_mutation_arguments(ClearSourceArgumentsModel, args, "clear_source arguments")
     source_name = validated.source_name
     new_state = state.without_named_source(source_name)
     if new_state is None:
@@ -2359,17 +2257,9 @@ def _execute_clear_source(
     return _mutation_result(new_state, (_source_component_id(source_name),))
 
 
-def _handle_clear_source(
-    arguments: dict[str, Any],
-    state: CompositionState,
-    context: ToolContext,
-) -> ToolResult:
-    return _execute_clear_source(arguments, state, context)
-
-
 _CLEAR_SOURCE_DECLARATION = ToolDeclaration(
     name="clear_source",
-    handler=_handle_clear_source,
+    binding=bind_arguments(ClearSourceArgumentsModel, _execute_clear_source, label="clear_source arguments"),
     kind=ToolKind.MUTATION,
     description="Remove a named source from the pipeline composition state.",
     json_schema={

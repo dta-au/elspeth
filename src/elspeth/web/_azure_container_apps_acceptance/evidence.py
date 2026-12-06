@@ -21,6 +21,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Final, cast
 
+from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.web._acceptance_common.errors import AcceptanceCheckError, AcceptanceInputError
 from elspeth.web._acceptance_common.receipt_validation import (
@@ -669,7 +670,7 @@ def lease_takeover_for_receipt(result: ProbeResult) -> ProbeResult:
 # --------------------------------------------------------------------------- receipt store
 
 _INDEX_NAME: Final = "index.json"
-_INDEX_ROW_FIELDS: Final[frozenset[str]] = frozenset(ReceiptIndexRow.__required_keys__)
+_INDEX_ROW_FIELDS: Final[frozenset[str]] = resolve_payload_schema_key_sets(ReceiptIndexRow)[0]
 
 
 def _write_protected(path: Path, content: bytes, *, check: str) -> None:
