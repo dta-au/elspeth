@@ -19,6 +19,28 @@ The full history is in the repository's releases and commit history.
 - Web settings that authorise secret wiring (`secret_wiring_allowlist`) to an option a plugin declares as written to output, or to a key inside one, are refused when the settings load. Remove or retarget such a rule before upgrading.
 - Textract replay refuses archives whose Textract calls were recorded before this release, because they carry no record of which in-flight call each follower joined. Re-run the original pipeline to produce a replayable archive.
 - Execution refuses an existing unreadable saved graph with HTTP 500 (`audit_integrity_error`) before starting a run. A missing state still returns HTTP 404, and policy refusals for readable graphs keep their existing status.
+- Sessions recorded before 0.8.21 that contain a refused Composer tool call stored in the old audit-envelope format no longer render their conversation. The Web Composer says the session or fork was recorded by an earlier release; choose Start a new session to continue. Keep the original store and use the release that recorded it to view that conversation. This release does not migrate those rows.
+- Flat and stored semantic proposals with an explicit null metadata description are refused. Reconstruct a pending proposal that carries one before accepting it.
+- MCP clients must inspect prompt targets again after a change, checkout or server restart before an exact substring edit.
+- `change_substring` accepts only inline prompt targets. A stored or replayed call with a file target is refused at argument admission.
+- Accepting a pending proposal whose tool is never staged for approval returns HTTP 422 (`proposal_tool_not_eligible`) and rejects the proposal; a repeat accept returns 409.
+- Replay and verify refuse a run in which any quarantined source row needed a value replaced before it could be stored.
+- Replay may refuse an older run whose stored validation diagnostic contains a raw NUL character.
+- A CSV source whose header cannot be encoded as UTF-8 is refused when the source starts, before any row is read. JSON and JSONL rows with such a key are quarantined individually.
+- Source schemas quarantine an otherwise valid row that contains text that is not valid UTF-8.
+
+### Fixed
+
+- A quarantined source row holding a value the audit trail cannot store (invalid UTF-8 text, sets, non-text keys, unsupported objects, out-of-range numbers) no longer ends the run. The stored and sink copy holds null in place of that value, and the source quarantine record lists each replaced value's location, type and a bounded description.
+- Composer tool calls that complete with a refusal are recorded as failed operations, with their result kept and no revision change; MCP returns them with `isError`. Conversation history shows them as rejected, with guidance.
+- Accepting a proposal whose final pipeline write is refused rejects it as `validation_failed` (HTTP 422) instead of failing with a server error.
+- MCP prompt-target inspection returns a working revision, so exact substring edits can succeed after inspection.
+- `set_metadata` refuses an explicit null description on every path; omit it to keep the description, or pass an empty string to clear it.
+- `explain_validation_error` explains every validation code the Composer can emit, looked up by its exact name.
+- The Composer no longer advertises a file target for `change_substring` that it could never edit; such calls are refused at admission.
+- Accepting a stored proposal for a tool that is never staged for approval is refused and the proposal is rejected, instead of replaying the call.
+- The planner is no longer told that a pending proposal made before the session had any saved pipeline can still be accepted once one exists.
+- The refusal for a query-template file that would strand pending term reviews stays the same size however many reviews are pending.
 
 ## 0.8.20 - 2026-12-01
 
