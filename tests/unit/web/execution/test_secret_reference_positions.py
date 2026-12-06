@@ -588,6 +588,7 @@ def test_capture_and_restore_resolve_the_frozen_sites_only_whatever_the_document
                 resolver=resolver,
                 implementation_fingerprint="d" * 64,
                 deployment_generation="image-1",
+                secret_wiring_hash=WIRING.canonical_hash,
             )
         except ExecutionEnvelopeRefused:
             verdicts["capture refused"] += 1
@@ -605,6 +606,7 @@ def test_capture_and_restore_resolve_the_frozen_sites_only_whatever_the_document
                 resolver=resolver,
                 implementation_fingerprint="d" * 64,
                 deployment_generation="image-1",
+                secret_wiring_hash=WIRING.canonical_hash,
             )
         except ExecutionEnvelopeRefused:
             verdicts["restore refused"] += 1

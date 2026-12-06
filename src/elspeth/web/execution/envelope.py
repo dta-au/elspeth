@@ -168,6 +168,9 @@ class _EnvelopePayload(BaseModel):
     profiled_textract_audit_identities: TextractProfiledAuditIdentities
     secret_versions: tuple[SecretVersionReference, ...]
     admitted_secret_sites: AdmittedSecretSites | None
+    # The secret wiring allowlist the admitted sites were judged under. A run
+    # restores only under the same allowlist.
+    secret_wiring_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     retained_inputs: tuple[RetainedRunInput, ...]
     openrouter_catalog_sha256: str | None
     openrouter_catalog_source: Literal["live", "bundled"] | None
@@ -358,6 +361,7 @@ def capture_execution_envelope(
     resolver: WebSecretResolver | None,
     implementation_fingerprint: str,
     deployment_generation: str,
+    secret_wiring_hash: str,
     retained_inputs: tuple[RetainedRunInput, ...] = (),
     openrouter_catalog_sha256: str | None = None,
     openrouter_catalog_source: Literal["live", "bundled"] | None = None,
@@ -414,6 +418,7 @@ def capture_execution_envelope(
         profiled_textract_audit_identities=frozen.profiled_textract_audit_identities,
         secret_versions=tuple(sorted(recording.references, key=lambda ref: (ref.name, ref.requested_scope or ""))),
         admitted_secret_sites=sites,
+        secret_wiring_hash=secret_wiring_hash,
         retained_inputs=retained_inputs,
         openrouter_catalog_sha256=openrouter_catalog_sha256,
         openrouter_catalog_source=openrouter_catalog_source,
@@ -435,6 +440,7 @@ def restore_execution_envelope(
     resolver: WebSecretResolver | None,
     implementation_fingerprint: str,
     deployment_generation: str,
+    secret_wiring_hash: str,
     blob_verifier: Callable[[RetainedBlobInput], None] | None = None,
 ) -> RestoredExecutionEnvelope:
     """Re-admit current authority and pin exact admitted credential versions."""
@@ -446,6 +452,9 @@ def restore_execution_envelope(
     ) or admitted.principal_scope != current_snapshot.principal_scope:
         raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.PRINCIPAL_CHANGED)
     if admitted.policy_hash != current_snapshot.policy_hash:
+        raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.POLICY_CHANGED)
+    if payload.secret_wiring_hash != secret_wiring_hash:
+        # The admitted sites were judged under another wiring allowlist.
         raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.POLICY_CHANGED)
     if admitted != current_snapshot:
         raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.BINDING_CHANGED)

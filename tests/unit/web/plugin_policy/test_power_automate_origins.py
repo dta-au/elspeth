@@ -17,7 +17,7 @@ from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason, WebPluginPolicy
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
 from elspeth.web.plugin_policy.validation import validate_plugin_policy
-from elspeth.web.secrets.wiring_policy import SecretWiringPolicy, SecretWiringRule
+from elspeth.web.secrets.wiring_policy import EMPTY_SECRET_WIRING_POLICY, SecretWiringPolicy, SecretWiringRule
 
 
 def test_power_automate_origin_policy_defaults_to_deny() -> None:
@@ -276,6 +276,7 @@ def test_policy_change_invalidates_old_execution_admission_before_secrets() -> N
         resolver=None,
         implementation_fingerprint="c" * 64,
         deployment_generation="test",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
     )
     with pytest.raises(ExecutionEnvelopeRefused) as caught:
         restore_execution_envelope(
@@ -286,6 +287,7 @@ def test_policy_change_invalidates_old_execution_admission_before_secrets() -> N
             resolver=None,
             implementation_fingerprint="c" * 64,
             deployment_generation="test",
+            secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
         )
     assert caught.value.reason is EnvelopeRecoveryReason.POLICY_CHANGED
 

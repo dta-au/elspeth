@@ -38,6 +38,7 @@ from elspeth.web.execution.envelope import (
 from elspeth.web.execution.protocol import FrozenRunSettings
 from elspeth.web.execution.retained_inputs import retain_execution_inputs, retain_source_file
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
+from elspeth.web.secrets.wiring_policy import EMPTY_SECRET_WIRING_POLICY
 
 
 class SecretStore(ScopedSecretResolverContract):
@@ -115,6 +116,7 @@ def test_envelope_preserves_field_mapper_labels_in_actual_generated_runtime_conf
         resolver=None,
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
     )
     payload = json.loads(envelope.to_json())
     assert payload["executable_config"] == payload["audit_safe_config"] == before == generated
@@ -149,6 +151,7 @@ def test_cancellation_reads_admission_without_secret_version_or_runtime() -> Non
         resolver=store,
         implementation_fingerprint="d" * 64,
         deployment_generation="old-image",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
         openrouter_catalog_sha256="e" * 64,
         openrouter_catalog_source="bundled",
         web_plugin_policy_evidence=admitted_evidence,
@@ -190,6 +193,7 @@ def test_round_trip_pins_secret_material_in_memory_only() -> None:
         resolver=store,
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
     )
     serialized = envelope.to_json()
     assert "private-runtime-material" not in serialized
@@ -202,6 +206,7 @@ def test_round_trip_pins_secret_material_in_memory_only() -> None:
         resolver=store,
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
     )
     assert restored.settings == admitted
     store.secret = ResolvedSecret("ACCESS", "rotated-value", "server", "e" * 64)
@@ -224,6 +229,7 @@ def test_round_trip_pins_secret_material_in_memory_only() -> None:
         ("policy", EnvelopeRecoveryReason.POLICY_CHANGED),
         ("implementation", EnvelopeRecoveryReason.IMPLEMENTATION_CHANGED),
         ("deployment", EnvelopeRecoveryReason.DEPLOYMENT_CHANGED),
+        ("wiring", EnvelopeRecoveryReason.POLICY_CHANGED),
     ],
 )
 def test_restore_refuses_changed_admission(change: str, reason: EnvelopeRecoveryReason) -> None:
@@ -238,6 +244,7 @@ def test_restore_refuses_changed_admission(change: str, reason: EnvelopeRecovery
         resolver=store,
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
     )
     if change == "secret":
         store.secret = ResolvedSecret("ACCESS", "rotated-value", "server", "e" * 64)
@@ -252,6 +259,7 @@ def test_restore_refuses_changed_admission(change: str, reason: EnvelopeRecovery
             resolver=store,
             implementation_fingerprint="f" * 64 if change == "implementation" else "d" * 64,
             deployment_generation="image-2" if change == "deployment" else "image-1",
+            secret_wiring_hash="f" * 64 if change == "wiring" else EMPTY_SECRET_WIRING_POLICY.canonical_hash,
         )
     assert caught.value.reason is reason
 
@@ -268,6 +276,7 @@ def test_restore_refuses_missing_version_metadata_before_dispatch() -> None:
         resolver=store,
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
     )
     payload = json.loads(envelope.to_json())
     payload["secret_versions"] = []
@@ -280,6 +289,7 @@ def test_restore_refuses_missing_version_metadata_before_dispatch() -> None:
             resolver=store,
             implementation_fingerprint="d" * 64,
             deployment_generation="image-1",
+            secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
         )
     assert caught.value.reason is EnvelopeRecoveryReason.INVALID_ENVELOPE
 
@@ -307,6 +317,7 @@ def test_capture_rejects_literal_credentials_and_unpinned_environment(
             resolver=SecretStore(),
             implementation_fingerprint="d" * 64,
             deployment_generation="image-1",
+            secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
         )
     assert type(caught.value) is refusal
 
@@ -320,6 +331,7 @@ def test_control_capture_accepts_the_same_documents_without_the_defect() -> None
         resolver=SecretStore(),
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
     )
     assert [reference["name"] for reference in json.loads(envelope.to_json())["secret_versions"]] == ["ACCESS"]
 
@@ -348,6 +360,7 @@ def test_restore_refuses_version_records_that_are_not_the_admitted_references(ta
         resolver=store,
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
     )
     payload = json.loads(envelope.to_json())
     (record,) = payload["secret_versions"]
@@ -369,6 +382,7 @@ def test_restore_refuses_version_records_that_are_not_the_admitted_references(ta
             resolver=store,
             implementation_fingerprint="d" * 64,
             deployment_generation="image-1",
+            secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
         )
     assert caught.value.reason is EnvelopeRecoveryReason.INVALID_ENVELOPE
     assert store.lookups == []
@@ -385,6 +399,7 @@ def test_capture_and_restore_each_ask_once_per_admitted_reference() -> None:
         resolver=store,
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
     )
     assert store.lookups == ["ACCESS"]
     store.lookups.clear()
@@ -396,6 +411,7 @@ def test_capture_and_restore_each_ask_once_per_admitted_reference() -> None:
         resolver=store,
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
     )
     assert store.lookups == ["ACCESS"]
     assert restored.settings.admitted_secret_sites is not None
@@ -413,6 +429,7 @@ def test_capture_accepts_an_exact_reference_at_its_admitted_position() -> None:
         resolver=SecretStore(),
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
     )
     assert "private-runtime-material" not in envelope.to_json()
     assert json.loads(envelope.to_json())["secret_versions"][0]["name"] == "ACCESS"
@@ -447,6 +464,7 @@ def test_capture_with_no_judged_sites_asks_the_resolver_for_nothing() -> None:
         resolver=store,
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
     )
     assert store.calls == 0
     assert json.loads(envelope.to_json())["secret_versions"] == []
@@ -484,6 +502,7 @@ def test_capture_refuses_rotation_between_scoped_and_unscoped_uses() -> None:
             resolver=RotatingStore(),
             implementation_fingerprint="d" * 64,
             deployment_generation="image-1",
+            secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
         )
     assert caught.value.reason is EnvelopeRecoveryReason.SECRET_VERSION_CHANGED
 
@@ -500,6 +519,7 @@ def test_retained_source_and_catalog_survive_source_edit(tmp_path: Path) -> None
         resolver=None,
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
         retained_inputs=retained,
         openrouter_catalog_sha256="e" * 64,
         openrouter_catalog_source="bundled",
@@ -516,6 +536,7 @@ def test_retained_source_and_catalog_survive_source_edit(tmp_path: Path) -> None
         resolver=None,
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
     )
     assert restored.openrouter_catalog_sha256 == "e" * 64
     assert restored.openrouter_catalog_source == "bundled"
@@ -530,6 +551,7 @@ def test_retained_source_and_catalog_survive_source_edit(tmp_path: Path) -> None
             resolver=None,
             implementation_fingerprint="d" * 64,
             deployment_generation="image-1",
+            secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
         )
     assert caught.value.reason is EnvelopeRecoveryReason.SOURCE_UNAVAILABLE
 
@@ -546,6 +568,7 @@ def test_persisted_runtime_and_schema_must_match_current_process(changed_field: 
         resolver=None,
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
     )
     original = build_run_execution_input(envelope, frozen, "d" * 64, "image-1", ())
     validate_run_execution_input(original)
@@ -580,6 +603,7 @@ def _pre_upgrade_execution_input() -> tuple[RunExecutionInput, str]:
         resolver=None,
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
         openrouter_catalog_sha256="e" * 64,
         openrouter_catalog_source="bundled",
     )
@@ -624,6 +648,7 @@ def test_pre_upgrade_payload_is_refused_by_version_at_restore() -> None:
             resolver=None,
             implementation_fingerprint="d" * 64,
             deployment_generation="image-1",
+            secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
         )
     assert caught.value.reason is EnvelopeRecoveryReason.SCHEMA_INCOMPATIBLE
 
@@ -638,6 +663,7 @@ def test_cancel_trusts_the_row_version_over_a_current_payload() -> None:
         resolver=None,
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
         openrouter_catalog_sha256="e" * 64,
         openrouter_catalog_source="bundled",
     )
@@ -716,6 +742,7 @@ def test_blob_manifest_requires_retained_bytes_and_current_custody(tmp_path: Pat
             resolver=None,
             implementation_fingerprint="d" * 64,
             deployment_generation="image-1",
+            secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
         )
     blob_inputs = (RetainedBlobInput(references[0], retained, retained.size_bytes, "document.txt", "text/plain"),)
     envelope = capture_execution_envelope(
@@ -725,6 +752,7 @@ def test_blob_manifest_requires_retained_bytes_and_current_custody(tmp_path: Pat
         resolver=None,
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
         blob_inputs=blob_inputs,
     )
     execution_input = build_run_execution_input(envelope, frozen, "d" * 64, "image-1", ())
@@ -739,6 +767,7 @@ def test_blob_manifest_requires_retained_bytes_and_current_custody(tmp_path: Pat
         resolver=None,
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
         blob_verifier=verified.append,
     )
     assert restored.blob_inputs == blob_inputs
@@ -752,4 +781,5 @@ def test_blob_manifest_requires_retained_bytes_and_current_custody(tmp_path: Pat
             resolver=None,
             implementation_fingerprint="d" * 64,
             deployment_generation="image-1",
+            secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
         )

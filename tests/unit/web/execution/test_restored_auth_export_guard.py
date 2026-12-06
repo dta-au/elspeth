@@ -26,6 +26,7 @@ from elspeth.web.execution.envelope import capture_execution_envelope, restore_e
 from elspeth.web.execution.protocol import FrozenRunSettings
 from elspeth.web.execution.service import ExecutionServiceImpl
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from elspeth.web.secrets.wiring_policy import EMPTY_SECRET_WIRING_POLICY
 from elspeth.web.sessions.protocol import RunStartPermitRecord
 from tests.helpers.execution_custody import execution_fixture as execution_fixture
 from tests.unit.web.execution.test_auth_event_export_guard import (
@@ -60,6 +61,7 @@ def test_restored_envelope_rechecks_auth_export_scope(request: pytest.FixtureReq
         resolver=None,
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
     )
     restored = restore_execution_envelope(
         envelope.to_json(),
@@ -69,6 +71,7 @@ def test_restored_envelope_rechecks_auth_export_scope(request: pytest.FixtureReq
         resolver=None,
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
     )
     run_id = str(uuid4())
     sessions.issue_run_start_permit.return_value = RunStartPermitRecord(
@@ -151,6 +154,7 @@ def test_a_restored_run_resolves_only_its_admitted_site(request: pytest.FixtureR
         resolver=store,
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
     )
     restored = restore_execution_envelope(
         envelope.to_json(),
@@ -160,6 +164,7 @@ def test_a_restored_run_resolves_only_its_admitted_site(request: pytest.FixtureR
         resolver=store,
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
     )
     assert store.lookups == ["ACCESS", "ACCESS"]  # one at capture, one at restore
     run_id = str(uuid4())

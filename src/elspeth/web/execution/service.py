@@ -3061,13 +3061,15 @@ class ExecutionServiceImpl:
                 effective_export.public_snapshot_config()
         # Admission is recomputed from the exact pair the executable document
         # was generated from, authorization included; never from the document.
+        # The envelope binds the allowlist that judges the sites here.
+        secret_wiring_policy = self._secret_wiring_policy
         admitted_secret_sites = admit_frozen_secret_sites(
             authored=composition_state,
             lowered=policy_result.executable_state,
             operator_profile_references=policy_result.operator_profile_secret_references,
             secret_service=self._secret_service,
             user_id=user_id,
-            secret_wiring_policy=self._secret_wiring_policy,
+            secret_wiring_policy=secret_wiring_policy,
         )
         frozen_run_settings = FrozenRunSettings(
             plugin_snapshot=plugin_snapshot,
@@ -3152,6 +3154,7 @@ class ExecutionServiceImpl:
             resolver=self._secret_service,
             implementation_fingerprint=implementation,
             deployment_generation=implementation,
+            secret_wiring_hash=secret_wiring_policy.canonical_hash,
             retained_inputs=retained_inputs,
             blob_inputs=tuple(retained_blobs),
             openrouter_catalog_sha256=self._openrouter_catalog_sha256,
@@ -3725,6 +3728,7 @@ class ExecutionServiceImpl:
             resolver=self._secret_service,
             implementation_fingerprint=implementation,
             deployment_generation=implementation,
+            secret_wiring_hash=self._secret_wiring_policy.canonical_hash,
             blob_verifier=verify_blob,
         )
 
