@@ -278,6 +278,7 @@ def test_web_scrape_auth_secret_ref_preflight_and_literal_policy() -> None:
         collect_disallowed_secret_ref_markers,
         redact_secret_refs_for_validation,
     )
+    from elspeth.web.secrets.ref_policy import emitted_option_values_for_secret_placement
 
     options = _make_basic_transform_options()
     options["auth"] = {
@@ -287,7 +288,13 @@ def test_web_scrape_auth_secret_ref_preflight_and_literal_policy() -> None:
     }
     options["http"]["allowed_origins"] = ["https://example.com"]
     assert collect_credential_field_violations(options) == []
-    assert collect_disallowed_secret_ref_markers(options) == []
+    assert (
+        collect_disallowed_secret_ref_markers(
+            options,
+            emitted_option_values=emitted_option_values_for_secret_placement("transform", "web_scrape", options),
+        )
+        == []
+    )
     redacted = redact_secret_refs_for_validation({"options": options})["options"]
     # The redacted secret ref passes the origin binding and reaches the
     # reservation refusal, not a credential or binding diagnostic.

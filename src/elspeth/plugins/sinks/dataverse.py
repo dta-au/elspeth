@@ -12,13 +12,14 @@ import re
 import urllib.parse
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Any, ClassVar, Literal, NamedTuple, Self
+from typing import Annotated, Any, ClassVar, Literal, NamedTuple, Self
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from elspeth.contracts import Determinism, PluginSchema
 from elspeth.contracts.contexts import LifecycleContext, SinkContext
 from elspeth.contracts.diversion import SinkWriteResult
+from elspeth.contracts.emitted_option import EmittedToOutput
 from elspeth.contracts.enums import CallType
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
@@ -205,7 +206,10 @@ class DataverseSinkConfig(DataPluginConfig):
     )
 
     # Field mapping (mandatory — no passthrough)
-    field_mapping: dict[str, str] = Field(
+    field_mapping: Annotated[
+        dict[str, str],
+        EmittedToOutput("the Dataverse sink writes these values as column names in the target table"),
+    ] = Field(
         ...,
         description="Pipeline field → Dataverse column mapping",
     )
@@ -348,7 +352,7 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability):
 
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:7bbae2e647bbbc3d"
+    source_file_hash: str | None = "sha256:ac4a77a557f258fc"
     determinism = Determinism.EXTERNAL_CALL
     config_model = DataverseSinkConfig
     idempotent = True  # PATCH upsert is idempotent — safe for retries and crash recovery (engine does not yet read this flag)
