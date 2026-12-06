@@ -41,6 +41,7 @@ from elspeth.core.landscape.schema import (
     runs_table,
     tokens_table,
 )
+from elspeth.core.retention.availability import refuse_payload_purge
 
 if TYPE_CHECKING:
     from elspeth.core.landscape.database import LandscapeDB
@@ -586,7 +587,12 @@ class PurgeManager:
             tracks refs that didn't exist (already purged or never stored),
             while failed_refs tracks deletion errors and refs retained to keep
             payload dependencies reachable.
+
+        Raises:
+            PurgeUnavailableError: always, in this release, before any read or
+                delete. Payload purge is not available in this release.
         """
+        refuse_payload_purge()
         start_time = perf_counter()
         requested_counts = Counter(refs)
 

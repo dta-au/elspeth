@@ -134,13 +134,21 @@ def _database_rows(db_url: str) -> dict[str, list[tuple[object, ...]]]:
         db.close()
 
 
-def _file_digests(directory: Path) -> dict[str, str]:
-    """Relative path to content digest for every file below ``directory``."""
-    return {
-        str(path.relative_to(directory)): hashlib.sha256(path.read_bytes()).hexdigest()
-        for path in sorted(directory.rglob("*"))
-        if path.is_file()
-    }
+def tree_listing(root: Path) -> dict[str, tuple[str, str, int]]:
+    """Every entry below ``root``: kind, content digest (files) and modification time in nanoseconds.
+
+    A created directory or file, a deleted one, a rewritten one and a touched one
+    (an SQLite open that writes its header, a mkdir of the payload root) all change
+    this listing.
+    """
+    listing: dict[str, tuple[str, str, int]] = {}
+    for path in sorted(root.rglob("*")):
+        stat = path.stat()
+        if path.is_dir():
+            listing[str(path.relative_to(root))] = ("dir", "", stat.st_mtime_ns)
+        else:
+            listing[str(path.relative_to(root))] = ("file", hashlib.sha256(path.read_bytes()).hexdigest(), stat.st_mtime_ns)
+    return listing
 
 
 def assert_purge_refuses_and_changes_nothing(
@@ -149,26 +157,83 @@ def assert_purge_refuses_and_changes_nothing(
     *,
     db_url: str,
     purge_args: tuple[str, ...],
-    sqlite_dir: Path | None = None,
 ) -> None:
-    """Seed an expired run whose payload a purge would delete; prove the command refuses and leaves both stores as they were."""
+    """CLI entry: seed an expired run whose payload a purge would delete; the command refuses and changes nothing.
+
+    The store is named by ``settings.yaml`` in the working directory (or by
+    ``purge_args``). Nothing below ``tmp_path`` (settings, payload root, an SQLite
+    database and its side files) may be created, removed, rewritten or touched, and
+    every audit table row must be as it was.
+    """
     payload_dir = tmp_path / "payloads"
     payload_ref = _seed_expired_run(db_url, payload_dir)
     _write_settings(tmp_path / "settings.yaml", landscape_url=db_url, payload_dir=payload_dir)
     rows_before = _database_rows(db_url)
-    payloads_before = _file_digests(payload_dir)
-    sqlite_files_before = _file_digests(sqlite_dir) if sqlite_dir is not None else None
-    assert any(payload_ref in path for path in payloads_before), "positive control: the seeded payload is stored"
+    tree_before = tree_listing(tmp_path)
+    assert any(payload_ref in path for path in tree_before), "positive control: the seeded payload is stored"
 
     monkeypatch.chdir(tmp_path)
     result = runner.invoke(app, ["--no-dotenv", "purge", *purge_args])
 
     assert result.exit_code == 1, result.output
     assert "not available in this release" in result.output
-    assert _file_digests(payload_dir) == payloads_before
-    if sqlite_dir is not None:
-        assert _file_digests(sqlite_dir) == sqlite_files_before
+    tree_after = tree_listing(tmp_path)
     assert _database_rows(db_url) == rows_before
+    assert tree_after == tree_before
+
+
+def assert_library_purge_refuses_and_changes_nothing(tmp_path: Path, *, db_url: str) -> None:
+    """Library entry: ``PurgeManager.purge_payloads`` refuses before it reads or deletes anything."""
+    from elspeth.core.retention.availability import PurgeUnavailableError
+    from elspeth.core.retention.purge import PurgeManager
+
+    payload_dir = tmp_path / "payloads"
+    payload_ref = _seed_expired_run(db_url, payload_dir)
+    store = _RecordingPayloadStore(payload_dir)
+    db = LandscapeDB.from_url(db_url, create_tables=False)
+    try:
+        manager = PurgeManager(db, store)
+        expired = manager.find_expired_payload_refs(retention_days=1)
+        assert expired == [payload_ref], "positive control: discovery offers the seeded payload for deletion"
+        rows_before = _database_rows(db_url)
+        tree_before = tree_listing(tmp_path)
+        store.calls.clear()
+
+        with pytest.raises(PurgeUnavailableError):
+            manager.purge_payloads(expired)
+        # Listed while this test's own connection is still open, so its SQLite
+        # side files (-wal, -shm) are present in both listings.
+        tree_after = tree_listing(tmp_path)
+    finally:
+        db.close()
+
+    assert store.calls == []
+    assert _database_rows(db_url) == rows_before
+    assert tree_after == tree_before
+
+
+class _RecordingPayloadStore(FilesystemPayloadStore):
+    """A filesystem store that records every read and delete it is asked for."""
+
+    def __init__(self, base_path: Path) -> None:
+        super().__init__(base_path)
+        self.calls: list[tuple[str, str]] = []
+
+    def exists(self, content_hash: str) -> bool:
+        self.calls.append(("exists", content_hash))
+        return super().exists(content_hash)
+
+    def retrieve(self, content_hash: str) -> bytes:
+        self.calls.append(("retrieve", content_hash))
+        return super().retrieve(content_hash)
+
+    def retrieve_bounded(self, content_hash: str, *, max_bytes: int) -> bytes | None:
+        self.calls.append(("retrieve_bounded", content_hash))
+        return super().retrieve_bounded(content_hash, max_bytes=max_bytes)
+
+    def delete(self, content_hash: str) -> bool:
+        self.calls.append(("delete", content_hash))
+        return super().delete(content_hash)
 
 
 class TestPurgeRefusal:
@@ -185,7 +250,6 @@ class TestPurgeRefusal:
             monkeypatch,
             db_url=f"sqlite:///{sqlite_dir / 'audit.db'}",
             purge_args=purge_args,
-            sqlite_dir=sqlite_dir,
         )
 
     def test_purge_refuses_with_a_database_flag_and_leaves_the_store_unchanged(
@@ -199,8 +263,29 @@ class TestPurgeRefusal:
             monkeypatch,
             db_url=f"sqlite:///{db_path}",
             purge_args=("--database", str(db_path), "--payload-dir", str(tmp_path / "payloads"), "--yes", "--retention-days", "1"),
-            sqlite_dir=sqlite_dir,
         )
+
+    def test_purge_creates_no_payload_root(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A configured payload root that does not exist yet is not created, not even by --dry-run."""
+        sqlite_dir = tmp_path / "state"
+        sqlite_dir.mkdir()
+        db_url = f"sqlite:///{sqlite_dir / 'audit.db'}"
+        LandscapeDB.from_url(db_url, create_tables=True).close()
+        absent_root = tmp_path / "absent-payloads"
+        _write_settings(tmp_path / "settings.yaml", landscape_url=db_url, payload_dir=absent_root)
+        tree_before = tree_listing(tmp_path)
+        monkeypatch.chdir(tmp_path)
+
+        result = runner.invoke(app, ["--no-dotenv", "purge", "--dry-run"])
+
+        assert result.exit_code == 1, result.output
+        assert not absent_root.exists()
+        assert tree_listing(tmp_path) == tree_before
+
+    def test_library_purge_refuses_and_leaves_a_sqlite_store_unchanged(self, tmp_path: Path) -> None:
+        sqlite_dir = tmp_path / "state"
+        sqlite_dir.mkdir()
+        assert_library_purge_refuses_and_changes_nothing(tmp_path, db_url=f"sqlite:///{sqlite_dir / 'audit.db'}")
 
     def test_purge_refusal_is_the_owned_error_and_nothing_else(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         from elspeth.core.retention.availability import PurgeUnavailableError

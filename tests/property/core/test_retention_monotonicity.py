@@ -14,14 +14,12 @@ Cutoff Monotonicity Properties:
 - Moving the cutoff later (as_of further in the future) increases expired refs
 
 PurgeResult Invariants:
-- deleted_count + skipped_count + len(failed_refs) == total refs processed
 - deleted_count is non-negative
 - skipped_count is non-negative
 - duration_seconds is non-negative
 
 These properties ensure the retention system behaves predictably:
-longer retention periods always preserve more data, and the purge
-operation correctly accounts for all refs.
+longer retention periods always preserve more data.
 """
 
 from __future__ import annotations
@@ -37,7 +35,7 @@ from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.reproducibility import ReproducibilityGrade
 from elspeth.core.landscape.schema import nodes_table, rows_table, runs_table
-from elspeth.core.retention import PurgeManager, PurgeResult
+from elspeth.core.retention.purge import PurgeManager, PurgeResult
 from tests.fixtures.landscape import leader_token_for, make_factory, make_landscape_db
 
 # =============================================================================
@@ -325,66 +323,3 @@ class TestPurgeResultInvariantProperties:
         assert result.skipped_count >= 0
         assert result.duration_seconds >= 0
         assert len(result.failed_refs) >= 0
-
-    @given(num_rows=row_counts)
-    @settings(max_examples=20)
-    def test_purge_accounting_complete(self, num_rows: int) -> None:
-        """Property: Purge accounts for every ref (deleted + skipped + failed = total).
-
-        No refs should be silently dropped during purging.
-        """
-        # PayloadStore.delete(False) means the ref was not found (skipped).
-        store = _PayloadStoreDouble(delete_result=False)
-
-        with make_landscape_db() as db:
-            completed_at = _REFERENCE_TIME - timedelta(days=30)
-            run_id = _create_completed_run(db, completed_at)
-            refs = _insert_rows_with_refs(db, run_id, num_rows)
-
-            manager = PurgeManager(db, store)
-            result = manager.purge_payloads(refs)
-
-            total_accounted = result.deleted_count + result.skipped_count + len(result.failed_refs)
-            assert total_accounted == len(refs), (
-                f"Purge lost track of refs: {total_accounted} accounted vs {len(refs)} total "
-                f"(deleted={result.deleted_count}, skipped={result.skipped_count}, "
-                f"failed={len(result.failed_refs)})"
-            )
-
-    @given(num_rows=row_counts)
-    @settings(max_examples=20)
-    def test_purge_nonexistent_all_skipped(self, num_rows: int) -> None:
-        """Property: Purging refs that don't exist in store counts as skipped."""
-        store = _PayloadStoreDouble(delete_result=False)
-
-        with make_landscape_db() as db:
-            completed_at = _REFERENCE_TIME - timedelta(days=30)
-            run_id = _create_completed_run(db, completed_at)
-            refs = _insert_rows_with_refs(db, run_id, num_rows)
-
-            manager = PurgeManager(db, store)
-            result = manager.purge_payloads(refs)
-
-            assert result.skipped_count == len(refs), (
-                f"Expected all {len(refs)} refs to be skipped (non-existent), got {result.skipped_count} skipped"
-            )
-            assert result.deleted_count == 0
-            assert len(result.failed_refs) == 0
-
-    @given(num_rows=row_counts)
-    @settings(max_examples=20)
-    def test_purge_existing_all_deleted(self, num_rows: int) -> None:
-        """Property: Purging refs that exist and succeed counts as deleted."""
-        store = _PayloadStoreDouble(delete_result=True)
-
-        with make_landscape_db() as db:
-            completed_at = _REFERENCE_TIME - timedelta(days=30)
-            run_id = _create_completed_run(db, completed_at)
-            refs = _insert_rows_with_refs(db, run_id, num_rows)
-
-            manager = PurgeManager(db, store)
-            result = manager.purge_payloads(refs)
-
-            assert result.deleted_count == len(refs), f"Expected all {len(refs)} refs to be deleted, got {result.deleted_count} deleted"
-            assert result.skipped_count == 0
-            assert len(result.failed_refs) == 0

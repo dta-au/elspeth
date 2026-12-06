@@ -1,8 +1,11 @@
 """Availability of payload purge in this release.
 
-Payload purge is not available in this release. ``elspeth purge`` raises
-:class:`PurgeUnavailableError` before it reads settings or opens any store, so
-stored payloads are kept and ``payload_store.retention_days`` has no effect.
+Payload purge is not available in this release. :func:`refuse_payload_purge`
+is the one refusal. It is the first statement of both purge entries: the
+``elspeth purge`` command, before it reads settings or opens any store, and
+``PurgeManager.purge_payloads``, the only code that deletes from a payload
+store. Stored payloads are kept and ``payload_store.retention_days`` has no
+effect.
 """
 
 from __future__ import annotations
@@ -18,3 +21,13 @@ class PurgeUnavailableError(Exception):
 
     def __init__(self) -> None:
         super().__init__(PURGE_UNAVAILABLE_MESSAGE)
+
+
+def refuse_payload_purge() -> None:
+    """Refuse payload purge. Raises :class:`PurgeUnavailableError` on every call.
+
+    Annotated ``-> None`` rather than ``NoReturn`` so the guarded body of
+    ``PurgeManager.purge_payloads`` stays type-checked as reachable code, ready
+    for the release that offers purge again.
+    """
+    raise PurgeUnavailableError

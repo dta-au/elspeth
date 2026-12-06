@@ -42,6 +42,7 @@ from elspeth.contracts.types import AggregationName
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.config import ElspethSettings, resolve_config
 from elspeth.core.dag import ExecutionGraph, GraphValidationError
+from elspeth.core.retention.availability import PurgeUnavailableError, refuse_payload_purge
 from elspeth.core.security.config_secrets import SecretLoadError, load_secrets_from_config
 from elspeth.core.template_materialization import TemplateFileError
 from elspeth.engine.orchestrator.preflight import SinkEffectCapabilityError
@@ -2888,11 +2889,11 @@ def purge() -> None:
     The command exits non-zero without reading settings or opening any store.
     Stored payloads are kept, and payload_store.retention_days has no effect.
     """
-    from elspeth.core.retention.availability import PurgeUnavailableError
-
-    refusal = PurgeUnavailableError()
-    typer.echo(f"Error: {refusal}", err=True)
-    raise typer.Exit(1) from refusal
+    try:
+        refuse_payload_purge()
+    except PurgeUnavailableError as refusal:
+        typer.echo(f"Error: {refusal}", err=True)
+        raise typer.Exit(1) from refusal
 
 
 def _execute_resume_with_instances(

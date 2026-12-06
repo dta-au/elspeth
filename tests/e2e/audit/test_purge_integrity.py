@@ -1,8 +1,13 @@
 # tests/e2e/audit/test_purge_integrity.py
-"""E2E tests verifying payload purge does not break audit integrity.
+"""E2E tests verifying that absent payloads do not break audit integrity.
 
 ELSPETH design: Hashes survive payload deletion -- integrity is
-always verifiable even after payloads are purged for storage.
+always verifiable even after payloads are gone from the store.
+
+Payload purge is not available in this release, so these tests remove
+payloads through their own store handle (the refs a purge would have chosen,
+from read-only discovery). A store can still hold runs whose payloads were
+purged by an earlier release.
 """
 
 from __future__ import annotations
@@ -55,12 +60,13 @@ def _purge_all(
     db: LandscapeDB,
     payload_store: FilesystemPayloadStore,
 ) -> None:
-    """Purge all payloads by treating everything as expired."""
+    """Remove every payload a purge would choose, through the test's own store handle."""
     purge_manager = PurgeManager(db, payload_store)
     as_of = datetime.now(UTC) + timedelta(minutes=1)
     refs = purge_manager.find_expired_payload_refs(retention_days=0, as_of=as_of)
-    if refs:
-        purge_manager.purge_payloads(refs)
+    assert refs, "positive control: the run left payloads to remove"
+    for ref in refs:
+        assert payload_store.delete(ref)
 
 
 # ---------------------------------------------------------------------------
@@ -172,9 +178,8 @@ class TestPurgeIntegrity:
             assert row.source_data_ref is not None
             refs_to_purge.append(row.source_data_ref)
 
-        purge_manager = PurgeManager(db, payload_store)
-        purge_result = purge_manager.purge_payloads(refs_to_purge)
-        assert purge_result.deleted_count == len(set(refs_to_purge))
+        for ref in set(refs_to_purge):
+            assert payload_store.delete(ref)
 
         # Verify first 2 rows are purged
         for row in rows[:2]:
