@@ -1,7 +1,7 @@
 import { installComposeTurnDouble } from "@/test/composeTurnDouble";
 import recoveryProducerFixtures from "@/test/composerRecoveryProducerFixtures.json";
 import { authenticateComposerCustody, purgeComposerCustody } from "@/stores/composerOperationCustody";
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach, onTestFinished } from "vitest";
 import {
   act,
   fireEvent,
@@ -379,8 +379,11 @@ describe("App banner roles", () => {
     vi.spyOn(api, "fetchCompositionState").mockResolvedValueOnce(null);
     vi.spyOn(api, "fetchCompositionProposals").mockResolvedValueOnce([]);
     vi.spyOn(api, "fetchComposerPreferences").mockResolvedValueOnce(null);
+    const realCreateSession = useSessionStore.getState().createSession;
     const createSession = vi.fn();
     useSessionStore.setState({ createSession });
+    // The store is module state: restore the real action so later tests do not inherit the mock.
+    onTestFinished(() => useSessionStore.setState({ createSession: realCreateSession }));
     render(<App />);
 
     await act(() => useSessionStore.getState().selectSession(sessionId));
