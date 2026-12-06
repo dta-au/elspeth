@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -31,6 +31,7 @@ from elspeth.web.composer.tools import (
     ToolResult,
     normalize_tool_result_validation,
 )
+from elspeth.web.composer.tools._common import _saved_graph_rejection_result
 from elspeth.web.composer.tools._dispatch import require_schema_valid_arguments
 from elspeth.web.composer.tools._registry import resolve_tool_effects
 from elspeth.web.composer.tools.declarations import EffectDomain
@@ -39,6 +40,16 @@ from elspeth.web.execution.schemas import ValidationResult
 if TYPE_CHECKING:
     from elspeth.web.sessions.protocol import SessionServiceProtocol
     from elspeth.web.sessions.telemetry import _SessionsTelemetry
+
+# A review requested while the runtime preflight still has errors is refused.
+# The code is both the refusal entry's error_code and the data's ``_kind``, and
+# one message serves both, so the planner, the redacted tool row and the
+# rejection record all name the same refusal.
+_INTERPRETATION_REVIEW_BLOCKED = "interpretation_review_blocked"
+_INTERPRETATION_REVIEW_BLOCKED_MESSAGE = (
+    "No review card was created because runtime preflight still has errors (see runtime_preflight). "
+    "Repair those errors, then request the interpretation review again."
+)
 
 
 @trust_boundary(
@@ -260,15 +271,23 @@ class SessionToolOwner:
             # the handler's pydantic model, like every execute_tool dispatch.
             require_schema_valid_arguments(tool_name, arguments)
             if review_preflight is not None:
-                result = ToolResult(
-                    success=False,
-                    updated_state=state,
-                    validation=policy_catalog.validate_composition_state(state).validation,
-                    affected_nodes=(),
+                # A refusal on the saved graph: the coded refusal leads
+                # validation.errors and the standing findings follow it
+                # (normalize_tool_result_validation below re-validates them
+                # under the request's policy view and keeps the refusal first).
+                # The rejection record reads that leading entry, so the
+                # refusal, not a standing error, is what gets recorded.
+                result = replace(
+                    _saved_graph_rejection_result(
+                        state,
+                        _INTERPRETATION_REVIEW_BLOCKED_MESSAGE,
+                        error_code=_INTERPRETATION_REVIEW_BLOCKED,
+                        rejected_component=None,
+                    ),
                     runtime_preflight=review_preflight,
                     data={
-                        "_kind": "interpretation_review_blocked",
-                        "message": "Repair the runtime validation errors before requesting interpretation review cards.",
+                        "_kind": _INTERPRETATION_REVIEW_BLOCKED,
+                        "message": _INTERPRETATION_REVIEW_BLOCKED_MESSAGE,
                     },
                 )
             else:
