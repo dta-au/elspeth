@@ -56,3 +56,19 @@ async def test_successful_load_updates_diff_baseline(tmp_path: Path) -> None:
     assert diff["success"], diff
     assert diff["data"]["from_version"] == 7, diff
     assert diff["data"]["metadata_changed"] is False, diff
+
+
+@pytest.mark.asyncio
+async def test_successful_new_session_updates_diff_baseline(tmp_path: Path) -> None:
+    _save_session(tmp_path, _FIRST_SESSION, "First pipeline", 3)
+    server = _server(tmp_path)
+
+    loaded = json.loads(await _call(server, "load_session", {"session_id": _FIRST_SESSION}))
+    assert loaded["success"], loaded
+    created = json.loads(await _call(server, "new_session", {"name": "Fresh pipeline"}))
+    assert created["success"], created
+    diff = json.loads(await _call(server, "diff_pipeline", {}))
+    assert diff["success"], diff
+    assert diff["data"]["from_version"] == created["state"]["version"], diff
+    assert diff["data"]["from_version"] != 3, diff
+    assert diff["data"]["metadata_changed"] is False, diff
