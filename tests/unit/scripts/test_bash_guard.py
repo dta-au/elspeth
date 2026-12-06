@@ -222,6 +222,8 @@ PYTHON_BROAD_KILLS = [
     'import os; os.system("kill -- -12")',
     'import os; os.execvp("pkill", ["pkill", "x"])',
     'import subprocess; subprocess.run(args=["pkill", "-f", "x"])',
+    'import subprocess; subprocess.run(["x", "-f", "y"], executable="pkill")',
+    'import subprocess; subprocess.run(["sh", "-c", "pkill -f x"])',
     # a git command earlier in the same line must not hide the kill after it
     "import subprocess; subprocess.run(\"git stash; python3 -c 'import os; os.killpg(1, 9)'\", shell=True)",
 ]
@@ -231,6 +233,9 @@ PYTHON_NOT_KILLS = [
     "import os; pid = 4242; os.kill(pid, 15)",
     "print('pkill -f x is refused')",
     'import subprocess; subprocess.run(["kill", "-TERM", "4242"])',
+    'import subprocess; subprocess.run(["ls"], cwd="pkill")',
+    'import subprocess; subprocess.run("ls -l", shell=True, executable="/bin/bash")',
+    'import subprocess; subprocess.run(["sh", "-c", "echo pkill"])',
 ]
 
 
@@ -273,6 +278,11 @@ READ_THROUGH_CASES = [
     ("bash -O extglob -ec 'git reset --hard'", "main", True),
     ("bash -o pipefail -c 'git stash'", "wt", False),
     ("bash -o pipefail -c 'git status'", "main", False),
+    ("bash -c -e 'git stash'", "main", True),
+    ("bash -co pipefail 'git stash'", "main", True),
+    ("bash -c -o pipefail -- 'git reset --hard'", "main", True),
+    ("bash -o pipefail -ce 'git status'", "main", False),
+    ("bash -c -e 'git stash'", "wt", False),
     # a segment the tokenizer cannot read: a nested shell's git is judged as unknown
     ("bash -c 'git stash' $'a\\'b'", "wt", True),
     ("bash -c 'git status' $'a\\'b'", "wt", False),

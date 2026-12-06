@@ -242,13 +242,44 @@ _COMMAND_RUNNERS = frozenset({"system", "popen", "run", "call", "check_call", "c
 _DYNAMIC_CODE = frozenset({"exec", "eval", "compile", "__import__"})
 
 
-def _literal_command(node: ast.Call) -> str:
-    """The literal words of a command-running call's arguments (positional and keyword), joined with spaces."""
-    words: list[str] = []
-    for arg in [*node.args, *(kw.value for kw in node.keywords)]:
-        parts = arg.elts if isinstance(arg, (ast.List, ast.Tuple)) else [arg]
-        words.extend(p.value for p in parts if isinstance(p, ast.Constant) and isinstance(p.value, str))
-    return " ".join(words)
+def _literal_str(node: ast.expr | None) -> str | None:
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+
+
+def _literal_command(node: ast.Call, name: str) -> str:
+    """The shell text a command-running call would run, from its literal arguments.
+
+    A list command is an argv: it is re-quoted word by word (shlex.join), so an
+    element such as the code after ``sh -c`` stays one word. A string command is
+    shell text as written. For subprocess-style calls the command is the first
+    positional argument or ``args=``, and a literal ``executable=`` replaces
+    argv[0] (unless ``shell=True``, where it names the shell); other keywords
+    (cwd, env, ...) are not part of the command. os.exec*/spawn* calls take
+    their literal positional words as the argv.
+    """
+    if name.startswith(("spawn", "exec")):
+        words = [w for arg in node.args for w in _literal_argv(arg)]
+        return shlex.join(words)
+    keywords = {kw.arg: kw.value for kw in node.keywords if kw.arg is not None}
+    source = node.args[0] if node.args else keywords.get("args")
+    if source is None:
+        return ""
+    text = _literal_str(source)
+    shell_arg = keywords.get("shell")
+    shell = isinstance(shell_arg, ast.Constant) and shell_arg.value is True
+    if text is not None and (shell or name in ("system", "popen", "getoutput", "getstatusoutput")):
+        return text
+    words = [text] if text is not None else _literal_argv(source)
+    executable = _literal_str(keywords.get("executable"))
+    if executable is not None and not shell:
+        words = [executable, *words[1:]]
+    return shlex.join(words)
+
+
+def _literal_argv(node: ast.expr) -> list[str]:
+    """The literal string words of a list/tuple argv, or of a single string."""
+    parts = node.elts if isinstance(node, (ast.List, ast.Tuple)) else [node]
+    return [value for value in (_literal_str(p) for p in parts) if value is not None]
 
 
 def _python_kills(code: str) -> bool:
@@ -291,7 +322,7 @@ def _python_kills(code: str) -> bool:
         elif name in _COMMAND_RUNNERS or name.startswith(("spawn", "exec")):
             # Kills only: a git refusal earlier in the same command line must not
             # stand in for (and hide) a kill later in it.
-            command = _literal_command(node)
+            command = _literal_command(node, name)
             if command and refusal(command, judge_git=False) is not None:
                 return True
     return dynamic and PYTHON_KILL.search(code) is not None
@@ -456,8 +487,8 @@ def _discards(sub: str, args: list[str]) -> bool:
 # inside a redirection (2>&1, >&2, &>file) is not a separator.
 _SEGMENT_SPLIT = re.compile(r"&&|\|\||\|&|(?<![<>])&(?!>)|[;|\n(){}`]")
 _SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh"})
-# Shell options whose value is the next word (bash -o pipefail -c ...).
-_SHELL_OPTS_WITH_VALUE = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
+# Long shell options whose value is the next word (short ones: each o or O in a group).
+_SHELL_LONG_OPTS_WITH_VALUE = frozenset({"--rcfile", "--init-file"})
 # Where a runner's own arguments end and the command it runs begins.
 _RUN_TARGETS = _SHELLS | {"git", "eval"}
 # After a segment followed by one of these, the next command does not run in
@@ -484,18 +515,28 @@ def _shell_code(argv: list[str]) -> str | None:
         return " ".join(argv[1:])
     if name not in _SHELLS:
         return None
-    j = 1
+    # As the shell parses it: options run until the first word that is not one
+    # (or after "--"); each o/O in a short-option group takes the next word as its
+    # value; with c among the options, the first non-option word is the code.
+    j, saw_c = 1, False
     while j < len(argv):
         word = argv[j]
-        if word in _SHELL_OPTS_WITH_VALUE:
+        if word == "--":
+            j += 1
+            break
+        if word in _SHELL_LONG_OPTS_WITH_VALUE:
             j += 2
             continue
-        if word.startswith("-") and not word.startswith("--") and "c" in word:
-            return argv[j + 1] if j + 1 < len(argv) else None
-        if not word.startswith(("-", "+")):
-            return None  # a script file, not -c
-        j += 1
-    return None
+        if word.startswith("--"):
+            j += 1
+            continue
+        if len(word) > 1 and word[0] in "-+":
+            values = sum(1 for ch in word[1:] if ch in "oO")
+            saw_c = saw_c or (word[0] == "-" and "c" in word[1:])
+            j += 1 + values
+            continue
+        break
+    return argv[j] if saw_c and j < len(argv) else None
 
 
 def _changed_directory(argv: list[str], directory: str | None, pushed: list[str | None], before: str, after: str) -> str | None:
