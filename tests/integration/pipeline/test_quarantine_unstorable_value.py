@@ -263,6 +263,12 @@ def test_replay_quarantine_without_validation_evidence(tmp_path, value):
                 prepare_audited_sources(factory, run.run_id, config.sources)
 
 
+def test_mixed_header_quarantine(tmp_path):
+    _assert_quarantined_row(
+        tmp_path, {"id": 3, "line": "x", "plain\ud800header": "y"}, {"_raw": None}, "", "dict", r"invalid keys: #3 'plain\ud800header'"
+    )
+
+
 def test_verify_compares_substituted_live_row():
     source = QuarantineSource([], [({"n": 2**60, "other": 1}, "bad")])
     row = SourceRow.quarantined({"n": None, "other": 1}, "bad", "quarantine", source_row_index=0)
