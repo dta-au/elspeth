@@ -506,9 +506,9 @@ Never use the question dialog tool.
    unpublished commits (squash, reorder) so each is a coherent net change
    that bisects. Record the tree hash before and after (`git rev-parse
    HEAD^{tree}`): they must match. Never rebase across a merge, and update any
-   SHA you cited. The Bash guard still refuses `git commit --amend`
-   (section 8); a change to allow it on unpublished commits waits on the
-   maintainer.
+   SHA you cited. The Bash guard allows `git commit --amend` only while
+   HEAD is on no remote-tracking ref, so a published commit is never amended
+   (section 8).
 5. When a lane is paused, stop its processes, commit its work locally as WIP
    on the lane branch (not pushed), record the SHAs and leave a RESUME file in
    the lane folder.
@@ -729,12 +729,13 @@ Six items. The lead's landing gates cover the whole tree on the merge
   fails, the merge is undone (section 5).
 - The full gate is `scripts/full-suite-gate.sh --execute` on a frozen tree.
   Its default stages are only `ruff,pytest`; pass `--stages` for the rest
-  (mypy, contracts, timing, and testcontainer, which runs serially). Read
-  `summary.txt`; `frozen=NO` means the run is not evidence. Today the script
-  defaults to 12 workers (8 with siblings) and a log directory under `/tmp`:
-  pass `--workers` within the runner's limits and `--log-dir` on disk. When
-  available, opt-in `--lock` and `--cores` flags take the runner's lock and
-  core range, and logs and basetemp default to `~/.pt/gates/<timestamp>`.
+  (mypy, contracts, lints, timing, and testcontainer, which runs serially).
+  Read `summary.txt`; `frozen=NO` means the run is not evidence. The script
+  defaults to 12 workers (8 with siblings): pass `--workers` within the
+  runner's limits. Each run gets a directory under `--log-dir` (default
+  `$ELSPETH_GATE_LOG_DIR` or `~/.pt/gates`, never `/tmp`) that also holds its
+  `TMPDIR` and basetemp. Opt-in `--lock` and `--cores` flags take the
+  runner's lock and core range.
   Run it with the harness's background-task support; use `--detach` only for
   a run that must outlive the session.
 - The full-suite gate has no frontend stage. Before a release PR, run the
@@ -905,8 +906,8 @@ the integrator's order rules [I] unless marked [M].
 
 **Locks**
 
-- The runner takes the shared box lock (and so will the full gate's opt-in
-  `--lock` flag, when available). A per-session cap does not add up to a
+- The runner takes the shared box lock (and so does the full gate with its
+  opt-in `--lock` flag). A per-session cap does not add up to a
   machine cap.
 - Use the lock path the runner uses. Why: a brief once used a
   different path for the same lock name, and runs went unserialised for a
@@ -987,18 +988,18 @@ the integrator's order rules [I] unless marked [M].
   never exits. Wait on an `.exit` file the run writes, on `$!` polled with
   `kill -0`, or with the harness's background-task notification. Never start
   a waiter with its cwd inside a worktree you will want to remove.
-- **`scripts/wait-for` (when available)** replaces hand-written waiters:
-  `--exit-file <path>`, `--pid`, `--lock` or `--file`, with optional
+- **`scripts/wait-for`** replaces hand-written waiters and is the way to
+  wait: `--exit-file <path>`, `--pid`, `--lock` or `--file`, with optional
   `--stop-file`, `--interval` and `--max-wait`. It never matches its own
   command line and prints why it stopped: exit 0 means the condition was
   met, 4 the stop file appeared, 124 the maximum wait passed (it reports and
-  leaves the run alone). Once it ships, it is the way to wait, and the pgrep
-  ban points at it.
+  leaves the run alone), 2 a usage error.
 - **Stopping your own run.** The runner starts each run in its own process
   group and writes `<log>.pid` (pid, pgid, start time, cwd).
-  `scripts/stop-run --pidfile <file>` (when available) stops only that
-  process group, checks the recorded identity first, and exits 5 if any
-  process survives. Stopping your own run that way needs no concurrence;
+  `scripts/stop-run --pidfile <file>` stops only that process group, checks
+  the recorded identity first (`--dry-run` lists the members and signals
+  nothing), and exits 0 when the group is gone, 5 if any process survives
+  the grace period, 2 if it refuses (nothing signalled). Stopping your own run that way needs no concurrence;
   anything else, including another session's processes, is
   justify-and-concur work (section 8).
 - **No `timeout` wrappers or watchdogs.** Self-stopping wrappers count as
@@ -1056,8 +1057,7 @@ agent is presumed hostile.
   changing another session's work, and changes to shared state. Tailor the
   facts you state to the task.
 - **Exempt.** Your own, cheaply reversible actions need neither a case nor a
-  concurrence: stopping your own run with `scripts/stop-run` (when
-  available), stopping your
+  concurrence: stopping your own run with `scripts/stop-run`, stopping your
   own harness task through the harness, deleting your own basetemp, tidying
   your own unpublished commits in your own worktree.
 - **The concurring agent** is the agent with the most context. For a lane,
@@ -1154,7 +1154,7 @@ F<n> <fact> did not hold: <command run> -> <output>. Do not run <command>.
 
 **How to kill a process**
 
-Your own run stopped with `scripts/stop-run` (when available) needs none of
+Your own run stopped with `scripts/stop-run` needs none of
 this. For any other process:
 
 1. Take a read-only snapshot: pid, ppid, start time, cwd, command line,
@@ -1184,15 +1184,23 @@ this. For any other process:
   `.claude/hooks/bash_guard.py`, run before every Bash tool command, refuses
   `pkill`, `killall`, `kill -1`, `kill 0`, `kill -- -PGID`, `kill $(...)`,
   `xargs kill` and `killpg`, including behind wrappers such as `sudo`,
-  `timeout`, `bash -c` or `eval`, and points here. It also refuses
-  `git commit --amend` (a change to allow it on unpublished commits waits on
-  the maintainer) and, [M 2026-11-23] blocked at his request because a few
-  early losses happened that way, both `git checkout -- <path>` and
-  `git checkout <ref> -- <path>`, which overwrite uncommitted work. It checks
-  only what the shell would run: quoted text, heredoc bodies and comments
-  are ignored, so a commit message or a grep that mentions these commands
-  still runs. A kill of explicit numeric PIDs (`kill -TERM 12345`) still
-  runs. The guard is a backstop for slips, not a lock: it does not see
+  `timeout`, `bash -c` or `eval`, and points here. Python run with `-c` or
+  fed by a heredoc is parsed, so code that calls a group kill is refused
+  and code that only mentions one runs. It refuses `git commit --amend` only
+  when HEAD is published (on a remote-tracking ref, or pushed earlier in the
+  same command line); amending unpublished work runs. [M 2026-11-23] Blocked
+  at his request because a few early losses happened that way, git commands
+  that discard working-tree changes are refused in the main checkout, which
+  sessions share: `checkout -- <path>` and `checkout <ref> -- <path>`,
+  `checkout .` and `checkout -f`, `restore` (except `--staged` alone),
+  `reset --hard`, `stash` (except `list` and `show`) and `clean` (except
+  `-n`). In a worktree they run. A target the guard cannot read (a variable
+  or a `$(...)` substitution) counts as the main checkout: name it literally
+  (`git -C <absolute worktree path> ...`) or run the command from inside the
+  worktree. It checks only what the shell would run: quoted text, comments
+  and heredoc bodies that no shell or Python reads are ignored, so a commit
+  message or a grep that mentions these commands still runs. A kill of
+  explicit numeric PIDs (`kill -TERM 12345`) still runs. The guard is a backstop for slips, not a lock: it does not see
   Codex, scripts that stop their own children, or commands typed by hand, so
   this procedure still applies to all of them. If the script is missing,
   commands run unguarded with a warning ([M 2026-11-23] a warning is

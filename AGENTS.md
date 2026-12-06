@@ -98,26 +98,29 @@ working around it.
   semantic verification that the integration branch does the same or
   better) and classifies those UNMERGED trees as SUPERSEDED, so they are
   removed (and, with `--delete-branches`, their branches deleted); every
-  other protection still applies first. `--link-venv` repairs the missing `.venv` symlink that makes subprocess
-  tests fail as ordinary assertion errors.
+  other protection still applies first. `--link-venv` is a repair-only mode:
+  it creates the missing `.venv` symlink that makes subprocess tests fail as
+  ordinary assertion errors and removes nothing (it refuses
+  `--delete-branches`, `--discard-ignored` and `--superseded`). Exit 0 on
+  success, 1 if an action failed, 2 on a usage error.
 - `scripts/branch-safety-check.sh [--intent commit|rebase|merge|push] [--base REF] [--fetch]`
   is a read-only pre-flight that prints one `[PASS|WARN|FAIL]` line per check
   with the instrument that produced it: unfinished merge/rebase, protected
   branch, staged artefact paths and user-home paths, the secret scanner,
   whether HEAD is already published, ahead/behind against a **named two-dot**
   base range, rerere, the HMAC key in the environment, and that
-  `elspeth.__file__` resolves inside this tree. Exit 1 on any FAIL. `--fetch`
-  is its only write.
-- `scripts/full-suite-gate.sh [--execute [--detach]] [--stages ruff,mypy,contracts,lints,pytest,timing,testcontainer] [--workers N] [--root DIR] [--log-dir DIR]`
+  `elspeth.__file__` resolves inside this tree. Exit 1 on any FAIL, 2 on a
+  usage error or outside a git tree. `--fetch` is its only write.
+- `scripts/full-suite-gate.sh [--execute [--detach]] [--stages ruff,mypy,contracts,lints,pytest,timing,testcontainer] [--workers N] [--lock PATH] [--cores LIST] [--root DIR] [--log-dir DIR]`
   runs the release gate as CI runs it: one log per stage, every exit code
   written to `summary.txt`, the tree state hashed before and after
   (`frozen=NO` means the run is not evidence), provenance proved with both
   `-o pythonpath` and an exported `PYTHONPATH`, workers capped when sibling
   suites are on the box. The default stages are only `ruff,pytest`; name the
-  others with `--stages`. The log directory defaults to a path under `/tmp`;
-  pass `--log-dir` on disk. When available, opt-in `--lock` and `--cores`
-  take a runner's lock and core range, and logs and basetemp default to
-  `~/.pt/gates/<timestamp>`. From an agent shell run it with `--execute` as
+  others with `--stages`. Each run gets its own directory under `--log-dir`
+  (default `$ELSPETH_GATE_LOG_DIR` or `~/.pt/gates`, never `/tmp`), which also
+  holds its `TMPDIR` and basetemp. Opt-in `--lock` and `--cores` take a
+  runner's lock and core range. From an agent shell run it with `--execute` as
   a background task; add `--detach` only when the run must outlive the
   session, then wait on the printed `.done` path. The suite is never piped through `tail`.
 - `scripts/examples-gate.sh [--execute] [--root DIR] [--only IDS] [--tmp-root DIR] [--log-dir DIR]`
@@ -233,8 +236,10 @@ working around it.
   to a false positive. Bypassing hooks with `--no-verify` needs the
   maintainer's explicit permission for that commit; without it, fix the
   cause or report the commit as blocked.
-- Do not use `git stash` — use a worktree or a commit instead. This is a
-  convention, not an enforced gate: nothing blocks it. (A `.git/hooks/pre-stash`
+- Do not use `git stash` — use a worktree or a commit instead. The agents'
+  Bash guard refuses it (except `list` and `show`) in the main checkout;
+  elsewhere, and for commands typed by hand, it is a convention that no git
+  hook enforces. (A `.git/hooks/pre-stash`
   once claimed to, but git has no such hook, so it never ran; it was removed
   2026-09-02 along with the claim that it worked. Blocking a stash would need a
   `reference-transaction` hook rejecting `refs/stash`, which is deliberately not
@@ -318,7 +323,7 @@ These bind every session, including multi-session agents that inherit work
 from another session.
 
 - Never add `timeout` wrappers to lane runners. To bound a wait, use
-  `scripts/wait-for --max-wait` (when available), which reports and leaves
+  `scripts/wait-for --max-wait`, which reports and leaves
   the run alone.
 - Change a runner script by writing the new version to a file in the same
   directory and `mv`-ing it over the old one; never edit a running script in
@@ -329,7 +334,7 @@ from another session.
   exact command; why it is required, correct and proportionate, with the
   evidence for each fact) and a second agent's independent re-check and
   concurrence before it runs. Your own cheaply reversible actions, such as
-  stopping your own run with `scripts/stop-run` (when available), need
+  stopping your own run with `scripts/stop-run`, need
   neither. It never unlocks an action the harness classifier refuses, and it
   does not replace the operator go-ahead that destructive shared-state
   actions need (see Project delivery posture). The full exchange and a
