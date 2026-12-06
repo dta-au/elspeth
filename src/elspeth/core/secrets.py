@@ -287,12 +287,13 @@ def collect_disallowed_secret_ref_markers(
     ``additional_allowed_fields`` by the caller for plugin-specific credentials
     such as the database sink's whole-DSN ``url`` field.
 
-    A marker is never allowed inside an option whose value is written to
-    output, whatever its own key is. ``emitted_option_values`` holds the
+    A marker is never allowed inside an option the plugin declares as written
+    to output, whatever its own key is. ``emitted_option_values`` holds the
     :class:`~elspeth.contracts.emitted_option.EmittedOptionValue` entries for
     these ``options``: the options the plugin declares as written to output. It is required, so a caller states which emitted
     options apply rather than inheriting an empty default. Pass an empty tuple
-    only for a plugin with no config model.
+    only for a plugin that declares no emitted options: a transform without a
+    config model can still declare output-naming entries.
     """
     allowed_exact = frozenset(field.lower() for field in additional_allowed_fields)
     # DERIVED from the single marker-walk authority; the placement decision
