@@ -427,6 +427,39 @@ def _negated(node: ast.expr) -> bool:
     return any(_negated(child) for child in ast.iter_child_nodes(node) if isinstance(child, ast.expr))
 
 
+def _parses(code: str) -> bool:
+    """True when ``code`` is valid Python."""
+    try:
+        ast.parse(code)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    return True
+
+
+def _refers_to_dynamic_code(node: ast.AST, literal_calls: set[int], called: set[int]) -> bool:
+    """True when ``node`` may run a string as code by a route the parse cannot follow.
+
+    The builtins by name (unless called directly on a literal string), an
+    ``.exec``/``.__import__`` attribute, an ``.eval``/``.compile`` attribute
+    that is called with arguments or not called at all (model.eval() and
+    re.compile(...) are neither), a string naming one of them (a subscript key
+    or a getattr name), or getattr with a computed name.
+    """
+    if isinstance(node, ast.Name):
+        return node.id in _DYNAMIC_CODE and id(node) not in literal_calls
+    if isinstance(node, ast.Attribute):
+        if node.attr in ("exec", "__import__"):
+            return True
+        if node.attr in ("eval", "compile"):
+            return (isinstance(node.value, ast.Name) and node.value.id == "builtins") or id(node) not in called
+        return False
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, str) and node.value in _DYNAMIC_CODE
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr":
+        return len(node.args) > 1 and not isinstance(node.args[1], ast.Constant)
+    return False
+
+
 def _python_kills(code: str) -> bool:
     """True when Python source would make a broad kill.
 
@@ -434,16 +467,33 @@ def _python_kills(code: str) -> bool:
     name), ``getattr(..., "killpg")``, os.kill on a negated or non-positive pid,
     and a command-running call (os.system, subprocess, os.exec*/spawn*) whose
     literal words form a broad shell kill. A string or comment that only
-    mentions these is not refused, unless the code also runs strings as code
-    (exec, eval, compile, __import__), where the text is checked instead. Source
-    that does not parse is checked as text (fail closed).
+    mentions these is not refused, unless the code also refers to running
+    strings as code (exec, eval, compile, __import__ by any route: a call, an
+    alias, a subscript key, getattr with a computed name), where the text is
+    checked instead. Only a direct call of the builtin on a literal string is
+    parsed and judged itself. Source that does not parse is checked as text
+    (fail closed).
     """
     try:
         tree = ast.parse(code)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return PYTHON_KILL.search(code) is not None
     dynamic = False
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    # A direct call of the builtin on a literal string: parsed and judged below.
+    literal_calls = {
+        id(call.func)
+        for call in calls
+        if isinstance(call.func, ast.Name)
+        and call.func.id in _DYNAMIC_CODE
+        and call.args
+        and isinstance(call.args[0], ast.Constant)
+        and isinstance(call.args[0].value, str)
+    }
+    called = {id(call.func) for call in calls}
     for node in ast.walk(tree):
+        if _refers_to_dynamic_code(node, literal_calls, called):
+            dynamic = True
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             if any(alias.name.rsplit(".", 1)[-1] == "killpg" for alias in node.names):
                 return True
@@ -462,29 +512,25 @@ def _python_kills(code: str) -> bool:
                 return True
         if name == "getattr" and any(isinstance(a, ast.Constant) and a.value == "killpg" for a in node.args):
             return True
-        # Dynamic code: the builtins by name or through any module object
-        # (builtins.exec, sys.modules["builtins"].exec, getattr(b, "exec")).
-        # model.eval() and re.compile(...) are not dynamic code. A literal source
-        # string is parsed and judged itself; any other source makes the whole
-        # code be checked as text.
-        if (
+        # A call that may run its argument as code (the builtins by name or
+        # attribute, a subscript such as vars(b)["exec"], or getattr(...)(...)):
+        # a literal source is parsed and judged too.
+        exec_like = (
             (isinstance(func, ast.Name) and func.id in _DYNAMIC_CODE)
+            or (isinstance(func, ast.Attribute) and func.attr in ("exec", "eval", "__import__"))
             or (
                 isinstance(func, ast.Attribute)
                 and isinstance(func.value, ast.Name)
                 and func.value.id == "builtins"
                 and func.attr in _DYNAMIC_CODE
             )
-            or (isinstance(func, ast.Attribute) and func.attr in ("exec", "eval") and bool(node.args))
-        ):
+            or isinstance(func, (ast.Subscript, ast.Call))
+        )
+        if exec_like:
+            # Judged only when it parses: source that does not parse cannot run.
             source = node.args[0] if node.args else None
-            if isinstance(source, ast.Constant) and isinstance(source.value, str):
-                if _python_kills(source.value):
-                    return True
-            else:
-                dynamic = True
-        elif name == "getattr" and any(isinstance(a, ast.Constant) and a.value in _DYNAMIC_CODE for a in node.args):
-            dynamic = True
+            if isinstance(source, ast.Constant) and isinstance(source.value, str) and _parses(source.value) and _python_kills(source.value):
+                return True
         elif name in _COMMAND_RUNNERS or name.startswith(("spawn", "exec")):
             # Kills only: a git refusal earlier in the same command line must not
             # stand in for (and hide) a kill later in it.
