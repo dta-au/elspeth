@@ -732,9 +732,9 @@ class TestStep3MutationTierMigration:
         assert self._get("set_metadata") == {
             "name": "set_metadata",
             "description": (
-                "Update pipeline metadata (name and description only). Pass null or an empty string for description "
-                "to clear it; name cannot be cleared, only replaced. Result `changed_fields` lists the fields whose "
-                "value changed. When it is empty nothing changed, and `message` says so."
+                "Update pipeline metadata (name and description only). Omit description to leave it unchanged. "
+                "Pass an empty string to clear it. Name can only be replaced with a nonblank string. "
+                "Result changed_fields lists the fields whose values changed."
             ),
             "parameters": {
                 "type": "object",
@@ -745,7 +745,7 @@ class TestStep3MutationTierMigration:
                         "additionalProperties": False,
                         "properties": {
                             "name": {"type": "string", "description": "Pipeline name. Cannot be cleared; a pipeline always has a name."},
-                            "description": {"type": ["string", "null"]},
+                            "description": {"type": "string"},
                         },
                     },
                 },

@@ -1,4 +1,4 @@
-"""set_metadata: explicit null clears description, the receipt names what changed, a no-op says so.
+"""set_metadata distinguishes omitted description, empty text, and invalid semantic null.
 
 Battery defect (0.8.16): asked to remove the pipeline description, the composer
 sent a patch carrying only the unchanged ``name``, got a plain success receipt
@@ -19,6 +19,7 @@ from typing import Any
 
 import pytest
 from jsonschema import Draft202012Validator
+from pydantic import ValidationError
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.freeze import deep_thaw
@@ -27,6 +28,7 @@ from elspeth.web.composer.redaction import REDACTED_UNKNOWN_RESPONSE_FIELD, reda
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tools import ToolResult, get_tool_definitions
+from elspeth.web.composer.tools.transforms import _SetMetadataArgumentsModel
 from elspeth.web.composer.tools.wire_projection import decode_wire_arguments, wire_tool_definitions
 from tests.unit.web.composer.test_tools import _empty_state, _mock_catalog, execute_tool
 
@@ -51,10 +53,10 @@ def _set_metadata_schema() -> dict[str, Any]:
     return definition
 
 
-def test_null_description_clears_it_and_the_receipt_names_it() -> None:
+def test_empty_description_clears_it_and_the_receipt_names_it() -> None:
     state = _state()
 
-    result = _set_metadata({"description": None}, state)
+    result = _set_metadata({"description": ""}, state)
 
     assert result.success is True
     assert result.updated_state.metadata.description == ""
@@ -81,6 +83,7 @@ def test_omitted_field_is_unchanged() -> None:
 def test_both_fields_changed_are_both_named_in_declared_order() -> None:
     result = _set_metadata({"description": "New", "name": "Renamed"}, _state())
 
+    assert result.updated_state.metadata.description == "New"
     assert result.data is not None
     assert list(result.data["changed_fields"]) == ["name", "description"]
 
@@ -104,7 +107,7 @@ def test_patch_resending_the_unchanged_name_is_a_reported_no_op() -> None:
 def test_clearing_an_already_empty_description_is_a_no_op() -> None:
     state = _state(description="")
 
-    result = _set_metadata({"description": None}, state)
+    result = _set_metadata({"description": ""}, state)
 
     assert result.data is not None
     assert list(result.data["changed_fields"]) == []
@@ -126,7 +129,7 @@ def test_empty_patch_is_a_no_op() -> None:
 def test_only_the_field_that_changed_is_named() -> None:
     state = _state()
 
-    result = _set_metadata({"name": "Orders", "description": None}, state)
+    result = _set_metadata({"name": "Orders", "description": ""}, state)
 
     assert result.data is not None
     assert list(result.data["changed_fields"]) == ["description"]
@@ -168,22 +171,47 @@ def test_a_name_with_surrounding_spaces_is_still_a_name() -> None:
     assert result.updated_state.metadata.name == "  Orders v2  "
 
 
-def test_schema_admits_null_for_description_only() -> None:
+def test_flat_schema_rejects_null_for_both_metadata_fields() -> None:
     validator = Draft202012Validator(_set_metadata_schema()["parameters"])
 
-    assert validator.is_valid({"patch": {"description": None}})
+    assert not validator.is_valid({"patch": {"description": None}})
     assert not validator.is_valid({"patch": {"name": None}})
+    assert validator.is_valid({"patch": {}})
+    assert validator.is_valid({"patch": {"description": ""}})
 
 
-def test_tool_description_teaches_null_clear_and_the_receipt() -> None:
-    description = _set_metadata_schema()["description"]
+def test_direct_metadata_model_distinguishes_omission_from_null() -> None:
+    with pytest.raises(ValidationError) as exc_info:
+        _SetMetadataArgumentsModel.model_validate({"patch": {"description": None}})
+    assert exc_info.value.errors()[0]["loc"] == ("patch", "description")
+    for value in ("", "New"):
+        admitted = _SetMetadataArgumentsModel.model_validate({"patch": {"description": value}})
+        assert admitted.patch.model_dump(exclude_unset=True) == {"description": value}
+    assert _SetMetadataArgumentsModel.model_validate({"patch": {}}).patch.model_dump(exclude_unset=True) == {}
 
-    assert "null" in description
-    assert "`changed_fields`" in description
-    assert "`message`" in description
+
+def test_flat_explicit_null_raises_a_description_argument_error() -> None:
+    with pytest.raises(ToolArgumentError) as exc_info:
+        _set_metadata({"description": None}, _state())
+    assert [violation.loc for violation in exc_info.value.schema_violations] == [("patch", "description")]
 
 
-@pytest.mark.parametrize("patch", [{"description": None}, {"name": "Orders"}])
+@pytest.mark.parametrize("proposal_id", [None, "stored-metadata-proposal"], ids=["returning-schema", "stored-replay"])
+def test_explicit_null_description_refuses_without_mutation(proposal_id: str | None) -> None:
+    state = _state()
+    result = execute_tool(
+        "set_metadata",
+        {"patch": {"name": "Renamed", "description": None}},
+        state,
+        _mock_catalog(),
+        validate_arguments=True,
+        executing_proposal_id=proposal_id,
+    )
+    assert result.success is False
+    assert result.updated_state is state
+
+
+@pytest.mark.parametrize("patch", [{"description": ""}, {"name": "Orders"}])
 def test_persisted_receipt_admits_the_data_key(patch: dict[str, Any]) -> None:
     result = _set_metadata(patch, _state())
 
@@ -195,7 +223,7 @@ def test_persisted_receipt_admits_the_data_key(patch: dict[str, Any]) -> None:
 
 # OpenAI-strict routes make every optional key required and decode a null there
 # as an omission, so on that dialect null leaves description unchanged and the
-# empty string is what clears it. The none dialect admits both.
+# empty string is what clears it. The flat dialect refuses explicit null.
 
 
 def _strict_set_metadata(wire_patch: dict[str, Any], state: CompositionState) -> ToolResult:
@@ -221,6 +249,11 @@ def test_empty_string_clears_description_on_every_dialect() -> None:
 def test_strict_null_description_is_unchanged_not_cleared() -> None:
     state = _state()
 
+    decoded = decode_wire_arguments(
+        "set_metadata", ToolContractDialect.OPENAI_STRICT, {"patch": {"name": "Orders v2", "description": None}}
+    )
+    assert decoded.wire_conformant
+    assert deep_thaw(decoded.semantic) == {"patch": {"name": "Orders v2"}}
     result = _strict_set_metadata({"name": "Orders v2", "description": None}, state)
 
     assert result.updated_state.metadata.description == "Joins orders to customers"
@@ -228,11 +261,23 @@ def test_strict_null_description_is_unchanged_not_cleared() -> None:
     assert list(result.data["changed_fields"]) == ["name"]
 
 
-def test_strict_description_teaches_the_empty_string_not_null() -> None:
+def test_set_metadata_dialect_descriptions_are_pinned() -> None:
     strict = next(
         tool["function"] for tool in wire_tool_definitions(ToolContractDialect.OPENAI_STRICT) if tool["function"]["name"] == "set_metadata"
     )
     none = next(tool["function"] for tool in wire_tool_definitions(ToolContractDialect.NONE) if tool["function"]["name"] == "set_metadata")
 
-    assert "Pass an empty string for description to clear it (null leaves it unchanged);" in strict["description"]
-    assert "Pass null or an empty string for description to clear it;" in none["description"]
+    assert (none["description"], strict["description"]) == (
+        "Update pipeline metadata (name and description only). Omit description to leave it unchanged. Pass an empty string to clear it. "
+        "Name can only be replaced with a nonblank string. Result changed_fields lists the fields whose values changed.",
+        "Update pipeline metadata (name and description only). Send null for an unchanged patch field. Send an empty string for "
+        "description to clear it. Name can only be replaced with a nonblank string. Result changed_fields lists the fields whose values changed.",
+    )
+
+
+def test_set_metadata_strict_patch_description_is_pinned() -> None:
+    strict = next(
+        tool["function"] for tool in wire_tool_definitions(ToolContractDialect.OPENAI_STRICT) if tool["function"]["name"] == "set_metadata"
+    )
+    field = strict["parameters"]["properties"]["patch"]["properties"]["description"]
+    assert field.get("description") == "Send null to leave the description unchanged. Send an empty string to clear it."
