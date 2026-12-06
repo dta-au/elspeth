@@ -21274,64 +21274,1478 @@ def test_connections_that_outlive_their_with_block_are_escapes(tmp_path: Path) -
     )
 
 
-def test_all_production_sessions_writers_are_reviewed_typed_authorities() -> None:
-    root = _repo_root()
-    production_root = root / "src" / "elspeth"
-    scanned = scan_production_writers(iter_gate_files(production_root), anchor=root)
-    reviewed_read_policy_violations = reviewed_read_connection_policy_violations(_REVIEWED_READ_CONNECTIONS)
-    sessions_domain, stale_non_session_connections = subtract_reviewed_identities(
-        scanned,
-        _REVIEWED_NON_SESSION_CONNECTIONS,
-    )
+DriftCategory = Literal[
+    "unexpected_writer",
+    "stale_reviewed_writer",
+    "uncontained_connection",
+    "unresolved_write",
+    "writer_without_authority",
+    "writer_under_wrong_authority",
+    "stale_read_connection",
+    "stale_non_session_connection",
+    "invalid_read_connection",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class KnownDrift:
+    """A count of known, not yet reviewed whole-tree drift, pinned by the ratchet.
+
+    Keyed without line or statement fingerprint: an edit to a pinned statement
+    keeps the count, a new site in the same symbol raises it, and a removed
+    site lowers it. Either change of count fails the ratchet.
+    """
+
+    category: DriftCategory
+    path: str
+    symbol: str
+    table: str
+    operation: str
+    count: int
+
+
+def whole_tree_drift(root: Path) -> dict[DriftCategory, list[WriterIdentity]]:
+    """Return every production writer that is not exactly reviewed, by category."""
+
+    scanned = scan_production_writers(iter_gate_files(root / "src" / "elspeth"), anchor=root)
+    sessions_domain, stale_non_session_connections = subtract_reviewed_identities(scanned, _REVIEWED_NON_SESSION_CONNECTIONS)
     live, stale_read_connections = subtract_reviewed_read_identities(sessions_domain, _REVIEWED_READ_CONNECTIONS)
     unexpected, stale = inventory_drift(live, _REVIEWED_WRITERS)
-    connection_violations = connection_authority_violations(live)
-    unresolved_writers = [site for site in live if site.table == "<unresolved-session-write>"]
     unclassified_writers, authority_mismatches = authority_policy_violations(live, _TABLE_POLICIES)
+    return {
+        "unexpected_writer": unexpected,
+        "stale_reviewed_writer": stale,
+        "uncontained_connection": connection_authority_violations(live),
+        "unresolved_write": [site for site in live if site.table == "<unresolved-session-write>"],
+        "writer_without_authority": unclassified_writers,
+        "writer_under_wrong_authority": [site for site, _policy in authority_mismatches],
+        "stale_read_connection": stale_read_connections,
+        "stale_non_session_connection": stale_non_session_connections,
+        "invalid_read_connection": reviewed_read_connection_policy_violations(_REVIEWED_READ_CONNECTIONS),
+    }
 
-    def describe(site: WriterIdentity) -> str:
-        return (
-            f"{site.path}:{site.line} {site.symbol} "
-            f"{site.operation} {site.table} fp={site.fingerprint}#{site.ordinal} "
-            f"authority={site.authority or 'UNCLASSIFIED'} "
-            f"connection_escape={site.connection_escape}"
-        )
 
-    if not (
-        unexpected
-        or stale
-        or connection_violations
-        or unresolved_writers
-        or unclassified_writers
-        or authority_mismatches
-        or stale_read_connections
-        or stale_non_session_connections
-        or reviewed_read_policy_violations
-    ):
-        return
-    pytest.xfail(
-        "Sessions mutation authority inventory drift.\n"
-        "Every production writer must appear exactly once in _REVIEWED_WRITERS "
-        "after routing through the named typed authority in _TABLE_POLICIES.\n"
-        f"Unexpected/unreviewed ({len(unexpected)}):\n"
-        + "\n".join(f"  {describe(site)}" for site in unexpected[:80])
-        + f"\nStale reviewed ({len(stale)}):\n"
-        + "\n".join(f"  {describe(site)}" for site in stale[:40])
-        + f"\nConnections outside exact contained authority ({len(connection_violations)}):\n"
-        + "\n".join(f"  {describe(site)}" for site in connection_violations[:40])
-        + f"\nUnresolved write executions ({len(unresolved_writers)}):\n"
-        + "\n".join(f"  {describe(site)}" for site in unresolved_writers[:40])
-        + f"\nWriters without a named authority ({len(unclassified_writers)}):\n"
-        + "\n".join(f"  {describe(site)}" for site in unclassified_writers[:80])
-        + f"\nWriters under the wrong table authority ({len(authority_mismatches)}):\n"
-        + "\n".join(f"  {describe(site)} expected={policy.authority}" for site, policy in authority_mismatches[:80])
-        + f"\nStale reviewed read connections ({len(stale_read_connections)}):\n"
-        + "\n".join(f"  {describe(site)}" for site in stale_read_connections[:40])
-        + f"\nStale non-Sessions connection classifications ({len(stale_non_session_connections)}):\n"
-        + "\n".join(f"  {describe(site)}" for site in stale_non_session_connections[:40])
-        + f"\nInvalid reviewed read connections ({len(reviewed_read_policy_violations)}):\n"
-        + "\n".join(f"  {describe(site)}" for site in reviewed_read_policy_violations[:40])
+def drift_counts(drift: dict[DriftCategory, list[WriterIdentity]]) -> Counter[tuple[DriftCategory, str, str, str, str]]:
+    return Counter((category, site.path, site.symbol, site.table, site.operation) for category, sites in drift.items() for site in sites)
+
+
+def known_drift_delta(
+    current: Counter[tuple[DriftCategory, str, str, str, str]],
+    known: Sequence[KnownDrift],
+) -> tuple[list[KnownDrift], list[KnownDrift]]:
+    """Return (counts above the pin, counts below the pin), each as the corrected entry."""
+
+    pinned: Counter[tuple[DriftCategory, str, str, str, str]] = Counter()
+    for entry in known:
+        key = (entry.category, entry.path, entry.symbol, entry.table, entry.operation)
+        assert key not in pinned and entry.count > 0, f"duplicate or empty known-drift entry: {entry}"
+        pinned[key] = entry.count
+    keys = sorted(set(current) | set(pinned))
+    above = [KnownDrift(*key, current[key]) for key in keys if current[key] > pinned[key]]
+    below = [KnownDrift(*key, current[key]) for key in keys if current[key] < pinned[key]]
+    return above, below
+
+
+# Known whole-tree drift at the time the ratchet replaced the old
+# xfail-on-any-drift ending (0.8.21). It may only shrink: review a writer into
+# _REVIEWED_WRITERS / _TABLE_POLICIES (or remove it), then lower or delete its
+# entry here. Never add an entry to make new drift pass.
+_KNOWN_SESSIONS_WRITER_DRIFT: tuple[KnownDrift, ...] = (
+    KnownDrift(
+        "stale_reviewed_writer",
+        "src/elspeth/web/coordination/repository.py",
+        "_RepositoryRunMutations.mark_recovery_outputs_finalized",
+        "runs",
+        "update",
+        1,
+    ),
+    KnownDrift(
+        "stale_reviewed_writer",
+        "src/elspeth/web/sessions/prompt_file_approval.py",
+        "record_prompt_file_card_approvals",
+        "prompt_file_approvals",
+        "insert",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/core/landscape/database.py",
+        "LandscapeDB._set_sqlite_schema_epoch",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/core/landscape/run_start_admission.py",
+        "RunStartAdmissionRepository.observe",
+        "<non-session-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/core/schema_shape.py",
+        "_collect_sqlite_table_option_issues",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/core/schema_shape.py",
+        "_proven_pg_catalog_text_builtin_calls",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/engine/orchestrator/abandon.py",
+        "_read_run_work",
+        "<non-session-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/engine/orchestrator/abandon.py",
+        "abandon_leaderless_run",
+        "<non-session-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/engine/orchestrator/resume.py",
+        "pending_source_snapshot_rows",
+        "<non-session-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/plugins/infrastructure/clients/deadline.py",
+        "DeadlineNetworkBackend.connect_tcp",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/blobs/prompt_text_routes.py",
+        "create_prompt_text_router.save_prompt_text.attested_before_save",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/composer/tools/reports.py",
+        "_session_report_count",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/coordination/composer_operation_authority.py",
+        "ComposerAsyncOperationAuthority.list_failure_outcomes",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/coordination/repository.py",
+        "_SessionOperationAuthorityRepository.__build_locked_fork_pair_controls.locked_pair_transaction",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/doctor.py",
+        "_initialize_via_engine",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection", "src/elspeth/web/doctor.py", "_inspect_via_engine", "<sessions-write-connection>", "write_connection", 1
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/execution/recovery.py",
+        "_interruption_entry_point",
+        "<non-session-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/execution/recovery.py",
+        "observe_run",
+        "<non-session-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/external_state_startup.py",
+        "_probe_with_connection_budget",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/operator_telemetry_custody.py",
+        "OwnedMeterProvider.shutdown",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/operator_telemetry_custody.py",
+        "OwnedPeriodicExportingMetricReader.shutdown",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/operator_telemetry_custody.py",
+        "OwnedPrometheusMetricReader.shutdown",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/operator_telemetry_custody.py",
+        "RawMetricExporterCustodian.shutdown",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/readiness.py",
+        "_probe_database_engine",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection", "src/elspeth/web/schema_probe.py", "_run_locked", "<sessions-write-connection>", "write_connection", 1
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/sessions/locking.py",
+        "_blob_custody_session_lock",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/sessions/locking.py",
+        "locked_session_transaction",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl._preflight_state_pair._read",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl._prepare_inline_blob_snapshot._metadata_hint",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl._session_pair_locked_begin",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl._session_process_locked_begin",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl.get_authoritative_composition_proposal._sync",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl.list_composition_proposals._sync",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl.replay_pipeline_composition_proposal._sync",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "uncontained_connection",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl.resolve_interpretation_event._read_pending_event",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/_database_ops.py",
+        "DatabaseOps.execute_insert_on",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/_database_ops.py",
+        "ReadSnapshot.select_all",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/_database_ops.py",
+        "ReadSnapshot.stream_partitions",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/data_flow/graph.py",
+        "GraphAuditRepository.update_node_output_contract",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/data_flow/outcomes.py",
+        "TokenOutcomeRepository._execute_fetchone",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/data_flow/outcomes.py",
+        "TokenOutcomeRepository._execute_lock_query",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/data_flow/outcomes.py",
+        "TokenOutcomeRepository.record_token_outcome_on",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/data_flow/outcomes.py",
+        "TokenOutcomeRepository.record_token_outcomes_on",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/data_flow/tokens.py",
+        "RowTokenRepository._insert_child_tokens_on",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/data_flow/tokens.py",
+        "RowTokenRepository._insert_lineage_frames_many",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/data_flow/tokens.py",
+        "RowTokenRepository.expand_token",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        3,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/data_flow/tokens.py",
+        "RowTokenRepository.fork_token",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/data_flow/tokens.py",
+        "RowTokenRepository.record_empty_expansion",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/database.py",
+        "LandscapeDB._set_sqlite_schema_epoch",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/execution/calls.py",
+        "CallAuditRepository._insert_allocated_call",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/execution/calls.py",
+        "CallAuditRepository._update_call_refs_on",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/execution/node_states.py",
+        "NodeStateRepository._insert_routing_events_on",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/execution/node_states.py",
+        "NodeStateRepository.complete_node_state_on",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/item_fencing.py",
+        "fenced_item_transaction",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/run_coordination_repository.py",
+        "RunCoordinationRepository.depart_worker",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/run_coordination_repository.py",
+        "RunCoordinationRepository.worker_heartbeat",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/run_coordination_repository.py",
+        "record_coordination_event",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/run_lifecycle_repository.py",
+        "RunLifecycleRepository.record_readiness_check",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/run_start_admission.py",
+        "RunStartAdmissionRepository.observe",
+        "<non-session-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/scheduler/dispositions.py",
+        "SchedulerDispositionRepository._transition_on",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        4,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/scheduler/events.py",
+        "SchedulerEventStore.record",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/scheduler/events.py",
+        "SchedulerEventStore.record_many",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/scheduler/group_losses.py",
+        "record_group_losses",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/scheduler/leases.py",
+        "SchedulerLeaseRepository.claim_ready_row",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/scheduler/leases.py",
+        "SchedulerLeaseRepository.heartbeat_lease",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/landscape/scheduler/work_items.py",
+        "insert_work_items_idempotent",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/rate_limit/limiter.py",
+        "RateLimiter.__init__",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/rate_limit/limiter.py",
+        "RateLimiter.acquire",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/schema_identity.py",
+        "insert_schema_identity",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/schema_shape.py",
+        "_collect_sqlite_table_option_issues",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/schema_shape.py",
+        "_proven_pg_catalog_text_builtin_calls",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/core/schema_shape.py",
+        "_text_builtin_identity_rows_on_connection",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/engine/orchestrator/abandon.py",
+        "_read_run_work",
+        "<non-session-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/engine/orchestrator/abandon.py",
+        "abandon_leaderless_run",
+        "<non-session-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/engine/orchestrator/resume.py",
+        "pending_source_snapshot_rows",
+        "<non-session-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift("unexpected_writer", "src/elspeth/mcp/analyzers/queries.py", "query", "<unresolved-session-write>", "unknown_execute", 1),
+    KnownDrift(
+        "unexpected_writer", "src/elspeth/mcp/server.py", "create_server.call_tool", "<unresolved-session-write>", "unknown_execute", 1
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/plugins/infrastructure/clients/deadline.py",
+        "DeadlineNetworkBackend.connect_tcp",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/plugins/sinks/database_sink.py",
+        "DatabaseSink._insert_effect_rows",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/plugins/sinks/database_sink.py",
+        "DatabaseSink.commit_effect",
+        "<unresolved-session-write>",
+        "unknown_exec_driver_sql",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/plugins/sinks/database_sink.py",
+        "DatabaseSink.commit_effect",
+        "<unresolved-session-write>",
+        "unknown_opaque",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider._clear_token_audit_intent",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider._connect",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider._delete_user_rows",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        4,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider._insert_verification_delivery",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider._reap_stale_pending_registrations",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        3,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider._restore_retryable_verification",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        3,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.create_email_verification_token",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.create_user",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.publish_pending_email_verifications",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.register_email_verified_user",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        3,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.register_open_user_with_audit",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.set_password",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.verify_email_and_issue_token",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        3,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/blobs/prompt_text_routes.py",
+        "create_prompt_text_router.save_prompt_text.attested_before_save",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/composer/tools/reports.py",
+        "_session_report_count",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/coordination/composer_operation_authority.py",
+        "ComposerAsyncOperationAuthority.list_failure_outcomes",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/coordination/repository.py",
+        "_RepositoryRunMutations.mark_recovery_outputs_finalized",
+        "runs",
+        "update",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/coordination/repository.py",
+        "_SessionOperationAuthorityRepository.__build_locked_fork_pair_controls.locked_pair_transaction",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer", "src/elspeth/web/doctor.py", "_initialize_via_engine", "<sessions-write-connection>", "write_connection", 1
+    ),
+    KnownDrift(
+        "unexpected_writer", "src/elspeth/web/doctor.py", "_inspect_via_engine", "<sessions-write-connection>", "write_connection", 1
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/execution/recovery.py",
+        "_interruption_entry_point",
+        "<non-session-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer", "src/elspeth/web/execution/recovery.py", "observe_run", "<non-session-write-connection>", "write_connection", 1
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/external_state_startup.py",
+        "_probe_with_connection_budget",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/operator_telemetry_custody.py",
+        "OwnedMeterProvider.shutdown",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/operator_telemetry_custody.py",
+        "OwnedPeriodicExportingMetricReader.shutdown",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/operator_telemetry_custody.py",
+        "OwnedPrometheusMetricReader.shutdown",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/operator_telemetry_custody.py",
+        "RawMetricExporterCustodian.shutdown",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer", "src/elspeth/web/readiness.py", "_probe_database_engine", "<sessions-write-connection>", "write_connection", 1
+    ),
+    KnownDrift("unexpected_writer", "src/elspeth/web/schema_probe.py", "_run_locked", "<sessions-write-connection>", "write_connection", 1),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/sessions/locking.py",
+        "_blob_custody_session_lock",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/sessions/locking.py",
+        "locked_session_transaction",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/sessions/prompt_file_approval.py",
+        "record_prompt_file_card_approvals",
+        "prompt_file_approvals",
+        "insert",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl._preflight_state_pair._read",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl._prepare_inline_blob_snapshot._metadata_hint",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl._reject_pipeline_composition_proposal._sync",
+        "composition_proposals",
+        "update",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl._reject_pipeline_composition_proposal._sync",
+        "proposal_events",
+        "insert",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl._session_pair_locked_begin",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl._session_process_locked_begin",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl.get_authoritative_composition_proposal._sync",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl.list_composition_proposals._sync",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl.replay_pipeline_composition_proposal._sync",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unexpected_writer",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl.resolve_interpretation_event._read_pending_event",
+        "<sessions-write-connection>",
+        "write_connection",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/_database_ops.py",
+        "DatabaseOps.execute_insert_on",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/_database_ops.py",
+        "ReadSnapshot.select_all",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/_database_ops.py",
+        "ReadSnapshot.stream_partitions",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/data_flow/graph.py",
+        "GraphAuditRepository.update_node_output_contract",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/data_flow/outcomes.py",
+        "TokenOutcomeRepository._execute_fetchone",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/data_flow/outcomes.py",
+        "TokenOutcomeRepository._execute_lock_query",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/data_flow/outcomes.py",
+        "TokenOutcomeRepository.record_token_outcome_on",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/data_flow/outcomes.py",
+        "TokenOutcomeRepository.record_token_outcomes_on",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/data_flow/tokens.py",
+        "RowTokenRepository._insert_child_tokens_on",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/data_flow/tokens.py",
+        "RowTokenRepository._insert_lineage_frames_many",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/data_flow/tokens.py",
+        "RowTokenRepository.expand_token",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        3,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/data_flow/tokens.py",
+        "RowTokenRepository.fork_token",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/data_flow/tokens.py",
+        "RowTokenRepository.record_empty_expansion",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/execution/calls.py",
+        "CallAuditRepository._insert_allocated_call",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/execution/calls.py",
+        "CallAuditRepository._update_call_refs_on",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/execution/node_states.py",
+        "NodeStateRepository._insert_routing_events_on",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/execution/node_states.py",
+        "NodeStateRepository.complete_node_state_on",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/item_fencing.py",
+        "fenced_item_transaction",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/run_coordination_repository.py",
+        "RunCoordinationRepository.depart_worker",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/run_coordination_repository.py",
+        "RunCoordinationRepository.worker_heartbeat",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/run_coordination_repository.py",
+        "record_coordination_event",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/run_lifecycle_repository.py",
+        "RunLifecycleRepository.record_readiness_check",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/scheduler/dispositions.py",
+        "SchedulerDispositionRepository._transition_on",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        4,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/scheduler/events.py",
+        "SchedulerEventStore.record",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/scheduler/events.py",
+        "SchedulerEventStore.record_many",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/scheduler/group_losses.py",
+        "record_group_losses",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/scheduler/leases.py",
+        "SchedulerLeaseRepository.claim_ready_row",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/scheduler/leases.py",
+        "SchedulerLeaseRepository.heartbeat_lease",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/landscape/scheduler/work_items.py",
+        "insert_work_items_idempotent",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/rate_limit/limiter.py",
+        "RateLimiter.__init__",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/rate_limit/limiter.py",
+        "RateLimiter.acquire",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/schema_identity.py",
+        "insert_schema_identity",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/core/schema_shape.py",
+        "_text_builtin_identity_rows_on_connection",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift("unresolved_write", "src/elspeth/mcp/analyzers/queries.py", "query", "<unresolved-session-write>", "unknown_execute", 1),
+    KnownDrift(
+        "unresolved_write", "src/elspeth/mcp/server.py", "create_server.call_tool", "<unresolved-session-write>", "unknown_execute", 1
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/plugins/sinks/database_sink.py",
+        "DatabaseSink._insert_effect_rows",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/plugins/sinks/database_sink.py",
+        "DatabaseSink.commit_effect",
+        "<unresolved-session-write>",
+        "unknown_exec_driver_sql",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/plugins/sinks/database_sink.py",
+        "DatabaseSink.commit_effect",
+        "<unresolved-session-write>",
+        "unknown_opaque",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider._clear_token_audit_intent",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider._connect",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider._delete_user_rows",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        4,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider._insert_verification_delivery",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider._reap_stale_pending_registrations",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        3,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider._restore_retryable_verification",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        3,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.create_email_verification_token",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.create_user",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.publish_pending_email_verifications",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.register_email_verified_user",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        3,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.register_open_user_with_audit",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        2,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.set_password",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        1,
+    ),
+    KnownDrift(
+        "unresolved_write",
+        "src/elspeth/web/auth/local.py",
+        "LocalAuthProvider.verify_email_and_issue_token",
+        "<unresolved-session-write>",
+        "unknown_execute",
+        3,
+    ),
+    KnownDrift(
+        "writer_under_wrong_authority",
+        "src/elspeth/web/coordination/composer_operation_authority.py",
+        "ComposerAsyncOperationAuthority._settle_recovery",
+        "session_operation_fences",
+        "update",
+        1,
+    ),
+    KnownDrift(
+        "writer_without_authority",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl._reject_pipeline_composition_proposal._sync",
+        "composition_proposals",
+        "update",
+        1,
+    ),
+    KnownDrift(
+        "writer_without_authority",
+        "src/elspeth/web/sessions/service.py",
+        "SessionServiceImpl._reject_pipeline_composition_proposal._sync",
+        "proposal_events",
+        "insert",
+        1,
+    ),
+)
+
+
+def test_all_production_sessions_writers_are_reviewed_typed_authorities() -> None:
+    above, below = known_drift_delta(drift_counts(whole_tree_drift(_repo_root())), _KNOWN_SESSIONS_WRITER_DRIFT)
+
+    assert (above, below) == ([], []), (
+        "Sessions mutation authority inventory drift against the pinned known drift.\n"
+        "Every production writer must appear exactly once in _REVIEWED_WRITERS after routing "
+        "through the named typed authority in _TABLE_POLICIES; _KNOWN_SESSIONS_WRITER_DRIFT pins "
+        "the debt that predates this ratchet and may only shrink.\n"
+        f"NEW drift, review it into the manifests ({len(above)}; count shown is the live count):\n"
+        + "\n".join(f"  {entry}" for entry in above)
+        + f"\nFIXED drift, lower or delete the pinned entry ({len(below)}; count shown is the live count, 0 = delete):\n"
+        + "\n".join(f"  {entry}" for entry in below)
     )
+
+
+def test_known_drift_ratchet_flags_new_and_fixed_drift_by_count(tmp_path: Path) -> None:
+    source = tmp_path / "planted.py"
+    source.write_text(
+        "from sqlalchemy import insert\n"
+        "from elspeth.web.sessions.models import sessions_table\n"
+        "def writer(conn):\n"
+        "    conn.execute(insert(sessions_table))\n"
+    )
+    planted = scan_production_writers([source], anchor=tmp_path)
+    assert len(planted) == 1
+    site = planted[0]
+    key = ("unexpected_writer", site.path, site.symbol, site.table, site.operation)
+    pin = KnownDrift("unexpected_writer", site.path, site.symbol, site.table, site.operation, 1)
+
+    assert known_drift_delta(drift_counts({"unexpected_writer": planted}), (pin,)) == ([], [])
+    # A new site is red even beside known debt; a fixed one is red until the pin shrinks.
+    assert known_drift_delta(drift_counts({"unexpected_writer": planted}), ()) == ([KnownDrift(*key, 1)], [])
+    assert known_drift_delta(drift_counts({"unexpected_writer": planted * 2}), (pin,)) == ([KnownDrift(*key, 2)], [])
+    assert known_drift_delta(drift_counts({}), (pin,)) == ([], [KnownDrift(*key, 0)])
+    # An edit to a pinned statement keeps its count.
+    edited = replace(site, fingerprint="edited-statement", line=site.line + 3)
+    assert known_drift_delta(drift_counts({"unexpected_writer": [edited]}), (pin,)) == ([], [])
 
 
 # ── P4-D6 family S: sessions substrate (elspeth-9ebb0fcf10) ─────────────────
