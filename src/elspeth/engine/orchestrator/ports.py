@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from elspeth.contracts.barrier_scalars import BarrierScalars
     from elspeth.contracts.coordination import CoordinationToken
     from elspeth.contracts.enums import TriggerType
+    from elspeth.contracts.errors import QuarantineSubstitution
     from elspeth.contracts.events import TelemetryEvent
     from elspeth.contracts.plugin_context import PluginContext
     from elspeth.contracts.scheduler import GroupLossSpec
@@ -63,6 +64,7 @@ class TokenCreationPort(RunIdentityPort, Protocol):
         validation_error_id: str | None,
         quarantine_sink: str,
         quarantine_error: str,
+        substitutions: tuple[QuarantineSubstitution, ...],
         quarantine_edge_id: str,
     ) -> RowResult:
         raise NotImplementedError

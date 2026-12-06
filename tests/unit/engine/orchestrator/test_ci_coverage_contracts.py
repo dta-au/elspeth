@@ -628,7 +628,7 @@ def test_schema_reconstruction_handles_external_nested_field_names(field_name: s
     ],
 )
 def test_quarantine_replay_requires_one_bound_original_payload_and_destination(corruption: str, reason: str) -> None:
-    factory, source, row = _source_audit(payload={"_raw": "bad"})
+    factory, source, row = _source_audit(payload={"_raw": "bad"}, quarantine_run="source-run")
     failed = _failed_source_state()
     outcome = SimpleNamespace(path=TerminalPath.QUARANTINED_AT_SOURCE, token_id="source-token", sink_name="quarantine")
     factory.query.get_tokens.return_value = [SimpleNamespace(token_id="source-token")]
@@ -659,7 +659,7 @@ def test_quarantine_replay_requires_one_bound_original_payload_and_destination(c
 
 
 def test_quarantine_replay_preserves_real_raw_dict_instead_of_unwrapping_it() -> None:
-    factory, source, _ = _source_audit(payload={"_raw": "bad"})
+    factory, source, _ = _source_audit(payload={"_raw": "bad"}, quarantine_run="source-run")
     factory.query.get_tokens.return_value = [SimpleNamespace(token_id="source-token")]
     factory.query.get_node_states_for_token.return_value = [_failed_source_state()]
     factory.data_flow.get_token_outcomes_for_row.return_value = [

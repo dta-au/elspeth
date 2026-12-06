@@ -32,7 +32,7 @@ from elspeth.plugins.infrastructure.config_base import CSVDelimiter, TabularSour
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.text_decoding import decoding_codec
 from elspeth.plugins.sources._schema_admission import admit_source_row
-from elspeth.plugins.sources.field_normalization import ExternalHeaderError, FieldResolution, resolve_field_names
+from elspeth.plugins.sources.field_normalization import ExternalHeaderError, FieldResolution, UnencodableHeaderError, resolve_field_names
 
 _DECODE_CHUNK_BYTES = 64 * 1024
 _LINE_TERMINATOR = re.compile(r"\r\n|\r|\n")
@@ -163,7 +163,7 @@ class CSVSource(BaseSource):
     name = "csv"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:1de3d95d504b13a2"
+    source_file_hash: str | None = "sha256:3c99cd516232f5c0"
     # Structural observed-cell fact (elspeth-e6e552ce34): csv.reader yields
     # strings, and observed schemas preserve parsed cells untouched (module
     # docstring), so under mode: observed EVERY emitted cell is str by
@@ -474,6 +474,9 @@ class CSVSource(BaseSource):
                 field_mapping=self._field_mapping,
                 columns=self._columns,
             )
+        except UnencodableHeaderError:
+            # The single file header supplies the original spelling for every row.
+            raise
         except ExternalHeaderError as e:
             # ExternalHeaderError is only raised on the normalization path, which
             # resolve_field_names takes exclusively when raw_headers is not None.

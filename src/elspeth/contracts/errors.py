@@ -886,6 +886,21 @@ class TransformErrorReason(TypedDict):
     skipped_non_finite_indices: NotRequired[list[int]]  # Row indices with non-finite values
 
 
+@dataclass(frozen=True, slots=True)
+class QuarantineSubstitution:
+    path: str
+    type: str
+    repr: str
+
+
+class QuarantineSubstitutionRecord(TypedDict):
+    """One storage substitution at a JSON Pointer in the rejected source row."""
+
+    path: str
+    type: str
+    repr: str
+
+
 class SourceQuarantineReason(TypedDict):
     """Reason for source quarantine routing.
 
@@ -898,6 +913,14 @@ class SourceQuarantineReason(TypedDict):
     """
 
     quarantine_error: str
+    substitutions: NotRequired[list[QuarantineSubstitutionRecord]]
+
+
+def source_quarantine_reason(error: str, substitutions: tuple[QuarantineSubstitution, ...]) -> SourceQuarantineReason:
+    reason = SourceQuarantineReason(quarantine_error=error)
+    if substitutions:
+        reason["substitutions"] = [QuarantineSubstitutionRecord(path=item.path, type=item.type, repr=item.repr) for item in substitutions]
+    return reason
 
 
 class SinkDiversionReason(TypedDict):
