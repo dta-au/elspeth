@@ -6,11 +6,13 @@ contexts and optional GitHub App integration bindings, and then verifies that
 the image SHA has successful trusted evidence for every required context.
 Only missing known PR-only contexts may use the verified merged PR's exact
 head, provided its tree equals the image tree. Direct failures stay failures;
-CI/CodeQL and unknown future contexts still require exact-image evidence.
+every other required context, known or future, still requires exact-image
+evidence. Which contexts are required is read from the live ruleset, never
+assumed here.
 
 GitHub ruleset contexts are not always identical to the check-run names exposed
-by the Checks API. In the current repository, the ruleset context ``CodeQL`` is
-reported by the CodeQL workflow's ``Analyze Python`` job. Keep that mapping
+by the Checks API. If the ruleset requires ``CodeQL``, that context is reported
+by the CodeQL workflow's ``Analyze Python`` job. Keep that mapping
 explicit so a future ruleset or workflow rename fails closed instead of silently
 weakening release proof.
 

@@ -25,10 +25,11 @@ Any PR that modifies:
 - `tests/unit/web/composer/test_walk_model_schema.py`
 
 ...will make the `composer-redaction-gate` CI workflow at
-`.github/workflows/composer-redaction-gate.yml` enforce the redaction policy
+`.github/workflows/composer-redaction-gate.yml` run the redaction policy
 direction check. The workflow itself starts on every pull request to the
 protected branch set and exits successfully as not applicable when no
-redaction-sensitive files changed.
+redaction-sensitive files changed. It runs on pull requests and is not a
+required status check.
 
 ---
 
