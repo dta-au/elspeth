@@ -155,6 +155,11 @@ This adapter reconciles durable member sub-effects. Recovery is per member;
 one uncertain member must not cause already proven members to be submitted
 again.
 
+A member with no recorded write attempt performs its declared upsert when a
+single existing record differs from the plan, but a differing record after
+any recorded write attempt remains `UNKNOWN` until resolved. An exact existing
+record lets the member finalize without another write.
+
 ### Audit exports
 
 Audit exports derive a sealed snapshot into a private bounded spool, then

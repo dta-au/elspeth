@@ -1167,6 +1167,16 @@ Every inspect, commit, and reconcile call records intent before external I/O.
 After a response-lost commit or expired-lease takeover, recovery reuses the
 stored plan and reconciles before it may commit.
 
+Sinks with `MemberSinkEffectCapability` reconcile and commit each member
+separately. For sinks that also opt into `FreshMemberReconcileCapability`, the
+coordinator calls `reconcile_fresh_member_effect()` instead of
+`reconcile_member_effect()` for a member with no recorded commit attempt. The
+fresh method returns `NOT_APPLIED` for a single differing record to permit the
+declared first write, returns `APPLIED_WITH_EXACT_DESCRIPTOR` for an exact
+match, and leaves ambiguous or unverifiable lookups `UNKNOWN`. Once any commit
+attempt is recorded, the coordinator uses ordinary member reconciliation when
+a new lookup is needed.
+
 #### Effect identity and target authority
 
 The deterministic effect ID, plan hash, member effect IDs, and predecessor
