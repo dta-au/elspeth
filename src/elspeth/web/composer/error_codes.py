@@ -29,6 +29,21 @@ from elspeth.contracts.blobs_inline import BlobInlineValidationCategory
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.web.plugin_policy.models import PluginUnavailableReason
 
+REQUIRED_CONTROL_COVERAGE_CODE: Final[str] = "required_control_coverage"
+
+
+def required_control_repair(plugin: str | None = None) -> str:
+    """The one repair sentence shared by the refusal, the authoring aids and the explain fact."""
+    name = repr(plugin) if plugin is not None else "<the selected control plugin>"
+    return (
+        "Add the control yourself: add it first, or in the same edit as the LLM step it protects "
+        "(one set_pipeline can carry both). "
+        f"For its configuration and field scope, call get_plugin_schema(plugin_type='transform', name={name})."
+    )
+
+
+REQUIRED_CONTROL_REPAIR: Final[str] = required_control_repair()
+
 _EMITTED_VALIDATION_ERROR_CODES: Final[frozenset[str]] = frozenset(
     {
         "BLOB_QUOTA_EXCEEDED",
@@ -451,7 +466,9 @@ EXACT_VALIDATION_EXPLANATION_FACTS: Final = MappingProxyType(
         "power_automate_origin_not_allowed": "Power Automate has no authorized destination origin configured.",
         "profile_alias_used_as_bucket": "A Textract document location uses an operator profile alias as its bucket name or bucket field.",
         "prompt_file_too_large": "The prompt file or requested save exceeds an applicable template, file or session storage limit.",
-        "required_control_coverage": "Validation could not establish that a required control covers the necessary paths and fields.",
+        "required_control_coverage": (
+            "Validation could not establish that a required control covers the necessary paths and fields. " + REQUIRED_CONTROL_REPAIR
+        ),
         "required_control_unavailable": "The deployment has no available implementation for a required control.",
         "resolved_pipeline_config_oversized": "The resolved pipeline configuration exceeds the rendered text size limit.",
         "runtime_preflight_failed": "Runtime preflight failed to complete and returned no validation result.",

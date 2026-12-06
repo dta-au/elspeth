@@ -10,9 +10,6 @@ from pathlib import Path
 import pytest
 
 from elspeth.web.composer import discovery_cache, llm_response_parsing
-from elspeth.web.composer.implicit_decisions import _is_auto_wired_control
-from elspeth.web.composer.state import NodeSpec
-from elspeth.web.interpretation_state import REQUIRED_CONTROL_AUTO_WIRED_USER_TERM
 from elspeth.web.sessions.composer_operations import COMPOSER_CANCEL_REQUESTED, ComposerOperationCancelReason
 from elspeth.web.sessions.composer_turn import _composer_operation_cancel_of
 from tests.helpers.tree_gate import iter_gate_sources
@@ -136,29 +133,6 @@ def test_pydantic_json_fallback_rejects_masqueraders_without_invoking_them() -> 
     with pytest.raises(TypeError, match="Masquerader is not JSON serializable"):
         discovery_cache.pydantic_default(value)
     assert value.called is False
-
-
-def test_auto_wired_disclosure_rejects_malformed_owned_requirements() -> None:
-    """A matching user_term cannot masquerade as a validated disclosure row."""
-
-    node = NodeSpec(
-        id="shield",
-        node_type="transform",
-        plugin="aws_bedrock_prompt_shield",
-        input="rows",
-        on_success="shielded",
-        on_error="discard",
-        options={"interpretation_requirements": [{"user_term": REQUIRED_CONTROL_AUTO_WIRED_USER_TERM}]},
-        condition=None,
-        routes=None,
-        fork_to=None,
-        branches=None,
-        policy=None,
-        merge=None,
-    )
-
-    with pytest.raises(KeyError, match="id"):
-        _is_auto_wired_control(node)
 
 
 def test_worker_marker_requires_the_owned_nominal_cancel_type() -> None:

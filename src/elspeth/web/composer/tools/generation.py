@@ -2211,8 +2211,8 @@ def explain_withheld_validation_code(code: str) -> tuple[str, str] | None:
     """Blind-mode ``(explanation, suggested_fix)`` for a withheld rejection entry.
 
     The planner's repair feedback withholds a rejection entry's component id
-    and validator detail when the entry is about a finalizer-owned component
-    (such as auto-wired controls). The ordinary catalogue guidance is
+    and validator detail for a caller that cannot disclose its configuration.
+    The ordinary catalogue guidance is
     dishonest in that mode: ``plugin_options_invalid``'s fix opens with
     "Apply exactly what 'detail' names" when no detail is present, which
     sent live planners chasing a field that does not exist and burned the

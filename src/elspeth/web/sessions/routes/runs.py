@@ -10,6 +10,7 @@ from ._helpers import (
     SESSION_TERMINAL_RUN_STATUS_VALUES,
     UUID,
     APIRouter,
+    AuditIntegrityError,
     AuditStoryIntegrityError,
     AuditStoryService,
     Depends,
@@ -79,18 +80,21 @@ def register_run_routes(router: APIRouter) -> None:
                 terminal_landscape_run_ids,
             )
 
-        # Resolve composition_version from each run's state_id.
-        # A missing state is Tier 1 data corruption — crash, don't hide.
-        # Scope the read to the current session: the current-schema
-        # composite FK prevents cross-session state refs at the schema
-        # layer. ``get_state_in_session`` raises
-        # ``AuditIntegrityError`` on session mismatch, surfacing Tier 1
-        # corruption rather than silently returning the wrong state's
-        # version number in another session's listing.
+        # Resolve composition_version from each run's state_id with a lean,
+        # session-scoped id -> version read. The listing needs only the
+        # number, so it never restores the composition: past runs stay
+        # listable even when their saved session can no longer be opened.
+        # A state id missing from this session's map (absent, or another
+        # session's) is Tier 1 corruption — crash, don't hide.
+        state_versions = await service.get_state_version_numbers(session.id)
         responses: list[RunResponse] = []
         for run in runs:
-            state = await service.get_state_in_session(run.state_id, session.id)
-            version = state.version
+            state_key = str(run.state_id)
+            if state_key not in state_versions:
+                raise AuditIntegrityError(
+                    f"Run {run.id} references composition state {run.state_id}, which is not a state of session {session.id}."
+                )
+            version = state_versions[state_key]
             discard_summary = None
             if run.landscape_run_id is not None and run.landscape_run_id in discard_summaries:
                 discard_summary = discard_summaries[run.landscape_run_id]

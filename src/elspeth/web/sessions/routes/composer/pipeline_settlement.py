@@ -534,13 +534,12 @@ async def _settle_pipeline_proposal_under_compose_lock(
                 status_code=422,
                 detail={
                     "detail": (
-                        "The safety checks this deployment requires, or their availability, changed after this "
-                        "proposal was made. Accepting it now would commit a pipeline without the steps it now "
-                        "needs, so nothing was applied. The proposal has been automatically rejected. "
-                        "Ask the composer to propose the change again."
+                        f"This proposal cannot be accepted as it stands. {exc} The proposal has been automatically "
+                        "rejected. Ask the composer to propose the change again."
                     ),
                     "error_type": "proposal_required_controls_changed",
                     "tool_name": "set_pipeline",
+                    "missing_controls": [control.to_dict() for control in exc.missing_controls],
                 },
             )
         elif exc.code in {"NO_CHANGE", "ARGUMENT_ERROR"}:

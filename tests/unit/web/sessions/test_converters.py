@@ -126,6 +126,52 @@ def test_state_from_record_keeps_current_node_values_and_branches() -> None:
         state_from_record(_make_record(nodes=[{**node, "id": 5}]))
 
 
+@pytest.mark.parametrize("status", ["pending", "resolved"])
+def test_a_stored_unregistered_decision_review_never_runs(status: str) -> None:
+    # No current writer stores a pipeline_decision row with an unregistered
+    # user_term; the row below is the shape an earlier release wrote. It is
+    # never run: a resolved row is an integrity failure at execution, and a
+    # pending one keeps the run blocked on a review that cannot be resolved.
+    from elspeth.web.interpretation_state import (
+        InterpretationReviewIntegrityError,
+        InterpretationReviewPending,
+        materialize_state_for_execution,
+    )
+    from elspeth.web.sessions.converters import state_from_committed_record
+
+    node = {
+        "id": "control",
+        "node_type": "transform",
+        "plugin": "aws_bedrock_prompt_shield",
+        "input": "rows",
+        "on_success": "screened",
+        "on_error": "discard",
+        "options": {
+            "interpretation_requirements": [
+                {
+                    "id": "control_review",
+                    "kind": "pipeline_decision",
+                    "user_term": "required_control_auto_wired",
+                    "status": status,
+                    "accepted_value": "Acknowledge" if status == "resolved" else None,
+                }
+            ]
+        },
+    }
+    state = state_from_committed_record(_make_record(nodes=[node]))
+    if status == "resolved":
+        with pytest.raises(InterpretationReviewIntegrityError):
+            materialize_state_for_execution(state)
+    else:
+        blocked = materialize_state_for_execution(state)
+        assert type(blocked) is InterpretationReviewPending
+        assert [(site.component_id, site.user_term) for site in blocked.sites] == [("control", "required_control_auto_wired")]
+
+    node["options"] = {}
+    clean = state_from_committed_record(_make_record(nodes=[node]))
+    assert type(materialize_state_for_execution(clean)) is not InterpretationReviewPending
+
+
 def test_pending_interpretation_hash_reads_the_actual_frozen_node_row() -> None:
     gate = NodeSpec(
         id="score_gate",

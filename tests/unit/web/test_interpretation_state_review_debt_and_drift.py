@@ -31,8 +31,8 @@ from elspeth.web.interpretation_state import (
     GATE_CONDITION_AUTHORED_USER_TERM,
     INTERPRETATION_REQUIREMENTS_KEY,
     RAW_HTML_CLEANUP_USER_TERM,
-    REQUIRED_CONTROL_AUTO_WIRED_USER_TERM,
     SOURCE_AUTHORING_KEY,
+    WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
     InterpretationReviewIntegrityError,
     interpretation_sites,
     materialize_state_for_execution,
@@ -326,7 +326,7 @@ def test_pipeline_decision_artifact_that_cannot_be_derived_raises_typed_integrit
     gate = _gate(
         options={
             INTERPRETATION_REQUIREMENTS_KEY: [
-                _resolved_pipeline_decision(REQUIRED_CONTROL_AUTO_WIRED_USER_TERM, accepted_artifact_hash="0" * 64),
+                _resolved_pipeline_decision(WEB_SCRAPE_HTTP_IDENTITY_USER_TERM, accepted_artifact_hash="0" * 64),
             ]
         }
     )
@@ -336,7 +336,7 @@ def test_pipeline_decision_artifact_that_cannot_be_derived_raises_typed_integrit
 
     _assert_integrity_error(
         caught.value,
-        message="pipeline_decision_artifact_hash: required_control_auto_wired requires a plugin-bearing node",
+        message="interpretation_state: web-scrape HTTP identity decision must be implemented by a web_scrape node; node 'score_gate' has plugin None",
         component_id="score_gate",
         component_type="transform",
         kind=InterpretationKind.PIPELINE_DECISION,

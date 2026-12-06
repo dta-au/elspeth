@@ -81,11 +81,9 @@ Fields the server writes, allowed by name and reported as `server_written`:
   its `options.approved_prompt_artifact_hash` go from a value to null on any
   component. The server clears it whenever it reconciles that node, and a
   run binds the hash from the admitted snapshot. A change to another value,
-  or on an inline-prompt step, still counts only on a named component;
-- a deployment-required control the server auto-wired into the turn's
-  graph (a new node whose requirement row carries `required_control_auto_wired`),
-  its edges and the routes around it. A `chain` expectation steps through such a
-  control.
+  or on an inline-prompt step, still counts only on a named component.
+  Required controls are planner-authored graph components. Name their node
+  and edges in the edit expectation when the requested edit should add them.
 
 The graph is compared by content, not by position where order carries no
 meaning: nodes by id, outputs by name, edges by their endpoints, type and

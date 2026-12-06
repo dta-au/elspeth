@@ -603,12 +603,11 @@ async def test_rejected_and_interrupted_one_shot_candidates_settle_in_actual_pla
     raw_canary = "private_unknown_node_canary"
     finalizer_calls = 0
 
-    def finalize(candidate):
+    def finalize(_before, _candidate):
         nonlocal finalizer_calls
         finalizer_calls += 1
-        if finalizer_calls == 3:
+        if finalizer_calls == 1:
             raise asyncio.CancelledError
-        return candidate
 
     recorder = BufferingRecorder()
     async with _planner_cohort(planner_audit_composer, result_session_id, tmp_path) as (origin, custody, context):

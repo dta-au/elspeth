@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, assert_never, cast
@@ -63,6 +63,7 @@ from elspeth.web.composer.no_tool_policy import (
     state_is_structurally_empty,
 )
 from elspeth.web.composer.pipeline_planner import (
+    PipelineCandidateFinalizer,
     PipelinePlanResult,
     PlannerBudgetPolicy,
     PlannerConversationContext,
@@ -102,7 +103,7 @@ from elspeth.web.composer.provider_config import LLM_API_MAX_ATTEMPTS, LLM_API_R
 from elspeth.web.composer.provider_quota import ProviderInvocationOwner
 from elspeth.web.composer.redaction import redact_tool_call_arguments
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
-from elspeth.web.composer.required_controls import wire_required_controls
+from elspeth.web.composer.required_controls import RequiredControlRefusal, required_control_refusal
 from elspeth.web.composer.schema_disclosure import SchemaDisclosureTracker
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools import RuntimePreflight, is_blob_store_only_mutation_tool
@@ -164,18 +165,11 @@ def _required_controls_candidate_finalizer(
     *,
     policy_catalog: PolicyCatalogView,
     plugin_snapshot: PluginAvailabilitySnapshot,
-) -> Callable[[Mapping[str, Any]], Mapping[str, Any]]:
-    """Planner candidate finalizer that auto-wires deployment-REQUIRED controls.
+) -> PipelineCandidateFinalizer:
+    """Admit coverage on the validated candidate without returning a graph."""
 
-    R2-F10 (elspeth-f99655f540): the planner runs the
-    ``wire_required_controls`` pass on its terminal candidate so uncovered
-    graphs are repaired server-side (with acknowledgeable disclosure) instead
-    of shipping into the execution-time required-control block. The pass is
-    idempotent, so re-finalizing a covered candidate is a no-op.
-    """
-
-    def finalize(candidate: Mapping[str, Any]) -> Mapping[str, Any]:
-        return wire_required_controls(candidate, plugin_snapshot, policy_catalog)
+    def finalize(before: CompositionState, candidate: CompositionState) -> RequiredControlRefusal | None:
+        return required_control_refusal(before, candidate, plugin_snapshot, policy_catalog)
 
     return finalize
 

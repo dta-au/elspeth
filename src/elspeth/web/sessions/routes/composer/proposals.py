@@ -12,9 +12,7 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.compartments import compartment_ingress_record
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.protocol import ComposerRuntimePreflightError, ToolArgumentError
-from elspeth.web.composer.required_controls import (
-    wire_required_controls_state,
-)
+from elspeth.web.composer.required_controls import RequiredControlRefusal, required_control_refusal
 from elspeth.web.composer.tools import is_approval_required_blob_store_only_mutation_tool, is_blob_store_only_mutation_tool
 from elspeth.web.composer.tools.discovery import is_proposal_eligible_tool
 from elspeth.web.coordination.lifecycle import SessionOperationLease
@@ -35,7 +33,12 @@ from elspeth.web.sessions.pipeline_rejection_custody import (
     read_composition_rejection_authority,
     reject_pipeline_with_required_custody,
 )
-from elspeth.web.sessions.protocol import ProposalAcceptanceRefusal, ProposalStateConflictError, StaleComposeStateError
+from elspeth.web.sessions.protocol import (
+    ProposalAcceptanceRefusal,
+    ProposalEffectRequiresAcceptanceError,
+    ProposalStateConflictError,
+    StaleComposeStateError,
+)
 
 from .._helpers import (
     UUID,
@@ -610,52 +613,49 @@ async def accept_composition_proposal(
                     },
                 ) from argument_error
             cancellation_deferred = cancellation_deferred or was_cancelled
-            if result.success and result.updated_state.version > current_state.version and result.validation.is_valid:
-                finalized_state, was_cancelled = await _await_with_deferred_cancellation(
-                    run_sync_in_worker(
-                        wire_required_controls_state,
-                        result.updated_state,
-                        plugin_snapshot,
-                        policy_catalog,
-                    ),
+            # What the user accepts is what commits, and the server never adds
+            # a required control itself. The deployment's required controls,
+            # or their availability to this user, may differ from when the
+            # proposal was made, so the edit the stored call produces now may
+            # leave an LLM step without a required control. Refuse it: reject
+            # the proposal whole, commit nothing, and name the controls.
+            control_refusal: RequiredControlRefusal | None = None
+            if result.success and result.updated_state.version > current_state.version:
+                control_refusal, was_cancelled = await _await_with_deferred_cancellation(
+                    run_sync_in_worker(required_control_refusal, current_state, result.updated_state, plugin_snapshot, policy_catalog),
                     state=legacy_cancellations,
                 )
                 cancellation_deferred = cancellation_deferred or was_cancelled
-                if finalized_state is not result.updated_state:
-                    # What the user accepts is what commits. Wiring the
-                    # deployment's required controls into this change now
-                    # would add steps the proposal never showed (the required
-                    # controls, or their availability to this user, changed
-                    # after it was made; the base guard above rules out a
-                    # changed composition), so refuse it whole and commit
-                    # nothing. A new proposal shows the controls first.
-                    durable_transition = await _reject_legacy_proposal_refusal(
-                        service,
-                        session_id=session.id,
-                        proposal_id=proposal.id,
-                        actor=f"system:required-controls-changed:user:{user.user_id}",
-                        lease=lease,
-                        cancellations=legacy_cancellations,
-                    )
-                    legacy_cancellations.raise_if_requested()
-                    if cancellation_deferred:
-                        raise asyncio.CancelledError
-                    raise HTTPException(
-                        status_code=422,
-                        detail={
-                            "detail": (
-                                "The safety checks this deployment requires, or their availability, changed after this "
-                                "proposal was made. Accepting it now would add steps it did not show, so nothing was applied. "
-                                + (
-                                    "The proposal has been automatically rejected. Ask the composer to propose the change again."
-                                    if durable_transition
-                                    else "The proposal is already terminal. Reload the proposals to see its recorded outcome."
-                                )
-                            ),
-                            "error_type": "proposal_required_controls_changed",
-                            "tool_name": proposal.tool_name,
-                        },
-                    )
+            if control_refusal is not None:
+                durable_transition = await _reject_legacy_proposal_refusal(
+                    service,
+                    session_id=session.id,
+                    proposal_id=proposal.id,
+                    actor=f"system:required-controls-changed:user:{user.user_id}",
+                    lease=lease,
+                    cancellations=legacy_cancellations,
+                )
+                legacy_cancellations.raise_if_requested()
+                if cancellation_deferred:
+                    raise asyncio.CancelledError
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "detail": (
+                            "This proposal cannot be accepted as it stands. "
+                            + control_refusal.message
+                            + " "
+                            + (
+                                "The proposal has been automatically rejected. Ask the composer to propose the change again."
+                                if durable_transition
+                                else "The proposal is already terminal. Reload the proposals to see its recorded outcome."
+                            )
+                        ),
+                        "error_type": "proposal_required_controls_changed",
+                        "tool_name": proposal.tool_name,
+                        "missing_controls": [control.to_dict() for control in control_refusal.missing_controls],
+                    },
+                )
 
             if (
                 result.success
@@ -709,7 +709,10 @@ async def accept_composition_proposal(
                     if result.validation.errors and result.validation.errors[0].component == "rejected_mutation":
                         error_summary = result.validation.errors[0].message or error_summary
                     validation_errors_payload = (
-                        [{"component": entry.component, "message": entry.message} for entry in result.validation.errors]
+                        [
+                            {"component": entry.component, "message": entry.message, "error_code": entry.error_code}
+                            for entry in result.validation.errors
+                        ]
                         if result.validation is not None
                         else []
                     )
@@ -848,7 +851,7 @@ async def accept_composition_proposal(
                 cancellation_deferred = cancellation_deferred or was_cancelled
             except KeyError:
                 raise HTTPException(status_code=404, detail="Proposal not found") from None
-            except (StaleComposeStateError, ValueError) as error:
+            except (StaleComposeStateError, ProposalStateConflictError) as error:
                 raise HTTPException(status_code=409, detail=str(error)) from error
 
             durable_transition = True
@@ -940,7 +943,7 @@ async def reject_composition_proposal(
                         session_operation_context=lease.context,
                     )
                 )
-            except ValueError as legacy_error:
+            except (ProposalStateConflictError, ProposalEffectRequiresAcceptanceError) as legacy_error:
                 await _close_proposal_lease_before_commit(lease, primary=legacy_error)
                 raise HTTPException(status_code=409, detail=str(legacy_error)) from legacy_error
             except BaseException as legacy_error:
