@@ -239,6 +239,8 @@ files:
     dict[str, Any]: 2
   src/elspeth/core/operations.py:
     dict[str, Any]: 2
+  src/elspeth/core/quarantine_storable.py:
+    dict[str, object]: 1
   src/elspeth/core/schema_shape.py:
     Mapping[str, Any]: 4
   src/elspeth/core/secrets.py:
@@ -1081,5 +1083,5 @@ totals:
   MutableMapping[str, Any]: 9
   boundary: 69
   dict[str, Any]: 980
-  dict[str, object]: 390
-  soft: 2481
+  dict[str, object]: 391
+  soft: 2482

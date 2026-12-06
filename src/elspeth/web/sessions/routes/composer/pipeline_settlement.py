@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 
 import structlog
 
+from elspeth.contracts.composer_audit import ComposerToolStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.catalog.policy_view import PolicyCatalogView
@@ -485,10 +486,12 @@ async def _settle_pipeline_proposal_under_compose_lock(
                     ),
                     state=cancellation_state,
                 )
-                if exc.invocation is not None:
+                if exc.invocation is not None and exc.invocation.status is ComposerToolStatus.SUCCESS:
                     if exc.dispatch is None or len(bindings) != 1:
                         raise RuntimeError("pipeline failure dispatch did not persist exactly one rebound binding") from exc
                     persisted_dispatch = bindings[0]
+                elif exc.invocation is not None and (exc.dispatch is not None or bindings):
+                    raise AuditIntegrityError("Unsuccessful pipeline dispatch must not carry a settlement binding") from exc
             reason_by_code: dict[str, PipelineProposalRejectionReason] = {
                 "CANDIDATE_EXECUTOR_MISMATCH": "candidate_executor_mismatch",
                 "VALIDATION_FAILED": "validation_failed",

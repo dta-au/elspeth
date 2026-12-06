@@ -300,6 +300,41 @@ class TestBuildToolDefs:
             assert parameters["additionalProperties"] is False, definition["name"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("credential_shaped", [False, True])
+async def test_mcp_refuses_blob_substring_target_at_schema_admission(tmp_path: Path, credential_shaped: bool) -> None:
+    from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
+
+    server = create_server(_mock_catalog(), tmp_path, runtime_preflight=None, runtime_preflight_settings_hash=None)
+
+    async def call(name: str, arguments: dict[str, Any]) -> CallToolResult:
+        request = CallToolRequest(method="tools/call", params=CallToolRequestParams(name=name, arguments=arguments))
+        result = (await server.request_handlers[CallToolRequest](request)).root
+        assert isinstance(result, CallToolResult)
+        return result
+
+    before = await call("get_pipeline_state", {})
+    assert not before.isError
+    candidate = "sk-" + "a" * 24 if credential_shaped else "original"
+    denied = await call(
+        "change_substring",
+        {
+            "target": {"kind": "blob", "blob_id": "old-file"},
+            "expected_sha256": "a" * 64,
+            "expected_state_id": "state",
+            "edits": [{"old": candidate, "replacement": "replacement", "replace_all": False}],
+        },
+    )
+
+    assert denied.isError
+    assert len(denied.content) == 1
+    content = denied.content[0]
+    assert isinstance(content, TextContent)
+    assert content.text.endswith(", got invalid_schema")
+    assert candidate not in content.text
+    assert await call("get_pipeline_state", {}) == before
+
+
 class TestDispatchTool:
     @pytest.mark.asyncio
     async def test_list_sessions_preserves_mcp_envelope_bytes(self, scratch_dir: Path) -> None:

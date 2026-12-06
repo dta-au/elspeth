@@ -11,6 +11,7 @@ web.catalog, composer_mcp.session).
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import logging
 import time
@@ -18,6 +19,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import count
 from pathlib import Path
 from typing import Any, TypedDict, cast
 
@@ -374,6 +376,8 @@ def _dispatch_tool(
     session_manager: SessionManager | None = None,
     session_checkout_ref: list[SessionCheckout | None] | None = None,
     mcp_root_authority: McpConfiguredRootAuthority | None = None,
+    *,
+    working_revision: str | None = None,
 ) -> dict[str, Any]:
     """Dispatch a tool call and return a result dict.
 
@@ -414,6 +418,7 @@ def _dispatch_tool(
             validate_arguments=True,
             require_data_dir_for_paths=True,
             mcp_root_authority=mcp_root_authority,
+            current_state_id=working_revision if tool_name in ("inspect_prompt_targets", "change_substring") else None,
             raise_schema_argument_errors=True,
         )
         # MCP adds its own state field to the Composer envelope.
@@ -644,6 +649,14 @@ def _dispatch_session_tool(
     raise AssertionError(f"Unhandled session tool: {tool_name}")
 
 
+@dataclass(frozen=True, slots=True)
+class _WorkingSnapshot:
+    """Live MCP composition and its nondurable working revision."""
+
+    state: CompositionState
+    revision: str
+
+
 def create_server(
     catalog: CatalogService,
     scratch_dir: Path,
@@ -718,8 +731,6 @@ def create_server(
         session_id = session_id_ref[0] if session_id_ref[0] is not None else "unsaved"
         return f"composer-mcp:{scratch_dir.resolve()}:{session_id}"
 
-    # Mutable state container — list-of-one pattern allows the
-    # inner closures to mutate without nonlocal.
     initial_state = CompositionState(
         source=None,
         nodes=(),
@@ -728,7 +739,13 @@ def create_server(
         metadata=PipelineMetadata(),
         version=1,
     )
-    state_ref: list[CompositionState] = [initial_state]
+    revision_namespace = uuid.uuid4().hex
+    revision_generation = count()
+
+    def next_working_revision() -> str:
+        return f"{revision_namespace}:{next(revision_generation)}"
+
+    state_ref = _WorkingSnapshot(initial_state, next_working_revision())
     # B5: Baseline for diff_pipeline — captured at session create/load.
     baseline_ref: list[CompositionState] = [initial_state]
     # Exact durable evidence for the state snapshot from the active session.
@@ -752,6 +769,8 @@ def create_server(
         name: str,
         arguments: dict[str, Any],
     ) -> CallToolResult | list[TextContent]:
+        nonlocal state_ref
+        snapshot = state_ref
         runtime_preflight_callback: RuntimePreflight | None = None
         # Audit envelope around the entire dispatch. The try/finally
         # makes "audit fires before return" structurally enforceable —
@@ -762,7 +781,7 @@ def create_server(
         tool_call_id = uuid.uuid4().hex
         started_at = datetime.now(UTC)
         started_ns = time.monotonic_ns()
-        version_before = state_ref[0].version
+        version_before = snapshot.state.version
         # Pre-compute canonical args + hash so the audit record is
         # complete on every exit path. canonical_json may itself raise
         # ValueError on non-finite floats (Tier-3 boundary policy);
@@ -780,7 +799,7 @@ def create_server(
             canonicalization_failed = canon_exc
 
         result_dict: dict[str, Any] | None = None
-        status: ComposerToolStatus = ComposerToolStatus.SUCCESS
+        status: ComposerToolStatus | None = None
         error_class: str | None = None
         error_category: ToolArgumentErrorCategory | None = None
         error_message: str | None = None
@@ -790,7 +809,6 @@ def create_server(
         # is recorded).
         error_payload_for_audit: dict[str, Any] | None = None
         clear_session_after_audit = False
-        checkout_refused = False
 
         def _store_value_free_arguments(error_class: str) -> None:
             nonlocal arguments_canonical, arguments_hash
@@ -821,7 +839,7 @@ def create_server(
                 isError=True,
             )
 
-        def _capture_plugin_crash(exc: Exception) -> None:
+        def _capture_plugin_crash(exc: BaseException) -> None:
             nonlocal status, error_class, error_message
             # PLUGIN_CRASH path. Per docs/guides/data-trust-and-error-handling.md
             # §Plugin Ownership: let the exception propagate. Record the crash
@@ -837,7 +855,7 @@ def create_server(
 
             if name in _COMPOSER_TOOL_NAMES:
                 try:
-                    argument_error = _validate_tool_arguments(name, arguments, state_ref[0], raise_on_error=True)
+                    argument_error = _validate_tool_arguments(name, arguments, snapshot.state, raise_on_error=True)
                     assert argument_error is None
                 except ToolArgumentError as exc:
                     return _argument_error_result(exc, exc.category)
@@ -847,7 +865,7 @@ def create_server(
                     if preflight_settings_hash is None:
                         raise ValueError("runtime_preflight_settings_hash is required when runtime_preflight is configured")
                     preview_preflight = await _mcp_preview_runtime_preflight(
-                        state_ref[0],
+                        snapshot.state,
                         coordinator=coordinator,
                         session_scope=current_session_scope(),
                         settings_hash=preflight_settings_hash,
@@ -874,7 +892,7 @@ def create_server(
                 result_dict = _dispatch_tool(
                     name,
                     arguments,
-                    state_ref[0],
+                    snapshot.state,
                     catalog,
                     scratch_dir,
                     baseline=baseline_ref[0],
@@ -882,13 +900,13 @@ def create_server(
                     session_manager=session_manager,
                     session_checkout_ref=session_checkout_ref,
                     mcp_root_authority=mcp_root_authority,
+                    working_revision=snapshot.revision,
                 )
             except ToolArgumentError as exc:
                 return _argument_error_result(exc, exc.category)
             except SessionCheckoutMismatchError as exc:
                 # Expected refusal: dispatch completed without changing state.
                 # Persist the same safe diagnostic the MCP client receives.
-                checkout_refused = True
                 result_dict = {
                     "success": False,
                     "error": str(exc),
@@ -907,7 +925,7 @@ def create_server(
                 _capture_plugin_crash(exc)
                 raise
 
-            # Success path: handle state update, redaction, and MCP-visible
+            # Completed path: handle state update, redaction, and MCP-visible
             # response serialization. Wrap in its own try/except per
             # Solution-architect review H2: a Tier-1 invariant breach reading
             # back our own dispatch output (e.g. CompositionState.from_dict
@@ -916,24 +934,13 @@ def create_server(
             # a response that cannot be sent to the client is not a successful
             # dispatch.
             try:
+                success = result_dict["success"]
+                if type(success) is not bool:
+                    raise TypeError("MCP tool result must report a boolean operation outcome")
                 if "state" in result_dict:
                     new_state = CompositionState.from_dict(result_dict["state"])
-                    # generate_yaml is a read-only public-export operation.
-                    # Its adjacent state is intentionally the scrubbed public
-                    # projection, so never replace the private working state
-                    # with that projection after validating its wire shape.
-                    if name != "generate_yaml":
-                        state_ref[0] = new_state
-                    # Capture baseline when session is created or loaded.
-                    # load_session can return success=False on SessionNotFoundError;
-                    # in that case, leave session_id_ref unchanged so the scratch
-                    # session scope ("unsaved") is used.
-                    if name in ("new_session", "load_session"):
-                        baseline_ref[0] = new_state
-                        if result_dict["success"]:
-                            resolved_sid: str = result_dict["data"]["session_id"]
-                            session_id_ref[0] = resolved_sid
-                            audit_recorder.resolve_session(resolved_sid)
+                    if not success and new_state.version != version_before:
+                        raise ValueError("Refused MCP tool operation changed the revision")
                     # Keep the deleted session id active until the finally
                     # block records this destructive success. Then clear it
                     # so subsequent calls use the unsaved scope unless a
@@ -942,13 +949,28 @@ def create_server(
                         deleted_sid: str = result_dict["data"]["session_id"]
                         active_checkout = session_checkout_ref[0]
                         clear_session_after_audit = active_checkout is not None and active_checkout.session_id == deleted_sid
+                    replace_checkout = result_dict["success"] and (name in ("new_session", "load_session") or clear_session_after_audit)
+                    if replace_checkout or (result_dict["success"] and name in _MUTATION_TOOLS):
+                        # Dispatch and the working-state CAS run without yielding on
+                        # the server loop. The awaitable preview path is read-only.
+                        if state_ref is not snapshot:
+                            raise ValueError("MCP working snapshot changed during dispatch")
+                        changed = replace_checkout or composition_content_hash(new_state) != composition_content_hash(snapshot.state)
+                        revision = next_working_revision() if changed else snapshot.revision
+                        state_ref = _WorkingSnapshot(new_state, revision)
+                    if name in ("new_session", "load_session"):
+                        baseline_ref[0] = new_state
+                        if result_dict["success"]:
+                            resolved_sid: str = result_dict["data"]["session_id"]
+                            session_id_ref[0] = resolved_sid
+                            audit_recorder.resolve_session(resolved_sid)
                     # B4: Redact storage paths from the response sent to the agent.
                     if name == "generate_yaml":
-                        result_dict["state"] = generate_public_composition_dict(state_ref[0])
+                        result_dict["state"] = generate_public_composition_dict(snapshot.state)
                     else:
                         result_dict["state"] = redact_source_storage_path(result_dict["state"])
                 response_text = json.dumps(result_dict, indent=2)
-            except (KeyError, TypeError, ValueError) as readback_exc:
+            except Exception as readback_exc:
                 # Tier-1 read-back failure on our own dispatch output.
                 # Reclassify as PLUGIN_CRASH and re-raise — the original
                 # success the dispatcher claimed is no longer truthful.
@@ -958,10 +980,20 @@ def create_server(
                 result_dict = None
                 raise
 
-            if checkout_refused:
-                return CallToolResult(content=[TextContent(type="text", text=response_text)], isError=True)
-            return [TextContent(type="text", text=response_text)]
+            status = ComposerToolStatus.SUCCESS if success else ComposerToolStatus.FAILED
+            return CallToolResult(content=[TextContent(type="text", text=response_text)], isError=not success)
+        except asyncio.CancelledError:
+            status = ComposerToolStatus.CANCELLED
+            error_class = "CancelledError"
+            error_message = "cancelled"
+            raise
+        except BaseException as exc:
+            if status not in (ComposerToolStatus.ARG_ERROR, ComposerToolStatus.PLUGIN_CRASH):
+                _capture_plugin_crash(exc)
+            raise
         finally:
+            if status is None:
+                raise RuntimeError("MCP tool dispatch finished without an audit disposition")
             finished_at = datetime.now(UTC)
             latency_ms = (time.monotonic_ns() - started_ns) // 1_000_000
 
@@ -970,7 +1002,7 @@ def create_server(
             version_after: int | None
             result_canonicalization_failure: BaseException | None = None
 
-            if status == ComposerToolStatus.SUCCESS and result_dict is not None:
+            if status in (ComposerToolStatus.SUCCESS, ComposerToolStatus.FAILED) and result_dict is not None:
                 # Result canonicalization happens AFTER state-mutation +
                 # redaction so the recorded result mirrors what was sent
                 # back to the LLM. Crash-on-anomaly, no sentinel fallback
@@ -983,7 +1015,7 @@ def create_server(
                 try:
                     result_canonical = canonical_json(result_dict)
                     result_hash = stable_hash(result_dict)
-                    version_after = state_ref[0].version
+                    version_after = version_before if status is ComposerToolStatus.FAILED else state_ref.state.version
                 except (ValueError, TypeError) as canon_result_exc:
                     result_canonicalization_failure = canon_result_exc
                     status = ComposerToolStatus.PLUGIN_CRASH
@@ -999,9 +1031,7 @@ def create_server(
                 result_hash = stable_hash(error_payload_for_audit)
                 version_after = None
             else:
-                # PLUGIN_CRASH path: no result was sent to the LLM (the
-                # exception propagates as a server error). version_after
-                # is None to signal "dispatch did not complete".
+                # A crash or cancellation did not return a completed result.
                 result_canonical = None
                 result_hash = None
                 version_after = None

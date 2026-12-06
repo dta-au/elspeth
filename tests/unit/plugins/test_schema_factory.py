@@ -827,3 +827,57 @@ class TestSchemaPluginSchemaCompliance:
         instance = Schema(id=1, extra="value")
         row = instance.to_row()
         assert row == {"id": 1, "extra": "value"}
+
+
+@pytest.mark.parametrize(
+    ("row", "path"),
+    [
+        ({"field": ["secret\ud800"]}, "$.field[0]"),
+        ({"outer": {"key\udfff": "secret"}}, r"$.outer.key\udfff"),
+        ({"key\ud800": "secret"}, r"$.key\ud800"),
+    ],
+    ids=["nested-text", "nested-key", "top-key"],
+)
+def test_source_unicode_refusal_names_only_the_escaped_path(row, path):
+    from elspeth.contracts.safe_validation_errors import safe_validation_error_text
+    from elspeth.contracts.schema import SchemaConfig
+    from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
+
+    schema = create_schema_from_config(SchemaConfig.from_dict({"mode": "observed"}), "TextSource", allow_coercion=True)
+    with pytest.raises(ValidationError) as refusal:
+        schema.model_validate(row)
+    (error,) = refusal.value.errors(include_input=False)
+    assert error["type"] == "string_unicode"
+    assert error["ctx"]["path"] == path
+    assert path in error["msg"]
+    assert "secret" not in error["msg"]
+    error["msg"].encode("utf-8")
+    assert safe_validation_error_text(refusal.value, schema) == "1 validation error: <root>: [string_unicode]"
+
+
+@pytest.mark.parametrize("dtype", [str, object])
+def test_source_text_check_visits_numpy_array_elements(dtype):
+    import numpy as np
+
+    from elspeth.contracts.schema import SchemaConfig
+    from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
+
+    schema = create_schema_from_config(SchemaConfig.from_dict({"mode": "observed"}), "ArraySource")
+    with pytest.raises(ValidationError) as refusal:
+        schema.model_validate({"array": np.array([["ok", "\ud800"]], dtype=dtype)})
+    assert refusal.value.errors(include_input=False)[0]["ctx"]["path"] == "$.array[0][1]"
+
+
+def test_source_text_check_preserves_ordinary_and_non_source_rows():
+    from elspeth.contracts.schema import SchemaConfig
+    from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
+
+    observed = SchemaConfig.from_dict({"mode": "observed"})
+    source = create_schema_from_config(observed, "Source", allow_coercion=True)
+    sink = create_schema_from_config(observed, "Sink", allow_coercion=False)
+    clean = {"café": ["😀", 3, None]}
+    assert source.model_validate(clean).to_row() == clean
+    raw = {"field": "\ud800"}
+    assert sink.model_validate(raw).to_row() == raw
+    with pytest.raises(ValidationError):
+        sink.model_validate({"field": float("nan")})

@@ -22,10 +22,9 @@ provider. It is derived from S once, at import, by one pure walk per
     grammar-bound model must send back into the omission S expects;
   - keywords outside ``WIRE_KEYWORD_ALLOWLIST`` move to a ledger and are
     rendered as description text from a closed template map;
-  - the 6 descriptions that tell the model to *omit* a now-required key are
-    rewritten to say "pass null", and set_metadata's, which tells it to pass
-    null to clear description, is rewritten to say an empty string clears it
-    (``_STRICT_DESCRIPTION_OVERRIDES``);
+  - descriptions that tell the model to *omit* a now-required key are
+    rewritten to explain strict null padding. Strict-only guidance can also
+    be added to an otherwise undescribed field (``_STRICT_DESCRIPTION_OVERRIDES``);
   - a parameterless tool carries exactly ``{"_elspeth_no_arguments": true}``
     on the wire. Its dedicated decode node validates this framing before
     returning the empty semantic object; MCP and NONE keep ``{}``.
@@ -223,11 +222,12 @@ class WireLimitsReport:
 
 # ---------------------------------------------------------------- omission prose
 
-# ``(tool, pointer into the function object) -> (exact old text, replacement)``.
+# ``(tool, pointer into the function object) -> (exact old text or absence, replacement)``.
 # The pointer ``/description`` is the tool description. Each entry is live:
-# a missing old text raises (a stale override), and so does an entry for a
-# tool that is not strict-capable. ``none`` keeps today's text.
-_STRICT_DESCRIPTION_OVERRIDES: Final[Mapping[tuple[str, str], tuple[str, str]]] = MappingProxyType(
+# the declared starting text or absence must match, and the tool must be
+# strict-capable. ``none`` keeps the flat text.
+_DescriptionOverrides = Mapping[tuple[str, str], tuple[str | None, str]]
+_STRICT_DESCRIPTION_OVERRIDES: Final[_DescriptionOverrides] = MappingProxyType(
     {
         ("get_pipeline_state", "/parameters/properties/component/description"): (
             "Accepted full-state aliases: omit component,",
@@ -248,8 +248,12 @@ _STRICT_DESCRIPTION_OVERRIDES: Final[Mapping[tuple[str, str], tuple[str, str]]] 
         # Strict decode turns a promoted null into an omission, so on this
         # dialect null leaves description unchanged and only "" clears it.
         ("set_metadata", "/description"): (
-            "Pass null or an empty string for description to clear it;",
-            "Pass an empty string for description to clear it (null leaves it unchanged);",
+            "Omit description to leave it unchanged. Pass an empty string to clear it.",
+            "Send null for an unchanged patch field. Send an empty string for description to clear it.",
+        ),
+        ("set_metadata", "/parameters/properties/patch/properties/description/description"): (
+            None,
+            "Send null to leave the description unchanged. Send an empty string to clear it.",
         ),
         ("request_interpretation_review", "/parameters/properties/kind/description"): (
             "and OMIT llm_draft — the server computes",
@@ -472,7 +476,7 @@ class _StrictProjection:
 
 
 def _resolve_description(function: dict[str, Any], tool: str, pointer: str) -> tuple[dict[str, Any], str]:
-    """Return the container and key of the description string at ``pointer``."""
+    """Return the description owner and key, even when the text is absent."""
     tokens = pointer.lstrip("/").split("/")
     container: Any = function
     for token in tokens[:-1]:
@@ -480,7 +484,7 @@ def _resolve_description(function: dict[str, Any], tool: str, pointer: str) -> t
             raise WireProjectionError(f"{tool}{pointer}: override pointer does not resolve")
         container = container[token]
     key = tokens[-1]
-    if type(container) is not dict or key not in container or type(container[key]) is not str:
+    if type(container) is not dict or key != "description":
         raise WireProjectionError(f"{tool}{pointer}: override pointer does not name a description")
     return container, key
 
@@ -488,12 +492,19 @@ def _resolve_description(function: dict[str, Any], tool: str, pointer: str) -> t
 def _apply_overrides(
     function: dict[str, Any],
     tool: str,
-    overrides: Mapping[tuple[str, str], tuple[str, str]],
+    overrides: _DescriptionOverrides,
 ) -> None:
     for (override_tool, pointer), (old, new) in overrides.items():
         if override_tool != tool:
             continue
         container, key = _resolve_description(function, tool, pointer)
+        if old is None:
+            if key in container:
+                raise WireProjectionError(f"{tool}{pointer}: stale description override (expected no description)")
+            container[key] = new
+            continue
+        if key not in container or type(container[key]) is not str:
+            raise WireProjectionError(f"{tool}{pointer}: override pointer does not name a description")
         if container[key].count(old) != 1:
             raise WireProjectionError(f"{tool}{pointer}: stale description override (old text not found exactly once)")
         container[key] = container[key].replace(old, new)
@@ -503,7 +514,7 @@ def project_tool(
     definition: Mapping[str, Any],
     dialect: ToolContractDialect,
     *,
-    overrides: Mapping[tuple[str, str], tuple[str, str]] = _STRICT_DESCRIPTION_OVERRIDES,
+    overrides: _DescriptionOverrides = _STRICT_DESCRIPTION_OVERRIDES,
 ) -> WireTool:
     """Project one flat registry definition onto the wire of ``dialect``."""
     name = definition["name"]
@@ -799,7 +810,7 @@ def build_wire_tool_defs(
     definitions: Sequence[Mapping[str, Any]],
     *,
     limits: WireLimits,
-    overrides: Mapping[tuple[str, str], tuple[str, str]] = _STRICT_DESCRIPTION_OVERRIDES,
+    overrides: _DescriptionOverrides = _STRICT_DESCRIPTION_OVERRIDES,
     omission_exceptions: Mapping[tuple[str, str], str] = _OMISSION_VOCABULARY_EXCEPTIONS,
 ) -> Mapping[ToolContractDialect, Mapping[str, WireTool]]:
     """Project, check and freeze every dialect's W for ``definitions``.

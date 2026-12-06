@@ -2,8 +2,7 @@
 
 Extracted from ``SourceIterationDriver.handle_quarantine_row`` (archived issue
 elspeth-27d7bfc14b). Source quarantine is a self-contained workflow — validate
-the destination and the plugin's error text, sanitize the row at the Tier-3
-boundary, then hand it to the processor's fenced quarantine ingest, which
+the destination and the plugin's error text, prepare the rejected row for storage, then hand it to the processor's fenced quarantine ingest, which
 records the row, its token, the FAILED source node_state, the DIVERT
 routing_event and a durable PENDING_SINK handoff in ONE transaction, and
 returns the token's sink-bound ``(FAILURE, QUARANTINED_AT_SOURCE)`` result for
@@ -21,8 +20,10 @@ from typing import TYPE_CHECKING
 from elspeth.contracts import SourceRow
 from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.events import RowCreated
+from elspeth.contracts.safe_validation_errors import escape_validation_error_text
 from elspeth.contracts.types import NodeID
-from elspeth.core.canonical import sanitize_for_canonical, stable_hash
+from elspeth.core.canonical import stable_hash
+from elspeth.core.quarantine_storable import storable_quarantine_row
 from elspeth.engine.orchestrator.ceremony import RunCeremony
 from elspeth.engine.orchestrator.run_state import LoopContext
 from elspeth.engine.orchestrator.types import RouteValidationError
@@ -44,10 +45,18 @@ QUARANTINE_ERROR_MAX_CHARS = 2000
 
 def _bound_quarantine_error(error_text: str) -> str:
     """Truncate over-long quarantine error text with an explicit marker."""
+    error_text = escape_validation_error_text(error_text)
     if len(error_text) <= QUARANTINE_ERROR_MAX_CHARS:
         return error_text
     elided = len(error_text) - QUARANTINE_ERROR_MAX_CHARS
-    return f"{error_text[:QUARANTINE_ERROR_MAX_CHARS]} [truncated {elided} chars]"
+    # The count includes the text displaced by the marker. Recompute it
+    # if making room for the marker adds another digit to the count.
+    while True:
+        marker = f" [truncated {elided} chars]"
+        kept = QUARANTINE_ERROR_MAX_CHARS - len(marker)
+        if len(error_text) - kept == elided:
+            return error_text[:kept] + marker
+        elided = len(error_text) - kept
 
 
 class QuarantineRouter:
@@ -85,7 +94,7 @@ class QuarantineRouter:
         1. Validate the quarantine destination and the plugin's error text
            (plugin bugs crash before any durable write)
         2. Bound the error text; resolve the ``__quarantine__`` DIVERT edge
-        3. Sanitize the row at the Tier-3 boundary
+        3. Prepare the rejected row for storage
         4. Fenced quarantine ingest (row + token + FAILED source state +
            DIVERT routing event + PENDING_SINK handoff, one transaction)
         5. Emit telemetry
@@ -150,11 +159,8 @@ class QuarantineRouter:
         validation_error_id = source_item.validation_error_id
         if validation_error_id is None:
             validation_error_id = loop_ctx.ctx.pop_pending_quarantine_validation_error_id(source_item.row)
-        # Sanitize quarantine data at Tier-3 boundary: replace non-finite
-        # floats (NaN, Infinity) with None so downstream canonical JSON
-        # and stable_hash operations succeed. The quarantine_error records
-        # what was originally wrong with the data.
-        sanitized_row = sanitize_for_canonical(source_item.row)
+        prepared = storable_quarantine_row(source_item.row)
+        content_hash = stable_hash(prepared.value)
 
         # ONE leader-fenced transaction (ADR-030 §C.4 row 9): the row, its
         # token, the FAILED source state, the DIVERT routing event and the
@@ -165,7 +171,8 @@ class QuarantineRouter:
             row_index=row_index,
             source_row_index=source_row_index,
             ingest_sequence=ingest_sequence,
-            row=sanitized_row,
+            row=prepared.value,
+            substitutions=prepared.substitutions,
             header_contract=source_item.quarantine_header_contract,
             validation_error_id=validation_error_id,
             quarantine_sink=quarantine_sink,
@@ -173,20 +180,13 @@ class QuarantineRouter:
             quarantine_edge_id=quarantine_edge_id,
         )
 
-        # Emit RowCreated telemetry AFTER Landscape recording succeeds.
-        # The row was already sanitized for Tier-3 non-canonical values
-        # (NaN/Infinity -> None) above, so stable_hash gives a single deterministic
-        # semantics for content_hash. No repr_hash fallback: after sanitization the
-        # only residual stable_hash failure is a structurally non-serializable type,
-        # which is a plugin-contract violation that must surface, not be masked by a
-        # second, divergent hash function recorded under the same field name.
         self._ceremony.emit_telemetry(
             RowCreated(
                 timestamp=datetime.now(UTC),
                 run_id=run_id,
                 row_id=result.token.row_id,
                 token_id=result.token.token_id,
-                content_hash=stable_hash(sanitized_row),
+                content_hash=content_hash,
             )
         )
         return result

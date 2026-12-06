@@ -50,6 +50,10 @@ class ExternalHeaderError(ValueError):
     """
 
 
+class UnencodableHeaderError(ExternalHeaderError):
+    """An original header spelling cannot be retained in the audit contract."""
+
+
 class FieldMappingCollisionError(ValueError):
     """Raised when field_mapping creates duplicate final field names.
 
@@ -79,9 +83,14 @@ def normalize_field_name(raw: str) -> str:
         Valid Python identifier
 
     Raises:
-        ExternalHeaderError: If header normalizes to empty string.
+        ExternalHeaderError: If the original header cannot be encoded as UTF-8 or normalizes to an empty string.
         ValueError: If the normalization algorithm produces an invalid identifier.
     """
+    # The audit contract retains the original spelling alongside the normalized key.
+    try:
+        str.encode(raw, "utf-8")
+    except UnicodeEncodeError:
+        raise UnencodableHeaderError("Header is not valid UTF-8") from None
     normalized = normalized_field_name_or_empty(raw)
 
     # Step 9: Validate non-empty result

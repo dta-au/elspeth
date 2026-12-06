@@ -1344,7 +1344,7 @@ def last_mutation_was_pending_proposal(tool_invocations: tuple[ComposerToolInvoc
         if invocation.result_canonical is None:
             return False
         payload = canonical_json_loads(invocation.result_canonical)
-        if type(payload) is not dict:
+        if type(payload) is not dict or "success" not in payload or payload["success"] is not True:
             return False
         data = payload["data"] if "data" in payload else None
         if type(data) is not dict:
@@ -1353,8 +1353,8 @@ def last_mutation_was_pending_proposal(tool_invocations: tuple[ComposerToolInvoc
     return False
 
 
-def _invocation_success_payload(invocation: ComposerToolInvocation) -> object:
-    if invocation.status is ComposerToolStatus.SUCCESS and invocation.result_canonical is not None:
+def _completed_invocation_payload(invocation: ComposerToolInvocation) -> object:
+    if invocation.status in (ComposerToolStatus.SUCCESS, ComposerToolStatus.FAILED) and invocation.result_canonical is not None:
         return canonical_json_loads(invocation.result_canonical)
     return None
 
@@ -1364,7 +1364,9 @@ def _failed_invocation_blocker(invocation: ComposerToolInvocation, payload: obje
         return f"{invocation.tool_name} failed before mutation ({invocation.error_class}: {invocation.error_message})."
     if invocation.status is ComposerToolStatus.PLUGIN_CRASH:
         return f"{invocation.tool_name} crashed before a safe mutation completed ({invocation.error_class}: {invocation.error_message})."
-    if type(payload) is dict and "success" in payload and payload["success"] is False:
+    if invocation.status is ComposerToolStatus.FAILED:
+        if type(payload) is not dict or "success" not in payload or payload["success"] is not False:
+            raise AuditIntegrityError("Failed composer invocation is missing its refusal payload")
         return f"{invocation.tool_name} returned success=false{_tool_failure_detail(payload)}"
     return None
 
@@ -1374,9 +1376,9 @@ def failed_composition_blocker(tool_invocations: tuple[ComposerToolInvocation, .
     for invocation in reversed(tool_invocations):
         if is_discovery_tool(invocation.tool_name):
             continue
-        payload = _invocation_success_payload(invocation)
+        payload = _completed_invocation_payload(invocation)
         match payload:
-            case {"data": {"status": "APPROVAL_REQUIRED"}}:
+            case {"success": True, "data": {"status": "APPROVAL_REQUIRED"}} if invocation.status is ComposerToolStatus.SUCCESS:
                 continue
         blocker = _failed_invocation_blocker(invocation, payload)
         if blocker is not None:
@@ -1393,7 +1395,7 @@ def blocking_result_from_tool_invocations(tool_invocations: tuple[ComposerToolIn
         # Cause and mask the failed build/edit call before it.
         if is_discovery_tool(invocation.tool_name):
             continue
-        payload = _invocation_success_payload(invocation)
+        payload = _completed_invocation_payload(invocation)
         blocker = _failed_invocation_blocker(invocation, payload)
         if blocker is not None:
             return blocker

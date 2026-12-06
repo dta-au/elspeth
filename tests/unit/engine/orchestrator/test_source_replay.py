@@ -13,10 +13,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from elspeth.contracts import PluginSchema, SourceRow
-from elspeth.contracts.audit import NodeStateFailed, ValidationErrorRecord
+from elspeth.contracts.audit import Edge, NodeStateFailed, RoutingEvent, ValidationErrorRecord
 from elspeth.contracts.contract_records import ValidationErrorWithContract
 from elspeth.contracts.coordination import CoordinationToken
-from elspeth.contracts.enums import NodeStateStatus, NodeType, RunMode, TerminalPath
+from elspeth.contracts.enums import NodeStateStatus, NodeType, RoutingMode, RunMode, TerminalPath
 from elspeth.contracts.errors import (
     AuditIntegrityError,
     ContractViolation,
@@ -24,6 +24,7 @@ from elspeth.contracts.errors import (
     MissingFieldViolation,
     TypeMismatchViolation,
     VerificationMismatchError,
+    source_quarantine_reason,
 )
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.schema_contract import SchemaContract
@@ -34,6 +35,7 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.row_data import RowDataResult, RowDataState
 from elspeth.engine.orchestrator.source_iteration import SourceIterationDriver
 from elspeth.engine.orchestrator.source_replay import _verified_rows, prepare_audited_sources, prepare_verified_sources, replay_source_rows
+from tests.fixtures.stores import MockPayloadStore
 
 
 class _ReplaySchema(PluginSchema):
@@ -45,7 +47,9 @@ def _bound_source_load(_ctx: PluginContext) -> object:
     raise AssertionError("signature-only source load")
 
 
-def _source_audit(*, payload: dict[str, object] | None = None) -> tuple[MagicMock, SimpleNamespace, SimpleNamespace]:
+def _source_audit(
+    *, payload: dict[str, object] | None = None, quarantine_run: str | None = None
+) -> tuple[MagicMock, SimpleNamespace, SimpleNamespace]:
     payload = {"value": 7} if payload is None else payload
     factory = MagicMock(spec=RecorderFactory)
     source = SimpleNamespace(
@@ -92,6 +96,16 @@ def _source_audit(*, payload: dict[str, object] | None = None) -> tuple[MagicMoc
     factory.query.get_tokens.return_value = []
     factory.data_flow.get_token_outcomes_for_row.return_value = []
     factory.data_flow.get_validation_errors_for_run.return_value = []
+    if quarantine_run is not None:
+        store = MockPayloadStore()
+        ref = store.store(canonical_json(source_quarantine_reason("bad value", ())).encode("utf-8"))
+        # Track the required read independently of calls to the rest of the store.
+        factory.payload_store.retrieve = MagicMock(name="retrieve", spec=store.retrieve, wraps=store.retrieve)
+        now = datetime.now(UTC)
+        edge = Edge("edge-q", quarantine_run, "source-old", "sink-q", "__quarantine__", RoutingMode.DIVERT, now)
+        event = RoutingEvent("event-1", "state-1", edge.edge_id, "group-1", 0, RoutingMode.DIVERT, now, reason_hash=ref, reason_ref=ref)
+        factory.query.get_routing_events.side_effect = {event.state_id: [event]}.__getitem__
+        factory.data_flow.get_edge.side_effect = {edge.edge_id: edge}.__getitem__
     return factory, source, row
 
 
@@ -231,7 +245,7 @@ def _validation_record(original: object, *, destination: str = "quarantine", err
 
 
 def test_replay_reconstructs_quarantined_row() -> None:
-    factory, source, row = _source_audit(payload={"_raw": "bad"})
+    factory, source, row = _source_audit(payload={"_raw": "bad"}, quarantine_run="previous-run")
     row.source_data_hash = stable_hash({"_raw": "bad"})
     factory.query.get_tokens.return_value = [SimpleNamespace(token_id="source-token")]
     factory.query.get_node_states_for_token.return_value = [_failed_source_state()]
@@ -254,7 +268,7 @@ def test_replay_reconstructs_quarantined_row() -> None:
 @pytest.mark.parametrize("original", [None, ["bad"], [{"key": ["nested"]}], {"_raw": ["bad"]}])
 def test_replay_reconstructs_original_json_quarantine_shape(original: object) -> None:
     stored = original if type(original) is dict else {"_raw": original}
-    factory, source, _row = _source_audit(payload=stored)
+    factory, source, _row = _source_audit(payload=stored, quarantine_run="previous-run")
     factory.query.get_tokens.return_value = [SimpleNamespace(token_id="source-token")]
     factory.query.get_node_states_for_token.return_value = [_failed_source_state()]
     factory.data_flow.get_token_outcomes_for_row.return_value = [
@@ -275,7 +289,7 @@ def test_replay_reconstructs_original_json_quarantine_shape(original: object) ->
 @pytest.mark.parametrize("original", [None, ["bad"], {"_raw": ["bad"]}])
 def test_replay_restores_complete_validation_ledger_with_new_error_ids(original: object) -> None:
     stored = original if type(original) is dict else {"_raw": original}
-    factory, source, _row = _source_audit(payload=stored)
+    factory, source, _row = _source_audit(payload=stored, quarantine_run="previous-run")
     factory.query.get_tokens.return_value = [SimpleNamespace(token_id="source-token")]
     factory.query.get_node_states_for_token.return_value = [_failed_source_state()]
     factory.data_flow.get_token_outcomes_for_row.return_value = [
@@ -316,7 +330,7 @@ def test_replay_restores_complete_validation_ledger_with_new_error_ids(original:
     ],
 )
 def test_replay_refuses_corrupt_quarantine_validation_ledger(corruption: dict[str, object], reason: str) -> None:
-    factory, source, _row = _source_audit(payload={"_raw": None})
+    factory, source, _row = _source_audit(payload={"_raw": None}, quarantine_run="previous-run")
     factory.query.get_tokens.return_value = [SimpleNamespace(token_id="source-token")]
     factory.query.get_node_states_for_token.return_value = [_failed_source_state()]
     factory.data_flow.get_token_outcomes_for_row.return_value = [

@@ -588,7 +588,7 @@ async def test_discovery_outer_fault_preserves_prior_success_and_completed_refus
     assert [inv.tool_call_id for inv in recorder.invocations] == ["discovery_prior", "discovery_refused", "discovery_fault"]
     assert [inv.status for inv in recorder.invocations] == [
         ComposerToolStatus.SUCCESS,
-        ComposerToolStatus.SUCCESS,
+        ComposerToolStatus.FAILED,
         ComposerToolStatus.PLUGIN_CRASH,
     ]
     assert [inv.version_after for inv in recorder.invocations] == [18, 18, None]

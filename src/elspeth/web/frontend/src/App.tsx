@@ -196,6 +196,7 @@ function App() {
   const createSession = useSessionStore((s) => s.createSession);
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
   const sessionError = useSessionStore((s) => s.error);
+  const earlierReleaseConversation = useSessionStore((s) => s.earlierReleaseConversation);
   const clearSessionError = useSessionStore((s) => s.clearError);
   const compositionState = useSessionStore((s) => s.compositionState);
   const sessionsLoaded = useSessionStore((s) => s.sessionsLoaded);
@@ -769,6 +770,23 @@ function App() {
           onOpenLibrary={openLibrary}
           onOpenPeopleAccess={canAdministerPeople ? openPeopleAccess : undefined}
         />
+        {/* Keep the way out visible even with the authoring pane collapsed. */}
+        {activeSessionId !== null && earlierReleaseConversation !== null && (
+          <AlertBanner
+            action={
+              <Button
+                variant="bare"
+                type="button"
+                className="alert-banner-action"
+                onClick={() => void createSession()}
+              >
+                Start a new session
+              </Button>
+            }
+          >
+            {earlierReleaseConversation}
+          </AlertBanner>
+        )}
         {/* Chat owns errors while a session is active. The landing, tutorial
             and empty workspace must also surface failures before one exists. */}
         {activeSessionId === null && sessionError && (

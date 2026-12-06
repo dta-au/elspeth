@@ -555,7 +555,7 @@ class AdvisorCheckpointOwner:
         (timeouts, auth errors, malformed responses) just as cleanly as
         the success path. The outer ``ComposerToolInvocation`` record is
         the caller's responsibility: success and recognised provider failure
-        close with ``finish_success`` because both are explicit tool feedback;
+        close with ``finish_advisor_disposition`` because both are explicit tool feedback;
         an unclassified first-party failure closes with
         ``finish_plugin_crash`` and propagates after P4.
 

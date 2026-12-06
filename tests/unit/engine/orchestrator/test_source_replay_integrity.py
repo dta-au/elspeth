@@ -8,7 +8,7 @@ import traceback
 from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 
@@ -162,7 +162,7 @@ def test_multisource_admission_preserves_the_audited_source_order(corruption: st
 
 def _quarantine_audit(*, original: object = "bad") -> tuple[MagicMock, SimpleNamespace, SimpleNamespace]:
     payload = original if type(original) is dict else {"_raw": original}
-    factory, source, row = _source_audit(payload=payload)
+    factory, source, row = _source_audit(payload=payload, quarantine_run="previous-run")
     # Reuse the fixture's token-shaped record; do not introduce structural
     # stand-ins for the production failure record, which is nominally checked.
     token = copy.copy(row)
@@ -293,6 +293,9 @@ def test_quarantine_admission_requires_one_complete_original_decision(corruption
     assert factory.query.get_row_data.return_value.data == retained_payload
     assert factory.execution.mock_calls == []
     assert factory.payload_store.mock_calls == []
+    reason_ref = stable_hash({"quarantine_error": "bad value"})
+    expected_reads = [call(reason_ref)] if corruption in {"row-hash", "missing-validation", "divergent-validation"} else []
+    assert factory.payload_store.retrieve.call_args_list == expected_reads
 
 
 @pytest.mark.parametrize("original", ["bad", {"_raw": "bad"}], ids=["primitive", "single-key-dictionary"])

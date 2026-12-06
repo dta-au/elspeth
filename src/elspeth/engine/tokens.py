@@ -18,7 +18,7 @@ from elspeth.contracts import AggregationParentDisposition, CoalesceParentComple
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import FrameKind, RoutingMode, TerminalOutcome, TerminalPath
-from elspeth.contracts.errors import ExecutionError, OrchestrationInvariantError, SourceQuarantineReason
+from elspeth.contracts.errors import ExecutionError, OrchestrationInvariantError, source_quarantine_reason
 from elspeth.contracts.identity import LineageFrame, innermost_own_frame, truncate_at_closer_frame
 from elspeth.contracts.results import RowResult
 from elspeth.contracts.scheduler import BarrierEmission, SourceIngestSpec, TokenWorkItem
@@ -31,6 +31,7 @@ from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.engine._error_hash import compute_error_hash
 
 if TYPE_CHECKING:
+    from elspeth.contracts.errors import QuarantineSubstitution
     from elspeth.core.landscape.execution_repository import ExecutionRepository
     from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 
@@ -72,6 +73,7 @@ def ingest_source_quarantine(
     validation_error_id: str | None,
     quarantine_sink: str,
     quarantine_error: str,
+    substitutions: tuple[QuarantineSubstitution, ...],
     quarantine_edge_id: str,
     terminal_step_index: int,
 ) -> RowResult:
@@ -94,7 +96,7 @@ def ingest_source_quarantine(
         source_state_id,
         quarantine_edge_id,
         RoutingMode.DIVERT,
-        SourceQuarantineReason(quarantine_error=quarantine_error),
+        source_quarantine_reason(quarantine_error, substitutions),
         run_id=coordination_token.run_id,
         owner="ingest_source_quarantine",
     )

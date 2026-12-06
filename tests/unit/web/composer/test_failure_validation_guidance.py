@@ -13,15 +13,21 @@ options fail plugin validation.
 ``ToolResult.validation_guidance`` closes that gap the same way
 ``plugin_schemas`` closed the option-shape one: a failed MUTATION carries the
 catalogue's ``(explanation, suggested_fix)`` for every resolvable code, plus
-the explain-tool pointer when some entry resolved to nothing.
+the explain-tool pointer when an exact lookup can expand the remaining entries.
 """
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
+import pytest
+
+from elspeth.composer_mcp.server import create_server
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService
+from elspeth.web.composer.error_codes import NON_EMITTING_REGISTERED_ERROR_CODES, REGISTERED_ERROR_CODES
 from elspeth.web.composer.redaction import redact_tool_call_response
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.state import (
@@ -31,6 +37,7 @@ from elspeth.web.composer.state import (
     ValidationSummary,
 )
 from elspeth.web.composer.tools import execute_tool as _strict_execute_tool
+from elspeth.web.composer.tools import generation
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.composer.tools._dispatch import finalize_tool_result
 from elspeth.web.composer.tools.generation import (
@@ -38,7 +45,9 @@ from elspeth.web.composer.tools.generation import (
     build_validation_guidance,
     explain_validation_code,
 )
+from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.unit.composer_mcp.test_call_tool_audit import _call_handler
 from tests.unit.web.composer.test_tools import _mock_catalog
 
 
@@ -99,6 +108,69 @@ def _invalid_source_options_set_pipeline(catalog: CatalogService) -> dict[str, A
     return payload
 
 
+@pytest.mark.asyncio
+async def test_mcp_clear_source_can_explain_the_pluginless_transform_error(tmp_path: Path) -> None:
+    server = create_server(create_catalog_service(), tmp_path, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    opened = await _call_handler(server.request_handlers, "new_session", {"name": "Validation guidance"})
+    assert json.loads(opened.root.content[0].text)["success"]
+    upserted = await _call_handler(
+        server.request_handlers,
+        "upsert_node",
+        {"id": "pluginless", "node_type": "transform", "input": "rows", "on_success": "out", "on_error": "discard"},
+    )
+    assert json.loads(upserted.root.content[0].text)["success"]
+    cleared = await _call_handler(server.request_handlers, "clear_source", {})
+    rejection = json.loads(cleared.root.content[0].text)
+    assert rejection["success"] is False
+    code = next(entry["error_code"] for entry in rejection["validation"]["errors"] if entry["component"] == "node:pluginless")
+    assert code == "transform_missing_plugin"
+    guidance = rejection["validation_guidance"]
+    assert code not in guidance["codes"]
+    assert guidance["explain_tool"] == EXPLAIN_TOOL_GUIDANCE
+
+    explained = await _call_handler(server.request_handlers, "explain_validation_error", {"error_text": code})
+    assert not explained.root.isError
+    data = json.loads(explained.root.content[0].text)["data"]
+    assert data.get("error_code") == code, data["explanation"]
+    assert "transform" in data["explanation"].lower() and "plugin" in data["explanation"].lower()
+
+
+def test_every_code_emitted_by_guidance_has_a_named_explanation() -> None:
+    catalog = _mock_catalog()
+    state = _empty_state()
+    assert NON_EMITTING_REGISTERED_ERROR_CODES <= REGISTERED_ERROR_CODES
+    unadvertised = []
+    unexplained = []
+    for code in sorted(REGISTERED_ERROR_CODES):
+        guidance = build_validation_guidance((code,))
+        assert guidance is not None
+        advertised = code in guidance["codes"] or "explain_tool" in guidance
+        named = execute_tool("explain_validation_error", {"error_text": code}, state, catalog)
+        if code in NON_EMITTING_REGISTERED_ERROR_CODES:
+            assert not advertised
+            assert "error_code" not in named.data
+            continue
+        if not named.success or named.data.get("error_code") != code:
+            unexplained.append(code)
+        if not advertised:
+            unadvertised.append(code)
+    assert not unexplained, f"Emittable codes without an exact explanation: {unexplained}"
+    assert not unadvertised, f"Emittable codes unavailable through guidance: {unadvertised}"
+    inline_codes = {code for code, _ in generation.validation_guidance_items()}
+    assert not inline_codes.intersection(generation.EXACT_VALIDATION_EXPLANATION_FACTS)
+    assert (
+        inline_codes | generation.EXACT_VALIDATION_EXPLANATION_FACTS.keys() == REGISTERED_ERROR_CODES - NON_EMITTING_REGISTERED_ERROR_CODES
+    )
+
+
+def test_registry_coverage_detects_a_missing_explanation(monkeypatch: pytest.MonkeyPatch) -> None:
+    facts = dict(generation.EXACT_VALIDATION_EXPLANATION_FACTS)
+    del facts["transform_missing_plugin"]
+    monkeypatch.setattr(generation, "EXACT_VALIDATION_EXPLANATION_FACTS", facts)
+    with pytest.raises(AssertionError, match=r"Emittable codes without an exact explanation: .*transform_missing_plugin"):
+        test_every_code_emitted_by_guidance_has_a_named_explanation()
+
+
 class TestFreeformRejectionCarriesCataloguedRepairText:
     def test_invalid_source_options_carry_the_catalogued_fix(self) -> None:
         """The production symptom: the rejection now ships its own repair text."""
@@ -141,24 +213,29 @@ class TestFreeformRejectionCarriesCataloguedRepairText:
 
 
 class TestValidationGuidanceBuilder:
-    def test_unresolved_code_earns_the_explain_tool_pointer(self) -> None:
-        """An unresolved code is the one case where the call can still add something.
-
-        The tool also matches on the full validator message, which the freeform
-        envelope carries and the code lookup cannot use.
-        """
-        guidance = build_validation_guidance(["no_source_configured", "code_the_catalogue_does_not_know"])
+    def test_named_on_request_code_earns_the_explain_tool_pointer(self) -> None:
+        guidance = build_validation_guidance(["no_source_configured", "transform_missing_plugin"])
 
         assert guidance is not None
         assert set(guidance["codes"]) == {"no_source_configured"}
         assert guidance["explain_tool"] == EXPLAIN_TOOL_GUIDANCE
 
-    def test_entries_without_a_code_earn_the_pointer(self) -> None:
-        guidance = build_validation_guidance([None])
+    def test_codeless_entry_does_not_suppress_the_explain_tool(self) -> None:
+        guidance = build_validation_guidance([None, "transform_missing_plugin"])
 
         assert guidance is not None
-        assert guidance["codes"] == {}
-        assert guidance["explain_tool"] == EXPLAIN_TOOL_GUIDANCE
+        assert "explain_tool" in guidance
+
+    def test_codeless_entries_do_not_earn_the_explain_tool(self) -> None:
+        assert build_validation_guidance([None]) == {"codes": {}}
+
+    @pytest.mark.parametrize("unresolved", ["code_the_catalogue_does_not_know", *sorted(NON_EMITTING_REGISTERED_ERROR_CODES)])
+    def test_unresolvable_code_suppresses_the_explain_tool(self, unresolved: str) -> None:
+        guidance = build_validation_guidance(["no_source_configured", "transform_missing_plugin", unresolved])
+
+        assert guidance is not None
+        assert set(guidance["codes"]) == {"no_source_configured"}
+        assert "explain_tool" not in guidance
 
     def test_no_entries_yields_no_payload(self) -> None:
         assert build_validation_guidance([]) is None
@@ -168,6 +245,7 @@ class TestValidationGuidanceBuilder:
 
         assert guidance is not None
         assert list(guidance["codes"]) == ["no_sinks_configured"]
+        assert "explain_tool" not in guidance
 
     def test_every_value_is_verbatim_catalogue_text(self) -> None:
         """The field carries STATIC catalogue text and nothing else.
@@ -260,7 +338,6 @@ class TestValidationGuidanceSeesTheNormalizedErrorSet:
         )
         assert build_validation_guidance(entry.error_code for entry in handler_result.validation.errors) == {
             "codes": {},
-            "explain_tool": EXPLAIN_TOOL_GUIDANCE,
         }, "precondition: the pre-normalization set resolves to nothing"
 
         finalized = finalize_tool_result(

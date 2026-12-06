@@ -56,6 +56,13 @@ const LLM_AUTH_ERROR_MESSAGE =
 const GRAPH_UNAVAILABLE_MESSAGE =
   "The saved graph is unavailable. You can ask Composer to recover a saved draft.";
 
+function earlierReleaseConversationMessage(error: unknown): string | null {
+  return typeof error === "object" && error !== null &&
+    "earlier_release_conversation" in error && typeof error.earlier_release_conversation === "string"
+    ? error.earlier_release_conversation
+    : null;
+}
+
 type UnavailableCompositionHead = { sessionId: string; state_id: string; version: number };
 
 async function readCompositionSnapshot(sessionId: string, signal?: AbortSignal): Promise<{
@@ -776,6 +783,7 @@ interface SessionState {
   setComposerAdvisorModel: (model: string | null) => void;
   stateVersions: CompositionStateVersion[];
   error: string | null;
+  earlierReleaseConversation: string | null;
   /**
    * Optional structured detail rows rendered as bullet points beneath
    * `error` in the error banner. Populated when an ApiError carries
@@ -903,6 +911,7 @@ const initialState = {
   stateVersions: [] as CompositionStateVersion[],
   historyStatus: "idle" as const,
   error: null as string | null,
+  earlierReleaseConversation: null as string | null,
   errorDetails: null as string[] | null,
   selectedNodeId: null as string | null,
   authoringFocusRequested: false,
@@ -1063,6 +1072,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       historyStatus: "idle",
       isComposing: false,
       error: null,
+      earlierReleaseConversation: null,
       errorDetails: null,
       selectedNodeId: null, // Clear selection for new session
       // A collapsed authoring pane is a GLOBAL persisted preference
@@ -1110,6 +1120,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
                 composerProgress: null,
                 stateVersions: [],
                 isComposing: false,
+                earlierReleaseConversation: null,
                 selectedNodeId: null,
                 ...clearedRecoveryState(),
               }
@@ -1174,6 +1185,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       historyStatus: "idle",
       isComposing: composerSessionHasCustody(id),
       error: null,
+      earlierReleaseConversation: null,
       errorDetails: null,
       selectedNodeId: null,
       ...clearedRecoveryState(),
@@ -1225,8 +1237,10 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         return;
       }
       if (sessionPublicationIsCurrent(id, selectionGeneration)) {
+        const earlierReleaseConversation = earlierReleaseConversationMessage(err);
         set({
-          error: "Failed to load session. Please refresh the page.",
+          error: earlierReleaseConversation === null ? "Failed to load session. Please refresh the page." : null,
+          earlierReleaseConversation,
           compositionStateLoaded: false,
         });
       }
@@ -1249,6 +1263,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       stateVersions: [],
       isComposing: false,
       error: null,
+      earlierReleaseConversation: null,
       selectedNodeId: null,
       ...clearedRecoveryState(),
     });
@@ -1275,6 +1290,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       stateVersions: [],
       isComposing: false,
       error: null,
+      earlierReleaseConversation: null,
       selectedNodeId: null,
       ...clearedRecoveryState(),
     });
@@ -1796,7 +1812,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     const retry = acquisition.handle;
     let responseReceived = false;
     let childPublished = false;
-    set({ isComposing: true, error: null });
+    set({ isComposing: true, error: null, earlierReleaseConversation: null });
     try {
       const result = await api.forkFromMessage(
         activeSessionId,
@@ -1864,6 +1880,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           stateVersions: [],
           isComposing: false,
           error: null,
+          earlierReleaseConversation: null,
           selectedNodeId: null,
           ...clearedRecoveryState(),
         };
@@ -1875,6 +1892,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       useBlobStore.getState().loadBlobs(result.session_id);
       void useInterpretationEventsStore.getState().refreshAll(result.session_id);
     } catch (err) {
+      const earlierReleaseConversation = earlierReleaseConversationMessage(err);
       if (childPublished && get().activeSessionId !== activeSessionId) {
         clearSessionOperationRetry(retry);
       }
@@ -1889,7 +1907,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         set({
           isComposing: false,
           composerProgress: null,
-          error: "Failed to fork conversation. Please try again.",
+          error: earlierReleaseConversation === null ? "Failed to fork conversation. Please try again." : null,
+          earlierReleaseConversation,
         });
       }
     }

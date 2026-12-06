@@ -2,7 +2,8 @@
 
 Pins the structural guarantee that the try/finally envelope around the
 dispatch ALWAYS records before the coroutine yields, on every exit path
-(SUCCESS / ARG_ERROR / PLUGIN_CRASH). Mirrors AuditedLLMClient pattern.
+(SUCCESS / FAILED / ARG_ERROR / PLUGIN_CRASH / CANCELLED).
+Mirrors AuditedLLMClient pattern.
 
 If a future refactor replaces try/finally with try/except, these tests
 are the canary that catches the regression.
@@ -23,6 +24,7 @@ from pydantic import ValidationError as PydanticValidationError
 from elspeth.composer_mcp.server import create_server
 from elspeth.composer_mcp.session import SessionManager
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
+from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
 from elspeth.web.composer.protocol import ToolArgumentError
@@ -579,8 +581,18 @@ async def test_patch_output_options_missing_patch_records_arg_error_after_existi
     catalog = create_catalog_service()
     with tempfile.TemporaryDirectory() as td:
         scratch = Path(td)
+        data_root = scratch / "data"
+        data_root.mkdir()
         probe = _ProbeRecorder()
-        server = create_server(catalog, scratch, recorder=probe, runtime_preflight=None, runtime_preflight_settings_hash=None)
+        # A local sink path needs a configured data root, or the seed is refused and no output exists.
+        server = create_server(
+            catalog,
+            scratch,
+            recorder=probe,
+            runtime_preflight=None,
+            runtime_preflight_settings_hash=None,
+            mcp_root_authority=McpConfiguredRootAuthority(data_root),
+        )
         seeded = await _call_handler(server.request_handlers, "set_output", _valid_csv_output_args())
         response = await _call_handler(server.request_handlers, "patch_output_options", {"sink_name": "main"})
 
@@ -652,13 +664,13 @@ async def test_set_pipeline_output_without_options_preserves_collision_control_e
         )
 
     call_result = response.root
-    assert call_result.isError is not True
+    assert call_result.isError is True
     payload = json.loads(call_result.content[0].text)
     assert payload["success"] is False
     assert "collision_policy" in payload["error"]
     assert len(probe.invocations) == 1
     inv = probe.invocations[0]
-    assert inv.status == ComposerToolStatus.SUCCESS
+    assert inv.status == ComposerToolStatus.FAILED
     assert inv.result_canonical is not None
     recorded_payload = json.loads(inv.result_canonical)
     assert recorded_payload["success"] is False
@@ -1171,7 +1183,7 @@ async def test_set_pipeline_output_option_presence_preserves_strict_web_and_flat
     probe = _ProbeRecorder()
     server = create_server(catalog, tmp_path, recorder=probe, runtime_preflight=None, runtime_preflight_settings_hash=None)
     flat = await _call_handler(server.request_handlers, tool_name, arguments)
-    assert not flat.root.isError
+    assert flat.root.isError is True
     mcp_response = json.loads(flat.root.content[0].text)
 
     settings = composer_helpers._make_settings(
@@ -1217,7 +1229,7 @@ async def test_set_pipeline_output_option_presence_preserves_strict_web_and_flat
 
     web_invocation = next(invocation for invocation in web.tool_invocations if invocation.tool_name == tool_name)
     for invocation in (probe.invocations[0], web_invocation):
-        assert invocation.status == ComposerToolStatus.SUCCESS
+        assert invocation.status == ComposerToolStatus.FAILED
         assert invocation.arguments_canonical is not None
         saved_output = json.loads(invocation.arguments_canonical)["outputs"][0]
         assert ("options" in saved_output) is supplied

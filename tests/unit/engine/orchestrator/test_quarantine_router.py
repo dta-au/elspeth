@@ -25,6 +25,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from elspeth.contracts import SourceRow
+from elspeth.contracts.errors import QuarantineSubstitution
 from elspeth.contracts.events import RowCreated
 from elspeth.contracts.types import NodeID
 from elspeth.engine.orchestrator.ceremony import RunCeremony
@@ -88,6 +89,25 @@ def _route(
     )
 
 
+@pytest.mark.parametrize("prefix", ["", "a" * QUARANTINE_ERROR_MAX_CHARS])
+def test_quarantine_error_escape_is_stable_for_replay(prefix):
+    from elspeth.contracts.safe_validation_errors import escape_validation_error_text
+    from elspeth.engine.orchestrator.quarantine_router import _bound_quarantine_error
+
+    raw = prefix + "é\ud800\0" + r"\x00"
+    persisted = escape_validation_error_text(raw)
+    assert persisted == prefix + "é" + r"\ud800\x00\x00"
+    assert escape_validation_error_text(persisted) == persisted
+    bounded = _bound_quarantine_error(raw)
+    assert bounded == _bound_quarantine_error(persisted)
+    if prefix:
+        retained, marker = bounded.split(" [truncated ")
+        assert persisted.startswith(retained)
+        assert marker == f"{len(persisted) - len(retained)} chars]"
+    else:
+        assert bounded == persisted
+
+
 class TestQuarantineRouteValidation:
     """The reachable plugin-bug branches raise before any durable write."""
 
@@ -131,6 +151,23 @@ class TestQuarantineRouteValidation:
         assert processor.calls == []
 
 
+def test_hash_refusal_precedes_ingest(monkeypatch):
+    processor = _RecordingProcessor()
+    ceremony = MagicMock(spec=RunCeremony)
+    router = QuarantineRouter(ceremony=ceremony)
+    item = SourceRow.quarantined(row={"value": float("nan")}, error="bad", destination="quarantine", source_row_index=0)
+
+    def refuse_hash(value):
+        assert value == {"value": None}
+        raise ValueError("hash refused")
+
+    monkeypatch.setattr("elspeth.engine.orchestrator.quarantine_router.stable_hash", refuse_hash)
+    with pytest.raises(ValueError, match="hash refused"):
+        _route(router, _make_loop_ctx(processor), item, source=_make_source())
+    assert processor.calls == []
+    ceremony.emit_telemetry.assert_not_called()
+
+
 class TestQuarantineHappyPath:
     """A valid quarantined row is handed to the fenced ingest and returned as a result."""
 
@@ -152,6 +189,7 @@ class TestQuarantineHappyPath:
             "ingest_sequence": 7,
             # Tier-3 sanitisation happened before the durable write.
             "row": {"amount": None},
+            "substitutions": (QuarantineSubstitution("/amount", "builtins.float", "nan"),),
             "header_contract": None,
             "validation_error_id": "verr-1",
             "quarantine_sink": "quarantine",
@@ -179,6 +217,5 @@ class TestQuarantineHappyPath:
         # ONE bounded text feeds the node_state error, the DIVERT reason, the
         # pending-sink message and the error hash (all derived in the ingest).
         bounded = processor.calls[0]["quarantine_error"]
-        assert len(bounded) <= QUARANTINE_ERROR_MAX_CHARS + 200
-        assert bounded.startswith("x" * QUARANTINE_ERROR_MAX_CHARS)
-        assert bounded.endswith("chars]")
+        marker = " [truncated 5023 chars]"
+        assert bounded == "x" * (QUARANTINE_ERROR_MAX_CHARS - len(marker)) + marker

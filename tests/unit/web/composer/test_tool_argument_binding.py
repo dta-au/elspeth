@@ -38,6 +38,7 @@ from elspeth.web.composer.tools.declarations import (
     ToolKind,
     derive_handler_map_for,
 )
+from elspeth_lints.core.ast_walker import iter_python_files
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_tool_path_parity import FIXTURE_PLANES, FIXTURES
 from tests.unit.web.composer.test_tools import _empty_state
@@ -714,7 +715,7 @@ def _assert_execute_call_flags(path: str, calls: Iterable[ast.Call]) -> int:
 
 def test_production_execute_tool_callers_enable_schema_validation() -> None:
     measured: Counter[str] = Counter()
-    for source in _SRC.rglob("*.py"):
+    for source in iter_python_files(_SRC):
         relative = source.relative_to(_SRC).as_posix()
         count = _assert_execute_call_flags(relative, _execute_calls(ast.parse(source.read_text())))
         if count:

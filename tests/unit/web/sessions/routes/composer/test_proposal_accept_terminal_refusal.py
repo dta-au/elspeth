@@ -24,7 +24,6 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.plugin_capabilities import ControlMode
 from elspeth.web.async_workers import run_sync_in_worker
-from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
@@ -144,17 +143,16 @@ def test_legacy_queue_scope_replay_terminalizes_without_changing_private_composi
 
 
 @pytest.mark.parametrize(
-    ("tool_name", "arguments", "changed"),
+    ("arguments", "changed"),
     [
-        ("get_pipeline_state", {}, False),
-        ("set_metadata", {"patch": {}}, False),
-        ("set_metadata", {"patch": {"name": "accepted-proposal"}}, False),
-        ("set_metadata", {"patch": {"name": "actually changed"}}, True),
+        ({"patch": {}}, False),
+        ({"patch": {"name": "accepted-proposal"}}, False),
+        ({"patch": {"name": "actually changed"}}, True),
     ],
-    ids=["same-version", "empty-patch", "same-value-version-increment", "changed"],
+    ids=["empty-patch", "same-value-version-increment", "changed"],
 )
 def test_content_identity_controls_legacy_accept(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool_name: str, arguments: dict[str, Any], changed: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arguments: dict[str, Any], changed: bool
 ) -> None:
     app, service = _make_app(tmp_path)
     client = TestClient(app)
@@ -167,7 +165,7 @@ def test_content_identity_controls_legacy_accept(
     assert seeded.status_code == 200, seeded.text
     before = asyncio.run(service.get_current_state(session_id))
     assert before is not None
-    proposal = _proposal(service, session_id, tool_name, arguments, before.id)
+    proposal = _proposal(service, session_id, "set_metadata", arguments, before.id)
     endpoint = f"/api/sessions/{session_id}/proposals/{proposal.id}/accept"
     preflights = []
     dispatches = []
@@ -193,7 +191,7 @@ def test_content_identity_controls_legacy_accept(
         assert response.json()["detail"]["error_type"] == "proposal_no_change"
     assert len(dispatches) == 1
     assert dispatches[0].success
-    assert (dispatches[0].updated_state.version == before.version) == (tool_name == "get_pipeline_state")
+    assert dispatches[0].updated_state.version > before.version
     assert len(preflights) == int(changed)
     after = asyncio.run(service.get_current_state(session_id))
     assert after is not None
@@ -307,18 +305,15 @@ def test_legacy_accept_refuses_required_controls_before_the_no_change_check(
 def test_real_malformed_handler_arguments_terminalize_without_leaking_cause(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     app, service = _make_app(tmp_path)
     client = TestClient(app)
-    session_id = UUID(client.post("/api/sessions", json={"title": "Malformed blob"}).json()["id"])
-    message = asyncio.run(service.add_message(session_id, "user", "Create a blob", writer_principal="route_user_message"))
-    proposal = _proposal(
-        service, session_id, "create_blob", {"filename": "..", "mime_type": "text/csv", "content": "PRIVATE"}, user_message_id=message.id
-    )
+    session_id = UUID(client.post("/api/sessions", json={"title": "Malformed metadata"}).json()["id"])
+    # A whitespace-only name passes the declaration's string schema but not the handler model.
+    proposal = _proposal(service, session_id, "set_metadata", {"patch": {"name": " ", "description": "PRIVATE"}})
     endpoint = f"/api/sessions/{session_id}/proposals/{proposal.id}/accept"
     response = client.post(endpoint)
     assert response.status_code == 422, response.text
     assert response.json()["detail"]["error_type"] == "proposal_argument_invalid"
-    assert "filename" in response.json()["detail"]["detail"]
+    assert "set_metadata arguments" in response.json()["detail"]["detail"]
     assert "PRIVATE" not in response.text
-    assert "'..'" not in response.text
     events = [event for event in asyncio.run(service.list_proposal_events(session_id)) if event.proposal_id == proposal.id]
     assert [event.event_type for event in events] == ["proposal.created", "proposal.rejected"]
     assert events[-1].actor == "system:argument-invalid:user:alice"
@@ -385,46 +380,6 @@ def test_unexpected_dispatch_value_error_is_not_terminalized(tmp_path: Path, mon
     assert [event.event_type for event in asyncio.run(service.list_proposal_events(session_id))] == ["proposal.created"]
 
 
-@pytest.mark.parametrize("staged_before_any_state", [False, True], ids=["staged-on-state", "staged-before-any-state"])
-def test_legacy_create_blob_keeps_existing_acceptance_refusal_without_noop_rejection(tmp_path: Path, staged_before_any_state: bool) -> None:
-    # Blob-store-only tools never change the graph, so a blob proposal staged
-    # before the session had any state is not refused as stale by the base
-    # guard; it keeps the same outcome as one staged on the current state.
-    app, service = _make_app(tmp_path)
-    client = TestClient(app)
-    session_id = UUID(client.post("/api/sessions", json={"title": "Legacy blob"}).json()["id"])
-    before = asyncio.run(
-        _save_composition_state(
-            service, session_id, CompositionStateData(metadata_={"name": "Blob", "description": ""}), provenance="session_seed"
-        )
-    )
-    message = asyncio.run(service.add_message(session_id, "user", "Create a report", writer_principal="route_user_message"))
-    proposal = _proposal(
-        service,
-        session_id,
-        "create_blob",
-        {"filename": "report.csv", "mime_type": "text/csv", "content": "value\n1\n"},
-        None if staged_before_any_state else before.id,
-        user_message_id=message.id,
-    )
-    response = client.post(f"/api/sessions/{session_id}/proposals/{proposal.id}/accept")
-    # create_blob is not an approval-required tool and has no proposal-effect
-    # receipt. Legacy replay can write the blob, but cannot commit acceptance.
-    # Preserve that refusal rather than falsely terminalizing durable work as
-    # a graph no-op. Update/delete receipts support actual acceptance.
-    assert response.status_code == 409, response.text
-    assert response.json()["detail"] == "Accepted proposal did not change composition state."
-    assert asyncio.run(service.get_current_state(session_id)) == before
-    blobs = asyncio.run(BlobServiceImpl(service._engine, tmp_path).list_blobs(session_id))
-    assert len(blobs) == 1
-    assert Path(blobs[0].storage_path).read_text(encoding="utf-8") == "value\n1\n"
-    assert blobs[0].creating_provider == "test"
-    assert [event.event_type for event in asyncio.run(service.list_proposal_events(session_id))] == ["proposal.created"]
-    assert (
-        asyncio.run(service.get_authoritative_composition_proposal(session_id=session_id, proposal_id=proposal.id)).row.status == "pending"
-    )
-
-
 async def _refusal_route(tmp_path: Path, refusal: str) -> tuple[Any, Any, UUID, Any, str]:
     app, service = _make_app(tmp_path)
     session = await service.create_session("alice", "Refusal custody", "local")
@@ -433,16 +388,15 @@ async def _refusal_route(tmp_path: Path, refusal: str) -> tuple[Any, Any, UUID, 
         view, snapshot = _install_required_control_policy(app, tmp_path)
         base, message = await _seed_uncovered_graph(service, session.id, tmp_path, view, snapshot)
         base_state_id = base.id
-        tool_name, arguments = "set_metadata", {"patch": {"name": "Assess every ticket"}}
+        arguments = {"patch": {"name": "Assess every ticket"}}
     else:
-        message = await service.add_message(session.id, "user", "Create a blob", writer_principal="route_user_message")
-        tool_name = "create_blob" if refusal == "argument" else "get_pipeline_state"
-        arguments = {"filename": "..", "mime_type": "text/csv", "content": "PRIVATE"} if refusal == "argument" else {}
+        message = await service.add_message(session.id, "user", "Change the pipeline title", writer_principal="route_user_message")
+        arguments = {"patch": {"name": " "}} if refusal == "argument" else {"patch": {}}
     proposal = await _create_test_composition_proposal(
         service,
         session_id=session.id,
         tool_call_id="refusal-call",
-        tool_name=tool_name,
+        tool_name="set_metadata",
         summary="Legacy refusal",
         rationale="Requested by the operator",
         affects=("graph",),

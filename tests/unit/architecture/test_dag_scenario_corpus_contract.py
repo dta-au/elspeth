@@ -1092,7 +1092,7 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # CSV interpretation-review guidance: the same fifteen strings and the
 # reopen-resume projection move again with the new source hash. Captured
 # from this file's parity failure (previous pin ee38d6a7...).
-EXPECTED_CASE_REGISTRY_SHA256 = "c15d1da59593576a27ed6020f2a19ad90daa5c4efd8e303ceeef3706cc8c4f6e"
+EXPECTED_CASE_REGISTRY_SHA256 = "c6db9acab30a6b15deca5343b7e7aa214a35581c8a0eef75802aba603e88921d"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

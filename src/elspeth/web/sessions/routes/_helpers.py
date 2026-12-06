@@ -405,8 +405,7 @@ class _ToolCallOutcomeKind(StrEnum):
     """The call durably created a composition-state version."""
 
     REJECTED = "rejected"
-    """Dispatch completed but the tool reported ``success=False`` — validation
-    refused the mutation and nothing persisted."""
+    """The completed operation was refused without advancing the draft."""
 
     FAILED = "failed"
     """Arg-error or plugin crash."""
@@ -416,6 +415,10 @@ class _ToolCallOutcomeKind(StrEnum):
 
     COMPLETED = "completed"
     """Everything else (lookups, advisor hints)."""
+
+
+class EarlierReleaseConversationError(Exception):
+    """This conversation contains a tool receipt from an earlier release."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -438,6 +441,22 @@ class _ToolCallOutcome:
     outcome: _ToolCallOutcomeKind
     applied_state_version: int | None
     rejection: _ToolCallRejection | None = None
+
+
+def _tool_call_rejection(content: object) -> _ToolCallRejection | None:
+    if type(content) is not dict:
+        return None
+    # The producer puts the rejected operation first. Later findings can
+    # describe the unchanged graph and are not reasons for this refusal.
+    validation = content["validation"] if "validation" in content else None
+    errors = validation["errors"] if type(validation) is dict and "errors" in validation else None
+    leading = errors[0] if type(errors) is list and errors else None
+    code = leading["error_code"] if type(leading) is dict and "error_code" in leading else None
+    if type(code) is str and code in REGISTERED_ERROR_CODES:
+        guidance = explain_validation_code(code)
+        if guidance is not None:
+            return _ToolCallRejection(code, guidance)
+    return None
 
 
 def _tool_call_outcomes_by_call_id(
@@ -489,6 +508,8 @@ def _tool_call_outcomes_by_call_id(
                 applied_state_version=state_versions_by_id[state_key] if state_key in state_versions_by_id else None,
             )
             continue
+        status: ComposerToolStatus | None = None
+        version_before = version_after = None
         if envelope is not None and not primary_row:
             # The per-call delta lives one level DOWN, under ``invocation``:
             # the fallback writer stores exactly
@@ -509,20 +530,14 @@ def _tool_call_outcomes_by_call_id(
             # membership read is the honest form.
             version_before = delta["version_before"] if "version_before" in delta else None
             version_after = delta["version_after"] if "version_after" in delta else None
-            # Exact ``int`` rather than ``isinstance``: the envelope round-trips
-            # through the session DB's JSON column, so a real version is an exact
-            # ``int`` and a JSON ``true`` must not be admitted as version 1.
-            if type(version_before) is int and type(version_after) is int and version_after > version_before:
-                outcomes[row.tool_call_id] = _ToolCallOutcome(
-                    outcome=_ToolCallOutcomeKind.APPLIED,
-                    applied_state_version=version_after,
-                )
-                continue
-            status = delta["status"] if "status" in delta else None
-            if status == ComposerToolStatus.CANCELLED.value:
+            try:
+                status = ComposerToolStatus(delta["status"])
+            except (KeyError, TypeError, ValueError) as exc:
+                raise AuditIntegrityError("Stored tool invocation status is malformed") from exc
+            if status is ComposerToolStatus.CANCELLED:
                 outcomes[row.tool_call_id] = _ToolCallOutcome(outcome=_ToolCallOutcomeKind.CANCELLED, applied_state_version=None)
                 continue
-            if status in (ComposerToolStatus.ARG_ERROR.value, ComposerToolStatus.PLUGIN_CRASH.value):
+            if status in (ComposerToolStatus.ARG_ERROR, ComposerToolStatus.PLUGIN_CRASH):
                 outcomes[row.tool_call_id] = _ToolCallOutcome(outcome=_ToolCallOutcomeKind.FAILED, applied_state_version=None)
                 continue
         # Tool-row ``content`` is first-party JSON on BOTH writer paths: the
@@ -535,10 +550,20 @@ def _tool_call_outcomes_by_call_id(
             content = json.loads(row.content)
         except json.JSONDecodeError as exc:
             raise AuditIntegrityError("tool-row content is not the first-party JSON both tool-row writers guarantee") from exc
+        if status is ComposerToolStatus.FAILED:
+            outcomes[row.tool_call_id] = _ToolCallOutcome(
+                outcome=_ToolCallOutcomeKind.REJECTED,
+                applied_state_version=None,
+                rejection=_tool_call_rejection(content),
+            )
+            continue
         # ``content`` is freshly decoded by ``json.loads`` above — never a value
         # read off a ``deep_freeze``d owner — so a JSON object is an exact
         # ``dict`` here and the exact-type form is the accurate check.
         if type(content) is dict:
+            refused = "success" in content and content["success"] is False
+            if status is ComposerToolStatus.SUCCESS and refused:
+                raise EarlierReleaseConversationError
             if "error_class" in content and content["error_class"]:
                 cancelled = "_redaction_status" in content and content["_redaction_status"] == ComposerToolStatus.CANCELLED.value
                 outcomes[row.tool_call_id] = _ToolCallOutcome(
@@ -546,25 +571,19 @@ def _tool_call_outcomes_by_call_id(
                     applied_state_version=None,
                 )
                 continue
-            if "success" in content and content["success"] is False:
-                # The failure producer puts the rejected mutation first; later
-                # errors can describe the unchanged baseline, so never search
-                # them for a replacement diagnosis. Only registered codes with
-                # public catalogue guidance cross into the conversation. Raw
-                # messages remain confined to the audit opt-in below.
-                validation = content["validation"] if "validation" in content else None
-                errors = validation["errors"] if type(validation) is dict and "errors" in validation else None
-                leading_error = errors[0] if type(errors) is list and errors else None
-                code = leading_error["error_code"] if type(leading_error) is dict and "error_code" in leading_error else None
-                rejection: _ToolCallRejection | None = None
-                if type(code) is str and code in REGISTERED_ERROR_CODES:
-                    guidance = explain_validation_code(code)
-                    if guidance is not None:
-                        rejection = _ToolCallRejection(code, guidance)
+            if primary_row and refused:
                 outcomes[row.tool_call_id] = _ToolCallOutcome(
-                    outcome=_ToolCallOutcomeKind.REJECTED, applied_state_version=None, rejection=rejection
+                    outcome=_ToolCallOutcomeKind.REJECTED, applied_state_version=None, rejection=_tool_call_rejection(content)
                 )
                 continue
+        if (
+            status is ComposerToolStatus.SUCCESS
+            and type(version_before) is int
+            and type(version_after) is int
+            and 0 <= version_before < version_after
+        ):
+            outcomes[row.tool_call_id] = _ToolCallOutcome(outcome=_ToolCallOutcomeKind.APPLIED, applied_state_version=version_after)
+            continue
         outcomes[row.tool_call_id] = _ToolCallOutcome(outcome=_ToolCallOutcomeKind.COMPLETED, applied_state_version=None)
     return outcomes
 
@@ -2029,12 +2048,15 @@ async def _persist_tool_invocations(
 
     ``content`` shape per status:
 
-    - SUCCESS or ARG_ERROR with payload: the redacted projection of
+    - SUCCESS, FAILED or ARG_ERROR with payload: the redacted projection of
       ``invocation.result_canonical`` for manifest-declared tools, or the
       original canonical payload for tools with no redaction surface.
     - PLUGIN_CRASH (no payload): synthetic JSON with ``error_class`` only.
       The LLM never saw a result on this path; the tool row records that
       a crash occurred at this position in the dispatch sequence.
+
+    Return rebound pipeline dispatch bindings for SUCCESS invocations only.
+    A completed refusal is persisted without a settlement binding.
 
     ``composition_state_id`` is the post-compose state id when this turn
     advanced state, else ``None``. All tool rows from one turn share this

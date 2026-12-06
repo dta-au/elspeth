@@ -13,13 +13,14 @@ import json
 from collections.abc import Iterator, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, replace
+from hashlib import sha256
 from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
 from elspeth.contracts import SourceRow
 from elspeth.contracts.audit import NodeStateFailed, ValidationErrorRecord
-from elspeth.contracts.enums import NodeType, RunMode, TerminalPath
+from elspeth.contracts.enums import NodeType, RoutingMode, RunMode, TerminalPath
 from elspeth.contracts.errors import (
     AuditIntegrityError,
     ContractViolation,
@@ -28,18 +29,22 @@ from elspeth.contracts.errors import (
     OrchestrationInvariantError,
     TypeMismatchViolation,
     VerificationMismatchError,
+    source_quarantine_reason,
 )
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.contracts.payload_store import IntegrityError, PayloadNotFoundError
 from elspeth.contracts.schema_contract import SchemaContract
+from elspeth.contracts.secret_scrub import scrub_text_for_audit
 from elspeth.contracts.source_read_verification import SourceReadVerificationPolicy
 from elspeth.contracts.type_normalization import CONTRACT_TYPE_MAP
 from elspeth.contracts.types import NodeID
-from elspeth.core.canonical import sanitize_for_canonical, stable_hash
+from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.checkpoint.serialization import checkpoint_loads
 from elspeth.core.landscape.row_data import RowDataState
 from elspeth.core.landscape.schema import SOURCE_COMPLETE_LIFECYCLE_STATES
 from elspeth.core.operations import track_operation
+from elspeth.core.quarantine_storable import storable_quarantine_row
 from elspeth.engine.orchestrator.quarantine_router import _bound_quarantine_error
 from elspeth.engine.orchestrator.schema_reconstruction import reconstruct_schema_from_json
 from elspeth.engine.orchestrator.source_read_verification import source_load_input_data, source_read_verification_policy
@@ -155,10 +160,16 @@ def _verified_rows(source: SourceProtocol, ctx: PluginContext, audited: AuditedS
                 raise VerificationMismatchError(f"Verify source {audited.name!r}: row count differs at ordinal {ordinal}")
             if type(live) is not SourceRow or type(recorded) is not SourceRow:
                 raise OrchestrationInvariantError(f"Verify source {audited.name!r}: source yielded a non-SourceRow value")
+            live_data = live.row
+            if live.is_quarantined and recorded.is_quarantined:
+                live_storage = storable_quarantine_row(live.row)
+                if live_storage.substitutions:
+                    raise VerificationMismatchError(f"Verify source {audited.name!r}: row {ordinal} substitutions differ from audited run")
+                live_data = live_storage.value
             if (
                 live.source_row_index != recorded.source_row_index
                 or live.is_quarantined != recorded.is_quarantined
-                or stable_hash(sanitize_for_canonical(live.row) if live.is_quarantined else live.row) != stable_hash(recorded.row)
+                or stable_hash(live_data) != stable_hash(recorded.row)
                 or (_bound_quarantine_error(live.quarantine_error) if live.quarantine_error is not None else None)
                 != recorded.quarantine_error
                 or live.quarantine_destination != recorded.quarantine_destination
@@ -235,7 +246,10 @@ def prepare_verified_sources(
 
 
 def _quarantine_details(
-    factory: RecorderFactory | LandscapeReadRepositories, run_id: str, row_id: str, source_node_id: str
+    factory: RecorderFactory | LandscapeReadRepositories,
+    run_id: str,
+    row_id: str,
+    source_node_id: str,
 ) -> tuple[str, str] | None:
     """Recover the source quarantine decision from its durable audit path."""
     source_failures = [
@@ -273,7 +287,34 @@ def _quarantine_details(
     exception = error_record["exception"]
     if type(exception) is not str or not exception:
         raise AuditIntegrityError(f"Source replay row {row_id}: malformed source validation error evidence")
-    return exception, outcome.sink_name
+    events = factory.query.get_routing_events(source_failure.state_id)
+    if len(events) != 1 or events[0].mode is not RoutingMode.DIVERT or events[0].ordinal != 0:
+        raise AuditIntegrityError(f"Source replay row {row_id}: source quarantine DIVERT decision missing")
+    event = events[0]
+    edge = factory.data_flow.get_edge(event.edge_id)
+    if edge.run_id != run_id or edge.from_node_id != source_node_id or edge.label != "__quarantine__":
+        raise AuditIntegrityError(f"Source replay row {row_id}: source quarantine DIVERT edge differs")
+    if event.reason_ref is None or event.reason_hash != event.reason_ref or factory.payload_store is None:
+        raise AuditIntegrityError(f"Source replay row {row_id}: quarantine reason reference missing or inconsistent")
+    try:
+        raw_reason = factory.payload_store.retrieve(event.reason_ref)
+        reason = canonical_json_loads(raw_reason)
+    except (IntegrityError, PayloadNotFoundError, ValueError, RecursionError) as exc:
+        raise AuditIntegrityError(f"Source replay row {row_id}: unreadable quarantine reason") from exc
+    if sha256(raw_reason).hexdigest() != event.reason_hash or type(reason) is not dict or "quarantine_error" not in reason:
+        raise AuditIntegrityError(f"Source replay row {row_id}: malformed quarantine reason")
+    error = reason["quarantine_error"]
+    if type(error) is not str or not error.strip() or scrub_text_for_audit(error) != exception:
+        raise AuditIntegrityError(f"Source replay row {row_id}: quarantine reason disagrees with failed state")
+    if "substitutions" in reason:
+        raise AuditIntegrityError(f"Source replay row {row_id}: replay cannot reproduce a row whose values were replaced for storage")
+    try:
+        expected = canonical_json(source_quarantine_reason(error, ())).encode("utf-8")
+    except ValueError as exc:
+        raise AuditIntegrityError(f"Source replay row {row_id}: unencodable quarantine reason") from exc
+    if raw_reason != expected:
+        raise AuditIntegrityError(f"Source replay row {row_id}: quarantine reason disagrees with the canonical ordinary reason")
+    return error, outcome.sink_name
 
 
 def prepare_audited_sources(
@@ -396,8 +437,8 @@ def prepare_audited_sources(
             # their JSON shape before comparing with original validation
             # evidence or emitting rows back into the pipeline.
             data = deep_thaw(payload.data)
-            quarantine = _quarantine_details(factory, replay_from, row.row_id, row.source_node_id)
             validation_error = quarantine_errors_by_row.get(row.row_id)
+            quarantine = _quarantine_details(factory, replay_from, row.row_id, row.source_node_id)
             contract = None
             if row.source_contract_json is not None:
                 try:

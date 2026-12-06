@@ -14,6 +14,7 @@ from elspeth.web.composer.redaction import SetPipelineArgumentsModel
 from elspeth.web.composer.tools import get_tool_definitions, is_mutation_tool
 from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS, ASYNC_TOOL_EFFECTS, resolve_tool_effects
 from elspeth.web.composer.tools.declarations import EffectDomain, ToolDeclaration, ToolKind
+from elspeth.web.composer.tools.discovery import is_proposal_eligible_tool
 from elspeth.web.composer.tools.sessions import _SESSION_AWARE_TOOL_HANDLERS
 from tests.unit.web.composer.test_tools import _empty_state, _mock_catalog, execute_tool
 
@@ -36,6 +37,24 @@ def test_is_mutation_tool_uses_closed_registries() -> None:
     assert is_mutation_tool("preview_pipeline") is False
 
 
+@pytest.mark.parametrize(
+    ("tool_name", "eligible"),
+    [
+        ("set_pipeline", True),
+        ("upsert_node", True),
+        ("update_blob", True),
+        ("delete_blob", True),
+        ("create_blob", False),
+        ("report_composer_bug", False),
+        ("list_sources", False),
+        ("request_interpretation_review", False),
+        ("request_advisor_hint", False),
+    ],
+)
+def test_proposal_eligibility_tracks_tool_kind_and_blob_approval(tool_name: str, eligible: bool) -> None:
+    assert is_proposal_eligible_tool(tool_name) is eligible
+
+
 def test_set_pipeline_summary_is_plain_language() -> None:
     summary = build_tool_proposal_summary(
         tool_name="set_pipeline",
@@ -50,6 +69,25 @@ def test_set_pipeline_summary_is_plain_language() -> None:
     assert summary.summary == "Replace the pipeline with 1 input, 1 processing node, and 1 output."
     assert summary.rationale == "Requested by the current composer turn."
     assert summary.affects == ("graph", "validation", "yaml")
+
+
+@pytest.mark.parametrize(
+    "target",
+    [{"kind": "blob", "blob_id": "old-file"}, {"kind": "unknown", "node_id": "not-an-inline-target"}, None],
+)
+def test_change_substring_summary_falls_back_for_unrecognized_target(target: object) -> None:
+    arguments = {
+        "target": target,
+        "expected_sha256": "0" * 64,
+        "expected_state_id": "state",
+        "edits": [{"old": "a", "replacement": "b", "replace_all": False}],
+    }
+    redacted = {**arguments, "edits": [{"old": "<inline-blob:1-bytes>", "replacement": "<inline-blob:1-bytes>"}]}
+
+    summary = build_tool_proposal_summary(tool_name="change_substring", arguments=arguments, redacted_arguments=redacted)
+
+    assert summary.summary == "Edit prompt text on selected prompt — 1 exact edit."
+    assert summary.affects == ()
 
 
 @pytest.mark.parametrize("declaration", _REGISTERED_TOOLS, ids=lambda declaration: declaration.name)
