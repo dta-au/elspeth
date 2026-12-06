@@ -956,7 +956,9 @@ class ResumeCoordinator:
 
         for sink_name, sink in config.sinks.items():
             if sink.needs_resume_field_resolution:
-                target = validate_original_header_target(resume_factory, guarded_run_id, graph.get_sink_id_map()[SinkName(sink_name)], sink)
+                target = validate_original_header_target(
+                    resume_factory, guarded_run_id, graph.get_sink_id_map()[SinkName(sink_name)], sink, graph=graph
+                )
                 if not target.valid:
                     raise ValueError(f"Cannot resume with sink {sink_name!r}: {target.error_message}")
 

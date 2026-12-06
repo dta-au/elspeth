@@ -21,7 +21,6 @@ surfaces only — no sibling-plane imports.
 from __future__ import annotations
 
 # Slice 4 — additional imports for shared validation/repair helpers.
-import json
 import re
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
@@ -49,7 +48,7 @@ from elspeth.contracts.plugin_protocols import PluginConfigProtocol
 from elspeth.contracts.plugin_semantics import SemanticEdgeContract
 from elspeth.contracts.secrets import WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext
-from elspeth.contracts.sink import FILE_SINK_PLUGINS, FILE_SINK_REPAIR_EXTENSIONS
+from elspeth.contracts.sink import FILE_SINK_PLUGINS
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.core.config import TriggerConfig
 from elspeth.core.secrets import (
@@ -96,7 +95,6 @@ from elspeth.web.composer.state import (
     ValidationSummary,
     _coalesce_branch_connections,
     _coalesce_branch_names,
-    _connection_consumer_claims,
     _restore_text,
     _serialize_composition_metadata,
     _serialize_composition_node,
@@ -692,12 +690,8 @@ class _FullPipelineStatePayload(TypedDict):
     inspection: _FullPipelineStateInspectionPayload
 
 
-class _AffectedConsumer(TypedDict):
-    id: str
-
-
 class _GraphRepairSuggestion(TypedDict):
-    """The facts of one duplicate consumer: the shared connection and every node reading it.
+    """A constant-size hint per connection. The validation error names its readers.
 
     Facts only (Composer invariant 1): no server-proposed names, no gate, no
     tool calls, no node payloads. The model builds the repair from the skill.
@@ -706,7 +700,6 @@ class _GraphRepairSuggestion(TypedDict):
     code: str
     connection: str
     reason: str
-    affected_consumers: list[_AffectedConsumer]
 
 
 class ToolValidationPayload(TypedDict):
@@ -786,16 +779,6 @@ def _compute_validation_delta(
     }
 
 
-def _repair_identifier_fragment(value: str, *, fallback: str) -> str:
-    """Return a connection-safe identifier fragment for generated repair skeletons."""
-    fragment = re.sub(r"[^A-Za-z0-9_-]+", "_", value).strip("_-")
-    if not fragment:
-        return fallback
-    if not fragment[0].isalnum():
-        return f"{fallback}_{fragment}"
-    return fragment
-
-
 def _reserved_connection_names(state: CompositionState) -> set[str]:
     """Collect existing route/connection/sink names a repair branch must avoid."""
     names: set[str] = {output.name for output in state.outputs}
@@ -831,48 +814,35 @@ def _reserved_connection_names(state: CompositionState) -> set[str]:
 
 
 _DUPLICATE_CONSUMER_REASON: Final = (
-    "One connection can feed one processing node; every node listed reads this one. "
-    "Change only the input bindings; a routing_only rewire keeps a transform's options."
+    "One connection feeds one processing node, and the validation error lists its readers. "
+    "A routing_only rewire preserves a transform's options."
 )
 
 
 def _duplicate_consumer_repair_suggestions(
-    state: CompositionState,
     validation: ValidationSummary,
 ) -> list[_GraphRepairSuggestion]:
-    """State the facts of each duplicate-consumer error: the connection and every node that reads it.
-
-    The consumers come from the same claim list the validator names in the
-    error (``_connection_consumer_claims``), in the same order, each node id
-    once even when one barrier binds the connection through two branches.
-    """
-    duplicate_error_components = {error.component for error in validation.errors if error.error_code == "duplicate_connection_consumer"}
-    if not duplicate_error_components:
-        return []
-
-    claims = _connection_consumer_claims(state.nodes)
-    suggestions: list[_GraphRepairSuggestion] = []
-    for connection_name in sorted({claimed for claimed, _node_id, _description in claims}):
-        if f"connection:{connection_name}" not in duplicate_error_components:
-            continue
-        consumer_ids = dict.fromkeys(node_id for claimed, node_id, _description in claims if claimed == connection_name)
-        suggestions.append(
-            {
-                "code": "duplicate_connection_consumer",
-                "connection": connection_name,
-                "reason": _DUPLICATE_CONSUMER_REASON,
-                "affected_consumers": [{"id": node_id} for node_id in consumer_ids],
-            }
-        )
-    return suggestions
+    """Point to each shown duplicate-consumer error without walking the graph."""
+    prefix = "connection:"
+    components = {error.component for error in validation.errors if error.error_code == "duplicate_connection_consumer"}
+    for component in components:
+        if not component.startswith(prefix):
+            raise AssertionError(f"duplicate_connection_consumer error has component {component!r}; the validator names a connection")
+    return [
+        {
+            "code": "duplicate_connection_consumer",
+            "connection": component.removeprefix(prefix),
+            "reason": _DUPLICATE_CONSUMER_REASON,
+        }
+        for component in sorted(components)
+    ]
 
 
 def _graph_repair_suggestions(
-    state: CompositionState,
     validation: ValidationSummary,
 ) -> list[_GraphRepairSuggestion]:
     """Return structured graph repair suggestions for validation failures."""
-    return _duplicate_consumer_repair_suggestions(state, validation)
+    return _duplicate_consumer_repair_suggestions(validation)
 
 
 ToolResultData = Mapping[str, object] | Sequence[object] | BaseModel
@@ -1095,10 +1065,7 @@ class ToolResult:
                 "semantic_contracts": _semantic_contracts_payload(
                     shown.semantic_contracts,
                 ),
-                "graph_repair_suggestions": _graph_repair_suggestions(
-                    self.updated_state,
-                    shown,
-                ),
+                "graph_repair_suggestions": _graph_repair_suggestions(shown),
             },
             "affected_nodes": list(self.affected_nodes),
             "version": self.updated_state.version,
@@ -3607,16 +3574,13 @@ def _source_options_for_prevalidation(options: Mapping[str, Any]) -> dict[str, A
     return filtered
 
 
-_FIELD_OPTION_PLACEHOLDER = "line_text"
-
-
 def _sink_required_option_keys(plugin_name: str) -> frozenset[str]:
     """Return the option keys this sink's own config model marks required.
 
     Read from ``model_json_schema()`` — the accessor ``PluginConfigProtocol``
     actually declares — rather than from ``model_fields``, which the protocol
-    does not promise. It also returns keys in the OPTION namespace the repair
-    object is written in: ``TextSinkConfig``/``DocumentSinkConfig`` name the
+    does not promise. It returns keys in the option namespace:
+    ``TextSinkConfig``/``DocumentSinkConfig`` name the
     attribute ``schema_config`` but the option key is ``schema``, and the JSON
     Schema carries the latter.
     """
@@ -3628,53 +3592,6 @@ def _sink_required_option_keys(plugin_name: str) -> frozenset[str]:
     return frozenset(key for key in required if type(key) is str)
 
 
-class _FileSinkRepairOptions(TypedDict):
-    """The options object a file-sink repair hint suggests.
-
-    ``field`` is ``NotRequired`` because it is genuinely conditional: only a
-    single-value sink (``text``, ``document``) requires one, and that is read
-    from the sink's own config model rather than fixed here.
-    """
-
-    path: str
-    schema: dict[str, str]
-    mode: str
-    collision_policy: str
-    field: NotRequired[str]
-
-
-def _file_sink_repair_options(plugin_name: str, *, path: str) -> _FileSinkRepairOptions:
-    """Build repair options for a file sink that actually pass validation.
-
-    DERIVED, not enumerated. The two gates whose rejection produces this hint
-    are ``_prevalidate_sink`` (the sink's own config model) and
-    ``validate_composer_file_sink_collision_policy``; a suggestion that cannot
-    clear both is the authoring-surface defect this hint exists to repair, so
-    it is built from what those gates actually demand:
-
-    * ``field`` comes from the config model's own required set, so ``text`` and
-      ``document`` both get it and the NEXT single-field sink inherits it for
-      free. Naming the sinks instead is what silently rotted: ``document``
-      shipped requiring ``field``, fell through to the generic branch that
-      omitted it, and the suggested repair could not validate.
-    * ``mode`` is emitted even though every file-sink config model defaults it,
-      because ``validate_composer_file_sink_collision_policy`` requires it
-      EXPLICITLY for every ``FILE_SINK_PLUGINS`` member — a deliberate
-      operator decision (truncate vs. append), not an inferable one. The
-      generic branch omitted it, so the csv and json suggestions were invalid
-      on that gate too.
-    """
-    options: _FileSinkRepairOptions = {
-        "path": path,
-        "schema": {"mode": "observed"},
-        "mode": "write",
-        "collision_policy": "auto_increment",
-    }
-    if "field" in _sink_required_option_keys(plugin_name):
-        options["field"] = _FIELD_OPTION_PLACEHOLDER
-    return options
-
-
 def _missing_output_options_repair_error(
     *,
     sink_name: str,
@@ -3682,41 +3599,20 @@ def _missing_output_options_repair_error(
     on_write_failure: str,
     validation_error: str | None,
 ) -> str:
-    """Return an exact output-object repair hint for omitted sink options."""
-    if plugin_name in FILE_SINK_REPAIR_EXTENSIONS:
-        path_fragment = _repair_identifier_fragment(sink_name, fallback="output")
-        extension = FILE_SINK_REPAIR_EXTENSIONS[plugin_name]
-        options = _file_sink_repair_options(
-            plugin_name,
-            path=f"outputs/{path_fragment}.{extension}",
-        )
-        repair_output = {
-            "sink_name": sink_name,
-            "plugin": plugin_name,
-            "options": options,
-            "on_write_failure": on_write_failure,
-        }
-        detail = f" Empty options were rejected: {validation_error}" if validation_error is not None else ""
-        option_list = ", ".join(options)
-        field_note = f" Replace {_FIELD_OPTION_PLACEHOLDER} with the actual selected string field." if "field" in options else ""
-        return (
-            f"Missing options. For {plugin_name} file sinks, include "
-            f"an options object with {option_list}. Use this runnable output object and adjust "
-            f"the path/schema if needed: {json.dumps(repair_output)}.{field_note}{detail}"
-        )
+    """State the facts of an omitted-options refusal without authoring options.
 
-    repair_output = {
-        "sink_name": sink_name,
-        "plugin": plugin_name,
-        "options": {},
-        "on_write_failure": on_write_failure,
-    }
+    The caller prefixes the output name and classifies the validation error.
+    The message names the keys the sink's own config model requires (true on
+    every path) and the rejection this call actually received. It names no
+    path-dependent key itself: the explicit file-write policy keys are required
+    only where the caller enforces them, and that rejection says so when it is
+    the one received. It builds no output object, path or schema value, and
+    names no tool: the refusal reaches receivers whose offer may not include one.
+    """
+    required_keys = _sink_required_option_keys(plugin_name)
+    required = f" Sink '{plugin_name}' requires option keys: {', '.join(sorted(required_keys))}." if required_keys else ""
     detail = f" Empty options were rejected: {validation_error}" if validation_error is not None else ""
-    return (
-        "Missing options. Include the sink plugin's options object. "
-        f"If this sink accepts empty configuration, use: {json.dumps(repair_output)}; otherwise "
-        f"call get_plugin_schema for sink '{plugin_name}' and fill the required options.{detail}"
-    )
+    return f"Missing options.{required}{detail}"
 
 
 def validate_composer_file_sink_collision_policy(

@@ -114,7 +114,7 @@ integrator so the book is corrected.
 16. Temp under `~/.pt/<session>/<lane>`, pruned on green; never `/tmp`. (7)
 17. No `timeout` wrappers, no pgrep waiters, stop files in chains, never edit
     a running script. (7)
-18. Ordinary merges, faithful history, plain pushes, no force. (5)
+18. Ordinary merges, plain pushes, no force; each commit a net change. (5)
 19. Nothing private in tracked text: no deployment, user, session or lane
     names, no home paths, no unfixed security weakness. (10)
 20. Never hold the judge HMAC key; never print the provider key. (10)
@@ -498,7 +498,8 @@ Never use the question dialog tool.
   `--intent merge` or `--intent push`, in the worktree you are acting in.
   Exit 1 means stop.
 - `git merge --no-ff <sha>` with the message `merge <branch>: <summary>` and
-  your session's trailers. Never rewrite history; merge forward.
+  your session's trailers. Never rewrite landed or pushed history; merge
+  forward.
 - **Stack, then one gate.** [M 2026-11-19] Land all the code on the
   integration branch and land it from there; there are not the resources to
   run a full test suite for each individual fix. Unit tests and other
@@ -566,10 +567,16 @@ Never use the question dialog tool.
   a leak review of the whole release delta and a README and CHANGELOG
   review have run and their fixes are applied, CI is green on the PR head,
   and the tutorial gate is clean.
-- **Ordinary merge, faithful history.** [M 2026-11-22] Use a full merge: part
-  of the project is a rapid prototype of AI-driven development, so history
-  should be faithful where possible. No squash, no history rewrite to
-  tidy messages. Auto-merge with the merge method works once checks pass.
+- **Ordinary merge; history that bisects.** [M 2026-11-22, softened
+  2026-12-06] Use a full merge: part of the project is a rapid prototype of
+  AI-driven development, and with engine, composer and plugin work landing
+  concurrently, history has to support bisection. Faithful history is a
+  preference, not a rule [M 2026-12-06]: a commit that only undoes or redoes
+  the one before it records no decision and makes bisection harder. Before
+  handing off, a lane squashes, reorders or rewrites its own unpublished
+  commits so each one is a coherent net change. Rewriting landed or pushed
+  history and force-pushing still go to the maintainer (section 2).
+  Auto-merge with the merge method works once checks pass.
 - `gh pr edit` fails on PR bodies; use
   `gh api -X PATCH repos/<owner>/<repo>/pulls/<n>`.
 - **Tags publish images.** A `v*` tag runs the image workflow as it exists at

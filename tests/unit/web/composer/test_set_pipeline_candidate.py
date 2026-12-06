@@ -165,13 +165,12 @@ def test_output_option_presence_comes_from_admission(tmp_path: Path, container: 
         "Invalid options for sink 'json': schema: Field required. Use 'schema: {mode: observed}' to infer types from data, "
         "or provide explicit field definitions with mode (fixed/flexible).\npath: Field required"
     )
-    repair = (
-        "Missing options. For json file sinks, include an options object with path, schema, mode, collision_policy. "
-        'Use this runnable output object and adjust the path/schema if needed: {"sink_name": "main", "plugin": "json", '
-        '"options": {"path": "outputs/main.json", "schema": {"mode": "observed"}, "mode": "write", '
-        '"collision_policy": "auto_increment"}, "on_write_failure": "discard"}. Empty options were rejected: '
-    )
-    assert error.message == f"Output 'main': {repair if options == 'omitted' else ''}{common}"
+    if options == "omitted":
+        assert error.message == (
+            f"Output 'main': Missing options. Sink 'json' requires option keys: path, schema. Empty options were rejected: {common}"
+        )
+    else:
+        assert error.message == f"Output 'main': {common}"
 
 
 @pytest.mark.parametrize(

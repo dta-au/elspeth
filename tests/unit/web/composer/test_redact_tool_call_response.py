@@ -266,8 +266,7 @@ def test_an_old_shape_repair_suggestion_is_refused_by_the_closed_response_model(
     assert rejected == {
         "validation.graph_repair_suggestions.0.strategy",
         "validation.graph_repair_suggestions.0.tool_sequence",
-        "validation.graph_repair_suggestions.0.affected_consumers.0.current_input",
-        "validation.graph_repair_suggestions.0.affected_consumers.0.new_input",
+        "validation.graph_repair_suggestions.0.affected_consumers",
     }
 
 
@@ -278,6 +277,18 @@ def test_an_old_shape_repair_suggestion_under_a_declarative_policy_degrades_with
 
     assert result["validation"] == "<redacted-response-mapping>"
     assert key_canary not in json.dumps(result, sort_keys=True)
+
+
+def test_an_obsolete_consumer_list_alone_is_refused_by_the_closed_response_model() -> None:
+    response = _old_shape_repair_response("unused")
+    [entry] = response["validation"]["graph_repair_suggestions"]
+    del entry["strategy"], entry["tool_sequence"]
+    entry["affected_consumers"] = [{"id": "t1"}]
+
+    with pytest.raises(ValidationError) as raised:
+        redact_tool_call_response("set_source", response, telemetry=NoopRedactionTelemetry())
+
+    assert [error["loc"] for error in raised.value.errors()] == [("validation", "graph_repair_suggestions", 0, "affected_consumers")]
 
 
 # ``data`` is a declared known response key for upsert_node, so the projection
@@ -820,8 +831,8 @@ def test_get_blob_content_populated_validation_envelope_redacts_external_scalars
                 {
                     "code": "duplicate_connection_consumer",
                     "connection": "shared",
-                    "reason": "One connection can feed one processing node; every node listed reads this one. Change only the input bindings; preserve existing node options.",
-                    "affected_consumers": [{"id": "t1"}, {"id": "t2"}],
+                    "reason": "One connection feeds one processing node, and the validation error lists its readers. "
+                    "A routing_only rewire preserves a transform's options.",
                 },
             ],
         },
@@ -855,7 +866,6 @@ def test_get_blob_content_populated_validation_envelope_redacts_external_scalars
             "code": "<redacted-response-text>",
             "connection": "<redacted-response-text>",
             "reason": "<redacted-response-text>",
-            "affected_consumers": [{"id": "<redacted-response-text>"}, {"id": "<redacted-response-text>"}],
         }
     ]
 

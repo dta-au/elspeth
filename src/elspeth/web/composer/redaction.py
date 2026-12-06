@@ -3123,30 +3123,16 @@ def _summarize_blob_content(content: str) -> str:
     return "<redacted-blob-content>"
 
 
-class _AffectedConsumerShadowModel(BaseModel):
-    """Redaction shadow for ``_AffectedConsumer`` (tools/_common.py).
-
-    One pipeline-structural scalar string, the consumer's node id; it carries
-    no operator payload.
-    """
-
-    id: str
-
-    model_config = ConfigDict(extra="forbid")
-
-
 class _GraphRepairSuggestionShadowModel(BaseModel):
     """Redaction shadow for ``_GraphRepairSuggestion`` (tools/_common.py).
 
-    Mirrors a serialized ``graph_repair_suggestions[*]`` dict: the facts of one
-    duplicate consumer. Every field is a structural scalar or a list of
-    :class:`_AffectedConsumerShadowModel`; there is no open-carrier leaf.
+    Mirrors a serialized ``graph_repair_suggestions[*]`` dict. The three
+    fields are scalar strings. The validation error, not the hint, names readers.
     """
 
     code: str
     connection: str
     reason: str
-    affected_consumers: list[_AffectedConsumerShadowModel]
 
     model_config = ConfigDict(extra="forbid")
 

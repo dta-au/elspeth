@@ -3715,7 +3715,7 @@ def resume(
 
                 try:
                     validation = validate_original_header_target(
-                        RecorderFactory(db), run_id, execution_graph.get_sink_id_map()[SinkName(sink_name)], sink
+                        RecorderFactory(db), run_id, execution_graph.get_sink_id_map()[SinkName(sink_name)], sink, graph=execution_graph
                     )
                 except (contract_errors.AuditIntegrityError, contract_errors.PluginContractViolation, NotImplementedError, ValueError) as e:
                     typer.echo(f"Error: Cannot resume with sink '{sink_name}' (plugin: {sink.name}). {e}", err=True)

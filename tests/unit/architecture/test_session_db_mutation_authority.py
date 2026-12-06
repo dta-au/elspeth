@@ -4695,7 +4695,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="8231597815c8cffa",
         ordinal=1,
         authority="SessionOperationReceiptAuthority",
-        line=247,
+        line=242,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4706,7 +4706,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="9a30090f0e6a6363",
         ordinal=1,
         authority="SessionOperationReceiptAuthority",
-        line=417,
+        line=412,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4717,7 +4717,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="4040baccf08a6a25",
         ordinal=1,
         authority="SessionOperationReceiptAuthority",
-        line=367,
+        line=362,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4728,7 +4728,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="8626117f71d6b7bc",
         ordinal=1,
         authority="SessionOperationReceiptAuthority",
-        line=286,
+        line=281,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4739,7 +4739,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="fd2c5e74756673c0",
         ordinal=1,
         authority="SessionOperationReceiptAuthority",
-        line=315,
+        line=310,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4750,7 +4750,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="836a0e91a70eeb63",
         ordinal=1,
         authority="SessionOperationReceiptAuthority",
-        line=492,
+        line=479,
         connection_escape=False,
     ),
     WriterIdentity(
