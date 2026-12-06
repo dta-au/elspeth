@@ -18,9 +18,11 @@ import pytest
 from elspeth.contracts import SinkProtocol, SourceProtocol, hashing
 from elspeth.contracts.chargeable_admission import AdmissionRefusalReason
 from elspeth.contracts.enums import CreationModality
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
 from elspeth.engine.orchestrator.types import PipelineConfig
-from elspeth.web.blobs.protocol import BlobIntegrityError, BlobNotFoundError, BlobServiceProtocol
+from elspeth.web.blobs.protocol import BlobFinalizationResult, BlobIntegrityError, BlobNotFoundError, BlobServiceProtocol
+from elspeth.web.composer.state import CompositionRestoreError
 from elspeth.web.coordination.contracts import StartPermitState
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.execution.errors import ExecutionApprovalRequired, PipelineValidationError
@@ -1706,6 +1708,26 @@ class TestGovernedExecutionAdmission:
         settle.assert_awaited_once()
         payload_store.return_value.store.assert_not_called()
 
+    def test_approval_re_read_of_unrestorable_saved_state_raises_audit_integrity_error(
+        self, service: ExecutionServiceImpl, mock_session_service: MagicMock
+    ) -> None:
+        context = _execute_lease().context
+        session_id = UUID(context.fence.session_id)
+        service.set_openrouter_catalog_snapshot(sha256="b" * 64, source="bundled")
+        record = _composition_state_record(session_id=session_id, source_path=Path("input.csv"), output_path=Path("out.jsonl"), nodes=[])
+        config = {"source": {"plugin": "csv", "options": {}}}
+        snapshot = service._plugin_snapshot_for_user("author", operation="approval test")
+        frozen = FrozenRunSettings(plugin_snapshot=snapshot, executable_config=config, audit_safe_config=config)
+        mock_session_service.get_state_in_session.return_value = replace(record, metadata_=None)
+
+        with pytest.raises(AuditIntegrityError, match=r"^Saved composition state cannot be restored$") as caught:
+            service._approval_inputs_from_frozen(
+                frozen, state_id=record.id, user_id="author", session_id=session_id, session_operation_context=context
+            )
+
+        mock_session_service.get_state_in_session.assert_awaited_once_with(record.id, session_id)
+        assert isinstance(caught.value.__cause__, CompositionRestoreError)
+
     def test_inline_content_is_compiled_from_verified_bytes(
         self, service: ExecutionServiceImpl, mock_session_service: MagicMock, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1935,6 +1957,45 @@ class TestGovernedExecutionAdmission:
         assert field_path in str(caught.value)
         assert "Planner-written" not in str(caught.value)
         service._blob_service.read_blob_content.assert_not_awaited()
+
+    def test_worker_prompt_re_read_of_unrestorable_saved_state_raises_audit_integrity_error(
+        self, service: ExecutionServiceImpl, mock_session_service: MagicMock, tmp_path: Path
+    ) -> None:
+        lease = _execute_lease()
+        session_id = UUID(lease.context.fence.session_id)
+        content = b"Summarize the input."
+        blob_id = uuid4()
+        digest = hashlib.sha256(content).hexdigest()
+        marker = {"blob_ref": str(blob_id), "mode": "inline_content", "sha256": digest}
+        record = _composition_state_record(
+            session_id=session_id,
+            source_path=tmp_path / "input.csv",
+            output_path=tmp_path / "out.jsonl",
+            nodes=[_llm_prompt_node("classify", marker)],
+        )
+        run_id = uuid4()
+        mock_session_service.get_run.return_value = _run_record_stub(id=run_id, session_id=session_id, state_id=record.id)
+        mock_session_service.get_state_in_session.return_value = replace(record, metadata_=None)
+        blob_service = _blob_service_stub()
+        blob_service.get_blob.return_value = _blob_record_stub(
+            blob_id=blob_id, session_id=session_id, content_hash=digest, size_bytes=len(content), storage_path=str(tmp_path / "prompt.txt")
+        )
+        blob_service.read_blob_content.return_value = content
+        blob_service.finalize_run_output_blobs.return_value = BlobFinalizationResult(finalized=(), errors=())
+        service._blob_service = blob_service
+        config = {
+            "source": {"plugin": "csv", "options": {"path": str(tmp_path / "input.csv")}},
+            "transforms": [{"name": "classify", "plugin": "llm", "options": {"prompt_template": marker}}],
+            "sinks": {"out": {"plugin": "json", "options": {"path": str(tmp_path / "out.jsonl")}}},
+        }
+
+        with pytest.raises(AuditIntegrityError, match=r"^Saved composition state cannot be restored$") as caught:
+            service._run_pipeline(str(run_id), json.dumps(config), threading.Event(), session_operation_lease=lease)
+
+        blob_service.read_blob_content.assert_awaited_once_with(blob_id, session_operation_context=lease.context)
+        mock_session_service.get_state_in_session.assert_awaited_once_with(record.id, session_id)
+        mock_session_service.assert_prompt_file_approvals.assert_not_awaited()
+        assert isinstance(caught.value.__cause__, CompositionRestoreError)
 
     @pytest.mark.parametrize("refused", ["literal_content", "default_content", "assistant_verbatim_blob"])
     def test_governed_run_refuses_file_inject_content_that_is_not_an_upload(
