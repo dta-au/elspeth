@@ -36,7 +36,11 @@ For the repository-specific Caddy/systemd development install, follow
 
 ## Running Quality Checks
 
-All of these must pass before submitting changes:
+Before a commit, run the checks your change can reach (the tests for the
+code you touched, ruff and mypy on the changed files, and every whole-tree
+gate whose inputs it could change; see AGENTS.md § Gotchas) and let the
+pre-commit hooks pass. The full checks below run on the release branch
+before a release:
 
 ```bash
 # Tests
@@ -439,8 +443,7 @@ JSON-escaped, so grep the bare hex token), then any
   `tests/unit/architecture/test_state_engine_catalog_contract.py::V2_CATALOG_SHA256`
   **last**.
 - `src/elspeth/web/audit_readiness/boundary_expectations.py`
-  (`EXPECTED_TRANSFORM_DETERMINISMS`); editing it requires the commit trailer
-  `telemetry-backfill: audit-readiness`.
+  (`EXPECTED_TRANSFORM_DETERMINISMS`).
 - The frontend plugin-display acronym list lives in
   `src/elspeth/web/frontend/src/components/catalog/pluginDisplayName.ts::ACRONYMS`.
 - Pin `source_file_hash` last.
@@ -1017,8 +1020,10 @@ promises are `preserves_input_values` (transform) and `observed_value_type`
   `PYTHONPATH=<worktree>/src:<worktree>/elspeth-lints/src <venv>/bin/python -m pytest ...`
   and verify both `elspeth.__file__` and `elspeth_lints.__file__` before
   trusting a result; `elspeth_lints` lives in a separate source root.
-- Do not use `git stash`; use a worktree or a commit. This is a convention, not
-  an enforced gate — nothing blocks it. (The old `.git/hooks/pre-stash` never
+- Do not use `git stash`; use a worktree or a commit. The agents' Bash guard
+  refuses it (except `list` and `show`) in the main checkout; elsewhere, and
+  for commands typed by hand, it is a convention that no git hook enforces.
+  (The old `.git/hooks/pre-stash` never
   ran: git has no `pre-stash` hook. Removed 2026-09-02.)
 - `.agents/skills/**/*.py` is production code to every whole-tree test gate
   but is not under the `--root src/elspeth` tier gate; ruff `T20` is ignored
@@ -1033,7 +1038,9 @@ promises are `preserves_input_values` (transform) and `observed_value_type`
 
 - Keep commits focused on a single logical change.
 - Write commit messages that explain *why*, not just *what*.
-- Ensure all quality checks pass before committing.
+- Before committing, run the checks your change can reach and let the
+  pre-commit hooks pass; the full suite runs on the release branch before a
+  release (see "Running Quality Checks").
 
 ## Reporting Issues
 

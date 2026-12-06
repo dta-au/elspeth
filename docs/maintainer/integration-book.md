@@ -8,7 +8,7 @@ A new agent reads it before it touches a lane, a landing or the shared
 machine. It collects the rules that govern integration work on ELSPETH and
 states each one as it stands now.
 
-Current as of 2026-11-23. Earlier rules that have been replaced are left out.
+Current as of 2026-12-06. Earlier rules that have been replaced are left out.
 Where an agent might still follow an old rule, a one-line "this replaced X"
 note says so.
 
@@ -16,24 +16,22 @@ note says so.
 
 **Read order for a new agent**
 
-At session start or after clearing context, follow the reading order below.
-On resume or after compaction, reread the sections needed for the next step.
-A maintainer-local session hook can display the short version as a reminder.
+At session start, follow the maintainer-local session hook: it still asks
+for this book end to end (a change to read by step waits on the
+maintainer). On resume or after compaction, read the short version and the
+section index below, then the section your next step needs.
 
-1. The short version below (two minutes), then this book end to end (about
-   35 minutes).
-2. [AGENTS.md](../../AGENTS.md), the covenant for every agent. If this book
-   and AGENTS.md disagree, stop and ask the integrator. There are no known
-   disagreements (see below).
+1. The short version and the section index below.
+2. This book end to end at session start, while the session hook asks for
+   it; afterwards, the section of this book, and of
+   [AGENTS.md](../../AGENTS.md), that your next step needs. AGENTS.md is the
+   covenant for every agent.
 3. [CONTRIBUTING.md § Whole-tree gates](../../CONTRIBUTING.md#whole-tree-gates-and-conventions-you-will-hit),
    before you write code.
-4. The headers of the four canonical scripts:
+4. The header of a canonical script before you first use it:
    `scripts/worktree-cleanup.sh`, `scripts/branch-safety-check.sh`,
    `scripts/full-suite-gate.sh`, `scripts/examples-gate.sh`.
-5. When you fan out lanes: the `lane-manager` skill
-   (`.claude/skills/lane-manager/`) for verifying and merging lanes, and the
-   `orchestrator` skill (`.claude/skills/orchestrator/`) for surviving quota
-   limits, kills and duplicate instances.
+5. When you fan out lanes: section 5, "How lanes run".
 6. The shared agent memory, starting at its index. Memory holds the live state
    this book leaves out.
 
@@ -46,16 +44,32 @@ A maintainer-local session hook can display the short version as a reminder.
 | Rules, stated generically | Operational and environment facts |
 | | Anything section 10 keeps out of tracked text |
 | | Product rulings about composer behaviour |
-| | Lock file locations, current box numbers if the box owner changes them |
+| | Lock file locations; box numbers (they live in the runner's config) |
 
-**Disagreements with AGENTS.md**
+**Principles**
 
-None known. On 2026-11-23, at the maintainer's request, AGENTS.md was aligned
-with this book on five topics: compatibility (section 4), temp files under
-`~/.pt/<session>/<lane>` (section 7), scoped lane tests with one full gate on
-the release branch (section 6), lanes not opening PRs (section 5), and staging
-signature worklists only when the maintainer asks (section 10). If you find a
-new disagreement, follow the stricter text and tell the integrator.
+These six principles shape every rule below. When a rule seems to conflict
+with one of them, tell the lead integrator.
+
+1. **The newest ruling wins.** When this book, AGENTS.md, a skill or memory
+   disagree, the newest first-hand ruling wins. The lead integrator resolves
+   the conflict and fixes the losing text.
+2. **Tools over bans.** A recurring agent failure is answered by a tool or a
+   standard construct that makes it impossible. A ban stays only until its
+   tool ships, and it names that tool.
+3. **Evidence once.** Each check runs once per landing, at the place that can
+   see the most: the lead integrator's landing gates on the merged tree.
+   Lanes send red on base (bug fixes and behaviour changes only) and their
+   scoped tests.
+4. **Reviews scaled to risk.** Review what could plausibly hold an error,
+   scoped to that risk. Mechanical changes (pin moves, renames, dead code,
+   docs) get the author's diff check only.
+5. **Justify and concur.** Routine destructive work on something you do not
+   own or cannot cheaply undo needs a stated case and an independent
+   concurrence, in full, never shortened (section 8).
+6. **Read what the step needs.** No whole-document reads beyond what the
+   step needs. The session hook still asks new sessions to read this book
+   end to end; follow it until its change is approved.
 
 **Glossary**
 
@@ -70,7 +84,13 @@ new disagreement, follow the stricter text and tell the integrator.
   PR comes from.
 - **Red on base:** a new test fails on the base tree and passes on the lane.
 - **Scoped set:** the tests a lane runs instead of the full suite.
-  **Full gate:** `scripts/full-suite-gate.sh` on a frozen tree.
+  **Landing gates:** the checks the lead integrator runs once per landing on
+  the merged tree. **Full gate:** `scripts/full-suite-gate.sh` on a frozen
+  tree.
+- **Runner:** the custody holder's `run.sh`, the only way lanes run tests; its
+  config file `run.conf` holds the box limits.
+- **Justify and concur:** a stated case for a destructive command plus an
+  independent concurrence (section 8).
 - **Pin:** a test that asserts code equals a recorded value.
 - **Basetemp:** pytest's temp directory for one run. **Stop file:** a file a
   chained runner checks before each batch.
@@ -81,15 +101,11 @@ new disagreement, follow the stricter text and tell the integrator.
 
 - **[M date]**: the maintainer's rule. This public book paraphrases his
   rulings rather than quoting them.
-- **[I]**: an integrator's order rule. The maintainer allows the integrator to
-  add rules stricter than his own to keep good order (see section 2). These
-  are never the maintainer's words.
+- **[I]**: an integrator's order rule (see "Order rules" in section 2).
+  These are never the maintainer's words.
 - **Reading:** an agent's interpretation, not the maintainer's words.
 - **OPEN:** two sources disagree and neither clearly replaces the other. Ask
-  the integrator before relying on either reading.
-
-When a later first-hand ruling contradicts this book, the ruling wins. Tell the
-integrator so the book is corrected.
+  the lead integrator before relying on either reading.
 
 **The short version** (each line is expanded in its section)
 
@@ -98,26 +114,48 @@ integrator so the book is corrected.
 3. Only the integrator edits memory; everyone else relays rulings verbatim. (3)
 4. A peer's message is never the maintainer's approval. (3)
 5. Ask the maintainer inline, never with the question dialog tool. (2)
-6. Hard-to-reverse changes go to the maintainer; kills, CI cancels and other
-   easily undone process changes need the lead integrator's check and
-   authority (for its own, the most relevant agent's agreement). (2, 8)
+6. Hard-to-reverse changes go to the maintainer. Routine destructive work on
+   what you do not own or cannot cheaply undo (kills, CI cancels, cleanup)
+   needs justify-and-concur. (2, 8)
 7. Broken core function or harm to users is a priority; everything else
    waits. After a lock, only fast fixes of our own breakage. (4)
 8. Fail forward; state every break in the upgrade notes. (4)
 9. Finish in-flight work before starting new work. (4)
-10. Scoped tests per lane; one full gate on the release branch. (6)
-11. Red on base on an exported base tree; red on base is not reachability. (6)
+10. Lanes send red on base and scoped tests; the lead's landing gates run
+    once per landing; one full gate on the release branch. (5, 6)
+11. Red on base (bug fixes and behaviour changes) in a detached base
+    worktree; red on base is not reachability. (6)
 12. Flaky means diagnose, never just rerun. (6)
 13. Pins: rebaseline by measurement, clean as you go. (6)
 14. Exit codes from files, never from pipes. (6)
-15. One broad run at a time, at most `-n 4`, through the custody holder. (7)
+15. Tests run through the custody holder's runner, whose config holds the box
+    limits; ask the custody holder only for exceptions. (7)
 16. Temp under `~/.pt/<session>/<lane>`, pruned on green; never `/tmp`. (7)
-17. No `timeout` wrappers, no pgrep waiters, stop files in chains, never edit
-    a running script. (7)
-18. Ordinary merges, plain pushes, no force; each commit a net change. (5)
+17. No `timeout` wrappers; no pgrep waiters (wait on `.exit` files); stop
+    files in chains; swap a script by writing a new file and `mv`-ing it
+    over. (7)
+18. Ordinary merges, plain pushes, no force; tidy your unpublished commits so
+    each is a net change. (5)
 19. Nothing private in tracked text: no deployment, user, session or lane
     names, no home paths, no unfixed security weakness. (10)
 20. Never hold the judge HMAC key; never print the provider key. (10)
+
+**Section index** (read the section your next step needs)
+
+| Your next step | Read |
+|---|---|
+| Starting or resuming a lane | [§12](#12-checklists) "Starting or resuming a lane"; [§5](#5-landing) "How lanes run", "From lane to integrator" |
+| Running tests, waiting on a run, using the box | [§6](#6-testing) "Scope"; [§7](#7-the-box) "The coordinator owns the runner", "Runners and waits" |
+| Proving a fix (red on base, flakes, pins) | [§6](#6-testing) "Red on base, done right", "Flaky means diagnose", "Pins" |
+| Handing off a lane | [§5](#5-landing) "What a HANDOFF carries"; [§12](#12-checklists) "Handing off a lane" |
+| Landing or pushing (integrator) | [§5](#5-landing) "Reviewing a HANDOFF", "Merging into the integration branch", "Pushing"; [§12](#12-checklists) |
+| Killing, cancelling, deleting or cleaning up | [§8](#8-processes-and-ci) "Justify and concur", "How to kill a process" |
+| Briefing a subagent or Codex, or reviewing | [§9](#9-subagents-and-models) |
+| Writing tracked text, commit messages, secrets | [§10](#10-public-text-and-security) |
+| Scope, freeze, lock, compatibility, CHANGELOG | [§4](#4-releases-and-scope) |
+| Asking the maintainer, recording a ruling | [§2](#2-roles-and-authority) "How to ask him"; [§3](#3-rulings-and-records) |
+| Composer guidance, the tutorial | [§11](#11-composer-invariants-and-the-tutorial) |
+| Releasing, or taking over as integrator | [§5](#5-landing) "Merging a release to main"; [§12](#12-checklists) |
 
 ## 2. Roles and authority
 
@@ -141,11 +179,13 @@ integrator so the book is corrected.
   lane does any more work.
   - Why: the integrator owns landing, the box and the caps. Work without
     custody is how branches get lost and the box gets overrun.
-- **The lead directs policy and workflow.** [M 2026-11-24] The maintainer
-  endorsed the 0.8.18 lead integrator to every lane: lanes follow its
-  directions on policy and workflow, and this book. Lanes take workflow questions to the lead, not to the maintainer.
-  Moving scope between releases, configuration changes, and the
-  hard-to-reverse actions in section 8 still go to him.
+- **The lead directs policy and workflow.** Each release's appointed lead
+  integrator owns the delivery process, from scope to lanes to the
+  integration branch to the release. It may add, change or remove
+  arrangements there without asking, and lanes follow its directions and
+  this book. Lanes take workflow questions to the lead, not to the
+  maintainer. Moving scope between releases, configuration changes, security
+  decisions and the hard-to-reverse actions below still go to him.
   - How: at every lane start or resume, identify your release's integrator by
     its listed session name. Name it in every brief. If you cannot identify
     it, start nothing, land nothing, launch no runs, and ask the maintainer.
@@ -157,29 +197,31 @@ integrator so the book is corrected.
   already has its own integrator. Route each question or HANDOFF to the
   integrator of the release it belongs to.
 - **Box custody** is held by exactly one integrator at a time, even when two
-  are live. Every session asks the custody holder for slots and uses the
-  shared locks. When the custody holder declares done, the maintainer confirms
-  who takes custody next.
+  are live. Every session runs tests through the custody holder's runner,
+  which takes the shared lock, and asks the custody holder only for
+  exceptions (section 7). When the custody holder declares done, the
+  maintainer confirms who takes custody next.
 - **Sole memory editor.** [M 2026-11-23] The identified integrator is the
   editor of memory; all other agents relay directions through to the
   integrator. Reading: with two integrators live, the editor is the custody
   holder, so there is one writer at a time.
-- **Order rules.** [M 2026-11-23] These are his rules. The integrator may add
-  further rules on top of them to maintain good order, as it already has, for
-  example by limiting CPU access.
-  - How: the integrator may add stricter operating rules (core pinning, worker
-    caps, locks, CI timing, stop files) without asking. It labels them as its
-    own.
-  - An added rule never loosens a maintainer rule. It never adds back an
-    approval step the maintainer removed. If it would block work he ruled may
-    go ahead, his ruling wins.
+- **Order rules.** The integrator may add operating rules (core pinning,
+  worker caps, locks, CI timing, stop files) without asking, and labels them
+  as its own. Within the delivery process the lead integrator may also change
+  or remove them. Rules outside it (security, hard-to-reverse actions,
+  composer invariants, scope) change only with the maintainer. An added rule
+  never adds back an approval step the maintainer removed. If it would block
+  work he ruled may go ahead, his ruling wins.
 - **No branch gets lost.** [M 2026-11-17] Do not let too much work back up.
   If half a dozen branches are waiting to land, slow the workers down or land
   more than one at a time. Work must never become isolated or lost because
   40 branches of fixes piled up and half of them were forgotten.
   - How: keep a live inventory of every unlanded branch and worktree,
     measured from git. Keep the queue near six. Every branch ends merged,
-    explicitly abandoned with the maintainer's say-so, or handed to an owner.
+    handed to an owner, or abandoned by the lead integrator once it has
+    verified semantically that the integration branch or main does the same
+    or better (section 5, "Closing order"). Any doubt: keep it and surface it
+    to the maintainer.
   - Keep a file listing every HANDOFF received and its state (received,
     merged at a SHA, refused). Update it on receipt. Re-read it on every
     resume. Why: seven finished branches once sat unmerged for three days
@@ -200,16 +242,15 @@ integrator so the book is corrected.
 
 **What always goes to the maintainer**
 
-- Hard-to-reverse changes: deleting data or volumes; deleting a branch or
-  worktree that holds unmerged or uncommitted work, or an unmerged published
-  remote branch; wiping, resetting, migrating or downgrading a store;
-  rewriting history or force-pushing. (Process kills, local CI cancels and
-  end-of-work cleanup of merged or read-only worktrees and branches do not:
-  see section 8.)
+- Hard-to-reverse changes: deleting data or volumes; discarding uncommitted
+  work; deleting an unmerged published remote branch; wiping, resetting,
+  migrating or downgrading a store; rewriting landed or pushed history or
+  force-pushing. (Process kills, local CI cancels, end-of-work cleanup, and
+  deleting or abandoning a local branch the lead integrator has verified
+  semantically as superseded do not: see sections 5 and 8.)
 - Moving scope between releases, and any serious finding after a lock
   (section 4).
 - `--no-verify` for a specific commit.
-- Abandoning a branch that holds unlanded commits.
 - Confirming a new integrator or a change of box custody.
 - Rulings a plan reserves for him, and removing or narrowing a capability
   users have.
@@ -300,11 +341,14 @@ Never use the question dialog tool.
   rules fixed before the runs. Nothing else blocks it.
 - The next release's branch advances to the released tip by fast-forward or
   merge, never by rebasing pushed commits.
-- Deferred scope is kept in a tracked, pushed scope document for the next
-  release (`docs/development/<version>-deferred-scope.md`). [M 2026-11-22]
-  Make sure there is a durable list of all the scope that has been pushed;
-  he does not want anything lost. Anything section 10 keeps out of tracked text
-  is recorded privately instead.
+- Deferred scope is kept in a durable list for the next release, so that
+  nothing pushed to a later release is lost. The planning paths under
+  `docs/` (`docs/development/`, `docs/plans/`, `docs/design/` and others) are
+  gitignored local maintainer files. The integrator keeps the list either in
+  a local file that survives end-of-release lane cleanup, or at a tracked
+  path that `git check-ignore -v <path>` shows is not ignored, and names it
+  in the handover. Anything section 10 keeps out of tracked text stays in the
+  local copy.
 - Only the maintainer moves items between releases; whether to pull scope
   forward is his call.
 - **0.8.18 priority: the engine.** [M 2026-11-24] The engine is a key
@@ -427,46 +471,71 @@ Never use the question dialog tool.
 
 ## 5. Landing
 
+**How lanes run**
+
+- **One lane folder per run** under `.claude/lanes/<run>/` (gitignored),
+  owned by the lead integrator. It holds the runner (`run.sh` and its
+  `run.conf`), the current-rulings file, the ledger, the briefs, numbered
+  instruction files for builders (section 3), each lane's `HANDOFF.md`, the
+  bug register, and `logs/` with every run's `.log` and `.exit` file.
+- **The current-rulings file** is the one copy of the rulings in force for
+  the run, labelled by kind. Every lane reads it on every start and resume;
+  relays point at it instead of restating rulings. Superseded rulings are
+  deleted from it, not struck through.
+- **One branch and worktree per lane**, under `.claude/worktrees/<name>`, cut
+  from the base the integrator names. The custody holder registers the
+  worktree in `run.conf`; the lane runs tests only through the runner
+  (section 7) and never in another lane's worktree or the landing worktree.
+- **Evidence is on disk.** Every run writes a `.log` and an `.exit` file.
+  Lanes and the lead wait on `.exit` files (section 7, "Runners and waits")
+  and judge a lane from git and those files, not from its own summary.
+- **Bugs are registered at once.** Every bug a lane finds goes into the bug
+  register, in scope or not.
+- **A lane ends with a HANDOFF** (below). Only the lead integrator merges.
+
 **From lane to integrator**
 
-1. Ask the integrator for the base commit and a box slot. Cut one branch per
-   fix, in its own worktree under `.claude/worktrees/`, from that base.
-2. Build, test and commit. Commit validated work at once: an uncommitted tree
-   once held four finished fixes for three hours.
+1. Get the base commit from the integrator. Cut one branch per fix, in its
+   own worktree under `.claude/worktrees/`, from that base.
+2. Build, test (through the runner) and commit. Commit validated work at
+   once: an uncommitted tree once held four finished fixes for three hours.
 3. Hand over with a `HANDOFF.md` (contents below). Never merge into the
    integration branch or main.
 4. Prefer small, independent commits that each stand alone. Finished
-   independent commits beat a large set.
+   independent commits beat a large set. Before handing off, tidy your own
+   unpublished commits (squash, reorder) so each is a coherent net change
+   that bisects. Record the tree hash before and after (`git rev-parse
+   HEAD^{tree}`): they must match. Never rebase across a merge, and update any
+   SHA you cited. The Bash guard allows `git commit --amend` only while
+   HEAD is on no remote-tracking ref, so a published commit is never amended
+   (section 8).
 5. When a lane is paused, stop its processes, commit its work locally as WIP
    on the lane branch (not pushed), record the SHAs and leave a RESUME file in
    the lane folder.
 
 **What a HANDOFF carries**
 
-- Head SHA, base SHA, files touched.
-- Scoped tests with exit codes, and the selection file you actually ran
-  (section 6).
-- Red on base, measured on an exported base tree.
-- Ruff over all of `src/elspeth` and mypy on changed files, with exits.
-- The mock-discipline gate and every static step of the CI lint job, run
-  verbatim from the current `.github/workflows/ci.yaml`, with exits.
-- Whole-tree gates reached, or one line saying why none are reachable.
-- The review file path, the diff hash before and after the review, and how
-  each finding was settled.
-- The keyless trust-tier finding set compared with the base (not with zero),
-  and allowlist entries that need operator re-signing. Signature churn is an
-  operator obligation; it never blocks a commit.
-- Suite obligations still open: testcontainer, timing-sensitive, end-to-end,
-  Playwright.
-- The composer guidance diff (skill text, tool descriptions), or a statement
-  that the change has no planner-facing effect (section 11).
-- Size pins moved, with before and after. Pins touched, and whether each was
-  kept, narrowed or deleted.
-- "Smaller form chosen for speed": list any shortcut, do not rebuild it.
-- Deliberate behaviour changes and their upgrade note; what stops carrying
-  over.
-- Whether the work spent provider budget.
-- The CHANGELOG entry text block.
+Six items. The lead's landing gates cover the whole tree on the merge
+("Merging into the integration branch"), so a HANDOFF does not repeat them.
+
+1. **What changed and why.** Head SHA, base SHA, files touched. Include the
+   composer guidance diff, or a statement that the change has no
+   planner-facing effect (section 11); pins moved or touched, with before
+   and after and whether each was kept, narrowed or deleted; any shortcut
+   taken for speed; and, for a risk-reviewed change, the review file and how
+   each finding was settled.
+2. **Red on base**, when required (bug fixes and behaviour changes; section
+   6): the named test ids and the log path.
+3. **Scoped tests with exit codes**, the selection you actually ran, and the
+   whole-tree gates it reached (or one line saying why none are reachable).
+4. **Behaviour change and its upgrade-note line**: what a user or operator
+   sees differently, and what stops carrying over; or "none".
+5. **The CHANGELOG entry text block.**
+6. **Open obligations and bugs found.** Operator obligations (allowlist
+   entries needing re-signing, with the keyless trust-tier finding set
+   compared with the base, not with zero; labels to apply); suites not run
+   (testcontainer, timing-sensitive, Playwright, the tutorial); and every bug
+   found, in scope or not.
 
 **Reviewing a HANDOFF (the integrator)**
 
@@ -504,26 +573,36 @@ Never use the question dialog tool.
   integration branch and land it from there; there are not the resources to
   run a full test suite for each individual fix. Unit tests and other
   relevant tests can still be run. Lanes land with scoped evidence. The
-  integrator runs one wide run and one full gate on the stack.
+  integrator runs its landing gates once per landing on the merged tree, and
+  one full gate on the stack.
+- **The landing gates**, run by the lead integrator once per landing on the
+  merged tree, own every whole-tree check:
+  - the pytest files on the lead's landing-gates list (the architecture and
+    whole-tree gate tests, including the mock-discipline baseline), through
+    the runner;
+  - `ruff check` and `ruff format --check` over the whole tree;
+  - `mypy src`;
+  - the pre-commit hooks at the merge commit, including the elspeth-lints
+    changed-file rules.
+  Lanes run ruff and mypy on the files they changed and their scoped tests;
+  they do not repeat these.
 - **When the tip goes red, nothing else lands** until it is green. [I] If the
-  wide run on a merged tree fails, the lane is not landed: undo the local,
-  unpushed merge (`git reset --keep`) and send the lane back for a fix round.
+  landing gates on a merged tree fail, the lane is not landed: undo the
+  local, unpushed merge (`git reset --keep`) and send the lane back for a fix
+  round.
 - Evidence from a throwaway merge counts only after you have checked its HEAD
-  and tree are what you think they are.
-- **Moving a shared tip.** [I] Before the integration tip moves, message every
-  lead whose runs may read that worktree, name the commit, and wait until
-  each confirms no run is reading it. A `/proc/<pid>/cwd` check is not
-  enough: a harness can read a tree without its cwd there. Record whose
-  evidence ran on which identical tree, and what was not run.
-- **Keep the landing tree clean.** Peers and test agents never write into the
-  integrator's landing worktree. End-to-end configs and specs live in the
-  lane folder. Read-only checks on a peer's tree use
-  `git --no-optional-locks status`.
+  and tree are what you think they are. Record which evidence ran on which
+  tree, and what was not run.
+- **Keep the landing tree clean.** Lanes run only in their own worktrees.
+  Peers and test agents never run in or write into the integrator's landing
+  worktree, so the integrator moves its tip without asking anyone. End-to-end
+  configs and specs live in the lane folder. Read-only checks on a peer's
+  tree use `git --no-optional-locks status`.
 
 **Rebase hygiene**
 
-- [I 2026-11-18] Right after a rebase, run `ruff check src/elspeth` over the
-  whole tree, and mypy the files both sides changed. Why: a textually clean
+- Right after a rebase, run ruff and mypy on the files both sides changed.
+  The landing gates run them over the whole tree. Why: a textually clean
   rebase once dropped an import that newly landed code still used, failing
   eleven tests.
 - Rebuild the scoped test list on the new tip and diff it against the old
@@ -567,15 +646,15 @@ Never use the question dialog tool.
   a leak review of the whole release delta and a README and CHANGELOG
   review have run and their fixes are applied, CI is green on the PR head,
   and the tutorial gate is clean.
-- **Ordinary merge; history that bisects.** [M 2026-11-22, softened
-  2026-12-06] Use a full merge: part of the project is a rapid prototype of
-  AI-driven development, and with engine, composer and plugin work landing
-  concurrently, history has to support bisection. Faithful history is a
-  preference, not a rule [M 2026-12-06]: a commit that only undoes or redoes
-  the one before it records no decision and makes bisection harder. Before
-  handing off, a lane squashes, reorders or rewrites its own unpublished
-  commits so each one is a coherent net change. Rewriting landed or pushed
-  history and force-pushing still go to the maintainer (section 2).
+- **Ordinary merge; history that bisects.** Use a full merge: part of the
+  project is a rapid prototype of AI-driven development, and with engine,
+  composer and plugin work landing concurrently, history has to support
+  bisection. Faithful history is a preference, not a rule: a commit that only
+  undoes or redoes the one before it records no decision and makes bisection
+  harder. Before handing off, a lane squashes, reorders or rewrites its own
+  unpublished commits so each one is a coherent net change (see "From lane to
+  integrator"). Rewriting landed or pushed history and force-pushing still go
+  to the maintainer (section 2).
   Auto-merge with the merge method works once checks pass.
 - `gh pr edit` fails on PR bodies; use
   `gh api -X PATCH repos/<owner>/<repo>/pulls/<n>`.
@@ -591,20 +670,28 @@ Never use the question dialog tool.
   handover to the next integrator, then declare done to all peers.
   - Hygiene: [M] clean up worktrees and branches, make sure any Dependabot
     updates land, and do general hygiene. Use `scripts/worktree-cleanup.sh`.
-    Land Dependabot through CI. Merged and read-only worktrees and branches
-    go to the lead integrator for verification (section 8).
-  - What is kept: [M 2026-11-30] unlanded product code is surfaced to the
-    maintainer, not deleted. The default presumption for everything else is
-    that once the code has merged to main it needs no further keeping, unless
-    someone brings back a concrete reason. So old plans and old test results
-    for code that has merged to main are deleted, not kept or surfaced. The
-    same goes for proofs, probes, mutants and trial merges for that code.
-  - Decide "merged" semantically, not only by git ancestry: [M 2026-11-30]
+    Land Dependabot through CI. Deleting worktrees and branches is
+    justify-and-concur work (section 8).
+  - What is kept: unlanded product code is kept, unless the lead integrator
+    has verified semantically that the integration branch or main does the
+    same thing or better; then the worse branch may be deleted. Any doubt:
+    keep it and surface it to the maintainer. The default presumption for
+    everything else is that once the code has merged to main it needs no
+    further keeping, unless someone brings back a concrete reason. So old
+    plans and old test results for code that has merged to main are deleted,
+    not kept or surfaced. The same goes for proofs, probes, mutants and trial
+    merges for that code.
+  - Decide "merged" semantically, not only by git ancestry or `git diff`:
     code may have reached main by a cherry-pick or a rework. For a branch
     that git reports as unmerged, compare its changes with main's content.
-    For each behaviour that is not in main, find out why: either it
-    landed in another form, it was removed by design (cite the ruling), or
-    it is unlanded and goes to the maintainer.
+    For each behaviour that is not in main, find out why: either it landed
+    in another form, it was removed by design (cite the ruling), or it is
+    unlanded and is kept. Record each superseded branch in a verdict file,
+    one `branch<TAB>verified-by<TAB>evidence` line per branch, and remove
+    them with `scripts/worktree-cleanup.sh --superseded <file>` (add
+    `--delete-branches` to delete the branches). The script still keeps a
+    listed tree that is dirty, in use, locked or holds ignored content. An
+    unmerged published remote branch still goes to the maintainer.
   - A tree whose only uncommitted content is byte-identical to files
     committed in main loses nothing on restore. Restore it, then remove it
     through `scripts/worktree-cleanup.sh`; never with a raw `--force`.
@@ -622,6 +709,10 @@ Never use the question dialog tool.
 - A scoped set is: tests for the touched modules, the new tests, ruff and
   mypy on changed files, and every whole-tree gate whose inputs the change
   could alter. State the selection and its exit codes in the HANDOFF.
+- Lanes do not run the CI lint job verbatim, the mock-discipline gate, or
+  ruff and mypy over the whole tree. The lead's landing gates (section 5) run
+  them once per landing on the merged tree, which is the tree that can see
+  the most.
 - [Lead 2026-11-24] A branch that touches web worker or lifecycle code,
   `contracts/` or `core/` runs `test_web_landscape_mutation_fencing.py` and
   the fencing inventory before its HANDOFF. Those gates pin whole files by
@@ -633,14 +724,20 @@ Never use the question dialog tool.
   bound (shared runtime behaviour, contracts, schemas, plugin registration,
   graph construction, test or scan infrastructure) still gets the full suite
   before it is merged for good. The lane says so in its HANDOFF and does not
-  run the suite itself. The integrator schedules that run through the custody
-  holder, normally as the stack's full gate on the local merge, before the
-  stack is pushed. If it fails, the merge is undone (section 5).
-- The full gate is `scripts/full-suite-gate.sh --execute --detach` on a frozen
-  tree. Read `summary.txt`; `frozen=NO` means the run is not evidence. Note
-  that the script defaults to 12 workers (8 with siblings) and a log
-  directory under `/tmp`. Pass `--workers` and `--log-dir` to meet the box
-  rules in section 7.
+  run the suite itself. The integrator schedules that run, normally as the
+  stack's full gate on the local merge, before the stack is pushed. If it
+  fails, the merge is undone (section 5).
+- The full gate is `scripts/full-suite-gate.sh --execute` on a frozen tree.
+  Its default stages are only `ruff,pytest`; pass `--stages` for the rest
+  (mypy, contracts, lints, timing, and testcontainer, which runs serially).
+  Read `summary.txt`; `frozen=NO` means the run is not evidence. The script
+  defaults to 12 workers (8 with siblings): pass `--workers` within the
+  runner's limits. Each run gets a directory under `--log-dir` (default
+  `$ELSPETH_GATE_LOG_DIR` or `~/.pt/gates`, never `/tmp`) that also holds its
+  `TMPDIR` and basetemp. Opt-in `--lock` and `--cores` flags take the
+  runner's lock and core range.
+  Run it with the harness's background-task support; use `--detach` only for
+  a run that must outlive the session.
 - The full-suite gate has no frontend stage. Before a release PR, run the
   frontend checks (unit tests, type check, lint, build) by hand on the final
   tip.
@@ -664,7 +761,6 @@ missed)
 | Web sessions, composer protocol or the session service | `test_web_reserve_reviewed_contracts.py` and `test_session_db_mutation_authority.py` on the rebased head |
 | A plugin source file | Refresh `source_file_hash` with `scripts/cicd/plugin_hash.py`; run `tests/unit/elspeth_lints/test_plugin_contract_rules.py`, the DAG scenario-corpus contract test and its production-path test |
 | Schema, SQL, session or Landscape persistence, or a lock | `pytest tests/ -m testcontainer -n 0` |
-| Every lane | `tests/unit/test_mock_discipline_baseline.py` and every static step of the CI lint job, verbatim from the current `ci.yaml` |
 
 - The full gate's lints stage is a non-blocking diagnostic. It does not gate
   the CI lint steps.
@@ -677,10 +773,16 @@ missed)
 
 **Red on base, done right**
 
-- Measure on an exported base tree:
-  `git archive <base> | tar -x -C <lane dir>/base-tree`, copy in only the new
-  or changed test files, and run the named test ids. Expect exit 1 with
-  assertion failures. Exit 2 (failed to collect) is not red on base.
+- Required for bug fixes and behaviour changes only, not for refactors, pin
+  moves or docs.
+- Measure in a detached worktree at the base:
+  `git worktree add --detach <path> <base>`, copy in only the new or changed
+  test files, and run the named test ids with both of that worktree's source
+  roots on the path. Check that `elspeth.__file__` and
+  `elspeth_lints.__file__` resolve inside it (the runner does this check for
+  every worktree in its config).
+  Expect exit 1 with assertion failures. Exit 2 (failed to collect) is not
+  red on base. Remove the worktree afterwards.
   - Why: reverting call sites while keeping new modules once made a test look
     red on base when it could not even import there.
   - Keep imports of new modules out of module scope in red/green test files.
@@ -752,9 +854,12 @@ missed)
   example `npm ci` in the frontend directory, `npx playwright install
   chromium`) and say what you installed.
 - This never covers `uv pip install` or `uv sync` in a worktree: that clobbers
-  the shared venv. It is not approval to change code or pins. If the shared
-  venv's installed metadata lags the release version, leave it; refreshing it
-  is the maintainer's call.
+  the shared venv. It is not approval to change code or pins.
+- When the shared venv's installed metadata lags the release version (after a
+  version bump, or when it points at a worktree), any lane may refresh it
+  from the main checkout with `uv pip install --no-deps -e .`, then check
+  that `importlib.metadata.version('elspeth')` matches `pyproject.toml`.
+  Stale metadata has produced false test failures.
 - A browser test suite with no `node_modules` fails as file-not-found. That is
   environmental.
 
@@ -783,49 +888,64 @@ run, the Codex sandboxes and the self-hosted CI runners share its CPU, memory
 and disk. The custody-holding integrator sets its limits; the rules below are
 the integrator's order rules [I] unless marked [M].
 
-**Current limits** [I 2026-11-22]
+**Limits**
 
-- One broad test run at a time across all sessions, and only through the
-  custody holder.
-- At most `-n 4` workers per run.
+- The box limits (worker cap, core range, most test paths per run) live in
+  one place: the runner's config file, `run.conf`. This book does not restate
+  the numbers. When the limits change, the custody holder changes `run.conf`,
+  and the next run picks them up.
+- One broad test run at a time across all sessions.
+- Run tests through the runner. Ask the custody holder only for exceptions:
+  more than one broad run, exclusive use of the box, or a run outside the
+  runner.
 - At least 12 GB of memory available (`free -g`, the "available" column)
   before a broad run starts. [M 2026-11-23] The figure means memory; the disk
   shortage that once also applied has been fixed. Still read `df -h /` before
   a broad run, and stop if the disk is nearly full.
-- Short named-file runs (under 5 minutes, at most `-n 2`) take a short lock.
-  Longer runs take the long lock, granted by the custody holder.
-- New lanes get a short-lock-only limit, pinned to a core range with
-  `taskset`, until the custody holder raises it.
 - Static checks take no lock.
 
 **Locks**
 
-- Every session takes the shared lock files (`box-pytest.lock` for long runs,
-  `box-short*.lock` for short ones). A per-session cap does not add up to a
+- The runner takes the shared box lock (and so does the full gate with its
+  opt-in `--lock` flag). A per-session cap does not add up to a
   machine cap.
-- Copy the lock path from the custody holder's current instruction. Why: a
-  brief once used a different path for the same lock name, and runs went
-  unserialised for a day.
-- Measure the machine total with `ps` before granting slots.
+- Use the lock path the runner uses. Why: a brief once used a
+  different path for the same lock name, and runs went unserialised for a
+  day.
+- Measure the machine total with `ps` before granting an exception.
 
 **The coordinator owns the runner**
 
-- Before dispatching a build agent, the lead writes the lane's `run.sh`
-  itself. It hardcodes the lock, the `taskset` core range, the worker cap and
-  the stop-file check. It refuses arguments that exceed the limit, including
-  wide directories, non-test paths and no path at all (pytest then runs the
-  whole suite). It is marked coordinator-owned; the agent may not edit it or
-  run tests outside it. Test its refusals before the agent's first run.
-- Why: a briefed builder still wrote its own runner and launched a 75-minute
-  run on the long lock during a release gate. A limit in prose can be lost or
-  reasoned away.
-- When the box limit changes, change the runner, not only the brief.
+- The custody holder owns one runner, `run.sh`, with its config `run.conf`
+  beside it, and every lane runs tests through it:
+  `run.sh <lane> <label> <test files...>`. The runner reads `run.conf` (the
+  lane-to-worktree map, worker cap, core range, path limit) at the start of
+  every call. It takes the shared lock, pins to the core range with
+  `taskset`, checks the stop file before starting and again once it holds
+  the lock, checks that `elspeth` and `elspeth_lints` import from the lane's
+  worktree, and writes `logs/<label>-<timestamp>.log` and a `.exit` file
+  beside it. It deletes its basetemp on exit 0.
+- It refuses no path at all (pytest would run the whole suite), directories,
+  paths outside `tests/`, globs and more paths than the limit. Every refusal
+  writes a `.exit` file with exit 2, and a stop writes one with exit 4, so a
+  chain that checks exit files sees it fail. Test its refusals after changing
+  it.
+- The runner is coordinator-owned: lanes and builders may not edit it or run
+  tests outside it. Why: a briefed builder once wrote its own runner and
+  launched a 75-minute run on the long lock during a release gate. A limit
+  in prose can be lost or reasoned away.
+- The custody holder may change the runner or its config at any time. Swap
+  the script by writing the new version to a file in the same directory and
+  `mv`-ing it over the old one: the rename is atomic, so a run already
+  reading the old copy is unaffected. Never edit a running script in place:
+  bash reads a script as it runs, so an in-place edit makes the running copy
+  execute shifted bytes.
 
 **Temp and disk**
 
 - [M 2026-11-19] Get rid of the tmpfs and just use the SSD. Every test
   or tool run, and every brief, exports `TMPDIR=~/.pt/<session>/<lane>`.
-  Pytest `--basetemp` and exported base trees go there or in the lane folder.
+  Pytest `--basetemp` goes there or in the lane folder.
   Nothing new goes under `/tmp`.
 - `~/.pt/<session>/<lane>` is the one exception to AGENTS.md's "inside the
   project folder" rule, and it is for temp files only. It is on disk, outside
@@ -860,27 +980,38 @@ the integrator's order rules [I] unless marked [M].
 **Runners and waits**
 
 - **Stop files.** Every chained runner checks a stop file between batches
-  (`[ -f "$LANE/STOP" ] && exit 0`) and names the stop path in its first
-  report. When a hold arrives, read each running chain's script to confirm the
-  check exists before telling the integrator the hold is honoured.
-- **Never edit a running script.** Bash reads a script as it runs; an in-place
-  edit makes the running copy execute shifted bytes. Write the new script to
-  a temp file in the same directory and `mv` it over the old one. Check `ps`
-  for its runs in the same command as the swap.
+  and stops on a missing or non-zero `.exit` file. It names the stop path in
+  its first report. When a hold arrives, read each running chain's script to
+  confirm the check exists before telling the integrator the hold is
+  honoured.
+- **No pgrep waiters.** `until ! pgrep -f X` matches its own command line and
+  never exits. Wait on an `.exit` file the run writes, on `$!` polled with
+  `kill -0`, or with the harness's background-task notification. Never start
+  a waiter with its cwd inside a worktree you will want to remove.
+- **`scripts/wait-for`** replaces hand-written waiters and is the way to
+  wait: `--exit-file <path>`, `--pid`, `--lock` or `--file`, with optional
+  `--stop-file`, `--interval` and `--max-wait`. It never matches its own
+  command line and prints why it stopped: exit 0 means the condition was
+  met, 4 the stop file appeared, 124 the maximum wait passed (it reports and
+  leaves the run alone), 2 a usage error.
+- **Stopping your own run.** The runner starts each run in its own process
+  group and writes `<log>.pid` (pid, pgid, start time, cwd).
+  `scripts/stop-run --pidfile <file>` stops only that process group, checks
+  the recorded identity first (`--dry-run` lists the members and signals
+  nothing), and exits 0 when the group is gone, 5 if any process survives
+  the grace period, 2 if it refuses (nothing signalled). Stopping your own run that way needs no concurrence;
+  anything else, including another session's processes, is
+  justify-and-concur work (section 8).
 - **No `timeout` wrappers or watchdogs.** Self-stopping wrappers count as
   kills (section 8), and a stopped pytest can leave orphans. Put this line
   verbatim in every builder brief: "Never wrap a command in `timeout` or any
   self-terminating watchdog; if a run must stop, ask your session." Tests
   turn a hang into an in-process failure (a daemon helper thread with a
   bounded join, then assert).
-- **No pgrep waiters.** `until ! pgrep -f X` matches its own command line and
-  never exits. Wait on an `.exit` file the run writes, or on `$!` polled with
-  `kill -0`. Never start a waiter with its cwd inside a worktree you will
-  want to remove.
-- **Poll the disk, not messages.** Task notifications get lost. While agents
-  run, check every lane folder about every 30 minutes for new `.exit` files,
-  write times and processes (`/proc/*/cwd`). Wake an idle agent with the
-  measured state. Why: four agents once idled three hours on lost
+- **Poll the disk, not only messages.** Task notifications get lost. While
+  agents run and no waiter covers a run, check lane folders for new `.exit`
+  files, write times and processes (`/proc/*/cwd`), and wake an idle agent
+  with the measured state. Why: four agents once idled three hours on lost
   notifications with all work uncommitted.
 - **Holds.** When the custody holder sets a hold, running rounds finish and
   nothing new launches until it clears. A hold set by the maintainer clears
@@ -897,8 +1028,10 @@ the integrator's order rules [I] unless marked [M].
 - The self-hosted CI runners run on the box and are limited by disk writes.
   [M] Do not re-enable extra runners or raise CI parallelism without asking
   the maintainer. Prefer more workers per job over more concurrent jobs.
-- While the full gate or a release's CI runs, peers stay at `-n 2`, one run at
-  a time, with no broad runs, no Playwright suites and no new Codex launches.
+- While the full gate or a release's CI runs, peers run one run at a time,
+  through the runner, at the reduced worker cap the custody holder sets in
+  its config, with no broad runs, no Playwright suites and no new Codex
+  launches.
 - [M, recorded for one release] When it is pushed, all local testing must
   stop until CI clears. Ask the custody holder whether this applies to
   the push you are making.
@@ -908,91 +1041,140 @@ the integrator's order rules [I] unless marked [M].
 
 ## 8. Processes and CI
 
-**The two-person rule**
+**Justify and concur**
 
-- [M 2026-11-19] Agents must get independent verification from a peer before
-  terminating processes.
-- [M 2026-11-23] An agent that can convince a peer that a process-destructive
-  change (one that is relatively easily reversed in any case) is valid, and
-  gets authority to kill, is allowed to do so. This was always the rule, and
-  it is not limited to tests.
-- [M 2026-11-23] All process kills go through the lead integrator. So a kill
-  needs a case made to the **lead integrator** (a session, never your own
-  subagent) and its explicit authority; any other peer is not enough. Then no
-  maintainer approval is needed. With no identifiable lead integrator,
-  nothing is killed.
-- **The checker.** In this section "the checker" means the lead integrator,
-  or, for the lead integrator's own kills, cancels, deletions and closes, the
-  most relevant agent available or a fresh independent reviewer (see "The
-  lead integrator's own close-outs" below).
+Routine destructive work on something you do not own, or cannot cheaply
+undo, needs a written case and an independent concurrence before it runs.
+The case shows the command is required, correct and proportionate; the
+concurrence shows a second agent re-checked every fact the case relies on.
+Together they are what gives the harness's action classifier the confidence
+to let the command run. The intent is to catch mistakes, not to police: no
+agent is presumed hostile.
+
+- **Scope.** Actions the agent does not own or cannot cheaply undo: process
+  kills, CI cancels on the self-hosted runners, cleanup and deletion
+  (worktrees, branches, lane folders, temp that is not yours), stopping or
+  changing another session's work, and changes to shared state. Tailor the
+  facts you state to the task.
+- **Exempt.** Your own, cheaply reversible actions need neither a case nor a
+  concurrence: stopping your own run with `scripts/stop-run`, stopping your
+  own harness task through the harness, deleting your own basetemp, tidying
+  your own unpublished commits in your own worktree.
+- **The concurring agent** is the agent with the most context. For a lane,
+  that is the lead integrator (a session, never your own subagent); any other
+  peer is not enough. For the lead integrator's own kills, cancels, deletions
+  and close-outs, it is the most relevant agent available, or a fresh
+  independent reviewer started for the purpose. With no identifiable lead
+  integrator, nothing is killed or deleted. In this section "the checker"
+  means the concurring agent.
+- **The full exchange, never shortened.** The ceremony is what makes it
+  work, so neither side summarises.
+  1. The requester states the exact command as it will run; why it is
+     **required**; why it is **correct**, as a list of the facts it relies
+     on, each with the evidence that shows it (the command run and its
+     output); and why it is **proportionate** (the smallest action that
+     works).
+  2. The checker re-checks each fact independently, with its own evidence,
+     and replies: "I confirmed <facts>; therefore <exact command> is correct,
+     required and proportionate." If any fact does not hold, it objects and
+     names that fact.
+  3. The requester re-checks identity immediately before running (for a
+     process, its start time), runs exactly the concurred command, and
+     reports the outcome to the checker. A changed command needs a new
+     exchange.
+- **The limit.** Justify-and-concur is for routine destructive work. It
+  never unlocks an action class the harness classifier refuses on its own
+  threat model (data exfiltration, for example); those are not attempted.
+  Nor does it replace the maintainer for hard-to-reverse actions (below).
+
+Send the exchange as messages, or write it to the lane folder and point the
+message at it. Template:
+
+```text
+REQUEST <label>  from <listed name>  to <checker>
+Command (exact, as it will run):
+  <command>
+Required (why it must happen, and what happens if it does not):
+  <reason>
+Correct (each fact the command relies on, with its evidence):
+  F1 <fact>        evidence: <command run> -> <output>
+  F2 <fact>        evidence: <command run> -> <output>
+Proportionate (why this is the smallest action that works):
+  <reason, e.g. gentlest signal, exact PIDs, one branch>
+
+CONCURRENCE <label>  from <checker>  to <requester>
+Re-checked with my own evidence:
+  F1 <fact>        my evidence: <command run> -> <output>
+  F2 <fact>        my evidence: <command run> -> <output>
+I confirmed F1 <fact> and F2 <fact>; therefore <exact command> is correct,
+required and proportionate.
+
+OBJECTION <label>  from <checker>  to <requester>
+F<n> <fact> did not hold: <command run> -> <output>. Do not run <command>.
+```
+
 - **CI is a process.** [M 2026-11-23] He does not see how locally hosted CI
   could be anything other than part of that. A CI cancel on the self-hosted
   runners falls under this rule; do not ask the maintainer.
-- **End-of-work cleanup.** [M 2026-11-23] The deletion rule (the no lone zone
-  rule) extends to ordinary deletion of worktrees and branches at the end of
-  a line of effort, when the work has merged into the release branch or was
-  a read-only activity. [M 2026-11-23] The rule names the lead integrator
-  explicitly as the peer, in line with the rule that no lead integrator
-  means everything stops. So make the case to the **lead
-  integrator** and get its explicit authority; any other peer is not enough.
-  With no identifiable lead integrator, nothing is deleted.
+- **End-of-work cleanup.** Deleting worktrees and branches at the end of a
+  line of effort, when the work has merged or was a read-only activity, is
+  justify-and-concur work with the lead integrator as the checker.
 - **Merged means durable anywhere.** [M 2026-11-23], asked whether this covers
   the integration branch: yes; branches that are no longer required, because
   the work is durable in another branch, need not be kept in duplicate or
   triplicate. Reading (the lead integrator's): durable means pushed to
   origin. A containing branch that exists only locally does not count.
-- **The lead integrator's own close-outs.** [M 2026-11-23] When the lead
-  integrator wants to close out a position (a process, a run or anything
-  else), it gets agreement from the most relevant agent available, or starts
-  a new one to review it independently. The intent is to stop accidental
-  error; there is no presumption that the agent is hostile. So for its own
-  kills, cancels, deletions and closes, the lead integrator gets agreement
-  from the most relevant agent available, or from a fresh independent
-  reviewer. Keep it proportionate: the check catches mistakes; it does not
-  police.
-- **What the lead integrator checks before a deletion.** Reading (the lead
-  integrator's): it checks
+- **The facts a deletion case states.** One of:
   - merged: the tip is an ancestor of a pushed branch that holds the work
     (`git merge-base --is-ancestor <tip> origin/<branch>`, against the origin
     ref after a fetch); for a squash or rebuild, the content difference
     against that pushed branch is zero, or only what the landing integrator
     recorded;
   - read-only: no commits or unique content beyond its base;
-  - every tree: clean `git status`, ignored content inspected and not needed,
-    and not in use.
-  Then use `scripts/worktree-cleanup.sh`, or a plain `git worktree remove` (no
-  force), then delete the branch with `git branch -D` gated in the same
-  command by a fresh fetch and `git merge-base --is-ancestor <tip>
-  origin/<branch>`, and report each tip hash.
+  - superseded (the lead integrator decides): verified semantically, not
+    just by `git diff` or cherry-pick, that the integration branch or main
+    does the same thing or better (section 5, "Closing order");
+  and for every tree: clean `git status`, ignored content inspected and not
+  needed, and not in use.
+  Then use `scripts/worktree-cleanup.sh` (with `--superseded <file>` for a
+  superseded list), or a plain `git worktree remove` (no force), then delete
+  the branch with `git branch -D` gated in the same command by a fresh fetch
+  and `git merge-base --is-ancestor <tip> origin/<branch>` (merged branches
+  only), and report each tip hash.
   - Why: `git branch -d` tests against the checkout's own HEAD or the
     branch's upstream, not the branch that holds the work, so it refuses a
     lane branch whose tip is in the integration branch.
 - **Hard to reverse stays with the maintainer:** deleting data or volumes,
-  deleting unlanded product code (section 5 says what is deleted without
-  asking), deleting an unmerged published remote
-  branch, wiping shared state, and anything the lead integrator, or for its
-  own close-outs the agent reviewing them, is unsure of.
+  deleting unlanded product code that nothing supersedes, deleting an
+  unmerged published remote branch, wiping shared state, and anything the
+  checker is unsure of.
 - Why: a parent-PID walk once sent SIGTERM to every session on the box. Single
   sessions have also misattributed runs and mistaken their own `pgrep` shell
   for a new run. The safeguard is the second pair of eyes.
 
 **How to kill a process**
 
-1. Take a read-only snapshot: pid, ppid, age, cwd, command line, children,
-   lock holders, and `/proc/<pid>/task/*/wchan`.
-2. Send the checker the exact PIDs, each with its command line, cwd, parent
-   and age, and why each is yours.
-3. The checker checks with its own `ps` and `/proc/<pid>/cwd`, then confirms
-   or objects, and grants authority.
-4. Re-check each PID's identity immediately before signalling.
+Your own run stopped with `scripts/stop-run` needs none of
+this. For any other process:
+
+1. Take a read-only snapshot: pid, ppid, start time, cwd, command line,
+   children, lock holders, and `/proc/<pid>/task/*/wchan`.
+2. Send the checker a justify-and-concur request: the exact kill command,
+   and for each PID the facts (command line, cwd, parent, start time, why it
+   is the process you mean) with the evidence that shows them.
+3. The checker re-checks each fact with its own `ps` and `/proc/<pid>/cwd`,
+   then concurs in the full form or objects.
+4. Re-check each PID's identity (its start time) immediately before
+   signalling.
 5. Signal only the confirmed PIDs. Use the gentlest signal that works
    (SIGINT lets pytest tear down), one signal, then re-check. Escalate to
-   SIGTERM, then SIGKILL, only with the checker's concurrence. A pytest whose
-   event loop absorbs SIGINT needs SIGTERM.
+   SIGTERM, then SIGKILL, only with the checker's concurrence (name the
+   escalation in the request if you expect it). A pytest whose event loop
+   absorbs SIGINT needs SIGTERM.
 6. After-check: every confirmed PID is gone, its children exited with it,
    ports are free and the tree status is unchanged. Report what was stopped.
-   A kill made without the checker's check is disclosed with exact PIDs, time
-   and signal.
+   A kill made without a concurrence is disclosed with exact PIDs, time and
+   signal.
 
 - Exact PIDs only. Never walk from a parent: an orphan's parent is PID 1.
   Never kill by pattern (`pkill -f`). Refuse any PID at or below 1 and any
@@ -1002,14 +1184,23 @@ the integrator's order rules [I] unless marked [M].
   `.claude/hooks/bash_guard.py`, run before every Bash tool command, refuses
   `pkill`, `killall`, `kill -1`, `kill 0`, `kill -- -PGID`, `kill $(...)`,
   `xargs kill` and `killpg`, including behind wrappers such as `sudo`,
-  `timeout`, `bash -c` or `eval`, and points here. It also refuses
-  `git commit --amend` and, [M 2026-11-23] blocked at his request because a
-  few early losses happened that way, both `git checkout -- <path>` and
-  `git checkout <ref> -- <path>`, which overwrite uncommitted work. It checks
-  only what the shell would run: quoted text, heredoc bodies and comments
-  are ignored, so a commit message or a grep that mentions these commands
-  still runs. A kill of explicit numeric PIDs (`kill -TERM 12345`) still
-  runs. The guard is a backstop for slips, not a lock: it does not see
+  `timeout`, `bash -c` or `eval`, and points here. Python run with `-c` or
+  fed by a heredoc is parsed, so code that calls a group kill is refused
+  and code that only mentions one runs. It refuses `git commit --amend` only
+  when HEAD is published (on a remote-tracking ref, or pushed earlier in the
+  same command line); amending unpublished work runs. [M 2026-11-23] Blocked
+  at his request because a few early losses happened that way, git commands
+  that discard working-tree changes are refused in the main checkout, which
+  sessions share: `checkout -- <path>` and `checkout <ref> -- <path>`,
+  `checkout .` and `checkout -f`, `restore` (except `--staged` alone),
+  `reset --hard`, `stash` (except `list` and `show`) and `clean` (except
+  `-n`). In a worktree they run. A target the guard cannot read (a variable
+  or a `$(...)` substitution) counts as the main checkout: name it literally
+  (`git -C <absolute worktree path> ...`) or run the command from inside the
+  worktree. It checks only what the shell would run: quoted text, comments
+  and heredoc bodies that no shell or Python reads are ignored, so a commit
+  message or a grep that mentions these commands still runs. A kill of
+  explicit numeric PIDs (`kill -TERM 12345`) still runs. The guard is a backstop for slips, not a lock: it does not see
   Codex, scripts that stop their own children, or commands typed by hand, so
   this procedure still applies to all of them. If the script is missing,
   commands run unguarded with a warning ([M 2026-11-23] a warning is
@@ -1018,23 +1209,24 @@ the integrator's order rules [I] unless marked [M].
   lead integrator so the guard can be fixed.
 - For an orphan, stop its shell first, then pytest, so its cleanup step
   cannot delete a live run's files.
-- A script that stops its own children counts: name the PIDs to the checker
-  before the run, or have the script print them and wait.
-- An order to another session to stop work includes the checker's check.
-- **Subagents never kill.** They send the PID table to their lead, who relays
-  it to the checker and returns the confirmation. Put this in every brief.
-- Reading: stopping one of your own harness tasks through the harness is not
-  a PID kill. If unsure, ask the checker anyway.
+- A script that stops processes other than its own run counts: name the
+  PIDs in a request before the run, or have the script print them and wait.
+- An order to another session to stop work is justify-and-concur work.
+- **Subagents never kill.** They send the PID table to their lead, who makes
+  the request to the checker and returns the concurrence. Put this in every
+  brief.
+- Stopping one of your own harness tasks through the harness is not a PID
+  kill. If unsure, ask the checker anyway.
 
 **CI cancels**
 
-- Cancelling runs on superseded SHAs and Dependabot runs is routine, with the
-  checker's authority.
+- Cancelling runs on superseded SHAs and Dependabot runs is routine
+  justify-and-concur work.
 - Keep both CI runs on the current PR head, and main's post-merge push CI.
   Cancelling the first blocks the merge; cancelling the second blocks the
   image publish. Both are undoable (`gh run rerun <id> --failed`), but a
   re-run costs up to about 2.5 hours. Cancel them only when the box must shed
-  load, with the checker's authority, and re-run before merging or tagging.
+  load, with the checker's concurrence, and re-run before merging or tagging.
   [I; on 2026-11-23 the maintainer replied to this alignment with the
   order-rules ruling in section 2]
   - This replaced "never cancel push CI on a PR head or main". The cost
@@ -1047,9 +1239,11 @@ the integrator's order rules [I] unless marked [M].
 
 **The current model rule**
 
-- [M 2026-11-21] The top-tier review model (named in memory) is for complex
-  review only. Regular work (ordinary review, coordination) runs on Claude
-  Opus. Building and running runs on Codex.
+- The maintainer sets the model rule and memory holds its current form,
+  with model ids and efforts. In outline: building, running and measuring
+  run on Codex; orchestration and review run on Claude Opus at high effort or
+  above; the top-tier review model is kept for the highest-value final
+  review only, at medium effort.
 - **Design and wording.** [M 2026-11-23] Wording still counts as design and
   should be done by the design agent of the time. Which agent that is
   depends on available tokens: an external agent, Opus, or a higher-tier
@@ -1068,13 +1262,15 @@ Every brief names:
 - the integrator, by listed name;
 - the scope, files, and what not to change;
 - acceptance: red on base, green on the lane, the named tests;
-- where to write findings: a file, returning only the path and a short
-  summary (AGENTS.md § Subagent Reporting). A durable deliverable goes to a
-  tracked path under `docs/`, checked with `git check-ignore -v`;
+- where to write findings: a file in the lane folder, returning only the
+  path and a short summary (AGENTS.md § Subagent Reporting). The planning
+  and review paths under `docs/` are gitignored; a deliverable meant to be
+  tracked goes only to a path that `git check-ignore -v` shows is not
+  ignored;
 - the allowed write locations, and that the tree must be clean at the end;
-- the box rules: lock, worker cap, `TMPDIR` and basetemp under
-  `~/.pt/<session>/<lane>`, prune on green, stop file, the coordinator-owned
-  runner;
+- the box rules: tests only through the runner (`run.sh <lane> <label>
+  <files>`), `TMPDIR` under `~/.pt/<session>/<lane>`, prune on green, the
+  stop file, waits on `.exit` files;
 - the no-`timeout` line and the no-kill rule, verbatim;
 - no memory writes, no CHANGELOG edits, no `--no-verify`, no suppressions;
 - that any session schema epoch or CHECK constraint change is named in the
@@ -1085,14 +1281,18 @@ Every brief names:
 
 - Brief a reviewer with the code, not with your conclusion. Review is
   independent only when the context is.
-- A reviewer must not edit. Hash the diff before and after
-  (`git diff HEAD | sha256sum`); a changed hash voids the review.
+- Review scaled to risk. Mechanical changes (pin moves, renames, dead code,
+  docs) get the author's diff check only, with no review file. A risk review
+  is written to a file. The reviewer must not edit; when the reviewer can
+  write, hash the diff before and after (`git diff HEAD | sha256sum`), and a
+  changed hash voids the review.
 - Treat a subagent's decisive claims as claims. Verify them from the evidence
   before you hand off. Record each finding as CONFIRMED or REJECTED with
   evidence; only confirmed findings get a fix round.
 - A "no finding" from a weak reviewer is not assurance on its own.
-- Read-only subagents take no box slot. A subagent that runs pytest, a build
-  or Docker counts as a lane on the box.
+- Read-only subagents use no box resources. A subagent that runs pytest
+  runs it through the runner; one that runs a build or Docker counts as a
+  lane on the box.
 
 **Codex specifics** (live while Codex does hands and feet)
 
@@ -1104,16 +1304,16 @@ Every brief names:
   analyses and reviews at medium reasoning effort at least, high for
   important code (credentials, persistence, provider request building,
   audit). The model ids are in memory.
-- Ask the custody holder before every Codex launch. A granted slot belongs to
-  the lane through its whole build-review-fix loop.
+- A Codex launch needs no slot; its tests go through the runner like any
+  lane's. Ask the custody holder only for an exception (section 7).
 - Codex runs pytest only on named test files, never a directory, and stops
   rather than start anything expected to take more than a few minutes. Broad
   gates run outside the sandbox.
 - The sandbox has no network sockets. Socket tests are "not run (sandbox)",
   never "failed". Exclude known socket-server tests from Codex runs.
 - The orchestrating session commits; Codex never does.
-- After each round, list leftover sandbox processes and stop stale ones under
-  the checker's authority (section 8).
+- After each round, list leftover sandbox processes and stop stale ones with
+  the checker's concurrence (section 8).
 - Codex review findings are claims: check them cheaply from the evidence.
   Spawn a stronger reviewer only when the evidence cannot settle one, and say
   why.
@@ -1121,8 +1321,7 @@ Every brief names:
   stop and tell the integrator. Never reword a brief to get around it. Ask
   the integrator which review route to use instead (for example, the repo's
   `red-team` agent), and say which models ran.
-- Detailed lane mechanics (brief, review prompt structure, fix rounds) are in
-  the integrator's process document; defer to it where it is newer.
+- Lane mechanics are in section 5, "How lanes run".
 
 ## 10. Public text and security
 
@@ -1163,8 +1362,9 @@ bodies, issues, and summary lists of entry titles.
 - Only the maintainer decides on security risk.
 - Never rewrite pushed history to fix a leak without the maintainer's
   decision. Fix the tip files and keep new text clean.
-- Faithful history does not relax new text: commit messages stay plain, and
-  the integrator checks builders' messages before merging.
+- Tidying your own unpublished commits does not relax new text: commit
+  messages stay plain, and the integrator checks builders' messages before
+  merging.
 - Ported outside scripts are rewritten as repository tools with parameters and
   no personal details.
 
@@ -1221,8 +1421,7 @@ and there are no tutorial-special paths. Read them there.
 
 - [ ] Identify your release's integrator by listed name. None? Stop and ask
       the maintainer.
-- [ ] Get the base commit and a box slot from the integrator or the custody
-      holder.
+- [ ] Get the base commit from the integrator.
 - [ ] Create a worktree under `.claude/worktrees/`, link `.venv`, and confirm
       `elspeth.__file__` resolves inside it, with both source roots on
       PYTHONPATH (section 6).
@@ -1233,24 +1432,28 @@ and there are no tutorial-special paths. Read them there.
       failing tests, not as a setup error.
 - [ ] Set `TMPDIR` and basetemp under `~/.pt/<session>/<lane>` (temp only;
       project work stays in the worktree).
-- [ ] Write the lane's `run.sh` (lock, cores, workers, stop file, refusals)
-      and test its refusals.
+- [ ] The custody holder adds the lane's worktree to the runner's config;
+      run one refused call to confirm the runner sees it (section 7).
 - [ ] Write the brief (section 9) into the lane folder.
 - [ ] On resume: re-read the lane's latest report, logs and `.exit` files, not
       the resume note.
 
 **Handing off a lane**
 
-- [ ] Commit validated work.
-- [ ] After any rebase: ruff over `src/elspeth`, mypy the overlap, rebuild the
-      scoped list on the new tip.
-- [ ] Red on base on an exported base tree; green on the lane.
-- [ ] Scoped tests, the add-by-name tests, the mock gate and the CI lint steps
-      verbatim, with exit codes from files.
-- [ ] Review done, diff hash unchanged, findings settled.
+- [ ] Commit validated work; tidy your unpublished commits so each is a net
+      change, with the tree hash unchanged.
+- [ ] After any rebase: ruff and mypy on the overlap, rebuild the scoped list
+      on the new tip.
+- [ ] Bug fix or behaviour change: red on base in a detached base worktree;
+      green on the lane.
+- [ ] Scoped tests and the add-by-name tests through the runner, with exit
+      codes from files.
+- [ ] Risk-reviewed change: review done, findings settled (diff hash
+      unchanged if the reviewer could write). Mechanical change: your own
+      diff check.
 - [ ] Commit messages checked against section 10.
-- [ ] `HANDOFF.md` complete (section 5), including the CHANGELOG entry text.
-- [ ] Basetemps pruned on green; no stray processes; release the box slot.
+- [ ] `HANDOFF.md` complete (section 5): the six items.
+- [ ] Basetemps pruned on green; no stray processes.
 - [ ] Tell the integrator by listed name, with the HANDOFF path.
 
 **Landing a lane (integrator)**
@@ -1260,8 +1463,7 @@ and there are no tutorial-special paths. Read them there.
 - [ ] Confirm the scoped list was built on the current tip.
 - [ ] Check commit messages for public-text leaks.
 - [ ] `scripts/branch-safety-check.sh --intent merge` in the landing worktree.
-- [ ] Confirm with every lead that no run reads the tree; then
-      `git merge --no-ff <sha>`.
+- [ ] `git merge --no-ff <sha>`; run the landing gates on the merged tree.
 - [ ] Record the merge SHA and what was not run on that head.
 - [ ] `scripts/branch-safety-check.sh --intent push`, then a plain push.
 - [ ] Update the queue file.
@@ -1279,8 +1481,10 @@ and there are no tutorial-special paths. Read them there.
       head; tutorial gate clean.
 - [ ] Maintainer's authorisation to merge; ordinary merge.
 - [ ] Main's post-merge CI green; tag the release merge; image workflow green.
-- [ ] Hygiene: `scripts/worktree-cleanup.sh`, merged branches, Dependabot;
-      list anything dirty or unmerged for the maintainer.
+- [ ] Hygiene: `scripts/worktree-cleanup.sh`, merged and superseded branches
+      (section 5, "Closing order"), Dependabot; surface to the maintainer
+      anything dirty, any unmerged published remote branch, and any branch
+      you are not sure is superseded.
 - [ ] Retired lanes deleted, or their kept items moved to the bulk disk
       (section 7, Temp and disk); report the space freed with `du` before
       and after.
@@ -1289,8 +1493,8 @@ and there are no tutorial-special paths. Read them there.
 **Taking over as integrator**
 
 - [ ] The maintainer has appointed you, or confirmed the handover to you.
-- [ ] Read the handover document, the previous integrator's ledger, this
-      book, and memory.
+- [ ] Read the handover document, the previous integrator's ledger, the
+      sections of this book the handover points to, and memory.
 - [ ] Confirm box custody: who holds it, and when it passes.
 - [ ] Rebuild the inventory from git: every unlanded branch and worktree,
       every HANDOFF received and its state. Sweep with `git cherry`.
