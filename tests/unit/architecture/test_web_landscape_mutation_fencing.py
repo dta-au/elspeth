@@ -25756,6 +25756,65 @@ def test_required_work_reserve_admission_on_actual_sources() -> None:
     assert not result["unproven_web_rows"], result["unproven_web_rows"]
 
 
+@pytest.mark.parametrize(
+    ("requires_python", "deferred"),
+    [
+        (">=3.14", True),
+        (">=3.14,<4", True),
+        (">=3.15", True),
+        (">=3.13", False),
+        ("~=3.14", False),
+        ("==3.14.*", False),
+        (">3.14", False),
+        ("<4", False),
+    ],
+)
+def test_role_annotation_deferral_follows_the_declared_interpreter_floor(requires_python: str, deferred: bool) -> None:
+    """Only a floor that excludes every evaluating interpreter defers annotations; anything else fails closed."""
+    assert _reserve_dependency_roles.requires_python_defers_annotations(requires_python) is deferred
+
+
+def test_role_annotation_deferral_reads_the_repository_floor() -> None:
+    assert _reserve_dependency_roles.declared_floor_defers_annotations() is True
+
+
+_ROLE_PLANT_PATH = "src/elspeth/web/operator_telemetry_dispatch.py"
+_ROLE_PLANT_HEADER = (
+    'def _owned_method(value: object, name: Literal["reserve", "assert_process"], expected: Callable[..., object]) -> None:'
+)
+
+
+def _family_role_records_with_planted_parameter(parameter: str) -> tuple[dict[str, dict[str, object]], frozenset[str]]:
+    """Plant one fresh import and one extra parameter in a reviewed family method, then classify roles."""
+    units = _production_units()
+    dispatch = next(unit for unit in units if unit.path == _ROLE_PLANT_PATH)
+    assert dispatch.source.count(_ROLE_PLANT_HEADER) == 1
+    planted = _parse_source(
+        _ROLE_PLANT_PATH,
+        "from decimal import Decimal\n"
+        + dispatch.source.replace(_ROLE_PLANT_HEADER, _ROLE_PLANT_HEADER.replace(") -> None:", ", " + parameter + ") -> None:")),
+    )
+    planted_units = tuple(planted if unit.path == _ROLE_PLANT_PATH else unit for unit in units)
+    roles = _reserve_dependency_roles.family_dependency_roles(planted_units, _reserve_family_contracts.__dict__)
+    return {record["identity"]: record for record in roles["records"]}, frozenset(roles["origin_seeds"])
+
+
+def test_role_annotation_only_reference_does_not_seed_a_protected_origin() -> None:
+    """On the deferring floor a signature annotation never runs at definition, so it is not a dependency."""
+    records, seeds = _family_role_records_with_planted_parameter("planted: Decimal | None = None")
+    assert records["decimal.Decimal"]["annotation_only"] is True
+    assert records["decimal.Decimal"]["executed_global_uses"] == []
+    assert "decimal.Decimal" not in seeds
+
+
+def test_role_definition_time_reference_seeds_a_protected_origin() -> None:
+    """A default runs at definition on every floor, so the same reference becomes a protected origin."""
+    records, seeds = _family_role_records_with_planted_parameter("planted: object = Decimal")
+    assert records["decimal.Decimal"]["annotation_only"] is False
+    assert [use["scope"] for use in records["decimal.Decimal"]["executed_global_uses"]] == ["definition"]
+    assert "decimal.Decimal" in seeds
+
+
 @pytest.mark.landscape_long_run
 def test_required_work_reserve_rejects_protected_instance_formal_recovery() -> None:
     """A protected constructor passed through a local formal can still mutate its class."""
