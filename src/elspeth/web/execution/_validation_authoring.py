@@ -778,8 +778,9 @@ def _secret_site_refusal_error(refusal: SecretSiteRefusal) -> ValidationError:
                 "secret cannot be wired there."
             ),
             suggestion=(
-                "Use text keys without dots or list-position spellings on the path to the credential field, then wire "
-                "the secret with wire_secret_ref."
+                "Move the reference to a credential option whose path uses only text keys with no dot and no "
+                "list-position spelling: use wire_secret_ref for a top-level option, or write the "
+                f'{{"secret_ref": "{refusal.secret_name}"}} marker inline in the options for a nested one.'
             ),
             error_code=SECRET_REF_UNADDRESSABLE,
         )

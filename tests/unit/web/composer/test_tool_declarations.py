@@ -1172,7 +1172,7 @@ class TestStep3SecretTierMigration:
                         "description": "Which component to wire the secret into.",
                     },
                     "target_id": {"type": "string", "description": "Node ID or output name (required for node/output targets)."},
-                    "option_key": {"type": "string", "description": "Config option key to set (e.g. 'api_key')."},
+                    "option_key": {"type": "string", "description": "Top-level config option key to set (e.g. 'api_key')."},
                 },
                 "required": ["name", "target", "option_key"],
                 "additionalProperties": False,
