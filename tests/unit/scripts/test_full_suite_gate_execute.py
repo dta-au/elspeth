@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import fcntl
 import os
+import re
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -107,33 +109,61 @@ def test_default_log_dir_is_not_tmp() -> None:
     assert "/tmp/elspeth-gates" not in source
 
 
+def _blocked_flock_waiters(lock: Path) -> set[int]:
+    """PIDs the kernel lists in /proc/locks as blocked waiting for an exclusive flock on `lock`."""
+    inode = lock.stat().st_ino
+    return {
+        int(match.group("pid"))
+        for line in Path("/proc/locks").read_text(encoding="utf-8").splitlines()
+        if (match := re.match(r"^\d+:\s+->\s+FLOCK\s+ADVISORY\s+WRITE\s+(?P<pid>\d+)\s+\S+:(?P<inode>\d+)\s+", line))
+        and int(match.group("inode")) == inode
+    }
+
+
 def test_lock_queues_the_stage(tmp_path: Path) -> None:
-    root = _tree(tmp_path, PASSING)
+    if not Path("/proc/locks").exists():
+        pytest.skip("requires Linux /proc/locks waiter visibility")
+    # The stage's own test records when the stage command actually ran.
+    started = tmp_path / "stage-command.started"
+    body = f"import time\n\n\ndef test_ok(tmp_path):\n    open({str(started)!r}, 'w', encoding='utf-8').write(repr(time.time()))\n"
+    root = _tree(tmp_path, body)
     lock = tmp_path / "box.lock"
     lock.touch()
     fd = os.open(lock, os.O_RDONLY)
     fcntl.flock(fd, fcntl.LOCK_EX)
-    released = threading.Event()
+    gate_blocked = threading.Event()
+    gate_done = threading.Event()
+    released_at: list[float] = []
 
-    def release_later() -> None:
-        released.wait(1.5)
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
+    def release_once_the_gate_waits() -> None:
+        # Hold the lock until the kernel shows the gate blocked on it, so the stage has to queue.
+        # A fixed delay raced the gate's own preflight, which can outlast it.
+        deadline = time.monotonic() + 120
+        try:
+            while not gate_done.is_set() and time.monotonic() < deadline:
+                if _blocked_flock_waiters(lock):
+                    gate_blocked.set()
+                    break
+                gate_done.wait(0.02)
+        finally:
+            released_at.append(time.time())
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
 
-    releaser = threading.Thread(target=release_later)
+    releaser = threading.Thread(target=release_once_the_gate_waits)
     releaser.start()
     try:
         result, run = _gate(root, tmp_path / "logs", "--lock", str(lock), "--cores", "0")
     finally:
-        released.set()
+        gate_done.set()
         releaser.join()
     assert result.returncode == 0, result.stdout + result.stderr
     preflight = (run / "preflight.txt").read_text(encoding="utf-8")
     assert f"lock        : {lock}" in preflight
     assert "cores       : 0" in preflight
-    # The stage could only start after the holder released the lock.
-    stage = next(line for line in (run / "summary.txt").read_text(encoding="utf-8").splitlines() if line.startswith("stage=pytest"))
-    assert int(stage.split("seconds=")[1].split()[0]) >= 1
+    # The gate blocked on the held lock, and its stage command ran only after the holder released it.
+    assert gate_blocked.is_set(), "the gate never blocked on the held lock"
+    assert float(started.read_text(encoding="utf-8")) >= released_at[0]
 
 
 def test_no_lock_or_pinning_by_default(tmp_path: Path) -> None:
