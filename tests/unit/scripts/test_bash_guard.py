@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -220,6 +221,9 @@ PYTHON_BROAD_KILLS = [
     'import subprocess; subprocess.run("killall x", shell=True)',
     'import os; os.system("kill -- -12")',
     'import os; os.execvp("pkill", ["pkill", "x"])',
+    'import subprocess; subprocess.run(args=["pkill", "-f", "x"])',
+    # a git command earlier in the same line must not hide the kill after it
+    "import subprocess; subprocess.run(\"git stash; python3 -c 'import os; os.killpg(1, 9)'\", shell=True)",
 ]
 PYTHON_NOT_KILLS = [
     "src = 'os.killpg(proc.pid, 9)'; print(src)",
@@ -233,7 +237,7 @@ PYTHON_NOT_KILLS = [
 @pytest.mark.parametrize("code", PYTHON_BROAD_KILLS)
 def test_python_forms_of_a_broad_kill_are_refused(code: str) -> None:
     assert _refused(f"python3 - <<'EOF'\n{code}\nEOF\n") == guard.KILL_MESSAGE
-    assert _refused(f"python3 -c '{code}'") == guard.KILL_MESSAGE
+    assert _refused(f"python3 -c {shlex.quote(code)}") == guard.KILL_MESSAGE
 
 
 @pytest.mark.parametrize("code", PYTHON_NOT_KILLS)
@@ -263,6 +267,15 @@ READ_THROUGH_CASES = [
     ("nice -n 5 eval git stash", "main", True),
     ("sudo bash -c 'git stash'", "wt", False),
     ("env sh <<'EOF'\ngit status\nEOF\n", "main", False),
+    # shell options that take a value before -c
+    ("bash -o pipefail -c 'git stash'", "main", True),
+    ("bash --rcfile /dev/null -c 'git stash'", "main", True),
+    ("bash -O extglob -ec 'git reset --hard'", "main", True),
+    ("bash -o pipefail -c 'git stash'", "wt", False),
+    ("bash -o pipefail -c 'git status'", "main", False),
+    # a segment the tokenizer cannot read: a nested shell's git is judged as unknown
+    ("bash -c 'git stash' $'a\\'b'", "wt", True),
+    ("bash -c 'git status' $'a\\'b'", "wt", False),
     ("timeout 9 git stash", "wt", False),
     ("nice -n 5 git status", "main", False),
     ("echo git stash", "main", False),

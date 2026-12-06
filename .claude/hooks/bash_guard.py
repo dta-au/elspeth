@@ -242,10 +242,10 @@ _COMMAND_RUNNERS = frozenset({"system", "popen", "run", "call", "check_call", "c
 _DYNAMIC_CODE = frozenset({"exec", "eval", "compile", "__import__"})
 
 
-def _literal_command(args: list[ast.expr]) -> str:
-    """The literal words of a command-running call's arguments, joined with spaces."""
+def _literal_command(node: ast.Call) -> str:
+    """The literal words of a command-running call's arguments (positional and keyword), joined with spaces."""
     words: list[str] = []
-    for arg in args:
+    for arg in [*node.args, *(kw.value for kw in node.keywords)]:
         parts = arg.elts if isinstance(arg, (ast.List, ast.Tuple)) else [arg]
         words.extend(p.value for p in parts if isinstance(p, ast.Constant) and isinstance(p.value, str))
     return " ".join(words)
@@ -289,8 +289,10 @@ def _python_kills(code: str) -> bool:
         if name in _DYNAMIC_CODE:
             dynamic = True
         elif name in _COMMAND_RUNNERS or name.startswith(("spawn", "exec")):
-            command = _literal_command(node.args)
-            if command and refusal(command) == KILL_MESSAGE:
+            # Kills only: a git refusal earlier in the same command line must not
+            # stand in for (and hide) a kill later in it.
+            command = _literal_command(node)
+            if command and refusal(command, judge_git=False) is not None:
                 return True
     return dynamic and PYTHON_KILL.search(code) is not None
 
@@ -454,6 +456,8 @@ def _discards(sub: str, args: list[str]) -> bool:
 # inside a redirection (2>&1, >&2, &>file) is not a separator.
 _SEGMENT_SPLIT = re.compile(r"&&|\|\||\|&|(?<![<>])&(?!>)|[;|\n(){}`]")
 _SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh"})
+# Shell options whose value is the next word (bash -o pipefail -c ...).
+_SHELL_OPTS_WITH_VALUE = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
 # Where a runner's own arguments end and the command it runs begins.
 _RUN_TARGETS = _SHELLS | {"git", "eval"}
 # After a segment followed by one of these, the next command does not run in
@@ -480,14 +484,17 @@ def _shell_code(argv: list[str]) -> str | None:
         return " ".join(argv[1:])
     if name not in _SHELLS:
         return None
-    for j in range(1, len(argv)):
+    j = 1
+    while j < len(argv):
         word = argv[j]
-        if word.startswith("--"):
+        if word in _SHELL_OPTS_WITH_VALUE:
+            j += 2
             continue
-        if not word.startswith("-"):
-            return None  # a script file, not -c
-        if "c" in word:
+        if word.startswith("-") and not word.startswith("--") and "c" in word:
             return argv[j + 1] if j + 1 < len(argv) else None
+        if not word.startswith(("-", "+")):
+            return None  # a script file, not -c
+        j += 1
     return None
 
 
@@ -557,11 +564,17 @@ def _commands_refusal(live: str, original: str, cwd: str | None, bodies: list[st
                 return DISCARD_MESSAGE if "--amend" not in seg_live else AMEND_MESSAGE
             if PYTHON_C.search(seg_live) and PYTHON_KILL.search(text):
                 return KILL_MESSAGE
-            if depth < 3 and SHELL_FED.search(seg_live):
-                for body in fed:  # the directory cannot be read: judge as unknown
-                    inner = refusal(body, depth + 1, None, judge_git)
+            if depth < 3:
+                # The directory cannot be read here: judge nested shells as unknown.
+                for match in SHELL_C.finditer(seg_live):
+                    inner = refusal(text[match.start(2) : match.end(2)], depth + 1, None, judge_git)
                     if inner is not None:
                         return inner
+                if SHELL_FED.search(seg_live):
+                    for body in fed:
+                        inner = refusal(body, depth + 1, None, judge_git)
+                        if inner is not None:
+                            return inner
             continue
         argv, redirected = _command_words(words)
         redirected = redirected or env_redirected
