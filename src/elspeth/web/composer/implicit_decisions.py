@@ -23,7 +23,6 @@ from elspeth.plugins.infrastructure.config_base import OutputCollisionPolicy
 from elspeth.web.composer.redaction import REDACTED_BLOB_SOURCE_PATH
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, SourceSpec
 from elspeth.web.interpretation_state import (
-    REQUIRED_CONTROL_AUTO_WIRED_USER_TERM,
     SOURCE_AUTHORING_KEY,
     parse_interpretation_requirements,
     resolved_source_data_contract_fields,
@@ -161,32 +160,7 @@ def _node_entries(node: NodeSpec) -> list[ImplicitDecisionEntry]:
                 candidate_alternatives=_ROUTING_ALTERNATIVES,
             )
         )
-    if _is_auto_wired_control(node):
-        # Server-inserted required control (R2-F10): the whole NODE is a
-        # decision made on the operator's behalf by deployment policy, so it
-        # gets one dedicated entry over and above its per-option rows. The
-        # detection is state-derived — the staged required_control_auto_wired
-        # disclosure row — never a node-id naming convention.
-        entries.append(
-            _entry(
-                f"node.{node_id}.auto_wired_control",
-                node.plugin,
-                category="policy_control",
-                provenance="policy_required",
-                note=(
-                    "Control node inserted automatically because deployment policy REQUIRES "
-                    "this control; acknowledged through the required_control_auto_wired "
-                    "pipeline_decision review."
-                ),
-            )
-        )
     return entries
-
-
-def _is_auto_wired_control(node: NodeSpec) -> bool:
-    """Detect a server-inserted required control by its staged disclosure row."""
-    requirements = parse_interpretation_requirements(node.options)
-    return requirements is not None and any(row["user_term"] == REQUIRED_CONTROL_AUTO_WIRED_USER_TERM for row in requirements)
 
 
 def _output_entries(output: OutputSpec) -> list[ImplicitDecisionEntry]:

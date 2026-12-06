@@ -2162,7 +2162,7 @@ async def test_successful_noop_preserves_standing_invalid_validation_and_preflig
 
 
 @pytest.mark.asyncio
-async def test_equal_incremental_edit_stages_required_controls_before_hash_comparison(tmp_path: Path) -> None:
+async def test_equal_incremental_edit_does_not_stage_a_proposal_for_standing_control_gaps(tmp_path: Path) -> None:
     from elspeth.web.composer.tools import execute_tool
     from tests.integration.web.composer.test_freeform_required_controls import _incremental_textract_state, _required_textract_policy
 
@@ -2189,14 +2189,14 @@ async def test_equal_incremental_edit_stages_required_controls_before_hash_compa
     assert not any(node.plugin.startswith("aws_bedrock_") for node in state.nodes)
     llm = _ScriptedLLM(
         _tool_turn("call_controls", "set_metadata", {"patch": {}}),
-        _fake_llm_response(content="Required controls await approval."),
+        _fake_llm_response(content="The metadata is unchanged."),
     )
     with (
         patch.object(harness.service._policy_context, "build", return_value=(snapshot, view)),
         patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
     ):
         result = await harness.service.compose(
-            "Keep metadata and prepare required controls.",
+            "Keep the current metadata.",
             [],
             state,
             session_id=harness.session_id,
@@ -2204,13 +2204,8 @@ async def test_equal_incremental_edit_stages_required_controls_before_hash_compa
             user_message_id=harness.user_message_id,
         )
     assert result.state is state
-    proposals = await harness.sessions.list_composition_proposals(UUID(harness.session_id))
-    assert len(proposals) == 1
-    assert proposals[0].tool_name == "set_pipeline"
-    authority = deep_thaw(proposals[0].arguments_json)
-    assert authority["authority_kind"] == "owned_composition_state.v1"
-    assert {node["plugin"] for node in authority["nodes"]} >= {"aws_bedrock_prompt_shield", "aws_bedrock_content_safety"}
-    assert any(INTERPRETATION_REQUIREMENTS_KEY in node["options"] for node in authority["nodes"])
+    assert await harness.sessions.list_composition_proposals(UUID(harness.session_id)) == []
+    assert {node.id for node in result.state.nodes} == {node.id for node in state.nodes}
 
 
 @pytest.mark.asyncio
@@ -2405,39 +2400,13 @@ async def test_malformed_model_supplied_blob_ref_is_an_audited_repairable_refusa
 
 
 @pytest.mark.asyncio
-async def test_complete_auto_raw_equality_still_applies_required_control_and_review_finalization(tmp_path: Path) -> None:
+async def test_complete_auto_raw_equality_leaves_existing_required_control_gaps_unchanged(tmp_path: Path) -> None:
     from elspeth.web.composer.pipeline_proposal import composition_content_hash
-    from elspeth.web.composer.required_controls import wire_required_controls
-    from elspeth.web.composer.tools._common import _serialize_set_pipeline_arguments
-    from tests.integration.web.composer.test_freeform_required_controls import (
-        _assert_required_control_disclosures,
-        _incremental_textract_state,
-        _required_textract_policy,
-    )
+    from tests.integration.web.composer.test_freeform_required_controls import _fixture_graph, _required_textract_policy
 
     harness = _harness(tmp_path)
     view, snapshot = _required_textract_policy(tmp_path)
-    incomplete, output = await _incremental_textract_state(tmp_path, harness=harness, view=view, snapshot=snapshot)
-    completed = real_execute_tool(
-        "set_output",
-        output,
-        incomplete,
-        view,
-        plugin_snapshot=snapshot,
-        data_dir=str(tmp_path),
-        session_engine=harness.engine,
-        session_id=harness.session_id,
-        user_id="proposal-prevalidation-user",
-        validate_arguments=True,
-        require_data_dir_for_paths=True,
-        raise_schema_argument_errors=True,
-    )
-    assert completed.success and completed.validation.is_valid
-    current = completed.updated_state
-    assert current.sources and current.outputs
-    assert not any(node.plugin.startswith("aws_bedrock_") for node in current.nodes)
-    arguments, error = _serialize_set_pipeline_arguments(current)
-    assert error is None and arguments is not None
+    current, arguments = await _fixture_graph(harness, view, snapshot, tmp_path)
     authored = deepcopy(arguments)
     await harness.sessions.update_composer_preferences(
         UUID(harness.session_id),
@@ -2445,52 +2414,25 @@ async def test_complete_auto_raw_equality_still_applies_required_control_and_rev
         density_default="high",
         actor="user:proposal-prevalidation-user",
     )
-    candidates = []
-
-    def observe_candidate(*args: Any, **kwargs: Any) -> Any:
-        candidate = real_build_set_pipeline_candidate(*args, **kwargs)
-        candidates.append(candidate)
-        return candidate
-
     llm = _ScriptedLLM(_tool_turn("call_complete_equal_controls", "set_pipeline", arguments))
     with (
         patch.object(harness.service._policy_context, "build", return_value=(snapshot, view)),
         patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
-        patch("elspeth.web.composer.tool_batch.build_set_pipeline_candidate", side_effect=observe_candidate),
-        patch("elspeth.web.composer.tool_batch.wire_required_controls", wraps=wire_required_controls) as finalizer,
         patch("elspeth.web.composer.tool_batch.execute_tool", wraps=real_execute_tool) as executor,
-        _record_phase3_outcomes(harness.service) as batches,
     ):
         result = await harness.service.compose(
-            "Keep this complete pipeline and apply current required controls.",
+            "Keep the current pipeline unchanged.",
             [],
             current,
             session_id=harness.session_id,
             user_id="proposal-prevalidation-user",
             user_message_id=harness.user_message_id,
         )
-    assert candidates[0].acceptable
-    assert composition_content_hash(candidates[0].result.updated_state) == composition_content_hash(current)
-    assert composition_content_hash(candidates[-1].result.updated_state) != composition_content_hash(current)
-    finalizer.assert_called_once()
-    executor.assert_called_once()
-    assert result.state.version == current.version + 1
-    assert composition_content_hash(result.state) != composition_content_hash(current)
-    _assert_required_control_disclosures(result.state.to_dict())
-    assert {node.plugin for node in result.state.nodes} >= {"aws_bedrock_prompt_shield", "aws_bedrock_content_safety"}
-    assert len(result.tool_invocations) == 1
-    invocation = result.tool_invocations[0]
-    assert invocation.status is ComposerToolStatus.SUCCESS
-    _assert_required_control_disclosures(json.loads(invocation.arguments_canonical))
-    response = batches[0][0].response
-    assert response.updated_state is result.state
-    assert response.affected_nodes
-    assert not any("unchanged" in hint for hint in response.post_call_hints)
-    feedback = json.loads(_persisted_tool_content(harness, invocation.tool_call_id))
-    assert feedback["version"] == current.version + 1
-    assert not any("unchanged" in hint for hint in feedback.get("post_call_hints", ()))
-    assert _count_rows(harness.engine, composition_states_table) == 1
-    assert await harness.sessions.list_composition_proposals(UUID(harness.session_id)) == []
+    executor.assert_not_called()
+    assert result.state is current
+    assert composition_content_hash(result.state) == composition_content_hash(current)
+    assert {node.id for node in result.state.nodes} == {node.id for node in current.nodes}
+    assert _count_rows(harness.engine, composition_states_table) == 0
     assert arguments == authored
 
 
@@ -2740,7 +2682,6 @@ async def test_auto_commit_set_pipeline_uses_candidate_builder_once(tmp_path: Pa
     [
         ("canonical", "later"),
         ("ordinary", "later"),
-        ("promoted", "later"),
         # Explicit approval refuses a response carrying two composition-changing
         # mutations before either is published, so a same-response repair exists
         # only beside the blob-only ("ordinary") publisher.
@@ -2763,27 +2704,7 @@ async def test_publication_resource_race_refuses_once_then_allows_valid_repair(t
             )
         tool_name, arguments = "delete_blob", {"blob_id": uuid_spelling(str(blob.id), "braced")}
     else:
-        from tests.integration.web.composer.test_freeform_required_controls import _incremental_textract_state, _required_textract_policy
-
-        view, snapshot = _required_textract_policy(tmp_path)
-        state, output = await _incremental_textract_state(tmp_path, harness=harness, view=view, snapshot=snapshot)
-        completed = real_execute_tool(
-            "set_output",
-            output,
-            state,
-            view,
-            plugin_snapshot=snapshot,
-            data_dir=str(tmp_path),
-            session_engine=harness.engine,
-            session_id=harness.session_id,
-            user_id="proposal-prevalidation-user",
-            validate_arguments=True,
-            require_data_dir_for_paths=True,
-            raise_schema_argument_errors=True,
-        )
-        assert completed.success and completed.validation.is_valid
-        state = completed.updated_state
-        tool_name, arguments = "set_metadata", {"patch": {}}
+        raise AssertionError(publisher)
 
     api = harness.sessions.create_composition_proposal if publisher == "ordinary" else harness.sessions.create_pipeline_composition_proposal
     calls = []
@@ -2826,27 +2747,16 @@ async def test_publication_resource_race_refuses_once_then_allows_valid_repair(t
         patch.object(harness.service, "_dispatch_tool_batch", new=record_dispatch),
         patch("elspeth.web.composer.tool_batch.execute_tool", wraps=real_execute_tool) as handlers,
     ):
-        if publisher == "promoted":
-            with patch.object(harness.service._policy_context, "build", return_value=(snapshot, view)):
-                result = await harness.service.compose(
-                    "Prepare this change.",
-                    [],
-                    state,
-                    session_id=harness.session_id,
-                    user_id="proposal-prevalidation-user",
-                    user_message_id=harness.user_message_id,
-                )
-        else:
-            result = await harness.service.compose(
-                "Prepare this change.",
-                [],
-                state,
-                session_id=harness.session_id,
-                user_id="proposal-prevalidation-user",
-                user_message_id=harness.user_message_id,
-            )
+        result = await harness.service.compose(
+            "Prepare this change.",
+            [],
+            state,
+            session_id=harness.session_id,
+            user_id="proposal-prevalidation-user",
+            user_message_id=harness.user_message_id,
+        )
     assert len(calls) == (1 if publisher == "canonical" else 1 + repair_count)
-    assert [call.args[0] for call in handlers.call_args_list] == ["set_metadata"] * (repair_count + int(publisher == "promoted"))
+    assert [call.args[0] for call in handlers.call_args_list] == ["set_metadata"] * repair_count
     assert [len(dispatched.tool_outcomes) for dispatched in dispatches] == ([2] if repair_batch == "same" else [1, 1])
     assert dispatches[0].mutation_success_observed is False
     feedback = [message for message in llm.message_snapshots[1] if message.get("tool_call_id") == "call_raced"]

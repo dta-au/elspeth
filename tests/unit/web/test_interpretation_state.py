@@ -2440,7 +2440,6 @@ def test_registered_pipeline_decision_user_terms_is_the_exact_closed_set() -> No
                 "drop_raw_html_fields",
                 "gate_condition_authored",
                 "prompt_injection_shield_recommendation",
-                "required_control_auto_wired",
                 "web_scrape_http_identity",
             }
         )

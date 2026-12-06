@@ -1389,9 +1389,11 @@ def test_validation_entry_shadow_model_carries_every_optional_detail_key() -> No
 
 def test_validation_entry_shadow_model_accepts_every_structured_detail() -> None:
     """The same guarantee end-to-end, on real serialized entries."""
+    from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
     from elspeth.web.composer.redaction import _ValidationEntryShadowModel
     from elspeth.web.composer.state import (
         CoalesceUnionTypeDetail,
+        MissingRequiredControl,
         RowUnionBranchSchemaDetail,
         RowUnionFieldSchemaDetail,
         RowUnionSchemaDetail,
@@ -1429,6 +1431,13 @@ def test_validation_entry_shadow_model_accepts_every_structured_detail() -> None
             "high",
             "coalesce_union_type_incompatible",
             coalesce_union_type=CoalesceUnionTypeDetail(field="amount", branch_a="a", type_a="int", branch_b="b", type_b="str"),
+        ),
+        ValidationEntry(
+            "required_controls",
+            "required control missing",
+            "high",
+            "required_control_coverage",
+            missing_controls=(MissingRequiredControl(PluginCapability.PROMPT_SHIELD, ControlRole.INPUT, "aws_bedrock_prompt_shield", 2),),
         ),
     )
 

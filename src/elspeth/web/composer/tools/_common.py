@@ -86,6 +86,7 @@ from elspeth.web.composer.redaction import redact_source_storage_path
 from elspeth.web.composer.state import (
     CandidateReviewReferenceFacts,
     CompositionState,
+    MissingRequiredControl,
     NodeSpec,
     OutputSpec,
     PipelineMetadata,
@@ -106,12 +107,9 @@ from elspeth.web.composer.tool_result_envelope import APPLIED_COMPONENT_KEYS, Va
 from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
-    REQUIRED_CONTROL_AUTO_WIRED_USER_TERM,
-    SERVER_STAGED_PIPELINE_DECISION_USER_TERMS,
     SOURCE_AUTHORING_KEY,
     SOURCE_COMPONENT_ID,
     InterpretationRequirement,
-    ServerStagedRequiredControlUserTerm,
     UnknownInterpretationRequirementError,
     composer_pipeline_decision_user_term_error,
     is_server_staged_review,
@@ -1300,6 +1298,7 @@ class _RejectionOperation(Enum):
         rejected_component: str | None,
         plugin_identity: tuple[str, str] | None = None,
         review_reference: CandidateReviewReferenceFacts | None = None,
+        missing_controls: tuple[MissingRequiredControl, ...] = (),
     ) -> ToolResult:
         if type(error_code) is not str or not error_code.strip():
             raise AuditIntegrityError("Rejection operation requires a nonempty producer-owned error code")
@@ -1311,6 +1310,7 @@ class _RejectionOperation(Enum):
             rejected_component=rejected_component,
             plugin_identity=plugin_identity,
             review_reference=review_reference,
+            missing_controls=missing_controls,
         )
 
 
@@ -1322,6 +1322,7 @@ def _candidate_rejection_result(
     rejected_component: str | None,
     plugin_identity: tuple[str, str] | None = None,
     review_reference: CandidateReviewReferenceFacts | None = None,
+    missing_controls: tuple[MissingRequiredControl, ...] = (),
 ) -> ToolResult:
     """Refuse a candidate without attaching findings from the saved graph."""
     return _RejectionOperation.CANDIDATE.reject(
@@ -1331,6 +1332,7 @@ def _candidate_rejection_result(
         rejected_component=rejected_component,
         plugin_identity=plugin_identity,
         review_reference=review_reference,
+        missing_controls=missing_controls,
     )
 
 
@@ -1363,6 +1365,7 @@ def _build_rejection_result(
     rejected_component: str | None,
     plugin_identity: tuple[str, str] | None,
     review_reference: CandidateReviewReferenceFacts | None,
+    missing_controls: tuple[MissingRequiredControl, ...] = (),
 ) -> ToolResult:
     match operation:
         case _RejectionOperation.SAVED_GRAPH:
@@ -1373,6 +1376,7 @@ def _build_rejection_result(
                 plugin_identity=plugin_identity,
                 rejected_component=rejected_component,
                 review_reference=review_reference,
+                missing_controls=missing_controls,
             )
         case _RejectionOperation.CANDIDATE:
             validation = _rejection_only_validation(
@@ -1381,6 +1385,7 @@ def _build_rejection_result(
                 plugin_identity=plugin_identity,
                 rejected_component=rejected_component,
                 review_reference=review_reference,
+                missing_controls=missing_controls,
             )
         case _:
             raise AuditIntegrityError("Unknown rejection operation")
@@ -1591,6 +1596,7 @@ def _prepend_rejection_entry(
     plugin_identity: tuple[str, str] | None = None,
     rejected_component: str | None = None,
     review_reference: CandidateReviewReferenceFacts | None = None,
+    missing_controls: tuple[MissingRequiredControl, ...] = (),
 ) -> ValidationSummary:
     """Return a ValidationSummary with a leading rejected_mutation entry.
 
@@ -1607,6 +1613,7 @@ def _prepend_rejection_entry(
         plugin_identity=plugin_identity,
         rejected_component=rejected_component,
         review_reference=review_reference,
+        missing_controls=missing_controls,
     )
     return ValidationSummary(
         is_valid=False,
@@ -1625,6 +1632,7 @@ def _rejection_only_validation(
     plugin_identity: tuple[str, str] | None = None,
     rejected_component: str | None = None,
     review_reference: CandidateReviewReferenceFacts | None = None,
+    missing_controls: tuple[MissingRequiredControl, ...] = (),
 ) -> ValidationSummary:
     """Return a ValidationSummary holding only a rejected_mutation entry.
 
@@ -1643,6 +1651,7 @@ def _rejection_only_validation(
         plugin_identity=plugin_identity,
         rejected_component=rejected_component,
         review_reference=review_reference,
+        missing_controls=missing_controls,
     )
     return ValidationSummary(is_valid=False, errors=(rejection,))
 
@@ -2931,8 +2940,6 @@ def _normalize_echoed_interpretation_requirements(
         draft = stored["draft"] if "draft" in stored else None
         if type(kind) is not str or type(user_term) is not str or type(draft) is not str:
             continue
-        if user_term == REQUIRED_CONTROL_AUTO_WIRED_USER_TERM:
-            continue
         shell = {"kind": kind, "user_term": user_term, "draft": draft}
         if "display_title" in stored:
             shell["display_title"] = stored["display_title"]
@@ -3003,13 +3010,7 @@ def _server_staged_requirement_boundary(
         )
     if not isinstance(supplied_rows, list):
         return options, None
-    kept = [
-        row
-        for row in supplied_rows
-        if (isinstance(row, Mapping) and type(row.get("user_term")) is ServerStagedRequiredControlUserTerm)
-        or not isinstance(row, Mapping)
-        or stable_hash(deep_thaw(row)) not in echoes
-    ]
+    kept = [row for row in supplied_rows if not isinstance(row, Mapping) or stable_hash(deep_thaw(row)) not in echoes]
     if len(kept) == len(supplied_rows):
         return options, None
     rewritten = dict(options)
@@ -3173,30 +3174,20 @@ def _resolver_owned_interpretation_requirement_error(
         kind = requirement["kind"]
         user_term = requirement["user_term"]
         draft = requirement["draft"]
-        server_staged_auto_wire = type(user_term) is ServerStagedRequiredControlUserTerm
         if (
             type(kind) is not str
             or not kind.strip()
-            or (type(user_term) is not str and not server_staged_auto_wire)
+            or type(user_term) is not str
             or not user_term.strip()
             or type(draft) is not str
             or not draft.strip()
         ):
             return malformed_error
-        # Admission compares reserved-term skeletons; persisted ownership uses
-        # the original kind and term. Only the nominal marker can author one.
-        reserved_term = _reserved_term_skeleton(user_term) in SERVER_STAGED_PIPELINE_DECISION_USER_TERMS
-        if reserved_term and not server_staged_auto_wire:
-            return (
-                f"{tool_name} options.{INTERPRETATION_REQUIREMENTS_KEY}[{index}] uses "
-                f"server-owned user_term '{REQUIRED_CONTROL_AUTO_WIRED_USER_TERM}'. "
-                "Only the required-control finalizer may stage this disclosure."
-            )
         try:
             parsed_kind = InterpretationKind(kind)
         except ValueError:
             return malformed_error
-        if parsed_kind is InterpretationKind.PIPELINE_DECISION and not server_staged_auto_wire:
+        if parsed_kind is InterpretationKind.PIPELINE_DECISION:
             current_registration_error = composer_pipeline_decision_user_term_error(
                 user_term=user_term,
                 context=f"{tool_name} options.{INTERPRETATION_REQUIREMENTS_KEY}[{index}]",
@@ -3461,7 +3452,7 @@ def _canonicalize_authored_interpretation_requirements(
             raise AssertionError("interpretation requirement entries must be admitted before canonicalization")
         kind = requirement["kind"]
         user_term = requirement["user_term"]
-        if type(kind) is not str or (type(user_term) is not str and type(user_term) is not ServerStagedRequiredControlUserTerm):
+        if type(kind) is not str or type(user_term) is not str:
             raise AssertionError("interpretation requirement kind/user_term must be admitted before canonicalization")
         persisted_user_term = str(user_term)
         existing_key = (kind, persisted_user_term.strip())

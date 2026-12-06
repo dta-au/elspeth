@@ -17,6 +17,7 @@ from elspeth.contracts.blobs import InlineCustodyRequest
 from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.core.canonical import stable_hash
 from elspeth.web.blobs.service import BlobServiceImpl
@@ -282,16 +283,16 @@ async def test_equal_candidate_only_rejects_after_recovery_integrity(proposal: _
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("candidate", ["equal-to-current", "changes-current"])
-async def test_required_controls_change_is_refused_before_the_no_change_check_and_dispatch(
-    proposal: _Proposal, monkeypatch: pytest.MonkeyPatch, candidate: str
-) -> None:
-    # Wiring now would add steps the proposal never showed, so that refusal is
-    # decided before any dispatch. When the candidate equals the current
-    # composition it is also decided before the no-change check, which would
-    # otherwise end the preparation as NO_CHANGE. The wiring is replaced only to say
-    # "the controls changed"; the whole-graph accept test drives the same arm with a
-    # real required-control policy.
+async def test_required_control_gap_is_refused_before_dispatch(proposal: _Proposal, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The candidate is checked against the current composition for an LLM step
+    # it would leave without a required control, and that refusal is decided
+    # before any dispatch, carrying the bounded message that names the
+    # controls. The check is replaced only to say "this edit opens a gap"; the
+    # whole-graph accept test drives the same arm with a real required-control
+    # policy. Imported here so the module still collects on a release without the typed refusal.
+    from elspeth.web.composer.required_controls import RequiredControlRefusal
+    from elspeth.web.composer.state import MissingRequiredControl
+
     operations = proposal.service.session_operation_authority
     context = operations.acquire(
         session_id=proposal.authority.row.session_id,
@@ -300,20 +301,26 @@ async def test_required_controls_change_is_refused_before_the_no_change_check_an
         lease_seconds=300,
     )
     try:
-        current = (await _prepare(proposal, context)).result.updated_state if candidate == "equal-to-current" else None
-        wired: list[CompositionState] = []
+        checked: list[tuple[CompositionState | None, CompositionState]] = []
+        missing = (MissingRequiredControl(PluginCapability.CONTENT_SAFETY, ControlRole.OUTPUT, "aws_bedrock_content_safety", 1),)
 
-        def wiring_adds_controls(state: CompositionState, snapshot: Any, catalog: Any) -> CompositionState:
-            wired.append(state)
-            return replace(state, version=state.version + 1)
+        def candidate_opens_a_gap(before: CompositionState | None, after: CompositionState, snapshot: Any, catalog: Any) -> Any:
+            checked.append((before, after))
+            return RequiredControlRefusal("Nothing was changed. Named control gap.", missing)
 
-        monkeypatch.setattr(pipeline_commit, "wire_required_controls_state", wiring_adds_controls)
+        monkeypatch.setattr(pipeline_commit, "required_control_refusal", candidate_opens_a_gap)
         recorder = BufferingRecorder()
         with pytest.raises(PipelineCommitError) as caught:
-            await _prepare(proposal, context, current_state=current, recorder=recorder)
+            await _prepare(proposal, context, recorder=recorder)
         assert caught.value.code == "REQUIRED_CONTROLS_CHANGED"
+        assert str(caught.value) == "Nothing was changed. Named control gap."
+        # The typed entries travel to the route's 422 unchanged.
+        assert caught.value.missing_controls is missing
         assert caught.value.invocation is None
-        assert len(wired) == 1
+        ((before, after),) = checked
+        # Before is the empty current composition; after is the proposal's candidate (source to sink "rows").
+        assert before is not None and (dict(before.sources), before.outputs) == ({}, ())
+        assert len(after.sources) == 1 and [output.name for output in after.outputs] == ["rows"]
         assert recorder.invocations == ()
     finally:
         operations.release(context)
