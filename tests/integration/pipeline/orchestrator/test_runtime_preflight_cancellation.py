@@ -7,24 +7,32 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from sqlalchemy import event as sqlalchemy_event
 from sqlalchemy import select
+from sqlalchemy.sql.dml import Insert, Update
 
 from elspeth.contracts import Determinism, FrameworkBugError, ResumePoint, RunStatus, SourceRow
 from elspeth.contracts.checkpoint import ResumeRefusalCause
-from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
+from elspeth.contracts.config.runtime import RuntimeCheckpointConfig, RuntimeRetryConfig
 from elspeth.contracts.errors import GracefulShutdownError, IncompleteSourceResumeError, RuntimePreflightFailedError
+from elspeth.contracts.plugin_context import PluginContext
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.config import CheckpointSettings, ElspethSettings, RetrySettings, SinkSettings, SourceSettings
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.schema import operations_table, rows_table, run_sources_table, runs_table, token_outcomes_table
+from elspeth.core.operations import track_operation
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
+from elspeth.engine.orchestrator.cleanup import cleanup_plugins
+from elspeth.engine.orchestrator.runtime_preflight import run_transform_runtime_preflights
+from elspeth.engine.retry import RetryManager
 from elspeth.plugins.infrastructure.clients.llm import RateLimitError
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.sources.json_source import JSONSource
 from tests.fixtures.base_classes import as_sink, as_source, as_transform
+from tests.fixtures.landscape import RecorderSetup, make_recorder_with_run, register_test_node
 from tests.fixtures.pipeline import build_production_graph
-from tests.fixtures.plugins import CollectSink, PassTransform
+from tests.fixtures.plugins import CollectSink, ListSource, PassTransform
 
 
 class _Readiness(PassTransform):
@@ -195,6 +203,182 @@ def test_public_readiness_shutdown_policy(
         assert first.contexts[0][1] is not None
     else:
         assert preflights == []
+
+
+class _StopDuringWait(threading.Event):
+    def wait(self, timeout: float | None = None) -> bool:
+        assert timeout is not None and timeout > 0
+        self.set()
+        return True
+
+
+def _readiness_boundary(
+    tmp_path: Path, request: pytest.FixtureRequest, event: threading.Event, mode: str = "normal"
+) -> tuple[RecorderSetup, FilesystemPayloadStore, _Readiness, PipelineConfig, PluginContext]:
+    payloads = FilesystemPayloadStore(tmp_path / "payloads")
+    setup = make_recorder_with_run(payload_store=payloads)
+    request.addfinalizer(setup.db.close)
+    transform = _Readiness(event, mode)
+    transform.node_id = register_test_node(setup.data_flow, setup.run_id, "readiness", plugin_name=transform.name)
+    config = PipelineConfig(
+        sources={"primary": as_source(ListSource([]))},
+        transforms=[as_transform(transform)],
+        sinks={"default": as_sink(CollectSink())},
+    )
+    ctx = PluginContext(
+        run_id=setup.run_id,
+        node_id=setup.source_node_id,
+        config={},
+        landscape=setup.factory.plugin_audit_writer(),
+        coordination_token=setup.coordination_token,
+    )
+    return setup, payloads, transform, config, ctx
+
+
+@pytest.mark.parametrize("with_retry", [False, True])
+def test_shutdown_after_operation_begin_does_not_count_an_unstarted_attempt(
+    tmp_path: Path, request: pytest.FixtureRequest, with_retry: bool
+) -> None:
+    event = threading.Event()
+    setup, payloads, transform, config, ctx = _readiness_boundary(tmp_path, request, event)
+
+    # Deliver the stop after SQLite inserts the real operation, before readiness starts.
+    def stop_after_open(clauseelement: object, **_kwargs: object) -> None:
+        if isinstance(clauseelement, Insert) and clauseelement.table is operations_table:
+            event.set()
+
+    sqlalchemy_event.listen(setup.db.engine, "after_execute", stop_after_open, named=True)
+    request.addfinalizer(lambda: sqlalchemy_event.remove(setup.db.engine, "after_execute", stop_after_open))
+    manager = RetryManager(RuntimeRetryConfig.default()) if with_retry else None
+    with pytest.raises(GracefulShutdownError):
+        run_transform_runtime_preflights(
+            setup.factory,
+            setup.run_id,
+            config,
+            ctx,
+            retry_manager=manager,
+            shutdown_event=event,
+        )
+    assert event.is_set()
+    assert transform.attempts == 0
+    assert ctx.node_id == setup.source_node_id
+    assert ctx.operation_id is None
+    operations = setup.execution.get_operations_for_run(setup.run_id)
+    assert len(operations) == 1
+    assert operations[0].operation_type == "runtime_preflight"
+    assert operations[0].status == "failed"
+    assert operations[0].output_data_ref is not None
+    assert json.loads(payloads.retrieve(operations[0].output_data_ref)) == {
+        "attempt_count": 0,
+        "retry_count": 0,
+        "retry_errors": [],
+    }
+
+
+@pytest.mark.parametrize("mode", ["preset", "success_cancel", "retry_cancel"])
+def test_coordination_refusal_wins_over_coincident_shutdown(tmp_path: Path, request: pytest.FixtureRequest, mode: str) -> None:
+    event = threading.Event()
+    setup, _payloads, transform, config, ctx = _readiness_boundary(tmp_path, request, event, mode)
+    refusal = FrameworkBugError("controlled coordination refusal")
+    if mode == "preset":
+        event.set()
+
+    def check_latch() -> None:
+        if event.is_set():
+            raise refusal
+
+    with pytest.raises(FrameworkBugError) as error:
+        run_transform_runtime_preflights(
+            setup.factory,
+            setup.run_id,
+            config,
+            ctx,
+            retry_manager=RetryManager(RuntimeRetryConfig.default()),
+            shutdown_event=event,
+            check_coordination_latch=check_latch,
+        )
+    assert error.value is refusal
+    assert ctx.node_id == setup.source_node_id
+    assert ctx.operation_id is None
+    operations = setup.execution.get_operations_for_run(setup.run_id)
+    if mode == "preset":
+        assert transform.attempts == 0
+        assert operations == []
+    else:
+        assert transform.attempts == 1
+        assert len(operations) == 1
+        assert operations[0].status == ("completed" if mode == "success_cancel" else "failed")
+    with setup.db.connection() as connection:
+        assert connection.execute(select(runs_table.c.status)).scalar_one() == RunStatus.RUNNING.value
+
+
+def test_tier_one_cleanup_failure_preserves_its_identity_over_shutdown(tmp_path: Path, request: pytest.FixtureRequest) -> None:
+    event = threading.Event()
+    setup, _payloads, transform, config, ctx = _readiness_boundary(tmp_path, request, event, "success_cancel")
+    with pytest.raises(GracefulShutdownError) as stop:
+        run_transform_runtime_preflights(setup.factory, setup.run_id, config, ctx, shutdown_event=event)
+    corruption = FrameworkBugError("controlled cleanup corruption")
+    transform.cleanup_error = corruption
+    with pytest.raises(FrameworkBugError) as error:
+        cleanup_plugins(config, ctx, include_source=True, pending_exc=stop.value)
+    assert error.value is corruption
+    assert ctx.node_id == setup.source_node_id
+    assert ctx.operation_id is None
+
+
+@pytest.mark.parametrize(
+    "mode,audit_failure",
+    [("normal", False), ("plugin_interrupt", False), ("retry_cancel", False), ("retry_wait", False), ("retry_cancel", True)],
+)
+def test_readiness_operation_restores_context_and_counts_started_attempts(
+    tmp_path: Path, request: pytest.FixtureRequest, mode: str, audit_failure: bool
+) -> None:
+    event = _StopDuringWait() if mode == "retry_wait" else threading.Event()
+    setup, payloads, transform, config, ctx = _readiness_boundary(tmp_path, request, event, mode)
+    manager = RetryManager(RuntimeRetryConfig(max_attempts=3, base_delay=0.01, max_delay=0.1, jitter=0.0, exponential_base=2.0))
+    corruption = FrameworkBugError("controlled readiness audit failure")
+
+    def fail_completion(clauseelement: object, **_kwargs: object) -> None:
+        if isinstance(clauseelement, Update) and clauseelement.table is operations_table:
+            raise corruption
+
+    with track_operation(setup.execution, setup.run_id, setup.source_node_id, "source_load", ctx) as prior:
+        if audit_failure:
+            sqlalchemy_event.listen(setup.db.engine, "before_execute", fail_completion, named=True)
+        try:
+            if mode == "normal":
+                run_transform_runtime_preflights(setup.factory, setup.run_id, config, ctx, retry_manager=manager, shutdown_event=event)
+            else:
+                expected: type[Exception] = InterruptedError if mode == "plugin_interrupt" else GracefulShutdownError
+                if audit_failure:
+                    expected = FrameworkBugError
+                with pytest.raises(expected) as error:
+                    run_transform_runtime_preflights(setup.factory, setup.run_id, config, ctx, retry_manager=manager, shutdown_event=event)
+                if audit_failure:
+                    assert error.value is corruption
+                elif mode == "plugin_interrupt":
+                    assert error.value is transform.plugin_error
+        finally:
+            if audit_failure:
+                sqlalchemy_event.remove(setup.db.engine, "before_execute", fail_completion)
+        assert ctx.node_id == setup.source_node_id
+        assert ctx.operation_id == prior.operation.operation_id
+
+    assert transform.attempts == 1
+    operations = [op for op in setup.execution.get_operations_for_run(setup.run_id) if op.operation_type == "runtime_preflight"]
+    assert len(operations) == 1
+    operation = operations[0]
+    assert transform.contexts == [(transform.node_id, operation.operation_id)]
+    if audit_failure:
+        assert operation.status == "open"
+    else:
+        assert operation.status == ("completed" if mode == "normal" else "failed")
+        assert operation.output_data_ref is not None
+        assert json.loads(payloads.retrieve(operation.output_data_ref)) == {
+            "attempt_count": 1,
+            "retry_count": int(mode == "retry_wait"),
+            "retry_errors": [{"attempt": 0, "error_type": "RuntimePreflightFailedError"}] if mode == "retry_wait" else [],
+        }
 
 
 @pytest.mark.parametrize("mode", ["preset", "success_cancel", "retry_cancel"])
