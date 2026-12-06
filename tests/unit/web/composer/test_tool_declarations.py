@@ -734,7 +734,7 @@ class TestStep3MutationTierMigration:
             "description": (
                 "Update pipeline metadata (name and description only). Omit description to leave it unchanged. "
                 "Pass an empty string to clear it. Name can only be replaced with a nonblank string. "
-                "Result changed_fields lists the fields whose values changed."
+                "Result `changed_fields` lists the fields whose values changed. When it is empty nothing changed, and `message` says so."
             ),
             "parameters": {
                 "type": "object",

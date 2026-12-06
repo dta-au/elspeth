@@ -269,9 +269,11 @@ def test_set_metadata_dialect_descriptions_are_pinned() -> None:
 
     assert (none["description"], strict["description"]) == (
         "Update pipeline metadata (name and description only). Omit description to leave it unchanged. Pass an empty string to clear it. "
-        "Name can only be replaced with a nonblank string. Result changed_fields lists the fields whose values changed.",
+        "Name can only be replaced with a nonblank string. Result `changed_fields` lists the fields whose values changed. "
+        "When it is empty nothing changed, and `message` says so.",
         "Update pipeline metadata (name and description only). Send null for an unchanged patch field. Send an empty string for "
-        "description to clear it. Name can only be replaced with a nonblank string. Result changed_fields lists the fields whose values changed.",
+        "description to clear it. Name can only be replaced with a nonblank string. Result `changed_fields` lists the fields whose "
+        "values changed. When it is empty nothing changed, and `message` says so.",
     )
 
 
