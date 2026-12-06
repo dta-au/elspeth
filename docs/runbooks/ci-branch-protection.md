@@ -27,11 +27,11 @@ The `main` ruleset should enforce:
 - Copilot code review optional
 
 The `composer-redaction-gate` workflow is intentionally not declaratively
-path-filtered. It starts for every pull request targeting `main`, `master`, or
-an `RC*` branch, then its first shell step checks whether any
-redaction-sensitive files changed. If none changed, the job exits successfully
-with a "gate not applicable" summary, so every such pull request reports a
-result for it.
+path-filtered. It starts for every pull request targeting `main`, `master`, an
+`RC*` branch or a `release/**` branch; its job runs for same-repository pull
+requests, and fork pull requests skip it. The job's first shell step checks
+whether any redaction-sensitive files changed. If none changed, the job exits
+successfully with a "gate not applicable" summary.
 
 ## CODEOWNERS and Redaction-Sensitive Changes
 
@@ -39,8 +39,7 @@ This repository is owned by a personal account, so a team-based CODEOWNERS rule
 such as `@elspeth/security` is not available. Redaction-sensitive changes are
 checked by `.github/workflows/composer-redaction-gate.yml`, which runs on pull
 requests and requires the appropriate redaction-direction label and weakening
-rationale when the redaction snapshot shrinks. It is not a required status
-check.
+rationale when the redaction snapshot shrinks.
 
 ## Verification
 
