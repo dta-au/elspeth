@@ -1,82 +1,53 @@
-"""Unit tests for the CLI purge command."""
+"""Unit tests for the CLI purge command.
 
-import sqlite3
+Payload purge is not available in this release: ``elspeth purge`` refuses with
+an owned error, exits non-zero, and changes nothing in the audit database or
+the payload store. The scenario below is shared with the PostgreSQL proof in
+``tests/testcontainer/core/test_purge_refusal_postgres.py``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
 import typer
+from sqlalchemy import select
 from typer.testing import CliRunner
 
 from elspeth.cli import _validate_existing_sqlite_db_url, app
+from elspeth.contracts import Determinism, NodeType, ReproducibilityGrade, RunStatus
 from elspeth.core.landscape import LandscapeDB
-from elspeth.core.retention.purge import PurgeResult
+from elspeth.core.landscape.schema import metadata, nodes_table, rows_table, run_coordination_table, runs_table
+from elspeth.core.payload_store import FilesystemPayloadStore
+from tests.fixtures.audit_hashing import fake_sha256
 
 runner = CliRunner()
 
-
-class _CallRecord:
-    def __init__(self, args: tuple[object, ...], kwargs: dict[str, object]) -> None:
-        self.args = args
-        self.kwargs = kwargs
-
-    def __getitem__(self, index: int) -> object:
-        return (self.args, self.kwargs)[index]
-
-
-class _CallRecorder:
-    def __init__(self, return_value: object = None) -> None:
-        self.return_value = return_value
-        self.side_effect: object = None
-        self.call_args: _CallRecord | None = None
-        self.call_args_list: list[_CallRecord] = []
-
-    def __call__(self, *args: object, **kwargs: object) -> object:
-        record = _CallRecord(args, kwargs)
-        self.call_args = record
-        self.call_args_list.append(record)
-        if isinstance(self.side_effect, BaseException):
-            raise self.side_effect
-        if isinstance(self.side_effect, list):
-            return self.side_effect.pop(0)
-        if callable(self.side_effect):
-            return self.side_effect(*args, **kwargs)
-        return self.return_value
-
-    def assert_called_once(self) -> None:
-        assert len(self.call_args_list) == 1
-
-    def assert_not_called(self) -> None:
-        assert self.call_args_list == []
-
-    def assert_called_once_with(self, *args: object, **kwargs: object) -> None:
-        self.assert_called_once()
-        assert self.call_args is not None
-        assert self.call_args.args == args
-        assert self.call_args.kwargs == kwargs
+# Argument sets an operator or a scheduled job could pass. Every one of them
+# would delete the seeded payload, or report it, on a release that purges.
+PURGE_ARGUMENT_SETS: Mapping[str, tuple[str, ...]] = {
+    "retention-from-settings": ("--yes",),
+    "explicit-retention": ("--yes", "--retention-days", "1"),
+    "dry-run": ("--dry-run",),
+    "unknown-option": ("--yes", "--no-such-option"),
+}
 
 
-class _LandscapeDBDouble:
-    def __init__(self) -> None:
-        self.close = _CallRecorder()
-
-
-class _PayloadStoreDouble:
-    def __init__(self) -> None:
-        self.exists = _CallRecorder(True)
-
-
-class _PurgeManagerDouble:
-    def __init__(self) -> None:
-        self.find_expired_payload_refs = _CallRecorder([])
-        self.purge_payloads = _CallRecorder()
-
-
-def _write_minimal_settings(settings_path: Path, *, landscape_url: str) -> None:
+def _write_settings(settings_path: Path, *, landscape_url: str, payload_dir: Path) -> None:
+    """Write a settings file a purging release would accept and act on."""
     settings_path.write_text(
         f"""
 landscape:
-  url: {landscape_url}
+  url: "{landscape_url}"
+payload_store:
+  backend: filesystem
+  base_path: "{payload_dir}"
+  retention_days: 1
 sources:
   primary:
     plugin: csv
@@ -90,116 +61,179 @@ sinks:
     on_write_failure: discard
     options:
       path: output.csv
-"""
+""",
+        encoding="utf-8",
     )
 
 
-def _make_purge_mocks(
-    *,
-    expired_refs: list[str] | None = None,
-    purge_result: PurgeResult | None = None,
-    exists_side_effect: bool | None = True,
-):
-    """Create standard fakes for purge command tests.
-
-    Returns (db, payload_store, purge_manager).
-    """
-    db = _LandscapeDBDouble()
-    payload_store = _PayloadStoreDouble()
-    purge_manager = _PurgeManagerDouble()
-
-    if expired_refs is not None:
-        purge_manager.find_expired_payload_refs.return_value = expired_refs
-
-    if purge_result is not None:
-        purge_manager.purge_payloads.return_value = purge_result
-
-    if exists_side_effect is not None:
-        payload_store.exists.return_value = exists_side_effect
-
-    return db, payload_store, purge_manager
-
-
-_PATCH_LANDSCAPE_DB = "elspeth.core.landscape.LandscapeDB"
-_PATCH_FS_PAYLOAD_STORE = "elspeth.core.payload_store.FilesystemPayloadStore"
-_PATCH_PURGE_MANAGER = "elspeth.core.retention.purge.PurgeManager"
-_PATCH_RESOLVE_PASSPHRASE = "elspeth.cli_helpers.resolve_audit_passphrase"
-
-
-def _invoke_purge_with_mocks(
-    tmp_path: Path,
-    mock_db: _LandscapeDBDouble,
-    mock_payload_store: _PayloadStoreDouble,
-    mock_purge_manager: _PurgeManagerDouble,
-    *,
-    extra_args: list[str] | None = None,
-    db_file_name: str = "audit.db",
-):
-    """Invoke the purge CLI command with mocked internals.
-
-    Creates a fake DB file, patches LandscapeDB, FilesystemPayloadStore,
-    PurgeManager, and resolve_audit_passphrase, then invokes the CLI.
-    """
-    db_path = tmp_path / db_file_name
-    db_path.touch()
-
-    args = ["purge", "--database", str(db_path), "--yes"]
-    if extra_args:
-        args.extend(extra_args)
-
-    with (
-        patch(_PATCH_LANDSCAPE_DB) as mock_ldb_cls,
-        patch(_PATCH_FS_PAYLOAD_STORE, return_value=mock_payload_store),
-        patch(_PATCH_PURGE_MANAGER, return_value=mock_purge_manager),
-        patch(_PATCH_RESOLVE_PASSPHRASE, return_value=None),
-    ):
-        mock_ldb_cls.from_url.return_value = mock_db
-        result = runner.invoke(app, args)
-
-    return result
+def _seed_expired_run(db_url: str, payload_dir: Path) -> str:
+    """Store one payload and record it as the source row of a run completed long ago."""
+    payload_ref = FilesystemPayloadStore(payload_dir).store(b"payload of a run completed thirty days ago")
+    run_id = f"purge-refusal-{uuid4().hex}"
+    node_id = f"source-{uuid4().hex}"
+    completed_at = datetime.now(UTC) - timedelta(days=30)
+    db = LandscapeDB.from_url(db_url, create_tables=True)
+    try:
+        with db.write_connection() as conn:
+            conn.execute(
+                runs_table.insert().values(
+                    run_id=run_id,
+                    started_at=completed_at - timedelta(minutes=5),
+                    completed_at=completed_at,
+                    config_hash=fake_sha256("cfg"),
+                    settings_json="{}",
+                    canonical_version="sha256-rfc8785-v1",
+                    status=RunStatus.COMPLETED,
+                    reproducibility_grade=ReproducibilityGrade.REPLAY_REPRODUCIBLE.value,
+                    openrouter_catalog_sha256="0" * 64,
+                    openrouter_catalog_source="bundled",
+                )
+            )
+            conn.execute(run_coordination_table.insert().values(run_id=run_id, updated_at=completed_at))
+            conn.execute(
+                nodes_table.insert().values(
+                    node_id=node_id,
+                    run_id=run_id,
+                    plugin_name="csv",
+                    node_type=NodeType.SOURCE,
+                    plugin_version="1.0.0",
+                    determinism=Determinism.IO_READ,
+                    config_hash=fake_sha256("node_cfg"),
+                    config_json="{}",
+                    registered_at=completed_at,
+                )
+            )
+            conn.execute(
+                rows_table.insert().values(
+                    row_id=f"row-{uuid4().hex}",
+                    run_id=run_id,
+                    source_node_id=node_id,
+                    row_index=0,
+                    source_row_index=0,
+                    ingest_sequence=0,
+                    source_data_hash=fake_sha256("row"),
+                    source_data_ref=payload_ref,
+                    created_at=completed_at,
+                )
+            )
+    finally:
+        db.close()
+    return payload_ref
 
 
-class TestPurgeCommandDatabaseResolution:
-    """Tests for purge database URL resolution behavior."""
-
-    def test_purge_fails_for_missing_sqlite_file_from_settings(self, tmp_path: Path, monkeypatch) -> None:
-        """settings.yaml SQLite URL must point to an existing file."""
-        state_dir = tmp_path / "state"
-        state_dir.mkdir()
-        missing_db = state_dir / "missing.db"
-
-        settings_path = tmp_path / "settings.yaml"
-        _write_minimal_settings(settings_path, landscape_url="sqlite:///./state/missing.db")
-
-        monkeypatch.chdir(tmp_path)
-        result = runner.invoke(app, ["purge", "--dry-run"])
-
-        assert result.exit_code == 1
-        assert "Database file not found (settings.yaml)" in result.output
-        assert not missing_db.exists()
-
-    def test_purge_uses_existing_sqlite_file_from_settings(self, tmp_path: Path, monkeypatch) -> None:
-        """settings.yaml SQLite URL works when the file is a real audit database."""
-        state_dir = tmp_path / "state"
-        state_dir.mkdir()
-        existing_db = state_dir / "audit.db"
-        db = LandscapeDB.from_url(f"sqlite:///{existing_db}")
+def _database_rows(db_url: str) -> dict[str, list[tuple[object, ...]]]:
+    """Every row of every audit table, in primary-key order."""
+    db = LandscapeDB.from_url(db_url, create_tables=False, read_only=True)
+    try:
+        with db.connection() as conn:
+            return {
+                table.name: [tuple(row) for row in conn.execute(select(table).order_by(*table.primary_key.columns))]
+                for table in metadata.sorted_tables
+            }
+    finally:
         db.close()
 
-        settings_path = tmp_path / "settings.yaml"
-        _write_minimal_settings(settings_path, landscape_url="sqlite:///./state/audit.db")
+
+def _file_digests(directory: Path) -> dict[str, str]:
+    """Relative path to content digest for every file below ``directory``."""
+    return {
+        str(path.relative_to(directory)): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(directory.rglob("*"))
+        if path.is_file()
+    }
+
+
+def assert_purge_refuses_and_changes_nothing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    db_url: str,
+    purge_args: tuple[str, ...],
+    sqlite_dir: Path | None = None,
+) -> None:
+    """Seed an expired run whose payload a purge would delete; prove the command refuses and leaves both stores as they were."""
+    payload_dir = tmp_path / "payloads"
+    payload_ref = _seed_expired_run(db_url, payload_dir)
+    _write_settings(tmp_path / "settings.yaml", landscape_url=db_url, payload_dir=payload_dir)
+    rows_before = _database_rows(db_url)
+    payloads_before = _file_digests(payload_dir)
+    sqlite_files_before = _file_digests(sqlite_dir) if sqlite_dir is not None else None
+    assert any(payload_ref in path for path in payloads_before), "positive control: the seeded payload is stored"
+
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(app, ["--no-dotenv", "purge", *purge_args])
+
+    assert result.exit_code == 1, result.output
+    assert "not available in this release" in result.output
+    assert _file_digests(payload_dir) == payloads_before
+    if sqlite_dir is not None:
+        assert _file_digests(sqlite_dir) == sqlite_files_before
+    assert _database_rows(db_url) == rows_before
+
+
+class TestPurgeRefusal:
+    """``elspeth purge`` refuses on every argument set and touches nothing."""
+
+    @pytest.mark.parametrize("purge_args", list(PURGE_ARGUMENT_SETS.values()), ids=list(PURGE_ARGUMENT_SETS))
+    def test_purge_refuses_and_leaves_a_sqlite_store_unchanged(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, purge_args: tuple[str, ...]
+    ) -> None:
+        sqlite_dir = tmp_path / "state"
+        sqlite_dir.mkdir()
+        assert_purge_refuses_and_changes_nothing(
+            tmp_path,
+            monkeypatch,
+            db_url=f"sqlite:///{sqlite_dir / 'audit.db'}",
+            purge_args=purge_args,
+            sqlite_dir=sqlite_dir,
+        )
+
+    def test_purge_refuses_with_a_database_flag_and_leaves_the_store_unchanged(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sqlite_dir = tmp_path / "state"
+        sqlite_dir.mkdir()
+        db_path = sqlite_dir / "audit.db"
+        assert_purge_refuses_and_changes_nothing(
+            tmp_path,
+            monkeypatch,
+            db_url=f"sqlite:///{db_path}",
+            purge_args=("--database", str(db_path), "--payload-dir", str(tmp_path / "payloads"), "--yes", "--retention-days", "1"),
+            sqlite_dir=sqlite_dir,
+        )
+
+    def test_purge_refusal_is_the_owned_error_and_nothing_else(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.core.retention.availability import PurgeUnavailableError
 
         monkeypatch.chdir(tmp_path)
-        result = runner.invoke(app, ["purge", "--dry-run"])
+        result = runner.invoke(app, ["--no-dotenv", "purge", "--yes"])
+
+        assert result.exit_code == 1
+        assert result.output == f"Error: {PurgeUnavailableError()}\n"
+
+    def test_purge_refuses_before_reading_settings(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A malformed settings file is never read: the refusal is the whole output."""
+        (tmp_path / "settings.yaml").write_text("landscape: [unterminated\n", encoding="utf-8")
+        monkeypatch.chdir(tmp_path)
+
+        result = runner.invoke(app, ["--no-dotenv", "purge", "--dry-run"])
+
+        assert result.exit_code == 1
+        assert "not available in this release" in result.output
+        assert "settings.yaml" not in result.output
+        assert "YAML" not in result.output
+
+    def test_purge_help_exits_zero_and_lists_no_purge_options(self) -> None:
+        result = runner.invoke(app, ["--no-dotenv", "purge", "--help"])
 
         assert result.exit_code == 0
-        assert "Using database from settings.yaml: sqlite:///./state/audit.db" in result.output
-        assert "No payloads older than" in result.output
-        assert existing_db.exists()
+        assert "not available in this release" in result.output
+        for retired_option in ("--retention-days", "--payload-dir", "--database", "--dry-run", "--yes"):
+            assert retired_option not in result.output
 
 
 class TestPurgeSqliteUriValidation:
-    """Tests for URI-style SQLite URL validation in purge preflight."""
+    """``_validate_existing_sqlite_db_url`` serves the other database commands."""
 
     def test_accepts_existing_file_uri_database(self, tmp_path: Path) -> None:
         """sqlite:///file:/abs/path.db?uri=true should pass when file exists."""
@@ -220,387 +254,3 @@ class TestPurgeSqliteUriValidation:
     def test_accepts_file_memory_uri_database(self) -> None:
         """file::memory URI should not be treated as a filesystem path."""
         _validate_existing_sqlite_db_url("sqlite:///file::memory:?cache=shared&uri=true", source="settings.yaml")
-
-
-class TestPurgeBasicFlow:
-    """Tests for the core purge execution path."""
-
-    def test_purge_deletes_expired_payloads(self, tmp_path: Path) -> None:
-        """Basic purge deletes expired payloads and reports results."""
-        refs = ["aabb" * 16, "ccdd" * 16]
-        result_obj = PurgeResult(
-            deleted_count=2,
-            skipped_count=0,
-            failed_refs=(),
-            grade_update_failures=(),
-            duration_seconds=0.42,
-        )
-        mock_db, mock_ps, mock_pm = _make_purge_mocks(expired_refs=refs, purge_result=result_obj)
-
-        result = _invoke_purge_with_mocks(tmp_path, mock_db, mock_ps, mock_pm)
-
-        assert result.exit_code == 0
-        assert "Purge completed" in result.output
-        assert "Deleted: 2" in result.output
-        assert "Skipped (not found): 0" in result.output
-        mock_pm.purge_payloads.assert_called_once_with(refs)
-        mock_db.close.assert_called_once()
-
-    def test_purge_no_expired_payloads(self, tmp_path: Path) -> None:
-        """When nothing is expired, purge exits cleanly with a message."""
-        mock_db, mock_ps, mock_pm = _make_purge_mocks(expired_refs=[])
-
-        result = _invoke_purge_with_mocks(tmp_path, mock_db, mock_ps, mock_pm)
-
-        assert result.exit_code == 0
-        assert "No payloads older than" in result.output
-        mock_pm.purge_payloads.assert_not_called()
-        mock_db.close.assert_called_once()
-
-    def test_purge_reports_failed_refs(self, tmp_path: Path) -> None:
-        """Failed deletions are reported in the output."""
-        bad_ref = "dead" * 16
-        refs = [bad_ref]
-        result_obj = PurgeResult(
-            deleted_count=0,
-            skipped_count=0,
-            failed_refs=(bad_ref,),
-            grade_update_failures=(),
-            duration_seconds=0.01,
-        )
-        mock_db, mock_ps, mock_pm = _make_purge_mocks(expired_refs=refs, purge_result=result_obj)
-
-        result = _invoke_purge_with_mocks(tmp_path, mock_db, mock_ps, mock_pm)
-
-        assert result.exit_code == 0
-        assert "Failed: 1" in result.output
-        assert bad_ref[:16] in result.output
-
-    def test_purge_reports_skipped_refs(self, tmp_path: Path) -> None:
-        """Skipped (already-purged) refs are reported."""
-        refs = ["abcd" * 16]
-        result_obj = PurgeResult(
-            deleted_count=0,
-            skipped_count=1,
-            failed_refs=(),
-            grade_update_failures=(),
-            duration_seconds=0.05,
-        )
-        mock_db, mock_ps, mock_pm = _make_purge_mocks(expired_refs=refs, purge_result=result_obj)
-
-        result = _invoke_purge_with_mocks(tmp_path, mock_db, mock_ps, mock_pm)
-
-        assert result.exit_code == 0
-        assert "Skipped (not found): 1" in result.output
-
-    def test_purge_closes_db_on_success(self, tmp_path: Path) -> None:
-        """Database is closed even on successful purge."""
-        mock_db, mock_ps, mock_pm = _make_purge_mocks(expired_refs=[])
-
-        _invoke_purge_with_mocks(tmp_path, mock_db, mock_ps, mock_pm)
-
-        mock_db.close.assert_called_once()
-
-    def test_purge_closes_db_on_purge_error(self, tmp_path: Path) -> None:
-        """Database is closed even when purge_payloads raises."""
-        refs = ["aabb" * 16]
-        mock_db, mock_ps, mock_pm = _make_purge_mocks(expired_refs=refs)
-        mock_pm.purge_payloads.side_effect = OSError("disk full")
-
-        _invoke_purge_with_mocks(tmp_path, mock_db, mock_ps, mock_pm)
-
-        # The exception propagates (not caught by CLI), but finally block runs
-        mock_db.close.assert_called_once()
-
-    def test_purge_error_not_masked_by_db_close_failure(self, tmp_path: Path) -> None:
-        """A purge failure remains the reported error if database close also fails."""
-        refs = ["aabb" * 16]
-        mock_db, mock_ps, mock_pm = _make_purge_mocks(expired_refs=refs)
-        mock_pm.purge_payloads.side_effect = OSError("disk full")
-        mock_db.close.side_effect = RuntimeError("close failed")
-
-        result = _invoke_purge_with_mocks(tmp_path, mock_db, mock_ps, mock_pm)
-
-        assert isinstance(result.exception, OSError)
-        assert "disk full" in str(result.exception)
-        assert "close failed" not in str(result.exception)
-        mock_db.close.assert_called_once()
-
-
-class TestPurgeDryRun:
-    """Tests for --dry-run mode."""
-
-    def test_dry_run_does_not_delete(self, tmp_path: Path) -> None:
-        """Dry run shows what would be deleted but does NOT call purge_payloads."""
-        refs = ["aabb" * 16, "ccdd" * 16]
-        mock_db, mock_ps, mock_pm = _make_purge_mocks(expired_refs=refs)
-
-        result = _invoke_purge_with_mocks(tmp_path, mock_db, mock_ps, mock_pm, extra_args=["--dry-run"])
-
-        assert result.exit_code == 0
-        assert "Would delete 2 payload(s)" in result.output
-        mock_pm.purge_payloads.assert_not_called()
-
-    def test_dry_run_shows_existence_status(self, tmp_path: Path) -> None:
-        """Dry run checks existence of each ref and shows status."""
-        refs = ["aabb" * 16, "ccdd" * 16]
-        mock_db, mock_ps, mock_pm = _make_purge_mocks(expired_refs=refs)
-        # First ref exists, second does not
-        mock_ps.exists.side_effect = [True, False]
-
-        result = _invoke_purge_with_mocks(tmp_path, mock_db, mock_ps, mock_pm, extra_args=["--dry-run"])
-
-        assert result.exit_code == 0
-        assert "exists" in result.output
-        assert "already deleted" in result.output
-
-    def test_dry_run_truncates_long_list(self, tmp_path: Path) -> None:
-        """Dry run shows first 10 refs and a count of remaining."""
-        refs = [f"{i:064x}" for i in range(15)]
-        mock_db, mock_ps, mock_pm = _make_purge_mocks(expired_refs=refs)
-
-        result = _invoke_purge_with_mocks(tmp_path, mock_db, mock_ps, mock_pm, extra_args=["--dry-run"])
-
-        assert result.exit_code == 0
-        assert "... and 5 more" in result.output
-
-    def test_dry_run_no_expired_payloads(self, tmp_path: Path) -> None:
-        """Dry run with nothing expired shows the 'no payloads' message."""
-        mock_db, mock_ps, mock_pm = _make_purge_mocks(expired_refs=[])
-
-        result = _invoke_purge_with_mocks(tmp_path, mock_db, mock_ps, mock_pm, extra_args=["--dry-run"])
-
-        assert result.exit_code == 0
-        assert "No payloads older than" in result.output
-
-
-class TestPurgeErrorHandling:
-    """Tests for error conditions in the purge command."""
-
-    def test_purge_rejects_non_landscape_db_without_mutating_file(self, tmp_path: Path) -> None:
-        """Wrong SQLite files must fail fast without schema creation side effects."""
-        db_path = tmp_path / "wrong.db"
-        conn = sqlite3.connect(str(db_path))
-        conn.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)")
-        conn.commit()
-        before_tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
-        before_user_version = conn.execute("PRAGMA user_version").fetchone()[0]
-        conn.close()
-
-        with patch(_PATCH_RESOLVE_PASSPHRASE, return_value=None):
-            result = runner.invoke(app, ["purge", "--database", str(db_path), "--dry-run"])
-
-        conn = sqlite3.connect(str(db_path))
-        after_tables = [row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
-        after_user_version = conn.execute("PRAGMA user_version").fetchone()[0]
-        conn.close()
-
-        assert result.exit_code == 1
-        assert "Landscape database is unsupported" in result.output
-        assert "Preserve this store unchanged" in result.output
-        assert after_tables == before_tables
-        assert after_user_version == before_user_version == 0
-
-    def test_missing_database_file(self, tmp_path: Path) -> None:
-        """--database pointing to nonexistent file fails with clear error."""
-        missing = tmp_path / "nonexistent.db"
-
-        result = runner.invoke(app, ["purge", "--database", str(missing), "--dry-run"])
-
-        assert result.exit_code == 1
-        assert "Database file not found" in result.output
-
-    def test_no_database_no_settings(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """No --database and no settings.yaml fails with guidance."""
-        monkeypatch.chdir(tmp_path)
-
-        result = runner.invoke(app, ["purge", "--dry-run"])
-
-        assert result.exit_code == 1
-        assert "No settings.yaml found" in result.output
-        assert "--database" in result.output
-
-    def test_retention_days_zero_rejected(self, tmp_path: Path) -> None:
-        """--retention-days 0 is rejected."""
-        db_path = tmp_path / "audit.db"
-        db_path.touch()
-
-        with patch(_PATCH_RESOLVE_PASSPHRASE, return_value=None):
-            result = runner.invoke(
-                app,
-                ["purge", "--database", str(db_path), "--retention-days", "0", "--dry-run"],
-            )
-
-        assert result.exit_code == 1
-        assert "must be greater than 0" in result.output
-
-    def test_retention_days_negative_rejected(self, tmp_path: Path) -> None:
-        """--retention-days with negative value is rejected."""
-        db_path = tmp_path / "audit.db"
-        db_path.touch()
-
-        with patch(_PATCH_RESOLVE_PASSPHRASE, return_value=None):
-            result = runner.invoke(
-                app,
-                ["purge", "--database", str(db_path), "--retention-days", "-5", "--dry-run"],
-            )
-
-        assert result.exit_code == 1
-        assert "must be greater than 0" in result.output
-
-    def test_database_connection_failure(self, tmp_path: Path) -> None:
-        """Database connection error is caught and reported."""
-        db_path = tmp_path / "audit.db"
-        db_path.touch()
-
-        with (
-            patch(_PATCH_LANDSCAPE_DB) as mock_ldb_cls,
-            patch(_PATCH_RESOLVE_PASSPHRASE, return_value=None),
-        ):
-            mock_ldb_cls.from_url.side_effect = RuntimeError("cannot open database")
-            result = runner.invoke(app, ["purge", "--database", str(db_path), "--dry-run"])
-
-        assert result.exit_code == 1
-        assert "Error connecting to database" in result.output
-
-    def test_yaml_syntax_error_without_database_flag(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Malformed settings.yaml without --database fails with YAML error."""
-        settings = tmp_path / "settings.yaml"
-        settings.write_text(":\n  - :\n  bad: [unclosed")
-        monkeypatch.chdir(tmp_path)
-
-        result = runner.invoke(app, ["purge", "--dry-run"])
-
-        assert result.exit_code == 1
-
-    def test_yaml_syntax_error_with_database_flag_warns(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Malformed settings.yaml WITH --database continues with warning."""
-        settings = tmp_path / "settings.yaml"
-        settings.write_text(":\n  - :\n  bad: [unclosed")
-        monkeypatch.chdir(tmp_path)
-
-        db_path = tmp_path / "audit.db"
-        db_path.touch()
-
-        mock_db, mock_ps, mock_pm = _make_purge_mocks(expired_refs=[])
-
-        with (
-            patch(_PATCH_LANDSCAPE_DB) as mock_ldb_cls,
-            patch(_PATCH_FS_PAYLOAD_STORE, return_value=mock_ps),
-            patch(_PATCH_PURGE_MANAGER, return_value=mock_pm),
-            patch(_PATCH_RESOLVE_PASSPHRASE, return_value=None),
-        ):
-            mock_ldb_cls.from_url.return_value = mock_db
-            result = runner.invoke(app, ["purge", "--database", str(db_path), "--dry-run"])
-
-        assert result.exit_code == 0
-        assert "Warning" in result.output
-
-
-class TestPurgeConfirmation:
-    """Tests for the --yes / confirmation prompt behavior."""
-
-    def test_purge_aborted_on_decline(self, tmp_path: Path) -> None:
-        """Declining confirmation aborts purge."""
-        refs = ["aabb" * 16]
-        mock_db, mock_ps, mock_pm = _make_purge_mocks(expired_refs=refs)
-
-        db_path = tmp_path / "audit.db"
-        db_path.touch()
-
-        with (
-            patch(_PATCH_LANDSCAPE_DB) as mock_ldb_cls,
-            patch(_PATCH_FS_PAYLOAD_STORE, return_value=mock_ps),
-            patch(_PATCH_PURGE_MANAGER, return_value=mock_pm),
-            patch(_PATCH_RESOLVE_PASSPHRASE, return_value=None),
-        ):
-            mock_ldb_cls.from_url.return_value = mock_db
-            # No --yes, answer "n" to the prompt
-            result = runner.invoke(
-                app,
-                ["purge", "--database", str(db_path)],
-                input="n\n",
-            )
-
-        assert result.exit_code == 1
-        assert "Aborted" in result.output
-        mock_pm.purge_payloads.assert_not_called()
-
-
-class TestPurgeRetentionDays:
-    """Tests for retention days resolution."""
-
-    def test_custom_retention_days(self, tmp_path: Path) -> None:
-        """--retention-days is passed through to find_expired_payload_refs."""
-        mock_db, mock_ps, mock_pm = _make_purge_mocks(expired_refs=[])
-
-        _invoke_purge_with_mocks(tmp_path, mock_db, mock_ps, mock_pm, extra_args=["--retention-days", "30"])
-
-        mock_pm.find_expired_payload_refs.assert_called_once_with(30)
-
-    def test_default_retention_days(self, tmp_path: Path) -> None:
-        """Without --retention-days, defaults to 90."""
-        mock_db, mock_ps, mock_pm = _make_purge_mocks(expired_refs=[])
-
-        _invoke_purge_with_mocks(tmp_path, mock_db, mock_ps, mock_pm)
-
-        mock_pm.find_expired_payload_refs.assert_called_once_with(90)
-
-
-class TestPurgePayloadPath:
-    """Tests for payload directory resolution."""
-
-    def test_payload_dir_defaults_to_sibling_of_database(self, tmp_path: Path) -> None:
-        """Without --payload-dir, defaults to payloads/ next to database."""
-        db_path = tmp_path / "audit.db"
-        db_path.touch()
-
-        with (
-            patch(_PATCH_LANDSCAPE_DB) as mock_ldb_cls,
-            patch(_PATCH_FS_PAYLOAD_STORE) as mock_fps_cls,
-            patch(_PATCH_PURGE_MANAGER) as mock_pm_cls,
-            patch(_PATCH_RESOLVE_PASSPHRASE, return_value=None),
-        ):
-            mock_ldb_cls.from_url.return_value = _LandscapeDBDouble()
-            mock_pm_instance = _PurgeManagerDouble()
-            mock_pm_cls.return_value = mock_pm_instance
-
-            runner.invoke(app, ["purge", "--database", str(db_path), "--yes", "--dry-run"])
-
-            # FilesystemPayloadStore should be created with parent/payloads
-            mock_fps_cls.assert_called_once()
-            actual_path = mock_fps_cls.call_args[0][0]
-            assert actual_path == db_path.parent / "payloads"
-
-    def test_explicit_payload_dir(self, tmp_path: Path) -> None:
-        """--payload-dir overrides the default payload path."""
-        db_path = tmp_path / "audit.db"
-        db_path.touch()
-        custom_dir = tmp_path / "my_payloads"
-
-        with (
-            patch(_PATCH_LANDSCAPE_DB) as mock_ldb_cls,
-            patch(_PATCH_FS_PAYLOAD_STORE) as mock_fps_cls,
-            patch(_PATCH_PURGE_MANAGER) as mock_pm_cls,
-            patch(_PATCH_RESOLVE_PASSPHRASE, return_value=None),
-        ):
-            mock_ldb_cls.from_url.return_value = _LandscapeDBDouble()
-            mock_pm_instance = _PurgeManagerDouble()
-            mock_pm_cls.return_value = mock_pm_instance
-
-            runner.invoke(
-                app,
-                [
-                    "purge",
-                    "--database",
-                    str(db_path),
-                    "--payload-dir",
-                    str(custom_dir),
-                    "--yes",
-                    "--dry-run",
-                ],
-            )
-
-            mock_fps_cls.assert_called_once()
-            actual_path = mock_fps_cls.call_args[0][0]
-            assert actual_path == custom_dir

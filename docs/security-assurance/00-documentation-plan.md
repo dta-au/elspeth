@@ -199,7 +199,7 @@ the evidence is not a completed item.
 | Close deployment placeholders | Replace every deployment-form `DEPLOYMENT-TODO:` with an evidenced value or a justified *not applicable* decision. Instructional examples in this lifecycle guide may retain the marker syntax. | All controlled-copy documents |
 | Establish identity and access controls | Record the IdP and MFA policy, registration mode, session policy, role holders, approvers, administrators, joiner/mover/leaver process, access-review evidence, privileged operator access and any local-account use. | [06](06-identity-and-access.md) |
 | Establish secret and key controls | Record every secret store, owner, reader, rotation schedule, compromise procedure, break-glass path, CI secret and signing-key custody arrangement. Exercise the material rotation and recovery paths. | [07](07-secrets-and-key-management.md), [13](13-incident-response-and-continuity.md) |
-| Configure audit, monitoring and retention | Record log and telemetry destinations, access, alerts, thresholds, responders, time authority, payload-purge schedule, archive/export custody, legal holds and destruction evidence. | [08](08-logging-audit-and-monitoring.md), [12](12-privacy-impact-assessment.md) |
+| Configure audit, monitoring and retention | Record log and telemetry destinations, access, alerts, thresholds, responders, time authority, payload storage capacity (payload purge is not available in this release), archive/export custody, legal holds and destruction evidence. | [08](08-logging-audit-and-monitoring.md), [12](12-privacy-impact-assessment.md) |
 | Complete the Statement of Applicability | Import the selected authoritative ISM release, retain and hash the source, assess every control, reconcile all counts, complete the Essential Eight result and obtain assessor sign-off. | [05](05-statement-of-applicability.md) |
 | Complete privacy and AI assessments | Assess the actual purposes, people, personal and sensitive information, models, providers, regions, subprocessors, disclosure, retention, human oversight, accessibility, explanation, contestability, legal basis and approval. | [11](11-ai-llm-risk-assessment.md), [12](12-privacy-impact-assessment.md) |
 | Populate and reconcile risk | Import every residual and deployment-conditional threat, deficient or inherited control, privacy or AI finding, test finding, vulnerability exception, incident and architecture gap. Give each item a treatment or authorised, time-bounded acceptance and prove zero unresolved omissions. | [04](04-threat-model.md), [15](15-risk-register.md) |
@@ -223,10 +223,11 @@ authorised, time-bounded acceptance:
    retain every historical signer key for the evidence-retention period and
    exercise `elspeth audit-export verify` against the delivered artifact
    [EV-316].
-2. **Retention automation.** Payload purge and the admin-only pending-identity
-   purge are explicit operator actions; neither is an automatic timer, and
-   audit metadata has no product-wide automatic expiry. Define, operate and
-   evidence the required purge, archive, legal-hold and deletion jobs. The
+2. **Retention automation.** Payload purge is not available in this release,
+   so payloads are retained; plan payload storage accordingly. The admin-only
+   pending-identity purge is an explicit operator action, not an automatic
+   timer, and audit metadata has no product-wide automatic expiry. Define,
+   operate and evidence the required archive, legal-hold and deletion jobs. The
    pending-identity operation applies configured retention in bounded batches
    and records its exact result [EV-325] [EV-326] [EV-812].
 3. **Backup and whole-deployment recovery.** The supplied runbook does not

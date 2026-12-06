@@ -70,7 +70,7 @@ and Landscape audit model
 | Component | Product function | Product scope | Named-deployment rule | Evidence |
 |---|---|---|---|---|
 | Pipeline engine | Builds and executes graphs; handles retries, checkpoints, resume and durable sink effects | In | Always present when pipelines run | [EV-002], [EV-003] |
-| Command-line tool (`elspeth`) | Validates, runs, resumes, explains, purges and administers local/operator workflows | In | Host access is deployment-controlled | [EV-003] |
+| Command-line tool (`elspeth`) | Validates, runs, resumes, explains and administers local/operator workflows; payload purge is not available in this release | In | Host access is deployment-controlled | [EV-003] |
 | Web application and frontend | FastAPI API plus the React/TypeScript single-page application | In | Present when the web service is deployed | [EV-003], [EV-010] |
 | Web Composer | Planner/advisor tool loop, proposals, review and execution admission | In | Present with the web service | [EV-402], [EV-403], [EV-504] |
 | Registered plugins | Source, transform and sink implementations | In | The deployment exposes only its enabled policy subset | [EV-009], [EV-013] |
@@ -154,7 +154,7 @@ The product creates or writes the following stores [EV-010], [EV-103],
 | Store | Product content | Location setting | Product boundary |
 |---|---|---|---|
 | Landscape audit database | Runs, rows, tokens, node states, external calls, routing, outcomes, authentication events and secret-resolution fingerprints | `landscape_url`; otherwise SQLite under `data_dir` | Authoritative audit record; optional SQLCipher passphrase for SQLite |
-| Payload store | Retained row and call payloads referenced from Landscape; share snapshots and frozen files in `shares/`; published library YAML in `library/` | `payload_store_path`; otherwise under `data_dir` | Run payloads have default retention 90 days and purge removes eligible hashes while audit hashes remain [EV-325], [EV-326]; run purge pointed at the parent store does not enter `shares/` or `library/` (never point purge at either subtree). Back up both. Pre-change share bytes in the parent store remain purge-exposed when identical to run bytes; pre-change library entries require republication |
+| Payload store | Retained row and call payloads referenced from Landscape; share snapshots and frozen files in `shares/`; published library YAML in `library/` | `payload_store_path`; otherwise under `data_dir` | Run payloads have a default retention period of 90 days, which has no effect in this release: payload purge is not available, so payloads are retained [EV-325], [EV-326]. Back up both `shares/` and `library/`. Pre-change library entries require republication |
 | Sessions database | Composer sessions/messages/state, web run records, identities, local roles, SSO handoffs, quotas, preferences and encrypted user secrets | `session_db_url`; otherwise SQLite under `data_dir` | Separate from the Landscape; user secrets are encrypted and scoped [EV-212], [EV-306] |
 | Local credential store (`auth.db`) | Local bcrypt password hashes, hashed verification tokens and durable verification-delivery intents | Under `data_dir` | Local authentication only; owner-only regular file [EV-103], [EV-018] |
 | Email-verification delivery outbox | Email address, local user ID, delivery ID, one-time token and verification URL awaiting a deployment delivery process | `email-verifications.jsonl` under `data_dir` | Optional; owner-only file. ELSPETH does not deliver email [EV-018] |
@@ -243,7 +243,7 @@ unknown fields and hides input values in validation errors [EV-010].
 | `execution_rate_limit` | 60 calls/minute per unconfigured service | Operator-owned limit for external calls made by web-executed runs | DEPLOYMENT-TODO: |
 | Pipeline and operator telemetry | Pipeline telemetry disabled, `lifecycle`, blocking backpressure; web operator mode `prometheus`, pipeline granularity `lifecycle` | `full` pipeline telemetry can export prompts, completions and HTTP bodies; AWS web mode permits only `lifecycle` or `rows` [EV-322], [EV-324] | DEPLOYMENT-TODO: |
 | `classification_banner` | None | No banner is shown until the operator declares a supported ceiling; the banner does not classify content [EV-016] | DEPLOYMENT-TODO: |
-| `payload_store_retention_days` | 90 | Informational retention period; the product does not schedule purge automatically [EV-325], [EV-326] | DEPLOYMENT-TODO: record purge schedule and legal hold |
+| `payload_store_retention_days` | 90 | Informational retention period; it has no effect in this release because payload purge is not available, so payloads are retained [EV-325], [EV-326] | DEPLOYMENT-TODO: record payload storage capacity and legal hold |
 
 **0.8.9 Advisor input-scope change.** The existing input setting multiplies its
 value by four to obtain a character allowance. Public hints count their full

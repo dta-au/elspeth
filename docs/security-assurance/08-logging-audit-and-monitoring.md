@@ -659,7 +659,7 @@ Product retention behaviour at the reviewed commit is evidenced by [EV-325].
 | Store | Product behaviour at the reviewed commit | Deployment retention |
 |---|---|---|
 | Landscape rows (metadata, hashes, lineage, security events) | Kept indefinitely. No product command deletes audit rows; the runbook forbids hand deletion and sets out a controlled retention procedure ([Database maintenance § Audit Database Retention](../runbooks/database-maintenance.md#audit-database-retention)) | DEPLOYMENT-TODO: |
-| Payload store (row and call payloads) | Kept until an operator runs `elspeth purge`. Default retention period 90 days (`PayloadStoreSettings.retention_days`); the web setting `payload_store_retention_days` is shown on the audit-readiness panel. The product does not purge on a schedule | DEPLOYMENT-TODO: purge schedule |
+| Payload store (row and call payloads) | Kept. Payload purge is not available in this release (§ 4.2), so payloads are retained. Default retention period 90 days (`PayloadStoreSettings.retention_days`), which has no effect in this release; the web setting `payload_store_retention_days` is shown on the audit-readiness panel | DEPLOYMENT-TODO: payload storage capacity |
 | Sessions database (transcripts, proposals, decisions) | Kept. A user's session delete is a soft archive when the session has durable history, otherwise a deletion (§ 1.4) | DEPLOYMENT-TODO: |
 | Sealed export snapshots | Immutable in the Landscape; content-store `retention_days` never authorises deletion of a referenced snapshot | DEPLOYMENT-TODO: |
 | Operational logs and telemetry | Held by the platform, not ELSPETH (§ 1.7) | DEPLOYMENT-TODO: |
@@ -669,23 +669,11 @@ Record deployment-specific residual-risk acceptance in
 
 ### 4.2 Payload purge
 
-`elspeth purge` (`src/elspeth/cli.py`, `src/elspeth/core/retention/purge.py`)
-deletes payload-store blobs for runs that completed more than the retention
-period ago. It:
-
-- considers only runs in a purge-eligible terminal state with a completion
-  time before the cutoff, and protects running and interrupted runs;
-- keeps any payload still referenced by a run inside the retention period
-  (payloads are content-addressed and can be shared between runs);
-- runs as a dry run with `--dry-run` and asks for confirmation unless `--yes`
-  is given;
-- supports the filesystem payload backend.
-
-What it keeps: all Landscape rows, including every hash and payload
-reference. After a purge, `explain` reports "payload no longer available"
-and the affected runs' reproducibility grade is lowered
-([guarantees § 1.4](../release/guarantees.md#14-payload-retention))
-[EV-326].
+Payload purge is not available in this release. `elspeth purge`
+(`src/elspeth/cli.py`) prints an error, exits non-zero and changes nothing on
+disk or in any database, whatever options are given, including `--dry-run`.
+Payload-store blobs are therefore retained, and the configured retention
+period has no effect. Landscape audit data is unaffected [EV-326].
 
 ### 4.3 Audit export and export resume
 
@@ -724,7 +712,7 @@ Record deployment-specific residual-risk acceptance in
 | Item | Value |
 |---|---|
 | Records retention authority and periods (for example the *Archives Act 1983* and the agency's records authority) | DEPLOYMENT-TODO: |
-| Legal-hold procedure (suspend `elspeth purge`, preserve databases and payload store) | DEPLOYMENT-TODO: |
+| Legal-hold procedure (preserve databases and payload store) | DEPLOYMENT-TODO: |
 | Archive location for retired Landscape and sessions databases | DEPLOYMENT-TODO: |
 | Export sink and storage location | DEPLOYMENT-TODO: |
 | Export signing mode and signer key identifier | DEPLOYMENT-TODO: |

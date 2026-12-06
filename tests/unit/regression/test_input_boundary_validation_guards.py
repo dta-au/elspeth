@@ -220,31 +220,6 @@ class TestFieldBaseIdentifierValidation:
             get_llm_guaranteed_fields("my-prefix")
 
 
-class TestPurgeRetentionDays:
-    """D.8: retention_days <= 0 rejected at CLI boundary."""
-
-    def test_zero_retention_days_rejected(self) -> None:
-        """retention_days=0 should cause CLI exit."""
-        from typer.testing import CliRunner
-
-        from elspeth.cli import app
-
-        runner = CliRunner()
-        result = runner.invoke(app, ["purge", "--retention-days", "0", "--database", "/tmp/fake.db"])
-        assert result.exit_code != 0
-        assert "greater than 0" in result.output or result.exit_code == 1
-
-    def test_negative_retention_days_rejected(self) -> None:
-        """retention_days=-5 should cause CLI exit."""
-        from typer.testing import CliRunner
-
-        from elspeth.cli import app
-
-        runner = CliRunner()
-        result = runner.invoke(app, ["purge", "--retention-days", "-5", "--database", "/tmp/fake.db"])
-        assert result.exit_code != 0
-
-
 class TestSecretFingerprintEmptyKey:
     """D.9: Empty fingerprint key rejected."""
 
