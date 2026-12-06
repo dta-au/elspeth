@@ -636,10 +636,16 @@ async def prepare_pipeline_proposal_commit(
     invocation = captured[0]
     if invocation.tool_call_id != authority.row.tool_call_id or invocation.authority_arguments_hash != authority.row.tool_arguments_hash:
         raise AuditIntegrityError("pipeline commit dispatch audit does not bind exact proposal arguments")
+    if invocation.status is ComposerToolStatus.FAILED:
+        raise PipelineCommitError(
+            "pipeline proposal failed current executor validation",
+            code="VALIDATION_FAILED",
+            invocation=invocation,
+        )
     executor_hash = composition_content_hash(result.updated_state)
     invocation = _bind_executor_content_hash(invocation, executor_content_hash=executor_hash)
     binding = _dispatch_binding_for_own_invocation(invocation, audit=audit)
-    if not result.success or not result.validation.is_valid:
+    if not result.validation.is_valid:
         raise PipelineCommitError(
             "pipeline proposal failed current executor validation",
             code="VALIDATION_FAILED",

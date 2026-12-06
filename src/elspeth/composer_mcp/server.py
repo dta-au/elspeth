@@ -11,6 +11,7 @@ web.catalog, composer_mcp.session).
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import logging
 import time
@@ -780,7 +781,7 @@ def create_server(
             canonicalization_failed = canon_exc
 
         result_dict: dict[str, Any] | None = None
-        status: ComposerToolStatus = ComposerToolStatus.SUCCESS
+        status: ComposerToolStatus | None = None
         error_class: str | None = None
         error_category: ToolArgumentErrorCategory | None = None
         error_message: str | None = None
@@ -790,7 +791,6 @@ def create_server(
         # is recorded).
         error_payload_for_audit: dict[str, Any] | None = None
         clear_session_after_audit = False
-        checkout_refused = False
 
         def _store_value_free_arguments(error_class: str) -> None:
             nonlocal arguments_canonical, arguments_hash
@@ -821,7 +821,7 @@ def create_server(
                 isError=True,
             )
 
-        def _capture_plugin_crash(exc: Exception) -> None:
+        def _capture_plugin_crash(exc: BaseException) -> None:
             nonlocal status, error_class, error_message
             # PLUGIN_CRASH path. Per docs/guides/data-trust-and-error-handling.md
             # §Plugin Ownership: let the exception propagate. Record the crash
@@ -888,7 +888,6 @@ def create_server(
             except SessionCheckoutMismatchError as exc:
                 # Expected refusal: dispatch completed without changing state.
                 # Persist the same safe diagnostic the MCP client receives.
-                checkout_refused = True
                 result_dict = {
                     "success": False,
                     "error": str(exc),
@@ -907,7 +906,7 @@ def create_server(
                 _capture_plugin_crash(exc)
                 raise
 
-            # Success path: handle state update, redaction, and MCP-visible
+            # Completed path: handle state update, redaction, and MCP-visible
             # response serialization. Wrap in its own try/except per
             # Solution-architect review H2: a Tier-1 invariant breach reading
             # back our own dispatch output (e.g. CompositionState.from_dict
@@ -916,8 +915,13 @@ def create_server(
             # a response that cannot be sent to the client is not a successful
             # dispatch.
             try:
+                success = result_dict["success"]
+                if type(success) is not bool:
+                    raise TypeError("MCP tool result must report a boolean operation outcome")
                 if "state" in result_dict:
                     new_state = CompositionState.from_dict(result_dict["state"])
+                    if not success and new_state.version != version_before:
+                        raise ValueError("Refused MCP tool operation changed the revision")
                     # generate_yaml is a read-only public-export operation.
                     # Its adjacent state is intentionally the scrubbed public
                     # projection, so never replace the private working state
@@ -948,7 +952,7 @@ def create_server(
                     else:
                         result_dict["state"] = redact_source_storage_path(result_dict["state"])
                 response_text = json.dumps(result_dict, indent=2)
-            except (KeyError, TypeError, ValueError) as readback_exc:
+            except Exception as readback_exc:
                 # Tier-1 read-back failure on our own dispatch output.
                 # Reclassify as PLUGIN_CRASH and re-raise — the original
                 # success the dispatcher claimed is no longer truthful.
@@ -958,10 +962,20 @@ def create_server(
                 result_dict = None
                 raise
 
-            if checkout_refused:
-                return CallToolResult(content=[TextContent(type="text", text=response_text)], isError=True)
-            return [TextContent(type="text", text=response_text)]
+            status = ComposerToolStatus.SUCCESS if success else ComposerToolStatus.FAILED
+            return CallToolResult(content=[TextContent(type="text", text=response_text)], isError=not success)
+        except asyncio.CancelledError:
+            status = ComposerToolStatus.CANCELLED
+            error_class = "CancelledError"
+            error_message = "cancelled"
+            raise
+        except BaseException as exc:
+            if status not in (ComposerToolStatus.ARG_ERROR, ComposerToolStatus.PLUGIN_CRASH):
+                _capture_plugin_crash(exc)
+            raise
         finally:
+            if status is None:
+                raise RuntimeError("MCP tool dispatch finished without an audit disposition")
             finished_at = datetime.now(UTC)
             latency_ms = (time.monotonic_ns() - started_ns) // 1_000_000
 
@@ -970,7 +984,7 @@ def create_server(
             version_after: int | None
             result_canonicalization_failure: BaseException | None = None
 
-            if status == ComposerToolStatus.SUCCESS and result_dict is not None:
+            if status in (ComposerToolStatus.SUCCESS, ComposerToolStatus.FAILED) and result_dict is not None:
                 # Result canonicalization happens AFTER state-mutation +
                 # redaction so the recorded result mirrors what was sent
                 # back to the LLM. Crash-on-anomaly, no sentinel fallback
@@ -983,7 +997,7 @@ def create_server(
                 try:
                     result_canonical = canonical_json(result_dict)
                     result_hash = stable_hash(result_dict)
-                    version_after = state_ref[0].version
+                    version_after = version_before if status is ComposerToolStatus.FAILED else state_ref[0].version
                 except (ValueError, TypeError) as canon_result_exc:
                     result_canonicalization_failure = canon_result_exc
                     status = ComposerToolStatus.PLUGIN_CRASH
@@ -999,9 +1013,7 @@ def create_server(
                 result_hash = stable_hash(error_payload_for_audit)
                 version_after = None
             else:
-                # PLUGIN_CRASH path: no result was sent to the LLM (the
-                # exception propagates as a server error). version_after
-                # is None to signal "dispatch did not complete".
+                # A crash or cancellation did not return a completed result.
                 result_canonical = None
                 result_hash = None
                 version_after = None

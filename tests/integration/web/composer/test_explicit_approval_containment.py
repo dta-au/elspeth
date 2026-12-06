@@ -183,7 +183,11 @@ async def test_batch_with_two_staged_edits_is_refused_before_effects_then_one_co
     assert _tool_feedback(early_llm, 1, "call_state")["success"] is True
     # One audited outcome per attempted call, in order, none of them advancing the version.
     assert [inv.tool_call_id for inv in refused_result.tool_invocations] == ["call_first", "call_state", "call_second"]
-    assert all(inv.status is ComposerToolStatus.SUCCESS for inv in refused_result.tool_invocations)
+    assert [inv.status for inv in refused_result.tool_invocations] == [
+        ComposerToolStatus.FAILED,
+        ComposerToolStatus.SUCCESS,
+        ComposerToolStatus.FAILED,
+    ]
     assert all(inv.version_before == inv.version_after == state.version for inv in refused_result.tool_invocations)
     assert sorted(_persisted_tool_call_ids(harness)) == ["call_first", "call_second", "call_state"]
 

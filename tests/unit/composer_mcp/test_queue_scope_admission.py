@@ -49,8 +49,9 @@ async def test_sdk_scope_refusals_preserve_private_state_checkout_and_saved_byte
         count = len(probe.invocations)
         response = await _call_handler(server.request_handlers, name, arguments)
         assert len(probe.invocations) == count + 1
-        assert not response.root.isError
-        return json.loads(response.root.content[0].text)
+        payload = json.loads(response.root.content[0].text)
+        assert response.root.isError is (payload["success"] is False)
+        return payload
 
     created = await call("new_session", {"name": "Private queue"})
     session_id = created["data"]["session_id"]
@@ -75,7 +76,7 @@ async def test_sdk_scope_refusals_preserve_private_state_checkout_and_saved_byte
         assert error["message"] == scope_message(override)
         assert result["affected_nodes"] == [] and "validation_delta" not in result
         assert "applied_component" not in result
-        assert probe.invocations[-1].status == ComposerToolStatus.SUCCESS
+        assert probe.invocations[-1].status == ComposerToolStatus.FAILED
         _, dispatch_before, checkout, private_result = observed[-1]
         assert dispatch_before == before and checkout == saved
         assert private_result["state"] == before[0]

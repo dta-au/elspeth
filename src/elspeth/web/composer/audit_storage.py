@@ -13,7 +13,7 @@ from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToo
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json as primitive_canonical_json
-from elspeth.contracts.hashing import is_lower_sha256_hex
+from elspeth.contracts.hashing import canonical_json_loads, is_lower_sha256_hex
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.core.canonical import canonical_json
 from elspeth.web.composer.authority_hashing import (
@@ -235,8 +235,8 @@ def _load_canonical_mapping(canonical_payload: str | None) -> dict[str, object] 
     if canonical_payload is None:
         return None
     try:
-        decoded = json.loads(canonical_payload)
-    except json.JSONDecodeError as exc:
+        decoded = canonical_json_loads(canonical_payload)
+    except ValueError as exc:
         raise AuditIntegrityError("Tier 1 audit anomaly: composer tool-invocation canonical payload is not valid JSON.") from exc
     if type(decoded) is not dict:
         raise AuditIntegrityError("Tier 1 audit anomaly: composer tool-invocation canonical payload must decode to a JSON object.")
@@ -339,7 +339,10 @@ def _redacted_result_canonical(
     *,
     telemetry: OtelRedactionTelemetry,
 ) -> str | None:
+    if invocation.status is ComposerToolStatus.FAILED:
+        _validate_refusal_result(invocation)
     result = _load_canonical_mapping(invocation.result_canonical)
+    _validate_successful_result(invocation.status, result)
     if invocation.status in {ComposerToolStatus.PLUGIN_CRASH, ComposerToolStatus.CANCELLED}:
         return None
     if invocation.tool_name not in MANIFEST:
@@ -355,13 +358,21 @@ def _redacted_result_canonical(
                 result=result,
             )
         )
-    return canonical_json(
-        redact_tool_call_response(
-            invocation.tool_name,
-            result,
-            telemetry=telemetry,
-        )
-    )
+    return canonical_json(redact_tool_call_response(invocation.tool_name, result, telemetry=telemetry))
+
+
+def _validate_refusal_result(invocation: ComposerToolInvocation) -> None:
+    """Validate a completed refusal before projecting it into either audit view."""
+    if invocation.result_canonical is None or invocation.result_hash is None:
+        raise AuditIntegrityError("Completed tool refusal is missing its result binding")
+    result = _validated_canonical_mapping_pair(invocation.result_canonical, invocation.result_hash, label="completed tool refusal")
+    if result.get("success") is not False:
+        raise AuditIntegrityError("Failed tool invocation does not carry a refusal result")
+
+
+def _validate_successful_result(status: ComposerToolStatus, result: object) -> None:
+    if status is ComposerToolStatus.SUCCESS and type(result) is dict and "success" in result and result["success"] is False:
+        raise AuditIntegrityError("Successful tool invocation carries a refusal result")
 
 
 def redacted_tool_invocation_content_and_envelope(
@@ -465,10 +476,13 @@ def private_tool_invocation_draft(
     from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence
 
     _validated_invocation_arguments(invocation)
-    if invocation.result_canonical is not None:
+    if invocation.status is ComposerToolStatus.FAILED:
+        _validate_refusal_result(invocation)
+    elif invocation.result_canonical is not None:
         if invocation.result_hash is None:
             raise AuditIntegrityError("private tool evidence result has no binding")
-        _validated_canonical_mapping_pair(invocation.result_canonical, invocation.result_hash, label="private tool result")
+        result = _validated_canonical_mapping_pair(invocation.result_canonical, invocation.result_hash, label="private tool result")
+        _validate_successful_result(invocation.status, result)
     fence = session_operation_context.fence
     if fence.session_id != session_id:
         raise AuditIntegrityError("private tool evidence belongs to another session")

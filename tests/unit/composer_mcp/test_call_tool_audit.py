@@ -2,7 +2,8 @@
 
 Pins the structural guarantee that the try/finally envelope around the
 dispatch ALWAYS records before the coroutine yields, on every exit path
-(SUCCESS / ARG_ERROR / PLUGIN_CRASH). Mirrors AuditedLLMClient pattern.
+(SUCCESS / FAILED / ARG_ERROR / PLUGIN_CRASH / CANCELLED).
+Mirrors AuditedLLMClient pattern.
 
 If a future refactor replaces try/finally with try/except, these tests
 are the canary that catches the regression.
@@ -652,13 +653,13 @@ async def test_set_pipeline_output_without_options_preserves_collision_control_e
         )
 
     call_result = response.root
-    assert call_result.isError is not True
+    assert call_result.isError is True
     payload = json.loads(call_result.content[0].text)
     assert payload["success"] is False
     assert "collision_policy" in payload["error"]
     assert len(probe.invocations) == 1
     inv = probe.invocations[0]
-    assert inv.status == ComposerToolStatus.SUCCESS
+    assert inv.status == ComposerToolStatus.FAILED
     assert inv.result_canonical is not None
     recorded_payload = json.loads(inv.result_canonical)
     assert recorded_payload["success"] is False
@@ -1171,7 +1172,7 @@ async def test_set_pipeline_output_option_presence_preserves_strict_web_and_flat
     probe = _ProbeRecorder()
     server = create_server(catalog, tmp_path, recorder=probe, runtime_preflight=None, runtime_preflight_settings_hash=None)
     flat = await _call_handler(server.request_handlers, tool_name, arguments)
-    assert not flat.root.isError
+    assert flat.root.isError is True
     mcp_response = json.loads(flat.root.content[0].text)
 
     settings = composer_helpers._make_settings(
@@ -1217,7 +1218,7 @@ async def test_set_pipeline_output_option_presence_preserves_strict_web_and_flat
 
     web_invocation = next(invocation for invocation in web.tool_invocations if invocation.tool_name == tool_name)
     for invocation in (probe.invocations[0], web_invocation):
-        assert invocation.status == ComposerToolStatus.SUCCESS
+        assert invocation.status == ComposerToolStatus.FAILED
         assert invocation.arguments_canonical is not None
         saved_output = json.loads(invocation.arguments_canonical)["outputs"][0]
         assert ("options" in saved_output) is supplied

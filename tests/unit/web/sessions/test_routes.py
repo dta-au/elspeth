@@ -2490,7 +2490,11 @@ def test_canonical_pipeline_accept_terminalizes_audited_executor_failure(
     def failing_execute(*args: Any, **kwargs: Any):
         result = original_execute(*args, **kwargs)
         if failure_mode == "validation":
-            return replace(result, success=False)
+            assert result.success
+            updated_state = replace(result.updated_state, outputs=())
+            validation = updated_state.validate()
+            assert not validation.is_valid
+            return replace(result, updated_state=updated_state, validation=validation)
         return replace(
             result,
             updated_state=CompositionState(
@@ -2513,14 +2517,15 @@ def test_canonical_pipeline_accept_terminalizes_audited_executor_failure(
     assert terminal_row.row.status == "rejected"
     events = asyncio.run(service.list_proposal_events(session_id))
     assert events[-1].payload["reason_code"] == reason_code
-    assert events[-1].payload["dispatch"] is not None
     audit_messages = [message for message in asyncio.run(service.get_messages(session_id, limit=None)) if message.role == "audit"]
     assert len(audit_messages) == 2
     assert all(message.tool_calls is not None and len(message.tool_calls) == 1 for message in audit_messages)
     by_kind = {message.tool_calls[0]["_kind"]: message for message in audit_messages}
     assert set(by_kind) == {DIAGNOSTIC_EVIDENCE_KIND, "audit"}
-    invocation = by_kind["audit"].tool_calls[0]["invocation"]
+    envelope = by_kind["audit"].tool_calls[0]
+    invocation = envelope["invocation"]
     assert invocation["tool_call_id"] == f"canonical-{failure_mode}-call"
+    assert invocation["status"] == "success"
     evidence = ComposerDiagnosticEvidence.from_envelope(
         by_kind[DIAGNOSTIC_EVIDENCE_KIND].tool_calls[0],
         expected_session_id=str(session_id),
@@ -2529,8 +2534,11 @@ def test_canonical_pipeline_accept_terminalizes_audited_executor_failure(
     assert evidence.tool_name == "set_pipeline" and evidence.status == invocation["status"]
     assert invocation["result_canonical"] is not None
     result_payload = json.loads(invocation["result_canonical"])
+    assert result_payload["success"] is True
+    if failure_mode == "validation":
+        assert result_payload["validation"]["is_valid"] is False
     assert result_payload["pipeline_content_hash_schema"] == "composer.pipeline-dispatch-result.v1"
-    assert events[-1].payload["dispatch"]["result_hash"] == invocation["result_hash"]
+    assert events[-1].payload["dispatch"] == commit_module.PipelineDispatchAuditBinding.from_persisted_envelope(envelope).to_dict()
 
 
 def _capture_pipeline_cancellations(monkeypatch: pytest.MonkeyPatch) -> list[asyncio.CancelledError]:
@@ -2591,6 +2599,47 @@ async def test_canonical_pipeline_cancel_then_prepare_failure_terminalizes_befor
 
 
 @pytest.mark.asyncio
+async def test_canonical_pipeline_executor_refusal_is_persisted_without_binding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from elspeth.web.composer import pipeline_commit
+    from elspeth.web.composer.tools._common import _failure_result
+
+    app, service, _, session_id, row, endpoint = await _create_canonical_pipeline_route_proposal(
+        tmp_path, monkeypatch, tool_call_id="canonical-executor-refusal"
+    )
+
+    def refuse(_tool_name, _arguments, state, _catalog, **_kwargs):
+        return _failure_result(state, "Executor rejected the source.", error_code="source_path_policy_invalid")
+
+    # Keep candidate construction, audited dispatch, and route settlement real.
+    monkeypatch.setattr(pipeline_commit, "execute_tool", refuse)
+    async with AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test") as client:
+        response = await client.post(endpoint, json={"draft_hash": row.pipeline_metadata.draft_hash})
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"] == "pipeline proposal failed current executor validation"
+    assert (await service.list_composition_proposals(session_id))[0].status == "rejected"
+    terminal = (await service.list_proposal_events(session_id))[-1].payload
+    assert terminal["reason_code"] == "validation_failed"
+    assert terminal["dispatch"] is None
+    messages = await service.get_messages(session_id, limit=None)
+    stored = _single_tool_audit_cohort(messages, session_id, row.tool_call_id)
+    assert stored.tool_calls[0]["invocation"]["status"] == "failed"
+    assert "pipeline_content_hash" not in json.loads(stored.content)
+    (private_envelope,) = [
+        envelope for message in messages for envelope in message.tool_calls or () if envelope["_kind"] == DIAGNOSTIC_EVIDENCE_KIND
+    ]
+    private = ComposerDiagnosticEvidence.from_envelope(
+        private_envelope, expected_session_id=str(session_id), expected_tool_call_id=row.tool_call_id
+    )
+    assert private.result.content is not None
+    assert json.loads(private.result.content)["success"] is False
+    assert "pipeline_content_hash" not in json.loads(private.result.content)
+
+
+@pytest.mark.asyncio
 async def test_canonical_pipeline_cancel_then_prepare_failure_preserves_binding_cleanup_failure_as_cause(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2617,7 +2666,8 @@ async def test_canonical_pipeline_cancel_then_prepare_failure_preserves_binding_
     invocation = finish_success(
         audit,
         result_payload={
-            "success": False,
+            "success": True,
+            "validation": {"is_valid": False},
             "pipeline_content_hash_schema": "composer.pipeline-dispatch-result.v1",
             "pipeline_content_hash": stable_hash({"executor": "validation-failed"}),
         },
@@ -2719,12 +2769,8 @@ async def test_canonical_pipeline_cancel_during_failed_dispatch_audit_persist_te
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from elspeth.core.canonical import stable_hash as canonical_stable_hash
     from elspeth.web.composer.audit import begin_dispatch, finish_success
-    from elspeth.web.composer.pipeline_commit import (
-        PipelineCommitError,
-        PipelineDispatchAuditBinding,
-    )
+    from elspeth.web.composer.pipeline_commit import PipelineCommitError
     from elspeth.web.sessions.routes.composer import pipeline_settlement as proposal_routes
 
     app, service, pipeline, session_id, row, endpoint = await _create_canonical_pipeline_route_proposal(
@@ -2757,22 +2803,8 @@ async def test_canonical_pipeline_cancel_during_failed_dispatch_audit_persist_te
         result_payload=failed_result,
         version_after=0,
     )
-    executor_hash = canonical_stable_hash({"executor": "validation-failed"})
-    rebound_invocation = finish_success(
-        audit,
-        result_payload={
-            **failed_result,
-            "pipeline_content_hash_schema": "composer.pipeline-dispatch-result.v1",
-            "pipeline_content_hash": executor_hash,
-        },
-        version_after=0,
-    )
-    dispatch = PipelineDispatchAuditBinding.from_invocation(rebound_invocation)
-
     delivered = _capture_pipeline_cancellations(monkeypatch)
-    original_failure = PipelineCommitError(
-        "executor validation failed", code="VALIDATION_FAILED", invocation=rebound_invocation, dispatch=dispatch
-    )
+    original_failure = PipelineCommitError("executor validation failed", code="VALIDATION_FAILED", invocation=recorder_invocation)
 
     async def fail_after_dispatch(*, recorder, **_kwargs: Any):
         recorder.record(recorder_invocation)
@@ -2811,14 +2843,9 @@ async def test_canonical_pipeline_cancel_during_failed_dispatch_audit_persist_te
     assert audit_messages[0].tool_calls is not None
     persisted_envelope = audit_messages[0].tool_calls[0]
     persisted_invocation = persisted_envelope["invocation"]
-    assert terminal["dispatch"] == {
-        "tool_call_id": persisted_invocation["tool_call_id"],
-        "tool_name": persisted_invocation["tool_name"],
-        "status": persisted_invocation["status"],
-        "arguments_hash": persisted_invocation["arguments_hash"],
-        "result_hash": persisted_invocation["result_hash"],
-    }
-    assert persisted_invocation["result_hash"] == dispatch.result_hash
+    assert terminal["dispatch"] is None
+    assert persisted_invocation["status"] == "failed"
+    assert "pipeline_content_hash" not in json.loads(persisted_invocation["result_canonical"])
 
 
 @pytest.mark.asyncio
@@ -5833,6 +5860,49 @@ class TestMessageRoutes:
                 },
             }
         ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("historical_envelope", [True, False], ids=["historical", "current-primary"])
+    async def test_get_messages_refuses_pre_0821_refusal_envelope(self, tmp_path, historical_envelope: bool) -> None:
+        app, service = _make_app(tmp_path)
+        session = await service.create_session("alice", "Refused tool", "local")
+        call_id = "call-refused"
+        content = '{"success":false}'
+        assistant = await service.add_message(
+            session.id,
+            "assistant",
+            "Checking a node.",
+            tool_calls=[{"id": call_id, "type": "function", "function": {"name": "preview_pipeline", "arguments": "{}"}}],
+            writer_principal="compose_loop",
+        )
+        envelopes = _audit_tool_calls(call_id) if historical_envelope else None
+        if envelopes is not None:
+            invocation = envelopes[0]["invocation"]
+            invocation["result_canonical"] = content
+            invocation["result_hash"] = hashlib.sha256(content.encode()).hexdigest()
+            invocation["version_before"] = invocation["version_after"] = 0
+        await service.add_message(
+            session.id,
+            "tool",
+            content,
+            tool_calls=envelopes,
+            tool_call_id=call_id,
+            parent_assistant_id=assistant.id,
+            writer_principal="compose_loop",
+        )
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.get(f"/api/sessions/{session.id}/messages")
+        if historical_envelope:
+            assert response.status_code == 409, response.text
+            assert response.json() == {
+                "detail": {
+                    "code": "session_conversation_earlier_release",
+                    "message": "This session was recorded by an earlier release. Start a new session to continue in this release.",
+                }
+            }
+        else:
+            assert response.status_code == 200, response.text
+            assert response.json()[0]["tool_calls"][0]["outcome"] == "rejected"
 
     def test_get_messages_hides_audit_tool_rows_from_chat_response(self, tmp_path) -> None:
         app, service = _make_app(tmp_path)

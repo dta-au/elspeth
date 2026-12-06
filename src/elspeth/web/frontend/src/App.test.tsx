@@ -366,6 +366,37 @@ describe("App banner roles", () => {
     artifactWorkspacePropsSpy.mockClear();
   });
 
+  it.each([
+    { name: "earlier-release refusal", code: "session_conversation_earlier_release", blocked: true },
+    { name: "another conflict with identical prose", code: "other_conflict", blocked: false },
+  ])("shows the right session load notice for $name", async ({ code, blocked }) => {
+    const sessionId = "20000000-0000-4000-8000-000000000001";
+    const message = "This session was recorded by an earlier release. Start a new session to continue in this release.";
+    vi.mocked(api.fetchMessages).mockImplementationOnce(() => api.parseResponse(new Response(
+      JSON.stringify({ detail: { code, message } }),
+      { status: 409 },
+    )));
+    vi.spyOn(api, "fetchCompositionState").mockResolvedValueOnce(null);
+    vi.spyOn(api, "fetchCompositionProposals").mockResolvedValueOnce([]);
+    vi.spyOn(api, "fetchComposerPreferences").mockResolvedValueOnce(null);
+    const createSession = vi.fn();
+    useSessionStore.setState({ createSession });
+    render(<App />);
+
+    await act(() => useSessionStore.getState().selectSession(sessionId));
+
+    if (blocked) {
+      expect(screen.queryByText(message)?.closest('[role="alert"]')).toBeTruthy();
+      expect(screen.queryByText(/please refresh the page/i)).not.toBeInTheDocument();
+      await userEvent.click(screen.getByRole("button", { name: "Start a new session" }));
+      expect(createSession).toHaveBeenCalledOnce();
+    } else {
+      expect(screen.getByText("Failed to load session. Please refresh the page.")).toBeInTheDocument();
+      expect(screen.queryByText(message)).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Start a new session" })).not.toBeInTheDocument();
+    }
+  });
+
   it("mounts mailbox, library and People & access from the account menu", async () => {
     // The mailbox reports NO admin role: the entry comes from the server's
     // capability projection, not from whatever the mailbox happened to load.

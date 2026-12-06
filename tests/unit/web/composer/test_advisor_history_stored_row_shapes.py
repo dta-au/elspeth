@@ -43,7 +43,7 @@ from tests.unit.web.composer._helpers import (
     _make_settings,
     _mock_catalog,
 )
-from tests.unit.web.composer.test_tools import _stage1_valid_preview_state
+from tests.unit.web.composer.test_tools import _stage1_valid_preview_state, execute_tool
 
 visible_writer = visible_persistence.visible_writer
 
@@ -76,6 +76,12 @@ def _stored_row(session_id: UUID, role: str, content: str, *, sequence_no: int, 
 
 def _invocation(status: str) -> ComposerToolInvocation:
     """One tool invocation as the dispatch audit helpers build it for ``status``."""
+    if status == "failed":
+        state = _stage1_valid_preview_state()
+        arguments = {"id": "missing"}
+        audit = begin_dispatch("call-1", "remove_node", arguments, version_before=state.version, actor="composer")
+        result = execute_tool("remove_node", arguments, state, _mock_catalog())
+        return finish_success(audit, result_payload=result.to_dict(), version_after=result.updated_state.version)
     audit = begin_dispatch("call-1", "set_metadata", {"patch": {"name": "Renamed"}}, version_before=3, actor="composer")
     if status == "success":
         return finish_success(audit, result_payload={"success": True, "data": {"name": "Renamed"}}, version_after=4)
@@ -94,7 +100,7 @@ def _invocation(status: str) -> ComposerToolInvocation:
 
 
 @pytest.mark.parametrize("stored_role", ["tool", "audit"])
-@pytest.mark.parametrize("status", ["success", "arg_error", "plugin_crash", "cancelled"])
+@pytest.mark.parametrize("status", ["success", "failed", "arg_error", "plugin_crash", "cancelled"])
 def test_tool_row_as_chat_storage_projects_it_reads_for_every_dispatch_status(status: str, stored_role: str) -> None:
     """Every status a dispatch can end with is stored by one projection; each of them must read.
 
@@ -114,7 +120,7 @@ def test_tool_row_as_chat_storage_projects_it_reads_for_every_dispatch_status(st
     assert tool_event["tool_call_id"] == "call-1"
     [stored] = tool_event["legacy_invocations"]
     assert stored["status"] == status
-    assert stored["tool_name"] == "set_metadata"
+    assert stored["tool_name"] == invocation.tool_name
     has_result = invocation.result_canonical is not None
     assert (stored["result_canonical"] is not None) is has_result
     assert (stored["result_hash"] is not None) is has_result

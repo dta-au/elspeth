@@ -609,10 +609,10 @@ def test_dispatch_envelopes_carry_the_same_canonical_text_and_hashes_as_before()
     assert exc is not None
     assert failed.arguments_hash == hashlib.sha256(failed.arguments_canonical.encode("utf-8")).hexdigest()
 
-    success = finish_success(audit, result_payload={"ok": True, "n": [1, 2]}, version_after=2)
+    success = finish_success(audit, result_payload={"success": True, "n": [1, 2]}, version_after=2)
     assert (success.result_canonical, success.result_hash) == (
-        canonical_json({"ok": True, "n": [1, 2]}),
-        stable_hash({"ok": True, "n": [1, 2]}),
+        canonical_json({"success": True, "n": [1, 2]}),
+        stable_hash({"success": True, "n": [1, 2]}),
     )
     category = next(iter(ToolArgumentErrorCategory))
     with_payload = finish_arg_error(audit, error_class="E", error_category=category, error_message="m", error_payload={"e": 1})

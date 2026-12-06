@@ -8,6 +8,15 @@ import sys
 from pathlib import Path
 
 
+def _probe_result(result):
+    if __package__:
+        from tests.helpers.composer_stdio_probe import _probe_result as decode
+    else:
+        from composer_stdio_probe import _probe_result as decode
+
+    return decode(result)
+
+
 async def embedded_calls(directory: Path, coordinator):
     from mcp.types import CallToolRequest, CallToolRequestParams
 
@@ -23,7 +32,7 @@ async def embedded_calls(directory: Path, coordinator):
             CallToolRequest(method="tools/call", params=CallToolRequestParams(name=name, arguments=arguments))
         )
         result = response.root
-        return {"transport_error": result.content[0].text} if result.isError else json.loads(result.content[0].text)
+        return _probe_result(result)
 
     source = await call(
         "set_source",

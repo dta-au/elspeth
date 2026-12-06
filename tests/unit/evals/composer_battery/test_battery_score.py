@@ -670,6 +670,7 @@ def test_ambiguous_mutation_correlation_cannot_prove_application(corruption: str
         "unknown_status",
         "missing_status",
         "rejected_content",
+        "completed_refusal",
     ],
 )
 def test_conflicting_capture_evidence_never_certifies_clean_application(corruption: str) -> None:
@@ -691,8 +692,10 @@ def test_conflicting_capture_evidence_never_certifies_clean_application(corrupti
             invocation["status"] = "banana"
         elif corruption == "missing_status":
             invocation.pop("status")
-        elif corruption == "rejected_content":
+        elif corruption in {"rejected_content", "completed_refusal"}:
             row["content"] = json.dumps({"success": False})
+            if corruption == "completed_refusal":
+                invocation.update(status="failed", version_after=1)
         elif corruption == "negative_delta":
             invocation.update(version_before=-2, version_after=-1)
         row["tool_calls"] = [{"_kind": "unrelated" if corruption == "wrong_kind" else "audit", "invocation": invocation}]
@@ -704,7 +707,7 @@ def test_conflicting_capture_evidence_never_certifies_clean_application(corrupti
     assert not score.clean and not score.optimal
     if corruption == "pending_state":
         assert path.approval_pending_calls == 1 and path.approval_unknown_calls == 0
-    elif corruption in {"failed_delta", "rejected_content"}:
+    elif corruption in {"failed_delta", "completed_refusal"}:
         assert "abandoned_mutation" in _classes(score)
     else:
         assert path.approval_unknown_calls == 1 and not score.green
