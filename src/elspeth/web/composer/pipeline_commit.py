@@ -47,6 +47,7 @@ from elspeth.web.composer.pipeline_proposal import (
 )
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.redaction import semantic_redacted_pipeline_arguments_hash
+from elspeth.web.composer.required_controls import wire_required_controls_state
 from elspeth.web.composer.reviewed_source_authority import (
     resolve_owned_composition_source_authority,
 )
@@ -555,6 +556,18 @@ async def prepare_pipeline_proposal_commit(
         assert recovery_executor_content_hash is not None
         if candidate_hash != recovery_executor_content_hash:
             raise PipelineCommitMismatchError(None, recovery_dispatch)
+
+    # What the user accepts is what commits. If the controls this deployment
+    # requires, or their availability to this user, changed after the proposal
+    # was made, wiring them now would change the graph the proposal showed;
+    # refuse it whole rather than commit an uncovered graph or add steps.
+    wired_state = await bounded(wire_required_controls_state, candidate.result.updated_state, plugin_snapshot, policy_catalog)
+    if wired_state is not candidate.result.updated_state:
+        raise PipelineCommitError(
+            "pipeline proposal does not show the controls the deployment now requires",
+            code="REQUIRED_CONTROLS_CHANGED",
+            dispatch=recovery_dispatch,
+        )
 
     if candidate_hash == composition_content_hash(current_state):
         raise PipelineCommitError("pipeline proposal does not change the current composition", code="NO_CHANGE", dispatch=recovery_dispatch)

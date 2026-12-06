@@ -28,6 +28,7 @@ The full history is in the repository's releases and commit history.
 - Replay may refuse an older run whose stored validation diagnostic contains a raw NUL character.
 - A CSV source whose header cannot be encoded as UTF-8 is refused when the source starts, before any row is read. JSON and JSONL rows with such a key are quarantined individually.
 - Source schemas quarantine an otherwise valid row that contains text that is not valid UTF-8.
+- Accepting a Composer proposal, whether a single change or a whole pipeline, returns HTTP 422 (`proposal_required_controls_changed`) when the safety checks the deployment requires, or their availability, changed after the proposal was made, so that accepting it would commit required control steps the proposal did not show or a pipeline without the controls now required. Nothing is applied and the proposal is rejected; ask the Composer to propose the change again. Earlier releases committed the added steps for a single change and the uncovered pipeline for a whole-pipeline proposal. A single change staged before the session had a saved state is now refused as stale (HTTP 409 `proposal_base_state_changed`, the proposal stays pending) once a state exists, before it runs, instead of failing later at commit.
 
 ### Fixed
 

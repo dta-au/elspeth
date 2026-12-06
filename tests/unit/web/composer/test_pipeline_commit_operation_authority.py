@@ -282,6 +282,44 @@ async def test_equal_candidate_only_rejects_after_recovery_integrity(proposal: _
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("candidate", ["equal-to-current", "changes-current"])
+async def test_required_controls_change_is_refused_before_the_no_change_check_and_dispatch(
+    proposal: _Proposal, monkeypatch: pytest.MonkeyPatch, candidate: str
+) -> None:
+    # Wiring now would add steps the proposal never showed, so that refusal is
+    # decided before any dispatch. When the candidate equals the current
+    # composition it is also decided before the no-change check, which would
+    # otherwise end the preparation as NO_CHANGE. The wiring is replaced only to say
+    # "the controls changed"; the whole-graph accept test drives the same arm with a
+    # real required-control policy.
+    operations = proposal.service.session_operation_authority
+    context = operations.acquire(
+        session_id=proposal.authority.row.session_id,
+        operation_kind=SessionOperationKind.PROPOSAL,
+        owner_instance_id=proposal.service.session_operation_owner_instance_id,
+        lease_seconds=300,
+    )
+    try:
+        current = (await _prepare(proposal, context)).result.updated_state if candidate == "equal-to-current" else None
+        wired: list[CompositionState] = []
+
+        def wiring_adds_controls(state: CompositionState, snapshot: Any, catalog: Any) -> CompositionState:
+            wired.append(state)
+            return replace(state, version=state.version + 1)
+
+        monkeypatch.setattr(pipeline_commit, "wire_required_controls_state", wiring_adds_controls)
+        recorder = BufferingRecorder()
+        with pytest.raises(PipelineCommitError) as caught:
+            await _prepare(proposal, context, current_state=current, recorder=recorder)
+        assert caught.value.code == "REQUIRED_CONTROLS_CHANGED"
+        assert caught.value.invocation is None
+        assert len(wired) == 1
+        assert recorder.invocations == ()
+    finally:
+        operations.release(context)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("operation_kind", [SessionOperationKind.PROPOSAL, SessionOperationKind.COMPOSE])
 async def test_candidate_and_executor_keep_the_exact_live_operation(
     proposal: _Proposal,

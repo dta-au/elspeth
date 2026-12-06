@@ -87,6 +87,11 @@ class StaticPluginSnapshotFactory:
             usable_profile_aliases=self.snapshot.usable_profile_aliases,
             selected_profile_aliases=self.snapshot.selected_profile_aliases,
             binding_generation_fingerprint=self.snapshot.binding_generation_fingerprint,
+            control_modes=self.snapshot.control_modes,
+            power_automate_allowed_origins=self.snapshot.power_automate_allowed_origins,
+            # ``authority`` stays RESTRICTED (the create() default) on purpose:
+            # a web request never carries trained-operator authority, even
+            # when a test seeds the policy from for_trained_operator().
         )
 
 

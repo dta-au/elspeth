@@ -378,8 +378,14 @@ def test_accept_blob_proposal_remains_blocked_by_second_pending_reference(tmp_pa
     }
 
 
+@pytest.mark.parametrize("staged_before_any_state", [False, True], ids=["staged-on-state", "staged-before-any-state"])
 @pytest.mark.parametrize("spelling", UUID_SPELLINGS)
-def test_accept_delete_blob_proposal_commits_without_composition_state_delta(tmp_path: Path, spelling: str) -> None:
+def test_accept_delete_blob_proposal_commits_without_composition_state_delta(
+    tmp_path: Path, spelling: str, staged_before_any_state: bool
+) -> None:
+    # Blob-store-only tools never change the graph, so a blob proposal staged
+    # before the session had any state is not refused as stale by the base
+    # guard; it commits exactly like one staged on the current state.
     app, service = _make_app(tmp_path)
     blob_service = BlobServiceImpl(
         service._engine,
@@ -418,7 +424,7 @@ def test_accept_delete_blob_proposal_commits_without_composition_state_delta(tmp
             affects=("blob",),
             arguments_json=arguments,
             arguments_redacted_json=arguments,
-            base_state_id=state_record.id,
+            base_state_id=None if staged_before_any_state else state_record.id,
             actor="composer-web:user:alice",
             tool_arguments_hash=stable_hash(arguments),
             user_message_id=None,
