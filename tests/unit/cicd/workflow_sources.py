@@ -14,7 +14,6 @@ WORKFLOW_NAMES = frozenset(
         "codeql.yaml",
         "composer-redaction-gate.yml",
         "enforce-allowlist-judge-gates.yaml",
-        "enforce-telemetry-backfill-trailer.yaml",
         "mutation-testing.yaml",
         "pages.yaml",
         "state-engine-live-provider.yml",

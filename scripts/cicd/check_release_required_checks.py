@@ -42,7 +42,6 @@ DEFAULT_CONTEXT_ALIASES: Mapping[str, tuple[str, ...]] = MappingProxyType(
 )
 PR_ONLY_WORKFLOWS: Mapping[str, str] = MappingProxyType(
     {
-        "Check cohort-attribution trailers on PR commits": ".github/workflows/enforce-telemetry-backfill-trailer.yaml",
         "redaction-gate": ".github/workflows/composer-redaction-gate.yml",
     }
 )

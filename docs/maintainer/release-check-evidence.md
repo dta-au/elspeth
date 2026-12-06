@@ -18,7 +18,7 @@ Direct success remains sufficient for a version-tag or manual publication.
 Direct failure, pending, cancellation or skip remains a refusal. CI, CodeQL and
 unknown future required contexts must have successful exact-image evidence.
 
-Only missing cohort-attribution and redaction contexts may use source evidence:
+Only a missing PR-only context (the redaction gate) may use source evidence:
 
 1. GitHub must identify exactly one closed, merged PR producing this exact
    image commit on the configured target branch, with base and source in this
