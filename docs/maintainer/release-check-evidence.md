@@ -15,10 +15,12 @@ checks and successful main CI.
 
 The verifier first evaluates checks and statuses on the immutable image SHA.
 Direct success remains sufficient for a version-tag or manual publication.
-Direct failure, pending, cancellation or skip remains a refusal. CI, CodeQL and
-unknown future required contexts must have successful exact-image evidence.
+Direct failure, pending, cancellation or skip remains a refusal. Every required
+context, known or future, must have successful exact-image evidence, except as
+below. Which contexts are required is read from the live ruleset.
 
-Only a missing PR-only context (the redaction gate) may use source evidence:
+Only a missing context from a known pull-request-only workflow (the redaction
+gate, when the ruleset requires it) may use source evidence:
 
 1. GitHub must identify exactly one closed, merged PR producing this exact
    image commit on the configured target branch, with base and source in this
