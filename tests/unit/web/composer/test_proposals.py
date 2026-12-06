@@ -14,6 +14,7 @@ from elspeth.web.composer.redaction import SetPipelineArgumentsModel
 from elspeth.web.composer.tools import get_tool_definitions, is_mutation_tool
 from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS, ASYNC_TOOL_EFFECTS, resolve_tool_effects
 from elspeth.web.composer.tools.declarations import EffectDomain, ToolDeclaration, ToolKind
+from elspeth.web.composer.tools.discovery import is_proposal_eligible_tool
 from elspeth.web.composer.tools.sessions import _SESSION_AWARE_TOOL_HANDLERS
 from tests.unit.web.composer.test_tools import _empty_state, _mock_catalog, execute_tool
 
@@ -34,6 +35,24 @@ def test_is_mutation_tool_uses_closed_registries() -> None:
     assert is_mutation_tool("set_source_from_blob") is True
     assert is_mutation_tool("get_pipeline_state") is False
     assert is_mutation_tool("preview_pipeline") is False
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "eligible"),
+    [
+        ("set_pipeline", True),
+        ("upsert_node", True),
+        ("update_blob", True),
+        ("delete_blob", True),
+        ("create_blob", False),
+        ("report_composer_bug", False),
+        ("list_sources", False),
+        ("request_interpretation_review", False),
+        ("request_advisor_hint", False),
+    ],
+)
+def test_proposal_eligibility_tracks_tool_kind_and_blob_approval(tool_name: str, eligible: bool) -> None:
+    assert is_proposal_eligible_tool(tool_name) is eligible
 
 
 def test_set_pipeline_summary_is_plain_language() -> None:

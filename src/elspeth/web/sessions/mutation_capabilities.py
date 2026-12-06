@@ -46,7 +46,9 @@ from elspeth.web.sessions.protocol import (
     AuthoritativePipelineProposal,
     CompositionProposalRecord,
     CompositionStateData,
+    ProposalAcceptanceRefusal,
     StaleComposeStateError,
+    ordinary_proposal_rejected_payload,
 )
 
 if TYPE_CHECKING:
@@ -348,6 +350,7 @@ class _SessionComposerMutations:
         proposal_id: str,
         event_id: str,
         actor: str,
+        refusal: ProposalAcceptanceRefusal | None = None,
     ) -> None:
         """Append and bind one terminal rejection under exact PROPOSAL authority."""
         _service, connection, session_id, now = self.__state._require_exact()
@@ -368,7 +371,7 @@ class _SessionComposerMutations:
                 proposal_id=proposal_id,
                 event_type="proposal.rejected",
                 actor=actor,
-                payload={"status": "rejected"},
+                payload=ordinary_proposal_rejected_payload(refusal),
                 created_at=now,
             )
         )

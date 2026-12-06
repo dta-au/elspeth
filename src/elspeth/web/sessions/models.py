@@ -947,6 +947,17 @@ session_operation_receipt_events_table = Table(
 #   Canonical pipeline rows use schema="pipeline_proposal_rejected.v1" with a
 #   closed reason_code and an optional durable dispatch binding; free-form
 #   request/provider/exception text is never persisted in the terminal event.
+#   Generic tool proposals use exactly one of two closed shapes, both written
+#   by ``protocol.ordinary_proposal_rejected_payload``:
+#   - {status="rejected"}: an ordinary rejection (user or system). This
+#     default shape carries no schema tag; it is read by exact equality only.
+#   - {schema="tool_proposal_rejected.v1", status="rejected",
+#     operation_status="failed", error_code="proposal_tool_not_eligible"}:
+#     the accept itself failed and no tool ran, because the stored tool cannot
+#     be accepted from a proposal. operation_status vocabulary: 'failed';
+#     error_code vocabulary: 'proposal_tool_not_eligible' (a registered
+#     composer error code). Readers dispatch on the tag; an untagged payload
+#     carrying these fields is refused, never inferred.
 proposal_events_table = Table(
     "proposal_events",
     metadata,

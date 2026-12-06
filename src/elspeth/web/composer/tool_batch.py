@@ -166,7 +166,6 @@ from elspeth.web.composer.tools import (
     build_set_pipeline_candidate,
     execute_tool,
     finalize_tool_result,
-    is_approval_required_blob_store_only_mutation_tool,
     is_blob_store_only_mutation_tool,
     is_cacheable_discovery_tool,
     is_discovery_tool,
@@ -178,6 +177,7 @@ from elspeth.web.composer.tools._common import _candidate_rejection_result, _sav
 from elspeth.web.composer.tools._registry import resolve_tool_effects, response_contract_for
 from elspeth.web.composer.tools.blobs import admit_blob_mutation
 from elspeth.web.composer.tools.declarations import EffectDomain
+from elspeth.web.composer.tools.discovery import is_proposal_eligible_tool
 from elspeth.web.composer.tools.generation import MalformedSourceProofClaim, _admit_source_proof_claims
 from elspeth.web.composer.tools.sessions import ADVISOR_TRIGGER_CANNOT_COMPLETE, RequestAdvisorHintArgumentsModel
 from elspeth.web.composer.tools.wire_projection import _WIRE_TOOL_DEFS, decode_wire_arguments, encode_semantic_arguments
@@ -1872,13 +1872,7 @@ async def run_tool_batch(
             and turn_session_uuid is not None
             and turn_preferences is not None
             and turn_preferences.trust_mode == "explicit_approve"
-            and is_mutation_tool(tool_name)
-            # Additive blob creates (create_blob, report_composer_bug) stay
-            # immediate: create_blob allocates the blob id a later composition
-            # proposal may reference, and neither overwrites nor removes
-            # anything. Destructive blob-only writes such as
-            # update_blob/delete_blob still require approval.
-            and (not is_blob_store_only_mutation_tool(tool_name) or is_approval_required_blob_store_only_mutation_tool(tool_name))
+            and is_proposal_eligible_tool(tool_name)
         )
 
         # The freeform compose loop is a second authoring surface beside the
