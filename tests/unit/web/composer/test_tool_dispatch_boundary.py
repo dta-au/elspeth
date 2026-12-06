@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, create_autospec
 
 import pytest
 
@@ -82,7 +82,7 @@ def test_execute_tool_rejects_extra_top_level_arguments_before_handler() -> None
 def test_execute_tool_rejects_extra_arguments_without_audit_hash_before_handler(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    admission = MagicMock(side_effect=AssertionError("schema-invalid arguments reached binding admission"))
+    admission = create_autospec(ToolArgumentBinding.admit, side_effect=AssertionError("schema-invalid arguments reached binding admission"))
     monkeypatch.setattr(ToolArgumentBinding, "admit", admission)
 
     result = execute_tool(
@@ -132,7 +132,9 @@ def test_execute_tool_rejects_invalid_set_pipeline_source_selection_before_handl
     monkeypatch: pytest.MonkeyPatch,
     source_selection: dict[str, Any],
 ) -> None:
-    admission = MagicMock(side_effect=AssertionError("schema-invalid source selection reached binding admission"))
+    admission = create_autospec(
+        ToolArgumentBinding.admit, side_effect=AssertionError("schema-invalid source selection reached binding admission")
+    )
     monkeypatch.setattr(ToolArgumentBinding, "admit", admission)
     arguments = {
         **source_selection,
@@ -240,7 +242,7 @@ def test_source_path_arguments_require_data_dir_without_audit_hash() -> None:
 
 
 def test_secret_tool_missing_context_fails_before_handler(monkeypatch: pytest.MonkeyPatch) -> None:
-    admission = MagicMock(side_effect=AssertionError("binding admission ran without secret context"))
+    admission = create_autospec(ToolArgumentBinding.admit, side_effect=AssertionError("binding admission ran without secret context"))
     monkeypatch.setattr(ToolArgumentBinding, "admit", admission)
 
     result = execute_tool("list_secret_refs", {}, _empty_state(), _catalog())
