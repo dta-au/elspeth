@@ -628,3 +628,54 @@ async def test_stale_pending_proposal_is_named_as_reject_only(tmp_path: Path) ->
     assert "can no longer be accepted" in message
     assert "must reject it" in message
     assert "accept or reject" not in message
+
+
+@pytest.mark.asyncio
+async def test_baseless_pending_proposal_is_reject_only_once_a_state_exists(tmp_path: Path) -> None:
+    """A graph proposal staged before the session had a state cannot be accepted once one exists.
+
+    The accept route refuses it (the stored call never saw the state that now
+    exists), so the refusal must not offer accepting it.
+    """
+    harness = _harness(tmp_path)
+    state = _incremental_base_state(tmp_path)
+    baseless = await harness.sessions.create_composition_proposal(
+        session_id=UUID(harness.session_id),
+        tool_call_id="call_baseless_leftover",
+        tool_name="set_metadata",
+        summary="Proposal staged before any saved state.",
+        rationale="Its base is no state at all.",
+        affects=("metadata",),
+        arguments_json={"patch": {"name": "baseless"}},
+        arguments_redacted_json={"patch": {"name": "baseless"}},
+        base_state_id=None,
+        actor="test",
+    )
+    seed = CompositionStateData(
+        sources={},
+        nodes=[],
+        edges=[],
+        outputs=[],
+        metadata_={"name": "Untitled Pipeline", "description": ""},
+        is_valid=False,
+    )
+    current = await harness.sessions.save_composition_state(UUID(harness.session_id), seed, provenance="session_seed")
+    llm = _ScriptedLLM(
+        _tool_turn("call_blocked", "set_metadata", {"patch": {"name": "blocked"}}),
+        _fake_llm_response(content="An old proposal is in the way."),
+    )
+    with patch.object(harness.service._provider_gateway, "_call_llm", new=llm):
+        await harness.service.compose(
+            "Rename it.",
+            [],
+            state,
+            session_id=harness.session_id,
+            current_state_id=str(current.id),
+            user_id=_USER,
+            user_message_id=harness.user_message_id,
+        )
+    message = _assert_refused(_tool_feedback(llm, 1, "call_blocked"), error_code="approval_proposal_pending", version=state.version)
+    assert str(baseless.id) in message
+    assert "can no longer be accepted" in message
+    assert "must reject it" in message
+    assert "accept or reject" not in message

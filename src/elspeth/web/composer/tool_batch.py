@@ -479,12 +479,15 @@ async def _approval_containment_refusal(
         if pending:
             others = f" ({len(pending) - 1} more are also pending)" if len(pending) > 1 else ""
             # Accept refuses a proposal whose recorded base is no longer the
-            # current state, so offering "accept" for one would be false.
+            # current state, including one staged before the session had any
+            # state once a state exists (blob-store-only proposals are already
+            # excluded above), so offering "accept" for one would be false.
             base = pending[0].base_state_id
+            base_moved = (base is None and current_state_id is not None) or (base is not None and str(base) != current_state_id)
             decision = (
                 "It can no longer be accepted because the saved pipeline changed after it was created: tell the user they "
                 "must reject it first, then ask again."
-                if base is not None and str(base) != current_state_id
+                if base_moved
                 else "Tell the user they must accept or reject the pending proposal first, then ask again."
             )
             return (
