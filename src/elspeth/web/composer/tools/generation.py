@@ -43,6 +43,7 @@ from elspeth.web.blobs.protocol import BlobIntegrityError
 from elspeth.web.catalog.protocol import PluginKind
 from elspeth.web.composer._producer_resolver import ProducerEntry, ProducerResolver, is_source_producer_id, source_producer_id
 from elspeth.web.composer._validation_probe import prepare_validation_probe_options
+from elspeth.web.composer.error_codes import EXACT_VALIDATION_EXPLANATION_FACTS
 from elspeth.web.composer.redaction import _JsonInteger, _OmittableString
 from elspeth.web.composer.response_contracts import SelectedResponseContract
 from elspeth.web.composer.source_inspection import (
@@ -2105,6 +2106,17 @@ def explain_validation_code(code: str) -> tuple[str, str] | None:
     return record[1], record[2]
 
 
+def _exact_validation_explanation(code: str) -> tuple[str, str] | None:
+    """Resolve exact closed codes, including facts only supplied on request."""
+    inline = explain_validation_code(code)
+    if inline is not None:
+        return inline
+    fact = EXACT_VALIDATION_EXPLANATION_FACTS.get(code)
+    if fact is None:
+        return None
+    return fact, "Use the original diagnostic for details specific to this occurrence."
+
+
 # Static usage line, never per-request data. Live planners called
 # explain_validation_error with junk ({"error_text": "ValidationError"})
 # because nothing said the exact code string is the lookup key. Kept
@@ -2119,12 +2131,9 @@ EXPLAIN_VALIDATION_ERROR_GUIDANCE: Final[str] = "To expand any code, call explai
 """Planner-surface pointer: there the catalogue text rides inline on each entry, so no container is named."""
 
 EXPLAIN_TOOL_GUIDANCE: Final[str] = (
-    "An entry whose error_code has no entry under 'validation_guidance.codes' — or that has no error_code "
-    "at all — can be expanded by calling explain_validation_error with the entry's error_code, or with its "
-    "full message when it has none."
+    "To expand an entry not listed under 'validation_guidance.codes', pass its exact error_code as error_text to explain_validation_error."
 )
-"""Freeform-envelope pointer (``validation_guidance.explain_tool``): names the container the codes live in,
-so the model knows which codes the call can still add something for (elspeth-e405ad7cd2)."""
+"""Freeform-envelope pointer for entries with facts supplied only on request."""
 
 
 def build_validation_guidance(codes: Iterable[str | None]) -> ValidationGuidance | None:
@@ -2151,34 +2160,34 @@ def build_validation_guidance(codes: Iterable[str | None]) -> ValidationGuidance
     collapses ``validation.errors[].message``. The provider sees the full
     text; persistence sees a placeholder.
 
-    ``explain_tool`` is advertised only while some code arrived WITHOUT inline
-    guidance, which is exactly when the call can still add something: for an
-    already-enriched code the tool returns byte-equivalent text and the turn
-    is wasted (elspeth-41b406c9fc). An unresolved code is still worth the
-    call on this surface — the tool also matches on the full validator
-    message, which this envelope carries and the code lookup cannot use.
+    Advertise ``explain_tool`` if and only if at least one entry has a code
+    resolvable only on request and no entry has a code that resolves neither
+    inline nor on request. Codeless entries neither add nor suppress the pointer.
 
     Returns ``None`` for an envelope with no error entries at all, so a
     success carries no key.
     """
     resolved: dict[str, ValidationCodeGuidance] = {}
     saw_entry = False
-    any_unresolved = False
+    any_on_request = False
+    any_unresolved_code = False
     for code in codes:
         saw_entry = True
         if code is None:
-            any_unresolved = True
             continue
         guidance = explain_validation_code(code)
         if guidance is None:
-            any_unresolved = True
+            if _exact_validation_explanation(code) is None:
+                any_unresolved_code = True
+            else:
+                any_on_request = True
             continue
         explanation, suggested_fix = guidance
         resolved[code] = ValidationCodeGuidance(explanation=explanation, suggested_fix=suggested_fix)
     if not saw_entry:
         return None
     payload = ValidationGuidance(codes=resolved)
-    if any_unresolved:
+    if any_on_request and not any_unresolved_code:
         payload["explain_tool"] = EXPLAIN_TOOL_GUIDANCE
     return payload
 
@@ -2270,7 +2279,7 @@ def _execute_explain_validation_error(
                 "Inspect the contributing branches in run diagnostics and give independent results distinct field names. The collision policy is external runtime configuration; Composer cannot author it.",
             ),
         )
-    exact = explain_validation_code(error_text)
+    exact = _exact_validation_explanation(error_text)
     if exact is not None:
         explanation, fix = exact
         return ToolResult(
@@ -2327,7 +2336,8 @@ def _execute_explain_validation_error(
     # inside ``suggested_fix``: a ``known_codes`` array here (117 entries)
     # exceeds RESPONSE_PROJECTION_MAX_CONTAINER_WIDTH (64) and collapses the
     # whole persisted audit row to a ``response_projection_limit`` stub
-    # (elspeth-3e28029d2f). The planner reads the same codes from the string.
+    # (elspeth-3e28029d2f). Keep listing the inline catalogue here. An exact-only
+    # request starts with the code from the original diagnostic.
     return ToolResult(
         success=True,
         updated_state=state,
