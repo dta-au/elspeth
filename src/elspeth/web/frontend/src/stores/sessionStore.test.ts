@@ -3646,7 +3646,13 @@ describe("sessionStore", () => {
       )));
       vi.mocked(apiClient.fetchCompositionState).mockResolvedValueOnce(null);
       vi.mocked(apiClient.fetchCompositionProposals).mockResolvedValueOnce([]);
-      vi.mocked(apiClient.fetchComposerPreferences).mockResolvedValueOnce(null);
+      vi.mocked(apiClient.fetchComposerPreferences).mockResolvedValueOnce({
+        session_id: parentId,
+        trust_mode: "auto_commit",
+        density_default: "high",
+        interpretation_review_disabled: false,
+        updated_at: "2026-10-06T00:00:00Z",
+      });
       useSessionStore.setState({ compositionStateLoaded: true, activeSessionId: parentId });
 
       await useSessionStore.getState().forkFromMessage("message-1", "edited");

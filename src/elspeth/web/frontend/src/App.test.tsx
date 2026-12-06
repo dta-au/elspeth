@@ -378,7 +378,13 @@ describe("App banner roles", () => {
     )));
     vi.spyOn(api, "fetchCompositionState").mockResolvedValueOnce(null);
     vi.spyOn(api, "fetchCompositionProposals").mockResolvedValueOnce([]);
-    vi.spyOn(api, "fetchComposerPreferences").mockResolvedValueOnce(null);
+    vi.spyOn(api, "fetchComposerPreferences").mockResolvedValueOnce({
+      session_id: sessionId,
+      trust_mode: "auto_commit",
+      density_default: "high",
+      interpretation_review_disabled: false,
+      updated_at: "2026-10-06T00:00:00Z",
+    });
     const realCreateSession = useSessionStore.getState().createSession;
     const createSession = vi.fn();
     useSessionStore.setState({ createSession });
