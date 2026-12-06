@@ -10047,13 +10047,15 @@ def _reserve_sink_effect_disjoint_receipts(units):
     for path, name, reviewed_digest in classes:
         unit = indexed.get(path)
         owner = _reserve_node_at(unit, name) if unit is not None else None
-        if not isinstance(owner, ast.ClassDef) or owner.bases or owner.keywords or owner.decorator_list or owner.type_params:
+        if (
+            not isinstance(owner, ast.ClassDef)
+            or owner.bases
+            or owner.keywords
+            or owner.decorator_list
+            or owner.type_params
+            or hashlib.sha256(stable_ast_dump(owner).encode("utf-8")).hexdigest() != reviewed_digest
+        ):
             return ["sink-effect owner source shape changed " + name], frozenset()
-        actual_digest = hashlib.sha256(stable_ast_dump(owner).encode("utf-8")).hexdigest()
-        if actual_digest != reviewed_digest:
-            return [
-                f"sink-effect owner source shape changed {name}: expected digest={reviewed_digest}, actual digest={actual_digest}"
-            ], frozenset()
         owners[name] = (path, owner)
     # Disposition restoration reaches an additional read-only evidence resolver.
     # Bind its imports and complete body; the common origin proof below must
