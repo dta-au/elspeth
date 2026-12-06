@@ -436,21 +436,24 @@ def _parses(code: str) -> bool:
     return True
 
 
-def _refers_to_dynamic_code(node: ast.AST, literal_calls: set[int], called: set[int]) -> bool:
+def _refers_to_dynamic_code(node: ast.AST, literal_calls: set[int], called: set[int], called_bare: set[int]) -> bool:
     """True when ``node`` may run a string as code by a route the parse cannot follow.
 
     The builtins by name (unless called directly on a literal string), an
-    ``.exec``/``.__import__`` attribute, an ``.eval``/``.compile`` attribute
-    that is called with arguments or not called at all (model.eval() and
-    re.compile(...) are neither), a string naming one of them (a subscript key
-    or a getattr name), or getattr with a computed name.
+    ``.exec``/``.__import__`` attribute, an ``.eval`` attribute unless it is
+    called with no arguments (model.eval()), a ``.compile`` attribute on
+    ``builtins`` or not called at all (re.compile(...) is neither), a string
+    naming one of them (a subscript key or a getattr name), or getattr with a
+    computed name.
     """
     if isinstance(node, ast.Name):
         return node.id in _DYNAMIC_CODE and id(node) not in literal_calls
     if isinstance(node, ast.Attribute):
         if node.attr in ("exec", "__import__"):
             return True
-        if node.attr in ("eval", "compile"):
+        if node.attr == "eval":
+            return id(node) not in called_bare
+        if node.attr == "compile":
             return (isinstance(node.value, ast.Name) and node.value.id == "builtins") or id(node) not in called
         return False
     if isinstance(node, ast.Constant):
@@ -491,8 +494,9 @@ def _python_kills(code: str) -> bool:
         and isinstance(call.args[0].value, str)
     }
     called = {id(call.func) for call in calls}
+    called_bare = {id(call.func) for call in calls if not call.args and not call.keywords}
     for node in ast.walk(tree):
-        if _refers_to_dynamic_code(node, literal_calls, called):
+        if _refers_to_dynamic_code(node, literal_calls, called, called_bare):
             dynamic = True
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             if any(alias.name.rsplit(".", 1)[-1] == "killpg" for alias in node.names):

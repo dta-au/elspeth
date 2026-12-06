@@ -19,11 +19,11 @@ def _run(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run([str(SHIM), *args], capture_output=True, text=True, check=False, timeout=60)
 
 
-def _start_group(script: str) -> subprocess.Popen[bytes]:
+def _start_group(script: str, *, members: int = 2) -> subprocess.Popen[bytes]:
     """A runner-shaped run: its own session and process group, with children."""
     proc = subprocess.Popen(["bash", "-c", script], start_new_session=True)
     deadline = time.monotonic() + 10
-    while len(stop_run.group_members(proc.pid)) < 2 and time.monotonic() < deadline:
+    while len(stop_run.group_members(proc.pid)) < members and time.monotonic() < deadline:
         time.sleep(0.05)
     return proc
 
@@ -49,10 +49,9 @@ def _reap(proc: subprocess.Popen[bytes]) -> None:
 
 @pytest.fixture
 def run_group() -> Iterator[subprocess.Popen[bytes]]:
-    # Foreground children (a pipeline), like a runner's pytest and its workers. A
-    # non-interactive shell's `cmd &` children ignore SIGINT (POSIX), so they would
-    # survive the default signal by construction.
-    proc = _start_group("sleep 60 | sleep 60")
+    # Runner-shaped: a non-interactive shell's `cmd &` children ignore SIGINT and
+    # SIGQUIT (POSIX), as a runner's backgrounded pytest and everything it starts do.
+    proc = _start_group("sleep 60 & sleep 60 & wait", members=3)
     yield proc
     _reap(proc)
 
@@ -62,7 +61,7 @@ def test_stops_the_whole_group(tmp_path: Path, run_group: subprocess.Popen[bytes
     assert len(members) >= 3  # bash plus two sleeps
     result = _run("--pidfile", str(_pidfile(tmp_path, run_group)), "--grace", "10")
     assert result.returncode == stop_run.EXIT_GONE, result.stdout + result.stderr
-    assert result.stdout.startswith(f"stopped: SIGINT to group {run_group.pid}")
+    assert result.stdout.startswith(f"stopped: SIGTERM to group {run_group.pid}")
     assert stop_run.group_members(run_group.pid) == []
 
 
@@ -78,10 +77,34 @@ def test_process_outside_the_group_survives(tmp_path: Path, run_group: subproces
         bystander.wait()
 
 
+def test_ignored_signal_is_named(tmp_path: Path, run_group: subprocess.Popen[bytes]) -> None:
+    """Control: INT stops nothing in a runner-shaped group, and the report says why."""
+    pidfile = _pidfile(tmp_path, run_group)
+    result = _run("--pidfile", str(pidfile), "--signal", "INT", "--grace", "1")
+    assert result.returncode == stop_run.EXIT_SURVIVORS, result.stdout
+    assert "SIGINT is ignored by" in result.stdout
+    assert "re-run with --signal TERM or KILL" in result.stdout
+    result = _run("--pidfile", str(pidfile), "--grace", "10")
+    assert result.returncode == stop_run.EXIT_GONE, result.stdout
+
+
+def test_handled_signal_is_not_reported_as_ignored(tmp_path: Path) -> None:
+    """Negative control: a survivor that handles the signal is not called deaf to it."""
+    proc = _start_group("trap ':' TERM; sleep 60 & while :; do sleep 0.1; done")
+    try:
+        result = _run("--pidfile", str(_pidfile(tmp_path, proc)), "--grace", "1")
+        assert result.returncode == stop_run.EXIT_SURVIVORS, result.stdout
+        assert str(proc.pid) in result.stdout
+        assert "ignored" not in result.stdout
+        assert "re-run with --signal KILL" in result.stdout
+    finally:
+        _reap(proc)
+
+
 def test_dry_run_signals_nothing(tmp_path: Path, run_group: subprocess.Popen[bytes]) -> None:
     result = _run("--pidfile", str(_pidfile(tmp_path, run_group)), "--dry-run")
     assert result.returncode == stop_run.EXIT_GONE
-    assert result.stdout.startswith(f"dry-run: would send SIGINT to group {run_group.pid}")
+    assert result.stdout.startswith(f"dry-run: would send SIGTERM to group {run_group.pid}")
     assert run_group.poll() is None
 
 
@@ -132,6 +155,7 @@ def test_survivors_are_reported_then_kill_works(tmp_path: Path) -> None:
         first = _run("--pidfile", str(path), "--signal", "INT", "--grace", "0.5")
         assert first.returncode == stop_run.EXIT_SURVIVORS, first.stdout
         assert first.stdout.startswith("survivors:")
+        assert "SIGINT is ignored by" in first.stdout
         second = _run("--pidfile", str(path), "--signal", "KILL", "--grace", "10")
         assert second.returncode == stop_run.EXIT_GONE, second.stdout
     finally:

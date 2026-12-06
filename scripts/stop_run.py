@@ -2,7 +2,7 @@
 
 Usage (through the ``scripts/stop-run`` shim)::
 
-    scripts/stop-run --pidfile <run.pid> [--signal INT|TERM|KILL] [--grace S] [--dry-run]
+    scripts/stop-run --pidfile <run.pid> [--signal TERM|INT|KILL] [--grace S] [--dry-run]
 
 A runner launches each run under ``setsid`` and writes a pidfile::
 
@@ -13,7 +13,12 @@ A runner launches each run under ``setsid`` and writes a pidfile::
 
 This tool reads that file, proves the group is still that run, signals the
 group (``kill -<SIG> -<pgid>``), waits up to ``--grace`` seconds and reports
-any survivor. It never matches process names or command lines, so it cannot
+any survivor, naming the processes that ignore the signal sent.
+
+The default is TERM. A run started in the background of a non-interactive
+shell (``cmd &``, as runners launch pytest) ignores INT and QUIT, and so does
+everything it starts, so INT would stop nothing there; INT stays available
+for a run started in the foreground. It never matches process names or command lines, so it cannot
 reach another session's processes: a group is accepted only if
 
   * pgid is greater than 1 and is not this tool's own group, and
@@ -97,6 +102,18 @@ def read_stat(pid: int) -> ProcStat | None:
     return ProcStat(pid=pid, state=fields[0], pgid=int(fields[2]), starttime=int(fields[19]))
 
 
+def ignores(pid: int, signum: int) -> bool:
+    """True when ``/proc/<pid>/status`` shows ``signum`` in the ignored set (SigIgn)."""
+    try:
+        status = Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    for line in status.splitlines():
+        if line.startswith("SigIgn:"):
+            return bool(int(line.split()[1], 16) >> (signum - 1) & 1)
+    return False
+
+
 def group_members(pgid: int) -> list[ProcStat]:
     """Every live (non-zombie) process whose process group is ``pgid``."""
     members = []
@@ -131,7 +148,7 @@ def verify(record: RunRecord) -> list[ProcStat]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="stop-run", description=__doc__.split("\n\n", 1)[0])
     parser.add_argument("--pidfile", type=Path, required=True, help="the pidfile the runner wrote for this run")
-    parser.add_argument("--signal", choices=sorted(_SIGNALS), default="INT", help="signal to send (default INT)")
+    parser.add_argument("--signal", choices=sorted(_SIGNALS), default="TERM", help="signal to send (default TERM)")
     parser.add_argument("--grace", type=float, default=30.0, help="seconds to wait for the group to exit (default 30)")
     parser.add_argument("--dry-run", action="store_true", help="verify and list the members; signal nothing")
     args = parser.parse_args(argv)
@@ -164,7 +181,12 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_GONE
         if time.monotonic() >= deadline:
             alive = " ".join(str(m.pid) for m in survivors)
-            print(f"survivors: group {record.pgid} still has {alive} after {args.grace:g}s; re-run with --signal TERM or KILL", flush=True)
+            stronger = "KILL" if args.signal != "INT" else "TERM or KILL"
+            deaf = [str(m.pid) for m in survivors if ignores(m.pid, _SIGNALS[args.signal])]
+            why = f"; SIG{args.signal} is ignored by {' '.join(deaf)} (SigIgn)" if deaf else ""
+            print(
+                f"survivors: group {record.pgid} still has {alive} after {args.grace:g}s{why}; re-run with --signal {stronger}", flush=True
+            )
             return EXIT_SURVIVORS
         time.sleep(0.2)
 
