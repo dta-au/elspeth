@@ -1354,9 +1354,8 @@ _PLANNER_DECLARED_TOOL_NAMES: Final[frozenset[str]] = frozenset(
 
 
 def _lookup_planner_information_class(key: str) -> ComposerPlannerInformationClass | None:
-    exact = _PLANNER_INFORMATION_EXACT.get(key)
-    if exact is not None:
-        return exact
+    if key in _PLANNER_INFORMATION_EXACT:
+        return _PLANNER_INFORMATION_EXACT[key]
     for prefix, information_class in _PLANNER_INFORMATION_PREFIXES:
         if key.startswith(prefix):
             return information_class
