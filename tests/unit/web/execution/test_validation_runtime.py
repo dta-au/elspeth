@@ -12,10 +12,20 @@ from pydantic import ValidationError as PydanticValidationError
 
 from elspeth.config_loading import load_settings_from_config_dict
 from elspeth.contracts.data import CompatibilityResult
-from elspeth.contracts.secrets import WebSecretResolver
+from elspeth.contracts.secrets import (
+    AdmittedSecretSite,
+    AdmittedSecretSites,
+    NamedListEntry,
+    ResolvedSecret,
+    ScopedSecretResolverContract,
+    SecretInventoryItem,
+    SecretScope,
+    WebSecretResolver,
+)
 from elspeth.core.config import ElspethSettings, load_bounded_pipeline_yaml
 from elspeth.core.dag.graph import ExecutionGraph
 from elspeth.core.dag.models import EdgeContractError, GraphValidationError, GraphValidationWarning
+from elspeth.core.secrets import resolve_secret_refs
 from elspeth.engine.orchestrator.preflight import assemble_and_validate_pipeline_config
 from elspeth.engine.orchestrator.types import RouteValidationError
 from elspeth.engine.orchestrator.value_source_validation import ValueSourceFinding, ValueSourceValidationError
@@ -96,12 +106,13 @@ def _materialized(
             policy=PolicyLoweredState(
                 authored_state=policy_state,
                 state=policy_state,
+                operator_profile_secret_references=(),
                 profiled_s3_audit_identities=(),
                 profiled_textract_audit_identities=(),
                 operator_resolved_model_node_ids=frozenset(),
             ),
             all_secret_refs=(),
-            env_ref_names=frozenset(),
+            admitted_secret_sites=AdmittedSecretSites(()),
             semantic_contracts=(_contract(),),
         ),
         materialized_state=materialized_state or policy_state,
@@ -326,7 +337,10 @@ def test_private_validation_refuses_nonlive_before_secret_access(
     monkeypatch.setattr(_validation_runtime, "resolve_secret_refs", forbid_secrets)
     monkeypatch.setattr(_validation_runtime, "redact_secret_refs_for_validation", forbid_secrets)
     materialized = _materialized(pipeline_yaml=f"{invocation}\nsources: {{}}\nsinks: {{}}\nprivate: {{secret_ref: FLOW_URL}}\n")
-    materialized = replace(materialized, authored=replace(materialized.authored, all_secret_refs=(("FLOW_URL", None),)))
+    sites = AdmittedSecretSites((AdmittedSecretSite(("private",), "FLOW_URL", None, "marker", "authored"),))
+    materialized = replace(
+        materialized, authored=replace(materialized.authored, all_secret_refs=(("FLOW_URL", None),), admitted_secret_sites=sites)
+    )
     load_settings_dict = _autospec_callable(load_settings_from_config_dict)
     result = load_runtime_settings(
         materialized,
@@ -349,7 +363,10 @@ def test_private_validation_live_invocation_reaches_ordinary_secret_resolution(i
     from elspeth.web.execution import _validation_runtime
 
     materialized = _materialized(pipeline_yaml=f"{invocation}sources: {{}}\nsinks: {{}}\nprivate: {{secret_ref: FLOW_URL}}\n")
-    materialized = replace(materialized, authored=replace(materialized.authored, all_secret_refs=(("FLOW_URL", None),)))
+    sites = AdmittedSecretSites((AdmittedSecretSite(("private",), "FLOW_URL", None, "marker", "authored"),))
+    materialized = replace(
+        materialized, authored=replace(materialized.authored, all_secret_refs=(("FLOW_URL", None),), admitted_secret_sites=sites)
+    )
     parsed_config = load_bounded_pipeline_yaml(materialized.pipeline.text)
     resolve = _autospec_callable(_validation_runtime.resolve_secret_refs, spec_set=True, return_value=(parsed_config, ()))
     monkeypatch.setattr(_validation_runtime, "resolve_secret_refs", resolve)
@@ -829,3 +846,130 @@ def test_runtime_carriers_snapshot_envelopes_but_preserve_executable_identities(
     assert graphed.instantiated.bundle is bundle
     assert graphed.graph is graph
     assert graphed.graph_warnings[0].message == "original"
+
+
+class _CanaryResolver:
+    def __init__(self, value: str) -> None:
+        self.value = value
+
+    def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
+        return [SecretInventoryItem("SINK_TOKEN", "user", True)]
+
+    def has_ref(self, user_id: str, name: str) -> bool:
+        return name == "SINK_TOKEN"
+
+    def resolve(self, user_id: str, name: str) -> ResolvedSecret | None:
+        return ResolvedSecret("SINK_TOKEN", self.value, "user", "a" * 64) if name == "SINK_TOKEN" else None
+
+
+# A sink name the container-level sinks validator refuses: its error input is
+# the whole sinks mapping, so pydantic's own rendering prints the resolved value.
+# Pydantic shortens a long input to its head and tail; the options come last so
+# the value sits in the printed tail.
+_ECHO_PIPELINE = """\
+sources:
+  source:
+    plugin: csv
+    on_success: Out
+    options: {on_validation_failure: discard}
+sinks:
+  Out:
+    plugin: json
+    on_write_failure: discard
+    options: {token: {secret_ref: SINK_TOKEN}}
+"""
+
+
+def test_settings_failure_never_echoes_a_value_resolved_at_an_admitted_site() -> None:
+    canary = "canary7f3a91c2"
+    resolver = _CanaryResolver(canary)
+    sites = AdmittedSecretSites((AdmittedSecretSite(("sinks", "Out", "options", "token"), "SINK_TOKEN", None, "marker", "authored"),))
+    materialized = _materialized(pipeline_yaml=_ECHO_PIPELINE)
+    materialized = replace(materialized, authored=replace(materialized.authored, admitted_secret_sites=sites))
+
+    # Control: the channel is real. The same resolved document fails the same
+    # container validator, and pydantic's own rendering prints the value.
+    resolved, _ = resolve_secret_refs(load_bounded_pipeline_yaml(_ECHO_PIPELINE), resolver, "user", sites=sites)
+    with pytest.raises(PydanticValidationError) as raw:
+        load_settings_from_config_dict(resolved, expand_env_vars=False)
+    assert canary in str(raw.value), str(raw.value)
+
+    result = load_runtime_settings(
+        materialized,
+        operator_settings=None,
+        secret_service=cast(WebSecretResolver, resolver),
+        user_id="user",
+        load_settings_dict=load_settings_from_config_dict,
+        reframe_missing_parts=_reframe_missing,
+    )
+
+    assert isinstance(result, PhaseFailure)
+    assert result.failed_check.name == "settings_load"
+    assert "Out" in result.failed_check.detail
+    rendered = [result.failed_check.detail, *(error.message for error in result.errors)]
+    assert [text for text in rendered if canary in text] == []
+
+
+class _ProfileResolver(ScopedSecretResolverContract):
+    def __init__(self, value: str) -> None:
+        self.value = value
+
+    def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
+        return [SecretInventoryItem("PROFILE_KEY", "server", True)]
+
+    def has_ref(self, user_id: str, name: str) -> bool:
+        return name == "PROFILE_KEY"
+
+    def resolve(self, user_id: str, name: str) -> ResolvedSecret | None:
+        return ResolvedSecret("PROFILE_KEY", self.value, "server", "a" * 64) if name == "PROFILE_KEY" else None
+
+    def resolve_scoped(self, user_id: str, name: str, scope: SecretScope) -> ResolvedSecret | None:
+        return self.resolve(user_id, name)
+
+
+_PROFILE_ONLY_PIPELINE = """\
+sources: {}
+transforms:
+- name: classify
+  options: {api_key: {secret_ref: PROFILE_KEY, secret_scope: server}}
+gates:
+- name: split
+  condition: ${PROFILE_KEY}
+  routes: {"true": {secret_ref: PROFILE_KEY, secret_scope: server}}
+sinks: {}
+"""
+
+
+def test_a_profile_marker_alone_resolves_its_one_site_and_nothing_else() -> None:
+    """The operator profile's credential is the only reference; its name written in a gate stays the text it is."""
+    resolver = _ProfileResolver("canary0b1c2d3e")
+    sites = AdmittedSecretSites(
+        (
+            AdmittedSecretSite(
+                ("transforms", NamedListEntry("classify"), "options", "api_key"), "PROFILE_KEY", "server", "marker", "operator_profile"
+            ),
+        )
+    )
+    materialized = _materialized(pipeline_yaml=_PROFILE_ONLY_PIPELINE)
+    materialized = replace(materialized, authored=replace(materialized.authored, admitted_secret_sites=sites))
+    loader = _autospec_callable(load_settings_from_config_dict, return_value=_settings())
+
+    result = load_runtime_settings(
+        materialized,
+        operator_settings=None,
+        secret_service=resolver,
+        user_id="user",
+        load_settings_dict=loader,
+        reframe_missing_parts=_reframe_missing,
+    )
+
+    assert isinstance(result, PhaseReport)
+    loaded = loader.call_args.args[0]
+    assert loaded["transforms"][0]["options"]["api_key"] == "canary0b1c2d3e"
+    assert loaded["gates"] == [
+        {
+            "name": "split",
+            "condition": "${PROFILE_KEY}",
+            "routes": {"true": {"secret_ref": "PROFILE_KEY", "secret_scope": "server"}},
+        }
+    ]

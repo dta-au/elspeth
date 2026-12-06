@@ -44,8 +44,16 @@ from elspeth.contracts.composer_state import (
 )
 from elspeth.contracts.enums import OutputMode
 from elspeth.contracts.errors import PipelineLoweringError
+from elspeth.contracts.secrets import DocumentPathSegment, NamedListEntry
 from elspeth.contracts.trust_boundary import observation_boundary
-from elspeth.web.composer.state import COMPOSER_NODE_TYPES, CompositionState, queue_node_contract_error
+from elspeth.web.composer.state import (
+    COMPOSER_NODE_TYPES,
+    CompositionState,
+    NodeSpec,
+    OutputSpec,
+    SourceSpec,
+    queue_node_contract_error,
+)
 from elspeth.web.interpretation_state import AUTHORING_METADATA_OPTION_KEYS
 from elspeth.web.paths import (
     NESTED_LOCAL_PATH_OPTION_KEYS,
@@ -99,21 +107,39 @@ def _require_node_key(
         raise PipelineLoweringError(f"{node_kind} '{node['id']}' is missing required field '{key}'.")
 
 
+def _web_option_key_emitted(key: str, *, binds_source_mode: bool) -> bool:
+    """Whether ``_strip_web_metadata`` keeps top-level option ``key`` (the one rule, shared with the site locator).
+
+    ``binds_source_mode``: the options hold a blob binding whose ``mode`` is
+    ``bind_source``, so ``mode`` is web-only there.
+    """
+    if key in _WEB_ONLY_OPTION_KEYS:
+        return False
+    return not (key == "mode" and binds_source_mode)
+
+
+def _component_binds_source_mode(component: SourceSpec | NodeSpec | OutputSpec) -> bool:
+    options = dict(component.options)
+    return _has_blob_binding(options) and _has_bind_source_mode(options)
+
+
 def _strip_web_metadata(options: dict[str, Any], *, omit_source_paths: bool = False) -> dict[str, Any]:
     """Remove web-specific metadata keys from options dict.
 
-    Returns a shallow copy with web-only keys removed.
+    Returns a shallow copy with web-only keys removed, and ``mode`` removed
+    from a ``bind_source`` blob binding.
     """
-    stripped = {k: v for k, v in options.items() if k not in _WEB_ONLY_OPTION_KEYS}
-    if _has_blob_binding(options) and _has_bind_source_mode(options):
-        # The guard above proves ``mode`` is present in ``options``; ``mode`` is
-        # not in _WEB_ONLY_OPTION_KEYS, so it survives into ``stripped`` — pop
-        # it directly without a default (a missing key here would be a bug).
-        stripped.pop("mode")
+    binds_source_mode = _has_blob_binding(options) and _has_bind_source_mode(options)
+    stripped = {k: v for k, v in options.items() if _web_option_key_emitted(k, binds_source_mode=binds_source_mode)}
     if omit_source_paths:
         for key in SOURCE_LOCAL_PATH_OPTION_KEYS:
             stripped.pop(key, None)
     return stripped
+
+
+def _is_profile_lowering_provenance_key(plugin: str | None, key: str, *, selects_profile: bool) -> bool:
+    """Whether ``_strip_profile_lowering_provenance`` drops ``key`` (shared with the site locator)."""
+    return plugin == "llm" and selects_profile and key == "approved_prompt_artifact_hash"
 
 
 def _strip_profile_lowering_provenance(plugin: str | None, options: dict[str, Any]) -> dict[str, Any]:
@@ -132,7 +158,9 @@ def _strip_profile_lowering_provenance(plugin: str | None, options: dict[str, An
     prompt provenance lives in the audit trail, not in plugin options
     (operator decision, 2026-08-09).
     """
-    if plugin == "llm" and "profile" in options and "approved_prompt_artifact_hash" in options:
+    if "approved_prompt_artifact_hash" in options and _is_profile_lowering_provenance_key(
+        plugin, "approved_prompt_artifact_hash", selects_profile="profile" in options
+    ):
         del options["approved_prompt_artifact_hash"]
     return options
 
@@ -489,6 +517,68 @@ def _generate_pipeline_dict(
 def generate_pipeline_dict(state: CompositionState) -> LoweredPipelineDocument:
     """Convert a CompositionState to the runtime pipeline dict."""
     return _generate_pipeline_dict(state, omit_source_paths=False)
+
+
+# Where an option of a component lands in the runtime document. Each function
+# mirrors the lowering above for its kind, through the same per-key
+# predicates, and returns ``None`` when lowering does not emit the option
+# (stripped, overwritten, or a kind whose options are not lowered). Runtime
+# documents keep source paths (``omit_source_paths=False``). Node sections are
+# lists filtered by node type, so a node is addressed by its name, never by
+# its index in ``state.nodes``.
+
+
+def source_option_document_path(
+    source_name: str, source: SourceSpec, option_path: tuple[str | int, ...]
+) -> tuple[DocumentPathSegment, ...] | None:
+    """The runtime-document position of ``option_path`` in source ``source_name``, or None if not emitted."""
+    if not option_path or type(option_path[0]) is not str:
+        return None
+    key = option_path[0]
+    if not _web_option_key_emitted(key, binds_source_mode=_component_binds_source_mode(source)):
+        return None
+    if _is_profile_lowering_provenance_key(source.plugin, key, selects_profile="profile" in source.options):
+        return None
+    if key == "on_validation_failure":
+        # _source_entry overwrites it from the source's own routing field.
+        return None
+    return ("sources", source_name, "options", *option_path)
+
+
+def node_option_document_path(node: NodeSpec, option_path: tuple[str | int, ...]) -> tuple[DocumentPathSegment, ...] | None:
+    """The runtime-document position of ``option_path`` in ``node``, or None if not emitted."""
+    if not option_path or type(option_path[0]) is not str:
+        return None
+    key = option_path[0]
+    if node.node_type == "queue":
+        # _lower_queue_nodes emits only a string description.
+        if option_path == ("description",) and type(node.options["description"]) is str:
+            return ("queues", node.id, "description")
+        return None
+    section: Literal["transforms", "aggregations", "collectors"]
+    if node.node_type == "transform":
+        section = "transforms"
+        if _is_profile_lowering_provenance_key(node.plugin, key, selects_profile="profile" in node.options):
+            return None
+    elif node.node_type == "aggregation":
+        section = "aggregations"
+    elif node.node_type == "collector":
+        section = "collectors"
+    else:
+        # gate, row_union and coalesce options are not lowered.
+        return None
+    if not _web_option_key_emitted(key, binds_source_mode=_component_binds_source_mode(node)):
+        return None
+    return (section, NamedListEntry(node.id), "options", *option_path)
+
+
+def output_option_document_path(output: OutputSpec, option_path: tuple[str | int, ...]) -> tuple[DocumentPathSegment, ...] | None:
+    """The runtime-document position of ``option_path`` in sink ``output``, or None if not emitted."""
+    if not option_path or type(option_path[0]) is not str:
+        return None
+    if not _web_option_key_emitted(option_path[0], binds_source_mode=_component_binds_source_mode(output)):
+        return None
+    return ("sinks", output.name, "options", *option_path)
 
 
 @observation_boundary(

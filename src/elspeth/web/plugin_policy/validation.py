@@ -15,7 +15,9 @@ from elspeth.contracts.aws_textract import TextractProfiledAuditIdentities, Text
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.plugin_capabilities import ControlMode, WebConfigAuthority
+from elspeth.contracts.secrets import OptionSecretReference
 from elspeth.contracts.trust_boundary import observation_boundary
+from elspeth.core.secrets import collect_option_secret_references
 from elspeth.plugins.infrastructure.power_automate import PowerAutomateProtocolError, normalize_allowed_origin
 from elspeth.web.catalog.schemas import PluginKind, PluginSchemaInfo
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, SourceSpec, ValidationEntry, ValidationSummary
@@ -104,9 +106,26 @@ class PluginPolicyFinding:
 
 
 @dataclass(frozen=True, slots=True)
+class OperatorProfileSecretReference:
+    """A secret reference that operator-profile lowering placed in a component's executable options.
+
+    Reported by the lowering seam itself: it is a reference in the lowered
+    options that the author's own options did not hold at that path. It is
+    server-authored, so it needs no wiring authorization, and it is admitted
+    at exactly this one position. ``component_name`` is the source name, the
+    node id, or the sink name.
+    """
+
+    component_type: Literal["source", "transform", "sink"]
+    component_name: str
+    reference: OptionSecretReference
+
+
+@dataclass(frozen=True, slots=True)
 class PluginPolicyValidationResult:
     executable_state: CompositionState = field(repr=False)
     findings: tuple[PluginPolicyFinding, ...]
+    operator_profile_secret_references: tuple[OperatorProfileSecretReference, ...]
     profiled_s3_audit_identities: S3ProfiledAuditIdentities = ()
     profiled_textract_audit_identities: TextractProfiledAuditIdentities = ()
 
@@ -229,16 +248,21 @@ def validate_plugin_policy(
         )
 
     executable_state = state
+    operator_profile_secret_references: tuple[OperatorProfileSecretReference, ...] = ()
     profiled_s3_audit_identities: S3ProfiledAuditIdentities = ()
     profiled_textract_audit_identities: TextractProfiledAuditIdentities = ()
     if not findings and not snapshot.is_trained_operator:
-        executable_state, profile_findings, profiled_s3_audit_identities, profiled_textract_audit_identities = _lower_profiled_components(
+        lowering = _lower_profiled_components(
             state,
             snapshot=snapshot,
             profile_registry=profile_registry,
             catalog=catalog,
         )
-        findings.extend(profile_findings)
+        executable_state = lowering.state
+        operator_profile_secret_references = lowering.operator_profile_secret_references
+        profiled_s3_audit_identities = lowering.profiled_s3_audit_identities
+        profiled_textract_audit_identities = lowering.profiled_textract_audit_identities
+        findings.extend(lowering.findings)
 
     selected = dict(snapshot.selected)
     required = tuple(capability for capability, mode in snapshot.control_modes if mode is ControlMode.REQUIRED)
@@ -263,6 +287,7 @@ def validate_plugin_policy(
     return PluginPolicyValidationResult(
         executable_state=executable_state,
         findings=tuple(findings),
+        operator_profile_secret_references=operator_profile_secret_references if not findings else (),
         profiled_s3_audit_identities=profiled_s3_audit_identities,
         profiled_textract_audit_identities=profiled_textract_audit_identities,
     )
@@ -501,16 +526,44 @@ def _components(state: CompositionState) -> tuple[_Component, ...]:
     return tuple(result)
 
 
+@dataclass(frozen=True, slots=True)
+class _ProfileLowering:
+    state: CompositionState = field(repr=False)
+    findings: tuple[PluginPolicyFinding, ...]
+    operator_profile_secret_references: tuple[OperatorProfileSecretReference, ...]
+    profiled_s3_audit_identities: S3ProfiledAuditIdentities
+    profiled_textract_audit_identities: TextractProfiledAuditIdentities
+
+
+def _profile_injected_secret_references(
+    authored_references: tuple[OptionSecretReference, ...], executable_references: tuple[OptionSecretReference, ...]
+) -> tuple[OptionSecretReference, ...]:
+    """References the lowering placed: in the executable options, but not in the author's options at that path.
+
+    Both arguments are the ``{secret_ref}`` references collected from one
+    component's options (no inventory names): an operator profile binds
+    credentials as markers, and an exact ``${NAME}`` is judged against the
+    principal's inventory, which this seam does not hold.
+    """
+    authored = {(reference.option_path, reference.secret_name, reference.requested_scope) for reference in authored_references}
+    return tuple(
+        reference
+        for reference in executable_references
+        if (reference.option_path, reference.secret_name, reference.requested_scope) not in authored
+    )
+
+
 def _lower_profiled_components(
     state: CompositionState,
     *,
     snapshot: PluginAvailabilitySnapshot,
     profile_registry: ProfileValidationRegistry | None,
     catalog: ProfileValidationCatalog,
-) -> tuple[CompositionState, tuple[PluginPolicyFinding, ...], S3ProfiledAuditIdentities, TextractProfiledAuditIdentities]:
+) -> _ProfileLowering:
     aliases_by_plugin = dict(snapshot.usable_profile_aliases)
     components = _components(state)
     lowered_options: dict[tuple[str, str], dict[str, object]] = {}
+    injected_references: dict[tuple[Literal["source", "transform", "sink"], str], tuple[OptionSecretReference, ...]] = {}
     s3_audit_identities_by_component: dict[str, S3ProfiledAuditIdentity] = {}
     textract_audit_identities_by_component: dict[str, TextractProfiledAuditIdentity] = {}
     findings: list[PluginPolicyFinding] = []
@@ -671,9 +724,13 @@ def _lower_profiled_components(
             **executable_options,
             **authoring_metadata,
         }
+        injected_references[(component.component_type, component.component_id)] = _profile_injected_secret_references(
+            tuple(collect_option_secret_references(authored_options)),
+            tuple(collect_option_secret_references(executable_options)),
+        )
 
     if findings:
-        return state, _normalized_profile_findings(findings), (), ()
+        return _ProfileLowering(state, _normalized_profile_findings(findings), (), (), ())
 
     sources: dict[str, SourceSpec] = {}
     for source_name, source in state.sources.items():
@@ -697,9 +754,20 @@ def _lower_profiled_components(
         for node in state.nodes
         if node.id in textract_audit_identities_by_component
     )
-    return (
+    source_names_by_component_id = {_source_component_id(source_name): source_name for source_name in state.sources}
+    operator_profile_secret_references = tuple(
+        OperatorProfileSecretReference(
+            component_type,
+            source_names_by_component_id[component_id] if component_type == "source" else component_id,
+            reference,
+        )
+        for (component_type, component_id), references in injected_references.items()
+        for reference in references
+    )
+    return _ProfileLowering(
         replace(state, sources=sources, nodes=tuple(nodes), outputs=tuple(outputs)),
         (),
+        operator_profile_secret_references,
         profiled_s3_audit_identities,
         profiled_textract_audit_identities,
     )

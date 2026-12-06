@@ -208,6 +208,7 @@ from elspeth.web.execution.secret_guard import (
     annotate_pipeline_yaml_with_secret_guard,
     evaluate_execution_secret_guard,
 )
+from elspeth.web.execution.secret_sites import admit_frozen_secret_sites
 from elspeth.web.execution.settlement import select_recovery_settlement, stored_recovery_settlement
 from elspeth.web.execution.validation_memo import BlobReadLog, BlobReads, ValidationMemoKey, ValidationResultMemo
 from elspeth.web.execution_lease_cleanup import ExecutionAcquisitionObligation, ExecutionLeaseReleaseRegistry
@@ -1586,13 +1587,14 @@ class ExecutionServiceImpl:
             with source_path.open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
             options["path"] = str(retained_root / f"{digest}{source_path.suffix}")
-        if self._secret_service is not None:
-            env_ref_names = {item.name for item in self._secret_service.list_refs(user_id)}
+        admitted_secret_sites = frozen.admitted_secret_sites
+        if self._secret_service is not None and admitted_secret_sites is not None and admitted_secret_sites.sites:
+            # Only the admitted positions; the frozen settings carry them.
             executable_config, _ = resolve_secret_refs(
                 executable_config,
                 self._secret_service,
                 user_id,
-                env_ref_names=env_ref_names,
+                sites=admitted_secret_sites,
             )
         # Before any blob is substituted: afterwards a literal and an attached
         # upload are both strings.
@@ -1740,10 +1742,21 @@ class ExecutionServiceImpl:
         executable_config = load_bounded_pipeline_yaml(executable_yaml)
         if type(audit_config) is not dict or type(executable_config) is not dict:
             raise TypeError("YamlGenerator.generate_yaml() must produce a mapping for approval compilation")
+        # Admission is recomputed from the exact pair the executable document
+        # was generated from, authorization included; never from the document.
+        admitted_secret_sites = admit_frozen_secret_sites(
+            authored=materialized,
+            lowered=policy_result.executable_state,
+            operator_profile_references=policy_result.operator_profile_secret_references,
+            secret_service=self._secret_service,
+            user_id=user_id,
+            secret_wiring_policy=self._secret_wiring_policy,
+        )
         frozen = FrozenRunSettings(
             plugin_snapshot=snapshot,
             executable_config=cast(dict[str, Any], executable_config),
             audit_safe_config=cast(dict[str, Any], audit_config),
+            admitted_secret_sites=admitted_secret_sites,
             profiled_s3_audit_identities=policy_result.profiled_s3_audit_identities,
             profiled_textract_audit_identities=policy_result.profiled_textract_audit_identities,
         )
@@ -3046,10 +3059,21 @@ class ExecutionServiceImpl:
                 raise ValueError("landscape.export.auth_events=deployment_snapshot is not permitted in Web execution")
             if effective_export.enabled:
                 effective_export.public_snapshot_config()
+        # Admission is recomputed from the exact pair the executable document
+        # was generated from, authorization included; never from the document.
+        admitted_secret_sites = admit_frozen_secret_sites(
+            authored=composition_state,
+            lowered=policy_result.executable_state,
+            operator_profile_references=policy_result.operator_profile_secret_references,
+            secret_service=self._secret_service,
+            user_id=user_id,
+            secret_wiring_policy=self._secret_wiring_policy,
+        )
         frozen_run_settings = FrozenRunSettings(
             plugin_snapshot=plugin_snapshot,
             executable_config=cast(dict[str, Any], executable_config),
             audit_safe_config=cast(dict[str, Any], audit_safe_config),
+            admitted_secret_sites=admitted_secret_sites,
             profiled_s3_audit_identities=policy_result.profiled_s3_audit_identities,
             profiled_textract_audit_identities=policy_result.profiled_textract_audit_identities,
         )
@@ -3126,7 +3150,6 @@ class ExecutionServiceImpl:
             user_id=user_id,
             auth_provider_type=auth_provider_type,
             resolver=self._secret_service,
-            env_ref_names=secret_guard_env_ref_names,
             implementation_fingerprint=implementation,
             deployment_generation=implementation,
             retained_inputs=retained_inputs,
@@ -4331,19 +4354,19 @@ class ExecutionServiceImpl:
                         raise InlineBlobPromptSurfaceAdmissionError(file_inject_admission_message(file_inject_refusals))
 
                 runtime_secret_resolver = self._secret_service if restored_envelope is None else restored_envelope.secret_resolver
-                if runtime_secret_resolver is not None and user_id is not None:
+                # Only the positions frozen with this run are resolved. With no
+                # frozen settings (the trained-operator branch) no secret
+                # evidence was judged, so nothing resolves and every reference
+                # stays the literal text it is.
+                runtime_secret_sites = None if frozen_run_settings is None else frozen_run_settings.admitted_secret_sites
+                if runtime_secret_resolver is not None and user_id is not None and runtime_secret_sites is not None:
                     from elspeth.core.secrets import resolve_secret_refs
 
-                    env_ref_names = (
-                        {item.name for item in runtime_secret_resolver.list_refs(user_id)}
-                        if restored_envelope is None
-                        else set(restored_envelope.env_ref_names)
-                    )
                     resolved_dict, resolutions = resolve_secret_refs(
                         resolved_dict,
                         runtime_secret_resolver,
                         user_id,
-                        env_ref_names=env_ref_names,
+                        sites=runtime_secret_sites,
                     )
 
                     # Map ResolvedSecret.scope (web domain) to

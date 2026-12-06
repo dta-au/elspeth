@@ -31,6 +31,7 @@ from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
+from elspeth.contracts.secrets import AdmittedSecretSites
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.core.config import LandscapeExportSettings, load_bounded_pipeline_yaml
 from elspeth.web.auth.models import UserIdentity
@@ -186,6 +187,7 @@ class TestExecutionFlow:
             plugin_snapshot=with_generation("generation-before-queue"),
             executable_config={},
             audit_safe_config={},
+            admitted_secret_sites=AdmittedSecretSites(()),
         )
         service._plugin_snapshot_factory = lambda _user_id: with_generation("generation-after-queue")
 

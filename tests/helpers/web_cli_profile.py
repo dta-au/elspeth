@@ -92,7 +92,8 @@ class ProfileSessionService(SessionServiceImpl):
         # Followers/resume use the verified retained path, never author YAML.
         assert restored.retained_inputs
         assert not restored.blob_inputs
-        assert not restored.env_ref_names
+        admitted = restored.settings.admitted_secret_sites
+        assert admitted is None or not admitted.sites
         self.profile_settings_path.write_text(yaml.safe_dump(deep_thaw(restored.settings.executable_config)), encoding="utf-8")
         return record
 

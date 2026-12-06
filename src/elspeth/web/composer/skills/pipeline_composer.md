@@ -626,6 +626,12 @@ author `options.profile` instead and leave the plugin's own options alone
 (`operator_profiled`).
 <!-- taught:end -->
 
+A secret goes only into a plugin's credential field, through
+`wire_secret_ref`. A secret reference anywhere else (a gate condition, a
+route, metadata, an edge) is plain text that is never resolved, and validation
+refuses it with `secret_ref_outside_credential_option`, naming the field:
+remove the reference from that field.
+
 <!-- taught:begin failure-data * data.credential_fields; failure-data * data.components; failure-data * data.components[].*; failure-data * data.components_withheld; failure-data * data.repair; failure-data * data.repair.* -->
 A credential failure carries `credential_fields`, `components`
 (`component_id`, `component_type`, `fields`), and `repair` with an

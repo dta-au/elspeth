@@ -214,6 +214,148 @@ class SecretRefMarkerSite:
     secret_name: str
 
 
+SecretReferenceForm = Literal["marker", "env"]
+"""How a deferred secret is written: a ``{secret_ref: NAME}`` mapping, or an exact ``${NAME}`` string."""
+
+SecretSiteOrigin = Literal["authored", "operator_profile"]
+"""Who placed a secret reference: the pipeline's author, or operator-profile lowering on the server."""
+
+_ALLOWED_SECRET_REFERENCE_FORMS = frozenset(literal_values(SecretReferenceForm))
+_ALLOWED_SECRET_SITE_ORIGINS = frozenset(literal_values(SecretSiteOrigin))
+
+
+@dataclass(frozen=True, slots=True)
+class OptionSecretReference:
+    """One wired deferred-secret use inside an options tree, with its typed path.
+
+    ``option_path`` steps are mapping keys (``str``) and list indexes
+    (``int``). ``addressable`` is False when a step is a non-string mapping
+    key, which no generated document position can name; admission refuses
+    such a reference rather than guess where it lands.
+    """
+
+    option_path: tuple[str | int, ...]
+    addressable: bool
+    secret_name: str
+    requested_scope: SecretScope | None
+    form: SecretReferenceForm
+
+    @property
+    def field_path(self) -> str:
+        """The dotted path the wiring allowlist and placement messages match (``[i]`` for list steps)."""
+        if not self.option_path:
+            return "<root>"
+        return ".".join(self._display_steps())
+
+    @property
+    def field_name(self) -> str:
+        """The immediate containing key, exact (``[i]`` for a list item); empty for a root-level reference."""
+        if not self.option_path:
+            return ""
+        return self._display_steps()[-1]
+
+    def _display_steps(self) -> tuple[str, ...]:
+        return tuple(step if isinstance(step, str) else f"[{step}]" for step in self.option_path)
+
+    def marker_site(self) -> SecretRefMarkerSite:
+        return SecretRefMarkerSite(field_path=self.field_path, field_name=self.field_name, secret_name=self.secret_name)
+
+
+@dataclass(frozen=True, slots=True)
+class NamedListEntry:
+    """A document path step into a list: the one element whose ``name`` key equals ``name``.
+
+    Node sections of a generated pipeline document (``transforms``,
+    ``aggregations``, ``collectors``) are lists filtered by node type, so a
+    position in the composer's node list is not a position in the document.
+    A site names its node, never an index.
+    """
+
+    name: str
+
+    def __post_init__(self) -> None:
+        if type(self.name) is not str or not self.name:
+            raise ValueError("NamedListEntry.name must be a non-empty string")
+
+
+DocumentPathSegment = str | int | NamedListEntry
+"""One step of a path in a generated pipeline document: a mapping key, a list index, or a named list entry."""
+
+
+def _document_segment_sort_key(segment: DocumentPathSegment) -> tuple[int, str, int]:
+    if type(segment) is str:
+        return (0, segment, 0)
+    if type(segment) is int:
+        return (1, "", segment)
+    if type(segment) is NamedListEntry:
+        return (2, segment.name, 0)
+    raise TypeError(f"Unsupported document path segment type {type(segment).__name__}")
+
+
+@dataclass(frozen=True, slots=True)
+class AdmittedSecretSite:
+    """One position in a generated pipeline document where a secret may be resolved.
+
+    Names, paths and forms only, never values. A site is admitted when the
+    secret evidence gate accepted the reference at that exact option of that
+    exact component; nothing elsewhere in the document is ever resolved.
+    """
+
+    document_path: tuple[DocumentPathSegment, ...]
+    secret_name: str
+    requested_scope: SecretScope | None
+    form: SecretReferenceForm
+    origin: SecretSiteOrigin
+
+    def __post_init__(self) -> None:
+        if type(self.document_path) is not tuple or not self.document_path:
+            raise ValueError("AdmittedSecretSite.document_path must be a non-empty tuple")
+        for segment in self.document_path:
+            _document_segment_sort_key(segment)
+        if type(self.secret_name) is not str or not self.secret_name:
+            raise ValueError("AdmittedSecretSite.secret_name must be a non-empty string")
+        if self.requested_scope is not None:
+            _validate_secret_scope("AdmittedSecretSite", self.requested_scope)
+        if self.form not in _ALLOWED_SECRET_REFERENCE_FORMS:
+            raise ValueError(f"AdmittedSecretSite.form must be one of {sorted(_ALLOWED_SECRET_REFERENCE_FORMS)}")
+        if self.origin not in _ALLOWED_SECRET_SITE_ORIGINS:
+            raise ValueError(f"AdmittedSecretSite.origin must be one of {sorted(_ALLOWED_SECRET_SITE_ORIGINS)}")
+        if self.form == "env" and self.requested_scope is not None:
+            raise ValueError("An exact ${NAME} secret reference carries no requested scope")
+
+    def sort_key(self) -> tuple[tuple[tuple[int, str, int], ...], str]:
+        return (tuple(_document_segment_sort_key(segment) for segment in self.document_path), self.secret_name)
+
+
+@dataclass(frozen=True, slots=True)
+class AdmittedSecretSites:
+    """The complete set of document positions a run may resolve secrets at.
+
+    Held by a run's frozen settings as ``AdmittedSecretSites | None``: ``None``
+    means the secret evidence gate never ran, so nothing resolves; an empty
+    set means it ran and admitted nothing. Sites are kept in one canonical
+    order so a serialized envelope round-trips to the same digest.
+    """
+
+    sites: tuple[AdmittedSecretSite, ...]
+
+    def __post_init__(self) -> None:
+        if type(self.sites) is not tuple:
+            raise TypeError("AdmittedSecretSites.sites must be a tuple")
+        for site in self.sites:
+            if type(site) is not AdmittedSecretSite:
+                raise TypeError("AdmittedSecretSites.sites must contain AdmittedSecretSite values")
+        ordered = tuple(sorted(self.sites, key=AdmittedSecretSite.sort_key))
+        paths = [site.document_path for site in ordered]
+        if len(set(paths)) != len(paths):
+            raise ValueError("AdmittedSecretSites admits each document position at most once")
+        object.__setattr__(self, "sites", ordered)
+
+    @property
+    def secret_names(self) -> frozenset[str]:
+        return frozenset(site.secret_name for site in self.sites)
+
+
 @runtime_checkable
 class WebSecretResolver(Protocol):
     """Protocol for web-facing secret resolution and inventory."""

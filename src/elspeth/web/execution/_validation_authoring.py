@@ -15,12 +15,10 @@ from pydantic import ValidationError as PydanticValidationError
 
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
 from elspeth.contracts.plugin_semantics import SemanticEdgeContract, SemanticOutcome, UnknownSemanticPolicy
-from elspeth.contracts.secrets import SecretRefPlacementViolation, SecretScope, WebSecretResolver
+from elspeth.contracts.secrets import AdmittedSecretSites, SecretScope, WebSecretResolver
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.core.secrets import (
     collect_credential_field_violations,
-    collect_disallowed_secret_ref_markers,
-    collect_secret_ref_marker_sites,
     parse_secret_ref_marker,
     secret_env_ref_name,
 )
@@ -70,6 +68,7 @@ from elspeth.web.execution.schemas import (
     ValidationCheckName,
     ValidationError,
 )
+from elspeth.web.execution.secret_sites import SecretSiteRefusal, admit_secret_sites
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REVIEW_PENDING_CODE,
     InterpretationReviewPending,
@@ -82,12 +81,10 @@ from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from elspeth.web.plugin_policy.validation import PolicyValidationStage, validate_plugin_policy
 from elspeth.web.secrets.ref_policy import (
-    allowed_secret_ref_fields,
     allowed_secret_ref_fields_text,
-    emitted_option_values_for_secret_placement,
 )
 from elspeth.web.secrets.service import ScopedSecretResolver
-from elspeth.web.secrets.wiring_policy import SecretWiringPolicy, secret_wiring_authorization_error
+from elspeth.web.secrets.wiring_policy import SecretWiringPolicy
 
 _PLUGIN_POLICY_CHECKS: tuple[tuple[PolicyValidationStage, ValidationCheckName], ...] = (
     ("plugin_enablement", CHECK_PLUGIN_ENABLEMENT),
@@ -239,6 +236,7 @@ def lower_plugin_policy(
         artifact=PolicyLoweredState(
             authored_state=state,
             state=policy_result.executable_state,
+            operator_profile_secret_references=policy_result.operator_profile_secret_references,
             profiled_s3_audit_identities=policy_result.profiled_s3_audit_identities,
             profiled_textract_audit_identities=policy_result.profiled_textract_audit_identities,
             operator_resolved_model_node_ids=operator_resolved_model_node_ids,
@@ -747,6 +745,51 @@ def _secret_ref_exists(
     return secret_service.has_ref_scoped(user_id, name, scope)
 
 
+SECRET_REF_OUTSIDE_CREDENTIAL_OPTION = "secret_ref_outside_credential_option"
+SECRET_REF_UNACCOUNTED = "secret_ref_unaccounted"
+SECRET_REF_UNADDRESSABLE = "secret_ref_unaddressable"
+
+
+def _secret_site_refusal_error(refusal: SecretSiteRefusal) -> ValidationError:
+    """One admission refusal as a ledger error: names and positions, never values."""
+    if refusal.kind == "outside_options":
+        return ValidationError(
+            component_id=refusal.component_id,
+            component_type=refusal.component_type,
+            message=(
+                f"{refusal.component_type} '{refusal.component_id}' field '{refusal.field_path}' holds a reference to "
+                f"secret '{refusal.secret_name}'. A secret can be wired only into a plugin's credential option; "
+                "a reference anywhere else is plain text and is never resolved."
+            ),
+            suggestion=(
+                "Remove the secret reference from this field. To give the plugin the secret, use wire_secret_ref on "
+                "one of its credential fields."
+            ),
+            error_code=SECRET_REF_OUTSIDE_CREDENTIAL_OPTION,
+        )
+    if refusal.kind == "unaddressable":
+        return ValidationError(
+            component_id=refusal.component_id,
+            component_type=refusal.component_type,
+            message=(
+                f"{refusal.component_type} '{refusal.component_id}' option '{refusal.field_path}' holds a reference to "
+                f"secret '{refusal.secret_name}' under a key that is not a string, so the secret cannot be wired there."
+            ),
+            suggestion="Use string keys on the path to the credential field, then wire the secret with wire_secret_ref.",
+            error_code=SECRET_REF_UNADDRESSABLE,
+        )
+    return ValidationError(
+        component_id=refusal.component_id,
+        component_type=refusal.component_type,
+        message=(
+            f"{refusal.component_type} '{refusal.component_id}' option '{refusal.field_path}' holds a reference to secret "
+            f"'{refusal.secret_name}' that the pipeline's author did not write there and the operator profile did not bind."
+        ),
+        suggestion="Re-select the operator profile, or remove the secret reference and wire the secret again.",
+        error_code=SECRET_REF_UNACCOUNTED,
+    )
+
+
 def validate_secret_evidence(
     policy: PolicyLoweredState,
     *,
@@ -769,50 +812,17 @@ def validate_secret_evidence(
     """
     state = policy.state
     all_refs: list[tuple[str, SecretScope | None]] = []
-    env_ref_names: set[str] = set()
     fabricated_components: list[tuple[str | None, str | None, list[str]]] = []
-    disallowed_components: list[tuple[str | None, str, str, list[SecretRefPlacementViolation]]] = []
-    unauthorized_components: list[tuple[str | None, str, str, list[tuple[str, str, str]]]] = []
-
-    def _collect_unauthorized(
-        component_id: str | None,
-        component_type: str,
-        plugin_name: str,
-        options: Mapping[str, object],
-    ) -> None:
-        unauthorized_sites = [
-            (site.secret_name, site.field_path, error)
-            for site in collect_secret_ref_marker_sites(options, env_ref_names)
-            if (
-                error := secret_wiring_authorization_error(
-                    secret_wiring_policy,
-                    secret_name=site.secret_name,
-                    component_type=component_type,
-                    plugin=plugin_name,
-                    option_key=site.field_path,
-                )
-            )
-            is not None
-        ]
-        if unauthorized_sites:
-            unauthorized_components.append((component_id, component_type, plugin_name, unauthorized_sites))
+    admitted_secret_sites: AdmittedSecretSites | None = None
 
     if secret_service is not None and user_id is not None:
-        env_ref_names = {item.name for item in secret_service.list_refs(user_id)}
+        env_ref_names = frozenset(item.name for item in secret_service.list_refs(user_id))
         for source_name, source in state.sources.items():
             source_component = _source_policy_component_id(source_name)
             all_refs.extend(_collect_secret_refs(source.options, env_ref_names))
             fabricated = collect_credential_field_violations(source.options, env_ref_names)
             if fabricated:
                 fabricated_components.append((source_component, "source", fabricated))
-            disallowed = collect_disallowed_secret_ref_markers(
-                source.options,
-                env_ref_names,
-                additional_allowed_fields=allowed_secret_ref_fields("source", source.plugin),
-                emitted_option_values=emitted_option_values_for_secret_placement("source", source.plugin, source.options),
-            )
-            if disallowed:
-                disallowed_components.append((source_component, "source", source.plugin, disallowed))
         for node in state.nodes:
             all_refs.extend(_collect_secret_refs(node.options, env_ref_names))
             from elspeth.web.credential_guard import field_mapper_credential_options_projection
@@ -825,42 +835,38 @@ def validate_secret_evidence(
             )
             if fabricated:
                 fabricated_components.append((node.id, "transform", fabricated))
-            node_plugin = node.plugin or "<unset>"
-            disallowed = collect_disallowed_secret_ref_markers(
-                node.options,
-                env_ref_names,
-                additional_allowed_fields=allowed_secret_ref_fields("transform", node_plugin),
-                emitted_option_values=emitted_option_values_for_secret_placement("transform", node_plugin, node.options),
-            )
-            if disallowed:
-                disallowed_components.append((node.id, "transform", node_plugin, disallowed))
         for output in state.outputs:
             all_refs.extend(_collect_secret_refs(output.options, env_ref_names))
             fabricated = collect_credential_field_violations(output.options, env_ref_names)
             if fabricated:
                 fabricated_components.append((output.name, "sink", fabricated))
-            disallowed = collect_disallowed_secret_ref_markers(
-                output.options,
-                env_ref_names,
-                additional_allowed_fields=allowed_secret_ref_fields("sink", output.plugin),
-                emitted_option_values=emitted_option_values_for_secret_placement("sink", output.plugin, output.options),
-            )
-            if disallowed:
-                disallowed_components.append((output.name, "sink", output.plugin, disallowed))
 
-        # Authorization walks the AUTHORED state only — see the docstring:
-        # profile-lowered credential markers are server-authored and exempt.
-        authored = policy.authored_state
-        for source_name, source in authored.sources.items():
-            source_component = _source_policy_component_id(source_name)
-            _collect_unauthorized(source_component, "source", source.plugin, source.options)
-        for node in authored.nodes:
-            _collect_unauthorized(node.id, "transform", node.plugin or "<unset>", node.options)
-        for output in authored.outputs:
-            _collect_unauthorized(output.name, "sink", output.plugin, output.options)
+        # Placement is judged on the lowered state; authorization on the
+        # AUTHORED state only — see the docstring: profile-lowered credential
+        # markers are server-authored and exempt, reported by the lowering
+        # seam rather than inferred. Both, and the admitted sites, come from
+        # the one admission function the frozen-settings sites also call.
+        admission = admit_secret_sites(
+            authored=policy.authored_state,
+            lowered=state,
+            operator_profile_references=policy.operator_profile_secret_references,
+            inventory_names=env_ref_names,
+            secret_wiring_policy=secret_wiring_policy,
+        )
+        disallowed_components = [
+            (item.component_id, item.component_type, item.plugin, list(item.violations)) for item in admission.disallowed
+        ]
+        unauthorized_components: list[tuple[str | None, str, str, list[tuple[str, str, str]]]] = []
+        for item in admission.unauthorized:
+            if unauthorized_components and unauthorized_components[-1][:3] == (item.component_id, item.component_type, item.plugin):
+                unauthorized_components[-1][3].append((item.secret_name, item.field_path, item.denial))
+            else:
+                unauthorized_components.append(
+                    (item.component_id, item.component_type, item.plugin, [(item.secret_name, item.field_path, item.denial)])
+                )
 
         missing_refs = [ref[0] for ref in all_refs if not _secret_ref_exists(secret_service, user_id, ref)]
-        if missing_refs or fabricated_components or disallowed_components or unauthorized_components:
+        if missing_refs or fabricated_components or admission.refused:
             detail_parts: list[str] = []
             errors: list[ValidationError] = []
             if missing_refs:
@@ -949,6 +955,9 @@ def validate_secret_evidence(
                     )
                     for _secret_name, _field_path, denial in unauthorized_sites
                 )
+            for refusal in admission.refusals:
+                detail_parts.append(f"Secret reference refused for {refusal.component_type} {refusal.component_id}: {refusal.field_path}")
+                errors.append(_secret_site_refusal_error(refusal))
             return PhaseFailure(
                 passed_checks=(),
                 failed_check=ValidationCheck(
@@ -961,6 +970,7 @@ def validate_secret_evidence(
                 errors=tuple(errors),
                 readiness=_blocked_readiness(code="secret_refs", detail="Secret reference validation failed."),
             )
+        admitted_secret_sites = admission.sites
         outcome_code = CHECK_OUTCOME_SECRET_REFS_RESOLVED if all_refs else CHECK_OUTCOME_SECRET_REFS_NO_REFS
         detail = f"All {len(all_refs)} secret reference(s) resolved" if all_refs else "No secret references found"
     else:
@@ -970,7 +980,7 @@ def validate_secret_evidence(
         artifact=SecretValidatedState(
             policy=policy,
             all_secret_refs=tuple(all_refs),
-            env_ref_names=frozenset(env_ref_names),
+            admitted_secret_sites=admitted_secret_sites,
         ),
         checks=(ValidationCheck(name=CHECK_SECRET_REFS, passed=True, detail=detail, affected_nodes=(), outcome_code=outcome_code),),
     )

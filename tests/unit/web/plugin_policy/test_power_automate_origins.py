@@ -7,6 +7,7 @@ import pytest
 from pydantic import ValidationError
 from tests.unit.web.plugin_policy.test_compiler import _isolated_manager_with_llm_source, _settings
 
+from elspeth.contracts.secrets import AdmittedSecretSites
 from elspeth.web.catalog.schemas import PluginSchemaInfo, PluginSummary
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
@@ -269,11 +270,10 @@ def test_policy_change_invalidates_old_execution_admission_before_secrets() -> N
     original = _snapshot(policy.power_automate_allowed_origins, policy_hash=policy.policy_hash)
     current = _snapshot(changed_policy.power_automate_allowed_origins, policy_hash=changed_policy.policy_hash)
     envelope = capture_execution_envelope(
-        FrozenRunSettings(original, {}, {}),
+        FrozenRunSettings(original, {}, {}, AdmittedSecretSites(())),
         user_id="test",
         auth_provider_type="local",
         resolver=None,
-        env_ref_names=frozenset(),
         implementation_fingerprint="c" * 64,
         deployment_generation="test",
     )

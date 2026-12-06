@@ -12,6 +12,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import SecretBytes
 
 from elspeth.contracts.composer_interpretation import InterpretationKind
+from elspeth.contracts.secrets import AdmittedSecretSite, AdmittedSecretSites
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.config import WebSettings
 from elspeth.web.execution import validation as execution_validation
@@ -186,9 +187,19 @@ async def test_execute_refuses_non_durable_pipeline_content_without_echo(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_admitted_pipeline")
-async def test_execute_unavailable_envelope_secret_version_stays_500(execution_fixture: ExecutionTestCustody) -> None:
+async def test_execute_unavailable_envelope_secret_version_stays_500(
+    execution_fixture: ExecutionTestCustody, monkeypatch: pytest.MonkeyPatch
+) -> None:
     secret_name = "SYNTHETIC_MISSING_SECRET"
     app = _app_with_envelope_options(execution_fixture, {"api_key": {"secret_ref": secret_name}})
+    # The generated document is fixed by this test, not derived from the state,
+    # so the frozen admission is fixed to the one site that document holds.
+    # Capture then has to pin a version for it, and none is available.
+    from elspeth.web.execution import service as service_module
+    from elspeth.web.execution.secret_sites import admit_frozen_secret_sites
+
+    admitted = AdmittedSecretSites((AdmittedSecretSite(("source", "options", "api_key"), secret_name, None, "marker", "authored"),))
+    monkeypatch.setattr(service_module, "admit_frozen_secret_sites", create_autospec(admit_frozen_secret_sites, return_value=admitted))
     path = f"/api/sessions/{app.state.execute_session_id}/execute"
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:

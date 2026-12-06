@@ -9,6 +9,7 @@ from elspeth.contracts.chargeable_admission import AdmissionPolicyEvidence, Char
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.plugin_policy_audit import decode_admission_decision
 from elspeth.contracts.run_start import RunStartPermitBinding
+from elspeth.contracts.secrets import AdmittedSecretSites
 from elspeth.core.landscape.export_read_model import open_export_read_transaction
 from elspeth.core.landscape.exporter import LandscapeExporter
 from elspeth.core.landscape.schema import run_web_plugin_policy_table
@@ -85,14 +86,13 @@ def test_wiring_hash_describes_effective_authorization() -> None:
 
 
 def test_extended_evidence_survives_envelope_projection() -> None:
-    frozen = FrozenRunSettings(snapshot(), {}, {})
+    frozen = FrozenRunSettings(snapshot(), {}, {}, AdmittedSecretSites(()))
     evidence = replace(_web_policy_evidence(), admission_decision=_decision())
     envelope = capture_execution_envelope(
         frozen,
         user_id="user",
         auth_provider_type="oidc",
         resolver=SecretStore(),
-        env_ref_names=frozenset(),
         implementation_fingerprint="d" * 64,
         deployment_generation="image",
         openrouter_catalog_sha256="e" * 64,
