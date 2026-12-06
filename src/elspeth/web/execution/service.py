@@ -163,6 +163,7 @@ from elspeth.web.execution.errors import (
     ExecutionApprovalRequired,
     ExecutionReadinessError,
     MalformedBlobRefError,
+    NoCompositionStateError,
     PathAllowlistViolationError,
     PipelineValidationError,
     RunSessionIntegrityError,
@@ -2648,7 +2649,7 @@ class ExecutionServiceImpl:
         else:
             latest = await self._session_service.get_current_state(session_id)
             if latest is None:
-                raise ValueError(f"No composition state exists for session {session_id}")
+                raise NoCompositionStateError(f"No composition state exists for session {session_id}")
             state_record = latest
 
         # An unreadable owned row is an integrity failure, not absence or policy refusal.

@@ -1,21 +1,22 @@
-"""POST /execute maps resolved-review drift to a structured 409 (finding #18).
-
-The strict materializer's drift guards used to raise a bare ``ValueError``
-that fell into the route's last ``except ValueError`` arm: a 404 "not found"
-carrying the raw integrity message. ``InterpretationReviewIntegrityError``
-subclasses ``ValueError``, so its arm must sit above that bare arm.
-"""
+"""POST /execute distinguishes review drift, state absence, and internal failures."""
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, create_autospec
 
 import pytest
+from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from pydantic import SecretBytes
 
 from elspeth.contracts.composer_interpretation import InterpretationKind
-from elspeth.web.execution.protocol import ExecutionService
-from elspeth.web.interpretation_state import InterpretationReviewIntegrityError
+from elspeth.web.catalog.protocol import CatalogService
+from elspeth.web.config import WebSettings
+from elspeth.web.execution.protocol import ExecutionService, YamlGenerator
+from elspeth.web.execution.service import ExecutionServiceImpl
+from elspeth.web.interpretation_state import InterpretationReviewCapacityError, InterpretationReviewIntegrityError
+from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
+from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.unit.web.execution.test_routes import _create_test_app, _execution_service
@@ -81,15 +82,91 @@ async def test_source_review_drift_names_the_source_component(execution_fixture:
     assert "content hash" not in resp.text
 
 
-@pytest.mark.asyncio
-async def test_plain_value_error_keeps_the_not_found_mapping(execution_fixture: ExecutionTestCustody) -> None:
-    """Control: only the typed integrity error leaves the bare ValueError arm."""
+def _app_with_real_execution(execution_fixture: ExecutionTestCustody) -> FastAPI:
     svc = _execution_service()
-    svc.execute = AsyncMock(spec=ExecutionService.execute, side_effect=ValueError("No composition state for session"))
+    execute = svc.execute
     app = _create_test_app(execution_service=svc, execution_fixture=execution_fixture)
+    app.state.session_service.get_active_run.return_value = None
+    real_service = execution_fixture.bind(
+        ExecutionServiceImpl.for_trained_operator(
+            loop=execution_fixture.loop,
+            broadcaster=app.state.broadcaster,
+            settings=WebSettings(
+                data_dir=execution_fixture.data_dir,
+                composer_max_composition_turns=4,
+                composer_max_discovery_turns=4,
+                composer_context_max_prompt_tokens=200_000,
+                composer_timeout_seconds=60,
+                composer_rate_limit_per_minute=20,
+                shareable_link_signing_key=SecretBytes(b"\x00" * 32),
+            ),
+            session_service=app.state.session_service,
+            yaml_generator=create_autospec(YamlGenerator, instance=True, spec_set=True),
+            telemetry=build_sessions_telemetry(),
+            execution_lease_release_registry=app.state.execution_lease_release_registry,
+            catalog=create_autospec(CatalogService, instance=True, spec_set=True),
+        )
+    )
+    execute.side_effect = real_service.execute
+    return app
 
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+
+@pytest.mark.asyncio
+async def test_execute_internal_state_read_value_error_returns_500(execution_fixture: ExecutionTestCustody) -> None:
+    app = _app_with_real_execution(execution_fixture)
+    internal_detail = "Internal state read failed"
+    app.state.session_service.get_current_state.side_effect = ValueError(internal_detail)
+
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
         resp = await client.post(f"/api/sessions/{app.state.execute_session_id}/execute")
 
-    assert resp.status_code == 404
-    assert resp.json()["detail"] == "No composition state for session"
+    app.state.session_service.get_current_state.assert_awaited_once_with(app.state.execute_session_id)
+    assert resp.status_code == 500, resp.text
+    assert internal_detail not in resp.text
+
+
+@pytest.mark.asyncio
+async def test_execute_without_current_state_returns_fixed_404(execution_fixture: ExecutionTestCustody) -> None:
+    app = _app_with_real_execution(execution_fixture)
+    app.state.session_service.get_current_state.return_value = None
+
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(f"/api/sessions/{app.state.execute_session_id}/execute")
+
+    app.state.session_service.get_current_state.assert_awaited_once_with(app.state.execute_session_id)
+    assert resp.status_code == 404, resp.text
+    assert resp.json() == {"detail": "State not found"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "error_type"),
+    [
+        pytest.param(PromptFileReviewStale(), "prompt_file_review_stale", id="prompt-file-stale"),
+        pytest.param(
+            InterpretationReviewCapacityError(
+                "bounded review refused",
+                component_id="source:orders",
+                component_type="source",
+                kind=InterpretationKind.SOURCE_DATA_CONTRACT,
+            ),
+            "source_data_contract_analysis_limit_exceeded",
+            id="interpretation-review-capacity",
+        ),
+    ],
+)
+async def test_execute_keeps_typed_review_refusals_at_422(
+    execution_fixture: ExecutionTestCustody, error: ValueError, error_type: str
+) -> None:
+    svc = _execution_service()
+    svc.execute = AsyncMock(spec=ExecutionService.execute, side_effect=error)
+    app = _create_test_app(execution_service=svc, execution_fixture=execution_fixture)
+
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(f"/api/sessions/{app.state.execute_session_id}/execute")
+
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["detail"]["error_type"] == error_type

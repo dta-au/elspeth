@@ -25,6 +25,10 @@ if TYPE_CHECKING:
     from elspeth.web.execution.schemas import ValidationError, ValidationReadiness, ValidationReadinessBlocker
 
 
+class NoCompositionStateError(Exception):
+    """Execution without a pinned state found no composition in the session."""
+
+
 class SemanticContractViolationError(ValueError):
     """Raised when /execute pre-run semantic validation rejects the pipeline.
 
