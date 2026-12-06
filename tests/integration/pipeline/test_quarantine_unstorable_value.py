@@ -131,6 +131,10 @@ def test_replay(tmp_path: Path, substituted: bool):
     assert [json.loads(line) for line in (tmp_path / "out/out.jsonl").read_text().splitlines()] == _GOOD
 
 
+def test_M4_valid_row_with_invalid_text(tmp_path):
+    _assert_quarantined_row(tmp_path, {"id": 3, "line": "\ud800"}, {"id": 3, "line": None}, "/line", "str", _SURROGATE)
+
+
 def test_snapshot_resume_with_substituted_row(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     url = f"sqlite:///{tmp_path / 'audit.db'}"
     raw = {"id": "\ud800", "line": "x"}
