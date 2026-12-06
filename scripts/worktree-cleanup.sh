@@ -72,7 +72,8 @@
 # Usage:
 #   scripts/worktree-cleanup.sh                     # report only
 #   scripts/worktree-cleanup.sh --execute           # prune MISSING, remove REMOVABLE
-#   scripts/worktree-cleanup.sh --execute --delete-branches --link-venv
+#   scripts/worktree-cleanup.sh --execute --delete-branches
+#   scripts/worktree-cleanup.sh --execute --link-venv   # ONLY link .venv; removes nothing
 #   scripts/worktree-cleanup.sh --path '*/p4-*'     # restrict to matching paths
 #   scripts/worktree-cleanup.sh --base origin/main  # "landed" relative to another ref
 #   scripts/worktree-cleanup.sh --superseded verdicts.tsv --delete-branches --execute
@@ -90,7 +91,10 @@
 #   --delete-branches    after removing a REMOVABLE worktree, delete its branch
 #   --discard-ignored    treat IGNORED worktrees as REMOVABLE (their gitignored
 #                        content is deleted with them)
-#   --link-venv          create the missing .venv symlink in NO-VENV worktrees
+#   --link-venv          repair-only mode: create the missing .venv symlink in
+#                        NO-VENV worktrees and do nothing else (no prune, no
+#                        removal, no branch deletion); refused together with
+#                        --delete-branches, --discard-ignored or --superseded
 #   --quiet              print only actions and the summary, not the full table
 #   -h, --help
 #
@@ -129,6 +133,13 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+
+# --link-venv is a repair-only mode: it never removes anything. A request that
+# also names a removal option is refused rather than half-honoured.
+if [ "$LINK_VENV" = 1 ] && { [ "$DELETE_BRANCHES" = 1 ] || [ "$DISCARD_IGNORED" = 1 ] || [ -n "$SUPERSEDED_FILE" ]; }; then
+    echo "--link-venv only repairs .venv links and removes nothing; run removal (--delete-branches, --discard-ignored, --superseded) separately" >&2
+    exit 2
+fi
 
 # ---------------------------------------------------------------------------
 # Locate the main checkout. The first entry of `git worktree list` is always
@@ -298,7 +309,7 @@ done < <(git -C "$MAIN" worktree list --porcelain; echo)
 echo "main checkout : $MAIN"
 echo "base (landed) : $BASE @ ${BASE_SHA:0:9}   (from $BASE_SOURCE)"
 [ -n "$SUPERSEDED_FILE" ] && echo "superseded    : ${#SUPERSEDED[@]} verdict(s) from $SUPERSEDED_FILE"
-echo "mode          : $([ "$EXECUTE" = 1 ] && echo EXECUTE || echo DRY-RUN)"
+echo "mode          : $([ "$EXECUTE" = 1 ] && echo EXECUTE || echo DRY-RUN)$([ "$LINK_VENV" = 1 ] && echo ' (link-venv only: nothing is removed)')"
 echo
 
 if [ "$QUIET" = 0 ]; then
@@ -332,6 +343,24 @@ act() {
         echo "WOULD $desc"
     fi
 }
+
+if [ "$LINK_VENV" = 1 ]; then
+    # Repair-only mode: create missing .venv links and stop. No prune, no
+    # worktree removal, no branch deletion — a fresh lane tree at the base tip
+    # classifies as REMOVABLE, and repairing its venv must not delete it.
+    for w in "${NOVENV[@]}"; do
+        # A dangling symlink (target moved) is replaced; a real directory is left alone,
+        # because a worktree with its own venv is a deliberate choice, not a defect.
+        if [ -L "$w/.venv" ]; then act "rm dangling $w/.venv" rm -f "$w/.venv"; fi
+        [ -d "$w/.venv" ] && continue
+        act "ln -s $MAIN/.venv $w/.venv" ln -s "$MAIN/.venv" "$w/.venv"
+    done
+    if [ "$EXECUTE" = 0 ] && [ ${#NOVENV[@]} -gt 0 ]; then
+        echo
+        echo "dry-run: re-run with --execute to apply the actions above"
+    fi
+    exit "$FAILED"
+fi
 
 remove_missing() {
     # Re-check at action time: the directory must still be absent. --force is
@@ -388,18 +417,7 @@ for b in "${!SUPERSEDED[@]}"; do
     fi
 done
 
-if [ "$LINK_VENV" = 1 ]; then
-    for w in "${NOVENV[@]}"; do
-        [ -d "$w" ] || continue   # removed earlier in this same run
-        # A dangling symlink (target moved) is replaced; a real directory is left alone,
-        # because a worktree with its own venv is a deliberate choice, not a defect.
-        if [ -L "$w/.venv" ]; then act "rm dangling $w/.venv" rm -f "$w/.venv"; fi
-        [ -d "$w/.venv" ] && continue
-        act "ln -s $MAIN/.venv $w/.venv" ln -s "$MAIN/.venv" "$w/.venv"
-    done
-fi
-
-if [ "$EXECUTE" = 0 ] && { [ ${#MISSING[@]} -gt 0 ] || [ ${#REMOVABLE[@]} -gt 0 ] || { [ "$LINK_VENV" = 1 ] && [ ${#NOVENV[@]} -gt 0 ]; }; }; then
+if [ "$EXECUTE" = 0 ] && { [ ${#MISSING[@]} -gt 0 ] || [ ${#REMOVABLE[@]} -gt 0 ]; }; then
     echo
     echo "dry-run: re-run with --execute to apply the actions above"
 fi
