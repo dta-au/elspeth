@@ -2733,7 +2733,7 @@ describe("sessionStore", () => {
       ]);
     });
 
-    it.each(["proposal_validation_failed", "proposal_argument_invalid", "proposal_no_change", "proposal_required_controls_changed"])(
+    it.each(["proposal_validation_failed", "proposal_argument_invalid", "proposal_no_change", "proposal_required_controls_changed", "proposal_tool_not_eligible"])(
       "refreshes terminal proposals after %s and retains error details",
       async (errorType) => {
         const api = await import("@/api/client");
@@ -2763,7 +2763,7 @@ describe("sessionStore", () => {
       },
     );
 
-    it.each(["proposal_argument_invalid", "proposal_no_change", "proposal_required_controls_changed"])(
+    it.each(["proposal_argument_invalid", "proposal_no_change", "proposal_required_controls_changed", "proposal_tool_not_eligible"])(
       "keeps %s refusal detail when refresh fails",
       async (errorType) => {
         const api = await import("@/api/client");
@@ -2783,7 +2783,7 @@ describe("sessionStore", () => {
       },
     );
 
-    it.each(["proposal_argument_invalid", "proposal_no_change", "proposal_required_controls_changed"])(
+    it.each(["proposal_argument_invalid", "proposal_no_change", "proposal_required_controls_changed", "proposal_tool_not_eligible"])(
       "does not publish delayed %s refresh into a different session",
       async (errorType) => {
         const api = await import("@/api/client");
@@ -2804,7 +2804,7 @@ describe("sessionStore", () => {
       },
     );
 
-    it.each(["proposal_argument_invalid", "proposal_no_change", "proposal_required_controls_changed"])(
+    it.each(["proposal_argument_invalid", "proposal_no_change", "proposal_required_controls_changed", "proposal_tool_not_eligible"])(
       "does not publish delayed %s refresh after the same session is reselected",
       async (errorType) => {
         const api = await import("@/api/client");
@@ -2831,6 +2831,29 @@ describe("sessionStore", () => {
         expect(useSessionStore.getState().proposalActionPendingIds).toEqual([]);
       },
     );
+
+    it("shows the backend sentence and drops the proposal when its tool cannot be accepted", async () => {
+      const api = await import("@/api/client");
+      const pending = makeCompositionProposal();
+      const rejected = makeCompositionProposal({ status: "rejected" });
+      const sentence =
+        "This tool cannot be accepted from a stored proposal, so nothing was applied. The proposal has been automatically rejected.";
+      // The accept route's exact 422 bytes, parsed by the real client over HTTP/2 (no status text).
+      const refusal = await api.parseResponse(new Response(
+        JSON.stringify({ detail: { detail: sentence, error_type: "proposal_tool_not_eligible", tool_name: pending.tool_name } }),
+        { status: 422, statusText: "", headers: { "Content-Type": "application/json" } },
+      )).catch((err: unknown) => err);
+      vi.mocked(api.acceptCompositionProposal).mockRejectedValue(refusal);
+      vi.mocked(api.fetchCompositionProposals).mockResolvedValue([rejected]);
+      useSessionStore.setState({ activeSessionId: pending.session_id, compositionProposals: [pending] });
+
+      await useSessionStore.getState().acceptProposal(pending.id);
+
+      expect(api.fetchCompositionProposals).toHaveBeenCalledWith(pending.session_id);
+      expect(useSessionStore.getState().compositionProposals).toEqual([rejected]);
+      expect(useSessionStore.getState().error).toBe(sentence);
+      expect(useSessionStore.getState().proposalActionPendingIds).toEqual([]);
+    });
 
     it("keeps a transient accept failure pending without a proposal refresh", async () => {
       const api = await import("@/api/client");
