@@ -140,6 +140,7 @@ from elspeth.web.provider_config_policy import web_llm_retry_budget_policy_error
 from elspeth.web.secrets.ref_policy import (
     allowed_secret_ref_fields,
     allowed_secret_ref_fields_text,
+    emitted_option_values_for_secret_placement,
 )
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy
 from elspeth.web.sessions.protocol import SessionOperationAuthority
@@ -3537,21 +3538,37 @@ def _secret_ref_placement_error(
     plugin_name: str,
     options: dict[str, Any],
 ) -> str | None:
-    """Return a policy error for secret_ref markers in non-credential fields."""
+    """Return a policy error for secret_ref markers in non-credential fields.
+
+    A marker inside an option whose value is written to output is refused
+    whatever its own key, with that option's declared reason.
+    """
     secret_ref_placement_violations = collect_disallowed_secret_ref_markers(
         options,
         additional_allowed_fields=allowed_secret_ref_fields(plugin_type, plugin_name),
+        emitted_option_values=emitted_option_values_for_secret_placement(plugin_type, plugin_name, options),
     )
     if not secret_ref_placement_violations:
         return None
 
-    violation_text = ", ".join(f"{v.field_path} -> {v.secret_name}" for v in secret_ref_placement_violations)
-    allowed_text = allowed_secret_ref_fields_text(plugin_type, plugin_name)
-    return (
-        f"Invalid secret_ref placement for {plugin_type} '{plugin_name}': {violation_text}; "
-        "only credential-bearing fields may carry secret_ref markers. "
-        f"Allowed credential-bearing fields: {allowed_text}."
+    parts: list[str] = []
+    key_violations = [v for v in secret_ref_placement_violations if v.emitted_reason is None]
+    if key_violations:
+        violation_text = ", ".join(f"{v.field_path} -> {v.secret_name}" for v in key_violations)
+        allowed_text = allowed_secret_ref_fields_text(plugin_type, plugin_name)
+        parts.append(
+            f"Invalid secret_ref placement for {plugin_type} '{plugin_name}': {violation_text}; "
+            "only credential-bearing fields may carry secret_ref markers. "
+            f"Allowed credential-bearing fields: {allowed_text}."
+        )
+    parts.extend(
+        f"Invalid secret_ref placement for {plugin_type} '{plugin_name}': {v.field_path} -> {v.secret_name} "
+        f"is inside an option whose value is written to output ({v.emitted_reason}); a secret reference "
+        "cannot be placed in such an option. Use a literal non-secret value there."
+        for v in secret_ref_placement_violations
+        if v.emitted_reason is not None
     )
+    return " ".join(parts)
 
 
 _WEB_ONLY_SOURCE_KEYS = frozenset({"blob_ref", SOURCE_AUTHORING_KEY})

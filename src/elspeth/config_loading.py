@@ -208,6 +208,7 @@ def _declared_emitted_options(plugin_name: str) -> dict[str, list[tuple[str, str
     later by the plugin factory with better context than this guard could give.
     """
     from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
+    from elspeth.plugins.infrastructure.output_naming import output_naming_option_fields
 
     manager = get_shared_plugin_manager()
     registries: tuple[tuple[str, list[Any]], ...] = (
@@ -225,16 +226,8 @@ def _declared_emitted_options(plugin_name: str) -> dict[str, list[tuple[str, str
             for option_name, reason in explicitly_emitted.items():
                 declared.setdefault(option_name, []).append((kind, reason))
             if kind == "transform":
-                for option_name in plugin_class.output_naming_config_keys:
-                    if option_name in explicitly_emitted:
-                        continue
-                    declared.setdefault(option_name, []).append(
-                        (
-                            kind,
-                            "this option names a field the transform writes, so its value becomes "
-                            "a key in row data and a column in downstream artifacts",
-                        )
-                    )
+                for option_name, reason in output_naming_option_fields(plugin_class).items():
+                    declared.setdefault(option_name, []).append((kind, reason))
     return declared
 
 
