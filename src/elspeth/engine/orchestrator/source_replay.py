@@ -35,11 +35,12 @@ from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.contracts.source_read_verification import SourceReadVerificationPolicy
 from elspeth.contracts.type_normalization import CONTRACT_TYPE_MAP
 from elspeth.contracts.types import NodeID
-from elspeth.core.canonical import sanitize_for_canonical, stable_hash
+from elspeth.core.canonical import stable_hash
 from elspeth.core.checkpoint.serialization import checkpoint_loads
 from elspeth.core.landscape.row_data import RowDataState
 from elspeth.core.landscape.schema import SOURCE_COMPLETE_LIFECYCLE_STATES
 from elspeth.core.operations import track_operation
+from elspeth.core.quarantine_storable import storable_quarantine_row
 from elspeth.engine.orchestrator.quarantine_router import _bound_quarantine_error
 from elspeth.engine.orchestrator.schema_reconstruction import reconstruct_schema_from_json
 from elspeth.engine.orchestrator.source_read_verification import source_load_input_data, source_read_verification_policy
@@ -158,7 +159,7 @@ def _verified_rows(source: SourceProtocol, ctx: PluginContext, audited: AuditedS
             if (
                 live.source_row_index != recorded.source_row_index
                 or live.is_quarantined != recorded.is_quarantined
-                or stable_hash(sanitize_for_canonical(live.row) if live.is_quarantined else live.row) != stable_hash(recorded.row)
+                or stable_hash(storable_quarantine_row(live.row).value if live.is_quarantined else live.row) != stable_hash(recorded.row)
                 or (_bound_quarantine_error(live.quarantine_error) if live.quarantine_error is not None else None)
                 != recorded.quarantine_error
                 or live.quarantine_destination != recorded.quarantine_destination

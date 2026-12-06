@@ -26,7 +26,6 @@ from elspeth.contracts.errors import ExecutionError, RunLeadershipLostError, Sou
 from elspeth.contracts.scheduler import BarrierEmission, SchedulerEventType, SourceIngestSpec, TokenWorkStatus
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.types import NodeID
-from elspeth.core.canonical import sanitize_for_canonical
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import (
@@ -39,6 +38,7 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     tokens_table,
 )
+from elspeth.core.quarantine_storable import storable_quarantine_row
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.tokens import ingest_source_quarantine, quarantine_pipeline_row
 from tests.fixtures.landscape import leader_token_for, make_factory, make_landscape_db
@@ -136,7 +136,7 @@ def test_one_transaction_records_row_token_failed_state_divert_and_parked_handof
 
 @pytest.mark.parametrize(
     "row",
-    [sanitize_for_canonical({"x": float("nan")}), ["not", "an", "object"], 42],
+    [storable_quarantine_row({"x": float("nan")}).value, ["not", "an", "object"], 42],
     ids=["sanitised_non_finite_value", "list_row", "scalar_row"],
 )
 def test_parked_payload_round_trips_to_the_exact_live_audit_row(harness: _Harness, row: object) -> None:

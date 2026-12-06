@@ -886,6 +886,13 @@ class TransformErrorReason(TypedDict):
     skipped_non_finite_indices: NotRequired[list[int]]  # Row indices with non-finite values
 
 
+@dataclass(frozen=True, slots=True)
+class QuarantineSubstitution:
+    path: str
+    type: str
+    repr: str
+
+
 class SourceQuarantineReason(TypedDict):
     """Reason for source quarantine routing.
 

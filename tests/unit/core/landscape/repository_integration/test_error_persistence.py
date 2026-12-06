@@ -14,7 +14,6 @@ from tests.fixtures.landscape import claim_test_work_item, ingest_quarantine_row
 
 from elspeth.contracts.enums import NodeType, RoutingMode
 from elspeth.contracts.schema import SchemaConfig
-from elspeth.core.canonical import sanitize_for_canonical
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.lineage import explain
@@ -24,6 +23,7 @@ from elspeth.core.landscape.schema import (
     transform_errors_table,
     validation_errors_table,
 )
+from elspeth.core.quarantine_storable import storable_quarantine_row
 
 # Shared schema config for tests
 DYNAMIC_SCHEMA = SchemaConfig.from_dict({"mode": "observed"})
@@ -438,7 +438,7 @@ class TestErrorEventExplainQuery:
             factory,
             run_id=run_id,
             source_node_id=source_node.node_id,
-            row=sanitize_for_canonical(raw_row),
+            row=storable_quarantine_row(raw_row).value,
             error="Row contains NaN",
             validation_error_id=error_token.error_id,
         ).token

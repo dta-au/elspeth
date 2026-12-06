@@ -351,64 +351,57 @@ class TestNonePassthroughAndNaTDetection:
             _normalize_value(np.array(float("nan")))
 
 
-class TestSanitizeForCanonicalNumpyEdgeCases:
-    """Kill survivors on line 281-282 of sanitize_for_canonical.
-
-    Line 281: ``isinstance(obj, np.floating) and not math.isfinite(float(obj))``
-        Mutant: comparison operator changes on the isinstance or isfinite check.
-        Tests ensure numpy floating NaN/Inf are sanitized to None while normal
-        numpy floats pass through unchanged.
-    """
+class TestStorableQuarantineNumpyEdgeCases:
+    """Quarantine preserves finite NumPy scalars and replaces non-finite values."""
 
     def test_numpy_float64_nan_sanitized_to_none(self) -> None:
         """np.float64 NaN must be replaced with None."""
-        from elspeth.core.canonical import sanitize_for_canonical
+        from elspeth.core.quarantine_storable import storable_quarantine_row
 
-        result = sanitize_for_canonical(np.float64("nan"))
+        result = storable_quarantine_row(np.float64("nan")).value
         assert result is None
 
     def test_numpy_float64_positive_inf_sanitized_to_none(self) -> None:
         """np.float64 +Inf must be replaced with None."""
-        from elspeth.core.canonical import sanitize_for_canonical
+        from elspeth.core.quarantine_storable import storable_quarantine_row
 
-        result = sanitize_for_canonical(np.float64("inf"))
+        result = storable_quarantine_row(np.float64("inf")).value
         assert result is None
 
     def test_numpy_float64_negative_inf_sanitized_to_none(self) -> None:
         """np.float64 -Inf must be replaced with None."""
-        from elspeth.core.canonical import sanitize_for_canonical
+        from elspeth.core.quarantine_storable import storable_quarantine_row
 
-        result = sanitize_for_canonical(np.float64("-inf"))
+        result = storable_quarantine_row(np.float64("-inf")).value
         assert result is None
 
     def test_numpy_float32_nan_sanitized_to_none(self) -> None:
         """np.float32 NaN must also be caught (subtype of np.floating)."""
-        from elspeth.core.canonical import sanitize_for_canonical
+        from elspeth.core.quarantine_storable import storable_quarantine_row
 
-        result = sanitize_for_canonical(np.float32("nan"))
+        result = storable_quarantine_row(np.float32("nan")).value
         assert result is None
 
     def test_numpy_float64_normal_value_passes_through(self) -> None:
         """Normal np.float64 must NOT be sanitized — pass through unchanged."""
-        from elspeth.core.canonical import sanitize_for_canonical
+        from elspeth.core.quarantine_storable import storable_quarantine_row
 
-        result = sanitize_for_canonical(np.float64(42.0))
-        # sanitize_for_canonical doesn't convert types, just replaces non-finite
+        result = storable_quarantine_row(np.float64(42.0)).value
         assert float(result) == 42.0
 
     def test_numpy_float64_zero_passes_through(self) -> None:
         """np.float64(0.0) is finite and must pass through."""
-        from elspeth.core.canonical import sanitize_for_canonical
+        from elspeth.core.quarantine_storable import storable_quarantine_row
 
-        result = sanitize_for_canonical(np.float64(0.0))
+        result = storable_quarantine_row(np.float64(0.0)).value
         assert float(result) == 0.0
 
     def test_sanitize_nested_dict_with_numpy_nan(self) -> None:
         """Nested structures containing np.floating NaN are recursively sanitized."""
-        from elspeth.core.canonical import sanitize_for_canonical
+        from elspeth.core.quarantine_storable import storable_quarantine_row
 
         data = {"a": np.float64(1.0), "b": {"c": np.float64("nan")}, "d": [np.float32("inf")]}
-        result = sanitize_for_canonical(data)
+        result = storable_quarantine_row(data).value
 
         assert float(result["a"]) == 1.0
         assert result["b"]["c"] is None
