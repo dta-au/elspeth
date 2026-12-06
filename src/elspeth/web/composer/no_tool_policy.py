@@ -1329,6 +1329,8 @@ def _tool_failure_detail(payload: Mapping[str, Any]) -> str:
             match first_error:
                 case {"message": message}:
                     return f": {message}"
+    if "error" in payload:
+        return f": {payload['error']}"
     return "."
 
 
