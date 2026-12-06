@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import elspeth
+from tests.helpers.tree_gate import iter_gate_files
 
 _PACKAGE_ROOT = Path(elspeth.__file__).resolve().parent
 _REJECTION_HELPERS = frozenset({"_prepend_rejection_entry", "_rejection_only_validation"})
@@ -99,9 +100,16 @@ def _enumerate(source: str, path: str) -> Iterator[_Found]:
     yield from found
 
 
+def _package_files() -> list[Path]:
+    """Every gate-visible module of the package, through the walk authority."""
+    files = list(iter_gate_files(_PACKAGE_ROOT))
+    assert files, f"the walk under {_PACKAGE_ROOT} scanned nothing"
+    return files
+
+
 def _package_sites() -> list[_Found]:
     found: list[_Found] = []
-    for file in sorted(_PACKAGE_ROOT.rglob("*.py")):
+    for file in _package_files():
         found.extend(_enumerate(file.read_text(encoding="utf-8"), file.relative_to(_PACKAGE_ROOT).as_posix()))
     return found
 
@@ -279,7 +287,7 @@ def _check_to_tool_result_replaces_data_only(found: _Found) -> bool:
 
 def _tool_outcome_construction_paths() -> set[str]:
     paths: set[str] = set()
-    for file in sorted(_PACKAGE_ROOT.rglob("*.py")):
+    for file in _package_files():
         tree = ast.parse(file.read_text(encoding="utf-8"))
         if any(isinstance(node, ast.Call) and _callee(node) == "_ToolOutcome" for node in ast.walk(tree)):
             paths.add(file.relative_to(_PACKAGE_ROOT).as_posix())
