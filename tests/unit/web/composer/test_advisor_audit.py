@@ -24,11 +24,13 @@ from structlog.typing import FilteringBoundLogger
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.literal_values import literal_values
 from elspeth.web.composer import advisor_audit
 from elspeth.web.composer.advisor_audit import (
     ADVISOR_CHECKPOINT_PASS_AUDIT_KIND,
     ADVISOR_TERMINAL_PUBLICATION_AUDIT_KIND,
     AdvisorCheckpointPassRecord,
+    AdvisorTerminalBlockReason,
     AdvisorTerminalPublication,
     advisor_checkpoint_pass_audit_envelope,
     advisor_terminal_publication_audit_envelope,
@@ -37,6 +39,21 @@ from elspeth.web.composer.advisor_audit import (
 )
 from elspeth.web.coordination.contracts import SessionOperationContext, SessionOperationFence, SessionOperationKind
 from elspeth.web.sessions.protocol import SessionServiceProtocol
+
+
+def test_terminal_publication_admits_every_declared_block_reason() -> None:
+    reasons = literal_values(AdvisorTerminalBlockReason)
+    admitted: list[str] = []
+    for reason in reasons:
+        try:
+            publication = AdvisorTerminalPublication(
+                branch="terminal_block", reason=reason, preflight_shape="green", findings_backend_authored=False
+            )
+        except AuditIntegrityError:
+            continue
+        assert publication.reason is not None
+        admitted.append(publication.reason)
+    assert tuple(admitted) == reasons
 
 
 def _context(session_id: str) -> SessionOperationContext:

@@ -6,18 +6,23 @@ import asyncio
 import hashlib
 import json
 import threading
+from typing import Literal
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import select
 
+from elspeth.contracts import prompt_guard as guard_contracts
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.prompt_guard import (
     PROMPT_GUARD_TRUST_KEY,
     PromptGuardCall,
     PromptGuardCallResult,
     PromptGuardDecision,
+    PromptGuardMode,
     PromptGuardRequest,
+    PromptGuardRole,
     PromptGuardTrust,
     detach_prompt_guard_messages,
 )
@@ -58,6 +63,56 @@ class _GuardClient(SingleCallPromptGuardClient):
     async def inspect_call(self, call: PromptGuardCall) -> PromptGuardCallResult:
         self.requests.append(request_from_call(call))
         return PromptGuardCallResult(self.decision)
+
+
+@pytest.mark.parametrize("role", (*literal_values(PromptGuardRole), "foreign_role"))
+def test_request_admits_only_owned_roles(role):
+    if role == "foreign_role":
+        with pytest.raises(AuditIntegrityError, match="target is outside its closed vocabulary"):
+            PromptGuardRequest(role, "prompt", (), "a" * 64)
+    else:
+        assert PromptGuardRequest(role, "prompt", (), "a" * 64).role == role
+
+
+@pytest.mark.parametrize(
+    "disposition,reason",
+    [
+        ("allow", "clean"),
+        ("blocked", "policy_blocked"),
+        ("unavailable", "timeout"),
+        ("cancelled", "cancelled"),
+        ("debug_bypass", "guard_not_configured"),
+    ],
+)
+def test_decision_admits_coherent_owned_pairs_and_refuses_other_reasons(disposition, reason):
+    assert PromptGuardDecision(disposition, reason).disposition == disposition
+    with pytest.raises(AuditIntegrityError, match="closed coherent vocabulary"):
+        PromptGuardDecision(disposition, "foreign_reason")
+
+
+def test_decision_refuses_foreign_disposition() -> None:
+    with pytest.raises(AuditIntegrityError, match="closed coherent vocabulary"):
+        PromptGuardDecision("foreign_disposition", "clean")
+
+
+def test_every_guard_disposition_requires_an_explicit_reason_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    def assert_total() -> None:
+        dispositions = set(literal_values(guard_contracts.PromptGuardDisposition))
+        keys = guard_contracts._PROMPT_GUARD_REASONS_BY_DISPOSITION.keys()
+        assert keys == dispositions, f"Missing policies: {sorted(dispositions - keys)}, extra policies: {sorted(keys - dispositions)}"
+
+    assert_total()
+    with monkeypatch.context() as change:
+        extended = Literal[*literal_values(guard_contracts.PromptGuardDisposition), "future_disposition"]
+        change.setattr(guard_contracts, "PromptGuardDisposition", extended)
+        with pytest.raises(AssertionError, match="future_disposition"):
+            assert_total()
+    assert_total()
+
+
+def test_guard_disposition_reason_policy_rejects_assignment() -> None:
+    with pytest.raises(TypeError):
+        guard_contracts._PROMPT_GUARD_REASONS_BY_DISPOSITION["allow"] = ("clean",)
 
 
 @pytest.fixture
@@ -150,8 +205,8 @@ async def test_configured_refusal_is_terminal_and_cannot_be_debug_bypassed(autho
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode,disposition", [("required", "unavailable"), ("debug-when-unconfigured", "debug_bypass")])
-async def test_unconfigured_requires_explicit_named_debug_mode_with_distinct_audit(authority, mode, disposition):
+@pytest.mark.parametrize("mode", literal_values(PromptGuardMode))
+async def test_unconfigured_requires_explicit_named_debug_mode_with_distinct_audit(authority, mode):
     engine, _service, owner, coordinator = authority
     custody = owner.mint(ProviderInvocationFamily.PRIMARY)
 
@@ -170,7 +225,7 @@ async def test_unconfigured_requires_explicit_named_debug_mode_with_distinct_aud
             await check()
     else:
         await check()
-    assert _checks(engine)[0]["disposition"] == disposition
+    assert _checks(engine)[0]["disposition"] == ("debug_bypass" if mode == "debug-when-unconfigured" else "unavailable")
     assert _checks(engine)[0]["adapter"] == "unconfigured"
     assert custody.attempt is None
     coordinator.assert_completed()

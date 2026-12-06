@@ -19,9 +19,11 @@ from elspeth.contracts.composer_interpretation import (
     InterpretationKind,
     InterpretationSource,
 )
+from elspeth.contracts.composer_state import EdgeType
 from elspeth.contracts.enums import OutputMode, is_llm_authored_creation_modality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.sink import FILE_SINK_PLUGIN_SLASH_TEXT
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.core.blobs_inline import BLOB_INLINE_AGGREGATE_BYTE_CAP, BLOB_INLINE_PER_REF_BYTE_CAP
@@ -2694,7 +2696,7 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
                         "to_node": {"type": "string"},
                         "edge_type": {
                             "type": "string",
-                            "enum": ["on_success", "on_error", "route_true", "route_false", "fork"],
+                            "enum": list(literal_values(EdgeType)),
                         },
                         "label": {"type": ["string", "null"]},
                     },

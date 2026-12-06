@@ -163,6 +163,7 @@ from elspeth.web.execution.errors import (
     ExecutionApprovalRequired,
     ExecutionReadinessError,
     MalformedBlobRefError,
+    NoCompositionStateError,
     PathAllowlistViolationError,
     PipelineValidationError,
     RunSessionIntegrityError,
@@ -219,7 +220,7 @@ from elspeth.web.plugin_policy.validation import validate_plugin_policy
 from elspeth.web.provider_config_policy import web_llm_retry_budget_policy_error
 from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.secrets.wiring_policy import runtime_secret_wiring_policy
-from elspeth.web.sessions.converters import state_from_committed_record, state_from_record
+from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.prompt_file_review import (
     PromptFileReviewStale,
     PromptReviewSnapshot,
@@ -1566,7 +1567,7 @@ class ExecutionServiceImpl:
         catalog_sha = self._openrouter_catalog_sha256
         if catalog_sha is None:
             raise RuntimeError("ExecutionServiceImpl has no OpenRouter catalog snapshot")
-        state = state_from_record(self._call_async(self._session_service.get_state_in_session(state_id, session_id)))
+        state = state_from_committed_record(self._call_async(self._session_service.get_state_in_session(state_id, session_id)))
         executable_config = cast(dict[str, Any], deep_thaw(frozen.executable_config))
         # Durable execution replaces path sources with content-addressed retained
         # paths. Predict that exact path without creating a retained copy while
@@ -1688,13 +1689,13 @@ class ExecutionServiceImpl:
         """Validate and compile a state for a human approval request."""
         if session_operation_context.fence.session_id != str(session_id):
             raise ValueError("approval binding context belongs to a different session")
+        # Check ownership before reading a saved state; an unreadable owned row
+        # is an integrity failure, not a missing one.
         try:
-            record = await self._session_service.get_state(state_id)
-        except ValueError as exc:
+            record = await self._session_service.get_state(state_id, visible_session_id=session_id)
+        except CompositionStateNotFoundError as exc:
             raise StateAccessError(str(state_id)) from exc
-        if record.session_id != session_id:
-            raise StateAccessError(str(state_id))
-        authored = state_from_record(record)
+        authored = state_from_committed_record(record)
         semantic_errors, _, semantic_contracts = validate_semantic_contracts(authored)
         if semantic_errors:
             raise SemanticContractViolationError(entries=semantic_errors, contracts=semantic_contracts)
@@ -2642,13 +2643,13 @@ class ExecutionServiceImpl:
             # Filter visibility before effective hydration. Missing and foreign
             # checkpoints must be indistinguishable, even if a foreign row is corrupt.
             try:
-                state_record = await self._session_service.get_state(state_id, visible_session_id=session_id, for_execution=True)
+                state_record = await self._session_service.get_state(state_id, visible_session_id=session_id)
             except CompositionStateNotFoundError as exc:
                 raise StateAccessError(str(state_id)) from exc
         else:
-            latest = await self._session_service.get_current_state(session_id, for_execution=True)
+            latest = await self._session_service.get_current_state(session_id)
             if latest is None:
-                raise ValueError(f"No composition state exists for session {session_id}")
+                raise NoCompositionStateError(f"No composition state exists for session {session_id}")
             state_record = latest
 
         # An unreadable owned row is an integrity failure, not absence or policy refusal.
@@ -3886,7 +3887,7 @@ class ExecutionServiceImpl:
                 ),
             )
 
-        composition_state = state_from_record(state_record)
+        composition_state = state_from_committed_record(state_record)
         return await self.validate_state(
             composition_state,
             session_operation_context=session_operation_context,
@@ -4019,18 +4020,16 @@ class ExecutionServiceImpl:
         user_id and auth_provider_type to prevent cross-provider access
         when user_id namespaces overlap between providers.
         """
-        # Tier-3 boundary: ``UUID(run_id)`` raises ValueError on a malformed
-        # run id, and ``get_run`` raises a bare ValueError when no run row
-        # matches. Both are legitimate external not-found cases — the caller
-        # maps them to an IDOR-safe 4004 close.
-        run = await self._session_service.get_run(UUID(run_id))
+        try:
+            parsed_run_id = UUID(run_id)
+        except ValueError:
+            return False
+        run = await self._session_service.get_run(parsed_run_id)
         # Tier-1 invariant: an existing run's ``session_id`` FK MUST resolve to
         # a sessions row. If it does not, that is referential corruption of our
         # own sessions DB, not hostile client input. ``get_session`` signals
-        # this as ``SessionNotFoundError`` (a ValueError subclass); we re-raise
-        # it as a non-ValueError integrity error so the ownership-check caller's
-        # broad ``except ValueError`` cannot silently collapse Tier-1 corruption
-        # into a benign "Run not found" response.
+        # this as ``SessionNotFoundError``; translate it to the ownership
+        # integrity error rather than an IDOR-safe run absence.
         try:
             session = await self._session_service.get_session(run.session_id)
         except SessionNotFoundError as exc:
@@ -4518,7 +4517,7 @@ class ExecutionServiceImpl:
                                 self._session_service.get_state_in_session(admitted_run.state_id, admitted_run.session_id)
                             )
                             prompt_snapshots = self._assert_state_prompt_file_approvals(
-                                state_from_record(admitted_state),
+                                state_from_committed_record(admitted_state),
                                 session_id=admitted_run.session_id,
                                 session_operation_context=session_operation_context,
                                 admitted_contents=admitted_by_blob,

@@ -9,8 +9,10 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Literal, Protocol, runtime_checkable
 
+from elspeth.contracts.literal_values import literal_values
+
 SecretScope = Literal["user", "server", "org"]
-_ALLOWED_SECRET_SCOPES = frozenset({"user", "server", "org"})
+_ALLOWED_SECRET_SCOPES = frozenset(literal_values(SecretScope))
 _LOWERCASE_HEX = frozenset("0123456789abcdef")
 
 SecretUnavailabilityReason = Literal[
@@ -27,20 +29,12 @@ prevents any code path from interpolating env-var or candidate-secret
 values into the response, mechanically enforcing the audit-hygiene
 constraint that ``/api/secrets`` must not echo secret content.
 
-Adding a new reason: widen this Literal AND ``_ALLOWED_UNAVAILABILITY_REASONS``
-in the same commit.  Per the project's no-legacy-code policy, every
-producer of ``SecretInventoryItem`` updates to populate it in the same
-commit; never extend the Literal without enumerating where the new
-reason is produced.
+When adding a reason, widen this Literal and update the relevant
+``SecretInventoryItem`` producers in the same commit. Runtime admission
+follows this Literal.
 """
 
-_ALLOWED_UNAVAILABILITY_REASONS = frozenset(
-    {
-        "fingerprint_resolver_not_configured",
-        "env_var_not_set",
-        "value_decryption_failed",
-    }
-)
+_ALLOWED_UNAVAILABILITY_REASONS = frozenset(literal_values(SecretUnavailabilityReason))
 
 
 def _validate_secret_scope(owner: str, scope: SecretScope) -> None:
@@ -188,10 +182,17 @@ class SecretInventoryItem:
 
 @dataclass(frozen=True, slots=True)
 class SecretRefPlacementViolation:
-    """A deferred secret marker appeared outside a credential-bearing field."""
+    """A deferred secret marker appeared outside a credential-bearing field.
+
+    ``emitted_reason`` is set when the marker sits inside a plugin option whose
+    value is written to output (an ``EmittedToOutput`` declaration). It carries
+    that declaration's reason, so the refusal can say why the field is not a
+    credential field even though its own key looks like one.
+    """
 
     field_path: str
     secret_name: str
+    emitted_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

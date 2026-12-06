@@ -165,8 +165,8 @@ def test_plugin_failure_routes_after_eligible_attempts(failure_type: type[Except
         setup.db.close()
 
 
-@pytest.mark.parametrize("signal", ["item", "worker"])
-def test_ownership_refusal_inside_plugin_keeps_attempt_open_before_heartbeat_is_due(signal: str) -> None:
+@pytest.mark.parametrize("signal", ["item", "worker", "item-at-error-write"])
+def test_ownership_refusal_keeps_attempt_open_before_heartbeat_is_due(signal: str) -> None:
     transform = PassTransform(on_error="discard")
     transform.node_id = NODE_ID
     worker = "follower"
@@ -188,6 +188,8 @@ def test_ownership_refusal_inside_plugin_keeps_attempt_open_before_heartbeat_is_
             # process clock still reports no elapsed heartbeat interval.
             expire_lease(setup.db.engine, work_id, seconds_ago=10)
             assert setup.factory.scheduler.recover_expired_leases(coordination_token=setup.coordination_token, stall_budget_seconds=1) == 1
+            if signal == "item-at-error-write":
+                return TransformResult.error(reason={"reason": "contract_violation"})
             ctx.allocate_call_index()
             pytest.fail("the old generation allocated a call index")
 

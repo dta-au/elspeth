@@ -204,7 +204,7 @@ def test_untyped_failed_attempt_admission_leaves_the_active_attempt_for_exceptio
         trail.finish_attempt(phase, outcome, led_to=led_to, planner_code=planner_code)
     assert recorder.planner_attempts == ()
 
-    error = PipelinePlannerError("planner response was malformed", code="MALFORMED_RESPONSE")
+    error = PipelinePlannerError("planner response was malformed", code=ComposerPlannerCode.MALFORMED_RESPONSE)
     trail.finalize_active_exception(error)
     trail.finalize_active_exception(error)
     (attempt,) = recorder.planner_attempts

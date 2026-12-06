@@ -35,7 +35,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final, cast
+from typing import Final, Literal, TypedDict, cast
 
 from fastapi import HTTPException, Request
 from pydantic import ValidationError
@@ -53,7 +53,7 @@ from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.auth.models import UserIdentity
-from elspeth.web.composer.state import CompositionMetadataNameError, CompositionState
+from elspeth.web.composer.state import CompositionMetadataNameError, CompositionRestoreError, CompositionState
 from elspeth.web.composer.yaml_generator import generate_public_yaml
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.lifecycle import SessionOperationLease
@@ -83,6 +83,16 @@ SHARED_IMPORT_DESCRIPTION_PREFIX: Final = "imported from a shared link ("
 def shared_import_description(payload_digest: str) -> str:
     """The ``source_description`` an imported file records (readers match :data:`SHARED_IMPORT_DESCRIPTION_PREFIX`)."""
     return f"{SHARED_IMPORT_DESCRIPTION_PREFIX}{payload_digest})"
+
+
+SharedImportErrorType = Literal["shared_pipeline_name_not_text", "shared_pipeline_unreadable", "shared_import_unavailable"]
+
+
+class SharedImportErrorDetail(TypedDict):
+    """The body of a shared-link refusal this module raises: a stable error type and one sentence."""
+
+    error_type: SharedImportErrorType
+    detail: str
 
 
 class ImportNotAllowedError(Exception):
@@ -280,6 +290,20 @@ async def _copy_files(
         await lease.close()
 
 
+def unreadable_shared_composition(exc: CompositionRestoreError) -> HTTPException:
+    """The one refusal for a shared snapshot whose composition cannot be restored.
+
+    The view and the import answer alike: a stable 422 that no retry can fix.
+    A non-text saved name keeps its own error type.
+    """
+    detail: SharedImportErrorDetail
+    if type(exc) is CompositionMetadataNameError:
+        detail = {"error_type": "shared_pipeline_name_not_text", "detail": "The shared pipeline name must be text."}
+    else:
+        detail = {"error_type": "shared_pipeline_unreadable", "detail": "The shared pipeline cannot be read."}
+    return HTTPException(status_code=422, detail=detail)
+
+
 async def import_shared_snapshot(*, token: str, request: Request, user: UserIdentity) -> SharedImportResponse:
     """Import the shared graph behind ``token`` into a new session owned by ``user``.
 
@@ -291,9 +315,10 @@ async def import_shared_snapshot(*, token: str, request: Request, user: UserIden
         IntegrityError: a frozen file's bytes no longer match its sha256.
         AuditIntegrityError: the snapshot's file or sink path manifest is
             inconsistent (raised before any session exists).
-        HTTPException: 422 for an oversized pipeline or a saved name that is
-            not text, 503 when seeding is unwired, the quota refusals of the
-            upload route, and every refusal the YAML seeder raises.
+        HTTPException: 422 for an oversized pipeline, a saved name that is
+            not text or any other composition the reader refuses, 503 when
+            seeding is unwired, the quota refusals of the upload route, and
+            every refusal the YAML seeder raises.
 
     Everything up to the session's creation only reads. Any failure after
     it archives the new session and re-raises the original failure, even
@@ -310,11 +335,8 @@ async def import_shared_snapshot(*, token: str, request: Request, user: UserIden
     plan = _plan_bindings(snapshot.files, snapshot.sink_paths)
     try:
         composition = CompositionState.from_dict(snapshot.blob["composition_snapshot"])
-    except CompositionMetadataNameError as exc:
-        raise HTTPException(
-            status_code=422,
-            detail={"error_type": "shared_pipeline_name_not_text", "detail": "The shared pipeline name must be text."},
-        ) from exc
+    except CompositionRestoreError as exc:
+        raise unreadable_shared_composition(exc) from exc
     public_yaml = generate_public_yaml(composition)
     # Validate the request shape that does not depend on the new blob ids
     # (the YAML length cap) before anything is created. 422 matches what
@@ -333,10 +355,11 @@ async def import_shared_snapshot(*, token: str, request: Request, user: UserIden
     try:
         seed: LibraryStateSeeder = request.app.state.library_state_seeder
     except AttributeError as exc:
-        raise HTTPException(
-            status_code=503,
-            detail={"error_type": "shared_import_unavailable", "detail": "Importing a shared pipeline is unavailable"},
-        ) from exc
+        unavailable: SharedImportErrorDetail = {
+            "error_type": "shared_import_unavailable",
+            "detail": "Importing a shared pipeline is unavailable",
+        }
+        raise HTTPException(status_code=503, detail=unavailable) from exc
     settings: WebSettings = request.app.state.settings
     session_service: SessionServiceProtocol = request.app.state.session_service
     session = await create_session_with_cancellation_cleanup(session_service, user.user_id, title, settings.auth_provider)

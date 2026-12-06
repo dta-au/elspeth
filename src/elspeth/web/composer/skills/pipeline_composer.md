@@ -552,9 +552,10 @@ not the unchanged state the envelope's `version` names. Nothing changed, so
 <!-- taught:end -->
 
 <!-- taught:begin validation * validation.graph_repair_suggestions; validation * validation.graph_repair_suggestions[].* -->
-`graph_repair_suggestions` states the facts of a duplicate consumer and
-proposes no repair: `connection` (the connection read more than once),
-`affected_consumers` (the `id` of every step reading it), `code` and `reason`.
+`graph_repair_suggestions` is empty unless `validation.errors` includes a
+`duplicate_connection_consumer` error. Then it contains one entry with `code`
+and `reason`, and proposes no repair. Each matching error names its connection
+in `component` and its readers in `message`.
 One connection feeds one step. If the steps were meant to run one after
 another, re-point the later step's `input` at the earlier step's output
 connection with `upsert_node`: for a transform add `routing_only=true`, which

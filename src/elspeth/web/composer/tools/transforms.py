@@ -10,8 +10,10 @@ from typing import Annotated, Any, Final, Literal, TypedDict, cast
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, StrictFloat, TypeAdapter
 
+from elspeth.contracts.composer_state import EdgeType, NodeType
 from elspeth.contracts.enums import OutputMode
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.literal_values import literal_values
 from elspeth.core.config import RuntimeNodeName
 from elspeth.core.templates import MAX_JINJA_TEMPLATE_BYTES, template_size_refusal
 from elspeth.web.composer._producer_resolver import source_producer_id
@@ -35,9 +37,7 @@ from elspeth.web.composer.state import (
     CoalesceBranches,
     CompositionState,
     EdgeSpec,
-    EdgeType,
     NodeSpec,
-    NodeType,
     SourceSpec,
     ValidationEntry,
     _batch_aware_placement_error,
@@ -314,7 +314,7 @@ _UPSERT_NODE_DECLARATION_JSON_SCHEMA: dict[str, Any] = {
         "id": {"type": "string", "description": "Unique node identifier."},
         "node_type": {
             "type": "string",
-            "enum": ["transform", "gate", "aggregation", "coalesce", "row_union", "queue", "collector"],
+            "enum": list(literal_values(NodeType)),
             "description": (
                 "Node kind. Choose transform for a per-row plugin, aggregation for a batch-aware plugin with optional triggers, "
                 "collector for a batch-aware plugin closing a declared EXPAND scope, gate for conditional routing or fan-out, "
@@ -579,7 +579,7 @@ _UPSERT_EDGE_DECLARATION = ToolDeclaration(
             "to_node": {"type": "string", "description": "Destination node ID or sink name."},
             "edge_type": {
                 "type": "string",
-                "enum": ["on_success", "on_error", "route_true", "route_false", "fork"],
+                "enum": list(literal_values(EdgeType)),
                 "description": (
                     "Connection kind. Use on_success for a direct success relationship; on_error only from a transform or "
                     "aggregation to a sink; route_true or route_false for gate routes; fork for a gate fan-out relationship. "

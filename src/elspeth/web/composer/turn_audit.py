@@ -192,7 +192,17 @@ def build_rejection_records(tool_outcomes: tuple[_ToolOutcome, ...]) -> tuple[Re
             )
         elif isinstance(outcome.response, ToolResult) and not outcome.response.success:
             errors = outcome.response.validation.errors
-            primary = next((entry for entry in errors if entry.error_code), errors[0] if errors else None)
+            # The refusal that failed the call leads ``errors`` as a
+            # ``rejected_mutation`` entry; the entries after it describe the
+            # unchanged draft. Record that refusal exactly as its producer
+            # stamped it, coded or not: a later coded entry is a standing-graph
+            # error, not why this call was refused. Only a failure with no
+            # leading refusal falls back to its first coded entry.
+            primary = (
+                errors[0]
+                if errors and errors[0].component == "rejected_mutation"
+                else next((entry for entry in errors if entry.error_code), errors[0] if errors else None)
+            )
             records.append(
                 RejectionRecord(
                     tool_call_id=outcome.call.id,

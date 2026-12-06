@@ -34,8 +34,9 @@ def test_composition_version_is_a_positive_exact_integer_on_construction_and_res
 def test_all_current_root_sections_are_required(field: str) -> None:
     raw: dict[str, object] = {**_authored().to_dict()}
     del raw[field]
-    with pytest.raises(KeyError, match=field):
+    with pytest.raises(CompositionRestoreError, match=f"missing required field '{field}'") as missing:
         CompositionState.from_dict(raw)
+    assert type(missing.value.__cause__) is KeyError
 
 
 @pytest.mark.parametrize("field", ["nodes", "edges", "outputs"])

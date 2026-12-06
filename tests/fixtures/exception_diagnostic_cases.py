@@ -543,6 +543,19 @@ DIAGNOSTIC_CASES = (
         "Actual pool timeout result preserves exact status or absence.",
         exercise_plugin_status_code,
     ),
+    *_structured_cases(
+        errors.BucketRegionRetryableError,
+        {"code": "fixed-code", "flight_id": "fixed-flight", "inherited": False},
+        {
+            "flight_id": ("flight-alpha", "flight-omega"),
+            "inherited": (False, True),
+        },
+    ),
+    *_structured_cases(
+        errors.VerifiedDocumentRetryableError,
+        {"message": "fixed-message", "flight_id": "fixed-flight"},
+        {"flight_id": ("flight-alpha", "flight-omega")},
+    ),
     *_text_cases(errors.RuntimePreflightFailedError, _PREFLIGHT, "plugin_name", "provider"),
     _message_case(
         errors.RuntimePreflightFailedError,

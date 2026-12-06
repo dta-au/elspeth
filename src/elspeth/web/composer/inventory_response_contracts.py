@@ -143,7 +143,7 @@ def _config_field(value: object) -> InventoryConfigField:
         _text(row["type"]),
         _boolean(row["required"]),
         _nullable_text(row["description"]),
-        parse_default(row["default"]),
+        parse_default(row["default"], label="Plugin config default"),
     )
 
 

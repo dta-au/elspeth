@@ -3666,7 +3666,7 @@ async def test_omitted_draft_resolves_staged_invented_source_draft(
     assistance = CSVSource.get_agent_assistance()
     assert assistance is not None
     hints = " ".join(assistance.composer_hints)
-    assert "omit llm_draft" in hints
+    assert "let the server supply the draft" in hints
     assert "server uses the exact staged source draft" in hints
     assert "llm_draft equal to the exact CSV text" not in hints
 

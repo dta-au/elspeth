@@ -81,7 +81,11 @@ from elspeth.web.paths import is_local_path_value, require_mcp_root_context
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from elspeth.web.plugin_policy.validation import PolicyValidationStage, validate_plugin_policy
-from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields, allowed_secret_ref_fields_text
+from elspeth.web.secrets.ref_policy import (
+    allowed_secret_ref_fields,
+    allowed_secret_ref_fields_text,
+    emitted_option_values_for_secret_placement,
+)
 from elspeth.web.secrets.service import ScopedSecretResolver
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy, secret_wiring_authorization_error
 
@@ -739,8 +743,8 @@ def _secret_ref_exists(
     # Adjudication candidate: nominal admission of an owned dependency; the
     # runtime-checkable Protocol is intentionally not an authority check.
     if not isinstance(secret_service, ScopedSecretResolver):
-        raise TypeError("Scoped secret validation requires the owned ScopedSecretResolver.resolve_scoped dependency")
-    return secret_service.resolve_scoped(user_id, name, scope) is not None
+        raise TypeError("Scoped secret validation requires the owned ScopedSecretResolver.has_ref_scoped dependency")
+    return secret_service.has_ref_scoped(user_id, name, scope)
 
 
 def validate_secret_evidence(
@@ -805,6 +809,7 @@ def validate_secret_evidence(
                 source.options,
                 env_ref_names,
                 additional_allowed_fields=allowed_secret_ref_fields("source", source.plugin),
+                emitted_option_values=emitted_option_values_for_secret_placement("source", source.plugin, source.options),
             )
             if disallowed:
                 disallowed_components.append((source_component, "source", source.plugin, disallowed))
@@ -825,6 +830,7 @@ def validate_secret_evidence(
                 node.options,
                 env_ref_names,
                 additional_allowed_fields=allowed_secret_ref_fields("transform", node_plugin),
+                emitted_option_values=emitted_option_values_for_secret_placement("transform", node_plugin, node.options),
             )
             if disallowed:
                 disallowed_components.append((node.id, "transform", node_plugin, disallowed))
@@ -837,6 +843,7 @@ def validate_secret_evidence(
                 output.options,
                 env_ref_names,
                 additional_allowed_fields=allowed_secret_ref_fields("sink", output.plugin),
+                emitted_option_values=emitted_option_values_for_secret_placement("sink", output.plugin, output.options),
             )
             if disallowed:
                 disallowed_components.append((output.name, "sink", output.plugin, disallowed))
@@ -904,6 +911,22 @@ def validate_secret_evidence(
                         suggestion=(
                             "Move the secret_ref marker to an actual credential field, or use a literal "
                             "non-secret value for wire-visible identity/configuration fields."
+                        ),
+                        error_code="disallowed_secret_ref",
+                    )
+                    if violation.emitted_reason is None
+                    else ValidationError(
+                        component_id=component_id,
+                        component_type=component_type,
+                        message=(
+                            f"Plugin '{plugin_name}' field '{violation.field_path}' contains secret_ref "
+                            f"'{violation.secret_name}' inside an option whose value is written to output "
+                            f"({violation.emitted_reason}). A secret reference cannot be placed in such an "
+                            "option, whatever its own field name."
+                        ),
+                        suggestion=(
+                            "Remove the secret_ref marker from this option and use a literal non-secret value; "
+                            "wire secrets only to the plugin's own credential fields."
                         ),
                         error_code="disallowed_secret_ref",
                     )

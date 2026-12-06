@@ -13,7 +13,7 @@ from elspeth.contracts.composer_interpretation import InterpretationKind, Interp
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer.progress import ComposerProgressRegistry
-from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.state import CompositionRestoreError, CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.config import WebSettings
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.execution.schemas import ValidationReadiness, ValidationResult
@@ -303,9 +303,10 @@ async def test_e2e_state_seed_route_surfaces_pending_review_cards(tmp_path: Path
 async def test_e2e_state_seed_route_rejects_invalid_state_json(tmp_path: Path, state: dict[str, object], missing_key: str) -> None:
     # Both failures look the same over HTTP. Check that the fixture reaches
     # its intended missing key rather than an earlier malformed section.
-    with pytest.raises(KeyError) as missing:
+    with pytest.raises(CompositionRestoreError) as missing:
         CompositionState.from_dict(state)
-    assert missing.value.args == (missing_key,)
+    assert type(missing.value.__cause__) is KeyError
+    assert missing.value.__cause__.args == (missing_key,)
 
     app, service = _make_app(tmp_path, e2e_state_seed_enabled=True)
     client = TestClient(app)

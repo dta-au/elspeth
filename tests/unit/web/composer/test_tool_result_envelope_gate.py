@@ -31,13 +31,13 @@ import importlib
 import json
 import re
 import typing
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, MutableSequence, Sequence
 from pathlib import Path
 from types import ModuleType
-from typing import NamedTuple, NotRequired, TypedDict
+from typing import NamedTuple, NotRequired, Required, TypedDict
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 from scripts.cicd.composer_teaching import (
     REPO_ROOT,
     WEB_SRC,
@@ -55,6 +55,7 @@ from scripts.cicd.composer_teaching import (
     validate_teaching_scopes,
 )
 
+from elspeth.contracts.composer_state import CompositionJsonObject
 from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.web.catalog.schemas import PluginSchemaInfo
 from elspeth.web.composer import discovery_response, pipeline_commit, provider_discovery_response, redaction, state, tool_batch
@@ -997,9 +998,7 @@ def _payload_keys(payload: type | None, prefix: str) -> list[str]:
     if payload is None:
         return []
     if typing.is_typeddict(payload):
-        # Full-state source names are dynamic, as on its component-source comprehension.
-        # Use that same entry path without changing other established path conventions.
-        return _typed_keys(payload, prefix, mapped_records=payload is common._FullPipelineStatePayload)
+        return _typed_keys(payload, prefix)
     assert issubclass(payload, BaseModel), f"{payload!r} is neither a TypedDict nor a pydantic model"
     return [f"{prefix}{name}" for name in payload.model_fields]
 
@@ -1712,6 +1711,98 @@ def test_typed_keys_recurse_through_nested_and_list_of_typed_dicts() -> None:
     ]
 
 
+class _MappedProbeLeaf(TypedDict):
+    label: str
+
+
+class _MappedProbeEntry(TypedDict):
+    name: str
+    nested: NotRequired[dict[str, _MappedProbeLeaf] | None]
+
+
+class _MappedProbePayload(TypedDict, total=False):
+    entries: Required[dict[str, _MappedProbeEntry]]
+    nullable_map: dict[str, _MappedProbeLeaf] | None
+    direct: _MappedProbeLeaf | None
+    sequence: list[_MappedProbeLeaf] | None
+    readonly_map: Mapping[str, _MappedProbeLeaf]
+    mutable_map: MutableMapping[str, _MappedProbeLeaf]
+    readonly_sequence: Sequence[_MappedProbeLeaf] | None
+    mutable_sequence: MutableSequence[_MappedProbeLeaf]
+
+
+class _NonTextMapProbeEntry(TypedDict):
+    entries: dict[int, _MappedProbeLeaf] | None
+
+
+class _NonTextMapProbePayload(TypedDict):
+    group: _NonTextMapProbeEntry
+
+
+class _NonTextMappingProbeEntry(TypedDict):
+    entries: Mapping[int, _MappedProbeLeaf]
+
+
+class _NonTextMappingProbePayload(TypedDict):
+    group: _NonTextMappingProbeEntry
+
+
+class _OpenContainerProbePayload(TypedDict):
+    scalars: dict[str, int]
+    scalar_mapping: Mapping[str, int]
+    json: JsonValue
+    options: CompositionJsonObject
+    unsupported_tuple: tuple[_MappedProbeLeaf, str]
+
+
+@pytest.mark.parametrize("walk", [_typed_keys, _payload_keys])
+def test_mapped_record_paths_include_dynamic_entries(walk: Callable[[type, str], list[str]]) -> None:
+    assert walk(_MappedProbePayload, "data.") == [
+        "data.entries",
+        "data.entries[].name",
+        "data.entries[].nested",
+        "data.entries[].nested[].label",
+        "data.nullable_map",
+        "data.nullable_map[].label",
+        "data.direct",
+        "data.direct.label",
+        "data.sequence",
+        "data.sequence[].label",
+        "data.readonly_map",
+        "data.readonly_map[].label",
+        "data.mutable_map",
+        "data.mutable_map[].label",
+        "data.readonly_sequence",
+        "data.readonly_sequence[].label",
+        "data.mutable_sequence",
+        "data.mutable_sequence[].label",
+    ]
+
+
+def test_mapped_payload_attribution_tracks_a_new_entry_child(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert "data.entries[].added" not in _payload_keys(_MappedProbePayload, "data.")
+    monkeypatch.setitem(_MappedProbeEntry.__annotations__, "added", str)
+    assert "data.entries[].added" in _payload_keys(_MappedProbePayload, "data.")
+
+
+@pytest.mark.parametrize("walk", [_typed_keys, _payload_keys])
+@pytest.mark.parametrize("payload", [_NonTextMapProbePayload, _NonTextMappingProbePayload])
+def test_record_maps_refuse_non_text_keys_with_the_field_path(walk: Callable[[type, str], list[str]], payload: type) -> None:
+    with pytest.raises(ValueError, match=r"data\.group\.entries.*\bstr\b.*\bint\b"):
+        walk(payload, "data.")
+
+
+@pytest.mark.parametrize("walk", [_typed_keys, _payload_keys])
+def test_open_containers_stay_leaves(walk: Callable[[type, str], list[str]]) -> None:
+    assert walk(_OpenContainerProbePayload, "data.") == [
+        "data.scalars",
+        "data.scalar_mapping",
+        "data.json",
+        "data.options",
+        "data.unsupported_tuple",
+    ]
+
+
 def test_walker_resolves_import_bound_str_constants() -> None:
     """The ``from m import NAME`` branch of ``_module_str_constants`` is load-bearing.
 
@@ -1901,9 +1992,7 @@ def test_an_annotated_data_local_resolves_only_through_an_owned_payload_type() -
     The RHS is a literal whose key (``rhs_only``) appears in no annotation, so a mutant that
     collapses the admit arms is a key-set mismatch here rather than a silent agreement.
     """
-    assert _probe_data_keys(_PROBE_ANNOTATED_LOCALS, "typed_dict_annotated") == _typed_keys(
-        common._FullPipelineStatePayload, "data.", mapped_records=True
-    )
+    assert _probe_data_keys(_PROBE_ANNOTATED_LOCALS, "typed_dict_annotated") == _typed_keys(common._FullPipelineStatePayload, "data.")
     assert _probe_data_keys(_PROBE_ANNOTATED_LOCALS, "pydantic_annotated") == [f"data.{name}" for name in PluginSchemaInfo.model_fields]
     assert _probe_data_keys(_PROBE_ANNOTATED_LOCALS, "plain_class_annotated") == ["data.rhs_only"]
     assert _probe_data_keys(_PROBE_ANNOTATED_LOCALS, "non_type_annotated") == ["data.rhs_only"]
@@ -1992,11 +2081,33 @@ def _delta_sites() -> Iterator[ShippedKey]:
 
 def _guidance_sites() -> Iterator[ShippedKey]:
     site = f"{_display(COMPOSER / 'tool_result_envelope.py')}:ValidationGuidance"
+    code_entries = "validation_guidance.codes[]."
     for key in _typed_keys(env.ValidationGuidance, "validation_guidance."):
+        if key.startswith(code_entries):
+            key = "validation_guidance.codes.<code>." + key.removeprefix(code_entries)
         yield ShippedKey("guidance", SHARED, key, site)
-    # ``codes`` is keyed by the closed error_code; each value is the entry TypedDict.
-    for key in _typed_keys(env.ValidationCodeGuidance, "validation_guidance.codes.<code>."):
-        yield ShippedKey("guidance", SHARED, key, site)
+
+
+def test_guidance_sites_use_only_the_semantic_dynamic_code_paths() -> None:
+    assert [row.key for row in _guidance_sites()] == [
+        "validation_guidance.codes",
+        "validation_guidance.codes.<code>.explanation",
+        "validation_guidance.codes.<code>.suggested_fix",
+        "validation_guidance.explain_tool",
+    ]
+
+
+def test_transform_prohibition_teaching_enumerates_the_array_entry() -> None:
+    assert [
+        row.key
+        for row in _tool_data_sites(files=[TOOLS_DIR / "transforms.py"])
+        if row.tool == "list_transforms" and row.key.startswith("data.prohibited")
+    ] == [
+        "data.prohibited",
+        "data.prohibited[].name",
+        "data.prohibited[].reason",
+        "data.prohibited[].explanation",
+    ]
 
 
 def _echo_sites() -> Iterator[ShippedKey]:

@@ -157,13 +157,14 @@ def test_assistance_keeps_current_restored_version_through_provider_cache_and_au
         result_payload=admitted.to_dict(),
         version_after=restored.version,
     )
-    assert invocation.result_canonical == json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    assert invocation.result_hash == "9d4b2671d03275084d97271f62cb6c9e9315a1156b2670c22750990e85f21eac"
+    expected_canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    assert invocation.result_canonical == expected_canonical
+    assert invocation.result_hash == hashlib.sha256(expected_canonical.encode()).hexdigest()
 
     content, audit_envelope = redacted_tool_invocation_content_and_envelope(invocation)
     assert json.loads(content)["version"] == 2
     assert audit_envelope["invocation"]["result_canonical"] == content
-    assert audit_envelope["invocation"]["result_hash"] == "0edfcfae12b33405d9d15bd61d1b65d90cd8a6a22daa247255f09917e10adda5"
+    assert audit_envelope["invocation"]["result_hash"] == hashlib.sha256(content.encode()).hexdigest()
 
 
 def test_noninteger_saved_version_refused_before_assistance() -> None:

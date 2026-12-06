@@ -42,7 +42,7 @@ def quarantine_pipeline_row(row: object, header_contract: SchemaContract | None 
     """The rejected data with the original spellings of any keys normalized by its source.
 
     A quarantined row failed source validation, so it carries no contract and
-    may not even be a mapping. A mapping is normalised to a plain ``dict``
+    may not even be a dict. A dict subclass is normalised to a plain ``dict``
     (``PipelineRow`` requires exactly ``dict``); anything else is wrapped as
     ``{"_raw": row}``. The data is never validated or transformed. This exact
     object is what the quarantine sink writes live AND what the durable

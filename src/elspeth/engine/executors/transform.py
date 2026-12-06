@@ -11,7 +11,6 @@ from pydantic import ValidationError
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts import (
     BatchTransformRuntime,
-    ExecutionError,
     TokenInfo,
     TransformProtocol,
     TransformResult,
@@ -64,7 +63,7 @@ from elspeth.engine.executors.declaration_dispatch import (
 from elspeth.engine.executors.declared_input_miss import classify_declared_input_miss, declared_input_proof_entry
 from elspeth.engine.executors.declared_output_types import verify_produced_output_types
 from elspeth.engine.executors.non_canonical_output import non_canonical_output_violation, output_validation_violation
-from elspeth.engine.executors.state_guard import NodeStateGuard, render_exception_message
+from elspeth.engine.executors.state_guard import NodeStateGuard
 from elspeth.engine.spans import SpanFactory
 
 if TYPE_CHECKING:
@@ -249,15 +248,10 @@ class TransformExecutor:
         # Both this executor and the processor's batch-flush cross-check share
         # the same instrument without needing constructor plumbing.
 
-    def _verify_ownership_before_terminal_audit(self, guard: NodeStateGuard) -> None:
+    def _verify_ownership_before_terminal_audit(self) -> None:
         """Fence terminal audit writes after a potentially long plugin call."""
-        if self._before_terminal_audit is None:
-            return
-        try:
+        if self._before_terminal_audit is not None:
             self._before_terminal_audit()
-        except (SchedulerLeaseLostError, RunWorkerEvictedError):
-            guard.abandon_open_state()
-            raise
 
     def _record_terminal_contract_failure(
         self,
@@ -954,50 +948,35 @@ class TransformExecutor:
                         state_id=guard.state_id,
                     )
                     duration_ms = (time.perf_counter() - start) * 1000
-                except (SchedulerLeaseLostError, RunWorkerEvictedError):
-                    # A fenced call inside the plugin can refuse the claim
-                    # before this worker's next heartbeat is due.
-                    guard.abandon_open_state()
-                    raise
-                except (RunLeadershipLostError, RunMembershipLostError, LeaseDeadlineExpiredError):
+                except (
+                    SchedulerLeaseLostError,
+                    RunWorkerEvictedError,
+                    RunLeadershipLostError,
+                    RunMembershipLostError,
+                    LeaseDeadlineExpiredError,
+                ):
                     raise
                 except contract_errors.TIER_1_ERRORS:
-                    self._verify_ownership_before_terminal_audit(guard)
+                    self._verify_ownership_before_terminal_audit()
                     raise  # Tier 1 errors must crash — never record as row FAILED
                 except PluginContractViolation:
-                    self._verify_ownership_before_terminal_audit(guard)
+                    self._verify_ownership_before_terminal_audit()
                     raise  # The guard records the violation's structured evidence.
                 except Exception as e:
                     duration_ms = (time.perf_counter() - start) * 1000
-                    self._verify_ownership_before_terminal_audit(guard)
-                    # Record failure
-                    error = ExecutionError(
-                        exception=render_exception_message(e),
-                        exception_type=type(e).__name__,
-                    )
-                    guard.complete(
-                        NodeStateStatus.FAILED,
-                        duration_ms=duration_ms,
-                        error=error,
-                    )
-
-                    # For TimeoutError on batch transforms, evict the buffer entry
-                    # to prevent FIFO blocking on retry attempts.
-                    #
-                    # The eviction flow:
-                    # 1. First attempt times out at waiter.wait()
-                    # 2. We call evict_submission() to remove buffer entry
-                    # 3. Retry attempt gets new sequence number and can proceed
-                    # 4. Original worker may still complete, but result is discarded
-                    if isinstance(e, TimeoutError) and batch_runtime is not None:
-                        try:
+                    try:
+                        # The waiter has gone. Retire its local FIFO slot before a
+                        # heartbeat or audit write can refuse the old claim.
+                        if isinstance(e, TimeoutError) and batch_runtime is not None:
                             batch_runtime.evict_submission(token.token_id, guard.state_id)
-                        except Exception as evict_err:
-                            raise RuntimeError(f"Failed to evict timed-out submission for token {token.token_id}") from evict_err
-
+                    except Exception as evict_err:
+                        raise RuntimeError(f"Failed to evict timed-out submission for token {token.token_id}") from evict_err
+                    finally:
+                        self._verify_ownership_before_terminal_audit()
+                        guard.complete_failed_exception(e, duration_ms=duration_ms, phase=None)
                     raise
 
-                self._verify_ownership_before_terminal_audit(guard)
+                self._verify_ownership_before_terminal_audit()
 
                 # -- Post-processing (GUARDED by NodeStateGuard) --
                 # If any of the following steps raise before guard.complete() is

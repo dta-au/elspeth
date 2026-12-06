@@ -13,14 +13,16 @@ failures still escape.
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Final, Literal
 
 import structlog
 from opentelemetry import metrics
 
 from elspeth.contracts import errors as contract_errors
+from elspeth.contracts.literal_values import literal_values
 
 AdvisorCheckpointPhase = Literal["early", "end"]
+ADVISOR_CHECKPOINT_PHASE_VALUES: Final = frozenset(literal_values(AdvisorCheckpointPhase))
 AdvisorCheckpointTelemetryVerdict = Literal["clean", "flagged", "unavailable", "request_rejected", "malformed"]
 # elspeth-25f7b757e7 (A2): which mechanism rendered the verdict. "prescan" is
 # the deterministic backend pre-scan (no provider call was made); "model"

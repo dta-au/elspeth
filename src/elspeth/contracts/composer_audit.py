@@ -35,7 +35,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Protocol, TypedDict
+from typing import Any, Literal, Protocol, TypedDict
 
 
 class PipelineDispatchAuditPayload(TypedDict):
@@ -48,12 +48,24 @@ class PipelineDispatchAuditPayload(TypedDict):
     result_hash: str
 
 
+CanonicalValidationCode = Literal[
+    "invalid",
+    "invalid_choice",
+    "invalid_type",
+    "invalid_value",
+    "missing",
+    "out_of_bounds",
+    "unexpected",
+    "truncated",
+]
+
+
 class CanonicalValidationDiagnostic(TypedDict):
     """Value-free diagnostic projected from a rejected Composer argument."""
 
     loc: list[str]
     msg: str
-    type: str
+    type: CanonicalValidationCode
 
 
 class ComposerToolStatus(StrEnum):

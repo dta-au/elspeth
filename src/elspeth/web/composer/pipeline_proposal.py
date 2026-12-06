@@ -17,17 +17,20 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from dataclasses import fields as dataclass_fields
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, Self, TypedDict, TypeGuard, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, Self, TypedDict, TypeGuard, cast, get_origin, get_type_hints
 from uuid import UUID
 
 from elspeth.contracts.composer_state import (
     CompositionContentPayload,
     CompositionGraphPayload,
     CompositionJsonObject,
+    CompositionNodePayload,
+    CompositionObjectPayload,
     CompositionOutputPayload,
     CompositionSourcePayload,
     CompositionStatePayload,
 )
+from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import FrozenJsonArray, deep_thaw, freeze_fields
 from elspeth.core.canonical import canonical_json, stable_hash
@@ -47,25 +50,6 @@ _DRAFT_HASH_SCHEMA = "composer.pipeline-proposal-envelope.v4"
 _REVIEWED_ANCHOR_SCHEMA = "composer.reviewed-anchors.v1"
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 OWNED_COMPOSITION_STATE_AUTHORITY: Final = "owned_composition_state.v1"
-_OWNED_COMPOSITION_STATE_FIELDS = frozenset(
-    {
-        "authority_kind",
-        "sources",
-        "nodes",
-        "edges",
-        "outputs",
-        "metadata",
-    }
-)
-_PROPOSAL_FIELDS = frozenset(
-    {
-        "pipeline",
-        "draft_hash",
-        "base",
-        "repair_count",
-        "skill_hash",
-    }
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +96,17 @@ class OwnedCompositionStateAuthorityData(CompositionContentPayload):
     """Closed proposer-owned state after its current shape and exact round trip."""
 
     authority_kind: Literal["owned_composition_state.v1"]
+
+
+def _payload_field_names(schema: type) -> frozenset[str]:
+    required, optional = resolve_payload_schema_key_sets(schema)
+    return required | optional
+
+
+_OWNED_COMPOSITION_STATE_FIELDS = _payload_field_names(OwnedCompositionStateAuthorityData)
+_PROPOSAL_FIELDS = _payload_field_names(PipelineProposalData)
+_ABSENT_BASE_FIELDS = frozenset(field.name for field in dataclass_fields(AbsentBase))
+_PRESENT_BASE_FIELDS = frozenset(field.name for field in dataclass_fields(PresentBase))
 
 
 class _OwnedCompositionExecutionOutput(TypedDict):
@@ -340,12 +335,25 @@ def _reject_undeclared_owned_composition_state_fields(payload: Mapping[str, Any]
     """Preserve the authority-specific refusal for undeclared record keys.
 
     Each spec's admission keys match its declared fields, as pinned by
-    ``test_spec_from_dict_reads_exactly_its_dataclass_fields``. This preflight
-    distinguishes an undeclared key before nested value admission.
+    ``test_spec_from_dict_reads_exactly_its_dataclass_fields``. The proposal's
+    hashes bind the authored payload, whereas review redaction operates on
+    restored state. This preflight ensures both views account for the same
+    declared record fields before nested value admission.
     """
     for entry, spec in _owned_composition_state_spec_entries(payload):
         if set(entry) - {field.name for field in dataclass_fields(spec)}:
             raise AuditIntegrityError("owned composition-state authority carries a field the composer state model does not define")
+
+
+_OWNED_COMPOSITION_STATE_STALE = "owned composition-state authority does not round-trip under the current composer state normalisation"
+
+
+def _without_written_out_optional_nulls(records: Sequence[CompositionObjectPayload], schema: type) -> list[CompositionObjectPayload]:
+    """Copy records for diagnosis, preserving required nullable keys."""
+    optional_keys = {
+        key for key, annotation in get_type_hints(schema, include_extras=True).items() if get_origin(annotation) is NotRequired
+    }
+    return [{key: value for key, value in record.items() if value is not None or key not in optional_keys} for record in records]
 
 
 def restore_owned_composition_state_authority(
@@ -355,10 +363,10 @@ def restore_owned_composition_state_authority(
 ) -> CompositionState:
     """Restore and exact-round-trip one private owned-state authority.
 
-    Undeclared fields are refused before reconstruction. If a field fails strict
-    admission, report that failure without examining later fields. In particular,
-    an explicitly null optional field is refused with its own error and the field
-    path as the cause. This does not establish that all later fields are valid.
+    Undeclared fields are refused before reconstruction. Name an explicit
+    optional null only if omitting such nulls would make the whole payload
+    round-trip. Otherwise report the remaining admission failure, so the
+    diagnosis does not suggest an ineffective remedy.
 
     A record that constructs must still round-trip verbatim. A shape which would
     require authoring normalization, or another round-trip mismatch, is stale.
@@ -398,18 +406,31 @@ def restore_owned_composition_state_authority(
     state_payload = {key: value for key, value in detached.items() if key != "authority_kind"}
     _reject_undeclared_owned_composition_state_fields(state_payload)
     try:
-        state = CompositionState.from_dict({**state_payload, "version": version})
-    except CompositionOptionalNullError as exc:
-        raise AuditIntegrityError("owned composition-state authority encodes an absent optional field as an explicit null") from exc
+        try:
+            state = CompositionState.from_dict({**state_payload, "version": version})
+        except CompositionOptionalNullError as exc:
+            # The preflight established the record containers, not their values.
+            sources = cast(dict[str, CompositionObjectPayload], state_payload["sources"])
+            nodes = cast(list[CompositionObjectPayload], state_payload["nodes"])
+            outputs = cast(list[CompositionObjectPayload], state_payload["outputs"])
+            stripped = {
+                **state_payload,
+                "sources": dict(
+                    zip(sources, _without_written_out_optional_nulls(list(sources.values()), CompositionSourcePayload), strict=True)
+                ),
+                "nodes": _without_written_out_optional_nulls(nodes, CompositionNodePayload),
+                "outputs": _without_written_out_optional_nulls(outputs, CompositionOutputPayload),
+            }
+            candidate = CompositionState.from_dict({**stripped, "version": version})
+            if _project_owned_composition_state(candidate) != {"authority_kind": kind, **stripped}:
+                raise AuditIntegrityError(_OWNED_COMPOSITION_STATE_STALE) from exc
+            raise AuditIntegrityError("owned composition-state authority encodes an absent optional field as an explicit null") from exc
     except CompositionNormalizationMismatchError as exc:
-        raise AuditIntegrityError(
-            "owned composition-state authority does not round-trip under the current composer state normalisation"
-        ) from exc
+        raise AuditIntegrityError(_OWNED_COMPOSITION_STATE_STALE) from exc
     except (KeyError, TypeError, ValueError) as exc:
         raise AuditIntegrityError("owned composition-state authority payload is malformed") from exc
-    emitted = _project_owned_composition_state(state)
-    if emitted != detached:
-        raise AuditIntegrityError("owned composition-state authority does not round-trip under the current composer state normalisation")
+    if _project_owned_composition_state(state) != detached:
+        raise AuditIntegrityError(_OWNED_COMPOSITION_STATE_STALE)
     return state
 
 
@@ -474,7 +495,7 @@ def owned_composition_state_review_arguments(authority: Mapping[str, Any]) -> Ow
     payload = state.to_dict()
     safe_sources: dict[str, CompositionSourcePayload] = {}
     for source_name, source in payload["sources"].items():
-        options = source["options"]
+        options = dict(source["options"])
         for key in ("blob_ref", "path", "file", SOURCE_AUTHORING_KEY):
             # Membership-then-del: absence of a redactable key is first-class
             # in web-authored options; no defaulted pop masking either state.
@@ -653,11 +674,11 @@ class PipelineProposal:
         base_mapping = cast(Mapping[str, Any], raw_base)
         base_kind = base_mapping["kind"] if "kind" in base_mapping else None
         if base_kind == "absent":
-            if set(base_mapping) != {"kind"}:
+            if set(base_mapping) != _ABSENT_BASE_FIELDS:
                 raise AuditIntegrityError("AbsentBase persisted fields are malformed")
             base: ProposalBase = AbsentBase()
         elif base_kind == "present":
-            if set(base_mapping) != {"kind", "state_id", "composition_content_hash"}:
+            if set(base_mapping) != _PRESENT_BASE_FIELDS:
                 raise AuditIntegrityError("PresentBase persisted fields are malformed")
             state_id_text = _canonical_uuid_text(base_mapping["state_id"], "base.state_id")
             base = PresentBase(

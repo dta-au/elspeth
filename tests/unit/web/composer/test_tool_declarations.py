@@ -19,6 +19,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from jsonschema import Draft202012Validator
 
 from elspeth.contracts.blobs import ALLOWED_MIME_TYPES
 from elspeth.web.composer.redaction import (
@@ -1416,3 +1417,27 @@ class TestAssertUniqueNames:
     def test_duplicate_names_raise(self) -> None:
         with pytest.raises(RuntimeError, match="registered more than once"):
             assert_unique_names([_CREATE_BLOB_DECLARATION, _CREATE_BLOB_DECLARATION])
+
+
+@pytest.mark.parametrize("tool", ["upsert_edge", "set_pipeline"])
+def test_registered_edge_enum_preserves_wire_order(tool: str) -> None:
+    schema = next(definition["parameters"] for definition in get_tool_definitions() if definition["name"] == tool)
+    properties = schema["properties"]
+    if tool == "set_pipeline":
+        properties = properties["edges"]["items"]["properties"]
+    edge_type = properties["edge_type"]
+    expected = ["on_success", "on_error", "route_true", "route_false", "fork"]
+    assert edge_type["enum"] == expected
+    validator = Draft202012Validator(edge_type)
+    assert all(validator.is_valid(value) for value in expected)
+    assert not validator.is_valid("unlisted")
+
+
+def test_registered_upsert_node_enum_preserves_wire_order() -> None:
+    schema = next(definition["parameters"] for definition in get_tool_definitions() if definition["name"] == "upsert_node")
+    node_type = schema["properties"]["node_type"]
+    expected = ["transform", "gate", "aggregation", "coalesce", "row_union", "queue", "collector"]
+    assert node_type["enum"] == expected
+    validator = Draft202012Validator(node_type)
+    assert all(validator.is_valid(value) for value in expected)
+    assert not validator.is_valid("unlisted")

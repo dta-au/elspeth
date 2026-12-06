@@ -30,7 +30,8 @@ import structlog
 from litellm.exceptions import APIError as LiteLLMAPIError
 from sqlalchemy import func, select
 
-from elspeth.contracts.composer_progress import CONTEXT_BUDGET_PROVIDER_REFUSAL_DETAIL
+from elspeth.contracts.composer_planner_audit import ComposerPlannerCode
+from elspeth.contracts.composer_progress import CONTEXT_BUDGET_PROVIDER_REFUSAL_DETAIL, ComposerProgressReason
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
@@ -1223,12 +1224,14 @@ def test_send_message_planner_gateway_length_rejection_is_the_provider_size_refu
 @pytest.mark.parametrize(
     ("code", "detail_codes"),
     [
-        ("CONTEXT_BUDGET_EXHAUSTED", ("context_ceiling_tokens", "largest_component_request")),
-        ("CONTEXT_BUDGET_EXHAUSTED", ("context_ceiling_bytes", "largest_component_transcript")),
-        ("REQUEST_BYTES_EXHAUSTED", ()),
+        (ComposerPlannerCode.CONTEXT_BUDGET_EXHAUSTED, ("context_ceiling_tokens", "largest_component_request")),
+        (ComposerPlannerCode.CONTEXT_BUDGET_EXHAUSTED, ("context_ceiling_bytes", "largest_component_transcript")),
+        (ComposerPlannerCode.REQUEST_BYTES_EXHAUSTED, ()),
     ],
 )
-def test_planner_context_budget_refusals_translate_to_context_budget_exceeded(code: str, detail_codes: tuple[str, ...]) -> None:
+def test_planner_context_budget_refusals_translate_to_context_budget_exceeded(
+    code: ComposerPlannerCode, detail_codes: tuple[str, ...]
+) -> None:
     from elspeth.web.composer.pipeline_planner import PipelinePlannerError
     from elspeth.web.sessions.routes._helpers import (
         _FREEFORM_PLANNER_FAILURE_HTTP,
@@ -1241,7 +1244,7 @@ def test_planner_context_budget_refusals_translate_to_context_budget_exceeded(co
     assert _freeform_planner_failure_code(exc) == "context_budget_exceeded"
     # 422, the status of the compose loop's refusal of the same condition.
     assert _FREEFORM_PLANNER_FAILURE_HTTP["context_budget_exceeded"] == (422, _CONTEXT_BUDGET_DETAIL)
-    assert freeform_planner_progress_reason(code) == "context_budget_exceeded"
+    assert freeform_planner_progress_reason(exc.code) == "context_budget_exceeded"
 
 
 def test_recompose_freeform_planner_failure_is_translated(
@@ -1290,87 +1293,66 @@ def test_recompose_freeform_planner_failure_is_translated(
     assert _PROVIDER_LEAK_SENTINEL not in captured.out + captured.err + caplog.text
 
 
-# Every ``code=`` value raised by PipelinePlannerError in pipeline_planner.py.
-# Keeping this explicit (rather than deriving) makes a newly-added planner code
-# fail loudly here until both surfaces classify it.
-_ALL_PLANNER_CODES = (
-    "COMPLETION_TOKENS_EXCEEDED",
-    "COMPOSITION_EXHAUSTED",
-    "CONTEXT_BUDGET_EXHAUSTED",
-    "COST_CAP_EXCEEDED",
-    "COST_UNAVAILABLE",
-    "DECLINED",
-    "DISCOVERY_CYCLE",
-    "DISCOVERY_EXHAUSTED",
-    "DISCOVERY_ONLY",
-    "MALFORMED_RESPONSE",
-    "PROVIDER_CALLS_EXHAUSTED",
-    "PROVIDER_ERROR",
-    "REPAIR_EXHAUSTED",
-    "REQUEST_BYTES_EXHAUSTED",
-    "RESPONSE_TRUNCATED",
-    "TIMEOUT",
-    "TOOL_CALLS_EXHAUSTED",
-    "VALIDATION_FAILED",
-)
+# Independent expectations for progress reason, HTTP failure code, and HTTP status.
+# The enum drives the cases, so a new code must be classified explicitly here.
+_EXPECTED_SURFACE_CLASSIFICATIONS: dict[ComposerPlannerCode, tuple[ComposerProgressReason, str, int]] = {
+    ComposerPlannerCode.CANDIDATE_CONSTRUCTION_ERROR: ("provider_unavailable", "operation_failed", 500),
+    ComposerPlannerCode.COMPLETION_TOKENS_EXCEEDED: ("provider_unavailable", "invalid_provider_response", 502),
+    ComposerPlannerCode.COMPOSITION_EXHAUSTED: ("convergence_composition_budget", "invalid_provider_response", 502),
+    ComposerPlannerCode.CONTEXT_BUDGET_EXHAUSTED: ("context_budget_exceeded", "context_budget_exceeded", 422),
+    ComposerPlannerCode.COST_CAP_EXCEEDED: ("provider_unavailable", "operation_failed", 500),
+    ComposerPlannerCode.COST_UNAVAILABLE: ("service_setup_failed", "cost_unavailable", 503),
+    ComposerPlannerCode.DECLINED: ("provider_unavailable", "operation_failed", 500),
+    ComposerPlannerCode.DISCOVERY_CYCLE: ("provider_unavailable", "invalid_provider_response", 502),
+    ComposerPlannerCode.DISCOVERY_EXHAUSTED: ("convergence_discovery_budget", "invalid_provider_response", 502),
+    ComposerPlannerCode.DISCOVERY_NO_GAIN: ("provider_unavailable", "operation_failed", 500),
+    ComposerPlannerCode.DISCOVERY_ONLY: ("provider_unavailable", "invalid_provider_response", 502),
+    ComposerPlannerCode.MALFORMED_RESPONSE: ("provider_unavailable", "invalid_provider_response", 502),
+    ComposerPlannerCode.PROSE_REPLY: ("provider_unavailable", "operation_failed", 500),
+    ComposerPlannerCode.PROVIDER_CALLS_EXHAUSTED: ("provider_unavailable", "invalid_provider_response", 502),
+    ComposerPlannerCode.PROVIDER_ERROR: ("provider_unavailable", "provider_unavailable", 503),
+    ComposerPlannerCode.REPAIR_BLIND_REPEAT: ("provider_unavailable", "operation_failed", 500),
+    ComposerPlannerCode.REPAIR_EXHAUSTED: ("planner_repair_exhausted", "planner_repair_exhausted", 500),
+    ComposerPlannerCode.REQUEST_BYTES_EXHAUSTED: ("context_budget_exceeded", "context_budget_exceeded", 422),
+    ComposerPlannerCode.RESPONSE_TRUNCATED: ("provider_unavailable", "invalid_provider_response", 502),
+    ComposerPlannerCode.TIMEOUT: ("convergence_wall_clock_timeout", "provider_timeout", 504),
+    ComposerPlannerCode.TOOL_CALLS_EXHAUSTED: ("tool_call_cap_exceeded", "invalid_provider_response", 502),
+    ComposerPlannerCode.VALIDATION_FAILED: ("provider_unavailable", "invalid_provider_response", 502),
+}
 
 
-def test_freeform_progress_reason_stops_blaming_the_provider_for_planner_faults() -> None:
-    """The freeform failed-progress event hardcoded ``provider_unavailable`` for EVERY planner code.
-
-    ``ComposerProgressReason`` already carries the codes this needs — ``planner_repair_exhausted``
-    exists verbatim to distinguish planner faults from provider faults. A discovery-budget exhaustion, a tool-call
-    cap, and a genuine provider outage were one indistinguishable reason on this surface. That is what
-    ``/composer-progress`` reports, which is the terminal a client reads when its request is cut
-    (elspeth-ad5628ecda).
-    """
+@pytest.mark.parametrize("code", tuple(ComposerPlannerCode))
+def test_freeform_progress_reason_preserves_planner_failure_classification(code: ComposerPlannerCode) -> None:
     from elspeth.web.sessions.routes._helpers import freeform_planner_progress_reason
 
-    planner_owned = {
-        "REPAIR_EXHAUSTED": "planner_repair_exhausted",
-        "COMPOSITION_EXHAUSTED": "convergence_composition_budget",
-        "DISCOVERY_EXHAUSTED": "convergence_discovery_budget",
-        "TOOL_CALLS_EXHAUSTED": "tool_call_cap_exceeded",
-        "TIMEOUT": "convergence_wall_clock_timeout",
-    }
-    for code, expected in planner_owned.items():
-        assert freeform_planner_progress_reason(code) == expected, code
-
-    # A genuine upstream fault still names the provider — the fix is attribution, not avoidance.
-    assert freeform_planner_progress_reason("PROVIDER_ERROR") == "provider_unavailable"
-    assert freeform_planner_progress_reason("MALFORMED_RESPONSE") == "provider_unavailable"
-
-    # Total over the live corpus: every code resolves to a member of the closed vocabulary.
-    from typing import get_args
-
-    from elspeth.contracts.composer_progress import ComposerProgressReason
-
-    allowed = set(get_args(ComposerProgressReason.__value__))
-    for code in _ALL_PLANNER_CODES:
-        assert freeform_planner_progress_reason(code) in allowed, code
+    assert code in _EXPECTED_SURFACE_CLASSIFICATIONS, f"classify the HTTP and progress surfaces for {code}"
+    expected_reason, _, _ = _EXPECTED_SURFACE_CLASSIFICATIONS[code]
+    assert freeform_planner_progress_reason(code.value) == expected_reason
 
 
 # The detail-code shapes a rejection can carry. ``policy_blocked`` is keyed on
 # THIS axis, not on the planner code, so test the full cross product.
-_DETAIL_CODE_CASES: tuple[tuple[str, ...], ...] = (
+_DETAIL_CODE_CASES: tuple[tuple[tuple[str, ...], bool], ...] = (
     # Non-rejection failure (timeout, provider error): no codes at all.
-    (),
+    ((), False),
     # Ordinary wiring rejection — must NOT read as a policy refusal.
-    ("interpretation_review_contract_unsatisfied",),
-    ("plugin_options_invalid", "schema_contract_violation"),
+    (("interpretation_review_contract_unsatisfied",), False),
+    (("plugin_options_invalid", "schema_contract_violation"), False),
     # Categorical deployment-policy refusals, from each of the two producing
     # seams (the authoritative source gate and the plugin snapshot).
-    ("aws_s3_source_not_allowed",),
-    ("plugin_not_allowed_on_web",),
+    (("aws_s3_source_not_allowed",), True),
+    (("plugin_not_allowed_on_web",), True),
     # A policy refusal alongside ordinary wiring noise: the policy code wins,
     # because no repair to the wiring can clear it.
-    ("plugin_options_invalid", "aws_s3_source_not_allowed"),
+    (("plugin_options_invalid", "aws_s3_source_not_allowed"), True),
 )
 
 
-@pytest.mark.parametrize("code", _ALL_PLANNER_CODES)
-@pytest.mark.parametrize("detail_codes", _DETAIL_CODE_CASES)
-def test_policy_detail_codes_decide_policy_blocked(code: str, detail_codes: tuple[str, ...]) -> None:
+@pytest.mark.parametrize("code", tuple(ComposerPlannerCode))
+@pytest.mark.parametrize(("detail_codes", "policy_blocked"), _DETAIL_CODE_CASES)
+def test_freeform_failure_http_envelope_respects_policy_precedence(
+    code: ComposerPlannerCode, detail_codes: tuple[str, ...], policy_blocked: bool
+) -> None:
     """A categorical policy refusal is permanent under EVERY planner code.
 
     The observed failure surfaced as ``VALIDATION_FAILED`` (the server-derived
@@ -1380,27 +1362,19 @@ def test_policy_detail_codes_decide_policy_blocked(code: str, detail_codes: tupl
     wiring rejection must NOT be promoted to a policy refusal.
     """
     from elspeth.web.composer.pipeline_planner import PipelinePlannerError
-    from elspeth.web.sessions.routes._helpers import PLANNER_POLICY_DETAIL_CODES, _freeform_planner_failure_code
-
-    exc = PipelinePlannerError("planner failure", code=code, detail_codes=detail_codes)
-    expected_policy = any(detail in PLANNER_POLICY_DETAIL_CODES for detail in detail_codes)
-
-    assert (_freeform_planner_failure_code(exc) == "policy_blocked") is expected_policy
-
-
-def test_every_reachable_failure_code_has_an_http_envelope() -> None:
-    """Every planner classification must have a safe HTTP envelope."""
-    from elspeth.web.composer.pipeline_planner import PipelinePlannerError
     from elspeth.web.sessions.routes._helpers import _FREEFORM_PLANNER_FAILURE_HTTP, _freeform_planner_failure_code
 
-    reachable: set[str] = set()
-    for code in _ALL_PLANNER_CODES:
-        for detail_codes in _DETAIL_CODE_CASES:
-            exc = PipelinePlannerError("planner failure", code=code, detail_codes=detail_codes)
-            reachable.add(_freeform_planner_failure_code(exc))
+    assert code in _EXPECTED_SURFACE_CLASSIFICATIONS, f"classify the HTTP and progress surfaces for {code}"
+    _, expected_failure, expected_status = _EXPECTED_SURFACE_CLASSIFICATIONS[code]
+    if policy_blocked:
+        expected_failure, expected_status = "policy_blocked", 422
+    exc = PipelinePlannerError("planner failure", code=code, detail_codes=detail_codes)
 
-    assert "policy_blocked" in reachable
-    assert reachable <= set(_FREEFORM_PLANNER_FAILURE_HTTP)
+    actual_failure = _freeform_planner_failure_code(exc)
+    assert actual_failure == expected_failure
+    status, safe_detail = _FREEFORM_PLANNER_FAILURE_HTTP[actual_failure]
+    assert status == expected_status
+    assert safe_detail
 
 
 def test_freeform_policy_blocked_copy_blames_neither_provider_nor_operation_id() -> None:

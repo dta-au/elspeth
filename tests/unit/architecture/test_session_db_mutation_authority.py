@@ -1703,7 +1703,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         "d3d44124ea706a23",
         1,
         "SessionComposerMutationAuthority",
-        line=9648,
+        line=9653,
     ),
     WriterIdentity(
         "src/elspeth/web/sessions/service.py",
@@ -1713,7 +1713,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         "d3d44124ea706a23",
         1,
         "SessionComposerMutationAuthority",
-        line=9659,
+        line=9664,
     ),
     WriterIdentity(
         "src/elspeth/web/sessions/service.py",
@@ -1723,7 +1723,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         "31d3aae13a5ff8a2",
         1,
         "SessionComposerMutationAuthority",
-        line=9681,
+        line=9686,
     ),
     WriterIdentity(
         path="src/elspeth/web/sessions/service.py",
@@ -4695,7 +4695,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="8231597815c8cffa",
         ordinal=1,
         authority="SessionOperationReceiptAuthority",
-        line=247,
+        line=242,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4706,7 +4706,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="9a30090f0e6a6363",
         ordinal=1,
         authority="SessionOperationReceiptAuthority",
-        line=417,
+        line=412,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4717,7 +4717,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="4040baccf08a6a25",
         ordinal=1,
         authority="SessionOperationReceiptAuthority",
-        line=367,
+        line=362,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4728,7 +4728,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="8626117f71d6b7bc",
         ordinal=1,
         authority="SessionOperationReceiptAuthority",
-        line=286,
+        line=281,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4739,7 +4739,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="fd2c5e74756673c0",
         ordinal=1,
         authority="SessionOperationReceiptAuthority",
-        line=315,
+        line=310,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4750,7 +4750,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="836a0e91a70eeb63",
         ordinal=1,
         authority="SessionOperationReceiptAuthority",
-        line=492,
+        line=479,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4846,10 +4846,10 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.revert_state_for_operation_receipt._sync",
         table="composition_proposals",
         operation="update",
-        fingerprint="b77526d67f0b8a67",
+        fingerprint="e97f24bd90720ac3",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=8495,
+        line=8500,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4857,10 +4857,10 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.revert_state_for_operation_receipt._sync",
         table="proposal_events",
         operation="insert",
-        fingerprint="b77526d67f0b8a67",
+        fingerprint="e97f24bd90720ac3",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
-        line=8484,
+        line=8489,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4871,7 +4871,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="107dc30c67393217",
         ordinal=1,
         authority="SessionForkAuthority",
-        line=9223,
+        line=9228,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4882,7 +4882,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="107dc30c67393217",
         ordinal=2,
         authority="SessionForkAuthority",
-        line=9254,
+        line=9259,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4893,7 +4893,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="107dc30c67393217",
         ordinal=1,
         authority="SessionForkAuthority",
-        line=9234,
+        line=9239,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -4904,7 +4904,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         fingerprint="107dc30c67393217",
         ordinal=1,
         authority="SessionForkAuthority",
-        line=9266,
+        line=9271,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5698,7 +5698,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="RepositoryRunProgressReader.read_after",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="f035cfe99ca1d247",
+        fingerprint="d304d1b4ac26d164",
         ordinal=1,
         authority=None,
         line=30,
@@ -5841,10 +5841,10 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.get_current_state._sync",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="c483d835a41c25b5",
+        fingerprint="36b131251d674742",
         ordinal=1,
         authority=None,
-        line=7300,
+        line=7299,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5888,7 +5888,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         fingerprint="5bc478ef3c0f3159",
         ordinal=1,
         authority=None,
-        line=8167,
+        line=8165,
         connection_escape=False,
     ),
     WriterIdentity(
@@ -5929,10 +5929,10 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.get_state._sync",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="1d04519611d15ca5",
+        fingerprint="66ea5a2428e0c2ee",
         ordinal=1,
         authority=None,
-        line=8360,
+        line=8361,
         connection_escape=False,
     ),
     WriterIdentity(

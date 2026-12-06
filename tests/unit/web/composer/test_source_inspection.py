@@ -26,12 +26,14 @@ from uuid import uuid4
 
 import pytest
 
+from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.source_inspection import (
     SourceInspectionFacts,
     _declared_field_is_required,
     _declared_field_name,
     derive_extra_column_risk,
     derive_required_header_mismatch_risk,
+    facts_from_dict,
     facts_to_dict,
     inspect_blob_content,
     inspect_csv_source_content,
@@ -1346,3 +1348,19 @@ class TestRiskChecksCompareInRuntimeNameSpace:
         declared = ("ticketid: str", "customername: str")
 
         assert derive_required_header_mismatch_risk(facts, declared) == ()
+
+
+@pytest.mark.parametrize("kind", ["csv", "jsonl", "json", "text", "unknown"])
+def test_reconstructs_each_persisted_kind_and_inferred_type(kind: str) -> None:
+    raw = facts_to_dict(inspect_blob_content(content=b"header\nvalue\n", filename="data.csv", mime_type="text/csv"))
+    inferred = {"count": "int", "amount": "float", "active": "bool", "name": "str", "missing": "null"}
+    restored = facts_from_dict({**raw, "source_kind": kind, "inferred_types": inferred})
+    assert restored.source_kind == kind
+    assert restored.inferred_types == inferred
+
+
+@pytest.mark.parametrize("bad", [{"source_kind": "unlisted"}, {"inferred_types": {"header": "unlisted"}}])
+def test_refuses_unlisted_kind_or_inferred_type(bad) -> None:
+    raw = facts_to_dict(inspect_blob_content(content=b"header\nvalue\n", filename="data.csv", mime_type="text/csv"))
+    with pytest.raises(InvariantError, match="malformed record"):
+        facts_from_dict({**raw, **bad})

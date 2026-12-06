@@ -10,9 +10,10 @@
 #   .done marker 1137 · elspeth-lints --rules all 242 · -m testcontainer -n 0 116
 #
 # DRY-RUN BY DEFAULT: prints the preflight facts and the exact commands, runs
-# nothing. --execute runs them; --execute --detach runs them in their own
-# session (setsid nohup) and returns at once, for callers whose shell times out
-# before a 20-minute suite finishes (the Bash tool caps at 10 minutes).
+# nothing. --execute runs them in the foreground: from an agent shell, launch it
+# as a background task so the harness reports its exit. --execute --detach runs
+# them in their own session (setsid nohup) and returns at once; use it only for a
+# run that must outlive the calling session, and wait with scripts/wait-for.
 #
 # Stages (--stages, comma-separated; default: ruff,pytest):
 #   ruff          ruff check + ruff format --check over src/ tests/ scripts/ examples/
@@ -27,7 +28,10 @@
 #   pytest        pytest tests/ — the default selection = CI's "Test" job. The
 #                 marker expression comes from pyproject addopts; this script never
 #                 passes -m for it. It does NOT cover timing_sensitive tests.
-#   timing        pytest tests/ -m timing_sensitive -n 0 — CI's serial timing job.
+#   timing        pytest tests/ -n 0 with CI's timing-job marker expression,
+#                 copied exactly from .github/workflows/ci.yaml (a unit test pins
+#                 the two together). Bare `-m timing_sensitive` also selects
+#                 testcontainer ids, so it is NOT the CI selection.
 #                 Run separately from other suites to reduce host contention.
 #   testcontainer pytest tests/ -m testcontainer -n 0 — CI's required PostgreSQL job.
 #                 Needs Docker; serial by design. Run it if you touched schema, SQL,
@@ -44,6 +48,11 @@
 #     set, because each alone leaves a class of test importing the MAIN checkout
 #   - counts sibling pytest processes on this box from /proc (never a pgrep
 #     pattern) and caps workers at 8 unless --workers is given
+#   - opt-in box sharing, all off by default: --lock PATH runs every stage under
+#     `flock PATH`, so the gate queues behind other runs that take the same lock
+#     instead of racing them (a missing PATH refuses; it is never created);
+#     --cores LIST runs every stage under `taskset -c LIST`. Take the values from
+#     whatever governs the box you are on; this script names no box of its own
 #   - records HEAD + a hash of the working-tree state before the run, samples
 #     it every 5 s while each stage runs, and checks it after: a run during
 #     which the tree moved is NOT evidence and is marked frozen=NO even if the
@@ -52,16 +61,22 @@
 #     untracked NAMES, not ignored files)
 #
 # Output: one directory per run under --log-dir (default
-# $ELSPETH_GATE_LOG_DIR or /tmp/elspeth-gates/$USER), containing
+# $ELSPETH_GATE_LOG_DIR or $HOME/.pt/gates; never /tmp, which is RAM-backed),
+# containing
 #   preflight.txt · <stage>.log · <stage>-<ordinal>.exit (observed stage rc)
-#   <stage>-junit.xml · summary.txt · driver.exit · .done (last, driver terminal
-#   receipt only; read stage exit and frozen status before qualifying a run)
+#   <stage>-junit.xml (the complete per-test record; logs are -q -rfE) ·
+#   summary.txt · driver.exit · .done (last, driver terminal receipt only; read
+#   stage exit and frozen status before qualifying a run) · run.pid (--detach)
+# TMPDIR is exported as <run-dir>/tmp and each pytest stage uses
+# <run-dir>/bt-<stage> as --basetemp; a stage's basetemp is deleted when the stage
+# exits 0, and tmp/ when the whole run passes.
 # Nothing is ever piped through tail; read summary.txt, then the logs.
 #
 # Usage:
 #   scripts/full-suite-gate.sh                                   # plan only
 #   scripts/full-suite-gate.sh --execute                         # foreground
-#   scripts/full-suite-gate.sh --execute --detach                # background; prints the wait loop
+#   scripts/full-suite-gate.sh --execute --lock <box lock> --cores 8-19 --workers 8
+#   scripts/full-suite-gate.sh --execute --detach                # outlives the session; prints the wait
 #   scripts/full-suite-gate.sh --execute --stages ruff,mypy,contracts,lints,pytest
 #   scripts/full-suite-gate.sh --execute --stages testcontainer
 #   scripts/full-suite-gate.sh --execute --stages timing
@@ -69,7 +84,10 @@
 #
 # Options:
 #   --execute            run the stages (default: print the plan)
-#   --detach             with --execute: run under setsid nohup and return immediately
+#   --detach             with --execute: run under setsid nohup and return immediately;
+#                        writes <run-dir>/run.pid for scripts/stop-run --pidfile
+#   --lock PATH          run each stage under `flock PATH` (default: no lock)
+#   --cores LIST         run each stage under `taskset -c LIST` (default: unpinned)
 #   --stages LIST        see above (default: ruff,pytest)
 #   --workers N          xdist workers for the pytest stage (default 12; 8 if siblings)
 #   --root DIR           tree to gate (default: the git toplevel of the cwd)
@@ -87,6 +105,7 @@
 set -euo pipefail
 
 EXECUTE=0; DETACH=0; STAGES="ruff,pytest"; WORKERS=""; ROOT=""; LOG_DIR=""; LINTS_STRICT=0; PYTEST_ARGS=""; RUN_DIR=""
+LOCK=""; CORES=""
 usage() { sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; }
 ORIG_ARGS=("$@")
 # Absolute path to this script: --detach re-executes it AFTER `cd "$ROOT"`, and a
@@ -102,6 +121,8 @@ while [ $# -gt 0 ]; do
         --log-dir) LOG_DIR="${2:?}"; shift ;;
         --lints-strict) LINTS_STRICT=1 ;;
         --pytest-args) PYTEST_ARGS="${2:?}"; shift ;;
+        --lock) LOCK="${2:?--lock needs a path}"; shift ;;
+        --cores) CORES="${2:?--cores needs a cpu list}"; shift ;;
         --run-dir) RUN_DIR="${2:?}"; shift ;;      # internal: the detached child reuses the parent's dir
         -h|--help) usage; exit 0 ;;
         *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -115,7 +136,7 @@ cd "$ROOT"
 [ -f pyproject.toml ] && [ -d src/elspeth ] || { echo "$ROOT is not an ELSPETH tree" >&2; exit 2; }
 PY="$ROOT/.venv/bin/python"
 TREE_NAME="$(basename "$ROOT")"
-LOG_DIR="${LOG_DIR:-${ELSPETH_GATE_LOG_DIR:-/tmp/elspeth-gates/${USER:-$(id -un)}}}"
+LOG_DIR="${LOG_DIR:-${ELSPETH_GATE_LOG_DIR:-$HOME/.pt/gates}}"
 
 IFS=',' read -r -a STAGE_LIST <<<"$STAGES"
 for s in "${STAGE_LIST[@]}"; do
@@ -169,6 +190,27 @@ for d in /proc/[0-9]*; do
     case "$cmd" in *pytest*) SIBLINGS+="  pid $pid cwd $(readlink "$d/cwd" 2>/dev/null || echo '?') :: ${cmd:0:90}"$'\n' ;; esac
 done
 N_SIB=0; [ -n "$SIBLINGS" ] && N_SIB="$(grep -c . <<<"$SIBLINGS")"
+
+# Opt-in box sharing. Nothing here names a box: the caller passes its lock and cores.
+STAGE_PREFIX=()
+if [ -n "$LOCK" ]; then
+    if [ -f "$LOCK" ]; then
+        STAGE_PREFIX+=(flock "$LOCK")
+        pre "lock        : $LOCK (each stage waits for it)"
+    else
+        pre "REFUSED     : lock $LOCK does not exist (refusing to create it: a missing lock means the wrong path)"
+        REFUSE=1
+    fi
+fi
+if [ -n "$CORES" ]; then
+    if taskset -c "$CORES" true 2>/dev/null; then
+        STAGE_PREFIX+=(taskset -c "$CORES")
+        pre "cores       : $CORES"
+    else
+        pre "REFUSED     : --cores $CORES is not a usable cpu list on this host"
+        REFUSE=1
+    fi
+fi
 if [ -z "$WORKERS" ]; then
     if [ "$N_SIB" -gt 0 ]; then WORKERS=8; else WORKERS=12; fi
 fi
@@ -237,18 +279,21 @@ CMD_OF[ruff]="$ROOT/.venv/bin/ruff check ${RUFF_PATHS[*]} && $ROOT/.venv/bin/ruf
 CMD_OF[mypy]="$ROOT/.venv/bin/mypy src/ elspeth-lints/src/"
 CMD_OF[contracts]="$PY scripts/check_contracts.py && $PY scripts/cicd/generate_skill_inventory.py --check"
 CMD_OF[lints]="ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE=shape-only-when-key-missing $PY -m elspeth_lints.core.cli check --rules all --root src/elspeth"
-CMD_OF[pytest]="$PY -m pytest tests/ -n $WORKERS -o 'pythonpath=$ROOT/src $ROOT/elspeth-lints/src' -v --junitxml=<run-dir>/pytest-junit.xml $PYTEST_ARGS"
-CMD_OF[timing]="$PY -m pytest tests/ -m timing_sensitive -n 0 -o 'pythonpath=$ROOT/src $ROOT/elspeth-lints/src' -v --junitxml=<run-dir>/timing-junit.xml"
-CMD_OF[testcontainer]="$PY -m pytest tests/ -m testcontainer -n 0 -o 'pythonpath=$ROOT/src $ROOT/elspeth-lints/src' -v --junitxml=<run-dir>/testcontainer-junit.xml"
+# CI's timing-job expression, verbatim (tests/unit/cicd/test_full_suite_timing_stage.py pins it to ci.yaml).
+TIMING_MARKERS="not slow and not stress and not performance and not testcontainer and not live_provider and timing_sensitive"
+CMD_OF[pytest]="$PY -m pytest tests/ -n $WORKERS -o 'pythonpath=$ROOT/src $ROOT/elspeth-lints/src' -q -rfE --basetemp=<run-dir>/bt-pytest --junitxml=<run-dir>/pytest-junit.xml $PYTEST_ARGS"
+CMD_OF[timing]="$PY -m pytest tests/ -m '$TIMING_MARKERS' -n 0 -o 'pythonpath=$ROOT/src $ROOT/elspeth-lints/src' -q -rfE --basetemp=<run-dir>/bt-timing --junitxml=<run-dir>/timing-junit.xml"
+CMD_OF[testcontainer]="$PY -m pytest tests/ -m testcontainer -n 0 -o 'pythonpath=$ROOT/src $ROOT/elspeth-lints/src' -q -rfE --basetemp=<run-dir>/bt-testcontainer --junitxml=<run-dir>/testcontainer-junit.xml"
 
 say
-say "commands (PYTHONPATH=$ROOT/src:$ROOT/elspeth-lints/src exported for every stage):"
+say "commands (PYTHONPATH=$ROOT/src:$ROOT/elspeth-lints/src and TMPDIR=<run-dir>/tmp exported for every stage):"
+[ "${#STAGE_PREFIX[@]}" -gt 0 ] && say "  every stage runs under: ${STAGE_PREFIX[*]}"
 for s in "${STAGE_LIST[@]}"; do say "  [$s] ${CMD_OF[$s]}"; done
 say
 
 if [ "$REFUSE" = 1 ]; then say "preflight REFUSED; nothing run"; exit 2; fi
 if [ "$EXECUTE" = 0 ]; then
-    say "dry-run: nothing run. Re-run with --execute (add --detach from a shell that times out)."
+    say "dry-run: nothing run. Re-run with --execute (as a background task from an agent shell; --detach only if it must outlive the session)."
     exit 0
 fi
 
@@ -259,6 +304,8 @@ if [ -z "$RUN_DIR" ]; then
     printf '%s' "$PRE" >"$RUN_DIR/preflight.txt"
 fi
 SUMMARY="$RUN_DIR/summary.txt"
+mkdir -p "$RUN_DIR/tmp"
+export TMPDIR="$RUN_DIR/tmp"
 
 # --- detach: re-exec ourselves in a fresh session and return ------------------
 if [ "$DETACH" = 1 ]; then
@@ -268,10 +315,18 @@ if [ "$DETACH" = 1 ]; then
     # its own so it survives. nohup + redirected stdio so nothing holds the tty.
     setsid nohup "$SELF" "${CHILD_ARGS[@]}" --run-dir "$RUN_DIR" --workers "$WORKERS" \
         >"$RUN_DIR/driver.log" 2>&1 </dev/null &
-    echo $! >"$RUN_DIR/pid"
-    say "detached    : pid $(cat "$RUN_DIR/pid")  run dir $RUN_DIR"
-    say "wait with   : until [ -f $RUN_DIR/.done ]; do sleep 30; done; cat $RUN_DIR/summary.txt"
-    say "kill ONLY   : the pid in $RUN_DIR/pid, after checking /proc/<pid>/cwd is $ROOT"
+    CHILD=$!
+    echo "$CHILD" >"$RUN_DIR/pid"
+    # setsid from a non-interactive shell execs in place, so the child leads its
+    # own process group: pgid == pid. This is the scripts/stop-run pidfile format.
+    CHILD_STAT="$(cat "/proc/$CHILD/stat" 2>/dev/null || true)"
+    if [ -n "$CHILD_STAT" ]; then
+        CHILD_START="$(awk '{print $20}' <<<"${CHILD_STAT##*) }")"
+        printf 'pid=%s\npgid=%s\nstarttime=%s\ncwd=%s\n' "$CHILD" "$CHILD" "$CHILD_START" "$ROOT" >"$RUN_DIR/run.pid"
+    fi
+    say "detached    : pid $CHILD  run dir $RUN_DIR"
+    say "wait with   : scripts/wait-for --file $RUN_DIR/.done --max-wait 8h   (as a background task), then read $RUN_DIR/summary.txt"
+    say "stop ONLY   : scripts/stop-run --pidfile $RUN_DIR/run.pid   (signals this run's own process group, nothing else)"
     exit 0
 fi
 
@@ -408,15 +463,17 @@ run_stage() { # run_stage <name> <fatal 0|1> <command string>
         return 1
     fi
     CURRENT_PHASE="stage"
-    if bash -c "$cmd" >"$log" 2>&1; then rc=0; else rc=$?; fi
+    if "${STAGE_PREFIX[@]}" bash -c "$cmd" >"$log" 2>&1; then rc=0; else rc=$?; fi
     OBSERVED_STAGE_RC="$rc"
+    # A green stage's basetemp is not evidence; a red one is kept for diagnosis.
+    [ "$rc" -ne 0 ] || rm -rf -- "$RUN_DIR/bt-$name"
     # Preserve the actual child result before fallible watcher/log cleanup.
     printf '%s\n' "$rc" >"$stage_exit_file"
     t1="$(date +%s)"
     local extra=""
     case "$name" in
         lints)  extra=" findings=$(grep -cE '^[^ ].*:[0-9]+:' "$log" || true)" ;;
-        pytest|timing|testcontainer) extra=" $(grep -E '^(=+ .*(passed|failed|error).* =+)$' "$log" | tail -n 1 | tr -d '=' | sed 's/^ *//; s/ *$//' || true)" ;;
+        pytest|timing|testcontainer) extra=" $(grep -E '^(=+ )?[0-9]+ (passed|failed|errors?|skipped|deselected|xfailed|xpassed|warnings?)\b.* in [0-9.]+s' "$log" | tail -n 1 | tr -d '=' | sed 's/^ *//; s/ *$//' || true)" ;;
     esac
     note "stage=$name exit=$rc seconds=$((t1 - t0)) fatal=$fatal$extra"
     CURRENT_PHASE="watcher_cleanup"
@@ -473,6 +530,8 @@ if [ "$MONITOR_FAILED" = 1 ]; then
 else
     note "RESULT=$([ "$RESULT" = 0 ] && echo PASS || echo FAIL)"
 fi
+# Temporary files of a passing run are not evidence; keep them when it failed.
+if [ "$RESULT" = 0 ] && [ "$MONITOR_FAILED" = 0 ]; then rm -rf -- "$RUN_DIR/tmp"; fi
 CURRENT_PHASE="complete"
 TERMINAL_REASON="completed"
 exit "$RESULT"

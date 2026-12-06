@@ -14,6 +14,7 @@ from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCal
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.prompt_guard import PromptGuardContentPart
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.composer._attachment_response import CompleteAttachmentDataModel
@@ -116,6 +117,7 @@ def _changed_fields(before: CompositionState, after: CompositionState) -> tuple[
 
 
 type DeliveryScope = Literal["primary", "planner"]
+_DELIVERY_SCOPES: Final = literal_values(DeliveryScope)
 
 
 @final
@@ -481,7 +483,7 @@ class TurnEvidence:
             del self._pages[tool_call_id]
             self._conflicting_page_ids.add(tool_call_id)
             self._registration_revision += 1
-            for scope in ("primary", "planner"):
+            for scope in self._current_pages:
                 self._current_pages[scope] = ()
                 self._current_calls[scope] = None
             return False
@@ -707,7 +709,7 @@ class TurnEvidence:
             raise AuditIntegrityError("Publication candidate belongs to a different user request")
         if type(current_state) is not CompositionState or type(candidate) is not str:
             raise TypeError("Publication review requires the owned current state and candidate text")
-        if scope not in ("primary", "planner"):
+        if scope not in _DELIVERY_SCOPES:
             raise TypeError("Publication review requires an owned delivery scope")
         transcript = self.transcript.snapshot()
         effects = self.effects

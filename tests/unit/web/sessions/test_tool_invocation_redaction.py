@@ -458,9 +458,7 @@ async def test_legacy_persistence_summarizes_duplicate_consumer_facts(
             "graph_repair_suggestions": [
                 {
                     "code": "duplicate_connection_consumer",
-                    "connection": "source_to_transform",
-                    "reason": "One connection can feed one processing node; every node listed reads this one. Change only the input bindings; preserve existing node options.",
-                    "affected_consumers": [{"id": key_canary}, {"id": "t2"}],
+                    "reason": key_canary,
                 }
             ],
         },
@@ -514,9 +512,7 @@ async def test_legacy_persistence_summarizes_duplicate_consumer_facts(
     assert persisted_facts == [
         {
             "code": "<redacted-response-text>",
-            "connection": "<redacted-response-text>",
             "reason": "<redacted-response-text>",
-            "affected_consumers": [{"id": "<redacted-response-text>"}, {"id": "<redacted-response-text>"}],
         }
     ]
     assert key_canary not in persisted_blob

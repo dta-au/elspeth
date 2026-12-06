@@ -25,6 +25,7 @@ from elspeth.contracts.credential_material import (
 )
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads
+from elspeth.contracts.literal_values import literal_values
 from elspeth.web.composer.authority_hashing import project_composer_authority_payload, restore_composer_authority_payload
 from elspeth.web.composer.bounded_json import (
     JSON_MAX_DEPTH,
@@ -445,11 +446,12 @@ type DiagnosticEvidenceDomain = Literal[
     "planner-candidate",
     "operation-failure",
 ]
+_DIAGNOSTIC_EVIDENCE_DOMAINS: Final = frozenset(literal_values(DiagnosticEvidenceDomain))
 
 
 def diagnostic_evidence_identity(domain: DiagnosticEvidenceDomain, correlation: str) -> str:
     """Keep owned evidence domains disjoint from arbitrary provider call IDs."""
-    if domain not in {"tool-authoring", "tool-failure", "provider-failure", "provider-request", "planner-candidate", "operation-failure"}:
+    if domain not in _DIAGNOSTIC_EVIDENCE_DOMAINS:
         raise AuditIntegrityError("Unknown private evidence identity domain")
     return f"{domain}:{hashlib.sha256(correlation.encode('utf-8')).hexdigest()}"
 

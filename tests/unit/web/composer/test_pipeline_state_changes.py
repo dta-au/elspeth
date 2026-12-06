@@ -104,3 +104,17 @@ def test_changes_reconstruct_identity_order_removals_nulls_and_boolean() -> None
             parent[key] = change["value"]
     assert patched == projection(current)
     assert next(change["value"] for change in changes if change["path"] == ["nodes", "t1", "options", "probe", "flag"]) is True
+
+
+@pytest.mark.parametrize("alias", ["", "full", "all", "pipeline"])
+def test_full_state_aliases_are_classified_and_served(alias: str) -> None:
+    arguments = {"component": alias}
+    assert _tool_information_keys("get_pipeline_state", arguments) == ("pipeline.full",)
+    result = _read(arguments, _StateFixture()._build_populated_state())
+    assert result["success"]
+    assert result["data"]["inspection"]["accepted_full_state_aliases"] == ["", "full", "all", "pipeline"]
+
+
+def test_planner_keeps_authoring_document_and_unknown_components_distinct() -> None:
+    for component, expected in (("set_pipeline_arguments", "pipeline.full"), ("unlisted", "pipeline.component:unlisted")):
+        assert _tool_information_keys("get_pipeline_state", {"component": component}) == (expected,)

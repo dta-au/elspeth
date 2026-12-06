@@ -7,7 +7,7 @@ from uuid import UUID
 
 import pytest
 
-from elspeth.web.composer.graph_recovery import GraphRecoveryIntent, qualify_editable_checkpoint
+from elspeth.web.composer.graph_recovery import _NODE_SHAPE, GraphRecoveryIntent, qualify_editable_checkpoint
 from elspeth.web.composer.recovery_controls import parse_recovery_tool_call
 from elspeth.web.composer.state import (
     CompositionRestoreError,
@@ -155,6 +155,23 @@ def test_canonical_shapes_round_trip_without_changing_checkpoint() -> None:
     assert qualify_editable_checkpoint(restored).eligible
 
 
+def test_checkpoint_supplies_only_constructor_arguments_missing_from_storage() -> None:
+    state = replace(_empty_state(), nodes=(_draft_node(),))
+    stored = state.to_dict()["nodes"][0]
+    with patch.object(_NODE_SHAPE, "validate_python", wraps=_NODE_SHAPE.validate_python) as validate:
+        assert qualify_editable_checkpoint(state).eligible
+
+    supplied = validate.call_args.args[0]
+    assert {name: value for name, value in supplied.items() if name not in stored} == {
+        "condition": None,
+        "routes": None,
+        "fork_to": None,
+        "branches": None,
+        "policy": None,
+        "merge": None,
+    }
+
+
 def test_unsaveable_current_draft_does_not_taint_independent_checkpoint() -> None:
     invalid = replace(_empty_state(), nodes=(_draft_node(options={"bad": object()}),))
     assert not qualify_editable_checkpoint(invalid).eligible
@@ -241,3 +258,22 @@ def test_park_alias_fixture_keeps_case_changes_nonvacuous_for_numeric_uuid_seeds
             selector = park_uuid_spelling(str(value), spelling)
             assert selector != str(value)
             assert UUID(selector) == value
+
+
+@pytest.mark.parametrize(
+    ("action", "park_id"),
+    [("park", None), ("reset_to_turn_start", None), ("reset_to_safe_checkpoint", None), ("restore_parked_graph", "saved")],
+)
+def test_recovery_intent_accepts_each_action(action, park_id: str | None) -> None:
+    intent = GraphRecoveryIntent(action=action, message="Recover draft", park_id=park_id, tool_call_id="call_1")
+    assert intent.action == action
+
+
+class _RecoveryString(str):
+    pass
+
+
+@pytest.mark.parametrize("action", ["unlisted", _RecoveryString("park")])
+def test_recovery_intent_refuses_unknown_or_non_exact_action(action) -> None:
+    with pytest.raises(ValueError, match="Graph recovery action is invalid"):
+        GraphRecoveryIntent(action=action, message="Recover draft", park_id=None, tool_call_id="call_1")

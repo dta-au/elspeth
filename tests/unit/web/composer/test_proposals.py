@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from elspeth.contracts.freeze import deep_freeze
+from elspeth.core.config import CoalesceSettings
 from elspeth.web.composer.proposals import build_tool_proposal_summary
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.redaction import SetPipelineArgumentsModel
@@ -187,6 +188,29 @@ def test_set_pipeline_dispatch_retains_safe_model_rejection(validate_arguments: 
         )
     assert "PRIVATE_MALFORMED_SOURCE" not in str(caught.value)
     assert state == _empty_state()
+
+
+@pytest.mark.parametrize("tool", ["upsert_node", "set_pipeline"])
+@pytest.mark.parametrize("kind", ["coalesce", "row_union"])
+def test_authoring_tools_store_normalized_nodes(tool: str, kind: str) -> None:
+    node = {"id": "joiner", "node_type": kind, "input": "right", "on_success": "joined", "branches": ["right", "left"]}
+    if tool == "set_pipeline":
+        arguments = _pipeline_arguments()
+        arguments["source"]["options"]["schema"] = {"mode": "observed"}
+        arguments["outputs"][0]["options"]["schema"] = {"mode": "observed"}
+        arguments["nodes"] = [node]
+    else:
+        arguments = node
+
+    result = execute_tool(tool, arguments, _empty_state(), _mock_catalog())
+    assert result.success, result
+    stored = result.updated_state.to_dict()["nodes"][0]
+    if kind == "coalesce":
+        assert stored["merge"] == CoalesceSettings.model_fields["merge"].default
+        assert stored["policy"] == CoalesceSettings.model_fields["policy"].default
+    else:
+        assert stored["branches"] == {"right": "right", "left": "left"}
+        assert list(stored["branches"]) == ["right", "left"]
 
 
 def test_unknown_tool_rejects_summary_and_effect_lookup() -> None:

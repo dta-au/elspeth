@@ -307,6 +307,21 @@ def test_absent_and_present_bases_have_unambiguous_serialized_tags() -> None:
     }
 
 
+@pytest.mark.parametrize("base", [AbsentBase(), PresentBase(_STATE_ID, "b" * 64)], ids=["absent", "present"])
+def test_restore_each_proposal_base_requires_its_exact_wire_fields(base: AbsentBase | PresentBase) -> None:
+    proposal = _create_proposal(base=base)
+    envelope = proposal.to_dict()
+    assert PipelineProposal.from_dict(envelope) == proposal
+    with pytest.raises(AuditIntegrityError, match="persisted fields are malformed"):
+        PipelineProposal.from_dict({**envelope, "base": {**envelope["base"], "extra": "unknown"}})
+
+    for field in envelope["base"]:
+        incomplete = {key: value for key, value in envelope["base"].items() if key != field}
+        message = "base kind is malformed" if field == "kind" else "persisted fields are malformed"
+        with pytest.raises(AuditIntegrityError, match=message):
+            PipelineProposal.from_dict({**envelope, "base": incomplete})
+
+
 @pytest.mark.parametrize(
     "base_factory",
     [

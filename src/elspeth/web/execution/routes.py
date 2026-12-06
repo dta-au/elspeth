@@ -61,12 +61,15 @@ from elspeth.web.execution.diagnostics import (
     llm_safe_diagnostics_snapshot,
     load_run_diagnostics_for_settings,
 )
+from elspeth.web.execution.envelope import EnvironmentReferenceEnvelopeRefused, LiteralCredentialEnvelopeRefused
 from elspeth.web.execution.errors import (
     BlobSourcePathMismatchError,
     CompletionGateIntegrityError,
     ExecuteRequestValidationError,
     ExecutionApprovalRequired,
     ExecutionReadinessError,
+    InvalidRunEventCursorError,
+    NoCompositionStateError,
     PipelineValidationError,
     RunSessionIntegrityError,
     SemanticContractViolationError,
@@ -119,14 +122,17 @@ from elspeth.web.required_work import (
     RequiredWorkCoordinator,
     RequiredWorkRole,
 )
-from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.ownership import verify_session_ownership
 from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
 from elspeth.web.sessions.protocol import (
+    CompositionStateNotFoundError,
     RunDiagnosticsAuditAuthority,
     RunDiagnosticsAuthorityLostError,
     RunEventRecord,
+    RunNotFoundError,
     RunRecord,
+    SessionNotFoundError,
     SessionServiceProtocol,
     TerminalSessionRunStatus,
 )
@@ -616,12 +622,12 @@ async def _verify_run_ownership(run_id: UUID, user: UserIdentity, request: Reque
     settings: WebSettings = request.app.state.settings
     try:
         run = await session_service.get_run(run_id)
-    except ValueError:
+    except RunNotFoundError:
         raise HTTPException(status_code=404, detail="Run not found") from None
 
     try:
         session = await session_service.get_session(run.session_id)
-    except ValueError:
+    except SessionNotFoundError:
         raise HTTPException(status_code=404, detail="Run not found") from None
 
     if session.archived_at is not None or session.user_id != user.user_id or session.auth_provider_type != settings.auth_provider:
@@ -676,7 +682,7 @@ async def _load_run_status_snapshot_with_accounting(
     session_service: SessionServiceProtocol = app.state.session_service
     try:
         run_record = await session_service.get_run(run_id)
-    except ValueError as exc:
+    except RunNotFoundError as exc:
         raise _RunStatusNotFoundError from exc
 
     accounting = None
@@ -703,12 +709,7 @@ async def _load_run_status_snapshot_with_accounting(
         if run_record.landscape_run_id in accounting_batch.accounting:
             accounting = accounting_batch.accounting[run_record.landscape_run_id]
 
-    try:
-        status = await service.get_status(run_id, accounting=accounting, run_record=run_record)
-    except ValidationError:
-        raise
-    except ValueError as exc:
-        raise _RunStatusNotFoundError from exc
+    status = await service.get_status(run_id, accounting=accounting, run_record=run_record)
     return _LoadedRunStatus(response=status, record=run_record)
 
 
@@ -976,7 +977,7 @@ def create_execution_router() -> APIRouter:
                 current_record = await session_service.get_current_state(session_id)
                 if current_record is not None:
                     await interpretation_surfacing.surface_pending_interpretation_reviews(
-                        state_from_record(current_record),
+                        state_from_committed_record(current_record),
                         session_id=str(session_id),
                         current_state_id=str(current_record.id),
                         only_missing_evidence=True,
@@ -987,16 +988,16 @@ def create_execution_router() -> APIRouter:
                     session_operation_context=lease.context,
                     user_id=user.user_id,
                 )
+            # Check ownership before reading a saved state; an unreadable owned
+            # row is an integrity failure, not a missing one.
             try:
-                state_record = await session_service.get_state(state_id)
-            except ValueError as exc:
+                state_record = await session_service.get_state(state_id, visible_session_id=session_id)
+            except CompositionStateNotFoundError as exc:
                 raise HTTPException(status_code=404, detail="State not found") from exc
-            if state_record.session_id != session_id:
-                raise HTTPException(status_code=404, detail="State not found")
             # The web UI always validates by explicit state_id (executionStore
             # passes the loaded head), so the requested snapshot gets the same
             # repair pass as the None arm above, under the same BLOB_READ lease.
-            composition_state = state_from_record(state_record)
+            composition_state = state_from_committed_record(state_record)
             await interpretation_surfacing.surface_pending_interpretation_reviews(
                 composition_state,
                 session_id=str(session_id),
@@ -1239,15 +1240,7 @@ def create_execution_router() -> APIRouter:
             # Structured 422 with the same payload shape /validate
             # surfaces. Status 422 (Unprocessable Entity) — the
             # request was syntactically valid but the composition
-            # fails plugin-declared semantic contracts. The
-            # bare-ValueError branch below maps to 404 because most
-            # other ValueErrors at this site are state-not-found
-            # cases that echo the caller's own input; semantic
-            # violations are NOT state-not-found and need their own
-            # status. SemanticContractViolationError IS a
-            # ValueError, so this handler MUST sit above the bare
-            # ``except ValueError`` (the catch-order discipline hook
-            # enforces that).
+            # fails plugin-declared semantic contracts.
             raise HTTPException(
                 status_code=422,
                 detail={
@@ -1286,10 +1279,7 @@ def create_execution_router() -> APIRouter:
             # 422 mirrors the SemanticContractViolationError precedent
             # above — the request was syntactically valid but the
             # composition state is not yet executable until the operator
-            # resolves the surfaced placeholders. Placement: above the
-            # ``except ExecuteRequestValidationError`` (which maps to 400)
-            # and the bare ``except ValueError`` (which maps to 404) so
-            # this 422 path is reached for the specific exception type.
+            # resolves the surfaced placeholders.
             raise HTTPException(
                 status_code=422,
                 detail={
@@ -1313,9 +1303,7 @@ def create_execution_router() -> APIRouter:
             # Fail-closed pre-run validation: the composed pipeline failed the
             # dry-run validate_pipeline BEFORE any run was created. 422 mirrors the
             # SemanticContractViolationError precedent (syntactically valid request,
-            # non-executable composition). MUST sit above ``except ValueError`` (404)
-            # and ``except ExecuteRequestValidationError`` (400) — PipelineValidationError
-            # subclasses ValueError. The structured ``errors`` mirror the /validate
+            # non-executable composition). The structured ``errors`` mirror the /validate
             # ValidationResult.errors shape so the frontend banner needs no string parsing.
             raise pipeline_validation_http_exception(exc) from exc
         except PromptFileReviewStale as exc:
@@ -1351,10 +1339,8 @@ def create_execution_router() -> APIRouter:
             # A resolved interpretation review no longer matches the artifact
             # it attested (the strict materializer's drift guards). This is a
             # conflict between stored review evidence and the current
-            # composition, NOT a missing state, so it must not fall into the
-            # bare ``except ValueError`` 404 below. The class subclasses
-            # ValueError, so this handler MUST sit above that arm. The detail is
-            # fixed copy naming the component: the raw integrity message names
+            # composition, not a missing state. The detail is fixed copy
+            # naming the component: the raw integrity message names
             # hash domains and never reaches the response body.
             public_detail = (
                 f"The approved {exc.kind.value} review for {exc.component_type} {exc.component_id!r} "
@@ -1372,15 +1358,19 @@ def create_execution_router() -> APIRouter:
                     "review_kind": exc.kind.value,
                 },
             ) from exc
+        except (LiteralCredentialEnvelopeRefused, EnvironmentReferenceEnvelopeRefused) as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error_type": exc.reason.value,
+                    "detail": "The pipeline contains content that cannot be saved for execution.",
+                },
+            ) from None
         except ExecuteRequestValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
-        except ValueError as exc:
-            # Remaining ValueError sources are non-IDOR: the user's
-            # OWN session having no composition state (when state_id
-            # is None). Caller-authored request validation failures
-            # (path allowlist, malformed blob_ref) raise
-            # ExecuteRequestValidationError above and return 400.
-            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except NoCompositionStateError:
+            # An unpinned execute found no checkpoint in the owned session.
+            raise HTTPException(status_code=404, detail="State not found") from None
         finally:
             if not transferred and not obligation.completion_required:
                 await _close_execute_lease_before_transfer(lease, cancellation=request_cancellation, primary=sys.exception())
@@ -1767,9 +1757,8 @@ def create_execution_router() -> APIRouter:
         # IDOR protection: verify authenticated user owns this run's session
         try:
             run_ownership = await service.verify_run_ownership(user, run_id)
-            if not run_ownership:
-                await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Run not found")
-                return
+        except RunNotFoundError:
+            run_ownership = False
         except RunSessionIntegrityError as integrity_exc:
             # Tier-1 sessions-DB corruption: an existing run references a
             # session row that does not exist. This is NOT a Tier-3 not-found
@@ -1793,7 +1782,17 @@ def create_execution_router() -> APIRouter:
                     )
                 finally:
                     raise integrity_exc
-        except ValueError:
+        except ValueError as integrity_exc:
+            try:
+                slog.error("websocket_run_ownership_integrity_error", run_id=run_id, exc_class=type(integrity_exc).__name__)
+            finally:
+                try:
+                    await websocket.close(
+                        code=RunStreamCloseCode.INTERNAL_ERROR, reason="Run ownership check failed internal integrity validation"
+                    )
+                finally:
+                    raise integrity_exc
+        if not run_ownership:
             await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Run not found")
             return
 
@@ -1811,7 +1810,7 @@ def create_execution_router() -> APIRouter:
             except _RunStatusNotFoundError:
                 await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Run not found")
                 return
-            except (ValidationError, _RunStatusIntegrityError) as integrity_exc:
+            except (ValueError, _RunStatusIntegrityError) as integrity_exc:
                 # Tier-1 accounting projection failed integrity validation on
                 # the seed snapshot. The close frame is the routed outcome for
                 # the external client, but the operator needs the detail to
@@ -1890,7 +1889,7 @@ def create_execution_router() -> APIRouter:
                             raise _RunStatusIntegrityError(
                                 f"Run {run_id} row vanished after the seed snapshot proved it existed"
                             ) from vanished_exc
-                    except (ValidationError, _RunStatusIntegrityError) as integrity_exc:
+                    except (ValueError, _RunStatusIntegrityError) as integrity_exc:
                         # Same Tier-1 integrity failure handling as the seed
                         # path, on the idle-timeout recheck. Record the detail
                         # before signalling internal-error close (see seed
@@ -2287,6 +2286,13 @@ async def _poll_durable_run_progress(
     """Poll bounded committed pages; local queues cannot supply peer events."""
     try:
         parsed_run_id = UUID(run_id)
+    except ValueError:
+        parsed_run_id = None
+    if parsed_run_id is None:
+        await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Invalid run event cursor")
+        return
+
+    try:
         while True:
             if not await _run_stream_authorized(websocket, user, binding):
                 await websocket.close(code=RunStreamCloseCode.AUTH_FAILED, reason="Session is no longer active")
@@ -2335,7 +2341,9 @@ async def _poll_durable_run_progress(
             await asyncio.sleep(0.25)
     except WebSocketDisconnect:
         return
-    except (ValidationError, contract_errors.AuditIntegrityError, _RunStatusIntegrityError, RunSessionIntegrityError) as exc:
+    except InvalidRunEventCursorError:
+        await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Invalid run event cursor")
+    except (ValueError, contract_errors.AuditIntegrityError, _RunStatusIntegrityError, RunSessionIntegrityError) as exc:
         try:
             slog.error("websocket_run_status_integrity_error", run_id=run_id, phase="durable_poll", exc_class=type(exc).__name__)
         finally:
@@ -2343,8 +2351,6 @@ async def _poll_durable_run_progress(
                 await websocket.close(code=RunStreamCloseCode.INTERNAL_ERROR, reason="Run progress failed internal integrity validation")
             finally:
                 raise
-    except ValueError:
-        await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Invalid run event cursor")
     except TRANSIENT_BACKEND_FAILURES as exc:
         # MUST stay above the broad arm below, which would otherwise shadow it:
         # every member of this tuple is a SQLAlchemyError subclass, so writing

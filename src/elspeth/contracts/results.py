@@ -24,7 +24,7 @@ from elspeth.contracts.url import SanitizedDatabaseUrl, SanitizedWebhookUrl, _ex
 if TYPE_CHECKING:
     from elspeth.contracts.errors import MaxRetriesExceeded
     from elspeth.contracts.node_state_context import NodeStateContext
-    from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+    from elspeth.contracts.schema_contract import PipelineRow
 
 from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import (
@@ -36,6 +36,7 @@ from elspeth.contracts.errors import (
 )
 from elspeth.contracts.identity import TokenInfo
 from elspeth.contracts.routing import RoutingAction
+from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.contracts.secret_scrub import render_exception_for_audit, scrub_text_for_audit
 
 
@@ -53,8 +54,12 @@ def _require_pipeline_row(value: object, *, location: str) -> PipelineRow:
 
 def _require_quarantine_headers(row: object, headers: SchemaContract) -> None:
     """Rejected rows may retain display spellings for their own keys."""
-    if not isinstance(row, Mapping):
-        raise ValueError("Quarantine header metadata requires a rejected mapping row")
+    if not isinstance(row, dict):
+        raise ValueError("Quarantine header metadata requires a rejected dict row")
+    if not isinstance(headers, SchemaContract):
+        raise TypeError("Quarantine header metadata must be a SchemaContract")
+    if not headers.fields:
+        raise ValueError("Quarantine header metadata is empty; omit it when no original spellings were recorded")
     if (
         headers.mode != "OBSERVED"
         or headers.locked
@@ -935,6 +940,8 @@ class SourceRow:
             source_row_index: Source-authored row position for emitted
                 quarantined rows.
             validation_error_id: Existing audit identity sealed by engine intake.
+            header_contract: Original spellings for keys in a rejected dict.
+                Omit when there are no spellings to preserve.
         """
         return cls(
             row=row,

@@ -12,61 +12,102 @@ from a route module.
 
 from __future__ import annotations
 
+from typing import TypedDict
+
 from pydantic import JsonValue
 
+from elspeth.contracts.composer_state import CompositionJsonObject
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer._state_json import thaw_composition_column
-from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.state import CompositionRestoreError, CompositionState
 from elspeth.web.composer.yaml_generator import LoweredPipelineDocument, generate_pipeline_dict
 from elspeth.web.sessions.protocol import CompositionStateRecord
+
+
+class CompositionColumnPayload(TypedDict):
+    """The complete, pre-admission JSON projection of a session graph."""
+
+    version: int
+    sources: CompositionJsonObject
+    nodes: list[JsonValue]
+    edges: list[JsonValue]
+    outputs: list[JsonValue]
+    metadata: JsonValue
+
+
+def _thaw_column(value: object, field: str) -> JsonValue:
+    """Thaw one stored column, refusing a non-JSON value as an unreadable composition."""
+    try:
+        return thaw_composition_column(value, field)
+    except ValueError as exc:
+        raise CompositionRestoreError(str(exc)) from exc
 
 
 def _state_collection(value: object, field_name: str) -> list[JsonValue]:
     """Translate a null SQL collection without coercing other containers."""
     if value is None:
         return []
-    collection = thaw_composition_column(value, f"composition.{field_name}")
+    collection = _thaw_column(value, f"composition.{field_name}")
     if type(collection) is not list:
-        raise ValueError(f"Composition state {field_name} must be a list")
+        raise CompositionRestoreError(f"Composition state {field_name} must be a list")
     return collection
 
 
-def state_from_record(record: CompositionStateRecord) -> CompositionState:
-    """Reconstruct a CompositionState from a CompositionStateRecord.
-
-    Thaws frozen container fields (MappingProxyType, tuple) back to plain
-    dicts/lists so CompositionState.from_dict() can re-freeze them.
-
-    Tier 1: metadata_ must always be populated. A None here indicates
-    database corruption or a migration gap — crash immediately.
-
-    """
-    if record.metadata_ is None:
-        msg = f"CompositionStateRecord {record.id} has None metadata_ — database corruption or migration gap"
-        raise ValueError(msg)
-
+def composition_payload_from_columns(
+    *,
+    version: int,
+    sources: object,
+    nodes: object,
+    edges: object,
+    outputs: object,
+    metadata: object,
+) -> CompositionColumnPayload:
+    """Project stored columns to fresh JSON for admission, not persistence."""
     # SQL NULL means no sources have been authored. CompositionState's wire
     # shape represents the same draft as an explicit empty mapping.
-    sources = thaw_composition_column(record.sources, "composition.sources") if record.sources is not None else {}
-    if type(sources) is not dict:
-        raise ValueError("Composition state sources must be a mapping")
+    raw_sources = _thaw_column(sources, "composition.sources") if sources is not None else {}
+    if type(raw_sources) is not dict:
+        raise CompositionRestoreError("Composition state sources must be a mapping")
 
-    state_dict = {
-        "version": record.version,
-        "sources": sources,
-        "nodes": _state_collection(record.nodes, "nodes"),
-        "edges": _state_collection(record.edges, "edges"),
-        "outputs": _state_collection(record.outputs, "outputs"),
-        "metadata": thaw_composition_column(record.metadata_, "composition.metadata"),
+    return {
+        "version": version,
+        "sources": raw_sources,
+        "nodes": _state_collection(nodes, "nodes"),
+        "edges": _state_collection(edges, "edges"),
+        "outputs": _state_collection(outputs, "outputs"),
+        "metadata": _thaw_column(metadata, "composition.metadata"),
     }
-    return CompositionState.from_dict(state_dict)
+
+
+def composition_payload_from_record(record: CompositionStateRecord) -> CompositionColumnPayload:
+    """Project an owned row and keep its required metadata check at this boundary."""
+    if record.metadata_ is None:
+        msg = f"CompositionStateRecord {record.id} has None metadata_ — database corruption or migration gap"
+        raise CompositionRestoreError(msg)
+    return composition_payload_from_columns(
+        version=record.version,
+        sources=record.sources,
+        nodes=record.nodes,
+        edges=record.edges,
+        outputs=record.outputs,
+        metadata=record.metadata_,
+    )
+
+
+def state_from_record(record: CompositionStateRecord) -> CompositionState:
+    """Restore a stored row, reporting an unreadable composition as ``CompositionRestoreError``."""
+    return CompositionState.from_dict(composition_payload_from_record(record))
 
 
 def state_from_committed_record(record: CompositionStateRecord) -> CompositionState:
-    """Restore an owned checkpoint for effective reads or execution admission."""
+    """Restore an owned checkpoint; an unreadable one is an integrity failure.
+
+    This is the one mapping from a restore refusal to ``AuditIntegrityError``
+    for saved rows the caller already owns.
+    """
     try:
         return state_from_record(record)
-    except (ValueError, TypeError, KeyError, RecursionError) as exc:
+    except CompositionRestoreError as exc:
         raise AuditIntegrityError("Saved composition state cannot be restored") from exc
 
 
@@ -78,7 +119,7 @@ def require_copyable_state(record: CompositionStateRecord) -> None:
     """
     try:
         state_from_record(record)
-    except (ValueError, TypeError, KeyError, RecursionError) as exc:
+    except CompositionRestoreError as exc:
         raise AuditIntegrityError("Saved composition state cannot be copied") from exc
 
 

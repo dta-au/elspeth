@@ -25,6 +25,14 @@ if TYPE_CHECKING:
     from elspeth.web.execution.schemas import ValidationError, ValidationReadiness, ValidationReadinessBlocker
 
 
+class NoCompositionStateError(Exception):
+    """Execution without a pinned state found no composition in the session."""
+
+
+class InvalidRunEventCursorError(Exception):
+    """The caller's event cursor is outside the committed stream range."""
+
+
 class SemanticContractViolationError(ValueError):
     """Raised when /execute pre-run semantic validation rejects the pipeline.
 

@@ -21,10 +21,12 @@ from __future__ import annotations
 
 import json
 import tracemalloc
+from typing import Literal
 from unittest.mock import patch
 
 import pytest
-from pydantic import BaseModel, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic_core import PydanticCustomError
 
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.web.composer.audit import canonicalize_pydantic_cause
@@ -123,6 +125,46 @@ def test_canonicalize_pydantic_cause_returns_none_for_non_pydantic() -> None:
     assert canonicalize_pydantic_cause(ValueError("plain old error")) is None
     assert canonicalize_pydantic_cause(KeyError("missing")) is None
     assert canonicalize_pydantic_cause(RuntimeError("runtime")) is None
+
+
+def test_canonicalize_pydantic_cause_returns_none_for_zero_errors() -> None:
+    assert canonicalize_pydantic_cause(ValidationError.from_exception_data("empty", [])) is None
+
+
+def test_pydantic_classifier_preserves_closed_diagnostics_and_unknown_fallback() -> None:
+    class _ValidationModel(BaseModel):
+        model_config = ConfigDict(extra="forbid")
+
+        name: str
+        count: int = Field(ge=1)
+        plugin: Literal["fixed"]
+        options: int
+        filename: str
+        description: str
+
+        @field_validator("filename")
+        @classmethod
+        def reject_value(cls, value: str) -> str:
+            raise ValueError("fixture")
+
+        @field_validator("description")
+        @classmethod
+        def reject_custom(cls, value: str) -> str:
+            raise PydanticCustomError("fixture_unknown", "fixture")
+
+    with pytest.raises(ValidationError) as caught:
+        _ValidationModel.model_validate(
+            {"count": 0, "plugin": "other", "options": "bad", "filename": "bad", "description": "bad", "extra": True}
+        )
+    assert canonicalize_pydantic_cause(caught.value) == [
+        {"loc": ["name"], "msg": "Required value is missing", "type": "missing"},
+        {"loc": ["count"], "msg": "Value is outside allowed bounds", "type": "out_of_bounds"},
+        {"loc": ["plugin"], "msg": "Value is not an allowed choice", "type": "invalid_choice"},
+        {"loc": ["options"], "msg": "Value has invalid type", "type": "invalid_type"},
+        {"loc": ["filename"], "msg": "Value is invalid", "type": "invalid_value"},
+        {"loc": ["description"], "msg": "Validation failed", "type": "invalid"},
+        {"loc": ["field"], "msg": "Unexpected value", "type": "unexpected"},
+    ]
 
 
 def test_canonicalize_pydantic_cause_strips_input_url_ctx() -> None:

@@ -265,13 +265,13 @@ def test_impostor_model_or_serializer_is_not_admitted(contract) -> None:
 @pytest.mark.parametrize("value", [float("inf"), float("nan"), b"bytes", {1: "value"}, object()])
 def test_dynamic_json_leaf_refuses_non_json(value) -> None:
     with pytest.raises(FrameworkBugError):
-        parse_response_json(value)
+        parse_response_json(value, label="Discovery response")
 
 
 def test_dynamic_json_alias_isolation_and_fresh_encoding() -> None:
     mutable_values: list[JsonValue] = [None, True, 1, 1.5]
     raw = {"z": mutable_values, "a": "é"}
-    parsed = parse_response_json(raw)
+    parsed = parse_response_json(raw, label="Discovery response")
     wire = encode_response_json(parsed)
     mutable_values.append("private mutation")
     assert encode_response_json(parsed) == wire
@@ -283,5 +283,5 @@ def test_dynamic_json_cycles_fail_with_safe_framework_error() -> None:
     frozen_cycle = MappingProxyType(backing)
     backing["self"] = frozen_cycle
     for parser in (parse_response_json, parse_frozen_response_json):
-        with pytest.raises(FrameworkBugError, match="JSON nesting is invalid"):
-            parser(frozen_cycle)
+        with pytest.raises(FrameworkBugError, match=r"^Discovery response JSON nesting is invalid$"):
+            parser(frozen_cycle, label="Discovery response")

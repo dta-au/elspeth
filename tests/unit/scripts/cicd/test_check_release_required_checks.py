@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -125,7 +126,7 @@ def test_evaluate_required_checks_fails_when_required_context_is_missing() -> No
         required_contexts=(
             "CI Success",
             "CodeQL",
-            "Check cohort-attribution trailers on PR commits",
+            "Second PR-only gate",
             "redaction-gate",
         ),
         check_runs=[
@@ -149,7 +150,7 @@ def test_evaluate_required_checks_fails_when_required_context_is_missing() -> No
             url="https://example.invalid/codeql",
         ),
         RequiredCheckResult(
-            context="Check cohort-attribution trailers on PR commits",
+            context="Second PR-only gate",
             matched_name=None,
             state="missing",
             url=None,
@@ -169,13 +170,13 @@ def test_evaluate_required_checks_accepts_all_successful_required_contexts() -> 
         required_contexts=(
             "CI Success",
             "CodeQL",
-            "Check cohort-attribution trailers on PR commits",
+            "Second PR-only gate",
             "redaction-gate",
         ),
         check_runs=[
             CheckRun(name="CI Success", status="completed", conclusion="success", html_url=None),
             CheckRun(name="Analyze Python", status="completed", conclusion="success", html_url=None),
-            CheckRun(name="Check cohort-attribution trailers on PR commits", status="completed", conclusion="success", html_url=None),
+            CheckRun(name="Second PR-only gate", status="completed", conclusion="success", html_url=None),
             CheckRun(name="redaction-gate", status="completed", conclusion="success", html_url=None),
         ],
         statuses=[],
@@ -222,8 +223,11 @@ IMAGE_SHA = "a" * 40
 HEAD_SHA = "b" * 40
 BASE_SHA = "c" * 40
 TREE_SHA = "d" * 40
-COHORT = "Check cohort-attribution trailers on PR commits"
-REQUIRED = tuple(RequiredCheckSpec(context=context) for context in ("CI Success", "CodeQL", COHORT, "redaction-gate"))
+# A second PR-only workflow, added to the verifier's map by the `github` fixture, keeps
+# the multi-workflow recovery paths covered whatever the live map holds.
+SECOND_PR_GATE = "Second PR-only gate"
+SECOND_PR_WORKFLOW = ".github/workflows/second-pr-gate.yaml"
+REQUIRED = tuple(RequiredCheckSpec(context=context) for context in ("CI Success", "CodeQL", SECOND_PR_GATE, "redaction-gate"))
 
 
 class FakeGitHub:
@@ -254,8 +258,8 @@ class FakeGitHub:
             },
             f"/repos/{REPO}/commits/{IMAGE_SHA}/status": {"statuses": []},
         }
-        self.checks = [self.check(COHORT, 11), self.check("redaction-gate", 12)]
-        self.workflows = [self.workflow(COHORT, 11), self.workflow("redaction-gate", 12)]
+        self.checks = [self.check(SECOND_PR_GATE, 11), self.check("redaction-gate", 12)]
+        self.workflows = [self.workflow(SECOND_PR_GATE, 11), self.workflow("redaction-gate", 12)]
         self.associated: list[dict[str, Any]] = [{"number": 269}]
         self.pages: dict[str, Any] = {
             f"/repos/{REPO}/commits/{IMAGE_SHA}/pulls": [self.associated],
@@ -321,6 +325,7 @@ class FakeGitHub:
 
 @pytest.fixture
 def github(monkeypatch: pytest.MonkeyPatch) -> FakeGitHub:
+    monkeypatch.setattr(verifier, "PR_ONLY_WORKFLOWS", MappingProxyType({**verifier.PR_ONLY_WORKFLOWS, SECOND_PR_GATE: SECOND_PR_WORKFLOW}))
     api = FakeGitHub()
     monkeypatch.setattr(verifier, "_github_api_json", api.json)
     monkeypatch.setattr(verifier, "_github_api_json_pages", api.json_pages)
@@ -378,7 +383,7 @@ def test_missing_ci_codeql_or_unknown_context_is_not_inherited(github: FakeGitHu
     assert [(r.context, r.state) for r in resolved] == [
         ("CI Success", "missing"),
         ("CodeQL", "missing"),
-        (COHORT, "success"),
+        (SECOND_PR_GATE, "success"),
         ("redaction-gate", "success"),
         ("Future required gate", "missing"),
     ]
@@ -652,7 +657,7 @@ def test_cli_direct_proof_needs_no_merged_pr_even_for_release_or_manual_sha(gith
     monkeypatch.setenv("GH_TOKEN", "fixture")
     github.associated.clear()
     github.pages[f"/repos/{REPO}/commits/{IMAGE_SHA}/check-runs"][0]["check_runs"].extend(
-        [github.check(COHORT, 3, IMAGE_SHA), github.check("redaction-gate", 4, IMAGE_SHA)]
+        [github.check(SECOND_PR_GATE, 3, IMAGE_SHA), github.check("redaction-gate", 4, IMAGE_SHA)]
     )
     assert verifier.main(["--repo", REPO, "--sha", IMAGE_SHA]) == 0
     assert not any(path.endswith("/pulls") or "/pulls/" in path for path in github.calls)

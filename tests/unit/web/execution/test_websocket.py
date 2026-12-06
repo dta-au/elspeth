@@ -24,6 +24,7 @@ from starlette.websockets import WebSocketDisconnect
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.auth.session_token import SessionBinding
 from elspeth.web.composer_stream_auth import ComposerStreamAuthServices
+from elspeth.web.execution.errors import InvalidRunEventCursorError
 from elspeth.web.execution.schemas import (
     ProgressData,
     RunAccounting,
@@ -35,7 +36,7 @@ from elspeth.web.execution.schemas import (
     RunStatusResponse,
 )
 from elspeth.web.execution.websocket_ticket import WebSocketTicketStore
-from elspeth.web.sessions.protocol import RunEventRecord
+from elspeth.web.sessions.protocol import RunEventRecord, RunNotFoundError
 from tests.fixtures.auth_sessions import make_session_binding, make_session_claims
 from tests.fixtures.identities import wire_test_pipeline_user_authority
 
@@ -319,6 +320,43 @@ async def test_durable_stream_integrity_failure_closes_1011_and_propagates() -> 
 
 
 @pytest.mark.asyncio
+async def test_durable_stream_read_value_error_is_internal_not_invalid_cursor() -> None:
+    from elspeth.web.execution.run_progress_reader import RepositoryRunProgressReader
+
+    app = _create_ws_test_app()
+    run_id = str(uuid4())
+    app.state.run_progress_reader = RepositoryRunProgressReader(cast(Any, None))
+    websocket = FakeWebSocket(app)
+    fault = ValueError("private event read failure")
+    with patch.object(RepositoryRunProgressReader, "read_after", side_effect=fault):
+        try:
+            await _websocket_endpoint(app)(websocket, run_id, ticket=_issue_ws_ticket(app, run_id))
+        except ValueError as exc:
+            assert exc is fault
+        else:
+            pytest.fail(f"Event read fault did not propagate (close code {websocket.close_code})")
+    assert websocket.close_code == 1011
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("run_id", "read_fault"),
+    [(str(uuid4()), InvalidRunEventCursorError("cursor exceeds history")), ("invalid-uuid", AssertionError("unexpected read"))],
+    ids=["beyond-history", "malformed-run-id"],
+)
+async def test_durable_stream_invalid_input_retains_client_close(run_id: str, read_fault: Exception) -> None:
+    from elspeth.web.execution.run_progress_reader import RepositoryRunProgressReader
+
+    app = _create_ws_test_app()
+    app.state.run_progress_reader = RepositoryRunProgressReader(cast(Any, None))
+    websocket = FakeWebSocket(app)
+    with patch.object(RepositoryRunProgressReader, "read_after", side_effect=read_fault):
+        await _websocket_endpoint(app)(websocket, run_id, ticket=_issue_ws_ticket(app, run_id))
+    assert websocket.close_code == 4004
+    assert websocket.close_reason == "Invalid run event cursor"
+
+
+@pytest.mark.asyncio
 async def test_durable_stream_transient_backend_failure_closes_4503_and_propagates() -> None:
     """A momentary database outage invites the client back; it does not stop it.
 
@@ -542,10 +580,10 @@ class TestWebSocketIDOR:
 
     @pytest.mark.asyncio
     async def test_nonexistent_run_closes_4004(self) -> None:
-        """Run ID not found → verify_run_ownership raises ValueError → 4004."""
+        """A typed run absence retains the public 4004."""
         user = UserIdentity(user_id=_TEST_USER_ID, username="testuser")
         auth = FakeAuthProvider(user)
-        svc = FakeExecutionService(ownership=ValueError("Run not found"))
+        svc = FakeExecutionService(ownership=RunNotFoundError("private run lookup"))
 
         broadcaster = _make_broadcaster()
         app = _create_ws_test_app(
@@ -557,7 +595,21 @@ class TestWebSocketIDOR:
         websocket = await _call_websocket(app, "nonexistent", ticket=ticket)
         assert websocket.accepted is True
         assert websocket.close_code == 4004
-        assert "not found" in (websocket.close_reason or "").lower()
+        assert websocket.close_reason == "Run not found"
+
+    @pytest.mark.asyncio
+    async def test_ownership_read_value_error_closes_1011_and_propagates(self) -> None:
+        fault = ValueError("private run hydration failure")
+        app = _create_ws_test_app(execution_service=FakeExecutionService(ownership=fault))
+        run_id = str(uuid4())
+        websocket = FakeWebSocket(app)
+        try:
+            await _websocket_endpoint(app)(websocket, run_id, ticket=_issue_ws_ticket(app, run_id))
+        except ValueError as exc:
+            assert exc is fault
+        else:
+            pytest.fail(f"Ownership read fault did not propagate (close code {websocket.close_code})")
+        assert websocket.close_code == 1011
 
     @pytest.mark.asyncio
     async def test_dangling_session_fk_closes_1011_not_4004(self) -> None:
@@ -593,6 +645,25 @@ class TestWebSocketIDOR:
 
 class TestWebSocketTimeoutRecovery:
     """Timeout path must probe authoritative status, not send ad-hoc payloads."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("internal_fault", [False, True], ids=["absent", "internal"])
+    async def test_seed_read_distinguishes_absence_from_internal_fault(self, internal_fault: bool) -> None:
+        run_id = str(uuid4())
+        app = _create_ws_test_app()
+        websocket = FakeWebSocket(app)
+        fault = ValueError("private run hydration failure") if internal_fault else RunNotFoundError("private run lookup")
+        with patch.object(FakeSessionService, "get_run", side_effect=fault):
+            try:
+                await _websocket_endpoint(app)(websocket, run_id, ticket=_issue_ws_ticket(app, run_id))
+            except ValueError as exc:
+                assert internal_fault
+                assert exc is fault
+            else:
+                assert not internal_fault, f"Seed read fault did not propagate (close code {websocket.close_code})"
+        assert websocket.close_code == (1011 if internal_fault else 4004)
+        if not internal_fault:
+            assert websocket.close_reason == "Run not found"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("phase", ["seed", "idle_recheck"])

@@ -50,9 +50,8 @@ pushes and pull requests to `main`, `master`, `RC*` and `release/**`. CI and
 CodeQL checkout and analysis jobs run for protected-branch pushes and
 same-repository pull requests; fork pull requests skip those jobs and fail the
 applicable aggregate. The judge workflow is advisory by design and is not part
-of the standard enforcement package. The redaction gate and the commit-trailer
-gate run on pull requests to the same branches [EV-604] [EV-611] [EV-612]
-[EV-613] [EV-614].
+of the standard enforcement package. The redaction gate runs on pull requests
+to the same branches [EV-604] [EV-611] [EV-612] [EV-613].
 
 ### 1.2 Who may change code
 
@@ -85,7 +84,7 @@ Measured from the repository ruleset `main` (id 12348893, enforcement
 | Branch deletion | Blocked |
 | Non-fast-forward (force) pushes | Blocked |
 | Pull request before merge | Required; 0 approving reviews; merge, squash and rebase allowed |
-| Required status checks | `CI Success`, `CodeQL`, `Check cohort-attribution trailers on PR commits`, `redaction-gate` |
+| Required status checks | `CI Success`, `CodeQL`, `redaction-gate` |
 | Branch up to date before merge | Required (`strict_required_status_checks_policy: true`) |
 | Automated code review | Copilot code review requested on each push to a pull request (advisory, not a required check) |
 | Bypass actors | None; the ruleset reports `current_user_can_bypass: never` for an admin account |
@@ -255,7 +254,7 @@ on `main` (§ 1.3). Pre-commit hooks run on the contributor's machine once
 | Assembled gateway image qualification | Frozen tests and conformance; built-image High/Critical Trivy refusal, exact-revision and fixed UID/GID checks, and read-only external conformance | CI `Gateway (locked tests and image)` | Yes (`CI Success`) | [ci.yaml](../../.github/workflows/ci.yaml), `tests/unit/cicd/test_gateway_supply_chain.py` [EV-604] [EV-617] [EV-722] |
 | CodeQL | Python, `security-extended` query suite; tests and lint fixtures excluded; also weekly on schedule | CI `Analyze Python`, protected-branch push, same-repository pull request and Monday schedule; fork pull requests skip the job | Yes (`CodeQL`) | [codeql.yaml](../../.github/workflows/codeql.yaml), [codeql-config.yml](../../.github/codeql/codeql-config.yml) [EV-612] |
 | Composer redaction gate | A change to the redaction snapshot is classified as weakening or strengthening; the matching label, and a rationale for a weakening, are required | Pull request (also re-runs on label and description edits) | Yes (`redaction-gate`) | [composer-redaction-gate.yml](../../.github/workflows/composer-redaction-gate.yml), [policy guide](../guides/redaction-policy-changes.md) [EV-613] |
-| Telemetry backfill trailer | Every commit touching a telemetry cohort directory carries its attribution trailer | Pre-commit (`commit-msg` stage); pull request | Yes (`Check cohort-attribution trailers on PR commits`) | [enforce-telemetry-backfill-trailer.yaml](../../.github/workflows/enforce-telemetry-backfill-trailer.yaml) [EV-614] |
+| Telemetry backfill trailer (retired) | Retired in 0.8.21: the cohort backfill it attributed is complete | — | No | [EV-614] |
 | Additional judge lint diagnostics | Deterministic rolling 30-day operator-override signal for judged suppressions; live judge-quality validation is operator opt-in through the CLI | Push and pull request for C3 only | No — advisory by design and outside the standard enforcement package | [enforce-allowlist-judge-gates.yaml](../../.github/workflows/enforce-allowlist-judge-gates.yaml), [manual corpus guide](../../config/cicd/judge-quality-corpus/README.md) [EV-611] |
 | Trust-tier model | Defensive patterns and upward imports that hide bugs; signed suppressions (§ 2.4) | Pre-commit ratchet; operator verification | Not a CI gate by design ([AGENTS.md](../../AGENTS.md#operator-signature-verification-tier-model-allowlist-signing)); track resulting risk in [15](15-risk-register.md) | `scripts/trust_tier_ratchet.py` [EV-610] |
 | Secret scanner | Credential-shaped strings in staged content ([07 § 4.4](07-secrets-and-key-management.md#44-source-control)) | Pre-commit, every commit | Blocks the local commit; track residual source-control risk in [15](15-risk-register.md) | `scripts/git-hooks/pre-commit-secret-scan.sh` [EV-606] |
@@ -538,8 +537,8 @@ workflow [EV-625] [EV-626].
 For admitted version-tag or manual publication, the required-check gate,
 `scripts/cicd/check_release_required_checks.py`, reads the live `main`
 ruleset, takes its required status checks, and refuses to publish unless the
-image commit has successful evidence for every one. Only missing PR-only
-cohort-attribution and redaction contexts may use the verified merged PR's
+image commit has successful evidence for every one. Only a missing PR-only
+context (the redaction gate) may use the verified merged PR's
 exact source head, with an identical tree and trusted workflow provenance.
 CI/CodeQL and unknown contexts remain exact-image requirements; direct pending
 or failed checks cannot be replaced. Unproven evidence stops the job [EV-625].

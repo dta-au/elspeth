@@ -1,12 +1,39 @@
 """Tests for SourceRow with SchemaContract integration."""
 
 import inspect
+from types import MappingProxyType, SimpleNamespace
+from typing import Any
 
 import pytest
 
 from elspeth.contracts.results import SourceRow
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.testing import make_field
+
+_HEADER_FIELDS = (make_field("id", original_name="Customer ID", nullable=True),)
+_HEADERS = SchemaContract(mode="OBSERVED", fields=_HEADER_FIELDS)
+
+
+@pytest.mark.parametrize(
+    ("row", "headers", "error", "message"),
+    [
+        (MappingProxyType({"id": "bad"}), _HEADERS, ValueError, "dict"),
+        ({"id": "bad"}, SimpleNamespace(mode="OBSERVED", fields=_HEADER_FIELDS, locked=False), TypeError, "SchemaContract"),
+        ({"id": "bad"}, SchemaContract(mode="OBSERVED", fields=()), ValueError, "empty"),
+    ],
+    ids=["raw-wrapped-mapping", "lookalike-contract", "empty-contract"],
+)
+def test_quarantine_refuses_unusable_header_metadata(row: object, headers: Any, error: type[Exception], message: str) -> None:
+    with pytest.raises(error, match=message):
+        SourceRow.quarantined(row, "invalid", "quarantine", source_row_index=0, header_contract=headers)
+
+
+def test_quarantine_preserves_usable_headers_and_accepts_raw_rows_without_them() -> None:
+    rejected = SourceRow.quarantined({"id": "bad"}, "invalid", "quarantine", source_row_index=0, header_contract=_HEADERS)
+    assert rejected.quarantine_header_contract is _HEADERS
+    raw = SourceRow.quarantined(42, "invalid", "quarantine", source_row_index=1)
+    assert raw.quarantine_header_contract is None
+    assert raw.row == 42
 
 
 class TestSourceRowContractInvariant:

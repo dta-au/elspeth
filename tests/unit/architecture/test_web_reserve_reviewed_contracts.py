@@ -321,6 +321,9 @@ def test_reviewed_source_guard_matches_live_source_and_refuses_changed_bytes(pat
         # Before execution reads scoped visibility and classified committed checkpoint damage.
         (SERVICE, "a92eecc26e19614974cc3a94c26fc65b30df181e624febfa3cf1d3199b1b23fb"),
         (PROTOCOL, "ab5014b5a0a68a0a29d742acfd72c3c1c56620d33d302f9307dce98cf7d4dfc4"),
+        # Before saved-state reads separated an absent checkpoint from an unreadable one.
+        (SERVICE, "1c2c790a522ec844aa30ab354b745fb1fb4bdaa8a5b8206650c2ddacf8a1891a"),
+        (PROTOCOL, "59b1b50b16fbf19dacb59d210b65d4b7241d877a818a267d49352e35f3368a04"),
         (
             "src/elspeth/web/coordination/composer_operation_authority.py",
             "21ce974db2b688f578141feb109a49abb96721deb9b7b1ba27111bbb4f09b66b",

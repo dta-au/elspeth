@@ -15,8 +15,9 @@ actual PR merge commit; evidence from another release head is not qualification.
 
 ## Selection and evidence
 
-Each ordinary job uses two pytest workers; at most two ordinary matrix jobs run
-concurrently. Each proof job runs one of these existing cases serially:
+Each ordinary job uses four pytest workers (`PYTEST_WORKERS`); the matrix runs
+at most four ordinary jobs concurrently (`max-parallel: 4`), bounded in
+practice by the runner pool. Each proof job runs one of these existing cases serially:
 
 | Case | Test in `test_web_landscape_mutation_fencing.py` |
 | --- | --- |

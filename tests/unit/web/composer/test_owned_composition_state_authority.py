@@ -22,6 +22,7 @@ from elspeth.web.composer.pipeline_proposal import (
     OWNED_COMPOSITION_STATE_AUTHORITY,
     AbsentBase,
     PipelineProposal,
+    _project_owned_composition_state,
     is_owned_composition_state_authority,
     owned_composition_state_authority,
     owned_composition_state_execution_arguments,
@@ -30,7 +31,7 @@ from elspeth.web.composer.pipeline_proposal import (
 )
 from elspeth.web.composer.redaction import redact_tool_call_arguments
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
-from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.state import CompositionRestoreError, CompositionState
 from elspeth.web.interpretation_state import SOURCE_AUTHORING_KEY
 from elspeth.web.sessions.proposal_blob_refs import proposal_blob_reference_ids
 
@@ -170,10 +171,22 @@ def test_owned_state_review_projection_withholds_blob_custody_but_keeps_control_
     assert proposal_blob_reference_ids("set_pipeline", authority) == (_BLOB_A, _BLOB_B)
 
 
+def test_owned_state_review_projection_does_not_mutate_serialized_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    state = _state()
+    authority = owned_composition_state_authority(state)
+    shared_payload = state.to_dict()
+    before = deepcopy(shared_payload)
+    monkeypatch.setattr(CompositionState, "to_dict", lambda self: shared_payload)
+
+    review = owned_composition_state_review_arguments(authority)
+
+    assert "blob_ref" not in review["sources"]["source_1"]["options"]
+    assert shared_payload == before
+
+
 @pytest.mark.parametrize("mutation", ["extra", "missing", "wrong_kind", "bad_version"])
 def test_owned_state_authority_rejects_malformed_closed_shapes(mutation: str) -> None:
-    authority = owned_composition_state_authority(_state())
-    malformed = deepcopy(authority)
+    malformed = _project_owned_composition_state(_state())
     version: object = 1
     if mutation == "extra":
         malformed["version"] = 7
@@ -356,8 +369,9 @@ def test_owned_state_authority_wraps_the_first_malformed_node_lookup(node: dict[
 
     with pytest.raises(AuditIntegrityError, match=r"^owned composition-state authority payload is malformed$") as raised:
         restore_owned_composition_state_authority(payload, version=1)
-    assert type(raised.value.__cause__) is KeyError
-    assert raised.value.__cause__.args == (first,)
+    assert type(raised.value.__cause__) is CompositionRestoreError
+    assert type(raised.value.__cause__.__cause__) is KeyError
+    assert raised.value.__cause__.__cause__.args == (first,)
 
 
 def test_malformed_metadata_keeps_ordinary_and_strict_reader_errors() -> None:
@@ -366,14 +380,16 @@ def test_malformed_metadata_keeps_ordinary_and_strict_reader_errors() -> None:
     del raw["metadata"]["description"]
     del authority["metadata"]["description"]
 
-    with pytest.raises(KeyError) as ordinary:
+    with pytest.raises(CompositionRestoreError) as ordinary:
         CompositionState.from_dict(raw)
-    assert ordinary.value.args == ("description",)
+    assert type(ordinary.value.__cause__) is KeyError
+    assert ordinary.value.__cause__.args == ("description",)
 
     with pytest.raises(AuditIntegrityError, match=r"^owned composition-state authority payload is malformed$") as strict:
         restore_owned_composition_state_authority(authority, version=1)
-    assert type(strict.value.__cause__) is KeyError
-    assert strict.value.__cause__.args == ("description",)
+    assert type(strict.value.__cause__) is CompositionRestoreError
+    assert type(strict.value.__cause__.__cause__) is KeyError
+    assert strict.value.__cause__.__cause__.args == ("description",)
 
 
 def test_owned_source_authority_wraps_the_first_missing_required_field() -> None:
@@ -384,8 +400,9 @@ def test_owned_source_authority_wraps_the_first_missing_required_field() -> None
 
     with pytest.raises(AuditIntegrityError, match=r"^owned composition-state authority payload is malformed$") as error:
         restore_owned_composition_state_authority(payload, version=1)
-    assert type(error.value.__cause__) is KeyError
-    assert error.value.__cause__.args == ("plugin",)
+    assert type(error.value.__cause__) is CompositionRestoreError
+    assert type(error.value.__cause__.__cause__) is KeyError
+    assert error.value.__cause__.__cause__.args == ("plugin",)
 
 
 def test_owned_source_authority_distinguishes_required_nulls_from_absent_description() -> None:
@@ -438,21 +455,46 @@ def test_owned_state_authority_still_rejects_non_authored_row_union_branch_shape
         restore_owned_composition_state_authority(payload, version=1)
 
 
-def test_explicit_null_policy_is_refused_at_its_own_path() -> None:
+def test_owned_authority_reports_stale_coalesce_even_with_written_out_nulls() -> None:
     payload = _authority_payload()
-    payload["nodes"].append(_coalesce_node(merge=None, policy=None))
-    with pytest.raises(AuditIntegrityError, match="encodes an absent optional field as an explicit null") as refusal:
-        restore_owned_composition_state_authority(payload, version=1)
-    assert str(refusal.value.__cause__) == "node.policy must be omitted when absent"
+    coalesce = _coalesce_node(merge=None, policy=None)
+    payload["nodes"].append(coalesce)
+
+    for _ in range(2):
+        with pytest.raises(AuditIntegrityError, match="does not round-trip under the current composer state normalisation"):
+            restore_owned_composition_state_authority(payload, version=1)
+        coalesce.pop("policy", None)
+        coalesce.pop("merge", None)
 
 
-def test_owned_authority_refuses_first_node_with_a_bad_field_without_reparsing() -> None:
+def test_owned_authority_reports_stale_node_after_a_removable_null_on_another_node() -> None:
     payload = _authority_payload()
     payload["nodes"][0]["condition"] = None
-    payload["nodes"].append(_coalesce_node())
+    payload["nodes"].append(_coalesce_node(id="union_rows", node_type="row_union", merge="union", policy="require_all"))
+    with pytest.raises(AuditIntegrityError, match="does not round-trip under the current composer state normalisation"):
+        restore_owned_composition_state_authority(payload, version=1)
+
+
+def test_owned_authority_reports_null_when_omission_alone_is_the_remedy() -> None:
+    payload = _authority_payload()
+    payload["nodes"][0]["condition"] = None
+    payload["outputs"][0]["description"] = None
+
     with pytest.raises(AuditIntegrityError, match="encodes an absent optional field as an explicit null") as refusal:
         restore_owned_composition_state_authority(payload, version=1)
     assert str(refusal.value.__cause__) == "node.condition must be omitted when absent"
+    del payload["nodes"][0]["condition"], payload["outputs"][0]["description"]
+    assert owned_composition_state_authority(restore_owned_composition_state_authority(payload, version=1)) == payload
+
+
+def test_owned_authority_reports_a_malformed_required_field_after_an_optional_null() -> None:
+    payload = _authority_payload()
+    payload["nodes"][0]["condition"] = None
+    payload["outputs"][0]["plugin"] = None
+
+    with pytest.raises(AuditIntegrityError, match=r"^owned composition-state authority payload is malformed$") as refusal:
+        restore_owned_composition_state_authority(payload, version=1)
+    assert str(refusal.value.__cause__) == "output.plugin must be text"
 
 
 def test_owned_state_authority_rejects_a_source_name_that_is_not_an_exact_string() -> None:

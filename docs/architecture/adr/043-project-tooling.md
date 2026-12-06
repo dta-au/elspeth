@@ -1,7 +1,7 @@
 # ADR-043: Shared Development Tooling and GitHub Issues
 
 **Date:** 2026-08-29
-**Amended:** 2026-09-25
+**Amended:** 2026-12-06
 **Status:** Accepted
 **Deciders:** ELSPETH maintainers
 **Tags:** tooling, delivery-posture, trust-tier, gates, related-adr-046
@@ -143,8 +143,38 @@ change under CONTRIBUTING.md.
 ### prove-it — retired 2026-09-13
 
 The maintainer removed the optional completion-claim verifier, hook, skills,
-and local state. The lane-manager pytest helper remains independently owned
-by lane-manager. No replacement completion gate was introduced.
+and local state. The lane-manager pytest helper stayed with lane-manager,
+which was retired later (below). No replacement completion gate was introduced.
+
+### `/resume-lanes` command — retired 2026-12-06
+
+The command recovered lanes registered with the `orchestrator` skill after a
+usage limit or a crash. It was used once, for an independent review, and the
+maintainer approved its removal. Lanes recover from their lane folder
+(`docs/maintainer/integration-book.md`, section 5, "How lanes run"). The
+command file was removed.
+
+### orchestrator skill — retired 2026-12-06
+
+The skill kept a single-writer lane lock, a model preflight and a resumable
+step log in a local `.orchestrator/` database. It was used once, for an
+independent review, and the maintainer approved its removal. The lead
+integrator's lane folder, test runner and `.exit` files cover the lane
+process in use (integration book, section 5, "How lanes run"). The skill,
+its helper CLI, its runbook and its `.claude/skills` link were removed.
+Local `.orchestrator/` state stays gitignored until it is deleted.
+
+### lane-manager skill — retired 2026-12-06
+
+The skill's per-run state under `.lanes/` and its verify-then-merge loop,
+which ran the full suite for each lane and after each merge, were no longer
+used, and the maintainer approved its removal. Lanes run from a lane folder
+with the custody holder's test runner, `.exit` files and a HANDOFF per lane;
+the lead integrator's landing gates check each landing once on the merged
+tree, and one full gate runs on the release branch (integration book,
+section 5, "How lanes run"). The skill, its helper CLI, its pytest plugin
+and its `.claude/skills` link were removed. Local `.lanes/` state stays
+gitignored until it is deleted.
 
 ## Consequences
 

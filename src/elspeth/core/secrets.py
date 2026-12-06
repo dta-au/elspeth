@@ -6,11 +6,12 @@ Layer: L1 (core). Imports from L0 (contracts) only.
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from copy import deepcopy
 from typing import Any
 
 from elspeth.contracts import credential_material as _credential_material
+from elspeth.contracts.emitted_option import EmittedOptionValue
 from elspeth.contracts.secrets import (
     ResolvedSecret,
     ScopedSecretResolverContract,
@@ -276,6 +277,7 @@ def collect_disallowed_secret_ref_markers(
     env_ref_names: Collection[str] = frozenset(),
     *,
     additional_allowed_fields: Collection[str] = frozenset(),
+    emitted_option_values: Iterable[EmittedOptionValue],
 ) -> list[SecretRefPlacementViolation]:
     """Return secret-ref markers placed outside credential-bearing fields.
 
@@ -284,15 +286,41 @@ def collect_disallowed_secret_ref_markers(
     field is credential-bearing according to ``is_secret_field`` or is listed in
     ``additional_allowed_fields`` by the caller for plugin-specific credentials
     such as the database sink's whole-DSN ``url`` field.
+
+    A marker is never allowed inside an option the plugin declares as written
+    to output, whatever its own key is. ``emitted_option_values`` holds the
+    :class:`~elspeth.contracts.emitted_option.EmittedOptionValue` entries for
+    these ``options``: the options the plugin declares as written to output. It is required, so a caller states which emitted
+    options apply rather than inheriting an empty default. Pass an empty tuple
+    only for a plugin that declares no emitted options: a transform without a
+    config model can still declare output-naming entries.
     """
     allowed_exact = frozenset(field.lower() for field in additional_allowed_fields)
     # DERIVED from the single marker-walk authority; the placement decision
     # is a filter over its sites, never a second traversal.
-    return [
+    violations = [
         SecretRefPlacementViolation(field_path=site.field_path, secret_name=site.secret_name)
         for site in collect_secret_ref_marker_sites(options, env_ref_names)
         if not _field_allows_secret_ref(site.field_name, allowed_exact)
     ]
+    # Each emitted option's value is walked by the same site walker. A site
+    # whose own key is not credential-shaped is already refused above under
+    # the whole-options walk, so only the sites the key rule admitted are
+    # added. A site at the option itself is judged by the key it was written
+    # under. An option declared through more than one union member is walked
+    # once per member, so repeated refusals are dropped.
+    emitted_violations = [
+        SecretRefPlacementViolation(
+            field_path=f"{entry.path}.{site.field_path}" if site.field_name else entry.path,
+            secret_name=site.secret_name,
+            emitted_reason=entry.reason,
+        )
+        for entry in emitted_option_values
+        for site in collect_secret_ref_marker_sites(entry.value, env_ref_names)
+        if _field_allows_secret_ref(site.field_name or entry.authored_key, allowed_exact)
+    ]
+    violations.extend(dict.fromkeys(emitted_violations))
+    return violations
 
 
 def _field_allows_secret_ref(field_name: str, additional_allowed_fields: Collection[str]) -> bool:
