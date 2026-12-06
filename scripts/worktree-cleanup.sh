@@ -17,6 +17,9 @@
 #        DIRTY      uncommitted or untracked files             keep (never discard work)
 #        UNKNOWN    `git status` itself failed there           keep (cannot prove clean)
 #        UNMERGED   commits not reachable from --base          keep (work not landed)
+#        SUPERSEDED UNMERGED, but its branch is listed in the     -> remove
+#                   --superseded file: a recorded human verdict
+#                   that integration does the same or better
 #        IGNORED    clean and landed, but holds gitignored     keep unless
 #                   content beyond caches (.claude/lanes/,     --discard-ignored
 #                   .elspeth/, data/, .env ...)
@@ -33,7 +36,7 @@
 #     Gitignored content is NOT in `git status`, and `git worktree remove`
 #     deletes it silently, so it is probed separately (`--ignored=matching`):
 #     caches (.venv, __pycache__, .pytest_cache, .mypy_cache, .ruff_cache,
-#     .hypothesis, *.egg-info, .coverage) are disregarded; anything else —
+#     .hypothesis, .benchmarks, *.egg-info, .coverage) are disregarded; anything else —
 #     lane notes under .claude/lanes/, a local .elspeth/ or data/ — keeps the
 #     tree as IGNORED until you pass --discard-ignored.
 #   - a `git status` that FAILS in a worktree (broken .git pointer) classifies
@@ -44,13 +47,21 @@
 #     repo-wide prune is never run under --path (it would drop other lanes'
 #     registrations outside the filter).
 #   - "landed" means `git merge-base --is-ancestor <head> <base>`, not a branch
-#     name match. A squash-merged branch therefore shows UNMERGED — correct,
-#     because its commits are not in the base; remove it by hand after checking.
+#     name match. A squash-merged or reimplemented branch therefore shows
+#     UNMERGED — correct, because its commits are not in the base. Patch
+#     equivalence cannot prove such a branch superseded; only a recorded verdict
+#     can. Write it into a --superseded file (one line per branch:
+#     `branch<TAB>verified-by<TAB>evidence`), and the tool removes the clean
+#     worktree and, with --delete-branches, deletes the branch, echoing the
+#     evidence line. Every other protection still applies first: a listed branch
+#     whose tree is DIRTY, IN-USE, LOCKED, UNKNOWN or IGNORED is kept.
+#   - protected branches (main, master, release/*, integration/*) are never
+#     deleted, landed, listed or not.
 #   - IN-USE is decided from /proc/<pid>/cwd, never from a pgrep pattern:
 #     every session invokes the same .venv python, so a pattern matches siblings.
 #   - --delete-branches only acts on the branch of a worktree that was
-#     REMOVABLE, so it can never delete unlanded commits, and never touches
-#     main or release/* whatever their state.
+#     REMOVABLE (landed) or SUPERSEDED (listed), and on listed branches that have
+#     no worktree; it never deletes an unlanded branch nobody recorded a verdict for.
 #   - IN-USE is re-checked immediately before each removal, not only at
 #     classification time.
 #   - Removing a worktree unlinks its .venv symlink; the main checkout's .venv is
@@ -61,19 +72,29 @@
 # Usage:
 #   scripts/worktree-cleanup.sh                     # report only
 #   scripts/worktree-cleanup.sh --execute           # prune MISSING, remove REMOVABLE
-#   scripts/worktree-cleanup.sh --execute --delete-branches --link-venv
+#   scripts/worktree-cleanup.sh --execute --delete-branches
+#   scripts/worktree-cleanup.sh --execute --link-venv   # ONLY link .venv; removes nothing
 #   scripts/worktree-cleanup.sh --path '*/p4-*'     # restrict to matching paths
 #   scripts/worktree-cleanup.sh --base origin/main  # "landed" relative to another ref
+#   scripts/worktree-cleanup.sh --superseded verdicts.tsv --delete-branches --execute
 #
 # Options:
 #   --execute            perform the actions (default: print them)
-#   --base REF           ref that defines "landed" (default: the branch the MAIN
-#                        checkout has checked out; required if it is detached)
+#   --base REF           ref that defines "landed" (default: the branch named by
+#                        `git config elspeth.integrationBranch` when it is set and
+#                        exists, else the branch the MAIN checkout has checked out;
+#                        required if that is detached)
+#   --superseded FILE    verdict file, one `branch<TAB>verified-by<TAB>evidence`
+#                        line per branch (# comments and blank lines allowed); a
+#                        malformed line, an unknown or protected branch refuses
 #   --path GLOB          only consider worktrees whose absolute path matches GLOB
 #   --delete-branches    after removing a REMOVABLE worktree, delete its branch
 #   --discard-ignored    treat IGNORED worktrees as REMOVABLE (their gitignored
 #                        content is deleted with them)
-#   --link-venv          create the missing .venv symlink in NO-VENV worktrees
+#   --link-venv          repair-only mode: create the missing .venv symlink in
+#                        NO-VENV worktrees and do nothing else (no prune, no
+#                        removal, no branch deletion); refused together with
+#                        --delete-branches, --discard-ignored or --superseded
 #   --quiet              print only actions and the summary, not the full table
 #   -h, --help
 #
@@ -88,6 +109,7 @@ set -euo pipefail
 
 EXECUTE=0
 BASE=""
+SUPERSEDED_FILE=""
 PATH_GLOB=""
 DELETE_BRANCHES=0
 DISCARD_IGNORED=0
@@ -101,6 +123,7 @@ while [ $# -gt 0 ]; do
         --execute) EXECUTE=1 ;;
         --base) BASE="${2:?--base needs a ref}"; shift ;;
         --path) PATH_GLOB="${2:?--path needs a glob}"; shift ;;
+        --superseded) SUPERSEDED_FILE="${2:?--superseded needs a file}"; shift ;;
         --delete-branches) DELETE_BRANCHES=1 ;;
         --discard-ignored) DISCARD_IGNORED=1 ;;
         --link-venv) LINK_VENV=1 ;;
@@ -111,6 +134,13 @@ while [ $# -gt 0 ]; do
     shift
 done
 
+# --link-venv is a repair-only mode: it never removes anything. A request that
+# also names a removal option is refused rather than half-honoured.
+if [ "$LINK_VENV" = 1 ] && { [ "$DELETE_BRANCHES" = 1 ] || [ "$DISCARD_IGNORED" = 1 ] || [ -n "$SUPERSEDED_FILE" ]; }; then
+    echo "--link-venv only repairs .venv links and removes nothing; run removal (--delete-branches, --discard-ignored, --superseded) separately" >&2
+    exit 2
+fi
+
 # ---------------------------------------------------------------------------
 # Locate the main checkout. The first entry of `git worktree list` is always
 # the main worktree, whichever worktree we were invoked from.
@@ -120,7 +150,18 @@ git rev-parse --git-dir >/dev/null 2>&1 || { echo "not inside a git repository" 
 MAIN="$(git worktree list --porcelain | awk 'NR==1 && $1=="worktree" {sub(/^worktree /, ""); print}')"
 [ -d "$MAIN" ] || { echo "cannot resolve the main checkout" >&2; exit 2; }
 
+BASE_SOURCE="--base"
 if [ -z "$BASE" ]; then
+    INTEGRATION="$(git -C "$MAIN" config --get elspeth.integrationBranch || true)"
+    if [ -n "$INTEGRATION" ] && git -C "$MAIN" show-ref --verify --quiet "refs/heads/$INTEGRATION"; then
+        BASE="refs/heads/$INTEGRATION"; BASE_SOURCE="git config elspeth.integrationBranch"
+    elif [ -n "$INTEGRATION" ]; then
+        echo "git config elspeth.integrationBranch names '$INTEGRATION', which is not a local branch; pass --base" >&2
+        exit 2
+    fi
+fi
+if [ -z "$BASE" ]; then
+    BASE_SOURCE="main checkout's branch"
     BASE="$(git -C "$MAIN" branch --show-current)"
     # Fully qualify the derived default: rev-parse prefers a TAG over a branch of
     # the same name, so a stray tag would silently redefine "landed".
@@ -132,6 +173,33 @@ if [ -z "$BASE" ]; then
 fi
 BASE_SHA="$(git -C "$MAIN" rev-parse --verify --quiet "${BASE}^{commit}")" \
     || { echo "--base $BASE does not resolve to a commit" >&2; exit 2; }
+
+is_protected() { case "$1" in main|master|release/*|integration/*) return 0 ;; *) return 1 ;; esac; }
+
+# ---------------------------------------------------------------------------
+# Superseded verdicts: strict input. Every line is branch<TAB>verified-by<TAB>
+# evidence; anything else refuses before a single worktree is classified.
+# ---------------------------------------------------------------------------
+declare -A SUPERSEDED=()
+if [ -n "$SUPERSEDED_FILE" ]; then
+    [ -f "$SUPERSEDED_FILE" ] || { echo "--superseded $SUPERSEDED_FILE: no such file" >&2; exit 2; }
+    lineno=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        lineno=$((lineno + 1))
+        [[ -z "${line//[[:space:]]/}" || "$line" == \#* ]] && continue
+        IFS=$'\t' read -r sb sv se sx <<<"$line"
+        if [ -z "$sb" ] || [ -z "$sv" ] || [ -z "$se" ] || [ -n "$sx" ]; then
+            echo "--superseded $SUPERSEDED_FILE:$lineno: need exactly branch<TAB>verified-by<TAB>evidence" >&2; exit 2
+        fi
+        if is_protected "$sb"; then
+            echo "--superseded $SUPERSEDED_FILE:$lineno: $sb is a protected branch and is never deleted" >&2; exit 2
+        fi
+        git -C "$MAIN" show-ref --verify --quiet "refs/heads/$sb" \
+            || { echo "--superseded $SUPERSEDED_FILE:$lineno: no local branch $sb" >&2; exit 2; }
+        [ -z "${SUPERSEDED[$sb]:-}" ] || { echo "--superseded $SUPERSEDED_FILE:$lineno: $sb listed twice" >&2; exit 2; }
+        SUPERSEDED["$sb"]="verified-by $sv; evidence $se"
+    done <"$SUPERSEDED_FILE"
+fi
 
 # ---------------------------------------------------------------------------
 # Snapshot the cwd of every live process ONCE. A worktree is IN-USE when some
@@ -158,7 +226,7 @@ in_use() {
 # ---------------------------------------------------------------------------
 declare -a ROWS=()          # "CLASS|AHEAD|VENV|BRANCH|PATH"
 declare -a MISSING=() REMOVABLE=() NOVENV=()
-declare -A BRANCH_OF=() IGNORED_OF=()
+declare -A BRANCH_OF=() IGNORED_OF=() SUPERSEDED_WT=() CHECKED_OUT=()
 
 wt="" head="" branch="" locked=0 prunable=0
 reset() { wt="" head="" branch="" locked=0 prunable=0; }
@@ -172,6 +240,7 @@ flush() {
     fi
     local class="" ahead="-" venv="-" shortbranch="${branch#refs/heads/}"
     [ -n "$shortbranch" ] || shortbranch="(detached)"
+    CHECKED_OUT["$shortbranch"]=1
 
     if [ "$wt" = "$MAIN" ]; then
         class="MAIN"
@@ -196,18 +265,23 @@ flush() {
             local dirty ignored
             dirty="$(grep -v '^!!' <<<"$st" || true)"
             ignored="$(grep '^!! ' <<<"$st" | sed 's/^!! //' \
-                | grep -vE '^(\.venv/?|\.coverage|.*/?(__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.hypothesis|[^/]*\.egg-info)/?)$' \
+                | grep -vE '^(\.venv/?|\.coverage|.*/?(__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.hypothesis|\.benchmarks|[^/]*\.egg-info)/?)$' \
                 | grep -vE '(^|/)__pycache__/|\.pyc$' || true)"
             if [ "$st_ok" = 0 ]; then
                 class="UNKNOWN"
             elif [ -n "$dirty" ]; then
                 class="DIRTY"
-            elif ! git -C "$MAIN" merge-base --is-ancestor "$head" "$BASE_SHA"; then
+            elif ! git -C "$MAIN" merge-base --is-ancestor "$head" "$BASE_SHA" \
+                 && { [ -z "${SUPERSEDED[$shortbranch]:-}" ] || is_protected "$shortbranch"; }; then
                 class="UNMERGED"
                 ahead="$(git -C "$MAIN" rev-list --count "$BASE_SHA..$head")"
             elif [ -n "$ignored" ] && [ "$DISCARD_IGNORED" = 0 ]; then
                 class="IGNORED"; ahead="$(grep -c . <<<"$ignored")"
                 IGNORED_OF["$wt"]="$(head -n 3 <<<"$ignored" | tr '\n' ' ')"
+            elif ! git -C "$MAIN" merge-base --is-ancestor "$head" "$BASE_SHA"; then
+                # Reached only for a listed, unprotected branch (see the UNMERGED arm).
+                class="SUPERSEDED"; REMOVABLE+=("$wt"); BRANCH_OF["$wt"]="$shortbranch"; SUPERSEDED_WT["$wt"]=1
+                ahead="$(git -C "$MAIN" rev-list --count "$BASE_SHA..$head")"
             else
                 class="REMOVABLE"; REMOVABLE+=("$wt"); BRANCH_OF["$wt"]="$shortbranch"
             fi
@@ -233,8 +307,9 @@ done < <(git -C "$MAIN" worktree list --porcelain; echo)
 # Report
 # ---------------------------------------------------------------------------
 echo "main checkout : $MAIN"
-echo "base (landed) : $BASE @ ${BASE_SHA:0:9}"
-echo "mode          : $([ "$EXECUTE" = 1 ] && echo EXECUTE || echo DRY-RUN)"
+echo "base (landed) : $BASE @ ${BASE_SHA:0:9}   (from $BASE_SOURCE)"
+[ -n "$SUPERSEDED_FILE" ] && echo "superseded    : ${#SUPERSEDED[@]} verdict(s) from $SUPERSEDED_FILE"
+echo "mode          : $([ "$EXECUTE" = 1 ] && echo EXECUTE || echo DRY-RUN)$([ "$LINK_VENV" = 1 ] && echo ' (link-venv only: nothing is removed)')"
 echo
 
 if [ "$QUIET" = 0 ]; then
@@ -250,7 +325,7 @@ fi
 count() { local k="$1" n=0; for row in "${ROWS[@]}"; do [ "${row%%|*}" = "$k" ] && n=$((n+1)); done; echo "$n"; }
 echo "summary: main=$(count MAIN) missing=$(count MISSING) locked=$(count LOCKED) in-use=$(count IN-USE)" \
      "dirty=$(count DIRTY) unknown=$(count UNKNOWN) unmerged=$(count UNMERGED) ignored=$(count IGNORED)" \
-     "removable=$(count REMOVABLE) no-venv=${#NOVENV[@]}"
+     "superseded=$(count SUPERSEDED) removable=$(count REMOVABLE) no-venv=${#NOVENV[@]}"
 echo
 
 # ---------------------------------------------------------------------------
@@ -268,6 +343,24 @@ act() {
         echo "WOULD $desc"
     fi
 }
+
+if [ "$LINK_VENV" = 1 ]; then
+    # Repair-only mode: create missing .venv links and stop. No prune, no
+    # worktree removal, no branch deletion — a fresh lane tree at the base tip
+    # classifies as REMOVABLE, and repairing its venv must not delete it.
+    for w in "${NOVENV[@]}"; do
+        # A dangling symlink (target moved) is replaced; a real directory is left alone,
+        # because a worktree with its own venv is a deliberate choice, not a defect.
+        if [ -L "$w/.venv" ]; then act "rm dangling $w/.venv" rm -f "$w/.venv"; fi
+        [ -d "$w/.venv" ] && continue
+        act "ln -s $MAIN/.venv $w/.venv" ln -s "$MAIN/.venv" "$w/.venv"
+    done
+    if [ "$EXECUTE" = 0 ] && [ ${#NOVENV[@]} -gt 0 ]; then
+        echo
+        echo "dry-run: re-run with --execute to apply the actions above"
+    fi
+    exit "$FAILED"
+fi
 
 remove_missing() {
     # Re-check at action time: the directory must still be absent. --force is
@@ -296,31 +389,35 @@ for w in "${REMOVABLE[@]}"; do
         if in_use "$w"; then echo "SKIP  git worktree remove $w   # became IN-USE since classification"; continue; fi
     fi
     # No --force: git re-checks cleanliness itself, a second guard behind ours.
-    act "git worktree remove $w" git -C "$MAIN" worktree remove "$w"
-    if [ "$DELETE_BRANCHES" = 1 ] && [[ "${BRANCH_OF[$w]}" == main || "${BRANCH_OF[$w]}" == release/* ]]; then
+    why="landed in $BASE"; [ -n "${SUPERSEDED_WT[$w]:-}" ] && why="superseded: ${SUPERSEDED[${BRANCH_OF[$w]}]}"
+    act "git worktree remove $w   # $why" git -C "$MAIN" worktree remove "$w"
+    if [ "$DELETE_BRANCHES" = 1 ] && is_protected "${BRANCH_OF[$w]}"; then
         # A protected integration branch is never deleted, landed or not: a
         # worktree that happens to have it checked out says nothing about it.
         echo "SKIP  git branch -D ${BRANCH_OF[$w]}   # protected integration branch"
     elif [ "$DELETE_BRANCHES" = 1 ] && [ "${BRANCH_OF[$w]}" != "(detached)" ]; then
         # -D rather than -d: -d only accepts branches merged into HEAD/upstream,
-        # but we already proved this head is an ancestor of --base, which is the
-        # stronger, explicitly named test. Skipped under DRY-RUN like everything else.
-        act "git branch -D ${BRANCH_OF[$w]}   # landed in $BASE" git -C "$MAIN" branch -D "${BRANCH_OF[$w]}"
+        # but we already proved this head is an ancestor of --base (or a verdict
+        # was recorded for it), which is the stronger, explicitly named test.
+        # Skipped under DRY-RUN like everything else.
+        act "git branch -D ${BRANCH_OF[$w]}   # $why" git -C "$MAIN" branch -D "${BRANCH_OF[$w]}"
     fi
 done
 
-if [ "$LINK_VENV" = 1 ]; then
-    for w in "${NOVENV[@]}"; do
-        [ -d "$w" ] || continue   # removed earlier in this same run
-        # A dangling symlink (target moved) is replaced; a real directory is left alone,
-        # because a worktree with its own venv is a deliberate choice, not a defect.
-        if [ -L "$w/.venv" ]; then act "rm dangling $w/.venv" rm -f "$w/.venv"; fi
-        [ -d "$w/.venv" ] && continue
-        act "ln -s $MAIN/.venv $w/.venv" ln -s "$MAIN/.venv" "$w/.venv"
-    done
-fi
+# Listed branches with no worktree at all: only the branch remains to delete.
+# Under --path the worktree set is filtered, so "no worktree" cannot be proved.
+for b in "${!SUPERSEDED[@]}"; do
+    [ -z "${CHECKED_OUT[$b]:-}" ] || continue
+    if [ -n "$PATH_GLOB" ]; then
+        echo "SKIP  git branch -D $b   # superseded, but --path filters worktrees; re-run without it"
+    elif [ "$DELETE_BRANCHES" = 1 ]; then
+        act "git branch -D $b   # superseded (no worktree): ${SUPERSEDED[$b]}" git -C "$MAIN" branch -D "$b"
+    else
+        echo "NOTE  $b is superseded and has no worktree; add --delete-branches to delete it"
+    fi
+done
 
-if [ "$EXECUTE" = 0 ] && { [ ${#MISSING[@]} -gt 0 ] || [ ${#REMOVABLE[@]} -gt 0 ] || { [ "$LINK_VENV" = 1 ] && [ ${#NOVENV[@]} -gt 0 ]; }; }; then
+if [ "$EXECUTE" = 0 ] && { [ ${#MISSING[@]} -gt 0 ] || [ ${#REMOVABLE[@]} -gt 0 ]; }; then
     echo
     echo "dry-run: re-run with --execute to apply the actions above"
 fi

@@ -485,7 +485,7 @@ Secret names referenced by `.github/workflows/*` at
 | `enforce-allowlist-judge-gates.yaml` | Push and pull request | `OPENROUTER_API_KEY` | Judge-quality policy check (no signing) |
 | `build-push.yaml` | After CI on `main` (automatic publication now held), version tags, manual | `GITHUB_TOKEN`, `ACR_REGISTRY`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` | Push images to GHCR and Azure Container Registry; images are signed keyless with cosign through the workflow's OIDC token [EV-626] |
 | `state-engine-live-provider.yml` | Manual only | `OPENROUTER_API_KEY`, `AZURE_API_KEY`, `AZURE_CLIENT_SECRET`, `AZURE_CONTENT_SAFETY_KEY`, `AZURE_DOCUMENT_INTELLIGENCE_KEY`, `AZURE_CONTENT_UNDERSTANDING_KEY`, `AZURE_SEARCH_API_KEY`, `ELSPETH_STATE_ENGINE_AWS_POSTGRES_URL`, `GATEWAY_BEARER` | Live-provider tests; each job runs in a named GitHub environment |
-| `codeql.yaml`, `composer-redaction-gate.yml`, `enforce-telemetry-backfill-trailer.yaml`, `mutation-testing.yaml`, `pages.yaml` | — | None | — |
+| `codeql.yaml`, `composer-redaction-gate.yml`, `mutation-testing.yaml`, `pages.yaml` | — | None | — |
 
 The secret names above record the historical snapshot. Current
 [`build-push.yaml`](../../.github/workflows/build-push.yaml) still observes main

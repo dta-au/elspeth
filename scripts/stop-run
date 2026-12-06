@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Shim for scripts/stop_run.py (stdlib only; runs in any worktree). See --help.
+exec python3 -I "$(dirname "$(readlink -f "$0")")/stop_run.py" "$@"
