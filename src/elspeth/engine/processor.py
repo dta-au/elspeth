@@ -95,6 +95,7 @@ if TYPE_CHECKING:
         CommittedCoalesceResidual,
         RecordedAggregationFailure,
     )
+    from elspeth.contracts.errors import QuarantineSubstitution
     from elspeth.contracts.events import TelemetryEvent
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
@@ -2773,6 +2774,7 @@ class RowProcessor:
         validation_error_id: str | None,
         quarantine_sink: str,
         quarantine_error: str,
+        substitutions: tuple[QuarantineSubstitution, ...],
         quarantine_edge_id: str,
     ) -> RowResult:
         """Record a source-quarantined row and hand it to its quarantine sink durably, in ONE fenced transaction.
@@ -2803,6 +2805,7 @@ class RowProcessor:
             quarantine_sink=quarantine_sink,
             quarantine_error=quarantine_error,
             quarantine_edge_id=quarantine_edge_id,
+            substitutions=substitutions,
             terminal_step_index=self._scheduler_step_index(None),
         )
 

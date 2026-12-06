@@ -25,6 +25,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from elspeth.contracts import SourceRow
+from elspeth.contracts.errors import QuarantineSubstitution
 from elspeth.contracts.events import RowCreated
 from elspeth.contracts.types import NodeID
 from elspeth.engine.orchestrator.ceremony import RunCeremony
@@ -152,6 +153,7 @@ class TestQuarantineHappyPath:
             "ingest_sequence": 7,
             # Tier-3 sanitisation happened before the durable write.
             "row": {"amount": None},
+            "substitutions": (QuarantineSubstitution("/amount", "builtins.float", "nan"),),
             "header_contract": None,
             "validation_error_id": "verr-1",
             "quarantine_sink": "quarantine",

@@ -72,6 +72,7 @@ def harness() -> Iterator[_Harness]:
 
 
 def _ingest(h: _Harness, row: object, *, leader: CoordinationToken | None = None, error: str = _ERROR):
+    prepared = storable_quarantine_row(row)
     return ingest_source_quarantine(
         scheduler=h.factory.scheduler,
         data_flow=h.factory.data_flow,
@@ -81,7 +82,8 @@ def _ingest(h: _Harness, row: object, *, leader: CoordinationToken | None = None
         row_index=0,
         source_row_index=0,
         ingest_sequence=0,
-        row=row,
+        row=prepared.value,
+        substitutions=prepared.substitutions,
         validation_error_id=None,
         quarantine_sink="bad",
         quarantine_error=error,
@@ -135,11 +137,11 @@ def test_one_transaction_records_row_token_failed_state_divert_and_parked_handof
 
 
 @pytest.mark.parametrize(
-    "row",
-    [storable_quarantine_row({"x": float("nan")}).value, ["not", "an", "object"], 42],
+    ("row", "expected"),
+    [({"x": float("nan")}, {"x": None}), (["not", "an", "object"], {"_raw": ["not", "an", "object"]}), (42, {"_raw": 42})],
     ids=["sanitised_non_finite_value", "list_row", "scalar_row"],
 )
-def test_parked_payload_round_trips_to_the_exact_live_audit_row(harness: _Harness, row: object) -> None:
+def test_parked_payload_round_trips_to_the_exact_live_audit_row(harness: _Harness, row: object, expected: dict[str, object]) -> None:
     """The resumed sink write rebuilds the SAME member row the live write would (effect reuse, M1).
 
     The router sanitises non-finite values before the ingest, so the parked
@@ -152,21 +154,19 @@ def test_parked_payload_round_trips_to_the_exact_live_audit_row(harness: _Harnes
             select(token_work_items_table.c.row_payload_json).where(token_work_items_table.c.token_id == result.token.token_id)
         ).scalar_one()
     restored = harness.factory.scheduler.deserialize_row_payload(payload)
-    live = quarantine_pipeline_row(row)
-    assert restored.to_dict() == live.to_dict() == result.final_data.to_dict()
-    assert restored.contract == live.contract
+    assert restored.to_dict() == expected == result.final_data.to_dict()
+    assert restored.contract == result.final_data.contract
 
 
 def test_non_canonical_rejected_data_is_recorded_through_the_quarantined_hash_fallback(harness: _Harness) -> None:
     """Kill mutant: ``quarantined=True`` -> ``False`` on the row insert.
 
-    An integer outside the canonical-JSON domain survives sanitisation (a JSON
-    source parses it) and fails canonical hashing; only the quarantined
-    ``repr_hash`` fallback records it.
+    Supply a noncanonical integer directly to the fenced repository verb.
+    The router replaces this value before calling the repository.
     """
-    result = _ingest(harness, {"bad_data": 2**64})
+    _ingest_through_the_repository_verb(harness, {"bad_data": 2**64}, leader=harness.leader)
 
-    row = harness.factory.query.get_row(result.token.row_id)
+    row = harness.factory.query.get_row("row-direct")
     assert row is not None
     assert row.source_data_hash is not None
 
@@ -178,9 +178,9 @@ def test_stale_leader_epoch_refuses_the_whole_ingest_with_no_mutation(harness: _
     assert _snapshot(harness) == before
 
 
-def _ingest_through_the_repository_verb(h: _Harness, *, leader: CoordinationToken) -> None:
+def _ingest_through_the_repository_verb(h: _Harness, raw_row: object, *, leader: CoordinationToken) -> None:
     """Call the fenced repository verb itself with the arguments the composition builds."""
-    row = quarantine_pipeline_row({"id": "abc"})
+    row = quarantine_pipeline_row(raw_row)
     state_id = "state-direct"
     divert_event = h.factory.execution.node_states.prepare_routing_event_for_new_state(
         state_id,
@@ -227,11 +227,13 @@ def test_stale_leader_epoch_refuses_the_repository_verb_with_no_mutation(harness
     """F-10 retained evidence for ``ingest_quarantine_row_with_pending_sink``: the verb itself is fenced."""
     before = _snapshot(harness)
     with pytest.raises(RunLeadershipLostError):
-        _ingest_through_the_repository_verb(harness, leader=replace(harness.leader, leader_epoch=harness.leader.leader_epoch + 1))
+        _ingest_through_the_repository_verb(
+            harness, {"id": "abc"}, leader=replace(harness.leader, leader_epoch=harness.leader.leader_epoch + 1)
+        )
     assert _snapshot(harness) == before
     # Control: the same arguments under the current leader ingest the row, so
     # the refusal above is the fence and not a malformed call.
-    _ingest_through_the_repository_verb(harness, leader=harness.leader)
+    _ingest_through_the_repository_verb(harness, {"id": "abc"}, leader=harness.leader)
     with harness.db.read_only_connection() as conn:
         assert conn.execute(select(tokens_table.c.token_id)).scalars().all() == ["token-direct"]
 

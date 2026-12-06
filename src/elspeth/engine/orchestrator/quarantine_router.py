@@ -150,7 +150,7 @@ class QuarantineRouter:
         validation_error_id = source_item.validation_error_id
         if validation_error_id is None:
             validation_error_id = loop_ctx.ctx.pop_pending_quarantine_validation_error_id(source_item.row)
-        sanitized_row = storable_quarantine_row(source_item.row).value
+        prepared = storable_quarantine_row(source_item.row)
 
         # ONE leader-fenced transaction (ADR-030 §C.4 row 9): the row, its
         # token, the FAILED source state, the DIVERT routing event and the
@@ -161,7 +161,8 @@ class QuarantineRouter:
             row_index=row_index,
             source_row_index=source_row_index,
             ingest_sequence=ingest_sequence,
-            row=sanitized_row,
+            row=prepared.value,
+            substitutions=prepared.substitutions,
             header_contract=source_item.quarantine_header_contract,
             validation_error_id=validation_error_id,
             quarantine_sink=quarantine_sink,
@@ -175,7 +176,7 @@ class QuarantineRouter:
                 run_id=run_id,
                 row_id=result.token.row_id,
                 token_id=result.token.token_id,
-                content_hash=stable_hash(sanitized_row),
+                content_hash=stable_hash(prepared.value),
             )
         )
         return result
