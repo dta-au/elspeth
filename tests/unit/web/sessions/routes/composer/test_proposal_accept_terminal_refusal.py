@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import threading
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.plugin_capabilities import ControlMode
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
+from elspeth.web.composer.state import CompositionState
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.converters import state_from_record
@@ -209,6 +211,51 @@ def test_content_identity_controls_legacy_accept(
     assert listed.json() == []
 
 
+def test_replay_that_changes_content_without_advancing_version_is_an_integrity_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Eligible blob-store-only tools are all approval-required, and a graph tool whose
+    # replay leaves the content unchanged is refused as no-change. The only way past
+    # both is a tool that changed the composition but kept its version: accepting that
+    # would record the proposal without its change, so it must fail closed, not as a 409.
+    app, service = _make_app(tmp_path)
+    client = TestClient(app)
+    session_id = UUID(client.post("/api/sessions", json={"title": "Version invariant"}).json()["id"])
+    input_path = tmp_path / "blobs" / str(session_id) / "input.csv"
+    input_path.parent.mkdir(parents=True)
+    input_path.write_text("value\n1\n", encoding="utf-8")
+    seed = _proposal(service, session_id, "set_pipeline", _set_pipeline_arguments(input_path))
+    assert client.post(f"/api/sessions/{session_id}/proposals/{seed.id}/accept").status_code == 200
+    before = asyncio.run(service.get_current_state(session_id))
+    assert before is not None
+    proposal = _proposal(service, session_id, "set_metadata", {"patch": {"name": "actually changed"}}, before.id)
+    real_dispatch = routes.execute_tool
+
+    def keep_version(*args: Any, **kwargs: Any) -> Any:
+        result = real_dispatch(*args, **kwargs)
+        changed = result.updated_state
+        assert result.success and changed.version > before.version
+        unversioned = CompositionState(
+            nodes=changed.nodes,
+            edges=changed.edges,
+            outputs=changed.outputs,
+            metadata=changed.metadata,
+            version=before.version,
+            sources=changed.sources,
+        )
+        return dataclasses.replace(result, updated_state=unversioned)
+
+    monkeypatch.setattr(routes, "execute_tool", keep_version)
+    with pytest.raises(AuditIntegrityError, match="changed the composition without advancing its version"):
+        client.post(f"/api/sessions/{session_id}/proposals/{proposal.id}/accept")
+    assert asyncio.run(service.get_current_state(session_id)) == before
+    assert (
+        asyncio.run(service.get_authoritative_composition_proposal(session_id=session_id, proposal_id=proposal.id)).row.status == "pending"
+    )
+    events = [event for event in asyncio.run(service.list_proposal_events(session_id)) if event.proposal_id == proposal.id]
+    assert [event.event_type for event in events] == ["proposal.created"]
+
+
 def _install_required_control_policy(app: Any, tmp_path: Path) -> tuple[Any, PluginAvailabilitySnapshot]:
     """Serve a policy whose prompt-shield and content-safety controls are REQUIRED."""
     view, snapshot = _guardrail_profile_view(tmp_path)
@@ -300,6 +347,42 @@ def test_legacy_accept_refuses_required_controls_before_the_no_change_check(
     events = [event for event in asyncio.run(service.list_proposal_events(session_id)) if event.proposal_id == proposal.id]
     assert [event.event_type for event in events] == ["proposal.created", "proposal.rejected"]
     assert events[-1].actor == "system:required-controls-changed:user:alice"
+
+
+@pytest.mark.parametrize("staged_on", ["current-state", "before-any-state"], ids=["required-controls-changed", "stale-base"])
+def test_ineligible_tool_is_refused_before_the_base_and_required_control_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, staged_on: str
+) -> None:
+    # Eligibility is decided first. A stored proposal for a tool that can never be
+    # staged is refused as ineligible, without dispatch, even when its base has
+    # changed or the deployment's required controls changed after it was made.
+    app, service = _make_app(tmp_path)
+    view, snapshot = _install_required_control_policy(app, tmp_path)
+    client = TestClient(app)
+    session_id = UUID(client.post("/api/sessions", json={"title": "Eligibility order"}).json()["id"])
+    before, _ = asyncio.run(_seed_uncovered_graph(service, session_id, tmp_path, view, snapshot))
+    proposal = _proposal(service, session_id, "list_sources", {}, before.id if staged_on == "current-state" else None)
+    dispatched: list[str] = []
+    real_dispatch = routes.execute_tool
+
+    def observe_dispatch(name: str, *args: Any, **kwargs: Any) -> Any:
+        dispatched.append(name)
+        return real_dispatch(name, *args, **kwargs)
+
+    monkeypatch.setattr(routes, "execute_tool", observe_dispatch)
+    response = client.post(f"/api/sessions/{session_id}/proposals/{proposal.id}/accept")
+
+    assert dispatched == []
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["error_code"] == "proposal_tool_not_eligible"
+    assert (
+        asyncio.run(service.get_authoritative_composition_proposal(session_id=session_id, proposal_id=proposal.id)).row.status == "rejected"
+    )
+    events = [event for event in asyncio.run(service.list_proposal_events(session_id)) if event.proposal_id == proposal.id]
+    assert [event.event_type for event in events] == ["proposal.created", "proposal.rejected"]
+    assert events[-1].actor == "system:proposal-ineligible:user:alice"
+    after = asyncio.run(service.get_current_state(session_id))
+    assert after is not None and after.id == before.id
 
 
 def test_real_malformed_handler_arguments_terminalize_without_leaking_cause(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

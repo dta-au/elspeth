@@ -769,9 +769,13 @@ async def accept_composition_proposal(
                         },
                     )
                 if not is_approval_required_blob_store_only_mutation_tool(proposal.tool_name):
-                    raise HTTPException(
-                        status_code=409,
-                        detail="Accepted proposal did not change composition state.",
+                    # Every eligible blob-store-only tool is approval-required, and an
+                    # eligible graph tool whose replay left the content unchanged was
+                    # refused as no-change above. Reaching here means the tool changed
+                    # the composition without advancing its version; accepting would
+                    # record the proposal without the change it made.
+                    raise AuditIntegrityError(
+                        f"Accepted proposal tool {proposal.tool_name!r} changed the composition without advancing its version"
                     )
                 if current_record is None:
                     (accepted_state, _validation), was_cancelled = await _await_accept_state_data(
