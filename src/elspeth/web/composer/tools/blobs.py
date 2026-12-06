@@ -24,6 +24,7 @@ helpers here resolve those names via their local module namespace.
 from __future__ import annotations
 
 import hmac
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -1424,14 +1425,12 @@ def _written_options_keeping_an_unchanged_prompt(
     return kept
 
 
-def _pending_terms_stranded_by_query_file(
+def _count_pending_terms_stranded_by_query_file(
     before: Mapping[str, JsonValue],
     after: Mapping[str, JsonValue],
-) -> tuple[tuple[str, str], ...]:
-    """Pending vague-term reviews a query-template file would leave unresolvable.
+) -> int:
+    """Count pending vague-term reviews a query-template file would leave unresolvable.
 
-    ``(requirement id, user term)`` for each pending vague-term row the
-    node-level prompt could resolve before the wire and cannot after it.
     ``vague_term_wiring_count`` is the one resolvability contract, the same one
     the node-authoring doors apply through ``composition_review_contract_error``:
     once a query has its own template, no pending term on the node is wired.
@@ -1440,38 +1439,35 @@ def _pending_terms_stranded_by_query_file(
     """
     requirements = after.get(INTERPRETATION_REQUIREMENTS_KEY)
     if not isinstance(requirements, (list, tuple)):
-        return ()
-    stranded: list[tuple[str, str]] = []
+        return 0
+    stranded = 0
     for row in requirements:
         if not isinstance(row, Mapping) or not _is_vague_term_requirement(row) or row["status"] != "pending":
             continue
         user_term = str(row["user_term"])
         if vague_term_wiring_count(before, user_term=user_term) == 1 and vague_term_wiring_count(after, user_term=user_term) != 1:
-            stranded.append((str(row["id"]), user_term))
-    return tuple(stranded)
+            stranded += 1
+    return stranded
 
 
-def _query_file_stranded_term_refusal(node_id: str, option_path: str, stranded: tuple[tuple[str, str], ...]) -> str:
-    """The repairable refusal for a query-template file that would strand pending term reviews.
+def _query_file_stranded_term_refusal(node_id: str, field_path: str, stranded_count: int, *, node_index: int) -> str:
+    """State the refused target and pending count, with an exact read for the review rows.
 
-    Ids, the field path and the query name are written in full: the planner
-    sends them back. The term is echoed as the other doors echo it
-    (``unwired_vague_term_error``), unshortened. The text carries the code
-    literal so that ``explain_validation_error`` given this message finds the
-    code's guidance.
+    Keep the full wire field path and node ID, but leave the review IDs and
+    terms in paged state inspection. Keep the code literal so that pasting
+    this message into ``explain_validation_error`` finds the code's guidance.
     """
-    terms = ", ".join(repr(user_term) for _requirement_id, user_term in stranded)
-    pending = ", ".join(f"requirement {requirement_id!r} (term {user_term!r})" for requirement_id, user_term in stranded)
+    review_path = f"/options/{INTERPRETATION_REQUIREMENTS_KEY}"
+    # That component spelling selects the authoring projection before node lookup.
+    if node_id == "set_pipeline_arguments":
+        inspection = {"field_path": f"/nodes/{node_index}{review_path}"}
+    else:
+        inspection = {"component": node_id, "field_path": review_path}
     return (
-        f"Binding a file to {option_path} would leave the pending review of {terms} unresolvable: that query would get "
-        f"its own prompt and stop using the node-level prompt of node {node_id!r}, where the term is reviewed "
-        "(vague_term_query_override). Nothing was changed. "
-        f"(a) Ask the user to approve every pending term review on node {node_id!r}: {pending}. Then call "
-        "wire_blob_inline_ref again with the same field_path; an accepted term stays in the node-level prompt for the "
-        "queries that still use it. "
-        "Only if the file is meant to be the prompt for EVERY query on this node: "
-        f"(b) bind it to node:{node_id}.options.prompt_template instead; that replaces the whole node-level prompt "
-        "and retires its term reviews."
+        f"Binding a file to field_path {field_path!r} is refused (vague_term_query_override). "
+        f"It would strand pending term reviews on node {node_id!r} (count {stranded_count}). Nothing was changed. "
+        "The user must approve the pending term reviews on this node before this wire can succeed. "
+        f"Review details are available from get_pipeline_state with arguments {json.dumps(inspection)}."
     )
 
 
@@ -1698,14 +1694,15 @@ def _execute_wire_blob_inline_ref(
         # node-authoring doors refuse that beside a pending node-level term
         # review (vague_term_query_override); this door wrote it, leaving a
         # review nothing could resolve and every later node edit refused.
-        wired_before = next((item for item in state.nodes if item.id == node_id and item.plugin == "llm"), None)
-        if wired_before is not None:
+        target = next(((index, item) for index, item in enumerate(state.nodes) if item.id == node_id and item.plugin == "llm"), None)
+        if target is not None:
+            node_index, wired_before = target
             wired_after = next(item for item in reconciled.nodes if item.id == node_id)
-            stranded = _pending_terms_stranded_by_query_file(wired_before.options, wired_after.options)
-            if stranded:
+            stranded_count = _count_pending_terms_stranded_by_query_file(wired_before.options, wired_after.options)
+            if stranded_count:
                 return _failure_result(
                     state,
-                    _query_file_stranded_term_refusal(node_id, query_file[1], stranded),
+                    _query_file_stranded_term_refusal(node_id, ref.field_path, stranded_count, node_index=node_index),
                     error_code="vague_term_query_override",
                 )
     data: dict[str, JsonValue] = {"field_path": ref.field_path}
@@ -1728,9 +1725,8 @@ _WIRE_BLOB_INLINE_REF_DECLARATION = ToolDeclaration(
         "Only prompt_template, system_prompt, and individual query templates accept prompt files, never model or whole queries. "
         "Wiring a file onto prompt_template REPLACES the whole prompt, whatever was there: prompt_template_parts and every vague-term review of the old text (pending or accepted) are removed, and the file gets its own review card. "
         "Wiring a file onto system_prompt or one query template replaces only that text and removes no term review. "
-        "A query template is refused (vague_term_query_override) while the node-level prompt has a pending term review: "
-        "have the user approve that review first, then wire again. Bind the file to prompt_template instead only if it is "
-        "meant to be the prompt for every query: that replaces the whole node-level prompt and retires its term reviews. "
+        "A query template is refused (vague_term_query_override) if the wire would strand pending node-level term reviews. "
+        "The user must approve those reviews before the wire can succeed. "
         "Returns the `field_path` that was wired, plus `superseded_review_ids` when the file superseded reviews of the old prompt."
     ),
     json_schema={
