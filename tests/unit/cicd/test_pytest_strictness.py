@@ -127,6 +127,39 @@ def test_disabling_the_dotenv_plugin_is_accepted_and_loads_nothing(tmp_path: Pat
     assert f"{_DOTENV_PROBE}=None" in output, output
 
 
+def _plant_envfile_case(tmp_path: Path, expected_value: str | None) -> tuple[Path, Path]:
+    envfile = tmp_path / "foo"
+    envfile.write_text(f"{_DOTENV_PROBE}=planted\n", encoding="utf-8")
+    planted = tmp_path / "test_planted.py"
+    planted.write_text(
+        f"import os\n\n\ndef test_planted() -> None:\n    assert os.environ.get({_DOTENV_PROBE!r}) == {expected_value!r}\n",
+        encoding="utf-8",
+    )
+    return envfile, planted
+
+
+def test_implicit_envfile_is_not_loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(_DOTENV_PROBE, raising=False)
+    _, planted = _plant_envfile_case(tmp_path, expected_value=None)
+
+    result = _run_pytest_under_repository_configuration(tmp_path, "-p", "tests.conftest", "-p", "dotenv", "-o", "env_files=", str(planted))
+
+    assert result.returncode == pytest.ExitCode.OK, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("absolute", [True, False], ids=["absolute-path", "relative-default-name"])
+def test_explicit_envfile_is_loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, absolute: bool) -> None:
+    monkeypatch.setenv(_DOTENV_PROBE, "exported")
+    envfile, planted = _plant_envfile_case(tmp_path, expected_value="planted")
+    option = f"--envfile={envfile if absolute else envfile.name}"
+
+    result = _run_pytest_under_repository_configuration(
+        tmp_path, "-p", "tests.conftest", "-p", "dotenv", "-o", "env_files=", option, str(planted)
+    )
+
+    assert result.returncode == pytest.ExitCode.OK, result.stdout + result.stderr
+
+
 def test_dotenv_free_environment_runs_without_the_dotenv_plugin(tmp_path: Path) -> None:
     planted = tmp_path / "test_planted.py"
     planted.write_text(
