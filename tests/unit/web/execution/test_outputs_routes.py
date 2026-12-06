@@ -36,6 +36,7 @@ from elspeth.web.execution.schemas import (
     RunOutputsResponse,
     RunStatusResponse,
 )
+from elspeth.web.sessions.protocol import RunNotFoundError
 from tests.fixtures.identities import wire_test_pipeline_user_authority
 
 _TEST_USER_ID = "test-user-123"
@@ -168,11 +169,14 @@ class _FakeRun:
 class _FakeSessionService:
     session: _FakeSession = field(default_factory=_FakeSession)
     run: _FakeRun = field(default_factory=_FakeRun)
+    run_error: Exception | None = None
 
     async def get_session(self, session_id: UUID) -> _FakeSession:
         return self.session
 
     async def get_run(self, run_id: UUID) -> _FakeRun:
+        if self.run_error is not None:
+            raise self.run_error
         return self.run
 
 
@@ -307,12 +311,12 @@ class TestRunOutputsManifestEndpoint:
     @pytest.mark.asyncio
     async def test_404_when_run_not_found(self, monkeypatch) -> None:
         run_id = uuid4()
-        svc = _FakeExecutionService(error=ValueError("not found"))
-
-        app = _create_test_app(execution_service=svc)
+        app = _create_test_app(execution_service=_execution_service_for_status(run_id))
+        app.state.session_service.run_error = RunNotFoundError(f"Run not found: {run_id}")
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.get(f"/api/runs/{run_id}/outputs")
         assert response.status_code == 404
+        assert response.json() == {"detail": "Run not found"}
 
     @pytest.mark.asyncio
     async def test_503_when_audit_database_unavailable(self, monkeypatch) -> None:
