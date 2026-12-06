@@ -132,6 +132,23 @@ class TestQuarantineRouteValidation:
         assert processor.calls == []
 
 
+def test_hash_refusal_precedes_ingest(monkeypatch):
+    processor = _RecordingProcessor()
+    ceremony = MagicMock(spec=RunCeremony)
+    router = QuarantineRouter(ceremony=ceremony)
+    item = SourceRow.quarantined(row={"value": float("nan")}, error="bad", destination="quarantine", source_row_index=0)
+
+    def refuse_hash(value):
+        assert value == {"value": None}
+        raise ValueError("hash refused")
+
+    monkeypatch.setattr("elspeth.engine.orchestrator.quarantine_router.stable_hash", refuse_hash)
+    with pytest.raises(ValueError, match="hash refused"):
+        _route(router, _make_loop_ctx(processor), item, source=_make_source())
+    assert processor.calls == []
+    ceremony.emit_telemetry.assert_not_called()
+
+
 class TestQuarantineHappyPath:
     """A valid quarantined row is handed to the fenced ingest and returned as a result."""
 

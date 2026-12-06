@@ -261,3 +261,27 @@ def test_verify_compares_substituted_live_row():
     audited = AuditedSource("primary", "source", (row,), None, "{}", None, None)
     with pytest.raises(VerificationMismatchError, match="row 0 substitutions differ from audited run"):
         _verified_rows(as_source(source), None, audited)
+
+
+def test_refused_row_hash_leaves_no_row_or_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    path = tmp_path / "input.jsonl"
+    path.write_text(_lines([{"id": "\ud800", "line": "x"}]))
+    source = JSONSource({"path": str(path), "format": "jsonl", "schema": _FIXED, "on_validation_failure": "bad"})
+    config = PipelineConfig(
+        sources={"primary": as_source(source)},
+        transforms=[],
+        sinks={"good": as_sink(CollectSink("good")), "bad": as_sink(CollectSink("bad"))},
+    )
+
+    def refuse_hash(row):
+        assert row == {"id": None, "line": "x"}
+        raise ValueError("hash refused")
+
+    monkeypatch.setattr("elspeth.engine.orchestrator.quarantine_router.stable_hash", refuse_hash)
+    with LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}") as db:
+        with pytest.raises(ValueError, match="hash refused"):
+            Orchestrator(db).run(config, graph=build_production_graph(config), payload_store=FilesystemPayloadStore(tmp_path / "payloads"))
+        with db.connection() as conn:
+            assert conn.execute(select(rows_table.c.row_id)).all() == []
+            assert conn.execute(select(tokens_table.c.token_id)).all() == []
+            assert conn.execute(select(token_work_items_table.c.work_item_id)).all() == []
