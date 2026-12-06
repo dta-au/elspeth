@@ -21,7 +21,6 @@ surfaces only — no sibling-plane imports.
 from __future__ import annotations
 
 # Slice 4 — additional imports for shared validation/repair helpers.
-import json
 import re
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
@@ -49,7 +48,7 @@ from elspeth.contracts.plugin_protocols import PluginConfigProtocol
 from elspeth.contracts.plugin_semantics import SemanticEdgeContract
 from elspeth.contracts.secrets import WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext
-from elspeth.contracts.sink import FILE_SINK_PLUGINS, FILE_SINK_REPAIR_EXTENSIONS
+from elspeth.contracts.sink import FILE_SINK_PLUGINS
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.core.config import TriggerConfig
 from elspeth.core.secrets import (
@@ -773,16 +772,6 @@ def _compute_validation_delta(
         "new_warnings": new_warnings,
         "resolved_warnings": resolved_warnings,
     }
-
-
-def _repair_identifier_fragment(value: str, *, fallback: str) -> str:
-    """Return a connection-safe identifier fragment for generated repair skeletons."""
-    fragment = re.sub(r"[^A-Za-z0-9_-]+", "_", value).strip("_-")
-    if not fragment:
-        return fallback
-    if not fragment[0].isalnum():
-        return f"{fallback}_{fragment}"
-    return fragment
 
 
 def _reserved_connection_names(state: CompositionState) -> set[str]:
@@ -3585,16 +3574,13 @@ _WRITE_COLLISION_POLICIES = frozenset({"fail_if_exists", "auto_increment"})
 _APPEND_COLLISION_POLICIES = frozenset({"append_or_create"})
 
 
-_FIELD_OPTION_PLACEHOLDER = "line_text"
-
-
 def _sink_required_option_keys(plugin_name: str) -> frozenset[str]:
     """Return the option keys this sink's own config model marks required.
 
     Read from ``model_json_schema()`` — the accessor ``PluginConfigProtocol``
     actually declares — rather than from ``model_fields``, which the protocol
-    does not promise. It also returns keys in the OPTION namespace the repair
-    object is written in: ``TextSinkConfig``/``DocumentSinkConfig`` name the
+    does not promise. It returns keys in the option namespace:
+    ``TextSinkConfig``/``DocumentSinkConfig`` name the
     attribute ``schema_config`` but the option key is ``schema``, and the JSON
     Schema carries the latter.
     """
@@ -3606,53 +3592,6 @@ def _sink_required_option_keys(plugin_name: str) -> frozenset[str]:
     return frozenset(key for key in required if type(key) is str)
 
 
-class _FileSinkRepairOptions(TypedDict):
-    """The options object a file-sink repair hint suggests.
-
-    ``field`` is ``NotRequired`` because it is genuinely conditional: only a
-    single-value sink (``text``, ``document``) requires one, and that is read
-    from the sink's own config model rather than fixed here.
-    """
-
-    path: str
-    schema: dict[str, str]
-    mode: str
-    collision_policy: str
-    field: NotRequired[str]
-
-
-def _file_sink_repair_options(plugin_name: str, *, path: str) -> _FileSinkRepairOptions:
-    """Build repair options for a file sink that actually pass validation.
-
-    DERIVED, not enumerated. The two gates whose rejection produces this hint
-    are ``_prevalidate_sink`` (the sink's own config model) and
-    ``validate_composer_file_sink_collision_policy``; a suggestion that cannot
-    clear both is the authoring-surface defect this hint exists to repair, so
-    it is built from what those gates actually demand:
-
-    * ``field`` comes from the config model's own required set, so ``text`` and
-      ``document`` both get it and the NEXT single-field sink inherits it for
-      free. Naming the sinks instead is what silently rotted: ``document``
-      shipped requiring ``field``, fell through to the generic branch that
-      omitted it, and the suggested repair could not validate.
-    * ``mode`` is emitted even though every file-sink config model defaults it,
-      because ``validate_composer_file_sink_collision_policy`` requires it
-      EXPLICITLY for every ``FILE_SINK_PLUGINS`` member — a deliberate
-      operator decision (truncate vs. append), not an inferable one. The
-      generic branch omitted it, so the csv and json suggestions were invalid
-      on that gate too.
-    """
-    options: _FileSinkRepairOptions = {
-        "path": path,
-        "schema": {"mode": "observed"},
-        "mode": "write",
-        "collision_policy": "auto_increment",
-    }
-    if "field" in _sink_required_option_keys(plugin_name):
-        options["field"] = _FIELD_OPTION_PLACEHOLDER
-    return options
-
-
 def _missing_output_options_repair_error(
     *,
     sink_name: str,
@@ -3660,41 +3599,20 @@ def _missing_output_options_repair_error(
     on_write_failure: str,
     validation_error: str | None,
 ) -> str:
-    """Return an exact output-object repair hint for omitted sink options."""
-    if plugin_name in FILE_SINK_REPAIR_EXTENSIONS:
-        path_fragment = _repair_identifier_fragment(sink_name, fallback="output")
-        extension = FILE_SINK_REPAIR_EXTENSIONS[plugin_name]
-        options = _file_sink_repair_options(
-            plugin_name,
-            path=f"outputs/{path_fragment}.{extension}",
-        )
-        repair_output = {
-            "sink_name": sink_name,
-            "plugin": plugin_name,
-            "options": options,
-            "on_write_failure": on_write_failure,
-        }
-        detail = f" Empty options were rejected: {validation_error}" if validation_error is not None else ""
-        option_list = ", ".join(options)
-        field_note = f" Replace {_FIELD_OPTION_PLACEHOLDER} with the actual selected string field." if "field" in options else ""
-        return (
-            f"Missing options. For {plugin_name} file sinks, include "
-            f"an options object with {option_list}. Use this runnable output object and adjust "
-            f"the path/schema if needed: {json.dumps(repair_output)}.{field_note}{detail}"
-        )
+    """State the facts of an omitted-options refusal without authoring options.
 
-    repair_output = {
-        "sink_name": sink_name,
-        "plugin": plugin_name,
-        "options": {},
-        "on_write_failure": on_write_failure,
-    }
+    The caller prefixes the output name and classifies the validation error.
+    The message names the keys the sink's own config model requires (true on
+    every path) and the rejection this call actually received. It names no
+    path-dependent key itself: the explicit file-write policy keys are required
+    only where the caller enforces them, and that rejection says so when it is
+    the one received. It builds no output object, path or schema value, and
+    names no tool: the refusal reaches receivers whose offer may not include one.
+    """
+    required_keys = _sink_required_option_keys(plugin_name)
+    required = f" Sink '{plugin_name}' requires option keys: {', '.join(sorted(required_keys))}." if required_keys else ""
     detail = f" Empty options were rejected: {validation_error}" if validation_error is not None else ""
-    return (
-        "Missing options. Include the sink plugin's options object. "
-        f"If this sink accepts empty configuration, use: {json.dumps(repair_output)}; otherwise "
-        f"call get_plugin_schema for sink '{plugin_name}' and fill the required options.{detail}"
-    )
+    return f"Missing options.{required}{detail}"
 
 
 def validate_composer_file_sink_collision_policy(

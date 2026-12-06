@@ -3308,7 +3308,7 @@ class TestGetPluginAssistance:
         assert "stage invented_source on source.options.interpretation_requirements" in hints
         assert "request_interpretation_review" in hints
         assert "affected_node_id='source'" in hints
-        assert "omit llm_draft" in hints
+        assert "let the server supply the draft" in hints
         assert "server uses the exact staged source draft" in hints
         assert "source is not a transform node" in hints
         assert "do not search nodes[] for source" in hints

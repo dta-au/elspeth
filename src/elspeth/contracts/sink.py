@@ -23,7 +23,6 @@ class SinkCapabilities:
     requires_path_option: bool = False
     eligible_as_failsink: bool = False
     local_recovery_file: bool = False
-    default_file_extension: str | None = None
 
 
 SINK_CAPABILITIES_BY_PLUGIN: Final[Mapping[str, SinkCapabilities]] = MappingProxyType(
@@ -32,7 +31,6 @@ SINK_CAPABILITIES_BY_PLUGIN: Final[Mapping[str, SinkCapabilities]] = MappingProx
             requires_path_option=True,
             eligible_as_failsink=True,
             local_recovery_file=True,
-            default_file_extension="csv",
         ),
         "document": SinkCapabilities(
             requires_path_option=True,
@@ -40,19 +38,16 @@ SINK_CAPABILITIES_BY_PLUGIN: Final[Mapping[str, SinkCapabilities]] = MappingProx
             # rejected rows nor stand in as a recovery copy of the run.
             eligible_as_failsink=False,
             local_recovery_file=False,
-            default_file_extension="txt",
         ),
         "json": SinkCapabilities(
             requires_path_option=True,
             eligible_as_failsink=True,
             local_recovery_file=True,
-            default_file_extension="json",
         ),
         "text": SinkCapabilities(
             requires_path_option=True,
             eligible_as_failsink=False,
             local_recovery_file=False,
-            default_file_extension="txt",
         ),
     }
 )
@@ -70,19 +65,9 @@ def _local_recovery_plugins() -> frozenset[str]:
     return frozenset(plugin_name for plugin_name, capabilities in SINK_CAPABILITIES_BY_PLUGIN.items() if capabilities.local_recovery_file)
 
 
-def _file_sink_repair_extensions() -> dict[str, str]:
-    extensions: dict[str, str] = {}
-    for plugin_name, capabilities in SINK_CAPABILITIES_BY_PLUGIN.items():
-        extension = capabilities.default_file_extension
-        if extension is not None:
-            extensions[plugin_name] = extension
-    return extensions
-
-
 FILE_SINK_PLUGINS: Final[frozenset[str]] = _plugins_requiring_path()
 FAILSINK_ELIGIBLE_SINK_PLUGINS: Final[frozenset[str]] = _failsink_eligible_plugins()
 LOCAL_RECOVERY_SINK_PLUGINS: Final[frozenset[str]] = _local_recovery_plugins()
-FILE_SINK_REPAIR_EXTENSIONS: Final[Mapping[str, str]] = MappingProxyType(_file_sink_repair_extensions())
 
 
 def format_sink_plugin_names(plugin_names: Collection[str]) -> str:

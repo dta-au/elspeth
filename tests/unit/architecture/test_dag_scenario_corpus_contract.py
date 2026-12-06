@@ -1089,7 +1089,10 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # material strings and in the reopen-resume full-history projection. The
 # production harness reproduced the old pin with the old source hash and the
 # new pin with the new source hash.
-EXPECTED_CASE_REGISTRY_SHA256 = "ee38d6a7050c9acc4fb8fdd7e0adcd64f9094468fb8e61c42b8529ff28ffba26"
+# CSV interpretation-review guidance: the same fifteen strings and the
+# reopen-resume projection move again with the new source hash. Captured
+# from this file's parity failure (previous pin ee38d6a7...).
+EXPECTED_CASE_REGISTRY_SHA256 = "c15d1da59593576a27ed6020f2a19ad90daa5c4efd8e303ceeef3706cc8c4f6e"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",
