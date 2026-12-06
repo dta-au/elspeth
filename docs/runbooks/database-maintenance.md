@@ -72,38 +72,17 @@ psql -d elspeth -c "
 
 ## Payload Retention
 
-Use the maintained `elspeth purge` command for payload retention. Do not delete
-payload files with `find -delete`; the purge command discovers references from
-Landscape and updates reproducibility grades where applicable.
+Payload purge is not available in this release. `elspeth purge` prints an
+error, exits non-zero and changes nothing, including with `--dry-run`.
+Payload-store blobs are retained, and the configured retention period
+(`payload_store.retention_days`) has no effect. Plan payload storage
+accordingly. Landscape audit data is unaffected.
+
+Do not delete payload files by hand, for example with `find -delete`.
 The web app stores new share snapshots and frozen files under the payload
-store's `shares/` subtree and published library YAML under `library/`. This
-command deletes run hash paths in the parent store and does not reclaim either
-subtree. Pre-change share bytes in the parent
-store remain eligible when their hash is also referenced by an expired run.
-This protection holds only when `--payload-dir` (or `payload_store.base_path`)
-names the parent payload store. Never point `elspeth purge` at the `shares/`
-or `library/` subtree: it would then delete live objects whose hash matches an
-expired run. Pre-change library entries must be republished because their
-parent-store payloads are not read by the library authority.
-
-Dry-run:
-
-```bash
-elspeth purge --dry-run --database runs/audit.db --payload-dir .elspeth/payloads
-```
-
-Execute:
-
-```bash
-elspeth purge \
-  --database runs/audit.db \
-  --payload-dir .elspeth/payloads \
-  --retention-days 90 \
-  --yes
-```
-
-If the payload store path is configured in `settings.yaml`, the command can read
-it from settings when run from the pipeline directory.
+store's `shares/` subtree and published library YAML under `library/`.
+Pre-change library entries must be republished because their parent-store
+payloads are not read by the library authority.
 
 ## Audit Database Retention
 
@@ -184,8 +163,7 @@ and document the limitation rather than migrating it silently.
 |------|-----------|---------|
 | Check database size | Weekly | `ls -lh runs/audit.db` |
 | Check row counts | Weekly | Core row-count SQL above |
-| Payload purge dry-run | Monthly | `elspeth purge --dry-run --database runs/audit.db` |
-| Payload purge | Per retention policy | `elspeth purge --database runs/audit.db --retention-days 90 --yes` |
+| Check payload store size | Monthly | `du -sh .elspeth/payloads` |
 | SQLite integrity check | Before/after maintenance | `sqlite3 runs/audit.db "PRAGMA integrity_check;"` |
 | SQLite vacuum/analyze | After supported deletion | `sqlite3 runs/audit.db "VACUUM; ANALYZE;"` |
 
@@ -211,7 +189,8 @@ response procedure.
 
 1. Stop active writers.
 2. Take a backup if possible.
-3. Run payload purge dry-run and then purge if policy permits.
+3. Do not delete payload files by hand; payload purge is not available in this
+   release.
 4. Move backups/payloads to larger storage.
 5. Vacuum only after supported deletion.
 

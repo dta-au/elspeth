@@ -106,7 +106,8 @@ This is not optional. This is not best-effort. This is the reason ELSPETH exists
 
 **Promise:** Hashes survive payload deletion.
 
-When retention policies purge old payloads:
+Payload purge is not available in this release, so stored payloads are kept.
+When a payload is no longer in the payload store:
 - Metadata remains (who, what, when)
 - Hashes remain (integrity verification)
 - `explain()` reports "payload no longer available"

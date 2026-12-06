@@ -42,6 +42,7 @@ from elspeth.contracts.types import AggregationName
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.config import ElspethSettings, resolve_config
 from elspeth.core.dag import ExecutionGraph, GraphValidationError
+from elspeth.core.retention.availability import PurgeUnavailableError, refuse_payload_purge
 from elspeth.core.security.config_secrets import SecretLoadError, load_secrets_from_config
 from elspeth.core.template_materialization import TemplateFileError
 from elspeth.engine.orchestrator.preflight import SinkEffectCapabilityError
@@ -2881,215 +2882,18 @@ def composer_users_bootstrap_admin(
     typer.echo(f"Bootstrapped admin {activated.record.username} ({activated.record.identity_id}) for {provider}:{subject}")
 
 
-@app.command()
-def purge(
-    database: str | None = typer.Option(
-        None,
-        "--database",
-        "-d",
-        help="Path to Landscape database file (SQLite).",
-    ),
-    payload_dir: str | None = typer.Option(
-        None,
-        "--payload-dir",
-        "-p",
-        help="Path to payload storage directory.",
-    ),
-    retention_days: int | None = typer.Option(
-        None,
-        "--retention-days",
-        "-r",
-        help="Delete payloads older than this many days (default: from config or 90).",
-    ),
-    dry_run: bool = typer.Option(
-        False,
-        "--dry-run",
-        help="Show what would be deleted without deleting.",
-    ),
-    yes: bool = typer.Option(
-        False,
-        "--yes",
-        "-y",
-        help="Skip confirmation prompt.",
-    ),
-) -> None:
-    """Purge old payloads to free storage.
+@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+def purge() -> None:
+    """Payload purge is not available in this release.
 
-    Deletes PayloadStore blobs older than retention period.
-    Landscape metadata (hashes) is preserved for audit trail.
-
-    Examples:
-
-        # See what would be deleted
-        elspeth purge --dry-run --database ./landscape.db
-
-        # Delete payloads older than 30 days
-        elspeth purge --retention-days 30 --yes --database ./landscape.db
+    The command exits non-zero without reading settings or opening any store.
+    Stored payloads are kept, and payload_store.retention_days has no effect.
     """
-    from elspeth.core.landscape import LandscapeDB
-    from elspeth.core.payload_store import FilesystemPayloadStore
-    from elspeth.core.retention.purge import PurgeManager
-
-    # Try to load settings from settings.yaml if database not provided
-    db_url: str | None = None
-    payload_path: Path | None = None
-    effective_retention_days: int = 90  # Fallback default
-    config: ElspethSettings | None = None
-
-    # Try loading settings.yaml first (for payload_store config)
-    # Uses _load_settings_with_secrets to support Key Vault-backed configs
-    settings_path = Path("settings.yaml")
-    if settings_path.exists():
-        try:
-            config, _secret_resolutions = _load_settings_with_secrets(settings_path)
-        except (YamlParserError, YamlScannerError) as e:
-            problem = e.problem if e.problem is not None else str(e)
-            if not database:
-                typer.echo(f"YAML syntax error in settings.yaml: {problem}", err=True)
-                typer.echo("Specify --database to provide path directly.", err=True)
-                raise typer.Exit(1) from None
-            typer.echo(f"Warning: YAML syntax error in settings.yaml: {problem}", err=True)
-        except yaml.YAMLError as e:
-            if not database:
-                typer.echo(f"YAML error in settings.yaml: {e}", err=True)
-                typer.echo("Specify --database to provide path directly.", err=True)
-                raise typer.Exit(1) from None
-            typer.echo(f"Warning: YAML error in settings.yaml: {e}", err=True)
-        except ValidationError as e:
-            if not database:
-                typer.echo("Configuration errors in settings.yaml:", err=True)
-                for error in e.errors():
-                    loc = ".".join(str(x) for x in error["loc"])
-                    typer.echo(f"  - {loc}: {error['msg']}", err=True)
-                typer.echo("Specify --database to provide path directly.", err=True)
-                raise typer.Exit(1) from None
-            typer.echo("Warning: Configuration errors in settings.yaml (continuing with --database)", err=True)
-        except ValueError as e:
-            if not database:
-                typer.echo(f"Configuration error in settings.yaml: {e}", err=True)
-                typer.echo("Specify --database to provide path directly.", err=True)
-                raise typer.Exit(1) from None
-            typer.echo(f"Warning: Configuration error in settings.yaml: {e}", err=True)
-        except SecretLoadError as e:
-            if not database:
-                typer.echo(f"Error loading secrets: {e}", err=True)
-                typer.echo("Specify --database to provide path directly.", err=True)
-                raise typer.Exit(1) from None
-            typer.echo(f"Warning: Could not load secrets: {e}", err=True)
-
-    if database:
-        db_path = Path(database).expanduser().resolve()
-        # Fail fast with clear error if file doesn't exist
-        # (prevents silent creation of empty DB on typoed paths)
-        if not db_path.exists():
-            typer.echo(f"Error: Database file not found: {db_path}", err=True)
-            raise typer.Exit(1) from None
-        db_url = f"sqlite:///{db_path}"
-    elif config:
-        db_url = config.landscape.url
-        _validate_existing_sqlite_db_url(db_url, source="settings.yaml")
-        typer.echo(f"Using database from settings.yaml: {db_url}")
-    else:
-        typer.echo("Error: No settings.yaml found and --database not provided.", err=True)
-        typer.echo("Specify --database to provide path to Landscape database.", err=True)
-        raise typer.Exit(1) from None
-
-    # Determine payload path: CLI override > config > default
-    if payload_dir:
-        payload_path = Path(payload_dir).expanduser()
-    elif config:
-        # Use config's payload_store.base_path
-        payload_path = config.payload_store.base_path.expanduser()
-        # Verify backend is supported
-        if config.payload_store.backend != "filesystem":
-            typer.echo(
-                f"Error: Payload store backend '{config.payload_store.backend}' is not supported for purge. "
-                f"Only 'filesystem' backend is currently implemented.",
-                err=True,
-            )
-            raise typer.Exit(1) from None
-        typer.echo(f"Using payload directory from config: {payload_path}")
-    else:
-        # Default to ./payloads relative to database location
-        if database:
-            payload_path = Path(database).parent / "payloads"
-        else:
-            payload_path = Path("payloads")
-
-    # Determine retention days: CLI override > config > default (90)
-    if retention_days is not None:
-        if retention_days <= 0:
-            typer.echo("Error: --retention-days must be greater than 0.", err=True)
-            raise typer.Exit(1)
-        effective_retention_days = retention_days
-    elif config:
-        effective_retention_days = config.payload_store.retention_days
-        typer.echo(f"Using retention_days from config: {effective_retention_days}")
-    # else: use the fallback default of 90
-
-    # Resolve SQLCipher passphrase
-    from elspeth.cli_helpers import resolve_audit_passphrase
-
     try:
-        passphrase = resolve_audit_passphrase(config.landscape if config else None)
-    except RuntimeError as e:
-        typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(1) from None
-
-    # Initialize database and payload store
-    # Note: purge is read-only for audit data, no JSONL journaling needed
-    try:
-        db = LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False)
-    except Exception as e:
-        typer.echo(f"Error connecting to database: {e}", err=True)
-        raise typer.Exit(1) from None
-
-    try:
-        payload_store = FilesystemPayloadStore(payload_path)
-        purge_manager = PurgeManager(db, payload_store)
-
-        # Find all expired payload refs (rows, calls, routing reasons)
-        expired_refs = purge_manager.find_expired_payload_refs(effective_retention_days)
-
-        if not expired_refs:
-            typer.echo(f"No payloads older than {effective_retention_days} days found.")
-            return
-
-        if dry_run:
-            typer.echo(f"Would delete {len(expired_refs)} payload(s) older than {effective_retention_days} days:")
-            for ref in expired_refs[:10]:  # Show first 10
-                exists = payload_store.exists(ref)
-                status = "exists" if exists else "already deleted"
-                typer.echo(f"  {ref[:16]}... ({status})")
-            if len(expired_refs) > 10:
-                typer.echo(f"  ... and {len(expired_refs) - 10} more")
-            return
-
-        # Confirm unless --yes
-        if not yes:
-            confirm = typer.confirm(f"Delete {len(expired_refs)} payload(s) older than {effective_retention_days} days?")
-            if not confirm:
-                typer.echo("Aborted.")
-                raise typer.Exit(1)
-
-        # Execute purge
-        result = purge_manager.purge_payloads(expired_refs)
-
-        typer.echo(f"Purge completed in {result.duration_seconds:.2f}s:")
-        typer.echo(f"  Deleted: {result.deleted_count}")
-        typer.echo(f"  Skipped (not found): {result.skipped_count}")
-        if result.failed_refs:
-            typer.echo(f"  Failed: {len(result.failed_refs)}")
-            for ref in result.failed_refs[:5]:
-                typer.echo(f"    {ref[:16]}...")
-        if result.grade_update_failures:
-            typer.echo(f"  Grade update failures: {len(result.grade_update_failures)} (runs may have stale reproducibility grades)")
-            for run_id in result.grade_update_failures[:5]:
-                typer.echo(f"    {run_id}")
-    finally:
-        import sys
-
-        _close_landscape_db(db, pending_exc=sys.exc_info()[1])
+        refuse_payload_purge()
+    except PurgeUnavailableError as refusal:
+        typer.echo(f"Error: {refusal}", err=True)
+        raise typer.Exit(1) from refusal
 
 
 def _execute_resume_with_instances(

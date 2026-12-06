@@ -183,7 +183,7 @@ class TestLineageAfterRetention:
         as_of = datetime.now(UTC) + timedelta(minutes=1)
         refs = purge_manager.find_expired_payload_refs(retention_days=0, as_of=as_of)
         assert row.source_data_ref in refs
-        purge_manager.purge_payloads(refs)
+        purge_manager._purge_payloads_body(refs)
 
         # Payload should now be purged, but hash remains
         after = factory.query.get_row_data(row.row_id)
