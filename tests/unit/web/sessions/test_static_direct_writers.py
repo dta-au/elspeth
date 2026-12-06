@@ -2123,6 +2123,13 @@ _TEST_FIXTURE_REVIEWED_WRITERS: tuple[ReviewedWriter, ...] = (
         purpose="Interleaving fixture: publishes one healthy successor during old-row conversion to verify damaged-head identity binding.",
     ),
     ReviewedWriter(
+        path="tests/unit/web/sessions/test_session_column_projection.py",
+        enclosing_symbol="_recover",
+        table="composition_states",
+        operation="sqlalchemy_insert_call",
+        purpose="Column-projection fixture: seeds one session_seed checkpoint with NULL, empty or named stored columns for recovery to read back.",
+    ),
+    ReviewedWriter(
         path="tests/testcontainer/web/test_quota_authority_postgres.py",
         enclosing_symbol="test_undispatched_cancellation_is_atomic_and_idempotent_on_postgres.append_event",
         table="chat_messages",

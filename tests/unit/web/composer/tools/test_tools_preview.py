@@ -1655,9 +1655,9 @@ class TestPrevalidatePluginOptions:
         )
         assert "anthropic/claude-3-opus" not in result
 
-    def test_unreachable_plugin_type_raises_assertion(self) -> None:
-        """Passing an invalid plugin_type triggers the unreachable-branch assertion (not silent bypass)."""
-        with pytest.raises(AssertionError, match="unexpected plugin_type"):
+    def test_unreachable_plugin_type_is_refused_loudly(self) -> None:
+        """An invalid plugin_type raises (not silent bypass); the secret-placement check runs first and names it."""
+        with pytest.raises(ValueError, match="secret placement: unknown component type 'unknown_kind'"):
             _prevalidate_plugin_options(
                 "unknown_kind",  # type: ignore[arg-type]
                 "csv",
