@@ -171,12 +171,16 @@ def test_ok(tmp_path):
 def test_lock_queues_the_stage(tmp_path: Path) -> None:
     if not Path("/proc/locks").exists():
         pytest.skip("requires Linux /proc/locks waiter visibility")
+    available_cpus = sorted(os.sched_getaffinity(0))
+    # Two CPUs above the caller's lowest show that the gate passes the whole --cores list. A host with
+    # fewer usable CPUs requests its lowest one: the lock checks still run in full, and the exact-affinity
+    # check then covers only that one CPU.
+    expected_cpus = available_cpus[1:3] if len(available_cpus) >= 3 else available_cpus[:1]
+    cores = ",".join(map(str, expected_cpus))
     lock = tmp_path / "box.lock"
     lock.touch()
     record = tmp_path / "stage-command.json"
     root = _tree(tmp_path, _STAGE_BODY.format(lock=str(lock), record=str(record)))
-    # Pin the stage to a cpu this test may already use, so it stays inside the caller's own pinning.
-    core = str(min(os.sched_getaffinity(0)))
     fd = os.open(lock, os.O_RDONLY)
     fcntl.flock(fd, fcntl.LOCK_EX)
     gate_waiters: set[int] = set()
@@ -213,7 +217,7 @@ def test_lock_queues_the_stage(tmp_path: Path) -> None:
     releaser = threading.Thread(target=release_once_the_gate_waits)
     releaser.start()
     try:
-        result, _ = _gate(root, tmp_path / "logs", "--lock", str(lock), "--cores", core)
+        result, _ = _gate(root, tmp_path / "logs", "--lock", str(lock), "--cores", cores)
     finally:
         gate_done.set()
         releaser.join()
@@ -223,7 +227,7 @@ def test_lock_queues_the_stage(tmp_path: Path) -> None:
     stage = json.loads(record.read_text(encoding="utf-8"))
     assert stage["started"] >= unlocked_at[0], "the stage started before the holder released the lock"
     assert stage["held"], "the lock was free while the stage ran: the gate did not run the stage under it"
-    assert stage["cpus"] == [int(core)], f"the stage ran on cpus {stage['cpus']}, not on the --cores value {core}"
+    assert stage["cpus"] == expected_cpus, f"the stage ran on CPUs {stage['cpus']}, not the requested CPUs {expected_cpus}"
 
 
 def test_no_lock_or_pinning_by_default(tmp_path: Path) -> None:
