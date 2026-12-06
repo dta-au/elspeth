@@ -136,6 +136,7 @@ from elspeth.web.execution._validation_materialization import (
     runtime_config_node_plugins,
     unsupported_llm_prompt_file_refs,
 )
+from elspeth.web.execution._validation_runtime import _settings_validation_failure_text
 from elspeth.web.execution.accounting import load_run_accounting_from_db
 from elspeth.web.execution.completion_gates import (
     CompletionGateFacts,
@@ -1663,7 +1664,28 @@ class ExecutionServiceImpl:
             admitted_records=records_by_id,
         )
         _bind_admitted_prompt_artifact_hashes(_runtime_config_plugin_nodes(executable_config), prompt_snapshots)
-        settings = load_settings_from_config_dict(operator_marked_config_dict(executable_config, self._settings), expand_env_vars=False)
+        # The config holds the values resolved at the admitted sites, and a
+        # pydantic error carries its input. Only the location, message and type
+        # of each error are rendered, inside the handler; the owned error is
+        # raised after it, so neither its cause nor its context holds the
+        # pydantic error.
+        settings_failure: str | None = None
+        try:
+            settings = load_settings_from_config_dict(operator_marked_config_dict(executable_config, self._settings), expand_env_vars=False)
+        except PydanticValidationError as exc:
+            settings_failure = _settings_validation_failure_text(exc)
+        if settings_failure is not None:
+            raise PipelineValidationError(
+                errors=(
+                    ValidationError(
+                        component_id=None,
+                        component_type=None,
+                        message=settings_failure,
+                        suggestion=None,
+                        error_code=None,
+                    ),
+                ),
+            )
         settings = apply_operator_pipeline_telemetry(settings, self._settings)
         effective_export = apply_operator_export_marking(settings.landscape.export, self._settings)
         settings = settings.model_copy(update={"landscape": settings.landscape.model_copy(update={"export": effective_export})})

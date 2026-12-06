@@ -1869,6 +1869,82 @@ class TestGovernedExecutionAdmission:
         (compiled,) = loaded
         assert compiled["transforms"][0]["options"] == {"api_key": "approval-canary-value", "note": marker, "items": [marker]}
 
+    def test_an_approval_settings_failure_never_carries_a_resolved_value(self, service: ExecutionServiceImpl) -> None:
+        """A settings failure after resolution is refused as invalid; its text, cause and traceback hold no resolved value."""
+        import traceback
+
+        from pydantic import BaseModel
+        from pydantic import ValidationError as PydanticValidationError
+
+        canary = "approval-settings-canary"
+        service.set_openrouter_catalog_snapshot(sha256="b" * 64, source="bundled")
+
+        class _Store(WebSecretResolver):
+            def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
+                return [SecretInventoryItem("ACCESS", "user", True)]
+
+            def has_ref(self, user_id: str, name: str) -> bool:
+                return name == "ACCESS"
+
+            def resolve(self, user_id: str, name: str) -> ResolvedSecret | None:
+                return ResolvedSecret("ACCESS", canary, "user", "a" * 64) if name == "ACCESS" else None
+
+        class _Options(BaseModel):
+            api_key: int
+
+        class _Transform(BaseModel):
+            options: _Options
+
+        class _RejectsTransforms(BaseModel):
+            transforms: list[_Transform]
+
+        service._secret_service = _Store()
+        config = {
+            "source": {"plugin": "csv", "options": {}},
+            "transforms": [{"name": "classify", "plugin": "llm", "options": {"api_key": {"secret_ref": "ACCESS"}}}],
+        }
+        sites = AdmittedSecretSites(
+            (AdmittedSecretSite(("transforms", NamedListEntry("classify"), "options", "api_key"), "ACCESS", None, "marker", "authored"),)
+        )
+        frozen = FrozenRunSettings(
+            plugin_snapshot=service._plugin_snapshot_for_user("author", operation="approval test"),
+            executable_config=config,
+            audit_safe_config=config,
+            admitted_secret_sites=sites,
+        )
+        raw: list[PydanticValidationError] = []
+
+        def load(config_dict: dict[str, Any], *, expand_env_vars: bool) -> _ModelCopyNamespace:
+            try:
+                _RejectsTransforms.model_validate(config_dict)
+            except PydanticValidationError as exc:
+                raw.append(exc)
+                raise
+            raise AssertionError("the planted settings model must refuse")
+
+        session_id = uuid4()
+        with (
+            patch("elspeth.web.execution.service.load_settings_from_config_dict", side_effect=load),
+            pytest.raises(PipelineValidationError) as refused,
+        ):
+            service._approval_inputs_from_frozen(
+                frozen,
+                state_id=_frozen_state(service, session_id, []),
+                user_id="author",
+                session_id=session_id,
+                session_operation_context=_execute_lease().context,
+            )
+
+        # Control: the planted failure's own text carries the resolved value in full.
+        (planted,) = raw
+        assert f"input_value='{canary}'" in str(planted)
+        rendered = "".join(traceback.format_exception(refused.value))
+        assert canary not in rendered
+        assert all(canary not in error.message for error in refused.value.errors)
+        # Neither the cause nor the context keeps the pydantic error as object data.
+        assert refused.value.__cause__ is None
+        assert refused.value.__context__ is None
+
     def test_inline_content_hash_drift_refuses_approval_compilation(self, service: ExecutionServiceImpl) -> None:
         content = b"Original user prompt"
         blob_id = uuid4()
