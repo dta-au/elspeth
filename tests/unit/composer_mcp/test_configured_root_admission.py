@@ -166,10 +166,11 @@ class _LiveMcp:
 
     async def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         response = await self.raw_call(name, arguments)
-        assert not response.isError, response
         content = response.content[0]
         assert isinstance(content, TextContent)
-        return json.loads(content.text)
+        payload = json.loads(content.text)
+        assert response.isError is (payload["success"] is False)
+        return payload
 
     @property
     def private_state(self) -> CompositionState:
@@ -216,7 +217,7 @@ async def _assert_refused_unchanged(
     public_before = await live.call("get_pipeline_state", {})
     tool, arguments = _mutation(writer, path) if mutation is None else mutation
     result = await live.call(tool, arguments)
-    assert live.last_audit["status"] == "success"
+    assert live.last_audit["status"] == "failed"
     assert live.last_audit["version_before"] == before.version
     assert live.last_audit["version_after"] == before.version
     assert result["success"] is False, result
@@ -313,13 +314,13 @@ async def test_malformed_path_is_an_intentional_tool_refusal(tmp_path: Path, wri
     assert isinstance(content, TextContent)
     assert "Tool error: TypeError" not in content.text
     assert "Tool error: ValueError" not in content.text
-    if response.isError:
-        assert content.text.startswith("Tool error: ")
+    assert response.isError is True
+    if content.text.startswith("Tool error: "):
         assert live.last_audit["status"] == "arg_error"
         assert live.last_audit["error_class"] == "ToolArgumentError"
     else:
         assert json.loads(content.text)["success"] is False
-        assert live.last_audit["status"] == "success"
+        assert live.last_audit["status"] == "failed"
 
 
 @pytest.mark.asyncio

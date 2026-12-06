@@ -75,7 +75,7 @@ class _SessionAwareDispatchOutcome:
     Carries the post-dispatch signals the compose loop needs to update
     its loop-local accounting:
 
-    - ``result``: the SUCCESS ``ToolResult`` when the handler returned
+    - ``result``: the completed ``ToolResult`` when the handler returned
       cleanly; ``None`` when the dispatch ended in an ARG_ERROR path
       (rate cap or generic) — the audit record was already written and
       the LLM-facing tool message already appended to ``llm_messages``.
@@ -356,11 +356,10 @@ class SessionToolOwner:
 
         result = normalize_tool_result_validation(result, policy_catalog)
 
-        # SUCCESS path. The handler returned a clean ToolResult; record
-        # ``finish_success`` and serialise the result for the LLM. The
-        # ``result_payload`` matches the sync path's ToolResult.to_dict()
-        # so the audit table's ``result_canonical`` column is shape-
-        # consistent across dispatch paths.
+        # Prepare the reply before recording the completed operation. The
+        # caller records serialization exceptions as plugin crashes.
+        tool_feedback_json = _serialize_tool_result(result)
+        feedback_parts = tool_result_content_parts(result, tool_feedback_json)
         recorder.record(
             finish_success(
                 audit,
@@ -374,15 +373,14 @@ class SessionToolOwner:
         # resolve-time, not at staging-time). Treat as a structural
         # success for anti-anchor tracking but not as a version-advance
         # mutation.
-        if result.updated_state.version > state.version:
+        if result.success and result.updated_state.version > state.version:
             anti_anchor.record_success()
-        tool_feedback_json = _serialize_tool_result(result)
         llm_messages.append(
             {
                 "role": "tool",
                 "tool_call_id": tool_call_id,
                 "content": tool_feedback_json,
-                PROMPT_GUARD_CONTENT_PARTS_KEY: tool_result_content_parts(result, tool_feedback_json),
+                PROMPT_GUARD_CONTENT_PARTS_KEY: feedback_parts,
             }
         )
         return _SessionAwareDispatchOutcome(

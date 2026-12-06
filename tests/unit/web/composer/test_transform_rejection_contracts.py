@@ -895,7 +895,7 @@ async def test_transform_outer_fault_keeps_earlier_success_and_intermediate_refu
     assert [inv.tool_call_id for inv in recorder.invocations] == ["transform_prior", "transform_refused", "transform_fault"]
     assert [inv.status for inv in recorder.invocations] == [
         ComposerToolStatus.SUCCESS,
-        ComposerToolStatus.SUCCESS,
+        ComposerToolStatus.FAILED,
         ComposerToolStatus.PLUGIN_CRASH,
     ]
     assert [inv.version_after for inv in recorder.invocations] == [18, 18, None]

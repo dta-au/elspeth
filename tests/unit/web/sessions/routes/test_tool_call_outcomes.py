@@ -33,6 +33,7 @@ from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_
 from elspeth.web.composer.tools.generation import explain_validation_code
 from elspeth.web.sessions.protocol import ChatMessageRecord
 from elspeth.web.sessions.routes._helpers import (
+    EarlierReleaseConversationError,
     _message_response,
     _tool_call_outcomes_by_call_id,
     _ToolCallOutcomeKind,
@@ -106,9 +107,7 @@ class TestPrimaryWriterRows:
         assert outcomes["call-1"].applied_state_version is None
 
     def test_semantic_rejection_is_rejected(self) -> None:
-        # ComposerToolStatus.SUCCESS with ToolResult.success=False — the
-        # validation-refused mutation the LLM retries. Not applied, not a
-        # crash: its own honest label.
+        # Primary rows carry the refusal in the result, without an audit envelope.
         outcomes = _tool_call_outcomes_by_call_id(
             [_tool_row(tool_call_id="call-1", content=json.dumps({"success": False, "validation": {}}))],
             state_versions_by_id={},
@@ -280,14 +279,14 @@ class TestFallbackWriterRows:
         outcomes = _tool_call_outcomes_by_call_id([row], state_versions_by_id={})
         assert outcomes["call-1"].outcome is _ToolCallOutcomeKind.CANCELLED
 
-    def test_rejected_mutation_via_content_success_false(self) -> None:
+    def test_earlier_release_success_envelope_with_refusal_is_not_projected(self) -> None:
         row = _tool_row(
             tool_call_id="call-1",
             content=json.dumps({"success": False}),
             tool_calls=[self._envelope(result_canonical=json.dumps({"success": False}))],
         )
-        outcomes = _tool_call_outcomes_by_call_id([row], state_versions_by_id={})
-        assert outcomes["call-1"].outcome is _ToolCallOutcomeKind.REJECTED
+        with pytest.raises(EarlierReleaseConversationError):
+            _tool_call_outcomes_by_call_id([row], state_versions_by_id={})
 
 
 class TestNonToolRows:

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from elspeth.contracts.composer_audit import ComposerToolStatus
+from elspeth.web.composer.visible_tool_event import VISIBLE_TOOL_EVENT_KIND
 
 
 class CaptureError(RuntimeError):
@@ -280,7 +281,7 @@ def tool_rows(capture: Capture) -> list[ToolRow]:
                 env,
                 m.get("parent_assistant_id"),
                 "tool_calls" in m
-                and m["tool_calls"] is None
+                and (m["tool_calls"] is None or (env is not None and env.get("_kind") == VISIBLE_TOOL_EVENT_KIND))
                 and isinstance(m.get("composition_state_id"), str)
                 and bool(m["composition_state_id"]),
             )
@@ -288,7 +289,7 @@ def tool_rows(capture: Capture) -> list[ToolRow]:
     return rows
 
 
-_FAILED_STATUSES = frozenset({ComposerToolStatus.ARG_ERROR.value, ComposerToolStatus.PLUGIN_CRASH.value})
+_INCOMPLETE_FAILURE_STATUSES = frozenset({ComposerToolStatus.ARG_ERROR, ComposerToolStatus.PLUGIN_CRASH})
 _CANCELLED = ComposerToolStatus.CANCELLED.value
 
 
@@ -301,19 +302,13 @@ def tool_outcomes(capture: Capture) -> dict[str, str]:
         if counts[row.tool_call_id] != 1:
             out[row.tool_call_id] = "unknown"
             continue
-        content = row.content
-        if isinstance(content, dict):
-            if content.get("error_class"):
-                out[row.tool_call_id] = "cancelled" if content.get("_redaction_status") == _CANCELLED else "failed"
-                continue
-            if content.get("success") is False:
-                out[row.tool_call_id] = "rejected"
-                continue
         env = row.envelope
         if row.primary_state_evidence:
             out[row.tool_call_id] = "applied"
             continue
-        if env is not None:
+        status: ComposerToolStatus | None = None
+        vb = va = None
+        if env is not None and env.get("_kind") != VISIBLE_TOOL_EVENT_KIND:
             if env.get("_kind") != "audit":
                 out[row.tool_call_id] = "unknown"
                 continue
@@ -330,16 +325,38 @@ def tool_outcomes(capture: Capture) -> dict[str, str]:
             # ``int`` and a JSON ``true`` must not be admitted as version 1.
             # Keep the two classifiers in lockstep — they diverged on exactly
             # this line within one merge range (lens-B F1, 2026-08-29).
-            status = delta.get("status")
-            if status == _CANCELLED:
+            stored_status = delta.get("status")
+            if type(stored_status) is not str:
+                out[row.tool_call_id] = "unknown"
+                continue
+            try:
+                status = ComposerToolStatus(stored_status)
+            except ValueError:
+                out[row.tool_call_id] = "unknown"
+                continue
+            if status is ComposerToolStatus.CANCELLED:
                 out[row.tool_call_id] = "cancelled"
                 continue
-            if status in _FAILED_STATUSES:
+            if status in _INCOMPLETE_FAILURE_STATUSES:
                 out[row.tool_call_id] = "failed"
                 continue
-            if status == ComposerToolStatus.SUCCESS.value and type(vb) is int and type(va) is int and 0 <= vb < va:
-                out[row.tool_call_id] = "applied"
+            if status is ComposerToolStatus.FAILED:
+                out[row.tool_call_id] = "rejected"
                 continue
+        content = row.content
+        if isinstance(content, dict):
+            if status is ComposerToolStatus.SUCCESS and content.get("success") is False:
+                out[row.tool_call_id] = "unknown"
+                continue
+            if content.get("error_class"):
+                out[row.tool_call_id] = "cancelled" if content.get("_redaction_status") == _CANCELLED else "failed"
+                continue
+            if status is None and content.get("success") is False:
+                out[row.tool_call_id] = "rejected"
+                continue
+        if status is ComposerToolStatus.SUCCESS and type(vb) is int and type(va) is int and 0 <= vb < va:
+            out[row.tool_call_id] = "applied"
+            continue
         out[row.tool_call_id] = "completed"
     return out
 

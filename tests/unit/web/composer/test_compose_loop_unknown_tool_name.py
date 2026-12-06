@@ -1,11 +1,8 @@
 """Compose-loop unknown-tool-name routing and Phase 3 call-order pins.
 
 Spec §4.2.6 / §5.7.5: an LLM-hallucinated tool name is Tier-3 input.
-The dispatcher's fall-through at tools.py:5731 returns a failure
-ToolResult; the compose loop records and continues. Per
-ComposerToolStatus.SUCCESS docstring (contracts/composer_audit.py:34-37),
-this is a successful dispatch with a semantic-failure payload — the audit
-record carries the full result so an auditor can read the outcome.
+The dispatcher returns a refusal ToolResult. The compose loop records
+FAILED with the refusal result and continues.
 
 Closes plan-review M7 / W3 (Tier-3 quarantine, not Tier-1 crash) and
 rev-3 M2 (Phase 3 call-order precondition).
@@ -221,12 +218,7 @@ class TestUnknownToolNameComposeLoopAuditShape:
     """Pin the exact audit shape produced when the LLM emits a hallucinated
     tool name through the full compose-loop production code path.
 
-    Operator decision (Task 17 option a): the unknown-tool-name path
-    produces ``ComposerToolStatus.SUCCESS`` with ``result.success=False``,
-    NOT ``ARG_ERROR``. The "dispatch succeeded; payload tells the story"
-    framing is canonical and is documented in the ``ComposerToolStatus.SUCCESS``
-    docstring (contracts/composer_audit.py:34-37). This test pins the four
-    specific values that constitute the accepted audit shape.
+    A completed refusal is FAILED, not ARG_ERROR, and retains its result.
     """
 
     @pytest.mark.asyncio
@@ -234,15 +226,9 @@ class TestUnknownToolNameComposeLoopAuditShape:
         """Drive the compose loop with a hallucinated tool name; pin the audit shape.
 
         Asserts:
-        1. ``invocation.status == ComposerToolStatus.SUCCESS`` — the dispatch
-           itself completed (dispatcher returned without raising); the audit
-           status does NOT mis-classify this as an argument error.
-        2. ``invocation.error_class is None`` — ``error_class`` is only
-           populated on ``ARG_ERROR`` and ``PLUGIN_CRASH`` paths; a
-           SUCCESS-status invocation always has ``error_class=None``.
-        3. ``result_canonical`` parses to a dict where ``payload["success"]
-           is False`` — the semantic failure is encoded in the payload, not
-           in the status field.
+        1. The invocation records FAILED, not an argument error.
+        2. The invocation does not carry an exception class.
+        3. The retained result has ``success=False``.
         4. ``payload["data"]["error"]`` contains the literal substring
            ``"Unknown tool: this_tool_does_not_exist"`` — the error message
            produced by ``_failure_result`` at ``tools.py:5731``.
@@ -250,10 +236,6 @@ class TestUnknownToolNameComposeLoopAuditShape:
             then its concrete clarification question passes the real independent
             END review without inventing a composition-mutation retry.
 
-        Spec refs: §4.2.6 disposition table (added row: unknown tool name →
-        SUCCESS-with-semantic-failure); §5.7.5 (audit status clarified).
-        Pin: ``tests/unit/web/composer/test_compose_loop_unknown_tool_name.py``
-        (this file). Closes plan-review M7 / W3.
         """
         import httpx
         import litellm
@@ -396,22 +378,11 @@ class TestUnknownToolNameComposeLoopAuditShape:
         )
         invocation = unknown_invocations[0]
 
-        # Assert 1: status is SUCCESS — dispatch completed without raising.
-        assert invocation.status is ComposerToolStatus.SUCCESS, (
-            f"Expected ComposerToolStatus.SUCCESS, got {invocation.status!r}. "
-            "The unknown-tool-name path should route through dispatch_with_audit's "
-            "SUCCESS branch because tools.py:5731 returns a failure ToolResult "
-            "without raising (no exception → no ARG_ERROR)."
-        )
-
-        # Assert 2: error_class is None — SUCCESS-status invocations never carry
-        # error_class (it is only populated on ARG_ERROR / PLUGIN_CRASH paths).
-        assert invocation.error_class is None, f"Expected error_class=None for a SUCCESS-status invocation, got {invocation.error_class!r}."
+        assert invocation.status is ComposerToolStatus.FAILED
+        assert invocation.error_class is None
 
         # Assert 3 + 4: parse result_canonical and check the semantic-failure payload.
-        assert invocation.result_canonical is not None, (
-            "SUCCESS-status invocations must have result_canonical; got None (indicates the audit write was skipped)."
-        )
+        assert invocation.result_canonical is not None
         payload = json.loads(invocation.result_canonical)
         assert payload["success"] is False, (
             f"Expected payload['success'] to be False (semantic failure recorded in the payload), got {payload['success']!r}."
@@ -455,7 +426,7 @@ def test_unknown_tool_audit_projection_uses_value_free_sentinels() -> None:
         arguments_hash=hashlib.sha256(arguments_canonical.encode()).hexdigest(),
         result_canonical=result_canonical,
         result_hash=hashlib.sha256(result_canonical.encode()).hexdigest(),
-        status=ComposerToolStatus.SUCCESS,
+        status=ComposerToolStatus.FAILED,
         error_class=None,
         error_message=None,
         version_before=0,

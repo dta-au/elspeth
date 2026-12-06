@@ -958,7 +958,7 @@ async def test_guard_refusal_retains_committed_effect_integrity(
                 advisor_invocation = next(
                     invocation for invocation in observed_recorders[0].invocations if invocation.tool_name == "request_advisor_hint"
                 )
-                assert advisor_invocation.status is ComposerToolStatus.SUCCESS
+                assert advisor_invocation.status is ComposerToolStatus.FAILED
                 assert advisor_invocation.result_canonical is not None
                 refusal_payload = json.loads(advisor_invocation.result_canonical)
                 assert refusal_payload["success"] is False and refusal_payload["outbound_call_made"] is False

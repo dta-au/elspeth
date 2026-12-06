@@ -2867,7 +2867,7 @@ async def test_publication_resource_race_refuses_once_then_allows_valid_repair(t
         )
     assert len(persisted_invocation_ids) == 1 + repair_count
     assert set(persisted_invocation_ids) == {"call_raced", *repair_ids}
-    assert result.tool_invocations[0].status is ComposerToolStatus.SUCCESS
+    assert result.tool_invocations[0].status is ComposerToolStatus.FAILED
     assert len([outcome for dispatched in dispatches for outcome in dispatched.tool_outcomes if outcome.call.id == "call_raced"]) == 1
     proposals = await harness.sessions.list_composition_proposals(UUID(harness.session_id))
     assert len(proposals) == repair_count

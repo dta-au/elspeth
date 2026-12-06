@@ -150,7 +150,7 @@ async def test_audited_dispatch_distinguishes_structural_and_semantic_count_fail
                 assert [error.error_code for error in outcome.result.validation.errors] == [CODE]
     assert len(recorder.invocations) == 1
     invocation = recorder.invocations[0]
-    assert invocation.status is (ComposerToolStatus.ARG_ERROR if structurally_invalid else ComposerToolStatus.SUCCESS)
+    assert invocation.status is (ComposerToolStatus.ARG_ERROR if structurally_invalid else ComposerToolStatus.FAILED)
     _, envelope = redacted_tool_invocation_content_and_envelope(invocation)
     stored_arguments = json.loads(envelope["invocation"]["arguments_canonical"])
     if structurally_invalid:

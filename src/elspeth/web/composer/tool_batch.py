@@ -67,6 +67,7 @@ from elspeth.web.composer.audit import (
     begin_dispatch_or_arg_error,
     build_canonicalization_sentinel,
     dispatch_with_audit,
+    finish_advisor_disposition,
     finish_arg_error,
     finish_cancelled,
     finish_plugin_crash,
@@ -2619,7 +2620,7 @@ async def run_tool_batch(
                     ),
                 }
                 recorder.record(
-                    finish_success(
+                    finish_advisor_disposition(
                         audit,
                         result_payload=budget_payload,
                         version_after=state.version,
@@ -2661,7 +2662,7 @@ async def run_tool_batch(
                     "budget_remaining": budget - advisor_calls_used,
                 }
                 recorder.record(
-                    finish_success(
+                    finish_advisor_disposition(
                         audit,
                         result_payload=pre_call_timeout_payload,
                         version_after=state.version,
@@ -2685,7 +2686,7 @@ async def run_tool_batch(
                     "budget_remaining": budget - advisor_calls_used,
                 }
                 recorder.record(
-                    finish_success(
+                    finish_advisor_disposition(
                         audit,
                         result_payload=deadline_payload,
                         version_after=state.version,
@@ -2768,7 +2769,7 @@ async def run_tool_batch(
                         "budget_remaining": budget - advisor_calls_used,
                     }
                     recorder.record(
-                        finish_success(
+                        finish_advisor_disposition(
                             audit,
                             result_payload=timeout_payload,
                             version_after=state.version,
@@ -2794,7 +2795,7 @@ async def run_tool_batch(
                     "budget_remaining": budget - advisor_calls_used,
                 }
                 recorder.record(
-                    finish_success(
+                    finish_advisor_disposition(
                         audit,
                         result_payload=advisor_error_payload,
                         version_after=state.version,
@@ -2842,7 +2843,7 @@ async def run_tool_batch(
                         "budget_remaining": budget - advisor_calls_used,
                     }
                     recorder.record(
-                        finish_success(
+                        finish_advisor_disposition(
                             audit,
                             result_payload=advisor_error_payload,
                             version_after=state.version,
@@ -2867,7 +2868,7 @@ async def run_tool_batch(
                         "request_rejection": advisor_outcome.provider_failure.details.to_wire(),
                     }
                     recorder.record(
-                        finish_success(
+                        finish_advisor_disposition(
                             audit,
                             result_payload=request_rejection_payload,
                             version_after=state.version,
@@ -2977,7 +2978,7 @@ async def run_tool_batch(
                 "review_binding": review_binding,
             }
             recorder.record(
-                finish_success(
+                finish_advisor_disposition(
                     audit,
                     result_payload=success_payload,
                     version_after=state.version,
@@ -3250,10 +3251,11 @@ async def run_tool_batch(
         # Dispatch under the structural audit envelope. The helper
         # records exactly one ComposerToolInvocation before this
         # await returns or raises, on every path:
-        #   SUCCESS         → finish_success (with sentinel-canonical
-        #                     fallback if canonical_json raises)
+        #   SUCCESS / FAILED → finish_success, according to result.success
+        #                     (canonicalization faults record PLUGIN_CRASH)
         #   ARG_ERROR       → finish_arg_error (caller's except block
         #                     below builds the LLM message)
+        #   CANCELLED       → finish_cancelled, then re-raised
         #   PLUGIN_CRASH (narrow re-raise) → finish_plugin_crash, then
         #                     re-raised so the outer compose loop exits
         #   PLUGIN_CRASH (general) → finish_plugin_crash, then the
@@ -3646,12 +3648,8 @@ async def run_tool_batch(
             )
             break
 
-        # SUCCESS path — the helper already recorded
-        # ComposerToolStatus.SUCCESS via finish_success (with the
-        # sentinel-canonical fallback for non-finite floats /
-        # non-serializable result types). Update loop-local state
-        # from outcome.result and continue with the LLM-message
-        # append.
+        # The audited handler return already records SUCCESS or FAILED.
+        # Update loop-local state from the result before appending feedback.
         version_before_tool = state.version
         admitted_result = outcome.result if isinstance(outcome.result, AdmittedDiscoveryResult) else None
         result = admitted_result.result if admitted_result is not None else outcome.result
@@ -3712,11 +3710,9 @@ async def run_tool_batch(
                 str(arguments["plugin_type"]),
                 str(arguments["name"]),
             )
-        # §7.7 anchor tracking. ``finish_success`` records the audit
-        # invocation regardless of ``result.success`` — the dispatch
-        # itself ran without raising. But for anchor purposes we look
-        # at ToolResult.success: a set_pipeline that returned a
-        # validation-rejected state is the dominant anchor pattern
+        # §7.7 anchor tracking. A completed dispatch's audit status
+        # follows ToolResult.success. For anchor purposes, set_pipeline
+        # returning a validation rejection is the dominant pattern
         # observed in the Tier 1 RED, and indistinguishable from a
         # ToolArgumentError as far as the LLM's retry loop is concerned.
         #

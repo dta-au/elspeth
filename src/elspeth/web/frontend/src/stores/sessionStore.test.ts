@@ -3635,6 +3635,36 @@ describe("sessionStore", () => {
       forked_from_session_id: parentId,
     };
 
+    it("surfaces an earlier-release child refusal without activating the fork", async () => {
+      const apiClient = await import("@/api/client");
+      const message = "This session was recorded by an earlier release. Start a new session to continue in this release.";
+      vi.mocked(apiClient.forkFromMessage).mockResolvedValueOnce({ session_id: childId });
+      vi.mocked(apiClient.fetchSessions).mockResolvedValueOnce([child]);
+      vi.mocked(apiClient.fetchMessages).mockImplementationOnce(() => apiClient.parseResponse(new Response(
+        JSON.stringify({ detail: { code: "session_conversation_earlier_release", message } }),
+        { status: 409 },
+      )));
+      vi.mocked(apiClient.fetchCompositionState).mockResolvedValueOnce(null);
+      vi.mocked(apiClient.fetchCompositionProposals).mockResolvedValueOnce([]);
+      vi.mocked(apiClient.fetchComposerPreferences).mockResolvedValueOnce({
+        session_id: parentId,
+        trust_mode: "auto_commit",
+        density_default: "high",
+        interpretation_review_disabled: false,
+        updated_at: "2026-10-06T00:00:00Z",
+      });
+      useSessionStore.setState({ compositionStateLoaded: true, activeSessionId: parentId });
+
+      await useSessionStore.getState().forkFromMessage("message-1", "edited");
+
+      const state = useSessionStore.getState();
+      expect(state.earlierReleaseConversation).toBe(message);
+      expect(state.error).toBeNull();
+      expect(state.activeSessionId).toBe(parentId);
+      expect(state.compositionStateLoaded).toBe(true);
+      expect(state.sessions).toEqual([child]);
+    });
+
     it("reuses the exact operation id after an ambiguous POST failure", async () => {
       const apiClient = await import("@/api/client");
       (apiClient.forkFromMessage as ReturnType<typeof vi.fn>)

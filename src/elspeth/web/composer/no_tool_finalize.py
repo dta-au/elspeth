@@ -166,6 +166,7 @@ async def finalize_no_tool_response(
         for invocation in tool_invocations
         if is_mutation_tool(invocation.tool_name)
         and not is_blob_store_only_mutation_tool(invocation.tool_name)
+        # Completed refusals are attempts. Coordinator cancellation is not.
         and invocation.status is not ComposerToolStatus.CANCELLED
     )
     if (

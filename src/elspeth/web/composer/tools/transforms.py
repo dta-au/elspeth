@@ -30,6 +30,7 @@ from elspeth.web.composer.redaction import (
     SpliceTransformArgumentsModel,
     _JsonInteger,
     _NodeTriggerModel,
+    _OmittableString,
     _PipelineName,
     _StrictTimeoutSeconds,
 )
@@ -186,9 +187,8 @@ class _RemoveByIdArgumentsModel(BaseModel):
 class _SetMetadataPatchModel(BaseModel):
     # An omitted field is unchanged; read the supplied set with exclude_unset.
     # name refuses null and blank text: a set name is always a visible name.
-    # description admits null, which clears it to the empty default.
     name: _PipelineName = None
-    description: str | None = None
+    description: _OmittableString = None
 
     model_config = ConfigDict(extra="forbid")
 
@@ -666,9 +666,9 @@ _SET_METADATA_DECLARATION = ToolDeclaration(
     binding=bind_arguments(_SetMetadataArgumentsModel, _handle_set_metadata, label="set_metadata arguments"),
     kind=ToolKind.MUTATION,
     description=(
-        "Update pipeline metadata (name and description only). Pass null or an empty string for description "
-        "to clear it; name cannot be cleared, only replaced. Result `changed_fields` lists the fields whose value changed. "
-        "When it is empty nothing changed, and `message` says so."
+        "Update pipeline metadata (name and description only). Omit description to leave it unchanged. "
+        "Pass an empty string to clear it. Name can only be replaced with a nonblank string. "
+        "Result `changed_fields` lists the fields whose values changed. When it is empty nothing changed, and `message` says so."
     ),
     json_schema={
         "type": "object",
@@ -679,7 +679,7 @@ _SET_METADATA_DECLARATION = ToolDeclaration(
                 "additionalProperties": False,
                 "properties": {
                     "name": {"type": "string", "description": "Pipeline name. Cannot be cleared; a pipeline always has a name."},
-                    "description": {"type": ["string", "null"]},
+                    "description": {"type": "string"},
                 },
             },
         },
@@ -2127,15 +2127,14 @@ def _execute_set_metadata(
 ) -> ToolResult:
     """Update pipeline metadata; the receipt names the fields whose value changed.
 
-    An omitted field is unchanged and a null description clears it to the
-    empty default. Every call writes a version, as before: an edit that
+    An omitted field is unchanged and an empty string clears the description.
+    Every admitted call writes a version, as before: an edit that
     changes nothing is still an edit, and the turn's required-control staging
     depends on it. A patch that changes nothing says so in the receipt
     instead of reading as a fresh change.
     """
     del context  # unused; signature uniformity with the other handlers.
-    supplied = validated.patch.model_dump(exclude_unset=True)
-    patch = {field: "" if value is None else value for field, value in supplied.items()}
+    patch = validated.patch.model_dump(exclude_unset=True)
     current = {"name": state.metadata.name, "description": state.metadata.description}
     changed_fields = [field for field in ("name", "description") if field in patch and patch[field] != current[field]]
     new_state = state.with_metadata(patch)
