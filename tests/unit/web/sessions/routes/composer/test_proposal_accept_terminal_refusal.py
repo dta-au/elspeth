@@ -375,7 +375,7 @@ def test_ineligible_tool_is_refused_before_the_base_check_and_dispatch(
 
     assert dispatched == []
     assert response.status_code == 422, response.text
-    assert response.json()["detail"]["error_code"] == "proposal_tool_not_eligible"
+    assert response.json()["detail"]["error_type"] == "proposal_tool_not_eligible"
     assert (
         asyncio.run(service.get_authoritative_composition_proposal(session_id=session_id, proposal_id=proposal.id)).row.status == "rejected"
     )

@@ -1449,7 +1449,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         const isTerminalProposalRefusal = isProposalValidationFailure ||
           apiErr.error_type === "proposal_argument_invalid" ||
           apiErr.error_type === "proposal_no_change" ||
-          apiErr.error_type === "proposal_required_controls_changed";
+          apiErr.error_type === "proposal_required_controls_changed" ||
+          apiErr.error_type === "proposal_tool_not_eligible";
         if (isTerminalProposalRefusal && isCurrent()) {
           await get().loadCompositionProposals(activeSessionId);
         }
