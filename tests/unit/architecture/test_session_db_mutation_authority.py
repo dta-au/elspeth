@@ -16,7 +16,7 @@ import sys
 import textwrap
 from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
@@ -54,7 +54,11 @@ class WriterIdentity:
     fingerprint: str
     ordinal: int
     authority: str | None
-    line: int = 0
+    # Where the site was found, for failure messages only. Identity is the
+    # statement fingerprint plus its ordinal among same-fingerprint sites in the
+    # same symbol, so an edit above a writer that leaves the writer unchanged
+    # is not drift. Excluded from equality and hashing for that reason.
+    line: int = field(default=0, compare=False)
     connection_escape: bool = False
 
 
@@ -6470,10 +6474,8 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         None,
         # CKPT-SNAP (elspeth-43ddb79074): 219 -> 205, POSITION ONLY. The fingerprint is
         # byte-identical across the move; the -14 is the height of the deleted
-        # CheckpointManager._fenced_or_plain_write above it. Edited in place rather than
-        # delete-and-append: _identity_key includes site.line, so a pure line shift
-        # leaves a SURVIVING STALE ROW that the row count cannot see, and appending
-        # instead of moving is the merge shape that loses rows when two lanes both add.
+        # CheckpointManager._fenced_or_plain_write above it. (Since 0.8.21 a pure line
+        # shift is not drift: _identity_key excludes line.)
         line=206,
     ),
     WriterIdentity(
@@ -6539,10 +6541,9 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
     ),
     # MEMBER-FENCE (elspeth-43ddb79074): the three entries below moved by LINE
     # ONLY -- same symbol, same fingerprint, same domain -- because the
-    # membership fence added ~200 lines above them. This manifest is
-    # POSITION-DEPENDENT (it pins path:line per writer), unlike the fencing
-    # gate's DML digest, which is position-independent. A re-pin here is a
-    # POSITION movement and must never be ledgered as threading.
+    # membership fence added ~200 lines above them. (Since 0.8.21 this manifest
+    # is position-independent like the fencing gate's DML digest: line is
+    # recorded for messages but excluded from identity.)
     # SHARED-CONNECTION GUARD: seat_holder and the 14 other plain coordination
     # and scheduler reads now open under _maybe_serialize_shared_connection, so
     # their FINGERPRINTS moved at unchanged lines; the database.py entries moved
@@ -12428,7 +12429,9 @@ def _names_callback(expression: ast.expr, definition: ast.FunctionDef | ast.Asyn
 
 def _identity_key(
     site: WriterIdentity,
-) -> tuple[str, str, str, str, str, int, str | None, int, bool]:
+) -> tuple[str, str, str, str, str, int, str | None, bool]:
+    # ``line`` is deliberately absent: it locates a site in a failure message
+    # but is not part of what was reviewed (see ``WriterIdentity.line``).
     return (
         site.path,
         site.symbol,
@@ -12437,7 +12440,6 @@ def _identity_key(
         site.fingerprint,
         site.ordinal,
         site.authority,
-        site.line,
         site.connection_escape,
     )
 
@@ -13833,50 +13835,53 @@ def test_web_instance_membership_writer_is_exact_contained_and_operation_exact()
 
     connections = sorted(
         (site for site in authority_live if site.operation == "write_connection"),
-        key=lambda site: site.line,
+        key=_identity_key,
     )
-    assert connections == [
-        WriterIdentity(
-            authority_relpath,
-            "RepositoryWebInstanceMembershipAuthority.register",
-            "<sessions-write-connection>",
-            "write_connection",
-            "98cbb1797485b7df",
-            1,
-            "WebInstanceMembershipAuthority",
-            line=219,
-        ),
-        WriterIdentity(
-            authority_relpath,
-            "RepositoryWebInstanceMembershipAuthority.heartbeat",
-            "<sessions-write-connection>",
-            "write_connection",
-            "533c1b25ffa1ee1e",
-            1,
-            "WebInstanceMembershipAuthority",
-            line=264,
-        ),
-        WriterIdentity(
-            authority_relpath,
-            "RepositoryWebInstanceMembershipAuthority.begin_drain",
-            "<sessions-write-connection>",
-            "write_connection",
-            "a47e3378270afb37",
-            1,
-            "WebInstanceMembershipAuthority",
-            line=286,
-        ),
-        WriterIdentity(
-            authority_relpath,
-            "RepositoryWebInstanceMembershipAuthority.stop",
-            "<sessions-write-connection>",
-            "write_connection",
-            "2012cb1c65850228",
-            1,
-            "WebInstanceMembershipAuthority",
-            line=308,
-        ),
-    ]
+    assert connections == sorted(
+        [
+            WriterIdentity(
+                authority_relpath,
+                "RepositoryWebInstanceMembershipAuthority.register",
+                "<sessions-write-connection>",
+                "write_connection",
+                "98cbb1797485b7df",
+                1,
+                "WebInstanceMembershipAuthority",
+                line=219,
+            ),
+            WriterIdentity(
+                authority_relpath,
+                "RepositoryWebInstanceMembershipAuthority.heartbeat",
+                "<sessions-write-connection>",
+                "write_connection",
+                "533c1b25ffa1ee1e",
+                1,
+                "WebInstanceMembershipAuthority",
+                line=264,
+            ),
+            WriterIdentity(
+                authority_relpath,
+                "RepositoryWebInstanceMembershipAuthority.begin_drain",
+                "<sessions-write-connection>",
+                "write_connection",
+                "a47e3378270afb37",
+                1,
+                "WebInstanceMembershipAuthority",
+                line=286,
+            ),
+            WriterIdentity(
+                authority_relpath,
+                "RepositoryWebInstanceMembershipAuthority.stop",
+                "<sessions-write-connection>",
+                "write_connection",
+                "2012cb1c65850228",
+                1,
+                "WebInstanceMembershipAuthority",
+                line=308,
+            ),
+        ],
+        key=_identity_key,
+    )
     assert connection_authority_violations(authority_live) == []
 
     non_writers = [
@@ -20665,9 +20670,11 @@ def test_read_only_resolution_fails_closed_on_cyclic_assignment(tmp_path: Path, 
     assert [(site.symbol, site.line, site.table, site.operation) for site in sites] == expected
 
 
-def test_writer_identity_detects_unchanged_block_moved_within_symbol(
+def test_writer_identity_ignores_an_unchanged_writer_shifted_within_its_symbol(
     tmp_path: Path,
 ) -> None:
+    # An edit above an unchanged writer moves its line but not what was
+    # reviewed (statement fingerprint and ordinal), so it is not drift.
     source = tmp_path / "moved.py"
     source.write_text(
         "from sqlalchemy import insert\n"
@@ -20687,9 +20694,10 @@ def test_writer_identity_detects_unchanged_block_moved_within_symbol(
     moved = scan_production_writers([source], anchor=tmp_path)
 
     assert _statement_fingerprint(ast.parse("conn.execute(insert(sessions_table))").body[0]) == reviewed[0].fingerprint
-    unexpected, stale = inventory_drift(moved, reviewed)
-    assert unexpected == moved
-    assert stale == reviewed
+    # Control: the scanner did see the writer on a different line.
+    assert [site.line for site in reviewed] == [4]
+    assert [site.line for site in moved] == [5]
+    assert inventory_drift(moved, reviewed) == ([], [])
 
 
 def test_connection_begin_transaction_handle_is_not_raw_acquisition(
@@ -20921,8 +20929,10 @@ def test_non_session_connection_manifest_is_bidirectional_and_exact() -> None:
     assert inventory_drift([reviewed, reviewed], [reviewed]) == ([reviewed], [])
     assert inventory_drift([], [reviewed]) == ([], [reviewed])
 
+    # A recorded line is location only: the same reviewed identity found on
+    # another line is not drift.
     moved = replace(reviewed, line=11)
-    assert inventory_drift([moved], [reviewed]) == ([moved], [reviewed])
+    assert inventory_drift([moved], [reviewed]) == ([], [])
 
     replacement = replace(reviewed, fingerprint="replacement")
     assert inventory_drift([replacement], [reviewed]) == ([replacement], [reviewed])
