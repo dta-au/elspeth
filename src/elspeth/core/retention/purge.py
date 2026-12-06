@@ -567,6 +567,19 @@ class PurgeManager:
     def purge_payloads(self, refs: list[str]) -> PurgeResult:
         """Purge payloads from the PayloadStore.
 
+        Payload purge is not available in this release: this entry refuses
+        before any read or delete. The deletion logic is
+        :meth:`_purge_payloads_body`, and this entry is its only caller.
+
+        Raises:
+            PurgeUnavailableError: always, in this release.
+        """
+        refuse_payload_purge()
+        return self._purge_payloads_body(refs)
+
+    def _purge_payloads_body(self, refs: list[str]) -> PurgeResult:
+        """Delete payloads from the PayloadStore (reached only through ``purge_payloads``).
+
         Deletes each payload by reference, tracking successes and failures.
         Hashes in Landscape rows are preserved - only blobs are deleted.
 
@@ -587,12 +600,7 @@ class PurgeManager:
             tracks refs that didn't exist (already purged or never stored),
             while failed_refs tracks deletion errors and refs retained to keep
             payload dependencies reachable.
-
-        Raises:
-            PurgeUnavailableError: always, in this release, before any read or
-                delete. Payload purge is not available in this release.
         """
-        refuse_payload_purge()
         start_time = perf_counter()
         requested_counts = Counter(refs)
 

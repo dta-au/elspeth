@@ -10,6 +10,7 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import Connection
+from sqlalchemy.exc import OperationalError
 
 from elspeth.contracts import (
     CallStatus,
@@ -21,9 +22,11 @@ from elspeth.contracts import (
     RoutingMode,
     RunStatus,
 )
+from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, mint_worker_id
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.schema import (
     aggregation_result_outputs_table,
     aggregation_results_table,
@@ -77,6 +80,12 @@ def _create_run(
         )
     )
     conn.execute(run_coordination_table.insert().values(run_id=run_id, updated_at=datetime.now(UTC)))
+
+
+def _create_purge_runs(db: LandscapeDB, *run_ids: str) -> None:
+    with db.write_connection() as conn:
+        for run_id in run_ids:
+            _create_run(conn, run_id, status=RunStatus.COMPLETED, completed_at=datetime.now(UTC))
 
 
 def _create_node(
@@ -280,6 +289,36 @@ def _create_routing_event(
     )
 
 
+class _ControlledStore(MockPayloadStore):
+    """Payload store with controllable failure modes."""
+
+    def __init__(
+        self,
+        *,
+        fail_exists_for: set[str] | None = None,
+        fail_delete_for: set[str] | None = None,
+        false_delete_for: set[str] | None = None,
+    ) -> None:
+        super().__init__()
+        self._fail_exists_for = fail_exists_for or set()
+        self._fail_delete_for = fail_delete_for or set()
+        self._false_delete_for = false_delete_for or set()
+
+    def exists(self, content_hash: str) -> bool:
+        if content_hash in self._fail_exists_for:
+            raise OSError("exists failed")
+        return super().exists(content_hash)
+
+    def delete(self, content_hash: str) -> bool:
+        if content_hash in self._fail_delete_for:
+            raise OSError("delete failed")
+        if content_hash in self._false_delete_for:
+            # Simulate another purge removing it before this unlink attempt.
+            super().delete(content_hash)
+            return False
+        return super().delete(content_hash)
+
+
 class TestPurgeResultValidation:
     """__post_init__ validation for PurgeResult — negative counts and tuple coercion."""
 
@@ -342,6 +381,16 @@ class TestFindExpiredPayloadRefs:
         with pytest.raises(TypeError):
             setitem(dependencies.classification_inputs, "output", frozenset({"substituted-input"}))
 
+    def test_direct_purge_preserves_duplicate_reference_counts(self, db: LandscapeDB, tmp_path: Path) -> None:
+        store = FilesystemPayloadStore(tmp_path / "payloads")
+        manager = PurgeManager(db, store)
+        ref = store.store(b"ordinary retained payload")
+        result = manager._purge_payloads_body([ref, ref])
+        assert result.deleted_count == 1
+        assert result.skipped_count == 1
+        assert not result.failed_refs
+        assert not store.exists(ref)
+
     @pytest.mark.parametrize(
         "case",
         [
@@ -359,7 +408,7 @@ class TestFindExpiredPayloadRefs:
             "shared-output-snapshot-input",
         ],
     )
-    def test_source_output_classification_refuses_corrupt_discovery(self, db: LandscapeDB, tmp_path: Path, case: str) -> None:
+    def test_source_output_classification_refuses_corruption_before_purge(self, db: LandscapeDB, tmp_path: Path, case: str) -> None:
         store = FilesystemPayloadStore(tmp_path / "payloads")
         manager = PurgeManager(db, store)
         now = datetime(2026, 2, 8, tzinfo=UTC)
@@ -422,12 +471,14 @@ class TestFindExpiredPayloadRefs:
                 )
         with pytest.raises(AuditIntegrityError):
             manager.find_expired_payload_refs(retention_days=30, as_of=now)
+        with pytest.raises(AuditIntegrityError):
+            manager._purge_payloads_body([metadata_ref, child_ref])
         assert store.exists(metadata_ref)
         assert store.exists(child_ref)
 
     @pytest.mark.parametrize("input_data", [None, {"source_plugin": "json"}, {"snapshot_for_resume": False}])
     @pytest.mark.parametrize("large_output", [False, True])
-    def test_canonical_non_snapshot_source_output_is_discovered(
+    def test_canonical_non_snapshot_source_output_can_be_purged(
         self, db: LandscapeDB, tmp_path: Path, input_data: dict[str, object] | None, large_output: bool
     ) -> None:
         store = FilesystemPayloadStore(tmp_path / "payloads")
@@ -459,6 +510,9 @@ class TestFindExpiredPayloadRefs:
         with pytest.raises(TypeError):
             setitem(dependencies.classification_inputs, output_ref, frozenset({"substituted-input"}))
         assert set(manager.find_expired_payload_refs(retention_days=30, as_of=now)) == expected_refs
+        result = manager._purge_payloads_body(sorted(expected_refs))
+        assert result.deleted_count == len(expected_refs)
+        assert not store.exists(output_ref)
 
     @pytest.mark.parametrize(
         "output_text",
@@ -468,7 +522,7 @@ class TestFindExpiredPayloadRefs:
         ],
         ids=["synthetic-pre-upgrade-tagged", "json-only"],
     )
-    def test_stored_canonical_operation_metadata_is_discovered(self, db: LandscapeDB, tmp_path: Path, output_text: str) -> None:
+    def test_stored_canonical_operation_metadata_can_be_purged(self, db: LandscapeDB, tmp_path: Path, output_text: str) -> None:
         store = FilesystemPayloadStore(tmp_path / "payloads")
         manager = PurgeManager(db, store)
         now = datetime(2026, 2, 8, tzinfo=UTC)
@@ -490,41 +544,150 @@ class TestFindExpiredPayloadRefs:
             )
 
         assert set(manager.find_expired_payload_refs(retention_days=30, as_of=now)) == {output_ref}
+        result = manager._purge_payloads_body([output_ref])
+        assert result.deleted_count == 1
+        assert not store.exists(output_ref)
 
-    def test_active_shared_generic_source_output_is_not_discovered(self, db: LandscapeDB, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("large_output", [False, True])
+    @pytest.mark.parametrize("retention_case", ["failed-output", "retained-output", "active-shared-output"])
+    def test_generic_source_output_keeps_classification_input_until_output_removed(
+        self, db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, large_output: bool, retention_case: str
+    ) -> None:
         store = FilesystemPayloadStore(tmp_path / "payloads")
         manager = PurgeManager(db, store)
         now = datetime(2026, 2, 8, tzinfo=UTC)
-        output = {"other_output": "x"}
+        output = {"other_output": "x" * (2048 if large_output else 1)}
         output_ref = store.store(canonical_json(output).encode())
         input_data = {"source_plugin": "json"}
         input_ref = store.store(canonical_json(input_data).encode())
-        active_input = {"source_plugin": "csv"}
-        active_input_ref = store.store(canonical_json(active_input).encode())
         with db.write_connection() as conn:
-            for run_id, age, op_input_ref, op_input in (
-                ("generic-retention", 40, input_ref, input_data),
-                ("shared-generic-active", 1, active_input_ref, active_input),
-            ):
-                _create_run(conn, run_id, status=RunStatus.COMPLETED, completed_at=now - timedelta(days=age))
-                _create_node(conn, run_id, f"{run_id}-node")
+            _create_run(conn, "generic-retention", status=RunStatus.COMPLETED, completed_at=now - timedelta(days=40))
+            _create_node(conn, "generic-retention", "generic-retention-node")
+            conn.execute(
+                operations_table.insert().values(
+                    operation_id="generic-retention-op",
+                    run_id="generic-retention",
+                    node_id="generic-retention-node",
+                    operation_type="source_load",
+                    started_at=now,
+                    status="completed",
+                    input_data_ref=input_ref,
+                    input_data_hash=stable_hash(input_data),
+                    output_data_ref=output_ref,
+                    output_data_hash=stable_hash(output),
+                )
+            )
+            if retention_case == "active-shared-output":
+                active_input = {"source_plugin": "csv"}
+                active_input_ref = store.store(canonical_json(active_input).encode())
+                _create_run(conn, "shared-generic-active", status=RunStatus.COMPLETED, completed_at=now - timedelta(days=1))
+                _create_node(conn, "shared-generic-active", "shared-generic-active-node")
                 conn.execute(
                     operations_table.insert().values(
-                        operation_id=f"{run_id}-op",
-                        run_id=run_id,
-                        node_id=f"{run_id}-node",
+                        operation_id="shared-generic-active-op",
+                        run_id="shared-generic-active",
+                        node_id="shared-generic-active-node",
                         operation_type="source_load",
                         started_at=now,
                         status="completed",
-                        input_data_ref=op_input_ref,
-                        input_data_hash=stable_hash(op_input),
+                        input_data_ref=active_input_ref,
+                        input_data_hash=stable_hash(active_input),
                         output_data_ref=output_ref,
                         output_data_hash=stable_hash(output),
                     )
                 )
+        if retention_case == "active-shared-output":
+            assert manager.find_expired_payload_refs(retention_days=30, as_of=now) == []
+            return
+        if retention_case == "retained-output":
+            first = manager._purge_payloads_body([input_ref])
+            assert first.deleted_count == 0
+            assert first.failed_refs == (input_ref,)
+        else:
+            delete = store.delete
+
+            def fail_output(ref: str) -> bool:
+                if ref == output_ref:
+                    raise OSError("simulated output deletion failure")
+                return delete(ref)
+
+            monkeypatch.setattr(store, "delete", fail_output)
+            first = manager._purge_payloads_body([input_ref, output_ref])
+            assert first.deleted_count == 0
+            assert set(first.failed_refs) == {input_ref, output_ref}
+            monkeypatch.setattr(store, "delete", delete)
+        assert store.exists(input_ref)
+        assert store.exists(output_ref)
+        assert set(manager.find_expired_payload_refs(retention_days=30, as_of=now)) == {input_ref, output_ref}
+        second = manager._purge_payloads_body([input_ref, output_ref])
+        assert second.deleted_count == 2
+        assert not second.failed_refs
+        assert not store.exists(input_ref)
+        assert not store.exists(output_ref)
+
+    def test_cyclic_classification_dependencies_refuse_before_deleting_any_payload(self, db: LandscapeDB, tmp_path: Path) -> None:
+        store = FilesystemPayloadStore(tmp_path / "payloads")
+        manager = PurgeManager(db, store)
+        now = datetime(2026, 2, 8, tzinfo=UTC)
+        first_data = {"source_plugin": "json", "value": "first"}
+        second_data = {"source_plugin": "json", "value": "second"}
+        first_ref = store.store(canonical_json(first_data).encode())
+        second_ref = store.store(canonical_json(second_data).encode())
+        with db.write_connection() as conn:
+            _create_run(conn, "cyclic-generic", status=RunStatus.COMPLETED, completed_at=now - timedelta(days=40))
+            _create_node(conn, "cyclic-generic", "cyclic-generic-node")
+            for index, (input_ref, output_ref) in enumerate(((first_ref, second_ref), (second_ref, first_ref))):
+                conn.execute(
+                    operations_table.insert().values(
+                        operation_id=f"cyclic-generic-op-{index}",
+                        run_id="cyclic-generic",
+                        node_id="cyclic-generic-node",
+                        operation_type="source_load",
+                        occurrence_index=index,
+                        started_at=now,
+                        status="completed",
+                        input_data_ref=input_ref,
+                        input_data_hash=input_ref,
+                        output_data_ref=output_ref,
+                        output_data_hash=output_ref,
+                    )
+                )
+        with pytest.raises(ValueError, match="cyclic source-output payload dependencies"):
+            manager._purge_payloads_body([first_ref, second_ref])
+        assert store.exists(first_ref)
+        assert store.exists(second_ref)
+
+    def test_active_source_output_protects_all_transitive_classification_inputs(self, db: LandscapeDB, tmp_path: Path) -> None:
+        store = FilesystemPayloadStore(tmp_path / "payloads")
+        manager = PurgeManager(db, store)
+        now = datetime(2026, 2, 8, tzinfo=UTC)
+        values = [{"source_plugin": label} for label in ("z", "a", "b", "c")]
+        refs = [store.store(canonical_json(value).encode()) for value in values]
+        with db.write_connection() as conn:
+            for run_id, age in (("chain-expired", 40), ("chain-active", 1)):
+                _create_run(conn, run_id, status=RunStatus.COMPLETED, completed_at=now - timedelta(days=age))
+                _create_node(conn, run_id, f"source-{run_id}")
+            for index, (input_index, output_index, run_id) in enumerate(
+                ((0, 1, "chain-expired"), (1, 2, "chain-expired"), (2, 3, "chain-active"))
+            ):
+                conn.execute(
+                    operations_table.insert().values(
+                        operation_id=f"chain-op-{index}",
+                        run_id=run_id,
+                        node_id=f"source-{run_id}",
+                        operation_type="source_load",
+                        occurrence_index=index,
+                        started_at=now,
+                        status="completed",
+                        input_data_ref=refs[input_index],
+                        input_data_hash=refs[input_index],
+                        output_data_ref=refs[output_index],
+                        output_data_hash=refs[output_index],
+                    )
+                )
         assert manager.find_expired_payload_refs(retention_days=30, as_of=now) == []
 
-    def test_already_missing_source_metadata_is_still_discovered(self, db: LandscapeDB, tmp_path: Path) -> None:
+    def test_already_missing_source_metadata_remains_a_normal_partial_purge(self, db: LandscapeDB, tmp_path: Path) -> None:
         store = FilesystemPayloadStore(tmp_path / "payloads")
         manager = PurgeManager(db, store)
         now = datetime(2026, 2, 8, tzinfo=UTC)
@@ -547,8 +710,128 @@ class TestFindExpiredPayloadRefs:
                 )
             )
         assert manager.find_expired_payload_refs(retention_days=30, as_of=now) == [output_ref]
+        result = manager._purge_payloads_body([output_ref])
+        assert result.deleted_count == 0
+        assert result.skipped_count == 1
 
-    def test_source_snapshot_child_is_protected_by_active_run_and_discovered_with_metadata(
+    def test_snapshot_purge_retries_after_input_deleted_and_child_delete_failed(
+        self, db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = FilesystemPayloadStore(tmp_path / "payloads")
+        manager = PurgeManager(db, store)
+        now = datetime(2026, 2, 8, tzinfo=UTC)
+        child_ref = store.store(b"sealed source rows")
+        metadata = {"source_snapshot_ref": child_ref, "source_snapshot_version": 1}
+        metadata_ref = store.store(canonical_json(metadata).encode())
+        input_data = {"source_plugin": "json", "snapshot_for_resume": True}
+        input_ref = store.store(canonical_json(input_data).encode())
+        with db.write_connection() as conn:
+            _create_run(conn, "retry-snapshot", status=RunStatus.COMPLETED, completed_at=now - timedelta(days=40))
+            _create_node(conn, "retry-snapshot", "retry-snapshot-node")
+            conn.execute(
+                operations_table.insert().values(
+                    operation_id="retry-snapshot-op",
+                    run_id="retry-snapshot",
+                    node_id="retry-snapshot-node",
+                    operation_type="source_load",
+                    started_at=now,
+                    status="completed",
+                    input_data_ref=input_ref,
+                    input_data_hash=stable_hash(input_data),
+                    output_data_ref=metadata_ref,
+                    output_data_hash=stable_hash(metadata),
+                )
+            )
+        delete = store.delete
+
+        def fail_child_once(ref: str) -> bool:
+            if ref == child_ref:
+                raise OSError("simulated child deletion failure")
+            return delete(ref)
+
+        monkeypatch.setattr(store, "delete", fail_child_once)
+        first = manager._purge_payloads_body([input_ref, metadata_ref, child_ref])
+        assert first.deleted_count == 1
+        assert set(first.failed_refs) == {metadata_ref, child_ref}
+        assert not store.exists(input_ref)
+        assert store.exists(metadata_ref)
+        assert store.exists(child_ref)
+        assert set(manager.find_expired_payload_refs(retention_days=30, as_of=now)) == {input_ref, metadata_ref, child_ref}
+        monkeypatch.setattr(store, "delete", delete)
+        second = manager._purge_payloads_body([input_ref, metadata_ref, child_ref])
+        assert second.deleted_count == 2
+        assert second.skipped_count == 1
+        assert not store.exists(metadata_ref)
+        assert not store.exists(child_ref)
+
+    @pytest.mark.parametrize(
+        "content",
+        [b'{"source_snapshot_ref":', b"\xff", b"[]", b'{"source_snapshot_version":1}'],
+        ids=["malformed-json", "invalid-utf8", "nonmapping", "missing-marker"],
+    )
+    def test_corrupt_source_output_refuses_discovery_and_deletion(self, db: LandscapeDB, tmp_path: Path, content: bytes) -> None:
+        store = FilesystemPayloadStore(tmp_path / "payloads")
+        manager = PurgeManager(db, store)
+        now = datetime(2026, 2, 8, tzinfo=UTC)
+        child_ref = store.store(b"sealed source rows")
+        original = {"source_snapshot_ref": child_ref, "source_snapshot_version": 1}
+        metadata_ref = store.store(content)
+        with db.write_connection() as conn:
+            _create_run(conn, "corrupt-source", status=RunStatus.COMPLETED, completed_at=now - timedelta(days=40))
+            _create_node(conn, "corrupt-source", "source-corrupt")
+            conn.execute(
+                operations_table.insert().values(
+                    operation_id="corrupt-source-op",
+                    run_id="corrupt-source",
+                    node_id="source-corrupt",
+                    operation_type="source_load",
+                    started_at=now,
+                    status="completed",
+                    output_data_ref=metadata_ref,
+                    output_data_hash=stable_hash(original),
+                )
+            )
+        with pytest.raises(AuditIntegrityError):
+            manager.find_expired_payload_refs(retention_days=30, as_of=now)
+        with pytest.raises(AuditIntegrityError):
+            manager._purge_payloads_body([metadata_ref])
+        assert store.exists(child_ref)
+        assert store.exists(metadata_ref)
+
+    @pytest.mark.parametrize("version", [True, 1.0, "1", 2])
+    def test_invalid_snapshot_version_refuses_discovery_and_deletion(self, db: LandscapeDB, tmp_path: Path, version: object) -> None:
+        store = FilesystemPayloadStore(tmp_path / "payloads")
+        manager = PurgeManager(db, store)
+        now = datetime(2026, 2, 8, tzinfo=UTC)
+        child_ref = store.store(b"sealed source rows")
+        metadata = {"source_snapshot_ref": child_ref, "source_snapshot_version": version}
+        # Canonical JSON normalizes 1.0 to 1. Deliberately retain the corrupt
+        # float wire spelling to exercise refusal of noncanonical metadata.
+        content = json.dumps(metadata).encode() if type(version) is float else canonical_json(metadata).encode()
+        metadata_ref = store.store(content)
+        with db.write_connection() as conn:
+            _create_run(conn, "invalid-snapshot", status=RunStatus.COMPLETED, completed_at=now - timedelta(days=40))
+            _create_node(conn, "invalid-snapshot", "source-invalid")
+            conn.execute(
+                operations_table.insert().values(
+                    operation_id="invalid-snapshot-op",
+                    run_id="invalid-snapshot",
+                    node_id="source-invalid",
+                    operation_type="source_load",
+                    started_at=now,
+                    status="completed",
+                    output_data_ref=metadata_ref,
+                    output_data_hash=stable_hash(metadata),
+                )
+            )
+        with pytest.raises(AuditIntegrityError, match=r"metadata is malformed|canonical bindings"):
+            manager.find_expired_payload_refs(retention_days=30, as_of=now)
+        with pytest.raises(AuditIntegrityError, match=r"metadata is malformed|canonical bindings"):
+            manager._purge_payloads_body([child_ref, metadata_ref])
+        assert store.exists(child_ref)
+        assert store.exists(metadata_ref)
+
+    def test_source_snapshot_child_is_protected_by_active_run_and_purged_with_metadata(
         self, db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         store = FilesystemPayloadStore(tmp_path / "payloads")
@@ -584,103 +867,18 @@ class TestFindExpiredPayloadRefs:
         assert dependencies.snapshot_children == {metadata_ref: spool_ref}
         with pytest.raises(TypeError):
             setitem(dependencies.snapshot_children, metadata_ref, "substituted-child")
+        with pytest.raises(ValueError, match="without its admitted child"):
+            manager._purge_payloads_body([metadata_ref])
+        assert store.exists(spool_ref)
+        assert store.exists(metadata_ref)
         with db.write_connection() as conn:
             conn.execute(runs_table.update().where(runs_table.c.run_id == "active-snapshot").values(completed_at=old))
-        monkeypatch.setattr(store, "retrieve", lambda _ref: pytest.fail("discovery used unbounded retrieve"))
+        monkeypatch.setattr(store, "retrieve", lambda _ref: pytest.fail("purge used unbounded retrieve"))
         assert set(manager.find_expired_payload_refs(retention_days=30, as_of=now)) == {spool_ref, metadata_ref}
-
-    def test_active_source_output_protects_all_transitive_classification_inputs(self, db: LandscapeDB, tmp_path: Path) -> None:
-        store = FilesystemPayloadStore(tmp_path / "payloads")
-        manager = PurgeManager(db, store)
-        now = datetime(2026, 2, 8, tzinfo=UTC)
-        values = [{"source_plugin": label} for label in ("z", "a", "b", "c")]
-        refs = [store.store(canonical_json(value).encode()) for value in values]
-        with db.write_connection() as conn:
-            for run_id, age in (("chain-expired", 40), ("chain-active", 1)):
-                _create_run(conn, run_id, status=RunStatus.COMPLETED, completed_at=now - timedelta(days=age))
-                _create_node(conn, run_id, f"source-{run_id}")
-            for index, (input_index, output_index, run_id) in enumerate(
-                ((0, 1, "chain-expired"), (1, 2, "chain-expired"), (2, 3, "chain-active"))
-            ):
-                conn.execute(
-                    operations_table.insert().values(
-                        operation_id=f"chain-op-{index}",
-                        run_id=run_id,
-                        node_id=f"source-{run_id}",
-                        operation_type="source_load",
-                        occurrence_index=index,
-                        started_at=now,
-                        status="completed",
-                        input_data_ref=refs[input_index],
-                        input_data_hash=refs[input_index],
-                        output_data_ref=refs[output_index],
-                        output_data_hash=refs[output_index],
-                    )
-                )
-        assert manager.find_expired_payload_refs(retention_days=30, as_of=now) == []
-
-    @pytest.mark.parametrize(
-        "content",
-        [b'{"source_snapshot_ref":', b"\xff", b"[]", b'{"source_snapshot_version":1}'],
-        ids=["malformed-json", "invalid-utf8", "nonmapping", "missing-marker"],
-    )
-    def test_corrupt_source_output_refuses_discovery(self, db: LandscapeDB, tmp_path: Path, content: bytes) -> None:
-        store = FilesystemPayloadStore(tmp_path / "payloads")
-        manager = PurgeManager(db, store)
-        now = datetime(2026, 2, 8, tzinfo=UTC)
-        child_ref = store.store(b"sealed source rows")
-        original = {"source_snapshot_ref": child_ref, "source_snapshot_version": 1}
-        metadata_ref = store.store(content)
-        with db.write_connection() as conn:
-            _create_run(conn, "corrupt-source", status=RunStatus.COMPLETED, completed_at=now - timedelta(days=40))
-            _create_node(conn, "corrupt-source", "source-corrupt")
-            conn.execute(
-                operations_table.insert().values(
-                    operation_id="corrupt-source-op",
-                    run_id="corrupt-source",
-                    node_id="source-corrupt",
-                    operation_type="source_load",
-                    started_at=now,
-                    status="completed",
-                    output_data_ref=metadata_ref,
-                    output_data_hash=stable_hash(original),
-                )
-            )
-        with pytest.raises(AuditIntegrityError):
-            manager.find_expired_payload_refs(retention_days=30, as_of=now)
-        assert store.exists(child_ref)
-        assert store.exists(metadata_ref)
-
-    @pytest.mark.parametrize("version", [True, 1.0, "1", 2])
-    def test_invalid_snapshot_version_refuses_discovery(self, db: LandscapeDB, tmp_path: Path, version: object) -> None:
-        store = FilesystemPayloadStore(tmp_path / "payloads")
-        manager = PurgeManager(db, store)
-        now = datetime(2026, 2, 8, tzinfo=UTC)
-        child_ref = store.store(b"sealed source rows")
-        metadata = {"source_snapshot_ref": child_ref, "source_snapshot_version": version}
-        # Canonical JSON normalizes 1.0 to 1. Deliberately retain the corrupt
-        # float wire spelling to exercise refusal of noncanonical metadata.
-        content = json.dumps(metadata).encode() if type(version) is float else canonical_json(metadata).encode()
-        metadata_ref = store.store(content)
-        with db.write_connection() as conn:
-            _create_run(conn, "invalid-snapshot", status=RunStatus.COMPLETED, completed_at=now - timedelta(days=40))
-            _create_node(conn, "invalid-snapshot", "source-invalid")
-            conn.execute(
-                operations_table.insert().values(
-                    operation_id="invalid-snapshot-op",
-                    run_id="invalid-snapshot",
-                    node_id="source-invalid",
-                    operation_type="source_load",
-                    started_at=now,
-                    status="completed",
-                    output_data_ref=metadata_ref,
-                    output_data_hash=stable_hash(metadata),
-                )
-            )
-        with pytest.raises(AuditIntegrityError, match=r"metadata is malformed|canonical bindings"):
-            manager.find_expired_payload_refs(retention_days=30, as_of=now)
-        assert store.exists(child_ref)
-        assert store.exists(metadata_ref)
+        result = manager._purge_payloads_body([spool_ref, metadata_ref])
+        assert result.deleted_count == 2
+        assert not store.exists(spool_ref)
+        assert not store.exists(metadata_ref)
 
     @pytest.mark.parametrize(
         ("status", "completed_at", "match"),
@@ -1167,6 +1365,389 @@ class TestFindExpiredPayloadRefs:
         assert manager._find_affected_run_ids([receipt_ref]) == {"run-aggregation-ref"}
 
 
+class TestPurgePayloads:
+    @pytest.mark.parametrize("fail_first", [False, True])
+    def test_repeated_purge_reconciles_grade_after_a_missing_payload(
+        self, db: LandscapeDB, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_first: bool
+    ) -> None:
+        from elspeth.core.landscape.reproducibility import update_grade_after_purge
+
+        store = FilesystemPayloadStore(tmp_path / "payloads")
+        response_ref = store.store(b'{"answer":42}')
+        manager = PurgeManager(db, store)
+        with db.write_connection() as conn:
+            _create_run(conn, "run-retry-grade", status=RunStatus.COMPLETED, completed_at=datetime(2026, 1, 1, tzinfo=UTC))
+            _create_node(conn, "run-retry-grade", "node-retry-grade", determinism=Determinism.NON_DETERMINISTIC)
+            _create_row(conn, "run-retry-grade", "node-retry-grade", "row-retry-grade", row_index=0, source_data_ref=None)
+            _create_token(conn, "run-retry-grade", "row-retry-grade", "token-retry-grade")
+            _create_node_state(
+                conn,
+                state_id="state-retry-grade",
+                token_id="token-retry-grade",
+                run_id="run-retry-grade",
+                node_id="node-retry-grade",
+            )
+            _create_call_for_state(
+                conn, call_id="call-retry-grade", state_id="state-retry-grade", request_ref=None, response_ref=response_ref
+            )
+
+        calls: list[str] = []
+
+        def _transient_grade_failure(
+            db_obj: LandscapeDB, *, coordination_token: CoordinationToken, deleted_refs: list[str] | None = None
+        ) -> None:
+            calls.append(coordination_token.run_id)
+            if fail_first and len(calls) == 1:
+                raise OperationalError("transient grade failure", {}, Exception("locked"))
+            update_grade_after_purge(db_obj, coordination_token=coordination_token, deleted_refs=deleted_refs)
+
+        monkeypatch.setattr("elspeth.core.retention.purge.update_grade_after_purge", _transient_grade_failure)
+        first = manager._purge_payloads_body([response_ref])
+        assert first.deleted_count == 1
+        assert first.grade_update_failures == (("run-retry-grade",) if fail_first else ())
+        assert not store.exists(response_ref)
+        with db.connection() as conn:
+            row = conn.execute(runs_table.select().where(runs_table.c.run_id == "run-retry-grade")).one()
+        assert row.reproducibility_grade == (
+            ReproducibilityGrade.REPLAY_REPRODUCIBLE if fail_first else ReproducibilityGrade.ATTRIBUTABLE_ONLY
+        )
+
+        refs = manager.find_expired_payload_refs(retention_days=30, as_of=datetime(2026, 3, 1, tzinfo=UTC))
+        assert refs == [response_ref]
+        for _ in range(2):
+            retry = manager._purge_payloads_body(refs)
+            assert retry.deleted_count == 0
+            assert retry.skipped_count == 1
+            assert retry.failed_refs == ()
+            assert retry.grade_update_failures == ()
+            with db.connection() as conn:
+                run = conn.execute(runs_table.select().where(runs_table.c.run_id == "run-retry-grade")).one()
+                seat = conn.execute(run_coordination_table.select().where(run_coordination_table.c.run_id == "run-retry-grade")).one()
+            assert run.reproducibility_grade == ReproducibilityGrade.ATTRIBUTABLE_ONLY
+            assert seat.leader_worker_id is None
+        assert set(calls) == {"run-retry-grade"}
+
+    def test_purge_payloads_downgrades_replay_run_when_deleted_ref_is_replay_critical(self, db: LandscapeDB) -> None:
+        """A real blob purge must downgrade replay-only runs that need that response."""
+        store = MockPayloadStore()
+        response_ref = store.store(b'{"answer": 42}')
+        manager = PurgeManager(db, store)
+        old = datetime(2026, 1, 1, tzinfo=UTC)
+
+        with db.write_connection() as conn:
+            _create_run(
+                conn,
+                "run-replay-critical-purge",
+                status=RunStatus.COMPLETED,
+                completed_at=old,
+                reproducibility_grade=ReproducibilityGrade.REPLAY_REPRODUCIBLE,
+            )
+            _create_node(
+                conn,
+                "run-replay-critical-purge",
+                "node-replay-critical-purge",
+                determinism=Determinism.NON_DETERMINISTIC,
+            )
+            _create_row(
+                conn,
+                "run-replay-critical-purge",
+                "node-replay-critical-purge",
+                "row-replay-critical-purge",
+                row_index=0,
+                source_data_ref=None,
+            )
+            _create_token(conn, "run-replay-critical-purge", "row-replay-critical-purge", "tok-replay-critical-purge")
+            _create_node_state(
+                conn,
+                state_id="state-replay-critical-purge",
+                token_id="tok-replay-critical-purge",
+                run_id="run-replay-critical-purge",
+                node_id="node-replay-critical-purge",
+            )
+            _create_call_for_state(
+                conn,
+                call_id="call-replay-critical-purge",
+                state_id="state-replay-critical-purge",
+                request_ref=None,
+                response_ref=response_ref,
+            )
+
+        result = manager._purge_payloads_body([response_ref])
+
+        assert result.deleted_count == 1
+        assert result.failed_refs == ()
+        assert store.exists(response_ref) is False
+        with db.connection() as conn:
+            run_record = conn.execute(runs_table.select().where(runs_table.c.run_id == "run-replay-critical-purge")).fetchone()
+            assert run_record is not None
+            grade = run_record.reproducibility_grade
+        assert grade == ReproducibilityGrade.ATTRIBUTABLE_ONLY
+        with db.connection() as conn:
+            seat = conn.execute(run_coordination_table.select().where(run_coordination_table.c.run_id == "run-replay-critical-purge")).one()
+        assert seat.leader_worker_id is None
+
+    def test_purge_reports_a_held_seat_without_releasing_its_owner(self, db: LandscapeDB) -> None:
+        store = MockPayloadStore()
+        ref = store.store(b"payload")
+        _create_purge_runs(db, "held")
+        with db.write_connection() as conn:
+            _create_node(conn, "held", "node-held", determinism=Determinism.NON_DETERMINISTIC)
+            _create_row(conn, "held", "node-held", "row-held", row_index=0, source_data_ref=ref)
+        coordination = RunCoordinationRepository(db.engine)
+        authority = coordination.acquire_export_leadership(
+            run_id="held", worker_id=mint_worker_id("held"), window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
+        )
+        result = PurgeManager(db, store)._purge_payloads_body([ref])
+        assert result.grade_update_failures == ("held",)
+        leader = coordination.seat_holder(run_id="held")
+        assert leader is not None
+        assert leader.leader_worker_id == authority.worker_id
+        with db.connection() as conn:
+            row = conn.execute(runs_table.select().where(runs_table.c.run_id == "held")).one()
+        assert row.reproducibility_grade == ReproducibilityGrade.REPLAY_REPRODUCIBLE
+
+    def test_purge_payloads_counts_delete_false_as_skipped_not_failed(
+        self,
+        db: LandscapeDB,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """PayloadStore.delete(False) means not found, not deletion failure."""
+        store = _ControlledStore()
+        stale_ref = store.store(b"already gone")
+        store._false_delete_for.add(stale_ref)
+        manager = PurgeManager(db, store)
+        affected_lookup_inputs: list[list[str]] = []
+
+        def _record_affected_lookup(refs: list[str]) -> set[str]:
+            affected_lookup_inputs.append(refs)
+            return set()
+
+        monkeypatch.setattr(manager, "_find_affected_run_ids", _record_affected_lookup)
+
+        result = manager._purge_payloads_body([stale_ref])
+
+        assert result.deleted_count == 0
+        assert result.skipped_count == 1
+        assert result.failed_refs == ()
+        assert affected_lookup_inputs == [[stale_ref]]
+
+    def test_purge_payloads_tracks_deleted_skipped_and_failures(self, db: LandscapeDB, monkeypatch: pytest.MonkeyPatch) -> None:
+        store = _ControlledStore()
+        ok_ref = store.store(b"ok")
+        false_ref = store.store(b"false")
+        exists_error_ref = store.store(b"exists_err")
+        delete_error_ref = store.store(b"delete_err")
+
+        store._false_delete_for.add(false_ref)
+        store._fail_exists_for.add(exists_error_ref)
+        store._fail_delete_for.add(delete_error_ref)
+
+        manager = PurgeManager(db, store)
+
+        monkeypatch.setattr(manager, "_find_affected_run_ids", lambda refs: {"run-affected"} if refs else set())
+        _create_purge_runs(db, "run-affected")
+
+        grade_updates: list[str] = []
+
+        def _record_grade_update(
+            db_obj: LandscapeDB, *, coordination_token: CoordinationToken, deleted_refs: list[str] | None = None
+        ) -> None:
+            del db_obj
+            assert deleted_refs == [ok_ref, "missing-ref", false_ref, exists_error_ref]
+            grade_updates.append(coordination_token.run_id)
+
+        monkeypatch.setattr("elspeth.core.retention.purge.update_grade_after_purge", _record_grade_update)
+
+        values = iter([10.0, 13.25])
+        monkeypatch.setattr("elspeth.core.retention.purge.perf_counter", lambda: next(values))
+
+        result = manager._purge_payloads_body([ok_ref, "missing-ref", false_ref, exists_error_ref, delete_error_ref])
+
+        assert result.deleted_count == 2
+        assert result.skipped_count == 2
+        assert set(result.failed_refs) == {delete_error_ref}
+        assert result.duration_seconds == 3.25
+        assert grade_updates == ["run-affected"]
+
+    def test_purge_payloads_only_passes_confirmed_absent_refs_to_affected_run_lookup(
+        self, db: LandscapeDB, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = _ControlledStore()
+        deleted_ref = store.store(b"deleted")
+        absent_ref = store.store(b"already absent")
+        failed_ref = store.store(b"failed")
+        store._false_delete_for.add(absent_ref)
+        store._fail_delete_for.add(failed_ref)
+
+        manager = PurgeManager(db, store)
+
+        captured_refs: list[str] = []
+
+        def _capture_deleted_refs(refs: list[str]) -> set[str]:
+            captured_refs.extend(refs)
+            return set()
+
+        monkeypatch.setattr(manager, "_find_affected_run_ids", _capture_deleted_refs)
+        monkeypatch.setattr(
+            "elspeth.core.retention.purge.update_grade_after_purge",
+            lambda db_obj, run_id, *, deleted_refs=None: None,
+        )
+
+        result = manager._purge_payloads_body([deleted_ref, absent_ref, failed_ref])
+
+        assert result.deleted_count == 1
+        assert result.skipped_count == 1
+        assert result.failed_refs == (failed_ref,)
+        assert captured_refs == [deleted_ref, absent_ref]
+
+    def test_purge_payloads_empty_input(self, db: LandscapeDB, monkeypatch: pytest.MonkeyPatch) -> None:
+        manager = PurgeManager(db, MockPayloadStore())
+
+        monkeypatch.setattr(
+            "elspeth.core.retention.purge.update_grade_after_purge",
+            lambda db_obj, run_id, *, deleted_refs=None: None,
+        )
+
+        result = manager._purge_payloads_body([])
+        assert result.deleted_count == 0
+        assert result.skipped_count == 0
+        assert result.failed_refs == ()
+        assert result.duration_seconds >= 0
+
+    def test_partial_failure_accounting_invariant(self, db: LandscapeDB, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Mixed success/skip/failure: accounting invariant holds and grade updates scope correctly.
+
+        Scenario: 7 refs total
+          - 3 deleted successfully
+          - 2 missing refs skipped
+          - 1 delete-call fails (OSError)
+          - 1 delete returns False and is skipped
+
+        Verify:
+          1. deleted_count + skipped_count + len(failed_refs) == 7
+          2. Grade updates run for runs linked to deleted or already absent refs
+          3. Failed refs don't trigger grade updates
+        """
+        store = _ControlledStore()
+
+        # Store payloads that will be deleted, delete-failed, or reported missing by delete()
+        ok_ref_1 = store.store(b"ok-1")
+        ok_ref_2 = store.store(b"ok-2")
+        exists_check_irrelevant_ref = store.store(b"exists-check-irrelevant")
+        delete_fail_ref = store.store(b"delete-fail")
+        false_delete_ref = store.store(b"false-delete")
+
+        store._fail_exists_for.add(exists_check_irrelevant_ref)
+        store._fail_delete_for.add(delete_fail_ref)
+        store._false_delete_for.add(false_delete_ref)
+
+        manager = PurgeManager(db, store)
+
+        # Map confirmed absent refs → affected run IDs
+        def _mock_affected(refs: list[str]) -> set[str]:
+            affected = set()
+            if ok_ref_1 in refs:
+                affected.add("run-alpha")
+            if ok_ref_2 in refs:
+                affected.add("run-beta")
+            if exists_check_irrelevant_ref in refs:
+                affected.add("run-gamma")
+            if false_delete_ref in refs:
+                affected.add("run-already-absent")
+            # Failed refs have no evidence of absence; skipped refs do.
+            assert delete_fail_ref not in refs
+            assert false_delete_ref in refs
+            assert "missing-ref-1" in refs
+            assert "missing-ref-2" in refs
+            return affected
+
+        monkeypatch.setattr(manager, "_find_affected_run_ids", _mock_affected)
+        _create_purge_runs(db, "run-alpha", "run-beta", "run-gamma", "run-already-absent")
+
+        grade_updates: list[str] = []
+        monkeypatch.setattr(
+            "elspeth.core.retention.purge.update_grade_after_purge",
+            lambda db_obj, *, coordination_token, deleted_refs=None: grade_updates.append(coordination_token.run_id),
+        )
+
+        all_refs = [
+            ok_ref_1,
+            "missing-ref-1",
+            exists_check_irrelevant_ref,
+            ok_ref_2,
+            delete_fail_ref,
+            "missing-ref-2",
+            false_delete_ref,
+        ]
+
+        result = manager._purge_payloads_body(all_refs)
+
+        # Accounting invariant
+        assert result.deleted_count == 3
+        assert result.skipped_count == 3
+        assert len(result.failed_refs) == 1
+        assert result.deleted_count + result.skipped_count + len(result.failed_refs) == len(all_refs)
+
+        # Failed refs are only hard delete failures.
+        assert set(result.failed_refs) == {delete_fail_ref}
+
+        # Grade updates reconcile every run linked to confirmed absence.
+        assert set(grade_updates) == {"run-alpha", "run-beta", "run-gamma", "run-already-absent"}
+
+        # No grade update failures (all mocked to succeed)
+        assert result.grade_update_failures == ()
+
+
+def test_purge_reports_concurrent_resume_without_misclassifying_corruption(db: LandscapeDB, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = MockPayloadStore()
+    ref = store.store(b"payload")
+    with db.write_connection() as conn:
+        _create_run(conn, "resuming", status=RunStatus.FAILED, completed_at=datetime.now(UTC))
+        _create_node(conn, "resuming", "source")
+        _create_row(conn, "resuming", "source", "row", row_index=0, source_data_ref=ref)
+    manager = PurgeManager(db, store)
+    find_affected = manager._find_affected_run_ids
+
+    def resume_after_snapshot(refs: list[str]) -> set[str]:
+        affected = find_affected(refs)
+        RunCoordinationRepository(db.engine).acquire_run_leadership(
+            run_id="resuming",
+            worker_id="successor",
+            window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+            entry_point="resume",
+        )
+        return affected
+
+    monkeypatch.setattr(manager, "_find_affected_run_ids", resume_after_snapshot)
+    result = manager._purge_payloads_body([ref])
+    assert result.grade_update_failures == ("resuming",)
+    assert result.deleted_count == 1
+    with db.connection() as conn:
+        run = conn.execute(runs_table.select().where(runs_table.c.run_id == "resuming")).one()
+        seat = conn.execute(run_coordination_table.select().where(run_coordination_table.c.run_id == "resuming")).one()
+    assert run.status == RunStatus.RUNNING.value
+    assert run.reproducibility_grade is None
+    assert seat.leader_worker_id == "successor"
+
+
+def test_purge_release_failure_preserves_original_integrity_error(db: LandscapeDB, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = MockPayloadStore()
+    ref = store.store(b"payload")
+    with db.write_connection() as conn:
+        _create_run(conn, "corrupt", status=RunStatus.COMPLETED, completed_at=datetime.now(UTC), reproducibility_grade="invalid")
+        _create_node(conn, "corrupt", "source")
+        _create_row(conn, "corrupt", "source", "row", row_index=0, source_data_ref=ref)
+    release_error = OperationalError("release", {}, RuntimeError("connection lost"))
+
+    def fail_release(self: RunCoordinationRepository, *, token: CoordinationToken) -> None:
+        raise release_error
+
+    monkeypatch.setattr(RunCoordinationRepository, "release_seat", fail_release)
+    with pytest.raises(AuditIntegrityError) as caught:
+        PurgeManager(db, store)._purge_payloads_body([ref])
+    assert caught.value.__cause__ is release_error
+
+
 class TestInterruptedRunNotPurgeEligible:
     """Regression test for Phase 0 fix #5: Interrupted run purge.
 
@@ -1278,6 +1859,160 @@ class TestPurgeGradeUpdateFailureResilience:
             duration_seconds=0.0,
         )
         assert result.grade_update_failures == ()
+
+    def test_grade_update_failure_does_not_abort_remaining_updates(self, db: LandscapeDB, monkeypatch: pytest.MonkeyPatch) -> None:
+        """If update_grade_after_purge raises a transient DB error for one run, other runs still get updated.
+
+        Uses OperationalError (a SQLAlchemyError) to simulate a transient DB
+        failure — the only recoverable failure mode, since update_grade_after_purge
+        operates on our own Tier-1 audit DB. AuditIntegrityError must NOT be
+        swallowed — see separate test below.
+        """
+        store = _ControlledStore()
+        ref = store.store(b"payload")
+        manager = PurgeManager(db, store)
+
+        # Simulate 3 affected runs
+        _create_purge_runs(db, "run-ok-1", "run-bad", "run-ok-2")
+        monkeypatch.setattr(
+            manager,
+            "_find_affected_run_ids",
+            lambda refs: {"run-ok-1", "run-bad", "run-ok-2"} if refs else set(),
+        )
+
+        grade_updates: list[str] = []
+
+        def _failing_grade_update(
+            db_obj: LandscapeDB, *, coordination_token: CoordinationToken, deleted_refs: list[str] | None = None
+        ) -> None:
+            del db_obj
+            run_id = coordination_token.run_id
+            assert deleted_refs == [ref]
+            if run_id == "run-bad":
+                raise OperationalError(f"Transient DB failure for run '{run_id}'", {}, Exception("locked"))
+            grade_updates.append(run_id)
+
+        monkeypatch.setattr(
+            "elspeth.core.retention.purge.update_grade_after_purge",
+            _failing_grade_update,
+        )
+
+        result = manager._purge_payloads_body([ref])
+
+        # All non-failing runs should still get their grade update
+        assert set(grade_updates) == {"run-ok-1", "run-ok-2"}
+        # The failure should be reported in the result
+        assert result.grade_update_failures == ("run-bad",)
+        # Payloads were still deleted (irreversible)
+        assert result.deleted_count == 1
+
+    def test_grade_update_audit_integrity_error_propagates(self, db: LandscapeDB, monkeypatch: pytest.MonkeyPatch) -> None:
+        """AuditIntegrityError from update_grade_after_purge must crash — never swallowed.
+
+        Per Data Manifesto: corruption in the audit trail must crash immediately.
+        A corrupt reproducibility_grade is evidence tampering if silently ignored.
+        """
+        from elspeth.contracts.errors import AuditIntegrityError
+
+        store = _ControlledStore()
+        ref = store.store(b"payload")
+        manager = PurgeManager(db, store)
+
+        monkeypatch.setattr(
+            manager,
+            "_find_affected_run_ids",
+            lambda refs: {"run-corrupt"} if refs else set(),
+        )
+
+        _create_purge_runs(db, "run-corrupt")
+
+        def _integrity_failure(
+            db_obj: LandscapeDB, *, coordination_token: CoordinationToken, deleted_refs: list[str] | None = None
+        ) -> None:
+            run_id = coordination_token.run_id
+            assert deleted_refs == [ref]
+            raise AuditIntegrityError(f"NULL reproducibility_grade for run {run_id} — audit data corruption")
+
+        monkeypatch.setattr(
+            "elspeth.core.retention.purge.update_grade_after_purge",
+            _integrity_failure,
+        )
+
+        with pytest.raises(AuditIntegrityError, match="audit data corruption"):
+            manager._purge_payloads_body([ref])
+
+    def test_grade_update_failures_logged(self, db: LandscapeDB, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Grade update failures (transient DB errors, non-integrity) must be logged with structlog."""
+        import structlog.testing
+
+        store = _ControlledStore()
+        ref = store.store(b"payload")
+        manager = PurgeManager(db, store)
+
+        monkeypatch.setattr(
+            manager,
+            "_find_affected_run_ids",
+            lambda refs: {"run-fail"} if refs else set(),
+        )
+
+        _create_purge_runs(db, "run-fail")
+
+        def _transient_fail(db_obj: LandscapeDB, *, coordination_token: CoordinationToken, deleted_refs: list[str] | None = None) -> None:
+            run_id = coordination_token.run_id
+            assert deleted_refs == [ref]
+            raise OperationalError(f"Transient failure for run '{run_id}'", {}, Exception("locked"))
+
+        monkeypatch.setattr(
+            "elspeth.core.retention.purge.update_grade_after_purge",
+            _transient_fail,
+        )
+
+        with structlog.testing.capture_logs() as cap_logs:
+            result = manager._purge_payloads_body([ref])
+
+        assert result.grade_update_failures == ("run-fail",)
+        log_events = [e["event"] for e in cap_logs]
+        assert "grade_update_failed" in log_events
+        failed_log = next(e for e in cap_logs if e["event"] == "grade_update_failed")
+        assert failed_log["run_id"] == "run-fail"
+
+    def test_grade_update_programming_bug_propagates(self, db: LandscapeDB, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A non-DB, non-integrity exception (a bug in our own code) must crash, not be swallowed.
+
+        update_grade_after_purge operates on our own Tier-1 audit DB. The only
+        recoverable failure mode is a SQLAlchemyError (transient DB I/O). A
+        TypeError / AttributeError / RuntimeError there is a bug in our code:
+        recording it as a recoverable grade_update_failure would hide the bug
+        and ship known-broken results. Offensive programming — let it crash.
+        """
+        store = _ControlledStore()
+        ref = store.store(b"payload")
+        manager = PurgeManager(db, store)
+
+        monkeypatch.setattr(
+            manager,
+            "_find_affected_run_ids",
+            lambda refs: {"run-buggy"} if refs else set(),
+        )
+
+        _create_purge_runs(db, "run-buggy")
+
+        def _buggy_grade_update(
+            db_obj: LandscapeDB, *, coordination_token: CoordinationToken, deleted_refs: list[str] | None = None
+        ) -> None:
+            del db_obj, coordination_token, deleted_refs
+            raise TypeError("bug in our own grade-update code")
+
+        monkeypatch.setattr(
+            "elspeth.core.retention.purge.update_grade_after_purge",
+            _buggy_grade_update,
+        )
+
+        with pytest.raises(TypeError, match="bug in our own grade-update code"):
+            manager._purge_payloads_body([ref])
+        with db.connection() as conn:
+            seat = conn.execute(run_coordination_table.select().where(run_coordination_table.c.run_id == "run-buggy")).one()
+        assert seat.leader_worker_id is None
 
 
 class TestPurgeUnboundedIN:

@@ -3,18 +3,23 @@
 Payload purge is not available in this release. ``refuse_payload_purge`` in
 ``elspeth.core.retention.availability`` is the one refusal. This gate asserts
 over the ENTIRE ``src/elspeth`` tree, so a green scoped run elsewhere proves
-nothing about its subject. It pins three facts:
+nothing about its subject. It pins four facts:
 
 1. The refusal is the first statement of both purge entries: the ``elspeth
    purge`` command (``cli.py``, as the sole statement of a ``try`` whose
    handler reports the error) and ``PurgeManager.purge_payloads``.
-2. ``PurgeManager.purge_payloads`` holds the only payload-store delete. Every
-   ``.delete`` attribute in src (call or bound-method reference, plus
+2. ``PurgeManager._purge_payloads_body`` holds the only payload-store delete.
+   Every ``.delete`` attribute in src (call or bound-method reference, plus
    ``getattr(..., "delete")``), except a route decorator such as
    ``@router.delete(...)``, is pinned as an exact set. A new site anywhere goes
    red and must be reviewed; only database-table and session-manager deletes
    join the set.
-3. Outside ``elspeth/core/retention`` a module imports only
+3. The private body's only reference in src is the call in
+   ``PurgeManager.purge_payloads``, whose whole body is the refusal and then
+   ``return self._purge_payloads_body(...)``. No other caller, alias or
+   ``getattr`` name string reaches the body. Tests reach the body directly to
+   keep the deletion logic tested; no runtime switch exists.
+4. Outside ``elspeth/core/retention`` a module imports only
    ``elspeth.core.retention.availability``: no ``import``, ``from ... import``
    (absolute or relative) or dotted module-name string reaches the purge
    manager.
@@ -39,8 +44,9 @@ ALLOWED_MODULE = "elspeth.core.retention.availability"
 REFUSAL = "refuse_payload_purge"
 
 # (module, enclosing qualified name, receiver) for every `.delete` site in src.
-# Exactly one is a payload-store delete: PurgeManager.purge_payloads.
-PAYLOAD_STORE_DELETE = ("elspeth/core/retention/purge.py", "PurgeManager.purge_payloads", "self._payload_store")
+# Exactly one is a payload-store delete: PurgeManager._purge_payloads_body.
+BODY = "_purge_payloads_body"
+PAYLOAD_STORE_DELETE = ("elspeth/core/retention/purge.py", f"PurgeManager.{BODY}", "self._payload_store")
 EXPECTED_DELETE_SITES: Counter[tuple[str, str, str]] = Counter(
     {
         PAYLOAD_STORE_DELETE: 1,
@@ -213,7 +219,100 @@ def test_the_delete_scan_ignores_route_decorators() -> None:
     assert delete_sites(ast.parse(source), "m.py") == Counter()
 
 
-# -- fact 3: no production module outside retention reaches the purge manager --
+# -- fact 3: the private body is reached only from purge_payloads, after the refusal --
+
+
+def body_references(tree: ast.AST, module: str) -> Counter[tuple[str, str]]:
+    """Every reference to the private body in ``tree`` (attribute, name, import alias or exact name string), by enclosing function."""
+    references: Counter[tuple[str, str]] = Counter()
+
+    def visit(node: ast.AST, qualname: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.ClassDef):
+                visit(child, f"{qualname}{child.name}.")
+                continue
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                visit(child, f"{qualname}{child.name}.")
+                continue
+            enclosing = qualname.rstrip(".") or "<module>"
+            if (
+                (isinstance(child, ast.Attribute) and child.attr == BODY)
+                or (isinstance(child, ast.Name) and child.id == BODY)
+                or (isinstance(child, ast.Constant) and child.value == BODY)
+                or (isinstance(child, ast.alias) and child.name.rsplit(".", 1)[-1] == BODY)
+            ):
+                references[(module, enclosing)] += 1
+            visit(child, qualname)
+
+    visit(tree, "")
+    return references
+
+
+def entry_is_refusal_then_body(function: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """True when the body (after any docstring) is exactly the refusal, then ``return self._purge_payloads_body(...)``."""
+    body = function.body
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
+        body = body[1:]
+    if len(body) != 2 or not _is_refusal_call(body[0]):
+        return False
+    call = body[1].value if isinstance(body[1], ast.Return) else None
+    return (
+        isinstance(call, ast.Call)
+        and isinstance(call.func, ast.Attribute)
+        and call.func.attr == BODY
+        and isinstance(call.func.value, ast.Name)
+        and call.func.value.id == "self"
+    )
+
+
+def test_the_private_body_is_reached_only_from_purge_payloads_after_the_refusal() -> None:
+    found: Counter[tuple[str, str]] = Counter()
+    for parsed in iter_gate_sources(PACKAGE_ROOT):
+        found += body_references(parsed.tree, str(parsed.path.relative_to(SRC_ROOT)))
+    assert found == Counter({("elspeth/core/retention/purge.py", "PurgeManager.purge_payloads"): 1}), (
+        f"the private purge body must be reached only from PurgeManager.purge_payloads; references found: {dict(found)}"
+    )
+    purge_module = SRC_ROOT / "elspeth/core/retention/purge.py"
+    functions = _functions(ast.parse(purge_module.read_text(encoding="utf-8")))
+    assert f"PurgeManager.{BODY}" in functions, "positive control: the private body exists"
+    assert entry_is_refusal_then_body(functions["PurgeManager.purge_payloads"])
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("class M:\n    def sweep(self, refs):\n        return self._purge_payloads_body(refs)\n", ("m.py", "M.sweep")),
+        ("def f(m, refs):\n    body = m._purge_payloads_body\n    return body(refs)\n", ("m.py", "f")),
+        ("def f(m, refs):\n    return getattr(m, '_purge_payloads_body')(refs)\n", ("m.py", "f")),
+        ("from elspeth.core.retention.purge import _purge_payloads_body\n", ("m.py", "<module>")),
+    ],
+)
+def test_the_body_scan_sees_each_reference_form(source: str, expected: tuple[str, str]) -> None:
+    assert body_references(ast.parse(source), "m.py")[expected] >= 1
+
+
+@pytest.mark.parametrize(
+    ("source", "admitted"),
+    [
+        (
+            'def purge_payloads(self, refs):\n    """Doc."""\n    refuse_payload_purge()\n    return self._purge_payloads_body(refs)\n',
+            True,
+        ),
+        (
+            "def purge_payloads(self, refs):\n    result = self._purge_payloads_body(refs)\n    refuse_payload_purge()\n    return result\n",
+            False,
+        ),
+        ("def purge_payloads(self, refs):\n    return self._purge_payloads_body(refs)\n", False),
+        ("def purge_payloads(self, refs):\n    refuse_payload_purge()\n    log()\n    return self._purge_payloads_body(refs)\n", False),
+        ("def purge_payloads(self, refs):\n    refuse_payload_purge()\n    return other._purge_payloads_body(refs)\n", False),
+    ],
+)
+def test_the_entry_shape_check_admits_only_refusal_then_body(source: str, admitted: bool) -> None:
+    function = next(iter(_functions(ast.parse(source)).values()))
+    assert entry_is_refusal_then_body(function) is admitted
+
+
+# -- fact 4: no production module outside retention reaches the purge manager --
 
 
 def _containing_package(path: Path) -> list[str]:

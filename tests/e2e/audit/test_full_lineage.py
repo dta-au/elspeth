@@ -178,14 +178,12 @@ class TestLineageAfterRetention:
         before = factory.query.get_row_data(row.row_id)
         assert before.state == RowDataState.AVAILABLE
 
-        # Remove the payloads a purge would choose (retention_days=0, future as_of) through
-        # the test's own store handle: payload purge is not available in this release.
+        # Purge payloads (treat run as expired by using retention_days=0 and future as_of)
         purge_manager = PurgeManager(db, payload_store)
         as_of = datetime.now(UTC) + timedelta(minutes=1)
         refs = purge_manager.find_expired_payload_refs(retention_days=0, as_of=as_of)
         assert row.source_data_ref in refs
-        for ref in refs:
-            assert payload_store.delete(ref)
+        purge_manager._purge_payloads_body(refs)
 
         # Payload should now be purged, but hash remains
         after = factory.query.get_row_data(row.row_id)
