@@ -389,8 +389,9 @@ Counts are from one controlled collection that enumerated every collected
 item's markers before applying the default expression. The same collection
 computed the 802-item distinct union; marker populations overlap. A separate
 default `pytest tests/ --collect-only -q -n 0` collection confirmed 802
-deselected items. `--strict-markers` and `--strict-config` are set, so an
-unknown marker or setting fails collection [EV-619].
+deselected items. `strict_markers` and `strict_config` are set as ini options
+in `pyproject.toml`, so an unknown marker or setting fails collection
+(`tests/unit/cicd/test_pytest_strictness.py`) [EV-619].
 
 ### 3.3 Frontend tests
 

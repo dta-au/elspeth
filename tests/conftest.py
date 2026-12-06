@@ -212,7 +212,8 @@ _TEST_HARNESS_OWNED_ENV_KEYS = frozenset({"ELSPETH_ALLOW_RAW_SECRETS"})
 def dotenv_free_environment(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """Give an in-process ``elspeth --no-dotenv`` the environment it asks for.
 
-    ``pyproject.toml``'s ``env_files = [".env"]`` makes pytest-dotenv load the
+    pytest-dotenv's ``env_files`` default (``[".env"]``, pinned in
+    ``tests/unit/cicd/test_pytest_strictness.py``) makes it load the
     checkout's ``.env`` into ``os.environ`` before collection.  ``--no-dotenv``
     only stops the CLI's own load, so a ``CliRunner`` invocation still sees
     every variable that file set -- in a checkout whose ``.env`` points
