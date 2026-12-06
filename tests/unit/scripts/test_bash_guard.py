@@ -207,6 +207,105 @@ def test_shell_c_and_fed_shells_are_checked(repos: dict[str, Path]) -> None:
     assert _refused("bash -c 'git stash'", repos["wt"]) is None
 
 
+# --- Python forms of a broad kill -----------------------------------------------------------
+
+PYTHON_BROAD_KILLS = [
+    'exec("import os; os.killpg(1, 9)")',
+    'eval(compile("import os; os.killpg(1, 9)", "x", "exec"))',
+    'import os; getattr(os, "killpg")(1, 9)',
+    "from os import killpg as k; k(1, 9)",
+    '__import__("os").killpg(1, 9)',
+    "import os; os.kill(~0, 9)",
+    'import subprocess; subprocess.run(["pkill", "-f", "x"])',
+    'import subprocess; subprocess.run("killall x", shell=True)',
+    'import os; os.system("kill -- -12")',
+    'import os; os.execvp("pkill", ["pkill", "x"])',
+]
+PYTHON_NOT_KILLS = [
+    "src = 'os.killpg(proc.pid, 9)'; print(src)",
+    "import os; os.kill(4242, 15)",
+    "import os; pid = 4242; os.kill(pid, 15)",
+    "print('pkill -f x is refused')",
+    'import subprocess; subprocess.run(["kill", "-TERM", "4242"])',
+]
+
+
+@pytest.mark.parametrize("code", PYTHON_BROAD_KILLS)
+def test_python_forms_of_a_broad_kill_are_refused(code: str) -> None:
+    assert _refused(f"python3 - <<'EOF'\n{code}\nEOF\n") == guard.KILL_MESSAGE
+    assert _refused(f"python3 -c '{code}'") == guard.KILL_MESSAGE
+
+
+@pytest.mark.parametrize("code", PYTHON_NOT_KILLS)
+def test_python_that_is_not_a_broad_kill_is_allowed(code: str) -> None:
+    assert _refused(f"python3 - <<'EOF'\n{code}\nEOF\n") is None
+
+
+# --- runners, environment and directory changes ---------------------------------------------
+# Each case: (command with {main}/{wt}/{tmp} placeholders, cwd key, refused?).
+
+READ_THROUGH_CASES = [
+    # a runner or keyword in front of git
+    ("timeout 9 git commit --amend --no-edit", "main", True),
+    ("timeout -k 5 9 git stash", "main", True),
+    ("sudo -u nobody git stash", "main", True),
+    ("nice -n 5 git stash", "main", True),
+    ("env -u X git stash", "main", True),
+    ("flock /dev/null git stash", "main", True),
+    ("taskset -c 1 git stash", "main", True),
+    ("xargs git stash < /dev/null", "main", True),
+    ("if git stash; then :; fi", "main", True),
+    ("! git reset --hard", "main", True),
+    ("while git stash; do :; done", "main", True),
+    ("sudo bash -c 'git stash'", "main", True),
+    ("timeout 9 sh -c 'git reset --hard'", "main", True),
+    ("env sh <<'EOF'\ngit stash\nEOF\n", "main", True),
+    ("nice -n 5 eval git stash", "main", True),
+    ("sudo bash -c 'git stash'", "wt", False),
+    ("env sh <<'EOF'\ngit status\nEOF\n", "main", False),
+    ("timeout 9 git stash", "wt", False),
+    ("nice -n 5 git status", "main", False),
+    ("echo git stash", "main", False),
+    ("grep -n git stash notes.txt", "main", False),
+    # the repository named by the environment or by configuration
+    ("GIT_DIR={main}/.git git reset --hard", "wt", True),
+    ("env GIT_WORK_TREE={main} git stash", "wt", True),
+    ("export GIT_DIR={main}/.git; git stash", "wt", True),
+    ("GIT_DIR={main}/.git; git stash", "wt", True),
+    ("git -c core.worktree={main} stash", "wt", True),
+    ("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.worktree GIT_CONFIG_VALUE_0={main} git stash", "wt", True),
+    ("git --config-env=core.worktree=V stash", "wt", True),
+    ("GIT_DIR={main}/.git bash -c 'git stash'", "wt", True),
+    ("GIT_EDITOR=true git stash", "wt", False),
+    ("git -c color.ui=never stash", "wt", False),
+    # a directory change counts only where its effect on the next command is certain
+    ("cd {wt} | git stash", "main", True),
+    ("cd {wt} || git stash", "main", True),
+    ("cd {wt} & git stash", "main", True),
+    ("cd {tmp}/missing; git stash", "wt", True),
+    ("pushd {main} && git reset --hard", "wt", True),
+    ("pushd {wt} >/dev/null && popd && git stash", "main", True),
+    ("cd {main} && bash -c 'git stash'", "wt", True),
+    ("cd {main} && bash <<'EOF'\ngit stash\nEOF\n", "wt", True),
+    ("cd {main} 2>&1 && git stash", "wt", True),
+    ("cd {wt} && git stash", "main", False),
+    ("cd {wt}; git stash", "main", False),
+    ("cd {wt} 2>/dev/null && git stash 2>&1", "main", False),
+    ("pushd {wt} && git stash", "main", False),
+    ("cd {wt} && bash -c 'git stash'", "main", False),
+    ("cd {wt} && bash <<'EOF'\ngit stash\nEOF\n", "main", False),
+]
+
+
+@pytest.mark.parametrize(("template", "where", "refused"), READ_THROUGH_CASES)
+def test_target_is_read_through_runners_environment_and_directory_changes(
+    repos: dict[str, Path], template: str, where: str, refused: bool
+) -> None:
+    command = template.format(main=repos["main"], wt=repos["wt"], tmp=repos["tmp"])
+    result = _refused(command, repos[where])
+    assert (result is not None) is refused, (command, where, result)
+
+
 # --- the hook entry point -----------------------------------------------------------------
 
 

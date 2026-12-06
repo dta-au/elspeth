@@ -8,9 +8,10 @@ that agents have run by mistake with wide damage:
   A kill of explicit numeric PIDs (``kill -TERM 12345``) is allowed: that is
   the form the integration book's kill procedure uses once the lead
   integrator has authorised it. Python fed to the interpreter (``python -c``
-  or a heredoc) is parsed, and only a real ``killpg`` or ``os.kill`` call on
-  a group or on every process is refused; code that will not parse is checked
-  as text instead.
+  or a heredoc) is parsed: a real group or every-process kill is refused
+  (directly, through an import or getattr, or as a command-running call's
+  literal words), a string that only mentions one is not. Code that runs
+  strings as code (exec, eval, compile) or will not parse is checked as text.
 - ``git commit --amend`` when HEAD is published (on any remote-tracking ref)
   or when that cannot be established. Amending unpublished work is allowed.
 - in the MAIN checkout only, git commands that discard uncommitted work:
@@ -21,9 +22,15 @@ that agents have run by mistake with wide damage:
   left to the harness's own permission classifier.
 
 The repository a git command acts on is read from ``git -C <dir>``, else
-from a preceding ``cd <dir>``, else from the hook's ``cwd``. When it cannot
-be read (a variable, an unreadable segment) it is treated as the main
-checkout, and an amend as published.
+from a preceding ``cd``/``pushd``/``popd``, else from the hook's ``cwd``. A
+directory change counts only where its effect on the next command is
+certain: not across a pipe or ``&``, not before ``||``, and before ``;`` only
+when the directory exists. A cd in a subshell ends with it. git is found
+behind shell keywords and runners (timeout, sudo, env, xargs, ...), and in
+``sh -c``, ``eval`` and shell-fed heredocs, judged in the directory they run
+in. When the target cannot be read (a variable, an unreadable segment, a
+GIT_* assignment such as GIT_DIR, or ``-c core.worktree``) it is treated as
+the main checkout, and an amend as published.
 
 Only what the shell would run is checked. Quoted text, heredoc bodies and
 comments are removed first, so a commit message, a document or a grep that
@@ -229,17 +236,42 @@ DISCARD_MESSAGE = (
 _GIT_PROBE_SECONDS = 5
 
 
-def _python_kills(code: str) -> bool:
-    """True when Python source calls killpg, or os.kill on a group (negative pid) or on 0.
+# Calls that run a command line: their literal string arguments are checked as shell text.
+_COMMAND_RUNNERS = frozenset({"system", "popen", "run", "call", "check_call", "check_output", "Popen", "getoutput", "getstatusoutput"})
+# Calls that run code built from strings: the parser cannot see into those strings.
+_DYNAMIC_CODE = frozenset({"exec", "eval", "compile", "__import__"})
 
-    Parsed, not matched: a string or comment that mentions killpg is not a call.
-    Source that does not parse is checked as text (fail closed).
+
+def _literal_command(args: list[ast.expr]) -> str:
+    """The literal words of a command-running call's arguments, joined with spaces."""
+    words: list[str] = []
+    for arg in args:
+        parts = arg.elts if isinstance(arg, (ast.List, ast.Tuple)) else [arg]
+        words.extend(p.value for p in parts if isinstance(p, ast.Constant) and isinstance(p.value, str))
+    return " ".join(words)
+
+
+def _python_kills(code: str) -> bool:
+    """True when Python source would make a broad kill.
+
+    Refused: a killpg call, an import of killpg (it may be called under another
+    name), ``getattr(..., "killpg")``, os.kill on a negated or non-positive pid,
+    and a command-running call (os.system, subprocess, os.exec*/spawn*) whose
+    literal words form a broad shell kill. A string or comment that only
+    mentions these is not refused, unless the code also runs strings as code
+    (exec, eval, compile, __import__), where the text is checked instead. Source
+    that does not parse is checked as text (fail closed).
     """
     try:
         tree = ast.parse(code)
     except (SyntaxError, ValueError):
         return PYTHON_KILL.search(code) is not None
+    dynamic = False
     for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            if any(alias.name.rsplit(".", 1)[-1] == "killpg" for alias in node.names):
+                return True
+            continue
         if not isinstance(node, ast.Call):
             continue
         func = node.func
@@ -248,11 +280,19 @@ def _python_kills(code: str) -> bool:
             return True
         if name == "kill" and node.args:
             first = node.args[0]
-            if isinstance(first, ast.UnaryOp) and isinstance(first.op, ast.USub):
+            if isinstance(first, ast.UnaryOp):
                 return True
             if isinstance(first, ast.Constant) and isinstance(first.value, int) and first.value <= 0:
                 return True
-    return False
+        if name == "getattr" and any(isinstance(a, ast.Constant) and a.value == "killpg" for a in node.args):
+            return True
+        if name in _DYNAMIC_CODE:
+            dynamic = True
+        elif name in _COMMAND_RUNNERS or name.startswith(("spawn", "exec")):
+            command = _literal_command(node.args)
+            if command and refusal(command) == KILL_MESSAGE:
+                return True
+    return dynamic and PYTHON_KILL.search(code) is not None
 
 
 def _git(directory: str, *args: str) -> str | None:
@@ -301,14 +341,73 @@ def _resolve_dir(word: str, base: str | None) -> str | None:
     return os.path.normpath(path if os.path.isabs(path) else os.path.join(base, path))
 
 
-_WRAPPERS = {"sudo", "nohup", "exec", "command", "time", "setsid", "env", "nice", "ionice", "stdbuf", "do", "then", "else"}
+# Shell keywords before a command; they run the words after them.
+_KEYWORDS = frozenset({"if", "then", "else", "elif", "do", "while", "until", "!", "time"})
+# Commands that run another command named somewhere in their arguments. Their
+# own options are not parsed: the command they run starts at the first word
+# whose basename is git.
+_RUNNERS = frozenset(
+    {
+        "sudo", "doas", "nohup", "exec", "command", "time", "setsid", "env", "nice", "ionice",
+        "stdbuf", "timeout", "flock", "taskset", "chrt", "xargs", "uv", "watch", "strace",
+    }
+)  # fmt: skip
+# GIT_* variables that do not change which repository or work tree git acts on.
+# Any other GIT_* assignment (GIT_DIR, GIT_WORK_TREE, GIT_CONFIG_*, ...) makes the
+# target unknown.
+_GIT_ENV_HARMLESS = frozenset(
+    {
+        "GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_PAGER", "GIT_TERMINAL_PROMPT",
+        "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_AUTHOR_DATE",
+        "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL", "GIT_COMMITTER_DATE",
+    }
+)  # fmt: skip
+_ASSIGNMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=.*", re.S)
 _GIT_GLOBAL_WITH_VALUE = {"-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"}
 
 
-def _git_refusal(argv: list[str], directory: str | None) -> str | None:
-    """Judge one tokenized git invocation (``argv[0]`` is git) run in ``directory``."""
+def _redirects_git(word: str) -> bool:
+    """True when ``word`` assigns a GIT_* variable that may change git's repository or work tree."""
+    match = _ASSIGNMENT.fullmatch(word)
+    if match is None:
+        return False
+    name = match.group(1)
+    return name.startswith("GIT_") and name not in _GIT_ENV_HARMLESS and not name.startswith("GIT_TRACE")
+
+
+def _config_redirects(setting: str) -> bool:
+    """True when a ``-c`` setting may move the work tree (core.worktree, or an included file)."""
+    key = setting.split("=", 1)[0].lower()
+    return key == "core.worktree" or key.startswith("include")
+
+
+def _command_words(words: list[str]) -> tuple[list[str], bool]:
+    """The words of the command a segment runs, and whether an assignment redirects git.
+
+    Leading assignments and shell keywords are dropped. When the command is a
+    runner (timeout, sudo, env, xargs, ...), what it runs starts at its first
+    git, shell or eval word, if it has one.
+    """
+    redirect = False
+    i = 0
+    while i < len(words) and (words[i] in _KEYWORDS or _ASSIGNMENT.fullmatch(words[i])):
+        redirect = redirect or _redirects_git(words[i])
+        i += 1
+    rest = words[i:]
+    if rest and os.path.basename(rest[0]) in _RUNNERS:
+        for j in range(1, len(rest)):
+            if os.path.basename(rest[j]) in _RUN_TARGETS:
+                return rest[j:], redirect or any(_redirects_git(w) for w in rest[1:j])
+    return rest, redirect
+
+
+def _git_refusal(argv: list[str], directory: str | None, redirected: bool = False) -> str | None:
+    """Judge one tokenized git invocation (``argv[0]`` is git) run in ``directory``.
+
+    ``redirected``: a GIT_* assignment applies, so the target is unknown.
+    """
     i = 1
-    target = directory
+    target = None if redirected else directory
     while i < len(argv) and argv[i].startswith("-"):
         opt = argv[i]
         if opt == "-C" and i + 1 < len(argv):
@@ -316,11 +415,13 @@ def _git_refusal(argv: list[str], directory: str | None) -> str | None:
             i += 2
             continue
         if opt in _GIT_GLOBAL_WITH_VALUE and i + 1 < len(argv):
-            if opt in ("--git-dir", "--work-tree"):
-                target = None  # a redirected repository is not read; treat as unknown
+            value = argv[i + 1]
+            # A redirected repository or work tree is not read: treat it as unknown.
+            if opt in ("--git-dir", "--work-tree", "--config-env") or (opt == "-c" and _config_redirects(value)):
+                target = None
             i += 2
             continue
-        if opt.startswith(("--git-dir=", "--work-tree=")):
+        if opt.startswith(("--git-dir=", "--work-tree=", "--config-env=")):
             target = None
         i += 1
     if i >= len(argv):
@@ -349,8 +450,15 @@ def _discards(sub: str, args: list[str]) -> bool:
     return False
 
 
-# Segment boundaries in the blanked text: separators the shell acts on.
-_SEGMENT_SPLIT = re.compile(r"&&|\|\||[;&|\n(){}`]")
+# Segment boundaries in the blanked text: separators the shell acts on. An "&"
+# inside a redirection (2>&1, >&2, &>file) is not a separator.
+_SEGMENT_SPLIT = re.compile(r"&&|\|\||\|&|(?<![<>])&(?!>)|[;|\n(){}`]")
+_SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh"})
+# Where a runner's own arguments end and the command it runs begins.
+_RUN_TARGETS = _SHELLS | {"git", "eval"}
+# After a segment followed by one of these, the next command does not run in
+# the shell that ran it (a pipeline stage, or the background).
+_SUBSHELL_AFTER = frozenset({"|", "|&", "&"})
 
 
 def _segments(live: str, original: str) -> list[tuple[str, str]]:
@@ -365,51 +473,123 @@ def _segments(live: str, original: str) -> list[tuple[str, str]]:
     return out
 
 
-def _strip_wrappers(argv: list[str]) -> list[str]:
-    i = 0
-    while i < len(argv):
-        word = argv[i]
-        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", word) or word in _WRAPPERS:
-            i += 1
-            while word in ("sudo", "env", "nice", "ionice", "stdbuf") and i < len(argv) and argv[i].startswith("-"):
-                i += 1
+def _shell_code(argv: list[str]) -> str | None:
+    """The code ``sh -c CODE`` or ``eval WORDS`` runs, or None for any other command."""
+    name = os.path.basename(argv[0])
+    if name == "eval":
+        return " ".join(argv[1:])
+    if name not in _SHELLS:
+        return None
+    for j in range(1, len(argv)):
+        word = argv[j]
+        if word.startswith("--"):
             continue
-        break
-    return argv[i:]
+        if not word.startswith("-"):
+            return None  # a script file, not -c
+        if "c" in word:
+            return argv[j + 1] if j + 1 < len(argv) else None
+    return None
 
 
-def _commands_refusal(live: str, original: str, cwd: str | None) -> str | None:
-    """Tokenize each segment and judge git and python -c invocations."""
+def _changed_directory(argv: list[str], directory: str | None, pushed: list[str | None], before: str, after: str) -> str | None:
+    """The directory the next command runs in after a cd, pushd or popd segment.
+
+    The change is carried only where its effect is certain. In a pipeline stage
+    or the background it does not reach the next command. Before ``||`` the next
+    command runs only if the change failed, and before ``;`` it runs whether or
+    not it succeeded, so there a target that is not an existing directory is
+    unknown. Unknown is None, which the callers refuse.
+    """
+    if before in _SUBSHELL_AFTER or after in _SUBSHELL_AFTER:
+        return directory
+    name = os.path.basename(argv[0])
+    operands = [a for a in argv[1:] if not a.startswith("-")]
+    new: str | None
+    if name == "popd":
+        new = pushed.pop() if pushed else None
+    elif name == "cd" and len(argv) == 1:
+        new = os.path.expanduser("~")
+    elif not operands or operands[0].startswith("+"):
+        new = None  # cd -, pushd with no directory, or a stack index
+    else:
+        new = _resolve_dir(operands[0], directory)
+    if name == "pushd":
+        pushed.append(directory)
+    if after == "||":
+        return None
+    if after == "&&":
+        return new
+    return new if new is not None and os.path.isdir(new) else None
+
+
+def _commands_refusal(live: str, original: str, cwd: str | None, bodies: list[str], depth: int, judge_git: bool) -> str | None:
+    """Tokenize each segment and judge git, shell-run and python -c invocations.
+
+    ``bodies`` are the heredoc bodies of ``original`` in order; a shell fed one
+    is judged in the directory its segment runs in.
+    """
+    segments = _segments(live, original)
     directory = cwd
-    # A cd inside ( ... ) or $( ... ) ends with the subshell: restore the directory
-    # in force when it opened.
+    # A cd inside ( ... ), $( ... ) or backticks ends with the subshell: restore
+    # the directory in force when it opened.
     opened: list[str | None] = []
-    for sep, text in _segments(live, original):
-        if sep == "(":
+    pushed: list[str | None] = []
+    in_backtick = False
+    body_at = 0
+    env_redirected = False  # an earlier export or assignment of a GIT_* variable
+    for k, (sep, text) in enumerate(segments):
+        after = segments[k + 1][0] if k + 1 < len(segments) else ""
+        if sep == "(" or (sep == "`" and not in_backtick):
             opened.append(directory)
-        elif sep == ")" and opened:
+        elif (sep == ")" or sep == "`") and opened:
             directory = opened.pop()
+        if sep == "`":
+            in_backtick = not in_backtick
+        fed = bodies[body_at : body_at + len(HEREDOC.findall(text))]
+        body_at += len(fed)
         if not text.strip():
             continue
         try:
-            argv = _strip_wrappers(shlex.split(text, comments=True, posix=True))
+            words = shlex.split(text, comments=True, posix=True)
         except ValueError:
             seg_live = _drop_quotes_and_comments(text)
-            if any(shape.search(seg_live) for shape in FALLBACK_GIT_SHAPES):
+            if judge_git and any(shape.search(seg_live) for shape in FALLBACK_GIT_SHAPES):
                 return DISCARD_MESSAGE if "--amend" not in seg_live else AMEND_MESSAGE
             if PYTHON_C.search(seg_live) and PYTHON_KILL.search(text):
                 return KILL_MESSAGE
+            if depth < 3 and SHELL_FED.search(seg_live):
+                for body in fed:  # the directory cannot be read: judge as unknown
+                    inner = refusal(body, depth + 1, None, judge_git)
+                    if inner is not None:
+                        return inner
             continue
+        argv, redirected = _command_words(words)
+        redirected = redirected or env_redirected
         if not argv:
+            env_redirected = env_redirected or redirected  # a segment of assignments only
             continue
         name = os.path.basename(argv[0])
-        if name == "cd":
-            directory = _resolve_dir(argv[1], directory) if len(argv) > 1 else os.path.expanduser("~")
+        if name in ("export", "declare", "typeset") and any(_redirects_git(w) for w in argv[1:]):
+            env_redirected = True
             continue
-        if name == "git":
-            reason = _git_refusal(argv, directory)
+        if name in ("cd", "pushd", "popd"):
+            directory = _changed_directory(argv, directory, pushed, sep, after)
+            continue
+        if name == "git" and judge_git:
+            reason = _git_refusal(argv, directory, redirected)
             if reason is not None:
                 return reason
+        inner_cwd = None if redirected else directory
+        code = _shell_code(argv)
+        if code is not None and depth < 3:
+            inner = refusal(code, depth + 1, inner_cwd, judge_git)
+            if inner is not None:
+                return inner
+        if name in _SHELLS and depth < 3:
+            for body in fed:
+                inner = refusal(body, depth + 1, inner_cwd, judge_git)
+                if inner is not None:
+                    return inner
         # Any python word followed by -c, wherever it sits (uv run python -c ...).
         for at, word in enumerate(argv):
             if re.fullmatch(r"python[0-9.]*", os.path.basename(word)) and "-c" in argv[at + 1 :]:
@@ -420,8 +600,14 @@ def _commands_refusal(live: str, original: str, cwd: str | None) -> str | None:
     return None
 
 
-def refusal(command: str, depth: int = 0, cwd: str | None = None) -> str | None:
-    """Return the reason to refuse ``command``, or None to let it run."""
+def refusal(command: str, depth: int = 0, cwd: str | None = None, judge_git: bool = True) -> str | None:
+    """Return the reason to refuse ``command``, or None to let it run.
+
+    ``cwd`` is the directory the command starts in (None: unknown). With
+    ``judge_git`` false only kills are judged: the text-level pre-scan of nested
+    shells cannot know the directory they run in, so their git commands are
+    judged by the tokenized pass, which does.
+    """
     without_heredocs, bodies = _split_heredocs(command)
     live = _restore_live_words(_drop_quotes_and_comments(without_heredocs), without_heredocs)
     for opener, body in bodies:
@@ -429,20 +615,20 @@ def refusal(command: str, depth: int = 0, cwd: str | None = None) -> str | None:
         if PYTHON_FED.search(opener_live) and _python_kills(body):
             return KILL_MESSAGE
         if depth < 3 and SHELL_FED.search(opener_live):
-            inner = refusal(body, depth + 1, cwd)
+            inner = refusal(body, depth + 1, cwd, judge_git=False)
             if inner is not None:
                 return inner
     if depth < 3:
         # Found in the blanked text, so only a shell actually being run counts;
         # its argument is then read back from the original at the same offsets.
         for match in SHELL_C.finditer(live):
-            inner = refusal(without_heredocs[match.start(2) : match.end(2)], depth + 1, cwd)
+            inner = refusal(without_heredocs[match.start(2) : match.end(2)], depth + 1, cwd, judge_git=False)
             if inner is not None:
                 return inner
     for shape in KILL_SHAPES:
         if shape.search(live):
             return KILL_MESSAGE
-    return _commands_refusal(live, without_heredocs, cwd)
+    return _commands_refusal(live, without_heredocs, cwd, [body for _, body in bodies], depth, judge_git)
 
 
 def main() -> int:
