@@ -19,7 +19,7 @@ from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
 from elspeth.web.composer.tools.binding import ReceivedToolArguments
 from elspeth.web.composer.tools.blobs import admit_blob_mutation
 from elspeth.web.composer.tools.sessions import build_set_pipeline_candidate
-from tests.unit.web.composer.tool_parity import ArgumentErrorFields, ToolParityFixture, blobs, sessions
+from tests.unit.web.composer.tool_parity import ArgumentErrorFields, ToolParityFixture, ToolPath, blobs, sessions
 
 type _Adapter = Callable[[dict[str, object], CompositionState, ToolContext], object]
 
@@ -65,8 +65,9 @@ def test_adapter_refuses_model_invalid_arguments_exactly_as_the_binding(request:
     with pytest.raises(ToolArgumentError) as adapted:
         _ADAPTERS[tool_name](fixture.model_invalid_arguments, state, context)
 
-    assert ArgumentErrorFields.from_error(adapted.value) == ArgumentErrorFields.from_error(bound.value)
-    assert adapted.value.argument == declaration.binding.label
+    expected = fixture.paths[ToolPath.DIRECT].invalid.argument_error
+    assert ArgumentErrorFields.from_error(bound.value) == expected
+    assert ArgumentErrorFields.from_error(adapted.value) == expected
 
 
 @pytest.mark.parametrize("tool_name", sorted(_ADAPTERS))
