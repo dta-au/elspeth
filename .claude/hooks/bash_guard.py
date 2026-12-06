@@ -136,7 +136,10 @@ FALLBACK_GIT_SHAPES = [
 ]
 PYTHON_C = re.compile(r"\bpython[0-9.]*\s+(?:-\S+\s+)*-c\b")
 PYTHON_KILL = re.compile(r"\bkillpg\s*\(|\bos\.kill\(\s*(?:-|0\s*[,)])")
-HEREDOC = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+# The delimiter: a word starting with a letter or underscore (hyphens and dots
+# allowed after it), quoted, bare or backslash-quoted. "<<<" (a here-string) is
+# not a heredoc.
+HEREDOC = re.compile(r"(?<!<)<<(?!<)(-?)\s*(?:(['\"])([A-Za-z_][^'\"\n]*)\2|\\?([A-Za-z_][A-Za-z0-9_.-]*))")
 
 
 def _split_heredocs(text: str) -> tuple[str, list[tuple[str, str]]]:
@@ -156,7 +159,7 @@ def _split_heredocs(text: str) -> tuple[str, list[tuple[str, str]]]:
                 body.append(line)
             continue
         out.append(line)
-        pending.extend((m.group(1) == "-", m.group(3), line) for m in HEREDOC.finditer(line))
+        pending.extend((m.group(1) == "-", m.group(3) or m.group(4), line) for m in HEREDOC.finditer(line))
     if pending and body:
         bodies.append((pending[0][2], "\n".join(body)))
     return "\n".join(out), bodies
@@ -167,10 +170,129 @@ SHELL_FED = re.compile(rf"{_CP}(?:ba|da|z|k)?sh\b[^;&|\n]*<<", re.M)
 PYTHON_FED = re.compile(rf"{_CP}python[0-9.]*\b[^;&|\n]*<<", re.M)
 
 
+_STARTS_COMMAND = frozenset({"then", "do", "else", "elif", "if", "while", "until", "!", "{"})
+
+
+def _command_position(text: str, start: int, i: int) -> bool:
+    """True when the word at ``i`` starts a command (``start`` opens the body)."""
+    j = i - 1
+    while j >= start and text[j] in " \t":
+        j -= 1
+    if j < start or text[j] in ";&|(\n":
+        return True
+    k = j
+    while k >= start and text[k] not in " \t\n;&|(":
+        k -= 1
+    return text[k + 1 : j + 1] in _STARTS_COMMAND
+
+
+def _close_paren(text: str, i: int) -> int:
+    """End (exclusive) of the substitution whose body starts at ``i``; len(text) if unclosed."""
+    depth, n, cases, start = 1, len(text), 0, i
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            i += 2
+            continue
+        at_word = i == start or text[i - 1] in " \t\n;&|("
+        if at_word and re.match(r"case\s", text[i:]) and _command_position(text, start, i):
+            cases += 1
+        elif at_word and cases and re.match(r"esac(?![A-Za-z0-9_])", text[i:]):
+            cases -= 1
+        if ch == "'":
+            close = text.find("'", i + 1)
+            i = n if close < 0 else close + 1
+            continue
+        if ch == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                if text[i] == "\\":
+                    i += 2
+                elif text.startswith("$(", i):
+                    i = _close_paren(text, i + 2)
+                else:
+                    i += 1
+            i += 1
+            continue
+        if ch == "`":
+            close = text.find("`", i + 1)
+            i = n if close < 0 else close + 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and not (cases and depth == 1):
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
+
+
+def _substitutions(text: str) -> list[tuple[int, int, int, int]]:
+    """Top-level command substitutions: (start, end, body start, body end).
+
+    ``$(...)`` and backticks, unquoted or inside double quotes; not inside
+    single quotes or comments. Arithmetic ``$((...))`` has no command body
+    (body start == body end). An unclosed substitution runs to the end.
+    """
+    spans: list[tuple[int, int, int, int]] = []
+    i, n, quote = 0, len(text), ""
+    while i < n:
+        ch = text[i]
+        if quote == "'":
+            quote = "" if ch == "'" else quote
+            i += 1
+            continue
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "'" and not quote:
+            quote = "'"
+        elif ch == '"':
+            quote = "" if quote else '"'
+        elif ch == "#" and not quote and (i == 0 or text[i - 1] in " \t\n;&|("):
+            close = text.find("\n", i)
+            i = n if close < 0 else close
+            continue
+        elif text.startswith("$(", i):
+            end = _close_paren(text, i + 2)
+            body_end = end - 1 if end < n or text.endswith(")") else end
+            if text.startswith("$((", i) and _close_paren(text, i + 3) == end - 1:
+                spans.append((i, end, i + 3, max(i + 3, end - 2)))  # arithmetic
+            else:
+                spans.append((i, end, i + 2, max(i + 2, body_end)))
+            i = end
+            continue
+        elif ch == "`":
+            close = text.find("`", i + 1)
+            end = n if close < 0 else close + 1
+            spans.append((i, end, i + 1, n if close < 0 else close))
+            i = end
+            continue
+        i += 1
+    return spans
+
+
+def _mask_substitutions(text: str, spans: list[tuple[int, int, int, int]]) -> str:
+    """Replace each substitution by one word of the same length that starts with ``$``.
+
+    The word reads as a variable (so a directory named by it is unknown) and keeps
+    every offset, so heredoc openers can still be counted on the unmasked text.
+    """
+    out, pos = [], 0
+    for start, end, _, _ in spans:
+        out.append(text[pos:start])
+        out.append("$" + "S" * (end - start - 1))
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
+
+
 def _drop_quotes_and_comments(text: str) -> str:
     """Blank quoted text and unquoted comments, keeping every offset.
 
-    Quoted characters become ``_`` and comment characters become spaces, so a
+    Quoted characters (newlines included: they do not end a command) become
+    ``_`` and comment characters become spaces, so a
     match in the result maps to the same span of ``text``. Inside double quotes
     ``$(`` and backticks are kept: the shell still runs those substitutions.
     """
@@ -180,7 +302,7 @@ def _drop_quotes_and_comments(text: str) -> str:
     while i < n:
         ch = text[i]
         if quote == "'":
-            out.append(ch if ch == "'" else ("\n" if ch == "\n" else "_"))
+            out.append(ch if ch == "'" else "_")
             quote = "" if ch == "'" else quote
             i += 1
             continue
@@ -199,7 +321,7 @@ def _drop_quotes_and_comments(text: str) -> str:
             elif ch == "`":
                 out.append(ch)
             else:
-                out.append("\n" if ch == "\n" else "_")
+                out.append("_")
             i += 1
             continue
         if ch == "\\" and i + 1 < n:
@@ -229,7 +351,9 @@ AMEND_MESSAGE = (
 DISCARD_MESSAGE = (
     "this git command discards uncommitted work, and its target is the MAIN checkout "
     "(or the target could not be read), which other sessions share. Work in your own "
-    "worktree under .claude/worktrees/, or ask the lead integrator. Refused class: "
+    "worktree under .claude/worktrees/, or ask the lead integrator. If the target is a "
+    "variable or a $(...) substitution, name it literally (git -C <absolute worktree path> "
+    "...) or run the command from inside the worktree. Refused class: "
     "checkout -- <path> / checkout . / checkout -f, restore (except --staged alone), "
     "reset --hard, stash (except list/show), clean (except -n)."
 )
@@ -282,6 +406,20 @@ def _literal_argv(node: ast.expr) -> list[str]:
     return [value for value in (_literal_str(p) for p in parts) if value is not None]
 
 
+def _negated(node: ast.expr) -> bool:
+    """True when a pid expression negates or inverts something (-pg, -1 * pg, ~0, -pg if x else y).
+
+    An index (pids[-1]) or a call's result is not a negated pid.
+    """
+    if isinstance(node, ast.UnaryOp):
+        return isinstance(node.op, (ast.USub, ast.Invert)) or _negated(node.operand)
+    if isinstance(node, (ast.Subscript, ast.Attribute, ast.Call)):
+        return False
+    if isinstance(node, ast.IfExp):
+        return _negated(node.body) or _negated(node.orelse)
+    return any(_negated(child) for child in ast.iter_child_nodes(node) if isinstance(child, ast.expr))
+
+
 def _python_kills(code: str) -> bool:
     """True when Python source would make a broad kill.
 
@@ -295,7 +433,7 @@ def _python_kills(code: str) -> bool:
     """
     try:
         tree = ast.parse(code)
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
         return PYTHON_KILL.search(code) is not None
     dynamic = False
     for node in ast.walk(tree):
@@ -311,13 +449,18 @@ def _python_kills(code: str) -> bool:
             return True
         if name == "kill" and node.args:
             first = node.args[0]
-            if isinstance(first, ast.UnaryOp):
+            if _negated(first):
                 return True
             if isinstance(first, ast.Constant) and isinstance(first.value, int) and first.value <= 0:
                 return True
         if name == "getattr" and any(isinstance(a, ast.Constant) and a.value == "killpg" for a in node.args):
             return True
-        if name in _DYNAMIC_CODE:
+        if (isinstance(func, ast.Name) and func.id in _DYNAMIC_CODE) or (
+            isinstance(func, ast.Attribute)
+            and isinstance(func.value, ast.Name)
+            and func.value.id == "builtins"
+            and func.attr in _DYNAMIC_CODE
+        ):
             dynamic = True
         elif name in _COMMAND_RUNNERS or name.startswith(("spawn", "exec")):
             # Kills only: a git refusal earlier in the same command line must not
@@ -434,11 +577,8 @@ def _command_words(words: list[str]) -> tuple[list[str], bool]:
     return rest, redirect
 
 
-def _git_refusal(argv: list[str], directory: str | None, redirected: bool = False) -> str | None:
-    """Judge one tokenized git invocation (``argv[0]`` is git) run in ``directory``.
-
-    ``redirected``: a GIT_* assignment applies, so the target is unknown.
-    """
+def _git_target(argv: list[str], directory: str | None, redirected: bool) -> tuple[str | None, int]:
+    """The repository directory a git invocation acts on (None: unknown) and its subcommand's index."""
     i = 1
     target = None if redirected else directory
     while i < len(argv) and argv[i].startswith("-"):
@@ -457,11 +597,21 @@ def _git_refusal(argv: list[str], directory: str | None, redirected: bool = Fals
         if opt.startswith(("--git-dir=", "--work-tree=", "--config-env=")):
             target = None
         i += 1
+    return target, i
+
+
+def _git_refusal(argv: list[str], directory: str | None, redirected: bool = False, published_here: bool = False) -> str | None:
+    """Judge one tokenized git invocation (``argv[0]`` is git) run in ``directory``.
+
+    ``redirected``: a GIT_* assignment applies, so the target is unknown.
+    ``published_here``: an earlier command in the same line pushed.
+    """
+    target, i = _git_target(argv, directory, redirected)
     if i >= len(argv):
         return None
     sub, args = argv[i], argv[i + 1 :]
     if sub == "commit" and any(a == "--amend" for a in args):
-        return None if _head_is_unpublished(target) else AMEND_MESSAGE
+        return None if not published_here and _head_is_unpublished(target) else AMEND_MESSAGE
     if not _discards(sub, args):
         return None
     return None if _is_linked_worktree(target) else DISCARD_MESSAGE
@@ -469,7 +619,8 @@ def _git_refusal(argv: list[str], directory: str | None, redirected: bool = Fals
 
 def _discards(sub: str, args: list[str]) -> bool:
     if sub == "checkout":
-        return "--" in args or "." in args or "-f" in args or "--force" in args
+        paths_follow = "--" in args and args.index("--") < len(args) - 1
+        return paths_follow or "." in args or "-f" in args or "--force" in args
     if sub == "restore":
         flags = {a for a in args if a.startswith("-")}
         staged_only = bool(flags & {"--staged", "-S"}) and not flags & {"--worktree", "-W"}
@@ -496,14 +647,14 @@ _RUN_TARGETS = _SHELLS | {"git", "eval"}
 _SUBSHELL_AFTER = frozenset({"|", "|&", "&"})
 
 
-def _segments(live: str, original: str) -> list[tuple[str, str]]:
-    """(separator before, original text) for each simple-command segment."""
-    out: list[tuple[str, str]] = []
+def _segments(live: str) -> list[tuple[str, int, int]]:
+    """(separator before, start, end) for each simple-command segment of ``live``."""
+    out: list[tuple[str, int, int]] = []
     pos, sep = 0, ""
     for match in _SEGMENT_SPLIT.finditer(live):
-        out.append((sep, original[pos : match.start()]))
+        out.append((sep, pos, match.start()))
         sep, pos = match.group(0), match.end()
-    out.append((sep, original[pos:]))
+    out.append((sep, pos, len(live)))
     # Empty segments are kept: a ")" between ")" and ";" carries the subshell end.
     return out
 
@@ -570,13 +721,29 @@ def _changed_directory(argv: list[str], directory: str | None, pushed: list[str 
     return new if new is not None and os.path.isdir(new) else None
 
 
-def _commands_refusal(live: str, original: str, cwd: str | None, bodies: list[str], depth: int, judge_git: bool) -> str | None:
+def _commands_refusal(
+    live: str,
+    original: str,
+    cwd: str | None,
+    bodies: list[str],
+    depth: int,
+    judge_git: bool,
+    unmasked: str | None = None,
+) -> str | None:
     """Tokenize each segment and judge git, shell-run and python -c invocations.
 
     ``bodies`` are the heredoc bodies of ``original`` in order; a shell fed one
-    is judged in the directory its segment runs in.
+    is judged in the directory its segment runs in. ``unmasked`` is ``original``
+    before command substitutions were masked (same length): heredoc openers are
+    counted there.
     """
-    segments = _segments(live, original)
+    # Comments are blanked where the shell sees them (a "#" starting a word), not
+    # wherever shlex would: "fix#3" is one word to the shell.
+    blank = _drop_quotes_and_comments(original)
+    tokens = "".join(" " if b == " " and o not in " \t\n" else o for o, b in zip(original, blank, strict=True))
+    counted = original if unmasked is None else unmasked
+    spans = _substitutions(counted) if judge_git else []
+    segments = [(sep, tokens[a:b], counted[a:b], a, b) for sep, a, b in _segments(live)]
     directory = cwd
     # A cd inside ( ... ), $( ... ) or backticks ends with the subshell: restore
     # the directory in force when it opened.
@@ -585,7 +752,8 @@ def _commands_refusal(live: str, original: str, cwd: str | None, bodies: list[st
     in_backtick = False
     body_at = 0
     env_redirected = False  # an earlier export or assignment of a GIT_* variable
-    for k, (sep, text) in enumerate(segments):
+    published_here = False  # an earlier git push in this command line
+    for k, (sep, text, raw, seg_start, seg_end) in enumerate(segments):
         after = segments[k + 1][0] if k + 1 < len(segments) else ""
         if sep == "(" or (sep == "`" and not in_backtick):
             opened.append(directory)
@@ -593,12 +761,19 @@ def _commands_refusal(live: str, original: str, cwd: str | None, bodies: list[st
             directory = opened.pop()
         if sep == "`":
             in_backtick = not in_backtick
-        fed = bodies[body_at : body_at + len(HEREDOC.findall(text))]
+        fed = bodies[body_at : body_at + len(HEREDOC.findall(raw))]
         body_at += len(fed)
+        # A substitution runs before its segment's own command, in the directory
+        # in force there (unknown once a GIT_* variable was exported).
+        for start, _, body_start, body_end in spans:
+            if seg_start <= start < seg_end and body_end > body_start:
+                inner = refusal(counted[body_start:body_end], depth + 1, None if env_redirected else directory, judge_git)
+                if inner is not None:
+                    return inner
         if not text.strip():
             continue
         try:
-            words = shlex.split(text, comments=True, posix=True)
+            words = shlex.split(text, comments=False, posix=True)
         except ValueError:
             seg_live = _drop_quotes_and_comments(text)
             if judge_git and any(shape.search(seg_live) for shape in FALLBACK_GIT_SHAPES):
@@ -630,9 +805,13 @@ def _commands_refusal(live: str, original: str, cwd: str | None, bodies: list[st
             directory = _changed_directory(argv, directory, pushed, sep, after)
             continue
         if name == "git" and judge_git:
-            reason = _git_refusal(argv, directory, redirected)
+            reason = _git_refusal(argv, directory, redirected, published_here)
             if reason is not None:
                 return reason
+            _, sub_at = _git_target(argv, directory, redirected)
+            pushed_now = sub_at < len(argv) and argv[sub_at] == "push"
+            dry_run = any(w in ("-n", "--dry-run") for w in argv[sub_at + 1 :])
+            published_here = published_here or (pushed_now and not dry_run)
         inner_cwd = None if redirected else directory
         code = _shell_code(argv)
         if code is not None and depth < 3:
@@ -662,8 +841,26 @@ def refusal(command: str, depth: int = 0, cwd: str | None = None, judge_git: boo
     shells cannot know the directory they run in, so their git commands are
     judged by the tokenized pass, which does.
     """
-    without_heredocs, bodies = _split_heredocs(command)
+    unmasked, bodies = _split_heredocs(command)
+    # A command substitution runs as its own command: judge its body with the
+    # directory unknown, and read the outer command with it as one opaque word.
+    spans = _substitutions(unmasked)
+    for _, _, body_start, body_end in spans:
+        if body_end > body_start:
+            inner = refusal(unmasked[body_start:body_end], depth + 1, None, judge_git=False)
+            if inner is not None:
+                return inner
+    without_heredocs = _mask_substitutions(unmasked, spans)
     live = _restore_live_words(_drop_quotes_and_comments(without_heredocs), without_heredocs)
+    # The same text read without masking: `kill $(pgrep ...)` is a kill shape there.
+    live_unmasked = _restore_live_words(_drop_quotes_and_comments(unmasked), unmasked)
+    if any(shape.search(live_unmasked) for shape in KILL_SHAPES):
+        return KILL_MESSAGE
+    if depth < 3:
+        for match in SHELL_C.finditer(live_unmasked):
+            inner = refusal(unmasked[match.start(2) : match.end(2)], depth + 1, None, judge_git=False)
+            if inner is not None:
+                return inner
     for opener, body in bodies:
         opener_live = _drop_quotes_and_comments(opener)
         if PYTHON_FED.search(opener_live) and _python_kills(body):
@@ -682,7 +879,7 @@ def refusal(command: str, depth: int = 0, cwd: str | None = None, judge_git: boo
     for shape in KILL_SHAPES:
         if shape.search(live):
             return KILL_MESSAGE
-    return _commands_refusal(live, without_heredocs, cwd, [body for _, body in bodies], depth, judge_git)
+    return _commands_refusal(live, without_heredocs, cwd, [body for _, body in bodies], depth, judge_git, unmasked)
 
 
 def main() -> int:

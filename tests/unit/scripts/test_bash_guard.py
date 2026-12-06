@@ -211,6 +211,9 @@ def test_shell_c_and_fed_shells_are_checked(repos: dict[str, Path]) -> None:
 # --- Python forms of a broad kill -----------------------------------------------------------
 
 PYTHON_BROAD_KILLS = [
+    "import os; os.kill(-1 * pg, 9)",
+    "import os; os.kill(-pg if pg else pid, 9)",
+    "import builtins\nbuiltins.exec('import os; os.killpg(1, 9)')",
     'exec("import os; os.killpg(1, 9)")',
     'eval(compile("import os; os.killpg(1, 9)", "x", "exec"))',
     'import os; getattr(os, "killpg")(1, 9)',
@@ -228,6 +231,10 @@ PYTHON_BROAD_KILLS = [
     "import subprocess; subprocess.run(\"git stash; python3 -c 'import os; os.killpg(1, 9)'\", shell=True)",
 ]
 PYTHON_NOT_KILLS = [
+    "import re\nPAT = re.compile('killpg(')\nprint(PAT.pattern)",
+    "model.eval()\nprint('use os.killpg(pgid, 9) never')",
+    "import os; os.kill(pids[-1], 15)",
+    "import os; os.kill(pid if pid != -1 else other, 15)",
     "src = 'os.killpg(proc.pid, 9)'; print(src)",
     "import os; os.kill(4242, 15)",
     "import os; pid = 4242; os.kill(pid, 15)",
@@ -327,6 +334,97 @@ def test_target_is_read_through_runners_environment_and_directory_changes(
     command = template.format(main=repos["main"], wt=repos["wt"], tmp=repos["tmp"])
     result = _refused(command, repos[where])
     assert (result is not None) is refused, (command, where, result)
+
+
+# --- command substitutions, comments, heredoc delimiters -----------------------------------
+# A substitution runs as its own command (judged with the directory unknown); the outer
+# command reads it as one opaque word.
+
+SUBSTITUTION_CASES = [
+    # the substitution names the target: unknown, so refused even in a worktree
+    ('git -C "$(git rev-parse --show-toplevel)" checkout -- .', "main", True),
+    ("git -C $(pwd) reset --hard", "main", True),
+    ("git -C `pwd` reset --hard", "main", True),
+    ('git -C "$(pwd)" reset --hard', "wt", True),
+    ('cd "$(git -C {main} rev-parse --show-toplevel)" && git stash', "wt", True),
+    ('cd "`echo {main}`" && git reset --hard', "wt", True),
+    # a kill inside a substitution, quoted or not
+    ('echo "$(pkill -f pytest)"', "wt", True),
+    ('out="$(pkill -c -f pytest)"', "wt", True),
+    ('echo "`pkill -f x`"', "wt", True),
+    ("echo $(pkill -f pytest)", "wt", True),
+    # a substitution as an ordinary argument does not change the judgement
+    ("git commit --amend --no-edit -m \"$(cat <<'EOF'\nmsg (with parens)\nEOF\n)\"", "wt", False),
+    ("git commit --amend --no-edit -m \"$(cat <<'EOF'\nmsg\nEOF\n)\"", "main", True),
+    ('git commit --amend -m "fix: $(git log -1 --format=%s)"', "wt", False),
+    ('git reset --hard "$(git merge-base HEAD dev)"', "wt", False),
+    ('cd {wt} && git reset --hard "$(git rev-parse HEAD)"', "main", False),
+    ('git restore --source "$(git merge-base HEAD dev)" a.txt', "wt", False),
+    ('git stash push -m "wip $(date)"', "wt", False),
+    ("git stash push -m wip-$(date +%s)", "wt", False),
+    ('echo "$(git stash list)"', "main", False),
+    ('n="$(git stash list | wc -l)"', "main", False),
+    ("echo $((1 + 2)) && git status", "main", False),
+    # a "#" inside a word is not a comment
+    ("git checkout HEAD~0#c -- .", "main", True),
+    ("git log --oneline fix#3", "main", False),
+    # "checkout <ref> --" with no path after it discards nothing
+    ("git checkout dev --", "main", False),
+    # an amend after a push in the same line amends published history
+    ("git push origin HEAD && git commit --amend --no-edit", "wt", True),
+    # heredoc delimiters as the shell accepts them; a here-string is not a heredoc
+    ("cat > notes.md <<'END-NOTES'\ngit reset --hard\nEND-NOTES\n", "main", False),
+    ("cat > notes.md <<'END-NOTES'\npkill -f x\nEND-NOTES\n", "wt", False),
+    ("python3 - <<'PY-END'\nimport os; os.killpg(1, 9)\nPY-END\n", "wt", True),
+    ("python3 - <<\\EOF\nimport os; os.killpg(1, 9)\nEOF\n", "wt", True),
+    ('cat <<"A B"\ngit stash\nA B\n', "main", False),
+    # a shift or a quoted "<<" is not a heredoc: the next line is still judged
+    ("echo $((1 << 20))\ngit reset --hard", "main", True),
+    ("grep -n '<<' f; echo 'x'\ngit stash", "main", True),
+    # kill with a substituted pid is a kill; a variable pid is not
+    ("kill $(pgrep -f pytest)", "wt", True),
+    ("kill -9 `pgrep -f pytest`", "wt", True),
+    ('kill -TERM "$(cat server.pid)"', "wt", True),
+    ("kill $SERVER_PID", "wt", False),
+    # git inside a substitution runs in the directory in force where it stands
+    ("out=$(git stash 2>&1)", "wt", False),
+    ("r=$(git -C {wt} reset --hard HEAD)", "main", False),
+    ("echo $(git -C {wt} stash)", "main", False),
+    ("out=$(git stash 2>&1)", "main", True),
+    ("cd {main} && echo $(git stash)", "wt", True),
+    # a GIT_* redirect makes the target unknown inside substitutions and nested shells too
+    ("export GIT_DIR={main}/.git; echo $(git -C {wt} reset --hard)", "wt", True),
+    ("GIT_DIR={main}/.git bash -c 'git -C {wt} stash'", "wt", True),
+    # "$((" running a subshell, a case inside a substitution, nesting in arithmetic
+    ("echo $((cd {main}; git stash) )", "wt", True),
+    ("echo $(case a in a) git stash;; esac)", "main", True),
+    ("echo $(if true; then case a in a) git stash;; esac; fi)", "main", True),
+    # "case" as an ordinary word does not hold a substitution open
+    ('echo "$(echo case x)" && git -C {main} stash', "wt", True),
+    ("echo $(echo case x) && git stash", "wt", False),
+    ("echo $(( $(git -C {main} stash | wc -l) + 1 ))", "wt", True),
+    ("echo $(( $(pkill -f x) + 1 ))", "wt", True),
+    # a newline inside quotes does not end the command
+    ("python3 -c 'import os\nos.killpg(1, 9)'", "wt", True),
+    ("bash -c 'echo a\npkill -f x'", "wt", True),
+    ("python3 -c 'import os\nprint(os.getpid())'", "wt", False),
+    ("git commit -m 'subject\n\ngit stash pop and reset --hard are mentioned'", "main", False),
+    # a dry-run push publishes nothing
+    ("git push --dry-run origin HEAD && git commit --amend --no-edit", "wt", False),
+]
+
+
+@pytest.mark.parametrize(("template", "where", "refused"), SUBSTITUTION_CASES)
+def test_substitutions_comments_and_heredoc_delimiters(repos: dict[str, Path], template: str, where: str, refused: bool) -> None:
+    command = template.replace("{main}", str(repos["main"])).replace("{wt}", str(repos["wt"]))
+    result = _refused(command, repos[where])
+    assert (result is not None) is refused, (command, where, result)
+
+
+def test_unreadable_target_refusal_names_a_working_form(repos: dict[str, Path]) -> None:
+    result = _refused('cd "$(git rev-parse --show-toplevel)" && git reset --hard', repos["wt"])
+    assert result == guard.DISCARD_MESSAGE
+    assert "git -C <absolute worktree path>" in result
 
 
 # --- the hook entry point -----------------------------------------------------------------
