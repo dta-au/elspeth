@@ -6614,12 +6614,14 @@ class _TargetTimer:
     def __init__(self) -> None:
         self.timeout: float | None = None
         self.started_with: float | None = None
+        self.starts = 0
         self.scope: asyncio.Timeout | None = None
 
     def start(self) -> None:
         if self.scope is None or self.timeout is None:
             raise AssertionError("the provider was entered outside a timed target call with a timeout")
         self.started_with = self.timeout
+        self.starts += 1
         self.scope.reschedule(asyncio.get_running_loop().time() + self.timeout)
 
 
@@ -6647,13 +6649,16 @@ def _asyncio_charging_real_time_once(
 
     async def under_ceiling(aw: Awaitable[Any], what: str, timer: _TargetTimer | None = None) -> Any:
         scope = asyncio.timeout(_PREPARATION_HANG_CEILING_SECONDS)
+        starts_before = timer.starts if timer is not None else 0
         try:
             async with scope:
                 if timer is not None:
                     timer.scope = scope
                 return await aw
         except TimeoutError:
-            if scope.expired() and (timer is None or timer.started_with is None):
+            # Only a start() during this call hands its timer to the planner; an earlier
+            # call's start says nothing about this one.
+            if scope.expired() and (timer is None or timer.starts == starts_before):
                 ceiling_hits.append(what)
                 raise AssertionError(f"hang ceiling hit: {what}") from None
             raise
