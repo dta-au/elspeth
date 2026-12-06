@@ -7656,16 +7656,17 @@ def _reserve_selected_origin_effect_failures(
             )
 
         @cache
-        def instance_binders(scope, name, *, parents=parents, instance_scopes=instance_scopes):
+        def instance_binder_index(scope, *, parents=parents, instance_scopes=instance_scopes):
             """Find every binder in this compiler scope, including nested branches.
 
             A nested function's stores do not bind its enclosing module.  A
             branch store does bind that module even if the branch is not the
             direct child of its statement list.
             """
-            bindings = []
+            bindings = {}
             for node in ast.walk(scope):
-                if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, (ast.Store, ast.Del)):
+                if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                    name = node.id
                     lexical = enclosing_instance_scope(node)
                     if lexical is not scope and not (
                         isinstance(lexical, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
@@ -7684,14 +7685,19 @@ def _reserve_selected_origin_effect_failures(
                             owner = None
                             break
                         owner = parents.get(id(owner))
-                    bindings.append((node, owner.value if owner is not None and isinstance(node.ctx, ast.Store) else None))
-                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == name:
+                    bindings.setdefault(name, []).append(
+                        (node, owner.value if owner is not None and isinstance(node.ctx, ast.Store) else None)
+                    )
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                     if enclosing_instance_scope(node) is scope:
-                        bindings.append((node, None))
+                        bindings.setdefault(node.name, []).append((node, None))
                 elif isinstance(node, (ast.Import, ast.ImportFrom)) and enclosing_instance_scope(node) is scope:
-                    if any((alias.asname or alias.name.split(".", 1)[0]) == name for alias in node.names):
-                        bindings.append((node, None))
-            return tuple(bindings)
+                    for name in dict.fromkeys(alias.asname or alias.name.split(".", 1)[0] for alias in node.names):
+                        bindings.setdefault(name, []).append((node, None))
+            return {name: tuple(sites) for name, sites in bindings.items()}
+
+        def instance_binders(scope, name):
+            return instance_binder_index(scope).get(name, ())
 
         def guarded_constructed_instance(value, use, seen=frozenset(), *, parents=parents, unit=unit):
             """Find an owned protected instance before an argument/formal transfer."""
