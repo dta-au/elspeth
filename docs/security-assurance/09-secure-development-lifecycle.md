@@ -14,8 +14,8 @@ compensates.
 
 Facts about files were checked against the tree at the commit above. Live
 GitHub settings (rulesets, repository and Actions settings) were read on
-2026-09-30 with the read-only `gh api` calls listed in § 1.5; nothing was
-changed. Items that depend on the deploying organisation are marked
+2026-09-30 with the read-only `gh api` calls listed in § 1.5, and the ruleset
+queries were re-run on 2026-12-07 (§ 1.5); nothing was changed. Items that depend on the deploying organisation are marked
 **Deployment record**.
 
 Existing material:
@@ -77,21 +77,25 @@ to the same branches [EV-604] [EV-611] [EV-612] [EV-613].
 ### 1.3 Protection of `main`
 
 Measured from the repository ruleset `main` (id 12348893, enforcement
-`active`, target `~DEFAULT_BRANCH`, last updated 2026-09-10) [EV-601]:
+`active`, target `~DEFAULT_BRANCH`, last updated 2026-11-24, measured
+2026-12-07) [EV-601]:
 
 | Rule | Setting |
 |---|---|
 | Branch deletion | Blocked |
 | Non-fast-forward (force) pushes | Blocked |
-| Pull request before merge | Required; 0 approving reviews; merge, squash and rebase allowed |
-| Required status checks | `CI Success`, `CodeQL`, `redaction-gate` |
+| Pull request before merge | Required; 0 approving reviews; extra approval required for unattributed changes (`require_extra_approval_for_unattributed_changes: true`); merge, squash and rebase allowed |
+| Required status checks | `CI Success`, `CodeQL`, `redaction-gate`, `Integration Tests`, `Combined coverage`, `Testcontainer (PostgreSQL contention proofs)`, `Static analysis`, `State-engine catalog and selector validation` |
 | Branch up to date before merge | Required (`strict_required_status_checks_policy: true`) |
 | Automated code review | Copilot code review requested on each push to a pull request (advisory, not a required check) |
 | Bypass actors | None; the ruleset reports `current_user_can_bypass: never` for an admin account |
 
-`CI Success` is an aggregate job. It fails unless every one of eleven CI job IDs
+`CI Success` is an aggregate job. It fails unless every one of thirteen CI job IDs
 succeeded (§ 2.1), so one required check covers all of them and a renamed job
-cannot silently drop out of protection [EV-604].
+cannot silently drop out of protection [EV-604]. The ruleset also requires
+five `ci.yaml` jobs directly by name: `Integration Tests`, `Combined coverage`,
+`Testcontainer (PostgreSQL contention proofs)`, `Static analysis` and
+`State-engine catalog and selector validation` [EV-601].
 
 The ruleset applies to the default branch. Code on a release branch reaches
 `main` only through a pull request that meets this ruleset, and an image is
@@ -153,7 +157,10 @@ corresponding governance and repository-setting risks are handled through the
 ### 1.5 How the settings were measured
 
 Run on 2026-09-30 with an authenticated maintainer account. All are GET
-requests [EV-601] [EV-602] [EV-612].
+requests [EV-601] [EV-602] [EV-612]. The rulesets list, the `main` ruleset and
+the effective rules on `main` were re-run on 2026-12-07 with an admin account
+[EV-601]; the other rows, and the `release%2F0.8.1` query, are from
+2026-09-30.
 
 | Setting | Command |
 |---|---|
@@ -173,7 +180,7 @@ without a commit.
 |---|---|
 | Governance mode | Single-maintainer mode; no claim of independent human approval [EV-603] |
 | Public-release decision authority | DTA Cloud Engineering; approval record includes approver, date, ref, commit, evidence and exceptions [EV-603] |
-| `main` ruleset bypass | No bypass actors; measured ruleset reported `current_user_can_bypass: never` for an admin account on 2026-09-30 [EV-601] |
+| `main` ruleset bypass | No bypass actors; measured ruleset reported `current_user_can_bypass: never` for an admin account on 2026-12-07 (ruleset last updated 2026-11-24) [EV-601] |
 | Version-tag publication authority | Governance authorises DTA Cloud Engineering. Technically, a `v*` push can trigger the release workflow for any GitHub actor allowed to create that ref; publication still fails unless the target commit has all live `main` required checks [EV-603] [EV-625] |
 | Permission-roster custody | DTA Cloud Engineering holds the GitHub administration record and reviews admin/write access and tag authority. The reviewed public evidence establishes one release-authority role but does not establish a current hosted-permission count; the pack therefore makes no stronger roster claim and does not ask an installer to supply it |
 
@@ -206,6 +213,7 @@ these jobs reports `success` [EV-604]:
 | `Combined coverage` | Requires ordinary, proof and timing-sensitive jobs; validates disjoint manifests, combines 3.14 coverage and enforces every coverage floor |
 | `Testcontainer (PostgreSQL contention proofs)` | `pytest tests/ -m testcontainer -n 0` against real PostgreSQL |
 | `Timing-sensitive tests (Python 3.14)` | Required serial timing-sensitive selection; default tests exclude it |
+| `Landscape long-run proofs` | Three mandatory Landscape mutation-fencing proofs on Python 3.14, each with coverage, through the reusable `landscape-long-run.yml` workflow |
 | `Host-runner unit (docker CLI, non-root filesystem)` | Tests that need a Docker CLI or a non-root user; required skips become failures |
 | `State-engine catalog and selector validation` | Proof catalogues, plugin lifecycle matrix and documentation links |
 | `Azure Container Apps Bicep bundle` | Compiles every Bicep template and parameter file; compiled-template contract test |
@@ -216,36 +224,38 @@ these jobs reports `success` [EV-604]:
 
 A source check at `487ac85a3` proves that the aggregate names all eleven job IDs,
 including the gateway job. No GitHub CI run for this commit was examined, so
-successful execution and a refreshed live-ruleset observation remain release
-evidence to capture; the required check name itself remains
-`CI Success`.
+successful execution remains release evidence to capture. The aggregate's
+check name is `CI Success`; the live ruleset, re-measured on 2026-12-07,
+requires it alongside the checks listed in § 1.3 [EV-601].
 
 A skipped or cancelled job counts as a failure. The `Integration Tests` job
 (tests that may call a live model) runs only on pushes to protected
 branches, after `Test`. It is not part of `CI Success`, but it fails the CI
-workflow run [EV-604] [EV-617]. Automatic image publication after main CI is
+workflow run, and the `main` ruleset requires it by name (§ 1.3) [EV-601]
+[EV-604] [EV-617]. Automatic image publication after main CI is
 currently held; the admitted tag/manual publication paths and their required
 checks are described in § 6.2 [EV-625].
 
 ### 2.2 Gate table
 
-"Blocks merge" means the gate feeds one of the four required status checks
-on `main` (§ 1.3). Pre-commit hooks run on the contributor's machine once
+"Blocks merge" means the gate feeds a required status check on `main`
+(§ 1.3). Pre-commit hooks run on the contributor's machine once
 `pre-commit install` has been run; they block the local commit.
 
 | Gate | What it checks | Runs at | Blocks merge to `main`? | Definition |
 |---|---|---|---|---|
-| actionlint | Workflow syntax and expressions | CI `Static analysis` | Yes (`CI Success`) | [ci.yaml](../../.github/workflows/ci.yaml) [EV-604] |
-| Ruff | Lint rules E, F, W, I, UP, B, SIM, C4, DTZ, T20, RUF; formatting | Pre-commit (changed files, check-only); CI `Static analysis` over `src/ tests/ scripts/ examples/ elspeth-lints/src/` | Yes (`CI Success`) | [.pre-commit-config.yaml](../../.pre-commit-config.yaml), [pyproject.toml](../../pyproject.toml) [EV-604] [EV-606] |
-| mypy | Strict typing (`strict = true`, `warn_unreachable`, `warn_unused_ignores`, pydantic plugin) over `src/` and `elspeth-lints/src/` | Pre-commit; CI `Static analysis` | Yes (`CI Success`) | as above [EV-604] [EV-606] |
-| Contract alignment | Every settings field reaches its runtime counterpart; documented internal defaults; soft-mapping census | Pre-commit (any `src/elspeth` change); CI `Static analysis` | Yes (`CI Success`) | `scripts/check_contracts.py` [EV-606] [EV-607] |
-| Composer skill inventory | The composer skill's tool list matches the registered tools | Pre-commit; CI `Static analysis` | Yes (`CI Success`) | `scripts/cicd/generate_skill_inventory.py` [EV-606] |
-| `elspeth-lints` rules | Project-specific invariants (§ 2.3) | Pre-commit (per rule, on trigger paths); CI `Static analysis` | Yes (`CI Success`), except `trust_tier.tier_model` (§ 2.4) | [ADR-023](../architecture/adr/023-custom-python-ci-analyzer.md) [EV-606] [EV-608] [EV-610] |
-| Lint migration parity | Shadow-mode comparison of migrated lint rules | CI `Static analysis` | Yes (`CI Success`) | `scripts/cicd/parity_harness.py` [EV-604] |
+| actionlint | Workflow syntax and expressions | CI `Static analysis` | Yes (`Static analysis`, `CI Success`) | [ci.yaml](../../.github/workflows/ci.yaml) [EV-604] |
+| Ruff | Lint rules E, F, W, I, UP, B, SIM, C4, DTZ, T20, RUF; formatting | Pre-commit (changed files, check-only); CI `Static analysis` over `src/ tests/ scripts/ examples/ elspeth-lints/src/` | Yes (`Static analysis`, `CI Success`) | [.pre-commit-config.yaml](../../.pre-commit-config.yaml), [pyproject.toml](../../pyproject.toml) [EV-604] [EV-606] |
+| mypy | Strict typing (`strict = true`, `warn_unreachable`, `warn_unused_ignores`, pydantic plugin) over `src/` and `elspeth-lints/src/` | Pre-commit; CI `Static analysis` | Yes (`Static analysis`, `CI Success`) | as above [EV-604] [EV-606] |
+| Contract alignment | Every settings field reaches its runtime counterpart; documented internal defaults; soft-mapping census | Pre-commit (any `src/elspeth` change); CI `Static analysis` | Yes (`Static analysis`, `CI Success`) | `scripts/check_contracts.py` [EV-606] [EV-607] |
+| Composer skill inventory | The composer skill's tool list matches the registered tools | Pre-commit; CI `Static analysis` | Yes (`Static analysis`, `CI Success`) | `scripts/cicd/generate_skill_inventory.py` [EV-606] |
+| `elspeth-lints` rules | Project-specific invariants (§ 2.3) | Pre-commit (per rule, on trigger paths); CI `Static analysis` | Yes (`Static analysis`, `CI Success`), except `trust_tier.tier_model` (§ 2.4) | [ADR-023](../architecture/adr/023-custom-python-ci-analyzer.md) [EV-606] [EV-608] [EV-610] |
+| Lint migration parity | Shadow-mode comparison of migrated lint rules | CI `Static analysis` | Yes (`Static analysis`, `CI Success`) | `scripts/cicd/parity_harness.py` [EV-604] |
+| State-engine catalog and selector validation | Proof catalogues, evidence selectors, plugin lifecycle matrix and state-engine documentation links | CI `State-engine catalog and selector validation`, after `Static analysis` | Yes (`State-engine catalog and selector validation`, `CI Success`) | [ci.yaml](../../.github/workflows/ci.yaml) [EV-601] [EV-604] |
 | Python tests (default selection) | Unit, integration, property, invariant and end-to-end tests (§ 3), on Python 3.14 | CI `Test` | Yes (`CI Success`) | [ci.yaml](../../.github/workflows/ci.yaml) [EV-604] [EV-618] |
-| Coverage floors | Branch-enabled coverage ≥ 85 % overall; `core/landscape` ≥ 92 %, `core/canonical.py` ≥ 99 %, `engine/orchestrator` ≥ 90 %, `contracts` ≥ 62 % | CI `Combined coverage`, after all four Python 3.13 shards | Yes (`CI Success`) | as above [EV-621] |
-| PostgreSQL testcontainer suite | Schema, SQL, locking and deployment acceptance against real PostgreSQL (660 tests, § 3.2) | CI `Testcontainer` | Yes (`CI Success`) | as above [EV-604] [EV-619] |
-| Live-provider integration tests | Integration tests with a model API key | CI `Integration Tests`, push only | No — runs after merge; gates image publication (§ 6.2) | as above [EV-604] [EV-617] [EV-625] |
+| Coverage floors | Branch-enabled coverage ≥ 85 % overall; `core/landscape` ≥ 92 %, `core/canonical.py` ≥ 99 %, `engine/orchestrator` ≥ 90 %, `contracts` ≥ 62 % | CI `Combined coverage`, after the eight Python 3.14 test shards, the proof job and the timing-sensitive job | Yes (`Combined coverage`, `CI Success`) | as above [EV-621] |
+| PostgreSQL testcontainer suite | Schema, SQL, locking and deployment acceptance against real PostgreSQL (660 tests, § 3.2) | CI `Testcontainer` | Yes (`Testcontainer (PostgreSQL contention proofs)`, `CI Success`) | as above [EV-604] [EV-619] |
+| Live-provider integration tests | Integration tests with a model API key | CI `Integration Tests`, push only | Yes (`Integration Tests`). The job runs only on pushes to `main`, `master`, `RC*` and `release/**`, by design; the ruleset reads the check from the push-event run on the pull request's head commit, so that commit is also pushed to a `release/**` branch before merge. It also gates image publication (§ 6.2) | as above [EV-601] [EV-604] [EV-617] [EV-625] |
 | Frontend unit and types | `tsc` over two projects; 238 vitest files | CI `Frontend unit` | Yes (`CI Success`) | as above [EV-604] [EV-620] |
 | Frontend end-to-end | Playwright browser journeys | CI `Frontend E2E` | Yes (`CI Success`) | as above [EV-604] [EV-620] |
 | Dependency audit (`pip-audit`) | Known vulnerabilities in the separately locked root and standalone gateway Python graphs, `--strict`, with each root exception justified in the workflow | CI `Dependency and License Audit` | Yes (`CI Success`) | as above; detail in [10](10-vulnerability-and-supply-chain.md) [EV-604] [EV-707] |

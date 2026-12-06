@@ -20,6 +20,7 @@ from elspeth.web.composer.pipeline_proposal import (
     composition_content_hash,
 )
 from elspeth.web.composer.tools import is_blob_store_only_mutation_tool
+from elspeth.web.composer.tools.discovery import is_proposal_eligible_tool
 from elspeth.web.coordination.contracts import (
     SessionOperationContext,
     SessionOperationKind,
@@ -53,6 +54,19 @@ from elspeth.web.sessions.protocol import (
 
 if TYPE_CHECKING:
     from elspeth.web.sessions.service import SessionServiceImpl
+
+
+def ordinary_rejection_payloads_for_tool(tool_name: str) -> tuple[dict[str, str], ...]:
+    """Return every ordinary rejection payload a proposal for ``tool_name`` may carry.
+
+    The TOOL_NOT_ELIGIBLE refusal states that the tool is never staged for
+    approval, so it binds only to a tool ``is_proposal_eligible_tool`` refuses.
+    The rejection writer and the exact-replay reader both read this one rule.
+    """
+    untagged = ordinary_proposal_rejected_payload()
+    if is_proposal_eligible_tool(tool_name):
+        return (untagged,)
+    return (untagged, ordinary_proposal_rejected_payload(ProposalAcceptanceRefusal.TOOL_NOT_ELIGIBLE))
 
 
 @final
@@ -364,6 +378,8 @@ class _SessionComposerMutations:
             raise KeyError(proposal_id)
         if self._validated_blob_effect_receipt(proposal_row) is not None:
             raise ValueError(f"Proposal {proposal_id} has an applied blob effect and must complete acceptance")
+        if ordinary_proposal_rejected_payload(refusal) not in ordinary_rejection_payloads_for_tool(proposal_row.tool_name):
+            raise AuditIntegrityError(f"Proposal {proposal_id} cannot record refusal {refusal} for tool {proposal_row.tool_name!r}")
         connection.execute(
             insert(proposal_events_table).values(
                 id=event_id,

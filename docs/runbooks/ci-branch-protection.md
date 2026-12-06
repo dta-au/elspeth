@@ -1,7 +1,11 @@
 # CI Branch Protection Runbook
 
-ELSPETH relies on one aggregate required check, `CI Success`, for ordinary CI
-jobs rather than requiring each individual `ci.yaml` job in branch protection.
+Ordinary CI jobs are covered by one aggregate required check, `CI Success`.
+The ruleset also requires five `ci.yaml` jobs directly by name:
+`Integration Tests`, `Combined coverage`, `Testcontainer (PostgreSQL
+contention proofs)`, `Static analysis` and `State-engine catalog and selector
+validation`. `Integration Tests` runs on push only, by design, so a pull
+request's head commit is also pushed to a `release/**` branch before merge.
 The composer redaction policy gate is a separate governance check because it
 lives in its own workflow.
 
@@ -11,8 +15,13 @@ The `main` ruleset should enforce:
 
 - branch deletion blocked
 - non-fast-forward pushes blocked
-- pull requests required before merge
+- pull requests required before merge, with extra approval for unattributed
+  changes
+- branches up to date before merge (strict required status checks)
 - `CI Success` required before merge
+- `Integration Tests`, `Combined coverage`, `Testcontainer (PostgreSQL
+  contention proofs)`, `Static analysis` and `State-engine catalog and
+  selector validation` required before merge
 - `redaction-gate` from the `composer-redaction-gate` workflow required before
   merge
 - Copilot code review optional
@@ -60,6 +69,11 @@ Acceptance check:
 - `main` reports `protected: true`
 - the active branch ruleset targets `~DEFAULT_BRANCH`
 - the ruleset includes a required status check for `CI Success`
+- the ruleset includes required status checks for `Integration Tests`,
+  `Combined coverage`, `Testcontainer (PostgreSQL contention proofs)`,
+  `Static analysis` and `State-engine catalog and selector validation`
 - the ruleset includes the `redaction-gate` job from
   `.github/workflows/composer-redaction-gate.yml` as a required status check
-- pull-request rules remain active
+- pull-request rules remain active, with
+  `require_extra_approval_for_unattributed_changes: true`
+- `strict_required_status_checks_policy` is `true`

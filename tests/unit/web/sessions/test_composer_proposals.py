@@ -1475,6 +1475,90 @@ async def test_reject_composition_proposal_exact_replay_and_conflicting_actor(se
                 )
 
 
+async def _pending_proposal(service, tool_name: str) -> tuple[UUID, UUID]:
+    session_id = (await service.create_session("alice", "Refusal binding", "local")).id
+    async with _session_operation_context(service, session_id, SessionOperationKind.COMPOSE) as context:
+        proposal = await service.create_composition_proposal(
+            session_id=session_id,
+            tool_call_id="call_binding",
+            tool_name=tool_name,
+            summary="Review the proposed tool.",
+            rationale="Requested by the user.",
+            affects=("graph",),
+            arguments_json={},
+            arguments_redacted_json={},
+            base_state_id=None,
+            actor="composer-web:user-alice",
+            session_operation_context=context,
+        )
+    return session_id, proposal.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("tool_name", "binds"), [("set_pipeline", False), ("list_sources", True)], ids=["eligible", "ineligible"])
+async def test_reject_writer_binds_tool_not_eligible_to_an_ineligible_tool(service, tool_name: str, binds: bool) -> None:
+    """The writer records "tool not eligible" only for a tool that is never staged for approval."""
+    session_id, proposal_id = await _pending_proposal(service, tool_name)
+    async with _session_operation_context(service, session_id, SessionOperationKind.PROPOSAL) as context:
+        if binds:
+            rejected = await service.reject_composition_proposal(
+                session_id=session_id,
+                proposal_id=proposal_id,
+                actor="system:proposal-ineligible:user:alice",
+                session_operation_context=context,
+                refusal=ProposalAcceptanceRefusal.TOOL_NOT_ELIGIBLE,
+            )
+            assert rejected.status == "rejected"
+        else:
+            with pytest.raises(AuditIntegrityError, match=r"tool_not_eligible.*set_pipeline"):
+                await service.reject_composition_proposal(
+                    session_id=session_id,
+                    proposal_id=proposal_id,
+                    actor="system:proposal-ineligible:user:alice",
+                    session_operation_context=context,
+                    refusal=ProposalAcceptanceRefusal.TOOL_NOT_ELIGIBLE,
+                )
+    events = await service.list_proposal_events(session_id)
+    if binds:
+        assert [event.event_type for event in events] == ["proposal.created", "proposal.rejected"]
+        assert events[-1].payload["error_code"] == "proposal_tool_not_eligible"
+    else:
+        # Nothing was written: the proposal is still pending, with no terminal event.
+        assert [event.event_type for event in events] == ["proposal.created"]
+        (row,) = await service.list_composition_proposals(session_id)
+        assert row.status == "pending"
+
+
+@pytest.mark.asyncio
+async def test_reject_replay_refuses_a_planted_tool_not_eligible_tag_on_an_eligible_tool(service) -> None:
+    """A stored "tool not eligible" rejection on an eligible tool is not a shape current code writes."""
+    session_id, proposal_id = await _pending_proposal(service, "set_pipeline")
+    actor = "system:proposal-ineligible:user:alice"
+    async with _session_operation_context(service, session_id, SessionOperationKind.PROPOSAL) as context:
+        rejected = await service.reject_composition_proposal(
+            session_id=session_id, proposal_id=proposal_id, actor=actor, session_operation_context=context
+        )
+    tagged = {
+        "schema": "tool_proposal_rejected.v1",
+        "status": "rejected",
+        "operation_status": "failed",
+        "error_code": "proposal_tool_not_eligible",
+    }
+    with service._engine.begin() as conn:
+        conn.execute(update(proposal_events_table).where(proposal_events_table.c.id == str(rejected.audit_event_id)).values(payload=tagged))
+    # Both the tagged and the untagged retry must refuse; the tagged one would otherwise replay as valid.
+    for refusal in (ProposalAcceptanceRefusal.TOOL_NOT_ELIGIBLE, None):
+        async with _session_operation_context(service, session_id, SessionOperationKind.PROPOSAL) as context:
+            with pytest.raises(AuditIntegrityError, match="terminal binding mismatch"):
+                await service.reject_composition_proposal(
+                    session_id=session_id,
+                    proposal_id=proposal_id,
+                    actor=actor,
+                    session_operation_context=context,
+                    refusal=refusal,
+                )
+
+
 @pytest.mark.asyncio
 async def test_reject_composition_proposal_is_forward_only(service) -> None:
     session_id = (await service.create_session("alice", "Reject composition proposal", "local")).id

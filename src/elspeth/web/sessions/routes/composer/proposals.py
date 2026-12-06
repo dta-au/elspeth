@@ -454,9 +454,12 @@ async def accept_composition_proposal(
                 raise HTTPException(
                     status_code=422,
                     detail={
-                        "success": False,
-                        "error_code": "proposal_tool_not_eligible",
-                        "error": "This tool cannot be accepted from a stored proposal.",
+                        "detail": (
+                            "This tool cannot be accepted from a stored proposal, so nothing was applied. "
+                            "The proposal has been automatically rejected."
+                        ),
+                        "error_type": "proposal_tool_not_eligible",
+                        "tool_name": proposal.tool_name,
                     },
                 )
 

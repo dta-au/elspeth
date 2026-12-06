@@ -235,7 +235,7 @@ from elspeth.web.sessions.models import (
     session_operation_receipts_table,
     sessions_table,
 )
-from elspeth.web.sessions.mutation_capabilities import _SessionComposerMutationTransaction
+from elspeth.web.sessions.mutation_capabilities import _SessionComposerMutationTransaction, ordinary_rejection_payloads_for_tool
 from elspeth.web.sessions.operation_receipts import (
     bind_operation_receipt,
     read_operation_receipt,
@@ -4910,11 +4910,7 @@ class SessionServiceImpl:
                         or terminal_rows[0].event_type != "proposal.rejected"
                         or row.audit_event_id != terminal_rows[0].id
                         or row.committed_state_id is not None
-                        or terminal_rows[0].payload
-                        not in (
-                            ordinary_proposal_rejected_payload(),
-                            ordinary_proposal_rejected_payload(ProposalAcceptanceRefusal.TOOL_NOT_ELIGIBLE),
-                        )
+                        or terminal_rows[0].payload not in ordinary_rejection_payloads_for_tool(row.tool_name)
                     ):
                         raise AuditIntegrityError("rejected proposal terminal binding mismatch")
                     if terminal_rows[0].actor == actor and terminal_rows[0].payload == expected_payload:

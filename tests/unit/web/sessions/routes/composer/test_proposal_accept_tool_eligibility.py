@@ -75,8 +75,9 @@ def test_accept_rejects_ineligible_stored_tool_without_dispatch(
     assert dispatched == []
     assert response.status_code == 422, response.text
     assert response.content == (
-        b'{"detail":{"success":false,"error_code":"proposal_tool_not_eligible",'
-        b'"error":"This tool cannot be accepted from a stored proposal."}}'
+        b'{"detail":{"detail":"This tool cannot be accepted from a stored proposal, so nothing was applied. '
+        b'The proposal has been automatically rejected.","error_type":"proposal_tool_not_eligible",'
+        b'"tool_name":"' + tool_name.encode() + b'"}}'
     )
 
     # Read the persisted session again over HTTP, independently of acceptance.
