@@ -85,7 +85,7 @@ Measured from the repository ruleset `main` (id 12348893, enforcement
 | Branch deletion | Blocked |
 | Non-fast-forward (force) pushes | Blocked |
 | Pull request before merge | Required; 0 approving reviews; extra approval required for unattributed changes (`require_extra_approval_for_unattributed_changes: true`); merge, squash and rebase allowed |
-| Required status checks | `CI Success`, `CodeQL`, `redaction-gate`, `Integration Tests`, `Combined coverage`, `Testcontainer (PostgreSQL contention proofs)`, `Static analysis`, `State-engine catalog and selector validation` |
+| Required status checks | `CI Success`, `Integration Tests`, `Combined coverage`, `Testcontainer (PostgreSQL contention proofs)`, `Static analysis`, `State-engine catalog and selector validation`. CodeQL and the composer redaction gate run but are not required status checks (ruleset updated 2026-11-24) |
 | Branch up to date before merge | Required (`strict_required_status_checks_policy: true`) |
 | Automated code review | Copilot code review requested on each push to a pull request (advisory, not a required check) |
 | Bypass actors | None; the ruleset reports `current_user_can_bypass: never` for an admin account |
@@ -262,8 +262,8 @@ checks are described in § 6.2 [EV-625].
 | Dependency audit (`npm audit`) | Known vulnerabilities in the frontend and root npm lockfiles, any severity | CI `Dependency and License Audit` | Yes (`CI Success`) | as above; detail in [10](10-vulnerability-and-supply-chain.md) [EV-604] [EV-707] [EV-720] |
 | Licence check | Fails on GPL or AGPL dependencies in both locked Python graphs and retains both reports | CI `Dependency and License Audit` | Yes (`CI Success`) | as above [EV-604] [EV-707] |
 | Assembled gateway image qualification | Frozen tests and conformance; built-image High/Critical Trivy refusal, exact-revision and fixed UID/GID checks, and read-only external conformance | CI `Gateway (locked tests and image)` | Yes (`CI Success`) | [ci.yaml](../../.github/workflows/ci.yaml), `tests/unit/cicd/test_gateway_supply_chain.py` [EV-604] [EV-617] [EV-722] |
-| CodeQL | Python, `security-extended` query suite; tests and lint fixtures excluded; also weekly on schedule | CI `Analyze Python`, protected-branch push, same-repository pull request and Monday schedule; fork pull requests skip the job | Yes (`CodeQL`) | [codeql.yaml](../../.github/workflows/codeql.yaml), [codeql-config.yml](../../.github/codeql/codeql-config.yml) [EV-612] |
-| Composer redaction gate | A change to the redaction snapshot is classified as weakening or strengthening; the matching label, and a rationale for a weakening, are required | Pull request (also re-runs on label and description edits) | Yes (`redaction-gate`) | [composer-redaction-gate.yml](../../.github/workflows/composer-redaction-gate.yml), [policy guide](../guides/redaction-policy-changes.md) [EV-613] |
+| CodeQL | Python, `security-extended` query suite; tests and lint fixtures excluded; also weekly on schedule | CI `Analyze Python`, protected-branch push, same-repository pull request and Monday schedule; fork pull requests skip the job | No; not a required status check (ruleset updated 2026-11-24) | [codeql.yaml](../../.github/workflows/codeql.yaml), [codeql-config.yml](../../.github/codeql/codeql-config.yml) [EV-612] |
+| Composer redaction gate | A change to the redaction snapshot is classified as weakening or strengthening; the matching label, and a rationale for a weakening, are required | Pull request (also re-runs on label and description edits) | No; not a required status check (ruleset updated 2026-11-24) | [composer-redaction-gate.yml](../../.github/workflows/composer-redaction-gate.yml), [policy guide](../guides/redaction-policy-changes.md) [EV-613] |
 | Telemetry backfill trailer (retired) | Retired in 0.8.21: the cohort backfill it attributed is complete | — | No | [EV-614] |
 | Additional judge lint diagnostics | Deterministic rolling 30-day operator-override signal for judged suppressions; live judge-quality validation is operator opt-in through the CLI | Push and pull request for C3 only | No — advisory by design and outside the standard enforcement package | [enforce-allowlist-judge-gates.yaml](../../.github/workflows/enforce-allowlist-judge-gates.yaml), [manual corpus guide](../../config/cicd/judge-quality-corpus/README.md) [EV-611] |
 | Trust-tier model | Defensive patterns and upward imports that hide bugs; signed suppressions (§ 2.4) | Pre-commit ratchet; operator verification | Not a CI gate by design ([AGENTS.md](../../AGENTS.md#operator-signature-verification-tier-model-allowlist-signing)); track resulting risk in [15](15-risk-register.md) | `scripts/trust_tier_ratchet.py` [EV-610] |
@@ -547,11 +547,12 @@ workflow [EV-625] [EV-626].
 For admitted version-tag or manual publication, the required-check gate,
 `scripts/cicd/check_release_required_checks.py`, reads the live `main`
 ruleset, takes its required status checks, and refuses to publish unless the
-image commit has successful evidence for every one. Only a missing PR-only
-context (the redaction gate) may use the verified merged PR's
-exact source head, with an identical tree and trusted workflow provenance.
-CI/CodeQL and unknown contexts remain exact-image requirements; direct pending
-or failed checks cannot be replaced. Unproven evidence stops the job [EV-625].
+image commit has successful evidence for every one. Only a missing context
+from a known pull-request-only workflow (the redaction gate, when the ruleset
+requires it) may use the verified merged PR's exact source head, with an
+identical tree and trusted workflow provenance. Every other required context,
+known or unknown, remains an exact-image requirement; direct pending or failed
+checks cannot be replaced. Unproven evidence stops the job [EV-625].
 The [publication proof guide](../maintainer/release-check-evidence.md) describes
 the accepted lineage, event binding and conservative refusal cases.
 
