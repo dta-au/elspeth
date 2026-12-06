@@ -366,6 +366,104 @@ def test_dataverse_reconciles_lost_commit_before_any_retry(
     assert new_commits == ([(0, SinkEffectAttemptState.RETURNED)] if existing_name is None else [])
 
 
+class _LookupInterruptedError(RuntimeError):
+    pass
+
+
+class _LookupFailsOnceClient(_TracingDataverseClient):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fail_next_lookup = True
+
+    def get_page(self, url: str, *, annotations: tuple[str, ...] = ()) -> DataversePageResponse:
+        if self.fail_next_lookup:
+            self.fail_next_lookup = False
+            self.calls.append(("get", self._key(url)))
+            raise _LookupInterruptedError("lookup interrupted before it returned")
+        return super().get_page(url, annotations=annotations)
+
+
+def test_dataverse_member_stays_fresh_after_a_lost_fresh_reconcile(setup: RecorderSetup, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A lookup that never returned wrote nothing, so the resumed member is still fresh
+    # and updates the differing record once.
+    client = _LookupFailsOnceClient()
+    client.records[_KEY] = {"emailaddress1": _KEY, "fullname": "Old Name"}
+    sink = _dataverse_sink(monkeypatch, client)
+    request = _request(setup, sink.name, dict(_ROW))
+    effects = setup.factory.execution.sink_effects
+
+    with pytest.raises(_LookupInterruptedError):
+        SinkEffectCoordinator(
+            factory=setup.factory,
+            worker_id=setup.coordination_token.worker_id,
+            coordination_token=setup.coordination_token,
+        ).execute(request, sink)
+
+    before = [attempt for attempt in effects.get_attempts_for_run(setup.run_id) if attempt.member_ordinal is not None]
+    assert [(attempt.action, attempt.member_ordinal, attempt.state) for attempt in before] == [
+        (SinkEffectAttemptAction.RECONCILE, 0, SinkEffectAttemptState.RESPONSE_LOST)
+    ]
+    assert client.patch_count_by_key == {}
+
+    result = SinkEffectCoordinator(
+        factory=setup.factory,
+        worker_id=setup.coordination_token.worker_id,
+        coordination_token=setup.coordination_token,
+    ).execute(request, sink)
+
+    assert result.effect.effect_id == before[0].effect_id
+    assert result.effect.state is SinkEffectState.FINALIZED
+    assert client.calls == [("get", _KEY), ("get", _KEY), ("upsert", _KEY)]
+    assert client.patch_count_by_key == {_KEY: 1}
+    assert client.records == {_KEY: _EXPECTED_RECORD}
+
+
+def test_freshness_is_decided_from_each_members_own_history(setup: RecorderSetup, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Member 0's lost commit ends freshness for member 0 only. Member 1 was never attempted,
+    # so on resume it is fresh and updates its differing record.
+    other_key = "b@example.com"
+    client = _TracingDataverseClient()
+    client.records[other_key] = {"emailaddress1": other_key, "fullname": "Old Name"}
+    sink = _dataverse_sink(monkeypatch, client)
+    sink_id = register_test_node(setup.factory.data_flow, setup.run_id, "sink", node_type=NodeType.SINK, plugin_name=sink.name)
+    request = _batch_request(setup, sink_id, [dict(_ROW), {"email": other_key, "name": "Other Name"}])
+    effects = setup.factory.execution.sink_effects
+
+    def lose_first_commit_response(seam: SinkEffectExecutionSeam) -> None:
+        if seam is SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN:
+            raise SinkEffectInjectedFault(seam)
+
+    with pytest.raises(SinkEffectInjectedFault):
+        SinkEffectCoordinator(
+            factory=setup.factory,
+            worker_id=setup.coordination_token.worker_id,
+            coordination_token=setup.coordination_token,
+            fault_hook=lose_first_commit_response,
+        ).execute(request, sink)
+
+    assert client.calls == [("get", _KEY), ("upsert", _KEY)]
+    assert [
+        (attempt.member_ordinal, attempt.state)
+        for attempt in effects.get_attempts_for_run(setup.run_id)
+        if attempt.action is SinkEffectAttemptAction.COMMIT
+    ] == [(0, SinkEffectAttemptState.RESPONSE_LOST)]
+
+    client.calls.clear()
+    result = SinkEffectCoordinator(
+        factory=setup.factory,
+        worker_id=setup.coordination_token.worker_id,
+        coordination_token=setup.coordination_token,
+    ).execute(request, sink)
+
+    assert result.effect.state is SinkEffectState.FINALIZED
+    assert client.calls == [("get", _KEY), ("get", other_key), ("upsert", other_key)]
+    assert client.patch_count_by_key == {_KEY: 1, other_key: 1}
+    assert client.records == {
+        _KEY: _EXPECTED_RECORD,
+        other_key: {"emailaddress1": other_key, "fullname": "Other Name"},
+    }
+
+
 class _BoundFlowPost(SinkEffectHTTPPost):
     def __init__(self, context: SinkEffectHTTPBindContext, flow: power_automate._Flow) -> None:
         self._context = context

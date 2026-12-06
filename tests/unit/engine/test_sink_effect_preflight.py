@@ -26,6 +26,7 @@ from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
     AuditExportFormat,
+    FreshMemberReconcileCapability,
     MemberSinkEffectCapability,
     ResolvedSinkEffectMode,
     RestagingSinkEffectCapability,
@@ -120,6 +121,12 @@ class _MemberEffectCapableSink(EffectCapableSink, MemberSinkEffectCapability):
 class _RestagingEffectCapableSink(EffectCapableSink, RestagingSinkEffectCapability):
     def restage_effect(self, *args: object) -> None:
         del args
+
+
+class _FreshMemberEffectCapableSink(_MemberEffectCapableSink, FreshMemberReconcileCapability):
+    def reconcile_fresh_member_effect(self, *args: object) -> SinkEffectReconcileResult:
+        del args
+        raise AssertionError("preflight must not invoke member effects")
 
 
 def _audit_export_binding(sink_name: str, sink: object, mode: str | None) -> object:
@@ -470,6 +477,58 @@ def test_nominal_member_capability_requires_concrete_methods() -> None:
             _IncompleteMemberSink,
             "write",
             SinkEffectInputKind.PIPELINE_MEMBERS,
+        )
+
+
+def test_nominal_fresh_member_capability_requires_concrete_method() -> None:
+    # Declaring the fresh-member opt-in without implementing it is refused at preflight,
+    # not at the first fresh member of a run.
+    class _IncompleteFreshMemberSink(_MemberEffectCapableSink, FreshMemberReconcileCapability):
+        pass
+
+    with pytest.raises(SinkEffectCapabilityError, match="fresh member reconciliation"):
+        validate_sink_effect_type_capability(
+            _IncompleteFreshMemberSink,
+            "write",
+            SinkEffectInputKind.PIPELINE_MEMBERS,
+        )
+    with pytest.raises(SinkEffectCapabilityError, match="fresh member reconciliation"):
+        validate_pipeline_sink_effect_capabilities(
+            cast("dict[str, Any]", {"output": _IncompleteFreshMemberSink()}),
+            configured_modes={"output": "write"},
+            required_input_kind=SinkEffectInputKind.PIPELINE_MEMBERS,
+        )
+
+
+def test_admission_fingerprint_rejects_fresh_member_method_replacement() -> None:
+    # The coordinator calls reconcile_fresh_member_effect, so admission must bind it like every
+    # other entry point. Only that method differs between the two classes.
+    class _ReplacedFreshMethodSink(_FreshMemberEffectCapableSink):
+        def reconcile_fresh_member_effect(self, *args: object) -> SinkEffectReconcileResult:
+            del args
+            raise AssertionError("replaced after admission")
+
+    sink = _FreshMemberEffectCapableSink()
+    sinks = cast("dict[str, Any]", {"output": sink})
+    admission = validate_pipeline_sink_effect_capabilities(
+        sinks,
+        configured_modes={"output": "write"},
+        required_input_kind=SinkEffectInputKind.PIPELINE_MEMBERS,
+    )
+    require_sink_effect_admission(
+        sinks,
+        configured_modes={"output": "write"},
+        required_input_kind=SinkEffectInputKind.PIPELINE_MEMBERS,
+        admission=admission,
+    )
+    sink.__class__ = _ReplacedFreshMethodSink
+
+    with pytest.raises(SinkEffectCapabilityError, match="does not bind"):
+        require_sink_effect_admission(
+            sinks,
+            configured_modes={"output": "write"},
+            required_input_kind=SinkEffectInputKind.PIPELINE_MEMBERS,
+            admission=admission,
         )
 
 
