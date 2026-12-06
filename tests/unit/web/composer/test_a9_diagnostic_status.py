@@ -35,6 +35,7 @@ from elspeth.web.composer.audit_storage import (
 from elspeth.web.composer.authority_hashing import project_composer_authority_payload
 from elspeth.web.composer.diagnostic_evidence import (
     ComposerDiagnosticEvidence,
+    DiagnosticEvidenceIdentity,
     build_private_tool_evidence,
     diagnostic_evidence_identity,
 )
@@ -65,7 +66,10 @@ _EXPECTED_STATUSES: dict[str, frozenset[str]] = {
     "operation-failure": frozenset({"operation_failure"}),
     "planner-response": frozenset({"received_response"}),
 }
-_EVERY_STATUS = sorted(frozenset().union(*_EXPECTED_STATUSES.values()) | {"not_a_status"})
+# Spellings used elsewhere (rejection codes, batch dispositions, older fixtures)
+# that no evidence writer stores; every domain must refuse them.
+_RETIRED_SPELLINGS = frozenset({"refused", "argument_error", "received", "failure"})
+_EVERY_STATUS = sorted(frozenset().union(*_EXPECTED_STATUSES.values()) | {"not_a_status"} | _RETIRED_SPELLINGS)
 
 
 def _tool_evidence(status: str, *, tool_name: str = "upsert_node") -> ComposerDiagnosticEvidence:
@@ -256,6 +260,13 @@ def test_producer_record_round_trips(producer: Callable[[], object], domain: str
 
 
 @pytest.mark.parametrize(("producer", "domain", "produced_status"), _PRODUCERS)
+def test_each_domain_admits_exactly_its_writers_statuses(producer: Callable[[], object], domain: str, produced_status: str) -> None:
+    original = _read(producer())
+    assert original.status == produced_status
+    assert DiagnosticEvidenceIdentity.parse(original.evidence_id).statuses == _EXPECTED_STATUSES[domain]
+
+
+@pytest.mark.parametrize(("producer", "domain", "produced_status"), _PRODUCERS)
 @pytest.mark.parametrize("status", _EVERY_STATUS)
 def test_stored_status_is_admitted_only_in_its_domain(
     producer: Callable[[], object], domain: str, produced_status: str, status: str
@@ -417,6 +428,7 @@ _RELEASED_RECORDS = [
     (f"planner-response:{_NAMESPACE}:2:0", "received_response"),
     (f"planner-response:{_NAMESPACE}:2:31", "received_response"),
     (f"planner-response:{_NAMESPACE}:2:summary", "received_response"),
+    (f"planner-response:{_NAMESPACE}:17:15", "received_response"),
     (f"planner-response:{_GATEWAY_NAMESPACE}:1:0", "received_response"),
     (f"planner-response:{_GATEWAY_NAMESPACE}:1:summary", "received_response"),
 ]
