@@ -335,6 +335,7 @@ def test_textract_pipeline_uses_real_runtime_and_durable_audit(
         "proof_source": "response_field",
         "http_status": 200,
         "cache_status": "live",
+        "flight_id": state.state_id,
     }
     calls = read.query.get_calls(state.state_id)
     assert [call.call_index for call in calls] == [0, 1, 2, 3, 4]

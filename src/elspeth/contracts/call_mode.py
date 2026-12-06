@@ -12,6 +12,7 @@ from elspeth.contracts.freeze import deep_freeze
 
 if TYPE_CHECKING:
     from elspeth.contracts import SourceProtocol
+    from elspeth.contracts.audit import NodeState
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +144,10 @@ class CallModeSession(Protocol):
         current_operation_id: str | None,
     ) -> SourceCallParentIdentity:
         """Bind current parent to one source parent before request matching."""
+        ...
+
+    def source_node_state(self, *, current_state_id: str) -> NodeState:
+        """Read the exact source row state, including a follower with no call."""
         ...
 
     def archived_call_request(

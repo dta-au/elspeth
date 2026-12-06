@@ -387,6 +387,10 @@ class ExecutionRepository:
         """Get a node state by ID."""
         return self.node_states.get_node_state(state_id)
 
+    def source_state_id_for_current_state(self, *, source_run_id: str, current_state_id: str) -> str:
+        """Read the exact source state for a replay row, including call-free followers."""
+        return self.calls.source_state_id_for_current_state(source_run_id=source_run_id, current_state_id=current_state_id)
+
     def get_max_node_state_attempts(self, run_id: str, token_ids: Sequence[str], *, step_index: int | None = None) -> dict[str, int]:
         """Max ``node_states.attempt`` per token (F1 resume attempt-offset derivation)."""
         return self.node_states.get_max_node_state_attempts(run_id, token_ids, step_index=step_index)

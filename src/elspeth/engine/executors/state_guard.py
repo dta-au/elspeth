@@ -276,18 +276,34 @@ class NodeStateGuard:
 
         # An exception occurred and the state was never completed.
         # Auto-complete as FAILED so the audit trail has a terminal record.
-        #
-        # ADR-010 §Decision 1: nominal AuditEvidenceBase check. Classes must
-        # explicitly inherit to contribute structured context; see ADR-010
-        # §Alternative 3 for the security rationale (accidental-match spoofing
-        # was the reason we did not use a structural Protocol here).
-        context, evidence_failure = self._extract_audit_evidence_context(exc_val)
+        if exc_val is None:
+            raise OrchestrationInvariantError("NodeStateGuard received an exception type without an exception value.")
+        self.complete_failed_exception(exc_val, duration_ms=duration_ms, phase=self._auto_fail_phase)
 
-        exc_message = render_exception_message(exc_val) if exc_val is not None else exc_type.__name__
+    def complete_failed_exception(
+        self,
+        exc: BaseException,
+        *,
+        duration_ms: float,
+        phase: NodeStateAutoFailPhase | None,
+    ) -> None:
+        """Persist a raised failure using the same nominal evidence path as auto-fail.
+
+        Executors pass ``phase=None`` to preserve a phase-less explicit failure
+        record. Automatic failures use the guard's configured phase.
+        """
+        if self._state is None or self._completed or self._terminal_persisted:
+            raise OrchestrationInvariantError("Cannot complete an unopened or terminal node state from an exception.")
+        # ADR-010 §Decision 1: only nominal AuditEvidenceBase implementations
+        # contribute structured context; serialization failures cannot strand
+        # the state OPEN.
+        context, evidence_failure = self._extract_audit_evidence_context(exc)
+        exc_type = type(exc)
+        exc_message = render_exception_message(exc)
         exc_error = ExecutionError(
             exception=exc_message,
             exception_type=exc_type.__name__,
-            phase=self._auto_fail_phase,
+            phase=phase,
             context=context,
         )
         try:

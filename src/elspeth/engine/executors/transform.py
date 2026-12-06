@@ -11,7 +11,6 @@ from pydantic import ValidationError
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts import (
     BatchTransformRuntime,
-    ExecutionError,
     TokenInfo,
     TransformProtocol,
     TransformResult,
@@ -64,7 +63,7 @@ from elspeth.engine.executors.declaration_dispatch import (
 from elspeth.engine.executors.declared_input_miss import classify_declared_input_miss, declared_input_proof_entry
 from elspeth.engine.executors.declared_output_types import verify_produced_output_types
 from elspeth.engine.executors.non_canonical_output import non_canonical_output_violation, output_validation_violation
-from elspeth.engine.executors.state_guard import NodeStateGuard, render_exception_message
+from elspeth.engine.executors.state_guard import NodeStateGuard
 from elspeth.engine.spans import SpanFactory
 
 if TYPE_CHECKING:
@@ -974,11 +973,7 @@ class TransformExecutor:
                         raise RuntimeError(f"Failed to evict timed-out submission for token {token.token_id}") from evict_err
                     finally:
                         self._verify_ownership_before_terminal_audit()
-                        guard.complete(
-                            NodeStateStatus.FAILED,
-                            duration_ms=duration_ms,
-                            error=ExecutionError(exception=render_exception_message(e), exception_type=type(e).__name__),
-                        )
+                        guard.complete_failed_exception(e, duration_ms=duration_ms, phase=None)
                     raise
 
                 self._verify_ownership_before_terminal_audit()
