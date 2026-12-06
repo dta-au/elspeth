@@ -458,9 +458,7 @@ async def test_legacy_persistence_summarizes_duplicate_consumer_facts(
             "graph_repair_suggestions": [
                 {
                     "code": "duplicate_connection_consumer",
-                    "connection": key_canary,
-                    "reason": "One connection feeds one processing node, and the validation error lists its readers. "
-                    "A routing_only rewire preserves a transform's options.",
+                    "reason": key_canary,
                 }
             ],
         },
@@ -514,7 +512,6 @@ async def test_legacy_persistence_summarizes_duplicate_consumer_facts(
     assert persisted_facts == [
         {
             "code": "<redacted-response-text>",
-            "connection": "<redacted-response-text>",
             "reason": "<redacted-response-text>",
         }
     ]

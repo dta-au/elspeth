@@ -264,6 +264,7 @@ def test_an_old_shape_repair_suggestion_is_refused_by_the_closed_response_model(
 
     rejected = {".".join(str(part) for part in error["loc"]) for error in raised.value.errors()}
     assert rejected == {
+        "validation.graph_repair_suggestions.0.connection",
         "validation.graph_repair_suggestions.0.strategy",
         "validation.graph_repair_suggestions.0.tool_sequence",
         "validation.graph_repair_suggestions.0.affected_consumers",
@@ -279,16 +280,17 @@ def test_an_old_shape_repair_suggestion_under_a_declarative_policy_degrades_with
     assert key_canary not in json.dumps(result, sort_keys=True)
 
 
-def test_an_obsolete_consumer_list_alone_is_refused_by_the_closed_response_model() -> None:
+@pytest.mark.parametrize(("key", "value"), [("affected_consumers", [{"id": "t1"}]), ("connection", "shared")])
+def test_an_obsolete_repair_field_alone_is_refused_by_the_closed_response_model(key: str, value: object) -> None:
     response = _old_shape_repair_response("unused")
     [entry] = response["validation"]["graph_repair_suggestions"]
-    del entry["strategy"], entry["tool_sequence"]
-    entry["affected_consumers"] = [{"id": "t1"}]
+    del entry["strategy"], entry["tool_sequence"], entry["affected_consumers"], entry["connection"]
+    entry[key] = value
 
     with pytest.raises(ValidationError) as raised:
         redact_tool_call_response("set_source", response, telemetry=NoopRedactionTelemetry())
 
-    assert [error["loc"] for error in raised.value.errors()] == [("validation", "graph_repair_suggestions", 0, "affected_consumers")]
+    assert [error["loc"] for error in raised.value.errors()] == [("validation", "graph_repair_suggestions", 0, key)]
 
 
 # ``data`` is a declared known response key for upsert_node, so the projection
@@ -788,9 +790,9 @@ def test_get_blob_content_populated_validation_envelope_redacts_external_scalars
     element, so a key-name drift between the builder and the shadow model would
     pass them silently; this test fails loudly on such drift.
 
-    It also pins the stored form of the duplicate-consumer facts: every string,
-    the consumer ids included, is summarized like other externally derived
-    text. Closed booleans, severity, and counts remain useful.
+    It also pins the stored form of the duplicate-consumer hint: both strings
+    are summarized like other response text. Closed booleans, severity, and
+    counts remain useful.
     """
     response = {
         "success": True,
@@ -830,8 +832,7 @@ def test_get_blob_content_populated_validation_envelope_redacts_external_scalars
             "graph_repair_suggestions": [
                 {
                     "code": "duplicate_connection_consumer",
-                    "connection": "shared",
-                    "reason": "One connection feeds one processing node, and the validation error lists its readers. "
+                    "reason": "One connection feeds one processing node; each duplicate_connection_consumer error names its connection and readers. "
                     "A routing_only rewire preserves a transform's options.",
                 },
             ],
@@ -864,7 +865,6 @@ def test_get_blob_content_populated_validation_envelope_redacts_external_scalars
     assert result["validation"]["graph_repair_suggestions"] == [
         {
             "code": "<redacted-response-text>",
-            "connection": "<redacted-response-text>",
             "reason": "<redacted-response-text>",
         }
     ]
