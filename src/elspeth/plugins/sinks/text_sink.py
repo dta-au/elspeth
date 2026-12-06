@@ -82,7 +82,7 @@ class TextSink(BaseSink):
     name = "text"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:e1f45b3dd430936a"
+    source_file_hash: str | None = "sha256:9c2bd766130f5883"
     config_model = TextSinkConfig
     supports_resume = True
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
@@ -349,17 +349,17 @@ class TextSink(BaseSink):
                 plugin_name=cls.name,
                 issue_code=issue_code,
                 summary=(
-                    "The text sink writes one LF-delimited record per row, so a value whose line breaks are content "
-                    "cannot go straight into it — rows containing CR or LF are diverted; single-line rows can still publish. Two remedies: "
-                    "put line_explode between the producer and this sink and set field to line_explode's output_field, "
-                    "which writes one line per line; or send the value to the document sink instead, which writes one "
-                    "row's whole value to the file byte-for-byte with its line breaks preserved. "
-                    "The document sink accepts a single report row per file, not paginated reports: multiple pages "
-                    "delivered together are diverted without a file; if a first page already published, later pages divert."
+                    "The text sink writes one LF-delimited record per row. A value containing CR or LF is diverted; "
+                    "single-line values still publish. The producer of this field can emit multi-line values."
                 ),
                 suggested_fixes=(
-                    "Insert a line_explode transform before this sink and point the sink's field at its output_field.",
-                    "Replace this sink with the document sink only for one whole document row per file; configure report_assemble to flush once at end of source, not paginate.",
+                    "Typical composition when each line should become its own record: line_explode before this sink, "
+                    "with the sink's field set to line_explode's output_field. Not a required placement: the requirement "
+                    "is that every value reaching this sink is a single line.",
+                    "When one whole multi-line value should reach a file unchanged, the document sink writes one row's "
+                    "value byte-for-byte. It takes one report row per file, not paginated reports: pages delivered "
+                    "together divert without a file, and later pages divert once one has published; configure "
+                    "report_assemble to flush once at end of source.",
                 ),
             )
         if issue_code is None:
@@ -370,7 +370,9 @@ class TextSink(BaseSink):
                 composer_hints=(
                     "Set field to the configured field whose value should become each output line; every accepted value must be a string.",
                     "Text values containing CR or LF are rejected rather than escaped, so one input row always maps to exactly one output record.",
-                    "To write multiline values, put line_explode in front and set field to its output_field; values containing CR or LF divert, while single-line values can still publish.",
+                    "Values containing CR or LF divert; single-line values still publish. Typical composition for multiline text: "
+                    "line_explode in front, with field set to its output_field (one record per line). Not a required placement; "
+                    "the document sink writes a whole multiline value instead.",
                     "Choose only utf-8, ascii, latin-1, or cp1252; values not representable in the configured encoding are diverted without leaking their content.",
                     "Use mode: append with collision_policy: append_or_create for append/resume; existing bytes must decode cleanly and end with canonical LF.",
                     "Text is not a generic failure sink because it deliberately writes only one configured field and cannot preserve a rejected row losslessly.",

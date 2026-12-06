@@ -201,19 +201,22 @@ class TestTextSinkSemanticRequirement:
 class TestTextSinkConflictAssistance:
     """A prohibition that names no alternative is what produced g11."""
 
-    def test_requirement_code_arm_names_both_remedies(self) -> None:
+    def test_requirement_code_arm_names_both_remedies_where_the_planner_asks(self) -> None:
+        """The summary rides UNASKED on the validation entry, so it states facts only; the
+        remedies live in suggested_fixes, which get_plugin_assistance returns on request
+        (the semantic-contract guidance tells the planner to call it)."""
         assistance = TextSink.get_agent_assistance(issue_code="text.field.single_line_text")
         assert assistance is not None
         assert assistance.plugin_name == "text"
         assert assistance.issue_code == "text.field.single_line_text"
-        assert "line_explode" in assistance.summary
-        assert "document" in assistance.summary
-        assert "single report row per file, not paginated reports" in assistance.summary
-        assert "single-line rows can still publish" in assistance.summary
-        assert "later pages divert" in assistance.summary
-        assert assistance.suggested_fixes
+        assert "single-line values still publish" in assistance.summary
+        assert "line_explode" not in assistance.summary
+        assert "document" not in assistance.summary
         assert any("line_explode" in fix for fix in assistance.suggested_fixes)
-        assert any("document" in fix for fix in assistance.suggested_fixes)
+        document_fixes = [fix for fix in assistance.suggested_fixes if "document" in fix]
+        assert len(document_fixes) == 1
+        assert "not paginated reports" in document_fixes[0]
+        assert "later pages divert" in document_fixes[0]
 
     def test_unrelated_issue_code_returns_nothing(self) -> None:
         assert TextSink.get_agent_assistance(issue_code="some.other.code") is None

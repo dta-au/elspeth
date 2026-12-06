@@ -342,7 +342,7 @@ class LineExplode(BaseTransform):
     name = "line_explode"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:37d715d82f80aedb"
+    source_file_hash: str | None = "sha256:454509854b6fa931"
     config_model = LineExplodeConfig
     usage_when_to_use: str = (
         "Use to split one newline-framed text field into rows while preserving the rest of the input "
@@ -440,7 +440,9 @@ class LineExplode(BaseTransform):
                 composer_hints=(
                     "source_field must contain newline-framed, line-compatible, or unconstrained free text — compact text yields a single row with the whole content.",
                     "Producer compatibility: web_scrape with format: 'markdown' or text_separator: '\\n' works; format: 'text' with whitespace separator does NOT.",
-                    "Unconstrained text from llm qualifies. The text sink writes one line per row and diverts values containing CR or LF.",
+                    "Unconstrained llm text qualifies. Typical use when generated multiline text should reach a file one line per row: "
+                    "llm -> line_explode -> text, with the sink's field set to output_field. Not a required placement: "
+                    "the text sink only needs single-line values.",
                     "line_explode splits at line boundaries and does not take a custom delimiter.",
                 ),
             )
@@ -465,6 +467,9 @@ class LineExplode(BaseTransform):
                 "Configure the upstream producer to emit newline-framed text "
                 "(for web_scrape: text_separator: '\\n', or use format: markdown).",
                 "Choose a producer whose output_semantics() declares a text_framing of newline_framed, line_compatible, or unconstrained.",
+                "Typical composition for writing generated text to a file one line per row: llm -> line_explode -> text, "
+                "with source_field set to the llm response_field and the text sink's field set to output_field. "
+                "Not a required placement: any newline-framed, line-compatible or unconstrained producer can feed line_explode.",
             ),
         )
 

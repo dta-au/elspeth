@@ -12,6 +12,7 @@ from elspeth.contracts import Determinism
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
 from elspeth.contracts.secrets import ResolvedSecret, SecretInventoryItem, SecretScope
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
+from elspeth.plugins.sinks.text_sink import TextSink
 from elspeth.plugins.transforms.blob_fetch import BlobFetch
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.dependencies import create_catalog_service
@@ -1057,12 +1058,16 @@ def test_semantic_phase_attributes_a_sink_violation_to_the_sink() -> None:
 
 
 def test_semantic_phase_surfaces_the_sinks_own_remedy_for_a_sink_violation() -> None:
-    """Assistance must route to the SINK registry, and name both repairs.
+    """Assistance must route to the SINK registry, and both repairs must stay reachable.
 
     ``assistance_suggestion_for`` looked the consumer up with
     get_transform_by_name unconditionally; the two registries are separate, so
     that raised for every sink consumer. A prohibition with no alternative is
     what produced g11 in the first place, so the arm has to actually arrive.
+
+    The summary that arrives here is attached without being asked for, so it
+    states facts only; the two repairs live in the same assistance's
+    suggested_fixes, which the planner reads on request.
     """
     state = _llm_to_text_sink_state()
     secret_state = SecretValidatedState(policy=_policy(state), all_secret_refs=(), env_ref_names=frozenset())
@@ -1071,9 +1076,13 @@ def test_semantic_phase_surfaces_the_sinks_own_remedy_for_a_sink_violation() -> 
 
     assert isinstance(result, PhaseFailure)
     suggestion = result.errors[0].suggestion
-    assert suggestion is not None, "the text sink owns a remedy for this requirement_code and it must reach the ledger"
-    assert "line_explode" in suggestion
-    assert "document" in suggestion
+    assert suggestion is not None, "the text sink owns assistance for this requirement_code and it must reach the ledger"
+    assert "single-line values still publish" in suggestion
+    assert "line_explode" not in suggestion
+    assistance = TextSink.get_agent_assistance(issue_code="text.field.single_line_text")
+    assert assistance is not None
+    assert any("line_explode" in fix for fix in assistance.suggested_fixes)
+    assert any("document" in fix for fix in assistance.suggested_fixes)
 
 
 def test_semantic_phase_keeps_the_output_qualifier_on_a_sink_advisory() -> None:
