@@ -1,7 +1,7 @@
 """Narrative builder for the audit-readiness Explain view.
 
 Generates deterministic prose describing what ELSPETH will record when
-the composition runs. No LLM call; same composition + retention → same text.
+the composition runs. No LLM call; same composition → same text.
 
 Layer: L3 (application).
 """
@@ -12,11 +12,16 @@ from elspeth.web.audit_readiness.models import PluginPolicyReadinessSnapshot
 from elspeth.web.audit_readiness.service import PLUGIN_HOSTING_NODE_TYPES
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec
 
+# Payload purge is not available in this release, so the narrative states
+# that stored payloads are kept rather than quoting a retention period.
+RETENTION_NARRATIVE_LINE = (
+    "Retention: payload purge is not available in this release, so stored payloads are kept. Row-level hashes are retained indefinitely."
+)
+
 
 def build_narrative(
     state: CompositionState,
     *,
-    retention_days: int,
     plugin_policy_readiness: PluginPolicyReadinessSnapshot | None = None,
 ) -> str:
     lines: list[str] = [
@@ -46,7 +51,7 @@ def build_narrative(
     lines.extend(
         [
             "",
-            f"Retention: {retention_days} days by default. This applies to stored payloads; row-level hashes are retained indefinitely.",
+            RETENTION_NARRATIVE_LINE,
             "",
             "Run metadata: when, who (you), and which plugin versions were in use at run time.",
             "",
@@ -64,7 +69,7 @@ def _describe_source(plugin: str, *, source_name: str) -> str:
         return (
             f"{prefix} — one generated row from one authored prompt at a non-deterministic external LLM boundary. "
             "The audit trail records the source_load operation and its prompt and response evidence, including the served "
-            "model, provider-reported usage, timestamp, and row lineage under the payload retention policy."
+            "model, provider-reported usage, timestamp, and row lineage."
         )
     if plugin == "csv":
         return f"{prefix} — each row from the CSV input. SHA-256 hash recorded for the source file and for each row."
@@ -106,8 +111,8 @@ def _describe_plugin_node(node: NodeSpec) -> str:
     if plugin == "web_scrape":
         return (
             f"- {name} (web scrape) — for each URL: HTTP status, "
-            f"response time, and response body hash. Bytes are stored "
-            f"under the payload retention policy."
+            f"response time, and response body hash. Bytes are kept "
+            f"in the payload store."
         )
     if plugin == "azure_ai_search":
         return (

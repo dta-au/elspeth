@@ -63,7 +63,7 @@ as unavailable.
 payload_store:
   backend: filesystem                           # Storage backend
   base_path: examples/retention_purge/runs/payloads  # Where blobs are stored
-  retention_days: 7                             # Days before eligible for purge
+  retention_days: 7                             # Accepted; no effect in this release
 ```
 
 In this release `retention_days` has no effect: payload purge is not available,
