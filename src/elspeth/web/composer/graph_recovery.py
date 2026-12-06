@@ -6,12 +6,14 @@ can execute. It performs no plugin construction, resource discovery or preflight
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import MISSING, dataclass, fields
 from types import MappingProxyType
 from typing import Literal
 
 from pydantic import TypeAdapter, ValidationError
 
+from elspeth.contracts.composer_state import CompositionNodePayload
+from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.literal_values import literal_values
 from elspeth.web.composer.state import (
@@ -98,6 +100,14 @@ _EDGE_SHAPE = TypeAdapter(EdgeSpec)
 _OUTPUT_SHAPE = TypeAdapter(OutputSpec)
 _METADATA_SHAPE = TypeAdapter(PipelineMetadata)
 
+# Storage omits absent optionals, but NodeSpec's constructor requires some of them.
+_, _OPTIONAL_NODE_STORAGE_FIELDS = resolve_payload_schema_key_sets(CompositionNodePayload)
+_ABSENT_NODE_CONSTRUCTOR_FIELDS = tuple(
+    field.name
+    for field in fields(NodeSpec)
+    if field.name in _OPTIONAL_NODE_STORAGE_FIELDS and field.init and field.default is MISSING and field.default_factory is MISSING
+)
+
 
 def _checkpoint_has_owned_sections(state: CompositionState) -> bool:
     """Reject malformed section objects before calling their serializers."""
@@ -135,9 +145,7 @@ def _reconstruct_checkpoint_shapes(state: CompositionState) -> CompositionState:
     for output in state.outputs:
         canonical_json(output.options)
     payload = state.to_dict()
-    # These six NodeSpec fields are required by its Python constructor but
-    # represented by omission when absent on the canonical persistence wire.
-    absent_node_fields = {"condition": None, "routes": None, "fork_to": None, "branches": None, "policy": None, "merge": None}
+    absent_node_fields = dict.fromkeys(_ABSENT_NODE_CONSTRUCTOR_FIELDS)
     reconstructed = CompositionState(
         version=state.version,
         metadata=_METADATA_SHAPE.validate_python(payload["metadata"]),

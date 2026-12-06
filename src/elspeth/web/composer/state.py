@@ -85,6 +85,7 @@ from elspeth.core.config import (
     _RESERVED_EDGE_LABELS,
     _VALID_NODE_NAME_RE,
     CoalesceSettings,
+    QueueSettings,
     ScopeSettings,
     TriggerConfig,
     _validate_connection_or_sink_name,
@@ -199,10 +200,8 @@ _DECLARED_INPUT_FIELDS_OPTION = "required_input_fields"
 _MISSING_DECLARED_INPUT_FIELDS = object()
 _DISCARD_ROUTE_TARGET = "discard"
 _FORK_ROUTE_TARGET = "fork"
-# A queue's entire runtime surface is QueueSettings, whose only field is an
-# optional operator-facing description (elspeth-a5b86149d4). Nothing else may
-# ride in a queue node's options.
-_QUEUE_OPTION_KEYS: frozenset[str] = frozenset({"description"})
+# A queue node's options are limited to fields declared by its runtime model.
+_QUEUE_OPTION_KEYS: frozenset[str] = frozenset(QueueSettings.model_fields)
 # Read from the runtime model rather than copied as literals: these values exist
 # so the two surfaces cannot disagree about what an omitted coalesce field
 # means, and a copied literal would drift silently the day CoalesceSettings
@@ -8881,8 +8880,6 @@ def _serialize_composition_node(node: NodeSpec) -> CompositionNodePayload:
         "on_error": _restore_nullable_text(node.on_error, "node.on_error"),
         "options": _write_config_object(node.options, "node.options"),
     }
-    if node_dict["node_type"] == "coalesce" and (node.policy is None or node.merge is None):
-        raise CompositionNormalizationMismatchError("stored coalesce node must carry its explicit policy and merge")
     if node.condition is not None:
         node_dict["condition"] = _restore_text(node.condition, "node.condition")
     if node.routes is not None:
@@ -8890,10 +8887,7 @@ def _serialize_composition_node(node: NodeSpec) -> CompositionNodePayload:
     if node.fork_to is not None:
         node_dict["fork_to"] = _project_text_array(node.fork_to, "node.fork_to")
     if node.branches is not None:
-        branches = _serialize_branches(node.branches)
-        if node_dict["node_type"] == "row_union" and type(branches) is list and len(branches) == len(set(branches)):
-            raise CompositionNormalizationMismatchError("stored distinct row-union branches must be an object")
-        node_dict["branches"] = branches
+        node_dict["branches"] = _serialize_branches(node.branches)
     if node.policy is not None:
         node_dict["policy"] = _restore_text(node.policy, "node.policy")
     if node.merge is not None:

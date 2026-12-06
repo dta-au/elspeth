@@ -15,6 +15,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from enum import StrEnum
 
 import pytest
 
@@ -29,10 +30,14 @@ from elspeth.contracts.composer_planner_audit import (
 )
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads
+from elspeth.contracts.literal_values import literal_values
 from elspeth.web.composer.audit import (
+    _PRIVATE_CANDIDATE_TERMINAL_STATUSES,
     BufferingRecorder,
     PrivateCandidateDisposition,
     PrivateCandidateStatus,
+    PrivateCandidateStatusWithoutResult,
+    PrivateCandidateStatusWithResult,
     PrivateCandidateWithoutResult,
     PrivateCandidateWithResult,
     PrivatePlannerCandidate,
@@ -176,6 +181,74 @@ def test_planner_attempts_are_buffered_as_immutable_ordered_snapshots() -> None:
 
     assert [attempt.planner_call_ordinal for attempt in snapshot] == [2]
     assert [attempt.planner_call_ordinal for attempt in recorder.planner_attempts] == [2, 4]
+
+
+@pytest.mark.parametrize("status", list(PrivateCandidateStatus))
+def test_private_candidate_constructor_without_result_matches_status(status: PrivateCandidateStatus) -> None:
+    if status in {
+        PrivateCandidateStatus.RECEIVED_NOT_DISPATCHED,
+        PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED,
+        PrivateCandidateStatus.ACCEPTED,
+    }:
+        assert PrivateCandidateWithoutResult(status).status is status
+    else:
+        with pytest.raises(AuditIntegrityError):
+            PrivateCandidateWithoutResult(status)
+
+
+@pytest.mark.parametrize("status", list(PrivateCandidateStatus))
+def test_private_candidate_constructor_with_result_matches_status(status: PrivateCandidateStatus) -> None:
+    if status in {PrivateCandidateStatus.REJECTED, PrivateCandidateStatus.ARG_ERROR}:
+        disposition = PrivateCandidateWithResult(status, '{"success":false}')
+        assert disposition.status is status
+        assert disposition.result_canonical == '{"success":false}'
+    else:
+        with pytest.raises(AuditIntegrityError):
+            PrivateCandidateWithResult(status, '{"success":false}')
+
+
+class _ForeignCandidateStatus(StrEnum):
+    ACCEPTED = PrivateCandidateStatus.ACCEPTED.value
+    REJECTED = PrivateCandidateStatus.REJECTED.value
+
+
+@pytest.mark.parametrize("status", [PrivateCandidateStatus.ACCEPTED.value, _ForeignCandidateStatus.ACCEPTED])
+def test_private_candidate_without_result_rejects_equal_non_nominal_status(status: str) -> None:
+    with pytest.raises(AuditIntegrityError):
+        PrivateCandidateWithoutResult(status)
+
+
+@pytest.mark.parametrize("status", [PrivateCandidateStatus.REJECTED.value, _ForeignCandidateStatus.REJECTED])
+def test_private_candidate_with_result_rejects_equal_non_nominal_status(status: str) -> None:
+    with pytest.raises(AuditIntegrityError):
+        PrivateCandidateWithResult(status, "{}")
+
+
+class _StringSubclass(str):
+    pass
+
+
+@pytest.mark.parametrize("result", [None, 0, _StringSubclass("{}")])
+def test_private_candidate_with_result_requires_exact_string(result: object) -> None:
+    with pytest.raises(AuditIntegrityError):
+        PrivateCandidateWithResult(PrivateCandidateStatus.REJECTED, result)
+
+
+def test_private_candidate_lifecycle_classifies_every_status() -> None:
+    assert {status: status in _PRIVATE_CANDIDATE_TERMINAL_STATUSES for status in PrivateCandidateStatus} == {
+        PrivateCandidateStatus.RECEIVED_NOT_DISPATCHED: False,
+        PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED: False,
+        PrivateCandidateStatus.ACCEPTED: True,
+        PrivateCandidateStatus.REJECTED: True,
+        PrivateCandidateStatus.ARG_ERROR: True,
+    }
+
+
+def test_private_candidate_result_statuses_are_disjoint_and_exhaustive() -> None:
+    without_result = set(literal_values(PrivateCandidateStatusWithoutResult))
+    with_result = set(literal_values(PrivateCandidateStatusWithResult))
+    assert without_result.isdisjoint(with_result)
+    assert without_result | with_result == {status.value for status in PrivateCandidateStatus}
 
 
 def test_private_candidate_settlement_replaces_by_identity_under_the_recorder_lock() -> None:

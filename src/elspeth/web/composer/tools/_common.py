@@ -58,7 +58,12 @@ from elspeth.core.secrets import (
     redact_secret_refs_for_validation,
 )
 from elspeth.engine.orchestrator.preflight import check_config_value_sources
-from elspeth.plugins.infrastructure.config_base import PluginConfig, PluginConfigError
+from elspeth.plugins.infrastructure.config_base import (
+    APPEND_OUTPUT_COLLISION_POLICIES,
+    WRITE_OUTPUT_COLLISION_POLICIES,
+    PluginConfig,
+    PluginConfigError,
+)
 from elspeth.plugins.infrastructure.validation import (
     UnknownPluginTypeError,
     get_sink_config_model,
@@ -3565,11 +3570,6 @@ def _source_options_for_prevalidation(options: Mapping[str, Any]) -> dict[str, A
     return filtered
 
 
-_WRITE_COLLISION_POLICIES = frozenset({"fail_if_exists", "auto_increment"})
-
-_APPEND_COLLISION_POLICIES = frozenset({"append_or_create"})
-
-
 def _sink_required_option_keys(plugin_name: str) -> frozenset[str]:
     """Return the option keys this sink's own config model marks required.
 
@@ -3649,10 +3649,10 @@ def validate_composer_file_sink_collision_policy(
     mode = options["mode"]
     policy = options["collision_policy"]
     if mode == "append":
-        if policy not in _APPEND_COLLISION_POLICIES:
+        if policy not in APPEND_OUTPUT_COLLISION_POLICIES:
             return f"File sink '{plugin_name}' with mode='append' must use collision_policy='append_or_create'."
     else:
-        if policy not in _WRITE_COLLISION_POLICIES:
+        if policy not in WRITE_OUTPUT_COLLISION_POLICIES:
             return (
                 f"File sink '{plugin_name}' with mode='write' must use "
                 "collision_policy='fail_if_exists' or collision_policy='auto_increment'."

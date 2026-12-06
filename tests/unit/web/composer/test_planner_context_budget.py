@@ -1230,7 +1230,7 @@ def test_a_context_budget_refusal_settles_an_open_attempt_as_budget_exhaustion()
     trail.finalize_active_exception(
         PipelinePlannerError(
             "planner context budget exhausted",
-            code="CONTEXT_BUDGET_EXHAUSTED",
+            code=ComposerPlannerCode.CONTEXT_BUDGET_EXHAUSTED,
             detail_codes=("context_ceiling_tokens", "largest_component_request"),
         )
     )

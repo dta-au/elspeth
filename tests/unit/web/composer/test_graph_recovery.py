@@ -7,7 +7,7 @@ from uuid import UUID
 
 import pytest
 
-from elspeth.web.composer.graph_recovery import GraphRecoveryIntent, qualify_editable_checkpoint
+from elspeth.web.composer.graph_recovery import _NODE_SHAPE, GraphRecoveryIntent, qualify_editable_checkpoint
 from elspeth.web.composer.recovery_controls import parse_recovery_tool_call
 from elspeth.web.composer.state import (
     CompositionRestoreError,
@@ -153,6 +153,23 @@ def test_canonical_shapes_round_trip_without_changing_checkpoint() -> None:
     restored = CompositionState.from_dict(before)
     assert restored.to_dict() == before
     assert qualify_editable_checkpoint(restored).eligible
+
+
+def test_checkpoint_supplies_only_constructor_arguments_missing_from_storage() -> None:
+    state = replace(_empty_state(), nodes=(_draft_node(),))
+    stored = state.to_dict()["nodes"][0]
+    with patch.object(_NODE_SHAPE, "validate_python", wraps=_NODE_SHAPE.validate_python) as validate:
+        assert qualify_editable_checkpoint(state).eligible
+
+    supplied = validate.call_args.args[0]
+    assert {name: value for name, value in supplied.items() if name not in stored} == {
+        "condition": None,
+        "routes": None,
+        "fork_to": None,
+        "branches": None,
+        "policy": None,
+        "merge": None,
+    }
 
 
 def test_unsaveable_current_draft_does_not_taint_independent_checkpoint() -> None:

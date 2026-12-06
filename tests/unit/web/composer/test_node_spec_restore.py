@@ -11,7 +11,7 @@ import pytest
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.config import CoalesceSettings
 from elspeth.web.composer.pipeline_proposal import owned_composition_state_authority, restore_owned_composition_state_authority
-from elspeth.web.composer.state import CompositionState, NodeSpec, PipelineMetadata
+from elspeth.web.composer.state import CompositionState, NodeSpec, NodeType, PipelineMetadata
 
 
 def _node(**fields: object) -> dict[str, object]:
@@ -137,6 +137,36 @@ def test_direct_row_union_preserves_array_order_and_duplicate_tuple_identity() -
     authored: Any = ["z", "a"]
     ordered = replace(base, node_type="row_union", branches=authored)
     assert list(ordered.branches or ()) == ["z", "a"]
+
+
+def _construct_authored_node(
+    construction: str, node_type: NodeType, branches: tuple[str, ...], *, policy: str | None = None, merge: str | None = None
+) -> NodeSpec:
+    if construction == "replace":
+        return replace(NodeSpec.from_dict(_node()), node_type=node_type, branches=branches, policy=policy, merge=merge)
+    assert construction == "direct"
+    return NodeSpec("joiner", node_type, None, "right", None, None, {}, None, None, None, branches, policy, merge)
+
+
+@pytest.mark.parametrize("construction", ["direct", "replace"])
+@pytest.mark.parametrize(("policy", "merge"), [(None, None), ("first", None), (None, "nested"), ("first", "nested")])
+def test_coalesce_constructor_records_only_omitted_defaults(construction: str, policy: str | None, merge: str | None) -> None:
+    node = _construct_authored_node(construction, "coalesce", ("right", "left"), policy=policy, merge=merge)
+    assert node.policy == (CoalesceSettings.model_fields["policy"].default if policy is None else policy)
+    assert node.merge == (CoalesceSettings.model_fields["merge"].default if merge is None else merge)
+    assert NodeSpec.from_dict(_state(node).to_dict()["nodes"][0]) == node
+
+
+@pytest.mark.parametrize("construction", ["direct", "replace"])
+@pytest.mark.parametrize("branches", [("right", "left"), (), ("right", "right", "left")], ids=["ordered", "empty", "duplicates"])
+def test_row_union_constructor_normalizes_only_distinct_sequences(construction: str, branches: tuple[str, ...]) -> None:
+    node = _construct_authored_node(construction, "row_union", branches)
+    if branches == ("right", "right", "left"):
+        assert node.branches == branches
+    else:
+        assert type(node.branches) is MappingProxyType
+        assert tuple(node.branches.items()) == tuple((branch, branch) for branch in branches)
+    assert NodeSpec.from_dict(_state(node).to_dict()["nodes"][0]) == node
 
 
 def test_authored_coalesce_defaults_are_written_and_stale_authority_is_refused() -> None:

@@ -28,6 +28,7 @@ import httpx
 import litellm
 import pytest
 import structlog
+from fastapi import HTTPException
 from litellm import ModelResponse, Usage
 from litellm.exceptions import APIError as LiteLLMAPIError
 from litellm.exceptions import BadGatewayError, RateLimitError, RateLimitType, ServiceUnavailableError
@@ -6508,7 +6509,7 @@ async def test_route_lifecycle_rate_rejection_happens_before_provider_attempt(
 
     async def reject_rate() -> None:
         events.append("rate-rejected")
-        raise PipelinePlannerError("planner route rate rejected (429)", code="RATE_LIMITED")
+        raise HTTPException(status_code=429, detail="Rate limit exceeded")
 
     @asynccontextmanager
     async def scope() -> AsyncIterator[None]:
@@ -6525,13 +6526,14 @@ async def test_route_lifecycle_rate_rejection_happens_before_provider_attempt(
         progress=None,
     )
 
-    with pytest.raises(PipelinePlannerError, match="429"):
+    with pytest.raises(HTTPException) as rejected:
         await _plan(
             tmp_path=tmp_path,
             tool_context=tool_context,
             completion=completion,
             lifecycle=lifecycle,
         )
+    assert rejected.value.status_code == 429
     assert completion.requests == []
     assert events == ["rate-rejected", "settled:failed"]
 

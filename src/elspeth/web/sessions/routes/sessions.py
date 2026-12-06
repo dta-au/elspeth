@@ -36,6 +36,7 @@ from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_c
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
 from elspeth.web.paths import locate_in_session_folder, session_folder_path
 from elspeth.web.session_operation_handlers import record_session_operation_fence_loss
+from elspeth.web.sessions.converters import composition_payload_from_columns
 from elspeth.web.sessions.fork_custody import _free_text_embeds_parent_blob, _value_references_parent_blob
 from elspeth.web.sessions.operation_receipts import operation_receipt_response_hash
 from elspeth.web.sessions.prompt_file_review import prompt_file_binding_paths
@@ -577,14 +578,14 @@ def _rewrite_fork_state_blob_custody(
         if metadata is None:
             raise AuditIntegrityError("Tier 1 audit anomaly: forked composition state carries no metadata to re-derive its disclosure from")
         rederived_state = CompositionState.from_dict(
-            {
-                "version": state.version,
-                "sources": sources if sources is not None else {},
-                "nodes": nodes if nodes is not None else [],
-                "edges": edges if edges is not None else [],
-                "outputs": outputs if outputs is not None else [],
-                "metadata": metadata,
-            }
+            composition_payload_from_columns(
+                version=state.version,
+                sources=sources,
+                nodes=nodes,
+                edges=edges,
+                outputs=outputs,
+                metadata=metadata,
+            )
         )
         composer_meta = merge_implicit_decisions_meta(composer_meta, rederived_state)
         rewritten = True

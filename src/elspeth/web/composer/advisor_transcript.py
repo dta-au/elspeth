@@ -17,6 +17,7 @@ from uuid import UUID
 
 from pydantic import JsonValue
 
+from elspeth.contracts.composer_audit import ComposerToolStatus
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
@@ -180,6 +181,7 @@ class AdvisorAnchorCall:
 # The stored public call fields an anchor reads; a call stored before any of
 # them existed prices nothing.
 _ANCHOR_CALL_FIELDS: Final[tuple[str, ...]] = ("model_requested", "status", "prompt_tokens", "tools_spec_hash", "request_byte_split")
+_LEGACY_TOOL_AUDIT_STATUSES: Final = frozenset(status.value for status in ComposerToolStatus)
 
 
 @final
@@ -422,7 +424,7 @@ class AdvisorTranscriptHistory:
                         if (
                             type(invocation.get("tool_call_id")) is not str
                             or type(invocation.get("tool_name")) is not str
-                            or invocation.get("status") not in {"success", "arg_error", "plugin_crash", "cancelled"}
+                            or invocation.get("status") not in _LEGACY_TOOL_AUDIT_STATUSES
                             or invocation.get("session_id") not in {None, session_id}
                             or (row.tool_call_id is not None and invocation.get("tool_call_id") != row.tool_call_id)
                         ):
