@@ -407,12 +407,19 @@ def _literal_argv(node: ast.expr) -> list[str]:
 
 
 def _negated(node: ast.expr) -> bool:
-    """True when a pid expression negates or inverts something (-pg, -1 * pg, ~0, -pg if x else y).
+    """True when a pid expression may be zero or negative (-pg, -1 * pg, ~0, not pid, a == b, pid or 0).
 
     An index (pids[-1]) or a call's result is not a negated pid.
     """
     if isinstance(node, ast.UnaryOp):
-        return isinstance(node.op, (ast.USub, ast.Invert)) or _negated(node.operand)
+        return not isinstance(node.op, ast.UAdd) or _negated(node.operand)
+    if isinstance(node, ast.Compare):
+        return True  # 0 or 1
+    if isinstance(node, ast.BoolOp):
+        return any(
+            _negated(value) or (isinstance(value, ast.Constant) and isinstance(value.value, int) and value.value <= 0)
+            for value in node.values
+        )
     if isinstance(node, (ast.Subscript, ast.Attribute, ast.Call)):
         return False
     if isinstance(node, ast.IfExp):
@@ -455,12 +462,28 @@ def _python_kills(code: str) -> bool:
                 return True
         if name == "getattr" and any(isinstance(a, ast.Constant) and a.value == "killpg" for a in node.args):
             return True
-        if (isinstance(func, ast.Name) and func.id in _DYNAMIC_CODE) or (
-            isinstance(func, ast.Attribute)
-            and isinstance(func.value, ast.Name)
-            and func.value.id == "builtins"
-            and func.attr in _DYNAMIC_CODE
+        # Dynamic code: the builtins by name or through any module object
+        # (builtins.exec, sys.modules["builtins"].exec, getattr(b, "exec")).
+        # model.eval() and re.compile(...) are not dynamic code. A literal source
+        # string is parsed and judged itself; any other source makes the whole
+        # code be checked as text.
+        if (
+            (isinstance(func, ast.Name) and func.id in _DYNAMIC_CODE)
+            or (
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and func.value.id == "builtins"
+                and func.attr in _DYNAMIC_CODE
+            )
+            or (isinstance(func, ast.Attribute) and func.attr in ("exec", "eval") and bool(node.args))
         ):
+            source = node.args[0] if node.args else None
+            if isinstance(source, ast.Constant) and isinstance(source.value, str):
+                if _python_kills(source.value):
+                    return True
+            else:
+                dynamic = True
+        elif name == "getattr" and any(isinstance(a, ast.Constant) and a.value in _DYNAMIC_CODE for a in node.args):
             dynamic = True
         elif name in _COMMAND_RUNNERS or name.startswith(("spawn", "exec")):
             # Kills only: a git refusal earlier in the same command line must not
