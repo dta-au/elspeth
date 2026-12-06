@@ -45,7 +45,7 @@ class _Site:
 @dataclass(frozen=True, slots=True)
 class _Found:
     site: _Site
-    node: ast.AST
+    node: ast.Call | ast.FunctionDef | ast.AsyncFunctionDef
     function_node: ast.AST | None
 
 
@@ -354,7 +354,7 @@ def test_failed_tool_result_producers_are_all_classified() -> None:
 
 def test_each_classified_producer_has_the_property_it_claims() -> None:
     failures = [
-        f"{item.site.path}:{getattr(item.node, 'lineno', '?')} {item.site.function} ({item.site.kind}) is not '{_EXPECTED[item.site]}'"
+        f"{item.site.path}:{item.node.lineno} {item.site.function} ({item.site.kind}) is not '{_EXPECTED[item.site]}'"
         for item in _package_sites()
         if item.site in _EXPECTED and not _CHECKS[_EXPECTED[item.site]](item)
     ]
