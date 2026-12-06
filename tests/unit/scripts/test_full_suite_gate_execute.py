@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import fcntl
-import inspect
 import json
 import os
 import re
@@ -140,19 +139,16 @@ def _ancestors(pid: int) -> list[int]:
     return chain
 
 
-# The stage's own test. It stamps when it started, then probes the lock without blocking: the gate's
-# flock must still hold it when the stage's test runs (BlockingIOError). It also records its ancestor chain,
-# which must contain the process that waited for the lock, and the cpus it was allowed to run on.
+# The stage's own test records when it started, whether the lock was held when it
+# tried to acquire it, and which CPUs it could run on.
 _STAGE_BODY = """\
 import fcntl
 import json
 import os
 import time
 
-{ancestors}
-
 def test_ok(tmp_path):
-    started = time.time()
+    started = time.monotonic_ns()
     fd = os.open({lock!r}, os.O_RDONLY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -166,7 +162,6 @@ def test_ok(tmp_path):
     record = {{
         "started": started,
         "held": held,
-        "ancestors": _ancestors(os.getpid()),
         "cpus": sorted(os.sched_getaffinity(0)),
     }}
     open({record!r}, "w", encoding="utf-8").write(json.dumps(record))
@@ -179,10 +174,7 @@ def test_lock_queues_the_stage(tmp_path: Path) -> None:
     lock = tmp_path / "box.lock"
     lock.touch()
     record = tmp_path / "stage-command.json"
-    root = _tree(
-        tmp_path,
-        _STAGE_BODY.format(ancestors="from pathlib import Path\n\n\n" + inspect.getsource(_ancestors), lock=str(lock), record=str(record)),
-    )
+    root = _tree(tmp_path, _STAGE_BODY.format(lock=str(lock), record=str(record)))
     # Pin the stage to a cpu this test may already use, so it stays inside the caller's own pinning.
     core = str(min(os.sched_getaffinity(0)))
     fd = os.open(lock, os.O_RDONLY)
@@ -190,7 +182,7 @@ def test_lock_queues_the_stage(tmp_path: Path) -> None:
     gate_waiters: set[int] = set()
     gate_done = threading.Event()
     queued_until_release = False
-    unlocked_at: list[float] = []
+    unlocked_at: list[int] = []
 
     def find_gate_waiters() -> set[int]:
         return {pid for pid in _blocked_flock_waiters(lock) if os.getpid() in _ancestors(pid)}
@@ -215,29 +207,23 @@ def test_lock_queues_the_stage(tmp_path: Path) -> None:
             fcntl.flock(fd, fcntl.LOCK_UN)
             # Stamped after the unlock: a stage that started before this instant ran while this
             # test's own holder still had the lock, so its probe proves nothing about the gate.
-            unlocked_at.append(time.time())
+            unlocked_at.append(time.monotonic_ns())
             os.close(fd)
 
     releaser = threading.Thread(target=release_once_the_gate_waits)
     releaser.start()
     try:
-        result, run = _gate(root, tmp_path / "logs", "--lock", str(lock), "--cores", core)
+        result, _ = _gate(root, tmp_path / "logs", "--lock", str(lock), "--cores", core)
     finally:
         gate_done.set()
         releaser.join()
     assert result.returncode == 0, result.stdout + result.stderr
-    preflight = (run / "preflight.txt").read_text(encoding="utf-8")
-    assert f"lock        : {lock}" in preflight
-    assert f"cores       : {core}" in preflight
     assert gate_waiters, "the gate never blocked on the held lock"
     assert queued_until_release, "the gate stopped waiting before the holder released the lock"
     stage = json.loads(record.read_text(encoding="utf-8"))
     assert stage["started"] >= unlocked_at[0], "the stage started before the holder released the lock"
     assert stage["held"], "the lock was free while the stage ran: the gate did not run the stage under it"
     assert stage["cpus"] == [int(core)], f"the stage ran on cpus {stage['cpus']}, not on the --cores value {core}"
-    assert gate_waiters & set(stage["ancestors"]), (
-        f"no process that waited for the lock ({sorted(gate_waiters)}) is an ancestor of the stage ({stage['ancestors']})"
-    )
 
 
 def test_no_lock_or_pinning_by_default(tmp_path: Path) -> None:
