@@ -215,16 +215,6 @@ CASES: tuple[tuple[str, str, dict[str, Any]], ...] = (
         },
     ),
     (
-        "change_substring_blob_target",
-        "change_substring",
-        {
-            "target": {"kind": "blob", "blob_id": "11111111-2222-4333-8444-555555555555"},
-            "expected_sha256": "c" * 64,
-            "expected_state_id": None,
-            "edits": [{"old": "v1", "replacement": "v2", "replace_all": False}],
-        },
-    ),
-    (
         "patch_output_options_one_scalar",
         "patch_output_options",
         {"sink_name": "results", "patch": {"path": "out2.json"}},

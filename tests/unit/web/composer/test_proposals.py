@@ -52,6 +52,25 @@ def test_set_pipeline_summary_is_plain_language() -> None:
     assert summary.affects == ("graph", "validation", "yaml")
 
 
+@pytest.mark.parametrize(
+    "target",
+    [{"kind": "blob", "blob_id": "old-file"}, {"kind": "unknown", "node_id": "not-an-inline-target"}, None],
+)
+def test_change_substring_summary_falls_back_for_unrecognized_target(target: object) -> None:
+    arguments = {
+        "target": target,
+        "expected_sha256": "0" * 64,
+        "expected_state_id": "state",
+        "edits": [{"old": "a", "replacement": "b", "replace_all": False}],
+    }
+    redacted = {**arguments, "edits": [{"old": "<inline-blob:1-bytes>", "replacement": "<inline-blob:1-bytes>"}]}
+
+    summary = build_tool_proposal_summary(tool_name="change_substring", arguments=arguments, redacted_arguments=redacted)
+
+    assert summary.summary == "Edit prompt text on selected prompt — 1 exact edit."
+    assert summary.affects == ()
+
+
 @pytest.mark.parametrize("declaration", _REGISTERED_TOOLS, ids=lambda declaration: declaration.name)
 def test_every_declared_tool_has_owned_effects(declaration: ToolDeclaration) -> None:
     if declaration.name == "set_pipeline":

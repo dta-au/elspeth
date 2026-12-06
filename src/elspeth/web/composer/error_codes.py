@@ -49,7 +49,6 @@ _EMITTED_VALIDATION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "batch_dependency_refused",
         "batch_value_field_not_numeric",
         "blob_content_size_limit",
-        "blob_substring_not_supported",
         "bound_region_aggregation_invalid",
         "bound_region_sink_inside",
         "canonical_schema",
