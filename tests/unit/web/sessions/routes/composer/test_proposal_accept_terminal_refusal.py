@@ -349,13 +349,14 @@ def test_legacy_accept_refuses_required_controls_before_the_no_change_check(
     assert events[-1].actor == "system:required-controls-changed:user:alice"
 
 
-@pytest.mark.parametrize("staged_on", ["current-state", "before-any-state"], ids=["required-controls-changed", "stale-base"])
-def test_ineligible_tool_is_refused_before_the_base_and_required_control_checks(
+@pytest.mark.parametrize("staged_on", ["current-state", "before-any-state"], ids=["current-base", "stale-base"])
+def test_ineligible_tool_is_refused_before_the_base_check_and_dispatch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, staged_on: str
 ) -> None:
     # Eligibility is decided first. A stored proposal for a tool that can never be
-    # staged is refused as ineligible, without dispatch, even when its base has
-    # changed or the deployment's required controls changed after it was made.
+    # staged is refused as ineligible, before dispatch, whether its base is current
+    # or stale. The required-controls arm is not in play: it runs after dispatch, on
+    # a version-advancing result, and no ineligible tool advances the version.
     app, service = _make_app(tmp_path)
     view, snapshot = _install_required_control_policy(app, tmp_path)
     client = TestClient(app)

@@ -2804,7 +2804,7 @@ describe("sessionStore", () => {
       },
     );
 
-    it.each(["proposal_argument_invalid", "proposal_no_change"])(
+    it.each(["proposal_argument_invalid", "proposal_no_change", "proposal_required_controls_changed"])(
       "does not publish delayed %s refresh after the same session is reselected",
       async (errorType) => {
         const api = await import("@/api/client");
