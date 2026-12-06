@@ -95,7 +95,6 @@ if TYPE_CHECKING:
         CommittedCoalesceResidual,
         RecordedAggregationFailure,
     )
-    from elspeth.contracts.errors import QuarantineSubstitution
     from elspeth.contracts.events import TelemetryEvent
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
@@ -142,6 +141,7 @@ from elspeth.contracts.errors import (
     OrchestrationInvariantError,
     PluginContractViolation,
     PluginRetryableError,
+    QuarantineSubstitution,
     TransformErrorCategory,
     TransformErrorReason,
     TransformSuccessReason,
