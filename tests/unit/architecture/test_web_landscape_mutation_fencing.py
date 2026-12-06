@@ -1054,20 +1054,24 @@ _EXPECTED_CALL_COUNT = 273
 # _EXPECTED_CALL_COUNT.
 # P3 cloud-blob (#19): 9a8cb7c5… -> 9b4ad473…, the one arrival named at
 # _EXPECTED_CALL_COUNT.
+# Textract replay (on its own branch): NodeStateGuard.__exit__ ->
+# NodeStateGuard.complete_failed_exception; 9b4ad473… -> fffe33cd….
 # 0.8.18 Chroma removal (2026-11-26): 9b4ad473… -> 9e9a57ec…, the eleven
 # departures named at _EXPECTED_CALL_COUNT.
 # Collector pre-hold restore: 9e9a57ec… -> da17a1b4…, the one arrival
 # named at _EXPECTED_CALL_COUNT.
 # Response-lost cause: da17a1b4… -> a63b9285…, the two arrivals named at
 # _EXPECTED_CALL_COUNT.
-# Refusal clauses split: a63b9285… -> the value below, the arrival and
+# Refusal clauses split: a63b9285… -> b7256fe4…, the arrival and
 # departure named at _EXPECTED_CALL_COUNT.
 # Work admission: b7256fe4… -> the value below, the move and the arrival
 # named at _EXPECTED_CALL_COUNT.
 # Source admission (2026-11-30): b7256fe4… -> the value below, the one arrival
 # and three departures named at _EXPECTED_CALL_COUNT.
-# Both together: the value below, measured on the tree that carries both.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "094209da07ee97c8d4c06802effc73a42673a5e3abeab594ed236dc806976e09"
+# Both together: 094209da…, measured on the tree that carries both.
+# Textract replay port: 094209da… -> the value below, with the
+# NodeStateGuard.__exit__ -> complete_failed_exception move (still 273).
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "e924adee7e140a26a16f4879b4f7ba67a6bf003bfd9ddbad310a8b9ac69bebd8"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -9988,7 +9992,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/landscape/execution_repository.py",
             "ExecutionRepository",
-            "9ae1c0ee4af214bbcb5238331a309afe31d927cf06a8f2de4d1becbfd8770daf",
+            "f7a7e8cd26384d9adefd64f228a73e14bc8bba5ad6849e9fa5f7669355759384",
         ),
         (
             "src/elspeth/core/landscape/execution/sink_effects.py",
@@ -10043,15 +10047,13 @@ def _reserve_sink_effect_disjoint_receipts(units):
     for path, name, reviewed_digest in classes:
         unit = indexed.get(path)
         owner = _reserve_node_at(unit, name) if unit is not None else None
-        if (
-            not isinstance(owner, ast.ClassDef)
-            or owner.bases
-            or owner.keywords
-            or owner.decorator_list
-            or owner.type_params
-            or hashlib.sha256(stable_ast_dump(owner).encode("utf-8")).hexdigest() != reviewed_digest
-        ):
+        if not isinstance(owner, ast.ClassDef) or owner.bases or owner.keywords or owner.decorator_list or owner.type_params:
             return ["sink-effect owner source shape changed " + name], frozenset()
+        actual_digest = hashlib.sha256(stable_ast_dump(owner).encode("utf-8")).hexdigest()
+        if actual_digest != reviewed_digest:
+            return [
+                f"sink-effect owner source shape changed {name}: expected digest={reviewed_digest}, actual digest={actual_digest}"
+            ], frozenset()
         owners[name] = (path, owner)
     # Disposition restoration reaches an additional read-only evidence resolver.
     # Bind its imports and complete body; the common origin proof below must
