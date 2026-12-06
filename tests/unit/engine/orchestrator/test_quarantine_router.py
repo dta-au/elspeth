@@ -217,6 +217,5 @@ class TestQuarantineHappyPath:
         # ONE bounded text feeds the node_state error, the DIVERT reason, the
         # pending-sink message and the error hash (all derived in the ingest).
         bounded = processor.calls[0]["quarantine_error"]
-        assert len(bounded) <= QUARANTINE_ERROR_MAX_CHARS + 200
-        assert bounded.startswith("x" * QUARANTINE_ERROR_MAX_CHARS)
-        assert bounded.endswith("chars]")
+        marker = " [truncated 5023 chars]"
+        assert bounded == "x" * (QUARANTINE_ERROR_MAX_CHARS - len(marker)) + marker

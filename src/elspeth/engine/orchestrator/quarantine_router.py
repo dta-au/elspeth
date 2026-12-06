@@ -49,7 +49,14 @@ def _bound_quarantine_error(error_text: str) -> str:
     if len(error_text) <= QUARANTINE_ERROR_MAX_CHARS:
         return error_text
     elided = len(error_text) - QUARANTINE_ERROR_MAX_CHARS
-    return f"{error_text[:QUARANTINE_ERROR_MAX_CHARS]} [truncated {elided} chars]"
+    # The count includes the text displaced by the marker. Recompute it
+    # if making room for the marker adds another digit to the count.
+    while True:
+        marker = f" [truncated {elided} chars]"
+        kept = QUARANTINE_ERROR_MAX_CHARS - len(marker)
+        if len(error_text) - kept == elided:
+            return error_text[:kept] + marker
+        elided = len(error_text) - kept
 
 
 class QuarantineRouter:
