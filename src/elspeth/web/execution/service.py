@@ -220,7 +220,7 @@ from elspeth.web.plugin_policy.validation import validate_plugin_policy
 from elspeth.web.provider_config_policy import web_llm_retry_budget_policy_error
 from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.secrets.wiring_policy import runtime_secret_wiring_policy
-from elspeth.web.sessions.converters import state_from_committed_record, state_from_record
+from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.prompt_file_review import (
     PromptFileReviewStale,
     PromptReviewSnapshot,
@@ -1567,7 +1567,7 @@ class ExecutionServiceImpl:
         catalog_sha = self._openrouter_catalog_sha256
         if catalog_sha is None:
             raise RuntimeError("ExecutionServiceImpl has no OpenRouter catalog snapshot")
-        state = state_from_record(self._call_async(self._session_service.get_state_in_session(state_id, session_id)))
+        state = state_from_committed_record(self._call_async(self._session_service.get_state_in_session(state_id, session_id)))
         executable_config = cast(dict[str, Any], deep_thaw(frozen.executable_config))
         # Durable execution replaces path sources with content-addressed retained
         # paths. Predict that exact path without creating a retained copy while
@@ -4517,7 +4517,7 @@ class ExecutionServiceImpl:
                                 self._session_service.get_state_in_session(admitted_run.state_id, admitted_run.session_id)
                             )
                             prompt_snapshots = self._assert_state_prompt_file_approvals(
-                                state_from_record(admitted_state),
+                                state_from_committed_record(admitted_state),
                                 session_id=admitted_run.session_id,
                                 session_operation_context=session_operation_context,
                                 admitted_contents=admitted_by_blob,
