@@ -5197,13 +5197,38 @@ class TestVerifyRunOwnership:
 
     @pytest.mark.asyncio
     async def test_nonexistent_run_raises(self, idor_service) -> None:
-        """Run not found → ValueError propagates (caller handles)."""
+        """Run not found → the typed storage absence propagates."""
+        from elspeth.web.sessions.protocol import RunNotFoundError
+
         svc, session_svc = idor_service
-        session_svc.get_run.side_effect = ValueError("Run not found")
+        session_svc.get_run.side_effect = RunNotFoundError("Run not found")
 
         user = SimpleNamespace(user_id="alice")
-        with pytest.raises(ValueError, match="Run not found"):
+        with pytest.raises(RunNotFoundError, match="Run not found"):
             await svc.verify_run_ownership(user, str(uuid4()))
+
+    @pytest.mark.asyncio
+    async def test_bad_run_id_does_not_read_storage(self, idor_service) -> None:
+        from elspeth.web.auth.models import UserIdentity
+
+        svc, session_svc = idor_service
+        user = UserIdentity(user_id="alice", username="alice")
+
+        assert await svc.verify_run_ownership(user, "invalid-uuid") is False
+        session_svc.get_run.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_run_read_value_error_propagates(self, idor_service) -> None:
+        from elspeth.web.auth.models import UserIdentity
+
+        svc, session_svc = idor_service
+        fault = ValueError("private run hydration failure")
+        session_svc.get_run.side_effect = fault
+        user = UserIdentity(user_id="alice", username="alice")
+
+        with pytest.raises(ValueError) as caught:
+            await svc.verify_run_ownership(user, str(uuid4()))
+        assert caught.value is fault
 
     @pytest.mark.asyncio
     async def test_dangling_session_fk_raises_integrity_error(self, idor_service) -> None:
@@ -5212,11 +5237,11 @@ class TestVerifyRunOwnership:
 
         Regression: a dangling parent-session reference is referential
         corruption of our own sessions DB, not hostile client input. It must
-        NOT collapse into the Tier-3 "Run not found" (ValueError → 4004) path.
+        NOT collapse into the Tier-3 "Run not found" path.
         ``get_session`` signals the missing row as ``SessionNotFoundError``
         (a ValueError subclass); ``verify_run_ownership`` must surface it as a
-        non-ValueError ``RunSessionIntegrityError`` so the ownership-check
-        caller's broad ``except ValueError`` cannot swallow Tier-1 corruption.
+        ``RunSessionIntegrityError`` so the caller can distinguish the
+        dangling reference from a genuinely missing run.
         """
         from elspeth.web.execution.errors import RunSessionIntegrityError
         from elspeth.web.sessions.protocol import SessionNotFoundError

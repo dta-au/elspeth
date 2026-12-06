@@ -4020,18 +4020,16 @@ class ExecutionServiceImpl:
         user_id and auth_provider_type to prevent cross-provider access
         when user_id namespaces overlap between providers.
         """
-        # Tier-3 boundary: ``UUID(run_id)`` raises ValueError on a malformed
-        # run id, and ``get_run`` raises a bare ValueError when no run row
-        # matches. Both are legitimate external not-found cases — the caller
-        # maps them to an IDOR-safe 4004 close.
-        run = await self._session_service.get_run(UUID(run_id))
+        try:
+            parsed_run_id = UUID(run_id)
+        except ValueError:
+            return False
+        run = await self._session_service.get_run(parsed_run_id)
         # Tier-1 invariant: an existing run's ``session_id`` FK MUST resolve to
         # a sessions row. If it does not, that is referential corruption of our
         # own sessions DB, not hostile client input. ``get_session`` signals
-        # this as ``SessionNotFoundError`` (a ValueError subclass); we re-raise
-        # it as a non-ValueError integrity error so the ownership-check caller's
-        # broad ``except ValueError`` cannot silently collapse Tier-1 corruption
-        # into a benign "Run not found" response.
+        # this as ``SessionNotFoundError``; translate it to the ownership
+        # integrity error rather than an IDOR-safe run absence.
         try:
             session = await self._session_service.get_session(run.session_id)
         except SessionNotFoundError as exc:

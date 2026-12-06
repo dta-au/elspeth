@@ -6,7 +6,7 @@ from uuid import UUID
 from sqlalchemy import Engine, func, select
 
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.web.execution.errors import RunSessionIntegrityError
+from elspeth.web.execution.errors import InvalidRunEventCursorError, RunSessionIntegrityError
 from elspeth.web.sessions.models import identities_table, run_events_table, runs_table, sessions_table
 from elspeth.web.sessions.protocol import RunEventRecord, SessionRunEventType
 
@@ -24,7 +24,7 @@ class RepositoryRunProgressReader:
 
     def read_after(self, *, identity_id: str, run_id: UUID, after_sequence: int, limit: int = 256) -> tuple[RunEventRecord, ...] | None:
         if type(after_sequence) is not int or after_sequence < 0:
-            raise ValueError("after_sequence must be a non-negative exact integer")
+            raise InvalidRunEventCursorError("after_sequence must be a non-negative exact integer")
         if type(limit) is not int or not 1 <= limit <= 256:
             raise ValueError("limit must be between 1 and 256")
         with self.__engine.connect().execution_options(isolation_level="REPEATABLE READ") as conn, conn.begin():
@@ -62,7 +62,7 @@ class RepositoryRunProgressReader:
             if count and (minimum != 1 or maximum != count):
                 raise AuditIntegrityError("Tier 1: run_events.sequence is noncontiguous")
             if after_sequence > count:
-                raise ValueError("after_sequence exceeds committed run history")
+                raise InvalidRunEventCursorError("after_sequence exceeds committed run history")
             rows = conn.execute(
                 select(run_events_table)
                 .where(run_events_table.c.run_id == str(run_id), run_events_table.c.sequence > after_sequence)

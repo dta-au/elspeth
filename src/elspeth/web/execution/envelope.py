@@ -70,6 +70,20 @@ class ExecutionEnvelopeRefused(ValueError):
         super().__init__(reason.value)
 
 
+class LiteralCredentialEnvelopeRefused(ExecutionEnvelopeRefused):
+    """Pipeline content contains a literal credential that cannot be retained."""
+
+    def __init__(self) -> None:
+        super().__init__(EnvelopeRecoveryReason.LITERAL_CREDENTIAL)
+
+
+class EnvironmentReferenceEnvelopeRefused(ExecutionEnvelopeRefused):
+    """Pipeline content contains an environment reference that cannot be retained."""
+
+    def __init__(self) -> None:
+        super().__init__(EnvelopeRecoveryReason.ENVIRONMENT_REFERENCE)
+
+
 class SecretVersionReference(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -282,7 +296,7 @@ def _validate_environment_refs(value: JsonValue, env_ref_names: frozenset[str]) 
         for child in value:
             _validate_environment_refs(child, env_ref_names)
     elif isinstance(value, str) and "${" in value and (":-" in value or secret_env_ref_name(value, env_ref_names) is None):
-        raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.ENVIRONMENT_REFERENCE)
+        raise EnvironmentReferenceEnvelopeRefused()
 
 
 def capture_execution_envelope(
@@ -310,7 +324,7 @@ def capture_execution_envelope(
         from elspeth.web.credential_guard import field_mapper_credential_runtime_projection
 
         if collect_credential_field_violations(field_mapper_credential_runtime_projection(config), env_ref_names):
-            raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.LITERAL_CREDENTIAL)
+            raise LiteralCredentialEnvelopeRefused()
         _validate_environment_refs(config, env_ref_names)
     recording = _RecordingResolver(resolver)
     try:

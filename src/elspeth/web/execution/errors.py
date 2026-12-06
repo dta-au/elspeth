@@ -29,6 +29,10 @@ class NoCompositionStateError(Exception):
     """Execution without a pinned state found no composition in the session."""
 
 
+class InvalidRunEventCursorError(Exception):
+    """The caller's event cursor is outside the committed stream range."""
+
+
 class SemanticContractViolationError(ValueError):
     """Raised when /execute pre-run semantic validation rejects the pipeline.
 
