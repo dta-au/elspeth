@@ -376,6 +376,7 @@ EXACT_VALIDATION_EXPLANATION_FACTS: Final = MappingProxyType(
         "proof_repair_exhausted": "Source or graph proof still had blocking findings when the proof-repair budget was exhausted.",
         "proposal_blob_reference_malformed": "The proposal contains a malformed blob reference.",
         "proposal_resource_unavailable": "A resource required by the proposal could not be admitted.",
+        "proposal_tool_not_eligible": "The stored proposal's tool is never staged for approval, so accepting it was refused and the proposal was rejected. Nothing ran.",
         "validation_error": "Validation rejected the proposed configuration. This umbrella code does not identify the failed rule.",
         # CompositionState graph and plugin contract validation.
         "coalesce_branches_invalid": "Coalesce requires at least two distinct branches. A named branch or connection must be a string.",
@@ -408,7 +409,6 @@ EXACT_VALIDATION_EXPLANATION_FACTS: Final = MappingProxyType(
         "blob_bound_delete": "The blob cannot be deleted because the current composition references it.",
         "blob_bound_update": "The blob cannot be updated in place because the current composition references it.",
         "blob_content_size_limit": "The requested blob content exceeds the read size limit.",
-        "blob_substring_not_supported": "Exact substring editing does not support file targets.",
         "credential_material_rejected": "The operation refused content identified as disallowed credential material.",
         "duplicate_component_identity": "Changes-only inspection requires unique component identities, but the compared composition states do not meet that requirement.",
         "edit_too_large": "The combined old and replacement fragments exceed the exact-edit byte limit.",
