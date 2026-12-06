@@ -227,6 +227,9 @@ def dotenv_free_environment(request: pytest.FixtureRequest, monkeypatch: pytest.
     value.  A variable the shell exported with a different value is kept: it
     did not come from ``.env``.
     """
+    if not request.config.pluginmanager.has_plugin("dotenv"):
+        return
+
     from dotenv import dotenv_values
 
     invocation_dir = request.config.invocation_params.dir
