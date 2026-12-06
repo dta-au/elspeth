@@ -185,7 +185,7 @@ def delete_sites(tree: ast.AST, module: str) -> Counter[tuple[str, str, str]]:
     return sites
 
 
-def test_the_only_payload_store_delete_is_inside_purge_payloads() -> None:
+def test_the_only_payload_store_delete_is_inside_the_private_purge_body() -> None:
     found: Counter[tuple[str, str, str]] = Counter()
     scanned = 0
     for parsed in iter_gate_sources(PACKAGE_ROOT):
@@ -194,9 +194,12 @@ def test_the_only_payload_store_delete_is_inside_purge_payloads() -> None:
     assert scanned > 500, f"the gate scanned only {scanned} modules; it is not measuring the tree"
     assert found[PAYLOAD_STORE_DELETE] == 1, "positive control: the purge manager's payload-store delete is seen"
     assert found == EXPECTED_DELETE_SITES, (
-        "the set of .delete sites in src changed; payload purge is not available in this release and the purge "
-        f"manager holds the only payload-store delete. Added: {dict(found - EXPECTED_DELETE_SITES)}; "
-        f"removed: {dict(EXPECTED_DELETE_SITES - found)}"
+        "the set of .delete sites in src changed. Added: "
+        f"{dict(found - EXPECTED_DELETE_SITES)}; removed: {dict(EXPECTED_DELETE_SITES - found)}. "
+        "What to do: if an added site deletes from something other than a payload store (a database table, a "
+        "session manager), add its (module, enclosing function, receiver) key to EXPECTED_DELETE_SITES. If it "
+        f"deletes from a payload store, do not add it: route the deletion through PurgeManager.{BODY}, which is "
+        "reached only after the purge refusal. For a removed or renamed site, update its key."
     )
 
 
