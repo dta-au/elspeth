@@ -1,6 +1,6 @@
 {
   "change_substring": {
-    "hash": "58cf6993732727043a2a9fe0458b9e521e623f8470390261db73b64a2f5984c4",
+    "hash": "54b9da0d692d9c36e625ffbb7c861beaa39da7b5d16b8d3edd9fed8bd9e767e2",
     "sensitive_path_count": 10,
     "shape": "type_driven"
   },
@@ -10,7 +10,7 @@
     "shape": "declarative"
   },
   "create_blob": {
-    "hash": "ad9b0cefe1cac29cf19c916347399105b5d94e24b70229c3a77bc6c39af20f9d",
+    "hash": "1339634977b1849c4b3a3f8b60a62a9a3f9b3f064102dfb6d75c9681b8b6a2a3",
     "sensitive_path_count": 9,
     "shape": "type_driven"
   },
@@ -35,7 +35,7 @@
     "shape": "declarative"
   },
   "get_blob_content": {
-    "hash": "45f4bd7877b3f558d79944411053606729aad8676239560e9ab85927ef4a8d80",
+    "hash": "04420071d5a19778de0996fe714c869f17ae5366209984a7507d491424611358",
     "sensitive_path_count": 2,
     "shape": "type_driven"
   },
@@ -65,7 +65,7 @@
     "shape": "declarative"
   },
   "inspect_prompt_targets": {
-    "hash": "ca4767d63aff83f1e6b48582aff017c326d5dc899366cd2bbab0bb18e3d75686",
+    "hash": "808ec8e40537326487ecfdc29c8e3aded50d4bea887d719dd75adc79b132219f",
     "sensitive_path_count": 8,
     "shape": "type_driven"
   },
@@ -110,17 +110,17 @@
     "shape": "declarative"
   },
   "patch_node_options": {
-    "hash": "ddabe1b23d4a0b40cbf7f12b0537404b7476106d1c677f5349c11aa3f1719167",
+    "hash": "76401b842fbb535a22891cc3cea6974b9adbc92e286e918bdba74f473bb8f23f",
     "sensitive_path_count": 9,
     "shape": "type_driven"
   },
   "patch_output_options": {
-    "hash": "b8681e3e3a74a58eeb74d1b8ac83999a9121d5cd1eddeead91e0e8683bbf4a45",
+    "hash": "c2f34b4bcaf2a320b90c94f0f43de616d46097564d14a02201d39bb504a1478e",
     "sensitive_path_count": 9,
     "shape": "type_driven"
   },
   "patch_source_options": {
-    "hash": "b10871289f2b0d858c020e8239ffefabdf2215b92a09946fd70401edc5b39670",
+    "hash": "dafe69ccab28c3d502aef23088cc7ebba8a6dfe9e048f14c72ea40441e42d569",
     "sensitive_path_count": 9,
     "shape": "type_driven"
   },
@@ -130,7 +130,7 @@
     "shape": "declarative"
   },
   "read_attachment": {
-    "hash": "7d81291e8f2b54818d564e579266f35404986469227a0b5bc6b00d4f70f56783",
+    "hash": "8da27cb18a5ad39565a2affee74f260380bd310b3c85e447f644954ac935eebb",
     "sensitive_path_count": 2,
     "shape": "type_driven"
   },
@@ -150,7 +150,7 @@
     "shape": "declarative"
   },
   "report_composer_bug": {
-    "hash": "675b957d4d368e8c6ba67d519ed411e90979201c839f9d87b6fb7cfc7f031a89",
+    "hash": "4f13c242bd5f32dbcf6ed48ef76d81d3127319f3cb33f50ede5786d5d9375148",
     "sensitive_path_count": 12,
     "shape": "type_driven"
   },
@@ -160,7 +160,7 @@
     "shape": "declarative"
   },
   "request_interpretation_review": {
-    "hash": "b17db48a83343767ed6f962f3fabc23a30f86e0cf84974bca3b86b110444eaa4",
+    "hash": "3edc705c00ddb67f7eb83fcbc50846ca28b0716d1e2c2dff6e3f0768a2b9f8e5",
     "sensitive_path_count": 6,
     "shape": "type_driven"
   },
@@ -175,32 +175,32 @@
     "shape": "declarative"
   },
   "set_pipeline": {
-    "hash": "f317440efa82e3245194c3ecf46e25cc0eff14faaf85dc2627d115787e8dbe7d",
+    "hash": "ae2e571a882f36430a5ab951ae921ef66633775c8d08793b957ac658359a415e",
     "sensitive_path_count": 14,
     "shape": "type_driven"
   },
   "set_source": {
-    "hash": "2ba4ae87e089ea6337427d992bb26b082aecc8ae69c36d26dc3a4074858ecc5d",
+    "hash": "2a1cf9808e785252305293c08cb818953f94673286753584575602970c8db3dc",
     "sensitive_path_count": 9,
     "shape": "type_driven"
   },
   "set_source_from_blob": {
-    "hash": "7208381454ca37fd120740337275e64c615f7f0a59b8479758e6c366f73596cf",
+    "hash": "b432de2d658601a99dd118443331a19d74a3d6c2aaf236d9ab470dc8d43c8598",
     "sensitive_path_count": 9,
     "shape": "type_driven"
   },
   "set_source_from_blobs": {
-    "hash": "bf806d1e1347c92467a30ae62300ca3e29a1ef4a4e17b017fccf78c8041d57f3",
+    "hash": "cd553d1982fa7599a7bd901c4be68b18ed9f631ec05869c9da79949005c291cf",
     "sensitive_path_count": 9,
     "shape": "type_driven"
   },
   "splice_transform": {
-    "hash": "43a709270ee52083a9ce4f76ce8da6214cd2e50fd1b9222160e89529f9204bf7",
+    "hash": "070b10d68ad961af1ea6bcc46787ed15c98d7ed89dece9e1c0e97c034c94dfe8",
     "sensitive_path_count": 9,
     "shape": "type_driven"
   },
   "update_blob": {
-    "hash": "5d779917a2b92ae5cc7f14060342942e8685bc89af01f1a6367ac90efe0046b3",
+    "hash": "1ae68da8b25e20aed35a3ff2503cec717eec19128a8c4a6fa5d58c2a19a15e62",
     "sensitive_path_count": 9,
     "shape": "type_driven"
   },

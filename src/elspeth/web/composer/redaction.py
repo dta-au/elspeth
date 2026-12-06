@@ -3126,12 +3126,11 @@ def _summarize_blob_content(content: str) -> str:
 class _GraphRepairSuggestionShadowModel(BaseModel):
     """Redaction shadow for ``_GraphRepairSuggestion`` (tools/_common.py).
 
-    Mirrors a serialized ``graph_repair_suggestions[*]`` dict. The three
-    fields are scalar strings. The validation error, not the hint, names readers.
+    Mirrors a serialized ``graph_repair_suggestions[*]`` dict. Both fields
+    are scalar strings. Only validation errors name connections and readers.
     """
 
     code: str
-    connection: str
     reason: str
 
     model_config = ConfigDict(extra="forbid")

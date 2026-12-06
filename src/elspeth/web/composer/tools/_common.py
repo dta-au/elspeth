@@ -686,14 +686,13 @@ class _FullPipelineStatePayload(TypedDict):
 
 
 class _GraphRepairSuggestion(TypedDict):
-    """A constant-size hint per connection. The validation error names its readers.
+    """One constant-size hint for duplicate consumers. The errors name connections and readers.
 
     Facts only (Composer invariant 1): no server-proposed names, no gate, no
     tool calls, no node payloads. The model builds the repair from the skill.
     """
 
     code: str
-    connection: str
     reason: str
 
 
@@ -809,7 +808,7 @@ def _reserved_connection_names(state: CompositionState) -> set[str]:
 
 
 _DUPLICATE_CONSUMER_REASON: Final = (
-    "One connection feeds one processing node, and the validation error lists its readers. "
+    "One connection feeds one processing node; each duplicate_connection_consumer error names its connection and readers. "
     "A routing_only rewire preserves a transform's options."
 )
 
@@ -817,20 +816,17 @@ _DUPLICATE_CONSUMER_REASON: Final = (
 def _duplicate_consumer_repair_suggestions(
     validation: ValidationSummary,
 ) -> list[_GraphRepairSuggestion]:
-    """Point to each shown duplicate-consumer error without walking the graph."""
-    prefix = "connection:"
-    components = {error.component for error in validation.errors if error.error_code == "duplicate_connection_consumer"}
-    for component in components:
-        if not component.startswith(prefix):
-            raise AssertionError(f"duplicate_connection_consumer error has component {component!r}; the validator names a connection")
-    return [
-        {
-            "code": "duplicate_connection_consumer",
-            "connection": component.removeprefix(prefix),
-            "reason": _DUPLICATE_CONSUMER_REASON,
-        }
-        for component in sorted(components)
-    ]
+    """Emit the reason once if any duplicate-consumer error is shown."""
+    duplicate_found = False
+    for error in validation.errors:
+        if error.error_code != "duplicate_connection_consumer":
+            continue
+        if not error.component.startswith("connection:"):
+            raise AssertionError(f"duplicate_connection_consumer error has component {error.component!r}; the validator names a connection")
+        duplicate_found = True
+    if not duplicate_found:
+        return []
+    return [{"code": "duplicate_connection_consumer", "reason": _DUPLICATE_CONSUMER_REASON}]
 
 
 def _graph_repair_suggestions(

@@ -202,8 +202,7 @@ def test_full_result_orders_the_bounded_display_and_full_delta_independently() -
             "graph_repair_suggestions": [
                 {
                     "code": "duplicate_connection_consumer",
-                    "connection": "shared",
-                    "reason": "One connection feeds one processing node, and the validation error lists its readers. "
+                    "reason": "One connection feeds one processing node; each duplicate_connection_consumer error names its connection and readers. "
                     "A routing_only rewire preserves a transform's options.",
                 }
             ],

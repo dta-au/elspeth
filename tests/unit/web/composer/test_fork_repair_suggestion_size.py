@@ -1,8 +1,8 @@
-"""A duplicate-consumer suggestion is constant per connection, and the error names every consumer.
+"""One constant-size duplicate-consumer hint, with each connection and its readers named in the errors.
 
 When a web tool result shows ``duplicate_connection_consumer``, its
-``validation.graph_repair_suggestions`` entry carries only the code,
-connection and reason. The error alone names the consumers. Neither proposes
+``validation.graph_repair_suggestions`` list carries one entry with only the
+code and reason. Each error names its connection and readers. Neither proposes
 names, a gate, ready calls or whole nodes. The model builds the repair itself
 from the skill.
 
@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -33,10 +34,10 @@ _STEPS = 25
 _LLM_COUNT = 11
 
 _REASON = (
-    "One connection feeds one processing node, and the validation error lists its readers. "
+    "One connection feeds one processing node; each duplicate_connection_consumer error names its connection and readers. "
     "A routing_only rewire preserves a transform's options."
 )
-_ENTRY_KEYS = {"code", "connection", "reason"}
+_ENTRY_KEYS = {"code", "reason"}
 
 
 def _id(index: int) -> str:
@@ -45,6 +46,24 @@ def _id(index: int) -> str:
 
 def _graph(shared_consumers: int, *, steps: int = _STEPS) -> CompositionState:
     return chain(steps=steps, shared=shared_consumers, llm_count=_LLM_COUNT)
+
+
+def _graph_with_duplicate_connections(*, duplicates: int, steps: int) -> CompositionState:
+    """Each duplicated connection has two readers, starting with the source connection."""
+    state = _graph(2 if duplicates else 1, steps=steps)
+    for index in range(1, duplicates):
+        first, second = state.nodes[2 * index : 2 * index + 2]
+        state = state.with_node(replace(second, input=first.input))
+    return state
+
+
+_REFERENCE_TOOLS = (
+    ("list_sources", {}),
+    ("set_metadata", {"patch": {"name": "Example"}}),
+    ("inspect_prompt_targets", {"node_id": "llm_00"}),
+    ("preview_pipeline", {}),
+)
+_DUPLICATE_CASES = ((5, 0), (25, 0), (5, 1), (25, 1), (5, 2), (25, 2), (25, 5))
 
 
 def _wire(tool_name: str, result: ToolResult) -> dict[str, Any]:
@@ -76,6 +95,29 @@ def _expected_message(connection: str, ids: list[str]) -> str:
     return f"Duplicate consumer for connection '{connection}': {listed}. Use a gate for fan-out."
 
 
+@pytest.mark.parametrize(("tool_name", "arguments"), _REFERENCE_TOOLS, ids=[name for name, _ in _REFERENCE_TOOLS])
+def test_repair_suggestion_list_size_is_constant(tool_name: str, arguments: dict[str, Any]) -> None:
+    catalog = _mock_catalog()
+    sizes: dict[tuple[int, int], int] = {}
+    for steps, duplicates in _DUPLICATE_CASES:
+        state = _graph_with_duplicate_connections(duplicates=duplicates, steps=steps)
+        assert len(state.nodes) == steps
+        wire = _wire(tool_name, execute_tool(tool_name, arguments, state, catalog))
+        assert wire["success"] is True
+        errors = _duplicate_errors(wire)
+        expected_connections = {SHARED, *(f"c{2 * index}" for index in range(1, duplicates))} if duplicates else set()
+        assert len(errors) == duplicates
+        assert {error["component"] for error in errors} == {f"connection:{name}" for name in expected_connections}
+        hints = wire["validation"]["graph_repair_suggestions"]
+        if not duplicates:
+            assert hints == []
+        else:
+            sizes[steps, duplicates] = _bytes(hints)
+
+    assert len(set(sizes.values())) == 1, sizes
+    assert next(iter(sizes.values())) == _bytes([{"code": "duplicate_connection_consumer", "reason": _REASON}])
+
+
 def test_fixture_has_large_graph_shape() -> None:
     state = _graph(1)
     payload_bytes = sum(_bytes(dict(_serialize_set_pipeline_node(node))) for node in state.nodes)
@@ -92,9 +134,9 @@ def test_one_result_carries_only_the_facts(consumers: int) -> None:
     assert set(entry) == _ENTRY_KEYS
     assert entry == {
         "code": "duplicate_connection_consumer",
-        "connection": SHARED,
         "reason": _REASON,
     }
+    assert error["component"] == f"connection:{SHARED}"
     assert error["message"] == _expected_message(SHARED, [_id(index) for index in range(consumers)])
     assert _bytes(entry) + _bytes(error) < 3_000
 
@@ -120,13 +162,14 @@ def test_the_server_names_no_node_connection_or_call() -> None:
     wire = _preview(_graph(5))
     serialized = json.dumps(wire["validation"])
 
-    # The error names the existing readers, and the hint names only the connection.
+    # Only the error names the existing connection and readers.
     [error] = _duplicate_errors(wire)
     [entry] = wire["validation"]["graph_repair_suggestions"]
     assert _named_consumers(error) == [_id(index) for index in range(5)]
     for index in range(5):
         assert _id(index) not in json.dumps(entry)
-    assert '"shared"' in serialized
+    assert SHARED not in json.dumps(entry)
+    assert error["component"] == f"connection:{SHARED}"
 
     for forbidden in (
         "tool_sequence",
@@ -194,7 +237,7 @@ def test_more_than_32_consumers_are_all_named_and_one_fork_gate_cannot_carry_the
 
     assert error["message"] == _expected_message(SHARED, ids)
     assert set(entry) == _ENTRY_KEYS
-    assert entry["connection"] == SHARED
+    assert error["component"] == f"connection:{SHARED}"
 
     gate_args = _taught_gate("fan_out", SHARED, [f"to_{node_id}" for node_id in ids])
     gated = execute_tool("upsert_node", gate_args, state, _mock_catalog())
@@ -281,8 +324,8 @@ def _apply_taught_fork(state: CompositionState, *, gate_id: str) -> CompositionS
     """Read the facts, then build the fork the way the skill block teaches, with model-chosen names."""
     wire = _preview(state)
     [entry] = wire["validation"]["graph_repair_suggestions"]
-    [error] = _duplicate_errors(wire)
-    connection = entry["connection"]
+    [error] = [error for error in wire["validation"]["errors"] if error.get("error_code") == entry["code"]]
+    connection = error["component"].removeprefix("connection:")
     consumer_ids = _named_consumers(error)
     branches = {node_id: f"{connection}_for_{node_id}" for node_id in consumer_ids}
     nodes = _authoring_nodes(state)
@@ -476,6 +519,6 @@ def test_only_the_error_names_consumers_including_mapped_barriers(barrier: str |
     expected = ["step_0", "step_1"] if barrier is None else ["step_0", "step_1", "merge"]
     assert _named_consumers(error) == expected
     assert set(entry) == _ENTRY_KEYS
-    assert error["component"] == f"connection:{entry['connection']}"
+    assert error["component"] == f"connection:{SHARED}"
     if barrier is not None:
         assert f"{barrier} 'merge' mapped branch (merge)" in error["message"]
