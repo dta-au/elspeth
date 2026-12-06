@@ -9,6 +9,7 @@ the payload store. The scenario below is shared with the PostgreSQL proof in
 from __future__ import annotations
 
 import hashlib
+import os
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -157,6 +158,7 @@ def assert_purge_refuses_and_changes_nothing(
     *,
     db_url: str,
     purge_args: tuple[str, ...],
+    app_options: tuple[str, ...] = ("--no-dotenv",),
 ) -> None:
     """CLI entry: seed an expired run whose payload a purge would delete; the command refuses and changes nothing.
 
@@ -173,7 +175,7 @@ def assert_purge_refuses_and_changes_nothing(
     assert any(payload_ref in path for path in tree_before), "positive control: the seeded payload is stored"
 
     monkeypatch.chdir(tmp_path)
-    result = runner.invoke(app, ["--no-dotenv", "purge", *purge_args])
+    result = runner.invoke(app, [*app_options, "purge", *purge_args])
 
     assert result.exit_code == 1, result.output
     assert "not available in this release" in result.output
@@ -264,6 +266,25 @@ class TestPurgeRefusal:
             db_url=f"sqlite:///{db_path}",
             purge_args=("--database", str(db_path), "--payload-dir", str(tmp_path / "payloads"), "--yes", "--retention-days", "1"),
         )
+
+    def test_purge_refuses_and_changes_nothing_when_a_dotenv_file_is_loaded(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Without ``--no-dotenv`` the app callback reads ``.env`` into the process environment first (in memory only);
+        the refusal still follows and nothing on disk changes, including the ``.env`` file."""
+        marker = "ELSPETH_TEST_PURGE_DOTENV_MARKER"
+        # Record the variable as absent so the value the CLI loads is removed after the test.
+        monkeypatch.setenv(marker, "unset")
+        monkeypatch.delenv(marker)
+        (tmp_path / ".env").write_text(f"{marker}=loaded\n", encoding="utf-8")
+        sqlite_dir = tmp_path / "state"
+        sqlite_dir.mkdir()
+        assert_purge_refuses_and_changes_nothing(
+            tmp_path,
+            monkeypatch,
+            db_url=f"sqlite:///{sqlite_dir / 'audit.db'}",
+            purge_args=("--dry-run",),
+            app_options=(),
+        )
+        assert os.environ[marker] == "loaded", "positive control: the CLI loaded the .env file before refusing"
 
     def test_purge_creates_no_payload_root(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """A configured payload root that does not exist yet is not created, not even by --dry-run."""

@@ -69,20 +69,21 @@ payload_store:
 In this release `retention_days` has no effect: payload purge is not available,
 so payloads are retained. Plan payload storage accordingly.
 
-## What Gets Purged vs Preserved
+## Payload Store vs Audit Trail
 
 Payload purge is not available in this release, so no blob content is deleted.
-The table shows the split between blob content and the audit-trail records that
-reference it.
+The table shows the split between blob content in the payload store and the
+audit-trail records that reference it.
 
-| Purged (blob content) | Preserved (audit trail) |
-|-----------------------|------------------------|
+| Payload store (blob content) | Audit trail |
+|------------------------------|-------------|
 | Row source data | Row metadata + hashes |
 | Operation input/output bodies | Operation records + content hashes |
 | External call request/response | Call records + timing + hashes |
 | Routing reason payloads | Routing events + decision metadata |
 
-**The key insight**: Hashes survive payload deletion. An auditor can still verify "this row was processed with this input and produced this output" — they just can't see the raw content after purge. This is by design for compliance scenarios where data retention policies require deletion but audit trail must persist.
+The audit trail holds a hash of every payload, so integrity can be checked from
+the audit trail alone.
 
 ## Purge CLI Options
 

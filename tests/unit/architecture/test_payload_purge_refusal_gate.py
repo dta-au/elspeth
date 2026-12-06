@@ -6,8 +6,12 @@ over the ENTIRE ``src/elspeth`` tree, so a green scoped run elsewhere proves
 nothing about its subject. It pins four facts:
 
 1. The refusal is the first statement of both purge entries: the ``elspeth
-   purge`` command (``cli.py``, as the sole statement of a ``try`` whose
-   handler reports the error) and ``PurgeManager.purge_payloads``.
+   purge`` command (``cli.py``) and ``PurgeManager.purge_payloads``. The
+   command's whole body is pinned: ``try`` holding only the refusal, one
+   ``except PurgeUnavailableError`` handler that only echoes the error and
+   raises ``typer.Exit(1)`` from it, and nothing else. In both modules the
+   refusal names are imported once from the availability module and never
+   rebound or shadowed.
 2. ``PurgeManager._purge_payloads_body`` holds the only payload-store delete.
    Every ``.delete`` attribute in src (call or bound-method reference, plus
    ``getattr(..., "delete")``), except a route decorator such as
@@ -142,6 +146,213 @@ def test_the_first_statement_check_admits_the_refusal_forms(source: str) -> None
 def test_the_first_statement_check_refuses_a_late_conditional_or_altered_refusal(source: str) -> None:
     function = next(iter(_functions(ast.parse(source)).values()))
     assert not refusal_is_first_statement(function)
+
+
+# The CLI entry is pinned whole: the refusal in a ``try``, one handler for the
+# owned error that only echoes it and exits 1, and nothing else. A settings or
+# secrets load placed in the handler, after the ``try`` or inside the echoed
+# text would otherwise run before the refusal is reported.
+UNAVAILABLE_ERROR = "PurgeUnavailableError"
+
+
+def _is_typer_call(node: ast.expr, attribute: str) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == attribute
+        and isinstance(node.func.value, ast.Name)
+        and node.func.value.id == "typer"
+    )
+
+
+def _is_error_echo(statement: ast.stmt, error_name: str) -> bool:
+    """``typer.echo(f"...{error_name}...", err=True)`` with nothing but text and the caught error in the message."""
+    if not (isinstance(statement, ast.Expr) and _is_typer_call(statement.value, "echo")):
+        return False
+    call = statement.value
+    assert isinstance(call, ast.Call)
+    if len(call.args) != 1 or not isinstance(call.args[0], ast.JoinedStr):
+        return False
+    if [(keyword.arg, ast.dump(keyword.value)) for keyword in call.keywords] != [("err", ast.dump(ast.Constant(True)))]:
+        return False
+    for part in call.args[0].values:
+        if isinstance(part, ast.Constant) and isinstance(part.value, str):
+            continue
+        if (
+            isinstance(part, ast.FormattedValue)
+            and isinstance(part.value, ast.Name)
+            and part.value.id == error_name
+            and part.conversion == -1
+            and part.format_spec is None
+        ):
+            continue
+        return False
+    return True
+
+
+def _is_exit_one_from(statement: ast.stmt, error_name: str) -> bool:
+    """``raise typer.Exit(1) from error_name``."""
+    return (
+        isinstance(statement, ast.Raise)
+        and statement.exc is not None
+        and _is_typer_call(statement.exc, "Exit")
+        and isinstance(statement.exc, ast.Call)
+        and [ast.dump(argument) for argument in statement.exc.args] == [ast.dump(ast.Constant(1))]
+        and not statement.exc.keywords
+        and isinstance(statement.cause, ast.Name)
+        and statement.cause.id == error_name
+    )
+
+
+def cli_entry_is_only_the_refusal_and_its_report(function: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+    """The whole body (after any docstring) is ``try: refusal() except PurgeUnavailableError as e: echo(e); raise Exit(1) from e``."""
+    body = function.body
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
+        body = body[1:]
+    if len(body) != 1 or not isinstance(body[0], ast.Try):
+        return False
+    attempt = body[0]
+    if len(attempt.body) != 1 or not _is_refusal_call(attempt.body[0]) or attempt.orelse or attempt.finalbody:
+        return False
+    if len(attempt.handlers) != 1:
+        return False
+    handler = attempt.handlers[0]
+    if not (isinstance(handler.type, ast.Name) and handler.type.id == UNAVAILABLE_ERROR and handler.name):
+        return False
+    return len(handler.body) == 2 and _is_error_echo(handler.body[0], handler.name) and _is_exit_one_from(handler.body[1], handler.name)
+
+
+def names_bind_only_to_the_availability_module(tree: ast.Module, names: frozenset[str]) -> bool:
+    """Each name is imported once from the availability module at module level and bound nowhere else in the module."""
+    imported: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == ALLOWED_MODULE:
+            imported.extend(alias.name for alias in node.names if alias.name in names and alias.asname is None)
+    if sorted(imported) != sorted(names):
+        return False
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in names:
+            return False
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)) and node.id in names:
+            return False
+        if isinstance(node, ast.arg) and node.arg in names:
+            return False
+        if isinstance(node, ast.ExceptHandler) and node.name in names:
+            return False
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and names.intersection(node.names):
+            return False
+        if not isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        from_availability = isinstance(node, ast.ImportFrom) and node.level == 0 and node.module == ALLOWED_MODULE
+        # Any other import binding one of the names, or an alias onto one of them from the availability module.
+        bound = (
+            {alias.asname for alias in node.names}
+            if from_availability
+            else {alias.asname or alias.name.split(".")[0] for alias in node.names}
+        )
+        if names.intersection(bound):
+            return False
+    return True
+
+
+ENTRY_NAMES = {
+    "elspeth/cli.py": frozenset({REFUSAL, UNAVAILABLE_ERROR}),
+    "elspeth/core/retention/purge.py": frozenset({REFUSAL}),
+}
+
+
+def test_the_cli_purge_entry_is_only_the_refusal_and_its_report() -> None:
+    functions = _functions(ast.parse((SRC_ROOT / "elspeth/cli.py").read_text(encoding="utf-8")))
+    assert "purge" in functions, "positive control: the CLI purge command is found"
+    assert cli_entry_is_only_the_refusal_and_its_report(functions["purge"]), (
+        "elspeth/cli.py:purge must be exactly `try: refuse_payload_purge()` with one `except PurgeUnavailableError as e:` "
+        "handler that only echoes the error and raises typer.Exit(1) from it; nothing else in the command may run before the refusal is reported"
+    )
+
+
+def test_the_refusal_names_bind_only_to_the_availability_module() -> None:
+    for module, names in ENTRY_NAMES.items():
+        tree = ast.parse((SRC_ROOT / module).read_text(encoding="utf-8"))
+        assert names_bind_only_to_the_availability_module(tree, names), (
+            f"{module}: {sorted(names)} must be imported once from {ALLOWED_MODULE} and not rebound or shadowed"
+        )
+
+
+_CLI_ENTRY = (
+    "def purge():\n"
+    '    """Doc."""\n'
+    "    try:\n"
+    "        refuse_payload_purge()\n"
+    "    except PurgeUnavailableError as refusal:\n"
+    '        typer.echo(f"Error: {refusal}", err=True)\n'
+    "        raise typer.Exit(1) from refusal\n"
+)
+
+
+def _cli_entry_with(old: str, new: str) -> str:
+    assert _CLI_ENTRY.count(old) == 1, old
+    return _CLI_ENTRY.replace(old, new)
+
+
+def test_the_cli_entry_check_admits_the_refusal_and_its_report() -> None:
+    function = next(iter(_functions(ast.parse(_CLI_ENTRY)).values()))
+    assert cli_entry_is_only_the_refusal_and_its_report(function)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # the reviewer's mutant: a settings and secrets load inside the handler
+        _cli_entry_with(
+            '        typer.echo(f"Error: {refusal}", err=True)\n',
+            '        with suppress(Exception):\n            _load_settings_with_secrets(Path("settings.yaml"))\n'
+            '        typer.echo(f"Error: {refusal}", err=True)\n',
+        ),
+        _cli_entry_with("        raise typer.Exit(1) from refusal\n", "        pass\n    open_db()\n"),
+        _cli_entry_with("        raise typer.Exit(1) from refusal\n", "        return\n"),
+        _cli_entry_with('f"Error: {refusal}"', 'f"Error: {load_settings()}"'),
+        _cli_entry_with('f"Error: {refusal}"', 'f"Error: {refusal!r}"'),
+        _cli_entry_with(", err=True)", ")"),
+        _cli_entry_with("typer.Exit(1) from refusal", "typer.Exit(0) from refusal"),
+        _cli_entry_with("typer.Exit(1) from refusal", "typer.Exit(1)"),
+        _cli_entry_with("except PurgeUnavailableError as refusal", "except Exception as refusal"),
+        _cli_entry_with("        raise typer.Exit(1) from refusal\n", "        raise typer.Exit(1) from refusal\n    open_db()\n"),
+        _cli_entry_with(
+            "        raise typer.Exit(1) from refusal\n",
+            "        raise typer.Exit(1) from refusal\n    except OSError as other:\n        load_settings()\n        raise typer.Exit(1) from other\n",
+        ),
+    ],
+)
+def test_the_cli_entry_check_refuses_any_work_around_the_report(source: str) -> None:
+    function = next(iter(_functions(ast.parse(source)).values()))
+    assert not cli_entry_is_only_the_refusal_and_its_report(function)
+
+
+_BINDING = "from elspeth.core.retention.availability import PurgeUnavailableError, refuse_payload_purge\n"
+_BOUND = frozenset({REFUSAL, UNAVAILABLE_ERROR})
+
+
+def test_the_binding_check_admits_the_availability_import() -> None:
+    assert names_bind_only_to_the_availability_module(ast.parse(_BINDING + "\n\ndef purge():\n    refuse_payload_purge()\n"), _BOUND)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from elspeth.core.retention.other import PurgeUnavailableError, refuse_payload_purge\n",
+        _BINDING + "\n\ndef refuse_payload_purge():\n    return None\n",
+        _BINDING + "refuse_payload_purge = lambda: None\n",
+        _BINDING + "from local import refuse_payload_purge\n",
+        _BINDING + "import shim as refuse_payload_purge\n",
+        _BINDING + "\n\ndef f(refuse_payload_purge):\n    return refuse_payload_purge\n",
+        _BINDING + "\n\nclass PurgeUnavailableError(Exception):\n    pass\n",
+        "from elspeth.core.retention.availability import PurgeUnavailableError, refuse_payload_purge as refuse_payload_purge\n",
+        "from elspeth.core.retention.availability import PurgeUnavailableError\n",
+        _BINDING + "\n\ndef g():\n    global refuse_payload_purge\n",
+    ],
+)
+def test_the_binding_check_refuses_a_shadow_or_another_source(source: str) -> None:
+    assert not names_bind_only_to_the_availability_module(ast.parse(source), _BOUND)
 
 
 # -- fact 2: one payload-store delete, inside purge_payloads -------------------
