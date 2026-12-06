@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 from elspeth.contracts import SourceRow
 from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.events import RowCreated
+from elspeth.contracts.safe_validation_errors import escape_validation_error_text
 from elspeth.contracts.types import NodeID
 from elspeth.core.canonical import stable_hash
 from elspeth.core.quarantine_storable import storable_quarantine_row
@@ -44,6 +45,7 @@ QUARANTINE_ERROR_MAX_CHARS = 2000
 
 def _bound_quarantine_error(error_text: str) -> str:
     """Truncate over-long quarantine error text with an explicit marker."""
+    error_text = escape_validation_error_text(error_text)
     if len(error_text) <= QUARANTINE_ERROR_MAX_CHARS:
         return error_text
     elided = len(error_text) - QUARANTINE_ERROR_MAX_CHARS

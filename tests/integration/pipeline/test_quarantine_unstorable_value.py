@@ -45,6 +45,10 @@ _SURROGATE = r"'\ud800'"
 _FIXED = {"mode": "fixed", "fields": ["id: int", "line: str"]}
 
 
+def test_M3_bad_header_quarantine(tmp_path):
+    _assert_quarantined_row(tmp_path, {"id": "bad", "\ud800": "x"}, {"_raw": None}, "", "dict", r"invalid keys: #2 '\ud800'")
+
+
 def _lines(rows):
     return "".join(json.dumps(row) + "\n" for row in rows)
 

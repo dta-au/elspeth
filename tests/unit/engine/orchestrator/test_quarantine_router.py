@@ -89,6 +89,25 @@ def _route(
     )
 
 
+@pytest.mark.parametrize("prefix", ["", "a" * QUARANTINE_ERROR_MAX_CHARS])
+def test_quarantine_error_escape_is_stable_for_replay(prefix):
+    from elspeth.contracts.safe_validation_errors import escape_validation_error_text
+    from elspeth.engine.orchestrator.quarantine_router import _bound_quarantine_error
+
+    raw = prefix + "é\ud800\0" + r"\x00"
+    persisted = escape_validation_error_text(raw)
+    assert persisted == prefix + "é" + r"\ud800\x00\x00"
+    assert escape_validation_error_text(persisted) == persisted
+    bounded = _bound_quarantine_error(raw)
+    assert bounded == _bound_quarantine_error(persisted)
+    if prefix:
+        retained, marker = bounded.split(" [truncated ")
+        assert persisted.startswith(retained)
+        assert marker == f"{len(persisted) - len(retained)} chars]"
+    else:
+        assert bounded == persisted
+
+
 class TestQuarantineRouteValidation:
     """The reachable plugin-bug branches raise before any durable write."""
 

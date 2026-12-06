@@ -64,7 +64,7 @@ class TestValidationErrorPersistence:
         # Act: Record a validation error
         error_token = ctx.record_validation_error(
             row={"id": "row-1", "bad_field": "not_an_int"},
-            error="Field 'bad_field' expected int, got str",
+            error="Field 'bad_field' expected int, got str\ud800\x00",
             schema_mode="fixed",
             destination="quarantine_sink",
         )
@@ -78,7 +78,7 @@ class TestValidationErrorPersistence:
         assert result is not None
         assert result.run_id == run_id
         assert result.node_id == "source_node"
-        assert "bad_field" in result.error
+        assert result.error == r"Field 'bad_field' expected int, got str\ud800\x00"
         assert result.schema_mode == "fixed"
         assert result.destination == "quarantine_sink"
 
