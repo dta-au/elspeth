@@ -155,10 +155,19 @@ This adapter reconciles durable member sub-effects. Recovery is per member;
 one uncertain member must not cause already proven members to be submitted
 again.
 
-A member with no recorded write attempt performs its declared upsert when a
-single existing record differs from the plan, but a differing record after
-any recorded write attempt remains `UNKNOWN` until resolved. An exact existing
-record lets the member finalize without another write.
+When a member is first reconciled before any write attempt, a single existing
+record that differs from the plan does not block it: the member performs its
+declared upsert. An exact existing record lets the member finalize without a
+write. After any recorded write attempt, a differing record remains `UNKNOWN`
+until resolved.
+
+A reconcile verdict already recorded as `UNKNOWN` is kept when the same run is
+resumed, including one recorded by an earlier release; resuming does not
+write. Start a new run of the pipeline to perform the upsert.
+
+Rows that share an alternate key within one batch are refused before any
+write. Rows that share an alternate key in different batches of one run are
+written in order, each write is recorded, and the last row's values remain.
 
 ### Audit exports
 

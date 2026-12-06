@@ -1170,7 +1170,8 @@ stored plan and reconciles before it may commit.
 Sinks with `MemberSinkEffectCapability` reconcile and commit each member
 separately. For sinks that also opt into `FreshMemberReconcileCapability`, the
 coordinator calls `reconcile_fresh_member_effect()` instead of
-`reconcile_member_effect()` for a member with no recorded commit attempt. The
+`reconcile_member_effect()` for a member with no recorded commit attempt and no
+recorded reconcile verdict; a recorded verdict is reused as it stands. The
 fresh method returns `NOT_APPLIED` for a single differing record to permit the
 declared first write, returns `APPLIED_WITH_EXACT_DESCRIPTOR` for an exact
 match, and leaves ambiguous or unverifiable lookups `UNKNOWN`. Once any commit
