@@ -159,7 +159,7 @@ FIXTURES: tuple[ToolParityFixture, ...] = (
         "set_metadata",
         dict.fromkeys(_MUTATION_PATHS, _SET_METADATA),
         _metadata,
-        {"patch": {"description": None}},
+        {"patch": {"description": ""}},
         {"patch": {"name": "  "}},
     ),
     _write_with_extra_field("patch_node_options", "PatchNodeOptionsArgumentsModel", {"node_id": "after", "patch": {}}),
