@@ -24,6 +24,7 @@ from pydantic import ValidationError as PydanticValidationError
 from elspeth.composer_mcp.server import create_server
 from elspeth.composer_mcp.session import SessionManager
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
+from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
 from elspeth.web.composer.protocol import ToolArgumentError
@@ -580,8 +581,18 @@ async def test_patch_output_options_missing_patch_records_arg_error_after_existi
     catalog = create_catalog_service()
     with tempfile.TemporaryDirectory() as td:
         scratch = Path(td)
+        data_root = scratch / "data"
+        data_root.mkdir()
         probe = _ProbeRecorder()
-        server = create_server(catalog, scratch, recorder=probe, runtime_preflight=None, runtime_preflight_settings_hash=None)
+        # A local sink path needs a configured data root, or the seed is refused and no output exists.
+        server = create_server(
+            catalog,
+            scratch,
+            recorder=probe,
+            runtime_preflight=None,
+            runtime_preflight_settings_hash=None,
+            mcp_root_authority=McpConfiguredRootAuthority(data_root),
+        )
         seeded = await _call_handler(server.request_handlers, "set_output", _valid_csv_output_args())
         response = await _call_handler(server.request_handlers, "patch_output_options", {"sink_name": "main"})
 

@@ -2538,7 +2538,9 @@ def test_canonical_pipeline_accept_terminalizes_audited_executor_failure(
     if failure_mode == "validation":
         assert result_payload["validation"]["is_valid"] is False
     assert result_payload["pipeline_content_hash_schema"] == "composer.pipeline-dispatch-result.v1"
-    assert events[-1].payload["dispatch"] == commit_module.PipelineDispatchAuditBinding.from_persisted_envelope(envelope).to_dict()
+    assert deep_thaw(events[-1].payload["dispatch"]) == (
+        commit_module.PipelineDispatchAuditBinding.from_persisted_envelope(deep_thaw(envelope)).to_dict()
+    )
 
 
 def _capture_pipeline_cancellations(monkeypatch: pytest.MonkeyPatch) -> list[asyncio.CancelledError]:
