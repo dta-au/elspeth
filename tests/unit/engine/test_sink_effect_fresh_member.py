@@ -447,3 +447,118 @@ def test_new_run_writes_member_left_unknown_by_an_earlier_run(setup: RecorderSet
     assert client.records == {_KEY: _EXPECTED_RECORD}
     # The earlier run's recorded verdict is untouched.
     assert effects.get_attempts(halted.value.effect_id) == earlier_attempts
+
+
+def test_resumed_earlier_run_keeps_its_unknown_verdict(setup: RecorderSetup, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Resuming the run that recorded UNKNOWN reuses that verdict; only a new run performs the upsert.
+    client = _TracingDataverseClient()
+    client.records[_KEY] = {"emailaddress1": _KEY, "fullname": "Old Name"}
+    earlier_sink = _dataverse_sink(monkeypatch, client)
+    monkeypatch.setattr(earlier_sink, "reconcile_fresh_member_effect", earlier_sink.reconcile_member_effect)
+    request = _request(setup, earlier_sink.name, dict(_ROW))
+    effects = setup.factory.execution.sink_effects
+    with pytest.raises(SinkEffectUnknownError) as halted:
+        SinkEffectCoordinator(
+            factory=setup.factory, worker_id=setup.coordination_token.worker_id, coordination_token=setup.coordination_token
+        ).execute(request, earlier_sink)
+    before = effects.get_attempts(halted.value.effect_id)
+    client.calls.clear()
+    fixed_sink = _dataverse_sink(monkeypatch, client)
+    with pytest.raises(SinkEffectUnknownError) as again:
+        SinkEffectCoordinator(
+            factory=setup.factory, worker_id=setup.coordination_token.worker_id, coordination_token=setup.coordination_token
+        ).execute(request, fixed_sink)
+    assert again.value.effect_id == halted.value.effect_id
+    assert client.calls == []
+    assert client.patch_count_by_key == {}
+    assert client.records == {_KEY: {"emailaddress1": _KEY, "fullname": "Old Name"}}
+    assert [a.attempt_id for a in effects.get_attempts(halted.value.effect_id)] == [a.attempt_id for a in before]
+
+
+def _batch_request(
+    setup: RecorderSetup, sink_id: str, rows: list[dict[str, object]], *, first_index: int = 0
+) -> SinkEffectExecutionRequest:
+    factory = setup.factory
+    candidates = []
+    for offset, row in enumerate(rows):
+        _, token = factory.data_flow.create_row_with_token(
+            source_node_id=setup.source_node_id,
+            row_index=first_index + offset,
+            data=row,
+            source_row_index=first_index + offset,
+            ingest_sequence=first_index + offset,
+            coordination_token=setup.coordination_token,
+        )
+        factory.execution.begin_node_state(
+            token_id=token.token_id,
+            node_id=sink_id,
+            step_index=0,
+            input_data=row,
+            member_token=setup.coordination_token.membership,
+        )
+        candidates.append(SinkEffectMemberCandidate(token_id=token.token_id, row=row))
+    members = resolve_sink_effect_members(factory, tuple(candidates))
+    return SinkEffectExecutionRequest(
+        reservation=_pipeline_request(setup.run_id, sink_id, members),
+        effect_input=SinkEffectPipelineMembersInput(members, members, len(rows)),
+        finalization_members=tuple(
+            SinkEffectFinalizationMember(
+                ordinal=ordinal,
+                output_data=row,
+                duration_ms=0.0,
+                outcome=TerminalOutcome.SUCCESS,
+                path=TerminalPath.DEFAULT_FLOW,
+                sink_name="output",
+            )
+            for ordinal, row in enumerate(rows)
+        ),
+    )
+
+
+def test_rows_sharing_an_alternate_key_in_one_batch_are_refused_before_any_write(
+    setup: RecorderSetup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Within one effect the sink refuses duplicate alternate keys while planning, so nothing is written.
+    client = _TracingDataverseClient()
+    sink = _dataverse_sink(monkeypatch, client)
+    sink_id = register_test_node(setup.factory.data_flow, setup.run_id, "sink", node_type=NodeType.SINK, plugin_name=sink.name)
+    request = _batch_request(setup, sink_id, [{"email": _KEY, "name": "First Name"}, {"email": _KEY, "name": "Second Name"}])
+
+    with pytest.raises(ValueError, match="require unique alternate-key values"):
+        SinkEffectCoordinator(
+            factory=setup.factory,
+            worker_id=setup.coordination_token.worker_id,
+            coordination_token=setup.coordination_token,
+        ).execute(request, sink)
+
+    assert client.patch_count_by_key == {}
+
+
+def test_rows_sharing_an_alternate_key_across_batches_are_written_in_order(setup: RecorderSetup, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Across two effects of one run each member is fresh: the second upsert overwrites the first,
+    # and both writes are recorded.
+    client = _TracingDataverseClient()
+    sink = _dataverse_sink(monkeypatch, client)
+    sink_id = register_test_node(setup.factory.data_flow, setup.run_id, "sink", node_type=NodeType.SINK, plugin_name=sink.name)
+    effects = setup.factory.execution.sink_effects
+    coordinator = SinkEffectCoordinator(
+        factory=setup.factory,
+        worker_id=setup.coordination_token.worker_id,
+        coordination_token=setup.coordination_token,
+    )
+
+    first = coordinator.execute(_batch_request(setup, sink_id, [{"email": _KEY, "name": "First Name"}]), sink)
+    second = coordinator.execute(_batch_request(setup, sink_id, [{"email": _KEY, "name": "Second Name"}], first_index=1), sink)
+
+    assert first.effect.effect_id != second.effect.effect_id
+    assert first.effect.state is SinkEffectState.FINALIZED
+    assert second.effect.state is SinkEffectState.FINALIZED
+    assert client.calls == [("get", _KEY), ("upsert", _KEY), ("get", _KEY), ("upsert", _KEY)]
+    assert client.patch_count_by_key == {_KEY: 2}
+    assert client.records == {_KEY: {"emailaddress1": _KEY, "fullname": "Second Name"}}
+    for result in (first, second):
+        assert [
+            (attempt.member_ordinal, attempt.state)
+            for attempt in effects.get_attempts(result.effect.effect_id)
+            if attempt.action is SinkEffectAttemptAction.COMMIT
+        ] == [(0, SinkEffectAttemptState.RETURNED)]
