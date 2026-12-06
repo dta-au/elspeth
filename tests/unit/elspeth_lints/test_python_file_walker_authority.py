@@ -21,7 +21,6 @@ from pathlib import Path
 import pytest
 from scripts.cicd import runtime_rejection_parity
 from tests.helpers import tree_gate
-from tests.unit import test_mock_discipline_baseline
 
 from elspeth_lints.core import ast_walker
 from elspeth_lints.core.ast_walker import (
@@ -71,7 +70,6 @@ WALKERS: dict[str, Callable[[Path], Iterable[Path]]] = {
     "audit_evidence.shared.iter_python_paths": audit_evidence_shared.iter_python_paths,
     "contract_manifest.scan_source_tree": _contract_manifest_walk,
     "runtime_rejection_parity._iter_python_files": runtime_rejection_parity._iter_python_files,
-    "test_mock_discipline_baseline._iter_python_files": test_mock_discipline_baseline._iter_python_files,
     "tree_gate.iter_gate_files": tree_gate.iter_gate_files,
     "tree_gate.iter_gate_sources": lambda root: _paths_of_parsed(tree_gate.iter_gate_sources(root)),
 }
