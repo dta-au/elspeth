@@ -77,6 +77,22 @@ class TestSourceRowContractInvariant:
         with pytest.raises(ValueError, match=r"^Valid SourceRow must have a contract\."):
             SourceRow(row={"id": 1}, is_quarantined=False, contract=None, source_row_index=0)
 
+    def test_valid_row_rejects_missing_source_row_index_at_construction(self, sample_contract: SchemaContract) -> None:
+        """The construction guard rejects a valid row with no source-authored index."""
+        with pytest.raises(ValueError, match=r"^Valid SourceRow must have source_row_index\."):
+            SourceRow(row={"id": 1, "name": "a"}, is_quarantined=False, contract=sample_contract, source_row_index=None)
+
+    def test_quarantined_row_rejects_missing_source_row_index_at_construction(self) -> None:
+        """The construction guard rejects a quarantined row with no source-authored index."""
+        with pytest.raises(ValueError, match=r"^Quarantined SourceRow must have source_row_index\."):
+            SourceRow(
+                row={"id": "bad"},
+                is_quarantined=True,
+                quarantine_error="invalid",
+                quarantine_destination="quarantine",
+                source_row_index=None,
+            )
+
     def test_valid_with_contract(self, sample_contract: SchemaContract) -> None:
         """SourceRow.valid() with contract succeeds and carries the contract reference."""
         row_data = {"id": 1, "name": "Alice"}

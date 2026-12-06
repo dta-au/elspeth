@@ -1,9 +1,10 @@
 """Cancellation ordering at the boundary between source capture and its consumer."""
 
 from collections.abc import Generator, Iterator
-from dataclasses import replace
+from itertools import islice
 from pathlib import Path
 from threading import Event
+from typing import Any
 
 import pytest
 
@@ -36,6 +37,9 @@ class _ObservedStop(Event):
         return super().is_set()
 
 
+# islice bounds over-emission only; a capture that never yields again after
+# exhaustion would still spin, so the timeout turns that into a failure.
+@pytest.mark.timeout(30)
 @pytest.mark.parametrize("cancelled", [False, True])
 def test_capture_checks_before_acquiring_an_iterator(cancelled: bool) -> None:
     stop = _ObservedStop()
@@ -57,9 +61,48 @@ def test_capture_checks_before_acquiring_an_iterator(cancelled: bool) -> None:
             list(capture_source_snapshot_rows(Rows(), ctx))
         assert "acquire" not in stop.events
     else:
-        assert [row.row for row in capture_source_snapshot_rows(Rows(), ctx)] == [{"query": "a"}]
+        # Bounded consumption: a capture that re-acquired the iterator on every
+        # advance would emit forever, so it must fail here rather than hang.
+        assert [row.row for row in islice(capture_source_snapshot_rows(Rows(), ctx), 3)] == [{"query": "a"}]
+        assert stop.events.count("acquire") == 1
         assert stop.events.index("check") < stop.events.index("acquire")
         assert "check" in stop.events[stop.events.index("eof") + 1 :]
+
+
+@pytest.mark.timeout(30)
+def test_check_advance_runs_before_admission_at_every_check() -> None:
+    # Each admission check (first acquire, each later advance, and exhaustion)
+    # runs the caller's check_advance first, so its exception wins over a stop.
+    stop = _ObservedStop()
+    ctx = PluginContext(run_id="run", config={}, shutdown_event=stop)
+    capture = capture_source_snapshot_rows([_row("a", 0)], ctx, check_advance=lambda: stop.events.append("callback"))
+    assert [row.row for row in islice(capture, 3)] == [{"query": "a"}]
+    assert stop.events == ["callback", "check"] * 3
+
+
+class _AdvanceRefused(Exception):
+    pass
+
+
+# For a one-row source, call 1 is the first acquire and call 3 is exhaustion.
+@pytest.mark.parametrize("raise_at_call", [1, 3], ids=["first-acquire", "exhaustion"])
+def test_check_advance_exception_propagates_and_wins_over_a_stop(raise_at_call: int) -> None:
+    stop = Event()
+    ctx = PluginContext(run_id="run", config={}, shutdown_event=stop)
+    refusal = _AdvanceRefused("caller refused the advance")
+    calls = 0
+
+    def check_advance() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == raise_at_call:
+            stop.set()
+            raise refusal
+
+    with pytest.raises(_AdvanceRefused) as error:
+        list(islice(capture_source_snapshot_rows([_row("a", 0)], ctx, check_advance=check_advance), 3))
+    assert error.value is refusal
+    assert calls == raise_at_call
 
 
 @pytest.mark.parametrize("exit_kind", ["close", "throw"])
@@ -85,7 +128,7 @@ def test_consumer_exit_does_not_run_another_cancellation_check(exit_kind: str) -
 @pytest.mark.parametrize(
     ("kind", "error_type", "message"),
     [
-        ("missing-index", ValueError, "must have source_row_index"),
+        ("not-a-source-row", TypeError, "requires SourceRow values"),
         ("duplicate-index", ValueError, "duplicate source row indexes"),
         ("byte-cap", ValueError, "exceeds the configured byte cap"),
         ("missing-quarantine-id", OrchestrationInvariantError, "no recorded validation error"),
@@ -95,12 +138,13 @@ def test_emission_validation_wins_over_coincident_cancellation(kind: str, error_
     stop = Event()
     ctx = PluginContext(run_id="run", config={}, shutdown_event=stop)
 
-    def source() -> Iterator[SourceRow]:
+    # Any: the "not-a-source-row" case deliberately emits a value of the wrong type.
+    def source() -> Iterator[Any]:
         if kind == "duplicate-index":
             yield _row("first", 0)
         stop.set()
-        if kind == "missing-index":
-            yield replace(_row("a", 0), source_row_index=None)
+        if kind == "not-a-source-row":
+            yield {"query": "a"}
         elif kind == "missing-quarantine-id":
             yield SourceRow.quarantined(123, "invalid object", "quarantine", source_row_index=0)
         else:
