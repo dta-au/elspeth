@@ -1093,7 +1093,7 @@ async def test_required_control_finalizer_failure_is_audited_without_publication
 
 
 @pytest.mark.parametrize("finalizer_fails", [False, True])
-def test_accept_incremental_proposal_wires_controls_before_state_publication(
+def test_accept_incremental_proposal_never_publishes_controls_it_did_not_show(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     finalizer_fails: bool,
@@ -1201,15 +1201,12 @@ def test_accept_incremental_proposal_wires_controls_before_state_publication(
         assert proposal.row.status == "pending"
         assert "private settlement finalizer detail" not in response.text
         return
-    assert response.status_code == 200, response.text
+    # The proposal showed only its output; wiring the required controls now
+    # would publish steps it never showed, so the accept is refused whole.
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["error_type"] == "proposal_required_controls_changed"
     persisted = asyncio.run(service.get_current_state(session_id))
     assert persisted is not None
-    persisted_state = state_from_record(persisted)
-    assert _node_plugins(persisted_state.to_dict()) == [
-        "aws_textract_document_analysis",
-        "aws_bedrock_prompt_shield",
-        "llm",
-        "aws_bedrock_content_safety",
-        "field_mapper",
-    ]
-    _assert_required_control_disclosures(persisted_state.to_dict())
+    assert persisted.id == initial_state_id
+    proposal = asyncio.run(service.get_authoritative_composition_proposal(session_id=session_id, proposal_id=proposal_id))
+    assert proposal.row.status == "rejected"

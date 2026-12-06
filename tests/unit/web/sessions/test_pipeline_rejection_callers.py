@@ -459,7 +459,13 @@ def proposal_events(engine, proposal_id):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("manual", [False, True])
 @pytest.mark.parametrize(
-    "code,reason", [("VALIDATION_FAILED", "validation_failed"), ("NO_CHANGE", "no_change"), ("ARGUMENT_ERROR", "validation_failed")]
+    "code,reason",
+    [
+        ("VALIDATION_FAILED", "validation_failed"),
+        ("NO_CHANGE", "no_change"),
+        ("ARGUMENT_ERROR", "validation_failed"),
+        ("REQUIRED_CONTROLS_CHANGED", "policy_changed"),
+    ],
 )
 async def test_actual_canonical_failure_rejects_under_registered_child_and_keeps_body(
     operation_store, tmp_path, monkeypatch, manual, code, reason
@@ -491,10 +497,15 @@ async def test_actual_canonical_failure_rejects_under_registered_child_and_keeps
                 json={"draft_hash": expected.authority.proposal.draft_hash},
             )
         assert response.status_code == 422
-        if code in {"NO_CHANGE", "ARGUMENT_ERROR"}:
+        public_error_types = {
+            "NO_CHANGE": "proposal_no_change",
+            "ARGUMENT_ERROR": "proposal_argument_invalid",
+            "REQUIRED_CONTROLS_CHANGED": "proposal_required_controls_changed",
+        }
+        if code in public_error_types:
             payload = response.json()["detail"]
             assert "error_type" in payload, payload
-            assert payload["error_type"] == ("proposal_no_change" if code == "NO_CHANGE" else "proposal_argument_invalid")
+            assert payload["error_type"] == public_error_types[code]
             assert payload["tool_name"] == "set_pipeline"
             assert "automatically rejected" in payload["detail"]
         assert len(bound) == 1

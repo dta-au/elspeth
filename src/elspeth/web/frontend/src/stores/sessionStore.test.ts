@@ -2733,7 +2733,7 @@ describe("sessionStore", () => {
       ]);
     });
 
-    it.each(["proposal_validation_failed", "proposal_argument_invalid", "proposal_no_change"])(
+    it.each(["proposal_validation_failed", "proposal_argument_invalid", "proposal_no_change", "proposal_required_controls_changed"])(
       "refreshes terminal proposals after %s and retains error details",
       async (errorType) => {
         const api = await import("@/api/client");
@@ -2763,7 +2763,7 @@ describe("sessionStore", () => {
       },
     );
 
-    it.each(["proposal_argument_invalid", "proposal_no_change"])(
+    it.each(["proposal_argument_invalid", "proposal_no_change", "proposal_required_controls_changed"])(
       "keeps %s refusal detail when refresh fails",
       async (errorType) => {
         const api = await import("@/api/client");
@@ -2783,7 +2783,7 @@ describe("sessionStore", () => {
       },
     );
 
-    it.each(["proposal_argument_invalid", "proposal_no_change"])(
+    it.each(["proposal_argument_invalid", "proposal_no_change", "proposal_required_controls_changed"])(
       "does not publish delayed %s refresh into a different session",
       async (errorType) => {
         const api = await import("@/api/client");

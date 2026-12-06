@@ -229,6 +229,20 @@ class TestAutoWireSplicing:
         assert wired["outputs"] == original["outputs"]
         assert wired["metadata"] == original["metadata"]
 
+    def test_a_source_without_options_is_wired_as_its_owned_state_would_be(self, tmp_path: Path) -> None:
+        # The owned state always carries source options, so wiring at accept
+        # parses it; the argument form a planner sends may omit them. Both forms
+        # must give the same answer, or a proposal shown unwired is refused at
+        # accept although nothing changed.
+        view, snapshot = _guardrail_profile_view(tmp_path)
+        candidate = _bare_llm_candidate()
+        candidate["source"] = {"plugin": "null", "on_success": "rows", "on_validation_failure": "discard"}
+
+        wired = wire_required_controls(candidate, snapshot, view)
+
+        assert wired is not candidate
+        assert set(_nodes_by_id(wired)) == {"assess_ticket", "prompt_shield_auto_1", "content_safety_auto_1"}
+
     def test_each_inserted_node_stages_the_disclosure_review(self, tmp_path: Path) -> None:
         view, snapshot = _guardrail_profile_view(tmp_path)
 
@@ -1295,3 +1309,16 @@ class TestParseBoundaryHonesty:
 
         with pytest.raises(TypeError):
             _parse_source({"plugin": 123})
+
+    def test_parse_source_reads_omitted_options_as_the_schema_default(self) -> None:
+        """An omitted ``options`` is the empty mapping the set_pipeline schema defaults to."""
+        from elspeth.web.composer.required_controls import _parse_source
+
+        assert dict(_parse_source({"plugin": "null", "on_success": "rows", "on_validation_failure": "discard"}).options) == {}
+
+    def test_parse_source_rejects_present_non_mapping_options(self) -> None:
+        """A present ``options`` that is not a mapping is still a malformed shape."""
+        from elspeth.web.composer.required_controls import _parse_source
+
+        with pytest.raises(TypeError):
+            _parse_source({"plugin": "null", "on_success": "rows", "on_validation_failure": "discard", "options": None})

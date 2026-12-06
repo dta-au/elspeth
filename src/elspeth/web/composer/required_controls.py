@@ -382,7 +382,12 @@ def _parse_candidate_state(candidate: Mapping[str, Any]) -> CompositionState | N
     test_fingerprint="9c966f6a0a40904a7b205f4d97483aee896fb4bacade4c5219393fde9c8e3f46",
 )
 def _parse_source(block: Mapping[str, Any]) -> SourceSpec:
-    options = block.get("options")
+    # An omitted ``options`` is the set_pipeline schema's default (an empty
+    # mapping), exactly as the argument model reads it; the owned state always
+    # carries one. Reading it the same way here keeps the argument form and the
+    # owned-state form of one pipeline wiring to the same answer. A present
+    # ``options`` that is not a mapping is still a malformed shape.
+    options = block["options"] if "options" in block else {}
     plugin = block["plugin"]
     on_success = block.get("on_success", "")
     authored_validation_failure = block.get("on_validation_failure")

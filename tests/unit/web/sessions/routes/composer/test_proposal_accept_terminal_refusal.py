@@ -1,4 +1,4 @@
-"""Legacy accept terminalizes unusable arguments and content-identical changes."""
+"""Legacy accept terminalizes unusable arguments, content-identical changes and unshown required controls."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from uuid import UUID
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
+from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.composer.test_planner_authoring_aids import _empty_state, _guardrail_profile_view
 from tests.unit.web.composer.test_queue_scope_admission import QUEUE, SCOPE, complete_queue, private_snapshot, scope_message
@@ -21,11 +22,11 @@ from tests.unit.web.sessions.test_routes import _compose_session_operation_conte
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.plugin_capabilities import ControlMode
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.coordination.lifecycle import SessionOperationLease
-from elspeth.web.interpretation_state import REQUIRED_CONTROL_AUTO_WIRED_USER_TERM, pipeline_decision_artifact_hash
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.models import composition_states_table
@@ -210,135 +211,97 @@ def test_content_identity_controls_legacy_accept(
     assert listed.json() == []
 
 
-@pytest.mark.parametrize("patch", [{}, {"name": "Assess tickets"}], ids=["empty-patch", "same-value"])
-def test_legacy_accept_compares_content_after_required_control_finalization(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patch: dict[str, Any]
-) -> None:
-    from elspeth.web.sessions.routes import _helpers
-
-    app, service = _make_app(tmp_path)
+def _install_required_control_policy(app: Any, tmp_path: Path) -> tuple[Any, PluginAvailabilitySnapshot]:
+    """Serve a policy whose prompt-shield and content-safety controls are REQUIRED."""
     view, snapshot = _guardrail_profile_view(tmp_path)
     assert view._profiles is not None
+    assert set(dict(snapshot.control_modes).values()) == {ControlMode.REQUIRED}
     app.state.catalog_service = view._full
     app.state.operator_profile_registry = view._profiles
-    # Preserve the compiled control modes when projecting this policy to the
-    # route principal; the general static factory omits those modes.
-    route_snapshot = PluginAvailabilitySnapshot.create(
-        policy_hash=snapshot.policy_hash,
-        principal_scope="local:alice",
-        available=snapshot.available,
-        unavailable=snapshot.unavailable,
-        selected=snapshot.selected,
-        usable_profile_aliases=snapshot.usable_profile_aliases,
-        selected_profile_aliases=snapshot.selected_profile_aliases,
-        binding_generation_fingerprint=snapshot.binding_generation_fingerprint,
-        control_modes=snapshot.control_modes,
+    app.state.plugin_snapshot_factory = StaticPluginSnapshotFactory(snapshot)
+    return view, snapshot
+
+
+async def _seed_uncovered_graph(service: Any, session_id: UUID, tmp_path: Path, view: Any, snapshot: Any) -> tuple[Any, Any]:
+    """Persist a valid graph that predates the required controls; return (state record, user message)."""
+    (tmp_path / "outputs").mkdir(exist_ok=True)
+    arguments = _bare_llm_candidate()
+    message = await service.add_message(
+        session_id, "user", arguments["source"]["inline_blob"]["content"], writer_principal="route_user_message"
     )
-    app.state.plugin_snapshot_factory = lambda _user: route_snapshot
+    async with _compose_session_operation_context(service, session_id) as context:
+        built = await run_sync_in_worker(
+            routes.execute_tool,
+            "set_pipeline",
+            arguments,
+            _empty_state(),
+            view,
+            plugin_snapshot=snapshot,
+            data_dir=str(tmp_path),
+            session_engine=service._engine,
+            session_id=str(session_id),
+            session_operation_context=context,
+            session_operation_authority=service.session_operation_authority,
+            user_message_id=str(message.id),
+            user_message_content=message.content,
+            validate_arguments=True,
+        )
+    assert built.success, built.validation.errors
+    assert [node.id for node in built.updated_state.nodes] == ["assess_ticket"]
+    data = built.updated_state.to_dict()
+    record = await _save_composition_state(
+        service,
+        session_id,
+        CompositionStateData(
+            sources=data["sources"], nodes=data["nodes"], edges=data["edges"], outputs=data["outputs"], metadata_=data["metadata"]
+        ),
+        provenance="session_seed",
+    )
+    return record, message
+
+
+@pytest.mark.parametrize("patch", [{}, {"name": "Assess tickets"}], ids=["empty-patch", "same-value"])
+def test_legacy_accept_refuses_required_controls_before_the_no_change_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patch: dict[str, Any]
+) -> None:
+    # A change that is content-identical before wiring but would gain the
+    # required controls on accept is answered as a required-controls change:
+    # that check runs first, and committing the wired graph would add steps the
+    # proposal never showed.
+    app, service = _make_app(tmp_path)
+    view, snapshot = _install_required_control_policy(app, tmp_path)
     client = TestClient(app)
     session_id = UUID(client.post("/api/sessions", json={"title": "Required controls"}).json()["id"])
-    (tmp_path / "outputs").mkdir()
-    arguments = _bare_llm_candidate()
-    message = asyncio.run(
-        service.add_message(session_id, "user", arguments["source"]["inline_blob"]["content"], writer_principal="route_user_message")
-    )
-
-    async def build_bare_graph() -> Any:
-        async with _compose_session_operation_context(service, session_id) as context:
-            return await run_sync_in_worker(
-                routes.execute_tool,
-                "set_pipeline",
-                arguments,
-                _empty_state(),
-                view,
-                plugin_snapshot=snapshot,
-                data_dir=str(tmp_path),
-                session_engine=service._engine,
-                session_id=str(session_id),
-                session_operation_context=context,
-                session_operation_authority=service.session_operation_authority,
-                user_message_id=str(message.id),
-                user_message_content=message.content,
-                validate_arguments=True,
-            )
-
-    built = asyncio.run(build_bare_graph())
-    assert built.success, built.validation.errors
-    bare = built.updated_state
-    assert [node.id for node in bare.nodes] == ["assess_ticket"]
-    # A previously persisted graph can predate the deployment's required
-    # controls. Seed the real builder's authored state under a real authority.
-    bare_data = bare.to_dict()
-    before = asyncio.run(
-        _save_composition_state(
-            service,
-            session_id,
-            CompositionStateData(
-                sources=bare_data["sources"],
-                nodes=bare_data["nodes"],
-                edges=bare_data["edges"],
-                outputs=bare_data["outputs"],
-                metadata_=bare_data["metadata"],
-            ),
-            provenance="session_seed",
-        )
-    )
+    before, _ = asyncio.run(_seed_uncovered_graph(service, session_id, tmp_path, view, snapshot))
     current = state_from_record(before)
     proposal = _proposal(service, session_id, "set_metadata", {"patch": patch}, before.id)
     dispatch_results = []
-    preflight_states = []
     real_dispatch = routes.execute_tool
-    real_preflight = _helpers._runtime_preflight_for_state
 
     def observe_dispatch(*args: Any, **kwargs: Any) -> Any:
         result = real_dispatch(*args, **kwargs)
         dispatch_results.append(result)
         return result
 
-    async def observe_preflight(state: Any, **kwargs: Any) -> Any:
-        preflight_states.append(state)
-        return await real_preflight(state, **kwargs)
-
     monkeypatch.setattr(routes, "execute_tool", observe_dispatch)
-    monkeypatch.setattr(_helpers, "_runtime_preflight_for_state", observe_preflight)
     response = client.post(f"/api/sessions/{session_id}/proposals/{proposal.id}/accept")
 
-    assert len(dispatch_results) == 1
-    dispatched = dispatch_results[0]
+    (dispatched,) = dispatch_results
     assert dispatched.success
-    assert dispatched.validation.is_valid, dispatched.validation.errors
     assert dispatched.updated_state.version == current.version + 1
     assert composition_content_hash(dispatched.updated_state) == composition_content_hash(current)
-    assert [node.id for node in dispatched.updated_state.nodes] == ["assess_ticket"]
-    assert response.status_code == 200, response.text
-    assert response.json()["status"] == "committed"
-    assert len(preflight_states) == 1, "the finalized graph must reach real runtime preflight"
+    assert response.status_code == 422, response.text
+    detail = response.json()["detail"]
+    assert detail["error_type"] == "proposal_required_controls_changed"
+    assert detail["tool_name"] == "set_metadata"
+    assert "automatically rejected" in detail["detail"]
     after = asyncio.run(service.get_current_state(session_id))
-    assert after is not None and after.id != before.id
-    assert response.json()["committed_state_id"] == str(after.id)
-    finalized = state_from_record(after)
-    assert composition_content_hash(finalized) == composition_content_hash(preflight_states[0])
-    assert composition_content_hash(finalized) != composition_content_hash(current)
-    nodes = {node.id: node for node in finalized.nodes}
-    assert set(nodes) == {"assess_ticket", "prompt_shield_auto_1", "content_safety_auto_1"}
-    assert nodes["prompt_shield_auto_1"].options["profile"] == "prompt-approved"
-    assert nodes["content_safety_auto_1"].options["profile"] == "content-approved"
-    for node_id in ("prompt_shield_auto_1", "content_safety_auto_1"):
-        requirements = nodes[node_id].options["interpretation_requirements"]
-        assert len(requirements) == 1
-        assert requirements[0]["user_term"] == REQUIRED_CONTROL_AUTO_WIRED_USER_TERM
-        assert requirements[0]["kind"] == "pipeline_decision"
-        assert requirements[0]["id"]
-        assert requirements[0]["status"] == "pending"
-        assert requirements[0]["accepted_artifact_hash"] is None
-        assert len(pipeline_decision_artifact_hash(nodes[node_id], finalized.nodes, user_term=REQUIRED_CONTROL_AUTO_WIRED_USER_TERM)) == 64
-    coverage = [finding for finding in view.validate_authored_state(finalized).findings if finding.stage == "required_control_coverage"]
-    assert coverage == []
+    assert after is not None and after.id == before.id
     with service._engine.connect() as conn:
-        assert conn.execute(select(func.count()).select_from(composition_states_table)).scalar_one() == 2
+        assert conn.execute(select(func.count()).select_from(composition_states_table)).scalar_one() == 1
     events = [event for event in asyncio.run(service.list_proposal_events(session_id)) if event.proposal_id == proposal.id]
-    assert [event.event_type for event in events] == ["proposal.created", "proposal.accepted"]
-    assert events[-1].actor == "user:alice"
+    assert [event.event_type for event in events] == ["proposal.created", "proposal.rejected"]
+    assert events[-1].actor == "system:required-controls-changed:user:alice"
 
 
 def test_real_malformed_handler_arguments_terminalize_without_leaking_cause(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -369,6 +332,39 @@ def test_real_malformed_handler_arguments_terminalize_without_leaking_cause(tmp_
     assert [event for event in asyncio.run(service.list_proposal_events(session_id)) if event.proposal_id == proposal.id] == events
 
 
+def test_graph_change_staged_before_any_state_is_refused_as_stale_before_it_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Staged while the session had no state, accepted after one was saved: the
+    # stored call never saw this state, so it is stale. It is refused before it
+    # re-executes and stays pending, rather than running against a graph it was
+    # never previewed on.
+    app, service = _make_app(tmp_path)
+    client = TestClient(app)
+    session_id = UUID(client.post("/api/sessions", json={"title": "Stale without base"}).json()["id"])
+    proposal = _proposal(service, session_id, "set_metadata", {"patch": {"name": "Staged before any state"}})
+    saved = asyncio.run(
+        _save_composition_state(
+            service, session_id, CompositionStateData(metadata_={"name": "Saved later", "description": ""}), provenance="session_seed"
+        )
+    )
+    dispatches = []
+    real_dispatch = routes.execute_tool
+
+    def observe_dispatch(*args: Any, **kwargs: Any) -> Any:
+        dispatches.append(args[0])
+        return real_dispatch(*args, **kwargs)
+
+    monkeypatch.setattr(routes, "execute_tool", observe_dispatch)
+    response = client.post(f"/api/sessions/{session_id}/proposals/{proposal.id}/accept")
+
+    assert (response.status_code, dispatches) == (409, []), response.text
+    assert response.json()["detail"]["error_type"] == "proposal_base_state_changed"
+    current = asyncio.run(service.get_current_state(session_id))
+    assert current is not None and current.id == saved.id
+    assert (
+        asyncio.run(service.get_authoritative_composition_proposal(session_id=session_id, proposal_id=proposal.id)).row.status == "pending"
+    )
+
+
 def test_unexpected_dispatch_value_error_is_not_terminalized(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     app, service = _make_app(tmp_path)
     client = TestClient(app)
@@ -389,7 +385,11 @@ def test_unexpected_dispatch_value_error_is_not_terminalized(tmp_path: Path, mon
     assert [event.event_type for event in asyncio.run(service.list_proposal_events(session_id))] == ["proposal.created"]
 
 
-def test_legacy_create_blob_keeps_existing_acceptance_refusal_without_noop_rejection(tmp_path: Path) -> None:
+@pytest.mark.parametrize("staged_before_any_state", [False, True], ids=["staged-on-state", "staged-before-any-state"])
+def test_legacy_create_blob_keeps_existing_acceptance_refusal_without_noop_rejection(tmp_path: Path, staged_before_any_state: bool) -> None:
+    # Blob-store-only tools never change the graph, so a blob proposal staged
+    # before the session had any state is not refused as stale by the base
+    # guard; it keeps the same outcome as one staged on the current state.
     app, service = _make_app(tmp_path)
     client = TestClient(app)
     session_id = UUID(client.post("/api/sessions", json={"title": "Legacy blob"}).json()["id"])
@@ -404,7 +404,7 @@ def test_legacy_create_blob_keeps_existing_acceptance_refusal_without_noop_rejec
         session_id,
         "create_blob",
         {"filename": "report.csv", "mime_type": "text/csv", "content": "value\n1\n"},
-        before.id,
+        None if staged_before_any_state else before.id,
         user_message_id=message.id,
     )
     response = client.post(f"/api/sessions/{session_id}/proposals/{proposal.id}/accept")
@@ -428,9 +428,16 @@ def test_legacy_create_blob_keeps_existing_acceptance_refusal_without_noop_rejec
 async def _refusal_route(tmp_path: Path, refusal: str) -> tuple[Any, Any, UUID, Any, str]:
     app, service = _make_app(tmp_path)
     session = await service.create_session("alice", "Refusal custody", "local")
-    message = await service.add_message(session.id, "user", "Create a blob", writer_principal="route_user_message")
-    tool_name = "create_blob" if refusal == "argument" else "get_pipeline_state"
-    arguments = {"filename": "..", "mime_type": "text/csv", "content": "PRIVATE"} if refusal == "argument" else {}
+    base_state_id = None
+    if refusal == "required-controls-changed":
+        view, snapshot = _install_required_control_policy(app, tmp_path)
+        base, message = await _seed_uncovered_graph(service, session.id, tmp_path, view, snapshot)
+        base_state_id = base.id
+        tool_name, arguments = "set_metadata", {"patch": {"name": "Assess every ticket"}}
+    else:
+        message = await service.add_message(session.id, "user", "Create a blob", writer_principal="route_user_message")
+        tool_name = "create_blob" if refusal == "argument" else "get_pipeline_state"
+        arguments = {"filename": "..", "mime_type": "text/csv", "content": "PRIVATE"} if refusal == "argument" else {}
     proposal = await _create_test_composition_proposal(
         service,
         session_id=session.id,
@@ -441,7 +448,7 @@ async def _refusal_route(tmp_path: Path, refusal: str) -> tuple[Any, Any, UUID, 
         affects=("graph",),
         arguments_json=arguments,
         arguments_redacted_json={},
-        base_state_id=None,
+        base_state_id=base_state_id,
         actor="composer-web:user:alice",
         user_message_id=message.id,
         composer_model_identifier="test-model",
@@ -454,11 +461,21 @@ async def _refusal_route(tmp_path: Path, refusal: str) -> tuple[Any, Any, UUID, 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("refusal", "winner"), [("no-change", "committed"), ("argument", "rejected"), ("no-change", "rejected")])
+@pytest.mark.parametrize(
+    ("refusal", "winner"),
+    [
+        ("no-change", "committed"),
+        ("argument", "rejected"),
+        ("no-change", "rejected"),
+        ("required-controls-changed", "committed"),
+        ("required-controls-changed", "rejected"),
+    ],
+)
 async def test_terminal_race_preserves_winner_evidence_and_truthful_response(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: str, winner: str
 ) -> None:
     app, service, session_id, proposal, endpoint = await _refusal_route(tmp_path, refusal)
+    head = await service.get_current_state(session_id)
     real_reject = service.reject_composition_proposal
     real_accept = service.accept_composition_proposal
     won = []
@@ -471,7 +488,7 @@ async def test_terminal_race_preserves_winner_evidence_and_truthful_response(
                 await real_accept(
                     session_id=session_id,
                     proposal_id=proposal.id,
-                    expected_current_state_id=None,
+                    expected_current_state_id=head.id if head is not None else None,
                     state=CompositionStateData(metadata_={"name": "Winner", "description": ""}),
                     actor="user:alice",
                     session_operation_context=kwargs["session_operation_context"],
@@ -495,7 +512,7 @@ async def test_terminal_race_preserves_winner_evidence_and_truthful_response(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("refusal", ["argument", "no-change"])
+@pytest.mark.parametrize("refusal", ["argument", "no-change", "required-controls-changed"])
 @pytest.mark.parametrize("gate", ["dispatch", "before_reject", "after_reject", "lease_close"])
 async def test_cancellation_drains_legacy_refusal_and_lease(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: str, gate: str
@@ -503,6 +520,7 @@ async def test_cancellation_drains_legacy_refusal_and_lease(
     from elspeth.web.sessions.routes.composer.pipeline_settlement import _DeferredCancellationState
 
     app, service, session_id, proposal, endpoint = await _refusal_route(tmp_path, refusal)
+    head = await service.get_current_state(session_id)
     real_reject = service.reject_composition_proposal
     real_close = SessionOperationLease.close
     real_retain = _DeferredCancellationState.retain
@@ -563,13 +581,14 @@ async def test_cancellation_drains_legacy_refusal_and_lease(
             assert caught.value.args == ("legacy-refusal-cancel",)
         assert order == ["rejected", "closed"]
         assert (await client.post(endpoint)).status_code == 409
-    assert await service.get_current_state(session_id) is None
+    after = await service.get_current_state(session_id)
+    assert (after.id if after is not None else None) == (head.id if head is not None else None)
     events = [event for event in await service.list_proposal_events(session_id) if event.proposal_id == proposal.id]
     assert [event.event_type for event in events] == ["proposal.created", "proposal.rejected"]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("refusal", ["argument", "no-change"])
+@pytest.mark.parametrize("refusal", ["argument", "no-change", "required-controls-changed"])
 @pytest.mark.parametrize("error_type", [KeyError, AuditIntegrityError])
 async def test_refusal_preserves_original_failure_during_cancellation_and_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: str, error_type: type[Exception]
@@ -617,7 +636,7 @@ async def test_refusal_preserves_original_failure_during_cancellation_and_cleanu
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("refusal", ["argument", "no-change"])
+@pytest.mark.parametrize("refusal", ["argument", "no-change", "required-controls-changed"])
 @pytest.mark.parametrize(
     "original", [KeyError("loaded row missing"), AuditIntegrityError("integrity fault"), ValueError("unexpected rejection failure")]
 )
