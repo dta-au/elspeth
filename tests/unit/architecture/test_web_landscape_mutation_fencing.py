@@ -67,7 +67,7 @@ from tests.helpers import web_reserve_worker_caller as _reserve_worker_caller
 from tests.helpers import web_reserve_worker_six as _reserve_worker_six
 from tests.helpers import web_worker_whole_scope_origin as _reserve_worker_whole_scope_origin
 from tests.helpers.tree_gate import iter_gate_files
-from tests.helpers.web_recovery_producer_contract import recovery_cell_contract as _reserve_recovery_cell_contract
+from tests.helpers.web_recovery_producer_contract import recovery_cell_contract as _reserve_recovery_cell_contract_uncached
 from tests.unit.architecture.test_session_db_mutation_authority import _attach_parents as _attach_session_inventory_parents
 from tests.unit.architecture.test_session_db_mutation_authority import _ProductionWriterCollector
 from tests.unit.core.landscape.test_database_clock_authority import (
@@ -156,6 +156,25 @@ class SourceUnit:
     path: str
     source: str
     tree: ast.Module
+
+
+_reserve_recovery_cell_cache: dict[int, tuple[tuple[SourceUnit, ...], tuple[tuple[str, ...], frozenset[int], frozenset[int]]]] = {}
+
+
+def _reserve_recovery_cell_contract(units):
+    if not isinstance(units, tuple):
+        return _reserve_recovery_cell_contract_uncached(units)
+    key = id(units)
+    entry = _reserve_recovery_cell_cache.pop(key, None)
+    if entry is not None and entry[0] is units:
+        _reserve_recovery_cell_cache[key] = entry
+        failures, stores, globals_ = entry[1]
+        return list(failures), stores, globals_
+    failures, stores, globals_ = _reserve_recovery_cell_contract_uncached(units)
+    _reserve_recovery_cell_cache[key] = (units, (tuple(failures), stores, globals_))
+    if len(_reserve_recovery_cell_cache) > 4:
+        _reserve_recovery_cell_cache.pop(next(iter(_reserve_recovery_cell_cache)))
+    return failures, stores, globals_
 
 
 class InventoryScanError(AssertionError):
