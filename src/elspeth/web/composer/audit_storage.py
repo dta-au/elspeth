@@ -366,7 +366,7 @@ def _validate_refusal_result(invocation: ComposerToolInvocation) -> None:
     if invocation.result_canonical is None or invocation.result_hash is None:
         raise AuditIntegrityError("Completed tool refusal is missing its result binding")
     result = _validated_canonical_mapping_pair(invocation.result_canonical, invocation.result_hash, label="completed tool refusal")
-    if result.get("success") is not False:
+    if "success" not in result or result["success"] is not False:
         raise AuditIntegrityError("Failed tool invocation does not carry a refusal result")
 
 

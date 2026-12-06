@@ -916,7 +916,7 @@ def finish_advisor_disposition(
     version_after: int,
 ) -> ComposerToolInvocation:
     """Record a manual advisor hint disposition, not a ToolResult."""
-    if audit.tool_name != "request_advisor_hint" or not isinstance(result_payload, Mapping) or "success" in result_payload:
+    if audit.tool_name != "request_advisor_hint" or type(result_payload) is not dict or "success" in result_payload:
         raise TypeError("Advisor disposition must use the advisor envelope, without a ToolResult success field")
     return _finish_completed(
         audit, result_payload=result_payload, status=ComposerToolStatus.SUCCESS, version_after=version_after, cache_hit=False

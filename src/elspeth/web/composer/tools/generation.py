@@ -2111,10 +2111,9 @@ def _exact_validation_explanation(code: str) -> tuple[str, str] | None:
     inline = explain_validation_code(code)
     if inline is not None:
         return inline
-    fact = EXACT_VALIDATION_EXPLANATION_FACTS.get(code)
-    if fact is None:
+    if code not in EXACT_VALIDATION_EXPLANATION_FACTS:
         return None
-    return fact, "Use the original diagnostic for details specific to this occurrence."
+    return EXACT_VALIDATION_EXPLANATION_FACTS[code], "Use the original diagnostic for details specific to this occurrence."
 
 
 # Static usage line, never per-request data. Live planners called
