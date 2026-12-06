@@ -1,0 +1,124 @@
+"""The repository's pytest configuration enforces marker and config strictness.
+
+CI splits the suite into required jobs by marker name (the default selection,
+``testcontainer`` and ``timing_sensitive``), so a misspelled marker must fail
+collection instead of silently moving a test between jobs. pytest 9 applies the
+``--strict-*`` flags as ini overrides that are read before ``addopts`` is
+merged, so the flags had no effect from ``addopts``; strictness is configured as
+ini options and pinned here by its effect.
+
+The plugin-owned ``env_files`` key is left to pytest-dotenv's default so that
+strict_config still accepts a run that disables the plugin; that default, and
+the ``.env`` loading it gives, are pinned here too.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[3]
+
+
+def _run_pytest_under_repository_configuration(tmp_path: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
+    # PYTEST_ADDOPTS is dropped so the child sees only the repository's
+    # configuration, not whatever the calling shell adds.
+    environment = {name: value for name, value in os.environ.items() if name != "PYTEST_ADDOPTS"}
+    environment["PYTHONPATH"] = os.pathsep.join([str(ROOT / "src"), str(ROOT / "elspeth-lints/src")])
+    return subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-c",
+            str(ROOT / "pyproject.toml"),
+            "--rootdir",
+            str(tmp_path),
+            "-n",
+            "0",
+            "-p",
+            "no:cacheprovider",
+            *arguments,
+        ],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_effective_configuration_is_strict(pytestconfig: pytest.Config) -> None:
+    assert pytestconfig.getini("strict_markers") is True
+    assert pytestconfig.getini("strict_config") is True
+
+
+def test_unregistered_marker_fails_collection_under_the_repository_configuration(tmp_path: Path) -> None:
+    planted = tmp_path / "test_planted.py"
+    planted.write_text(
+        "import pytest\n\n\n@pytest.mark.unregistered_marker_name\ndef test_planted() -> None:\n    pass\n", encoding="utf-8"
+    )
+
+    result = _run_pytest_under_repository_configuration(tmp_path, str(planted))
+
+    output = result.stdout + result.stderr
+    assert result.returncode == pytest.ExitCode.INTERRUPTED, output
+    assert "'unregistered_marker_name' not found in `markers` configuration option" in output, output
+
+
+def test_dotenv_plugin_reads_dot_env_by_default(pytestconfig: pytest.Config) -> None:
+    # pyproject.toml does not set the plugin-owned ``env_files`` key, so which
+    # file loads rests on pytest-dotenv's own default.
+    assert pytestconfig.getini("env_files") == [".env"]
+
+
+_DOTENV_PROBE = "ELSPETH_STRICTNESS_DOTENV_PROBE"
+
+
+def _plant_dotenv_probe(tmp_path: Path) -> Path:
+    (tmp_path / ".env").write_text(f"{_DOTENV_PROBE}=planted\n", encoding="utf-8")
+    planted = tmp_path / "test_planted.py"
+    planted.write_text(
+        f"import os\n\n\ndef test_planted() -> None:\n    print('{_DOTENV_PROBE}=' + str(os.environ.get('{_DOTENV_PROBE}')))\n",
+        encoding="utf-8",
+    )
+    return planted
+
+
+def test_dot_env_is_loaded_under_the_repository_configuration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(_DOTENV_PROBE, raising=False)
+    planted = _plant_dotenv_probe(tmp_path)
+
+    result = _run_pytest_under_repository_configuration(tmp_path, "-s", str(planted))
+
+    output = result.stdout + result.stderr
+    assert result.returncode == pytest.ExitCode.OK, output
+    assert f"{_DOTENV_PROBE}=planted" in output, output
+
+
+def test_disabling_the_dotenv_plugin_is_accepted_and_loads_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Callers that must not see ``.env`` (the evidence-selector collector)
+    # disable the plugin; strict_config must still accept the configuration.
+    monkeypatch.delenv(_DOTENV_PROBE, raising=False)
+    planted = _plant_dotenv_probe(tmp_path)
+
+    result = _run_pytest_under_repository_configuration(tmp_path, "-p", "no:dotenv", "-s", str(planted))
+
+    output = result.stdout + result.stderr
+    assert result.returncode == pytest.ExitCode.OK, output
+    assert f"{_DOTENV_PROBE}=None" in output, output
+
+
+def test_unknown_config_option_fails_under_the_repository_configuration(tmp_path: Path) -> None:
+    planted = tmp_path / "test_planted.py"
+    planted.write_text("def test_planted() -> None:\n    pass\n", encoding="utf-8")
+
+    result = _run_pytest_under_repository_configuration(tmp_path, "-o", "unknown_config_option_name=1", str(planted))
+
+    output = result.stdout + result.stderr
+    assert result.returncode == pytest.ExitCode.USAGE_ERROR, output
+    assert "Unknown config option: unknown_config_option_name" in output, output
