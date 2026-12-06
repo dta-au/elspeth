@@ -2577,10 +2577,6 @@ def _apply_exact_substring_edits(text: str, edits: Sequence[Any]) -> tuple[str, 
 
 def _execute_change_substring(validated: ChangeSubstringArgumentsModel, state: CompositionState, context: ToolContext) -> ToolResult:
     target = validated.target
-    if target.kind == "blob":
-        return _substring_refusal(
-            state, "File text editing is not supported yet; edit an inline prompt or use update_blob.", "blob_substring_not_supported"
-        )
     # Proposal acceptance already compares its captured base state ID with the
     # current DB record under the COMPOSE lease. Recheck the selected text hash
     # below as well; direct and preview calls receive the live state ID here.
@@ -2670,9 +2666,7 @@ def _execute_change_substring(validated: ChangeSubstringArgumentsModel, state: C
     return replace(result, data=metadata, applied_component=None)
 
 
-def _substring_target_effects(validated: ChangeSubstringArgumentsModel) -> ToolEffects:
-    if validated.target.kind == "blob":
-        return ToolEffects()
+def _substring_target_effects(_validated: ChangeSubstringArgumentsModel) -> ToolEffects:
     return ToolEffects((EffectDomain.GRAPH, EffectDomain.VALIDATION, EffectDomain.YAML, EffectDomain.INTERPRETATION))
 
 
@@ -2759,13 +2753,13 @@ _CHANGE_SUBSTRING_DECLARATION = ToolDeclaration(
         semantic_refusal=_invalid_change_substring_arguments,
     ),
     kind=ToolKind.MUTATION,
-    description="Change exact text in one LLM prompt target. Inspect the target hash and state ID first. Each old substring must match once, counting overlapping starts; replace_all replaces left to right without rematching inserted text. File targets are declared but not supported yet. Prompt review reopens after a change; a term whose row is still resolved kept its definition. Result `target` identifies the edited text, `changed` reports whether it differs, `replacement_count` counts replacements, `length_chars` and `size_bytes` measure the result, and `sha256` hashes it. Inspect in a later tool batch to obtain the committed revision ID.",
+    description="Change exact text in one LLM prompt target. Inspect the target hash and state ID first. Each old substring must match once, counting overlapping starts; replace_all replaces left to right without rematching inserted text. Prompt review reopens after a change; a term whose row is still resolved kept its definition. Result `target` identifies the edited text, `changed` reports whether it differs, `replacement_count` counts replacements, `length_chars` and `size_bytes` measure the result, and `sha256` hashes it. Inspect in a later tool batch to obtain the committed revision ID.",
     json_schema={
         "type": "object",
         "properties": {
             "target": {
                 "type": "object",
-                "description": "One inline prompt text target, or a session file target (not supported yet).",
+                "description": "One inline prompt text target.",
                 "anyOf": [
                     {
                         "type": "object",
@@ -2785,12 +2779,6 @@ _CHANGE_SUBSTRING_DECLARATION = ToolDeclaration(
                             "part_index": {"type": "integer", "minimum": 0},
                         },
                         "required": ["kind", "node_id", "part_index"],
-                        "additionalProperties": False,
-                    },
-                    {
-                        "type": "object",
-                        "properties": {"kind": {"const": "blob"}, "blob_id": {"type": "string"}},
-                        "required": ["kind", "blob_id"],
                         "additionalProperties": False,
                     },
                 ],

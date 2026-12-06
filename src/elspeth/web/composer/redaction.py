@@ -2332,13 +2332,6 @@ class PromptPartSubstringTarget(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
-class BlobSubstringTarget(BaseModel):
-    kind: Literal["blob"]
-    blob_id: str
-
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-
 class SubstringEditModel(BaseModel):
     old: Annotated[str, Sensitive(summarizer=_summarize_inline_blob_content)]
     replacement: Annotated[str, Sensitive(summarizer=_summarize_inline_blob_content)]
@@ -2348,7 +2341,7 @@ class SubstringEditModel(BaseModel):
 
 
 class ChangeSubstringArgumentsModel(BaseModel):
-    target: Annotated[NodeOptionSubstringTarget | PromptPartSubstringTarget | BlobSubstringTarget, Field(discriminator="kind")]
+    target: Annotated[NodeOptionSubstringTarget | PromptPartSubstringTarget, Field(discriminator="kind")]
     expected_sha256: str
     expected_state_id: str | None = None
     edits: list[SubstringEditModel] = Field(min_length=1, max_length=32)

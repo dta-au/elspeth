@@ -1180,7 +1180,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         "(set_pipeline) without the query's own template is accepted. If a review card for the term was already raised, "
         "the user can approve it. Only if a file is meant to be the prompt for every query on the node, bind it to the "
         "node's prompt_template with wire_blob_inline_ref; that replaces the whole node-level prompt and retires its term "
-        "reviews. A refusal from wire_blob_inline_ref lists its own repairs; follow those.",
+        "reviews.",
     ),
     (
         r"vague_term_unwired|Pending vague_term review is not wired for resolution",

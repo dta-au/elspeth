@@ -129,6 +129,28 @@ class RedactedPipelineArguments:
 ComposerTrustMode = Literal["explicit_approve", "auto_commit"]
 ComposerDensityDefault = Literal["high", "medium", "low"]
 ProposalLifecycleStatus = Literal["pending", "committed", "rejected"]
+
+
+class ProposalAcceptanceRefusal(StrEnum):
+    """Closed set of failed ordinary acceptances that terminalize the proposal."""
+
+    TOOL_NOT_ELIGIBLE = "tool_not_eligible"
+
+
+def ordinary_proposal_rejected_payload(refusal: ProposalAcceptanceRefusal | None = None) -> dict[str, str]:
+    """Project only the supported ordinary rejection event shapes."""
+    if refusal is None:
+        return {"status": "rejected"}
+    if refusal is ProposalAcceptanceRefusal.TOOL_NOT_ELIGIBLE:
+        return {
+            "schema": "tool_proposal_rejected.v1",
+            "status": "rejected",
+            "operation_status": "failed",
+            "error_code": "proposal_tool_not_eligible",
+        }
+    raise TypeError("Unknown ordinary proposal acceptance refusal")
+
+
 PipelineProposalRejectionReason = Literal[
     "operator_rejected",
     "candidate_executor_mismatch",
@@ -2931,6 +2953,7 @@ class SessionServiceProtocol(Protocol):
         proposal_id: UUID,
         actor: str,
         session_operation_context: SessionOperationContext,
+        refusal: ProposalAcceptanceRefusal | None = None,
     ) -> CompositionProposalRecord: ...
 
     async def accept_composition_proposal(

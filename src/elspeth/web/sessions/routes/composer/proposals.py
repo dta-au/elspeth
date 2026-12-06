@@ -18,6 +18,7 @@ from elspeth.web.composer.required_controls import (
     wire_required_controls_state,
 )
 from elspeth.web.composer.tools import is_approval_required_blob_store_only_mutation_tool, is_blob_store_only_mutation_tool
+from elspeth.web.composer.tools.discovery import is_proposal_eligible_tool
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.required_work import (
     RequiredAuthorityKind,
@@ -36,7 +37,7 @@ from elspeth.web.sessions.pipeline_rejection_custody import (
     read_composition_rejection_authority,
     reject_pipeline_with_required_custody,
 )
-from elspeth.web.sessions.protocol import ProposalStateConflictError, StaleComposeStateError
+from elspeth.web.sessions.protocol import ProposalAcceptanceRefusal, ProposalStateConflictError, StaleComposeStateError
 
 from .._helpers import (
     UUID,
@@ -432,6 +433,33 @@ async def accept_composition_proposal(
                 raise HTTPException(
                     status_code=409,
                     detail="Only pending proposals can be accepted.",
+                )
+
+            if not is_proposal_eligible_tool(proposal.tool_name):
+                refusal_cancellations = _DeferredCancellationState()
+                try:
+                    await _await_with_deferred_cancellation(
+                        service.reject_composition_proposal(
+                            session_id=session.id,
+                            proposal_id=proposal.id,
+                            actor=f"system:proposal-ineligible:user:{user.user_id}",
+                            session_operation_context=lease.context,
+                            refusal=ProposalAcceptanceRefusal.TOOL_NOT_ELIGIBLE,
+                        ),
+                        state=refusal_cancellations,
+                    )
+                except ProposalStateConflictError as conflict:
+                    refusal_cancellations.raise_if_requested()
+                    raise HTTPException(status_code=409, detail="Only pending proposals can be accepted.") from conflict
+                durable_transition = True
+                refusal_cancellations.raise_if_requested()
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "success": False,
+                        "error_code": "proposal_tool_not_eligible",
+                        "error": "This tool cannot be accepted from a stored proposal.",
+                    },
                 )
 
             current_record = await service.get_current_state(session.id)

@@ -380,6 +380,7 @@ from elspeth.web.sessions.protocol import (
     PromptReviewAnchorUnexpectedError,
     PromptReviewSnapshotMissingError,
     PromptReviewStaleError,
+    ProposalAcceptanceRefusal,
     ProposalEventRecord,
     ProposalLifecycleStatus,
     ProposalStateConflictError,
@@ -415,6 +416,7 @@ from elspeth.web.sessions.protocol import (
     TransitionResponseSettlement,
     TrustModeAutoCommitRevokedError,
     decode_stored_composition_validation_errors,
+    ordinary_proposal_rejected_payload,
     serialize_composition_validation_errors,
 )
 from elspeth.web.sessions.protocol import (
@@ -4864,17 +4866,19 @@ class SessionServiceImpl:
         proposal_id: UUID,
         actor: str,
         session_operation_context: SessionOperationContext,
+        refusal: ProposalAcceptanceRefusal | None = None,
     ) -> CompositionProposalRecord:
         """Reject a pending proposal, or return an exact prior rejection.
 
         Raise contract, in order: ``KeyError`` when no proposal row exists for
         ``proposal_id`` in this session, and ``ProposalStateConflictError``
-        when another decision or actor made it terminal. The exact prior
+        when another decision, actor or refusal made it terminal. The exact prior
         rejection must still have one well-formed, bound terminal event.
         """
         sid = str(session_id)
         pid = str(proposal_id)
         event_id = str(uuid.uuid4())
+        expected_payload = ordinary_proposal_rejected_payload(refusal)
 
         def _sync() -> CompositionProposalRecord:
             with (
@@ -4906,10 +4910,14 @@ class SessionServiceImpl:
                         or terminal_rows[0].event_type != "proposal.rejected"
                         or row.audit_event_id != terminal_rows[0].id
                         or row.committed_state_id is not None
-                        or terminal_rows[0].payload != {"status": "rejected"}
+                        or terminal_rows[0].payload
+                        not in (
+                            ordinary_proposal_rejected_payload(),
+                            ordinary_proposal_rejected_payload(ProposalAcceptanceRefusal.TOOL_NOT_ELIGIBLE),
+                        )
                     ):
                         raise AuditIntegrityError("rejected proposal terminal binding mismatch")
-                    if terminal_rows[0].actor == actor:
+                    if terminal_rows[0].actor == actor and terminal_rows[0].payload == expected_payload:
                         return _proposal_record_from_row(row)
                 if row.status != "pending":
                     raise ProposalStateConflictError(f"Proposal {pid} must be pending to reject; got {row.status!r}")
@@ -4918,6 +4926,7 @@ class SessionServiceImpl:
                     proposal_id=pid,
                     event_id=event_id,
                     actor=actor,
+                    refusal=refusal,
                 )
                 updated_row = conn.execute(select(composition_proposals_table).where(composition_proposals_table.c.id == pid)).one()
                 return _proposal_record_from_row(updated_row)
