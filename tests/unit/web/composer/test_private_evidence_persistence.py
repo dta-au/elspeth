@@ -29,7 +29,7 @@ from elspeth.web.composer.audit import (
 )
 from elspeth.web.composer.audit_storage import private_tool_invocation_draft, redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.authority_hashing import composer_authority_canonical_json
-from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, build_private_tool_evidence
+from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, build_private_tool_evidence, diagnostic_evidence_identity
 from elspeth.web.composer.pipeline_planner import PlannerCustodyConfig, PlannerOriginatingMessage
 from elspeth.web.composer.protocol import ComposerRuntimePreflightError
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
@@ -230,7 +230,10 @@ async def test_normal_private_evidence_requires_exact_bound_set_before_any_write
         "missing": (),
         "duplicate": (evidence, evidence),
         "wrong_operation": (replace(evidence, operation_id="another-operation"),),
-        "extra": (evidence, replace(evidence, tool_call_id="another-call", evidence_id="another-call")),
+        "extra": (
+            evidence,
+            replace(evidence, tool_call_id="another-call", evidence_id=diagnostic_evidence_identity("tool-authoring", "another-call")),
+        ),
         "public_writer": (evidence,),
     }[violation]
     if violation == "public_writer":
