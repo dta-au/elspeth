@@ -189,17 +189,26 @@ def test_lock_queues_the_stage(tmp_path: Path) -> None:
     fcntl.flock(fd, fcntl.LOCK_EX)
     gate_waiters: set[int] = set()
     gate_done = threading.Event()
+    queued_until_release = False
     unlocked_at: list[float] = []
 
+    def find_gate_waiters() -> set[int]:
+        return {pid for pid in _blocked_flock_waiters(lock) if os.getpid() in _ancestors(pid)}
+
     def release_once_the_gate_waits() -> None:
+        nonlocal queued_until_release
         # Hold the lock until the kernel shows a process of this test's own tree (the gate) blocked
         # on it, so the stage has to queue. A fixed delay raced the gate's own preflight.
         deadline = time.monotonic() + 120
         try:
             while not gate_done.is_set() and time.monotonic() < deadline:
-                ours = {pid for pid in _blocked_flock_waiters(lock) if os.getpid() in _ancestors(pid)}
+                ours = find_gate_waiters()
                 if ours:
                     gate_waiters.update(ours)
+                    # Measure the hold from the actual wait, not from process launch.
+                    # Check that the gate is still queued even if stage startup is slow.
+                    if not gate_done.wait(5):
+                        queued_until_release = bool(find_gate_waiters())
                     break
                 gate_done.wait(0.02)
         finally:
@@ -221,6 +230,7 @@ def test_lock_queues_the_stage(tmp_path: Path) -> None:
     assert f"lock        : {lock}" in preflight
     assert f"cores       : {core}" in preflight
     assert gate_waiters, "the gate never blocked on the held lock"
+    assert queued_until_release, "the gate stopped waiting before the holder released the lock"
     stage = json.loads(record.read_text(encoding="utf-8"))
     assert stage["started"] >= unlocked_at[0], "the stage started before the holder released the lock"
     assert stage["held"], "the lock was free while the stage ran: the gate did not run the stage under it"
