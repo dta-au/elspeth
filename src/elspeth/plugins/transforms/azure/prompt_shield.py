@@ -15,7 +15,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, TypedDict
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
@@ -27,11 +27,21 @@ from elspeth.contracts.plugin_capabilities import (
     WebConfigAuthority,
 )
 from elspeth.plugins.infrastructure.results import TransformResult
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.transforms.azure.base import (
     BaseAzureSafetyConfig,
     BaseAzureSafetyTransform,
 )
 from elspeth.plugins.transforms.azure.errors import MalformedResponseError
+
+SAMPLE_CONNECTION_VALUES = frozenset(
+    {
+        "https://catalogue-safety.cognitiveservices.azure.com",
+        "https://my-resource.cognitiveservices.azure.com",
+        "https://your-resource.cognitiveservices.azure.com",
+        "https://your-resource.cognitiveservices.azure.com/",
+    }
+)
 
 
 class AzurePromptShieldConfig(BaseAzureSafetyConfig):
@@ -70,6 +80,11 @@ class AzurePromptShieldConfig(BaseAzureSafetyConfig):
         pattern=r"^(both|user_prompt|document)$",
         description="Which analysis to run: 'both', 'user_prompt', or 'document'",
     )
+
+    @field_validator("endpoint")
+    @classmethod
+    def require_deployment_endpoint(cls, value: str) -> str:
+        return require_deployment_connection_value(value, field_name="endpoint", samples=SAMPLE_CONNECTION_VALUES)
 
 
 class _PromptShieldProbeRequestBody(TypedDict):
@@ -136,7 +151,7 @@ class AzurePromptShield(BaseAzureSafetyTransform):
 
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:f4b81d89abde328e"
+    source_file_hash: str | None = "sha256:e830e0276f87633d"
     config_model = AzurePromptShieldConfig
     passes_through_input = True
     capability_tags: tuple[str, ...] = ("azure", "prompt-shield", "security")
@@ -154,7 +169,7 @@ class AzurePromptShield(BaseAzureSafetyTransform):
         "transform:\n"
         "  plugin: azure_prompt_shield\n"
         "  options:\n"
-        "    endpoint: https://catalogue-safety.cognitiveservices.azure.com\n"
+        f"    endpoint: {next(iter(sorted(SAMPLE_CONNECTION_VALUES)))}\n"
         "    api_key: {secret_ref: AZURE_CONTENT_SAFETY_KEY}\n"
         "    fields: [retrieved_context]\n"
         "    analysis_type: document\n"
