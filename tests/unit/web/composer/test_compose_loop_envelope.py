@@ -133,7 +133,13 @@ ENVELOPE_MAX_PROMPT_TOKENS_TRIVIAL_PROMPT = 50_000
 # Rebaselined 2026-11-25 by the measured growth of the largest turn (+69 B,
 # 300,460 → 300,529): the approval passage and the splice_transform
 # description say a splice may repair errors that were there before it.
-ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 300_531
+# Rebaselined 2026-12-07 by the measured growth of the largest turn (+364 B,
+# 300,229 → 300,593; both turns grow by the same amount): the required-control
+# teaching (a required_control_coverage refusal lists missing_controls, and
+# deployment-required controls are added in the first candidate), less the
+# removed auto-wired-control wording in the skill, the authoring aids and one
+# tool description. The previous headroom over the largest turn is kept.
+ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 300_895
 
 # Keep the existing two-payload allowance for catalog discovery followed by a
 # concrete clarification. The scenario has two legitimate provider transitions;
