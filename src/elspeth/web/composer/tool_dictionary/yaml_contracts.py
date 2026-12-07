@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import cast
 
 import yaml
+from pydantic import JsonValue
 
 from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, SymbolRef, ToolId
 from elspeth.web.composer.tool_dictionary.records import ClaimRef, RequirementKind, SharedNamespace
@@ -77,7 +79,6 @@ class ReviewedClaim:
 
 
 type Claim = InventoryClaim | ReviewedClaim
-type YamlValue = str | bool | int | float | None | list[YamlValue] | dict[str, YamlValue]
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,12 +113,12 @@ class Backlog:
     additions: tuple[AdditionNote, ...]
 
 
-def _object(value: object, fields: frozenset[str], required: frozenset[str]) -> dict[str, YamlValue]:
+def _object(value: object, fields: frozenset[str], required: frozenset[str]) -> dict[str, JsonValue]:
     if not isinstance(value, dict) or any(type(key) is not str for key in value):
         raise ValueError("expected YAML mapping with string keys")
     if not required <= value.keys() or not value.keys() <= fields:
         raise ValueError(f"unexpected or missing YAML fields: {sorted(set(value) ^ set(required))}")
-    return cast("dict[str, YamlValue]", value)
+    return cast("dict[str, JsonValue]", value)
 
 
 def _string(value: object) -> str:
@@ -164,7 +165,9 @@ def _case(value: object) -> ReviewedCase:
     )
 
 
-def _exception(value: object, namespace: ToolId, source_root: Path | None) -> ExceptionDefinition:
+def _exception(
+    value: object, namespace: ToolId, source_root: Path | None, witness_lookup: Callable[[ToolId, str], bool] | None
+) -> ExceptionDefinition:
     fields = frozenset({"id", "witness_case", "witness_variants", "witness_assertion", "retirement_assertion", "retirement_condition"})
     row = _object(value, fields, fields)
     case = _string(row["witness_case"])
@@ -172,7 +175,8 @@ def _exception(value: object, namespace: ToolId, source_root: Path | None) -> Ex
     witness = (
         None if source_root is None else source_root / "tests/fixtures/composer_tool_contracts/observed" / namespace.value / f"{case}.json"
     )
-    if not variants or witness is None or not witness.is_file():
+    exists = witness_lookup(namespace, case) if witness_lookup is not None else witness is not None and witness.is_file()
+    if not variants or not exists:
         raise ValueError("exception witness observation missing")
     return ExceptionDefinition(
         _string(row["id"]),
@@ -197,7 +201,9 @@ def parse_shared(path: Path) -> SharedDocument:
     return SharedDocument(SharedNamespace.SHARED, tuple(claim for claim in document.claims if isinstance(claim, ReviewedClaim)))
 
 
-def parse_entry_text(text: str, stem: str, *, source_root: Path | None = None) -> EntryDocument:
+def parse_entry_text(
+    text: str, stem: str, *, source_root: Path | None = None, witness_lookup: Callable[[ToolId, str], bool] | None = None
+) -> EntryDocument:
     root = _object(
         yaml.load(text, Loader=_UniqueKeySafeLoader),
         frozenset({"schema_version", "namespace", "claims"}),
@@ -228,7 +234,7 @@ def parse_entry_text(text: str, stem: str, *, source_root: Path | None = None) -
             raise ValueError("reviewed claim requires rule, owner and assertion")
         replacements = tuple(Replacement(_claim_ref(item)) for item in _sequence(row.get("replaces", [])))
         cases = tuple(_case(item) for item in _sequence(row.get("cases", [])))
-        exceptions = tuple(_exception(item, namespace, source_root) for item in _sequence(row.get("exceptions", [])))
+        exceptions = tuple(_exception(item, namespace, source_root, witness_lookup) for item in _sequence(row.get("exceptions", [])))
         if "applies" in row:
             selector_row = _object(row["applies"], frozenset({"selector"}), frozenset({"selector"}))
             applies = ClaimSelector(_string(selector_row["selector"]))

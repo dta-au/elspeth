@@ -42,7 +42,7 @@ from elspeth_lints.core.ast_walker import iter_python_files
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_tool_path_parity import FIXTURE_PLANES, FIXTURES
 from tests.unit.web.composer.test_tools import _empty_state
-from tests.unit.web.composer.tool_parity import ArgumentErrorFields, ToolPath
+from tests.unit.web.composer.tool_parity import ArgumentErrorFields, ParitySurface
 
 
 class _PositiveVersion(BaseModel):
@@ -643,9 +643,9 @@ def test_every_registered_tool_has_one_parity_fixture_in_its_plane() -> None:
     ):
         assert {fixture.tool_name for fixture in plane.FIXTURES} == {declaration.name for declaration in owners.TOOLS_IN_MODULE}
         for fixture in plane.FIXTURES:
-            paths = {ToolPath.DIRECT, ToolPath.AUDITED, ToolPath.APPROVAL_REPLAY}
+            paths = {ParitySurface.DIRECT, ParitySurface.AUDITED, ParitySurface.APPROVAL_REPLAY}
             if _DECLARATIONS_BY_NAME[fixture.tool_name].kind in {ToolKind.DISCOVERY, ToolKind.BLOB_DISCOVERY, ToolKind.SECRET_DISCOVERY}:
-                paths.add(ToolPath.DISCOVERY)
+                paths.add(ParitySurface.DISCOVERY)
             assert fixture.paths.keys() == paths
 
 

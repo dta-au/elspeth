@@ -7,7 +7,14 @@ from enum import StrEnum
 from typing import Literal
 
 from elspeth.web.composer.tool_dictionary.eligibility import EntryMember, SurfaceKey, ToolEligibility
-from elspeth.web.composer.tool_dictionary.owners import FactOwner, PassageOwnerRef, PythonOwnerRef, Registrar, ToolId
+from elspeth.web.composer.tool_dictionary.owners import (
+    FactOwner,
+    PassageOwnerRef,
+    PythonOwnerRef,
+    Registrar,
+    ToolId,
+    mcp_session_parser_ref,
+)
 from elspeth.web.composer.tools.declarations import ToolEffects, ToolKind
 
 
@@ -55,6 +62,11 @@ class ExternalRegistrarArgumentsRecord:
     schema: SchemaDocument
     parser: PythonOwnerRef
     model: PythonOwnerRef | None
+
+
+def mcp_session_arguments_record(name: str, schema: SchemaDocument) -> ExternalRegistrarArgumentsRecord:
+    """Bind a session tool's parser to its named imported validator."""
+    return ExternalRegistrarArgumentsRecord(Registrar.MCP_MANAGEMENT, schema, mcp_session_parser_ref(name), None)
 
 
 type ArgumentRecord = BoundArgumentsRecord | ExternalRegistrarArgumentsRecord

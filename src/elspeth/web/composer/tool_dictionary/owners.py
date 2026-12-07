@@ -138,13 +138,25 @@ _NESTED_SOURCE_FILES = {
 }
 
 
+def mcp_session_parser_ref(name: str) -> PythonOwnerRef:
+    """Bind one MCP session tool to its imported schema validator."""
+    return PythonOwnerRef(SymbolRef("elspeth.composer_mcp.server", "_SESSION_TOOL_VALIDATOR_BY_NAME"), (name,))
+
+
 def resolve_owner(ref: PythonOwnerRef, source_root: Path) -> object | NestedAstOwner:
     """Resolve exact imports, or walk a known source file for nested local symbols."""
     if "<locals>" not in ref.symbol.qualname:
         try:
-            return _CLOSED_OWNERS[ref.symbol]
+            owner = _CLOSED_OWNERS[ref.symbol]
         except KeyError as exc:
             raise ValueError(f"unknown owner: {ref.symbol}") from exc
+        if ref.symbol == SymbolRef("elspeth.composer_mcp.server", "_SESSION_TOOL_VALIDATOR_BY_NAME"):
+            if len(ref.selector) != 1 or ref.selector[0] not in server._SESSION_TOOL_VALIDATOR_BY_NAME:
+                raise ValueError(f"unknown owner selector: {ref.selector}")
+            return server._SESSION_TOOL_VALIDATOR_BY_NAME[ref.selector[0]]
+        if ref.selector:
+            raise ValueError(f"unknown owner selector: {ref.selector}")
+        return owner
     relative = _NESTED_SOURCE_FILES.get(ref.symbol.module)
     if relative is None:
         raise ValueError(f"unknown owner: {ref.symbol}")

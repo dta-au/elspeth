@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import ast
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
 import pytest
 import yaml
 
-from elspeth.web.composer.tool_dictionary.checker import check_backlog_members, check_inventory
+from elspeth.web.composer.tool_dictionary.checker import BacklogMismatch, check_backlog_members, check_inventory
 from elspeth.web.composer.tool_dictionary.eligibility import Carrier, EntryPath
 from elspeth.web.composer.tool_dictionary.owners import (
     FactKind,
@@ -18,9 +19,10 @@ from elspeth.web.composer.tool_dictionary.owners import (
     SymbolRef,
     ToolId,
     YamlOwnerRef,
+    mcp_session_parser_ref,
     resolve_owner,
 )
-from elspeth.web.composer.tool_dictionary.records import InventoryVerdict, evaluate_inventory
+from elspeth.web.composer.tool_dictionary.records import InventoryVerdict, SchemaDocument, evaluate_inventory, mcp_session_arguments_record
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     Backlog,
     BacklogMember,
@@ -97,8 +99,10 @@ def test_g4_swap_backlog_names() -> None:
     old = backlog.outstanding[0]
     replacement = BacklogMember(old.tool, replace(old.claim, claim_id="qualification.other"))
     changed = replace(backlog, outstanding=(replacement, *backlog.outstanding[1:]))
-    with pytest.raises(ValueError, match=r"backlog mismatch: missing.*unexpected"):
+    with pytest.raises(BacklogMismatch) as mismatch:
         check_inventory(snapshot_live_registrars(), _entries(), changed)
+    assert mismatch.value.missing == frozenset({old.claim})
+    assert mismatch.value.unexpected == frozenset({replacement.claim})
 
 
 def test_g4_duplicate_backlog_identity() -> None:
@@ -133,16 +137,20 @@ def test_g4_missing_inventory_obligation() -> None:
 def test_g4_unearned_retirement() -> None:
     backlog = parse_backlog(BACKLOG)
     changed = replace(backlog, outstanding=backlog.outstanding[1:])
-    with pytest.raises(ValueError, match="backlog mismatch: missing"):
+    with pytest.raises(BacklogMismatch) as mismatch:
         check_inventory(snapshot_live_registrars(), _entries(), changed)
+    assert mismatch.value.missing == frozenset({backlog.outstanding[0].claim})
+    assert mismatch.value.unexpected == frozenset()
 
 
 def test_g4_stale_backlog_member_after_synthetic_resolution() -> None:
     backlog = parse_backlog(BACKLOG)
     resolved = backlog.outstanding[0].claim
     computed_outstanding = frozenset(member.claim for member in backlog.outstanding if member.claim != resolved)
-    with pytest.raises(ValueError, match=r"backlog mismatch: missing.*unexpected"):
+    with pytest.raises(BacklogMismatch) as mismatch:
         check_backlog_members(backlog, computed_outstanding)
+    assert mismatch.value.missing == frozenset()
+    assert mismatch.value.unexpected == frozenset({resolved})
 
 
 @pytest.mark.parametrize(
@@ -195,6 +203,29 @@ def test_f19_closed_module_owner_and_nested_ast_owner() -> None:
     assert resolved.qualname == nested_ref.symbol.qualname
     with pytest.raises(ValueError, match="unknown owner"):
         resolve_owner(PythonOwnerRef(SymbolRef("elspeth.web.composer.tools.sessions", "missing")), ROOT / "src")
+
+
+def test_f14_mcp_session_parser_selector() -> None:
+    from elspeth.composer_mcp.server import _SESSION_TOOL_VALIDATOR_BY_NAME
+
+    schema = SchemaDocument(PythonOwnerRef(SymbolRef("elspeth.composer_mcp.server", "_build_tool_defs")), "{}")
+    record = mcp_session_arguments_record("list_sessions", schema)
+    ref = record.parser
+    assert ref.selector == ("list_sessions",)
+    assert record.registrar.value == "mcp-management"
+    assert resolve_owner(ref, ROOT / "src") is _SESSION_TOOL_VALIDATOR_BY_NAME["list_sessions"]
+    with pytest.raises(ValueError, match="unknown owner selector"):
+        resolve_owner(mcp_session_parser_ref("no_such_session_tool"), ROOT / "src")
+
+
+def test_yaml_boundary_reuses_json_value() -> None:
+    path = ROOT / "src/elspeth/web/composer/tool_dictionary/yaml_contracts.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    imports = [node for node in tree.body if isinstance(node, ast.ImportFrom) and node.module == "pydantic"]
+    assert any(alias.name == "JsonValue" for node in imports for alias in node.names)
+    assert not any(
+        isinstance(node, ast.TypeAlias) and isinstance(node.name, ast.Name) and node.name.id == "YamlValue" for node in tree.body
+    )
 
 
 def test_f23_flat_input_defaults_to_semantic_input(tmp_path: Path) -> None:

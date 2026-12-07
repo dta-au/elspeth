@@ -9,11 +9,38 @@ from pathlib import Path
 import pytest
 from scripts.cicd.check_composer_tool_dictionary import compare_named_base
 
+from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot, check_inventory
 from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, SymbolRef, ToolId
 from elspeth.web.composer.tool_dictionary.records import ClaimRef, RequirementKind
-from elspeth.web.composer.tool_dictionary.yaml_contracts import EntryDocument, InventoryClaim, Replacement, ReviewedClaim
+from elspeth.web.composer.tool_dictionary.yaml_contracts import (
+    EntryDocument,
+    InventoryClaim,
+    Replacement,
+    ReviewedClaim,
+    parse_backlog_text,
+    parse_entry,
+    parse_entry_text,
+)
+from elspeth.web.composer.tools.declarations import ToolKind
+from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
 
 _BACKLOG = b"schema_version: 1\noutstanding:\n  - tool: set_metadata\n    claim:\n      namespace: set_metadata\n      claim_id: qualification.complete\nadditions: []\n"
+_REPLACED_BACKLOG = _BACKLOG.replace(b"qualification.complete", b"effects.empty_patch")
+_REPLACED_ENTRY = (
+    "schema_version: 1\nnamespace: set_metadata\nclaims:\n"
+    "  - id: effects.empty_patch\n    kind: effects\n    ruling: reviewed\n"
+    "    rule: Preserve equal content.\n"
+    "    implementation_owner:\n      module: elspeth.web.composer.tools._dispatch\n"
+    "      qualname: get_tool_definitions\n"
+    "    assertion: metadata_empty_patch\n"
+    "    replaces:\n      - namespace: set_metadata\n        claim_id: qualification.complete\n"
+    "    cases: []\n"
+)
+_EXCEPTION = (
+    "    exceptions:\n      - id: observed_mismatch\n        witness_case: empty_patch\n"
+    "        witness_variants: [direct.default]\n        witness_assertion: mismatch\n"
+    "        retirement_assertion: repaired\n        retirement_condition: Verify repaired call.\n"
+)
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -21,7 +48,16 @@ def _git(repo: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
-def _repo(tmp_path: Path, *, baseline: bytes | None = _BACKLOG, directory: bool = False) -> tuple[Path, str]:
+def _repo(
+    tmp_path: Path,
+    *,
+    baseline: bytes | None = _BACKLOG,
+    directory: bool = False,
+    checker: bytes | None = b"# synthetic G4 checker\n",
+    checker_directory: bool = False,
+    entry_text: str | None = None,
+    base_witness: bool = False,
+) -> tuple[Path, str]:
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "-q")
@@ -38,10 +74,23 @@ def _repo(tmp_path: Path, *, baseline: bytes | None = _BACKLOG, directory: bool 
             entry = repo / "config/cicd/composer-tool-contracts/set_metadata.yaml"
             entry.parent.mkdir(parents=True)
             entry.write_text(
-                "schema_version: 1\nnamespace: set_metadata\nclaims:\n  - id: qualification.complete\n    kind: inventory\n    ruling: reviewed\n",
+                entry_text
+                or "schema_version: 1\nnamespace: set_metadata\nclaims:\n  - id: qualification.complete\n    kind: inventory\n    ruling: reviewed\n",
                 encoding="utf-8",
             )
+    if base_witness:
+        witness = repo / "tests/fixtures/composer_tool_contracts/observed/set_metadata/empty_patch.json"
+        witness.parent.mkdir(parents=True)
+        witness.write_text("{}", encoding="utf-8")
     (repo / "anchor").write_text("anchor", encoding="utf-8")
+    if checker is not None:
+        checker_path = repo / "scripts/cicd/check_composer_tool_dictionary.py"
+        checker_path.parent.mkdir(parents=True)
+        if checker_directory:
+            checker_path.mkdir()
+            (checker_path / "child").write_text("x", encoding="utf-8")
+        else:
+            checker_path.write_bytes(checker)
     _git(repo, "add", ".")
     _git(repo, "commit", "-qm", "synthetic base")
     base = _git(repo, "rev-parse", "HEAD")
@@ -51,38 +100,81 @@ def _repo(tmp_path: Path, *, baseline: bytes | None = _BACKLOG, directory: bool 
 def test_g4_missing_base(tmp_path: Path) -> None:
     repo, _ = _repo(tmp_path)
     with pytest.raises(ValueError, match="base ref unavailable"):
-        compare_named_base(repo, "no-such-ref", _BACKLOG, bootstrap=False)
+        compare_named_base(repo, "no-such-ref", _BACKLOG)
 
 
 def test_g4_wrong_type_base_backlog(tmp_path: Path) -> None:
     repo, base = _repo(tmp_path, directory=True)
     with pytest.raises(ValueError, match="base backlog is not a regular blob"):
-        compare_named_base(repo, base, _BACKLOG, bootstrap=False)
+        compare_named_base(repo, base, _BACKLOG)
 
 
 def test_g4_unreadable_base_backlog(tmp_path: Path) -> None:
     repo, base = _repo(tmp_path, baseline=b"\xff\xfe")
     with pytest.raises(ValueError, match="base backlog unreadable"):
-        compare_named_base(repo, base, _BACKLOG, bootstrap=False)
+        compare_named_base(repo, base, _BACKLOG)
 
 
-def test_g4_false_bootstrap(tmp_path: Path) -> None:
-    repo, base = _repo(tmp_path)
-    with pytest.raises(ValueError, match="bootstrap requested but base contains backlog"):
-        compare_named_base(repo, base, _BACKLOG, bootstrap=True)
+def test_g4_checker_without_backlog_refuses_bootstrap(tmp_path: Path) -> None:
+    repo, base = _repo(tmp_path, baseline=None)
+    with pytest.raises(ValueError, match="base has the dictionary checker but no backlog"):
+        compare_named_base(repo, base, _BACKLOG)
 
 
 def test_g4_proven_bootstrap(tmp_path: Path) -> None:
-    repo, base = _repo(tmp_path, baseline=None)
-    comparison = compare_named_base(repo, base, _BACKLOG, bootstrap=True)
+    repo, base = _repo(tmp_path, baseline=None, checker=None)
+    root = Path(__file__).resolve().parents[5]
+    entries_dir = root / "config/cicd/composer-tool-contracts"
+    current = tuple(parse_entry(path) for path in sorted(entries_dir.glob("*.yaml")) if path.name != "shared.yaml")
+    current_bytes = (root / "config/cicd/composer-tool-contract-backlog.yaml").read_bytes()
+    backlog = parse_backlog_text(current_bytes.decode("utf-8"))
+    records = check_inventory(snapshot_live_registrars(), current, backlog)
+    comparison = compare_named_base(repo, base, current_bytes, current_entries=current)
     assert comparison.bootstrap is True
+    assert len(records) == len(current)
+    assert comparison.added == frozenset(f"{member.tool.value}/{member.claim.claim_id}" for member in backlog.outstanding)
+
+
+def test_g4_checker_absence_is_the_only_bootstrap_condition(tmp_path: Path) -> None:
+    repo, base = _repo(tmp_path, checker=None)
+    comparison = compare_named_base(repo, base, _BACKLOG)
+    assert comparison.bootstrap is True
+
+
+def test_g4_wrong_type_base_checker(tmp_path: Path) -> None:
+    repo, base = _repo(tmp_path, baseline=None, checker_directory=True)
+    with pytest.raises(ValueError, match="base dictionary checker is not a regular blob"):
+        compare_named_base(repo, base, _BACKLOG)
+
+
+def test_g4_unreadable_base_checker(tmp_path: Path) -> None:
+    repo, base = _repo(tmp_path, baseline=None)
+    oid = _git(repo, "rev-parse", f"{base}:scripts/cicd/check_composer_tool_dictionary.py")
+    (repo / ".git/objects" / oid[:2] / oid[2:]).unlink()
+    with pytest.raises(ValueError, match="base dictionary checker unreadable"):
+        compare_named_base(repo, base, _BACKLOG)
+
+
+def test_g4_normal_base_rejects_missing_entry_file(tmp_path: Path) -> None:
+    repo, base = _repo(tmp_path)
+    comparison = compare_named_base(repo, base, _BACKLOG)
+    assert comparison.bootstrap is False
+    entry_path = repo / "config/cicd/composer-tool-contracts/set_metadata.yaml"
+    entry = parse_entry(entry_path)
+    owner = PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._dispatch", "get_tool_definitions"))
+    snapshot = RegistrarSnapshot(("set_metadata",), (), (), (), (ToolKind.MUTATION,), (), (), (), (), (), (owner, owner, owner, owner))
+    assert len(check_inventory(snapshot, (entry,), parse_backlog_text(_BACKLOG.decode("utf-8")))) == 1
+    entry_path.unlink()
+    entries = tuple(parse_entry(path) for path in entry_path.parent.glob("*.yaml"))
+    with pytest.raises(ValueError, match="missing entries: \\['set_metadata'\\]"):
+        check_inventory(snapshot, entries, parse_backlog_text(_BACKLOG.decode("utf-8")))
 
 
 def test_g4_swap_backlog_name_same_count(tmp_path: Path) -> None:
     repo, base = _repo(tmp_path)
     changed = _BACKLOG.replace(b"set_metadata", b"list_sources")
     with pytest.raises(ValueError, match=r"backlog members changed: added.*list_sources.*removed.*set_metadata"):
-        compare_named_base(repo, base, changed, bootstrap=False)
+        compare_named_base(repo, base, changed)
 
 
 def test_g4_unreviewed_addition(tmp_path: Path) -> None:
@@ -92,7 +184,7 @@ def test_g4_unreviewed_addition(tmp_path: Path) -> None:
         b"  - tool: list_sources\n    claim:\n      namespace: list_sources\n      claim_id: qualification.complete\nadditions: []",
     )
     with pytest.raises(ValueError, match="unreviewed backlog additions"):
-        compare_named_base(repo, base, added, bootstrap=False)
+        compare_named_base(repo, base, added)
 
 
 def test_g4_script_requires_base_argument() -> None:
@@ -101,6 +193,17 @@ def test_g4_script_requires_base_argument() -> None:
     )
     assert result.returncode != 0
     assert "--dictionary-base" in result.stderr
+
+
+def test_g4_script_rejects_bootstrap_argument() -> None:
+    result = subprocess.run(
+        (sys.executable, "-m", "scripts.cicd.check_composer_tool_dictionary", "--dictionary-base", "HEAD", "--bootstrap"),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "unrecognized arguments: --bootstrap" in result.stderr
 
 
 def test_g4_reviewed_replacement_retains_old_base_identity(tmp_path: Path) -> None:
@@ -118,9 +221,42 @@ def test_g4_reviewed_replacement_retains_old_base_identity(tmp_path: Path) -> No
         (),
     )
     current = (EntryDocument(ToolId("set_metadata"), (claim,)),)
-    comparison = compare_named_base(repo, base, changed, bootstrap=False, current_entries=current)
+    comparison = compare_named_base(repo, base, changed, current_entries=current)
     assert comparison.added == frozenset({"set_metadata/effects.empty_patch"})
     assert comparison.removed == frozenset({"set_metadata/qualification.complete"})
+
+
+def test_g4_carried_replacement_passes_second_base(tmp_path: Path) -> None:
+    repo, base = _repo(tmp_path, baseline=_REPLACED_BACKLOG, entry_text=_REPLACED_ENTRY)
+    current = parse_entry_text(_REPLACED_ENTRY, "set_metadata")
+    comparison = compare_named_base(repo, base, _REPLACED_BACKLOG, current_entries=(current,))
+    assert comparison.added == comparison.removed == frozenset()
+
+
+def test_g4_modified_carried_replacement_refused(tmp_path: Path) -> None:
+    repo, base = _repo(tmp_path, baseline=_REPLACED_BACKLOG, entry_text=_REPLACED_ENTRY)
+    changed = parse_entry_text(_REPLACED_ENTRY.replace("qualification.complete", "qualification.other"), "set_metadata")
+    with pytest.raises(ValueError, match="claim meaning changed"):
+        compare_named_base(repo, base, _REPLACED_BACKLOG, current_entries=(changed,))
+
+
+def test_g4_retained_exception_uses_base_witness(tmp_path: Path) -> None:
+    text = _REPLACED_ENTRY + _EXCEPTION
+    repo, base = _repo(tmp_path, baseline=_REPLACED_BACKLOG, entry_text=text, base_witness=True)
+    current = parse_entry_text(text, "set_metadata", source_root=repo)
+    comparison = compare_named_base(repo, base, _REPLACED_BACKLOG, current_entries=(current,))
+    assert comparison.bootstrap is False
+
+
+def test_g4_worktree_only_witness_cannot_validate_base(tmp_path: Path) -> None:
+    text = _REPLACED_ENTRY + _EXCEPTION
+    repo, base = _repo(tmp_path, baseline=_REPLACED_BACKLOG, entry_text=text)
+    witness = repo / "tests/fixtures/composer_tool_contracts/observed/set_metadata/empty_patch.json"
+    witness.parent.mkdir(parents=True)
+    witness.write_text("{}", encoding="utf-8")
+    current = parse_entry_text(text, "set_metadata", source_root=repo)
+    with pytest.raises(ValueError, match="base claim file unreadable"):
+        compare_named_base(repo, base, _REPLACED_BACKLOG, current_entries=(current,))
 
 
 def test_g4_replacement_requires_old_base_identity(tmp_path: Path) -> None:
@@ -138,7 +274,7 @@ def test_g4_replacement_requires_old_base_identity(tmp_path: Path) -> None:
         (),
     )
     with pytest.raises(ValueError, match="replacement must pair a removed base claim"):
-        compare_named_base(repo, base, changed, bootstrap=False, current_entries=(EntryDocument(ToolId("set_metadata"), (claim,)),))
+        compare_named_base(repo, base, changed, current_entries=(EntryDocument(ToolId("set_metadata"), (claim,)),))
 
 
 def test_g4_stale_addition_note(tmp_path: Path) -> None:
@@ -148,7 +284,7 @@ def test_g4_stale_addition_note(tmp_path: Path) -> None:
         b"additions:\n  - tool: set_metadata\n    claim:\n      namespace: set_metadata\n      claim_id: qualification.complete\n    reason: already present\n    ruling: reviewed",
     )
     with pytest.raises(ValueError, match="unreviewed backlog additions"):
-        compare_named_base(repo, base, changed, bootstrap=False)
+        compare_named_base(repo, base, changed)
 
 
 def test_g4_reviewed_addition_exact_scope(tmp_path: Path) -> None:
@@ -159,7 +295,7 @@ def test_g4_reviewed_addition_exact_scope(tmp_path: Path) -> None:
         b"additions:\n  - tool: list_sources\n    claim:\n      namespace: list_sources\n"
         b"      claim_id: qualification.complete\n    reason: New reviewed inventory obligation.\n    ruling: reviewed",
     )
-    comparison = compare_named_base(repo, base, changed, bootstrap=False)
+    comparison = compare_named_base(repo, base, changed)
     assert comparison.added == frozenset({"list_sources/qualification.complete"})
 
 
@@ -173,18 +309,18 @@ _CARRIED_NOTE = _BACKLOG.replace(
 def test_g4_carried_addition_note_cannot_disappear(tmp_path: Path) -> None:
     repo, base = _repo(tmp_path, baseline=_CARRIED_NOTE)
     with pytest.raises(ValueError, match="carried addition note removed"):
-        compare_named_base(repo, base, _BACKLOG, bootstrap=False)
+        compare_named_base(repo, base, _BACKLOG)
 
 
 def test_g4_carried_addition_note_cannot_change_meaning(tmp_path: Path) -> None:
     repo, base = _repo(tmp_path, baseline=_CARRIED_NOTE)
     changed = _CARRIED_NOTE.replace(b"Original reviewed reason.", b"Altered reason.")
     with pytest.raises(ValueError, match="carried addition note changed"):
-        compare_named_base(repo, base, changed, bootstrap=False)
+        compare_named_base(repo, base, changed)
 
 
 def test_g4_claim_identity_laundering(tmp_path: Path) -> None:
     repo, base = _repo(tmp_path)
     entry = EntryDocument(ToolId("set_metadata"), (InventoryClaim("qualification.complete", "changed meaning"),))
     with pytest.raises(ValueError, match="claim meaning changed"):
-        compare_named_base(repo, base, _BACKLOG, bootstrap=False, current_entries=(entry,))
+        compare_named_base(repo, base, _BACKLOG, current_entries=(entry,))

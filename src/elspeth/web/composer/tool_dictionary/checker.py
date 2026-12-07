@@ -31,16 +31,22 @@ class RegistrarSnapshot:
         return frozenset((*self.declared, *self.async_names, *self.mcp, *self.planner))
 
 
+class BacklogMismatch(ValueError):
+    def __init__(self, missing: frozenset[ClaimRef], unexpected: frozenset[ClaimRef]) -> None:
+        self.missing = missing
+        self.unexpected = unexpected
+        super().__init__(
+            f"backlog mismatch: missing {sorted(str(item) for item in missing)}; unexpected {sorted(str(item) for item in unexpected)}"
+        )
+
+
 def check_backlog_members(backlog: Backlog, computed_outstanding: frozenset[ClaimRef]) -> None:
     """Compare exact debt members, including a synthetic resolved-member control."""
     if len(backlog.outstanding) != len(set(backlog.outstanding)):
         raise ValueError("duplicate backlog identity")
     actual = {member.claim for member in backlog.outstanding}
     if actual != computed_outstanding:
-        raise ValueError(
-            f"backlog mismatch: missing {sorted(str(item) for item in computed_outstanding - actual)}; "
-            f"unexpected {sorted(str(item) for item in actual - computed_outstanding)}"
-        )
+        raise BacklogMismatch(frozenset(computed_outstanding - actual), frozenset(actual - computed_outstanding))
 
 
 def check_inventory(snapshot: RegistrarSnapshot, entries: tuple[EntryDocument, ...], backlog: Backlog) -> tuple[InventoryRecord, ...]:
