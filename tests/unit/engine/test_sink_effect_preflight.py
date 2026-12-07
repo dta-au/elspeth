@@ -244,6 +244,7 @@ def test_preflight_rejects_instance_shadowed_effect_method(method_name: str) -> 
         pytest.param(_MemberEffectCapableSink, "commit_member_effect", id="commit_member_effect"),
         pytest.param(_MemberEffectCapableSink, "reconcile_member_effect", id="reconcile_member_effect"),
         pytest.param(_RestagingEffectCapableSink, "restage_effect", id="restage_effect"),
+        pytest.param(_FreshMemberEffectCapableSink, "reconcile_fresh_member_effect", id="reconcile_fresh_member_effect"),
     ],
 )
 @pytest.mark.parametrize("shadow_on_class", [False, True], ids=["instance", "class"])
