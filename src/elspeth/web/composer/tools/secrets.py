@@ -13,6 +13,7 @@ from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_s
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.secrets import SecretInventoryItem, SecretScope, SecretUnavailabilityReason
+from elspeth.core.secrets import option_key_reads_as_one_step
 from elspeth.web.composer.redaction import _OmittableString
 from elspeth.web.composer.response_contracts import SelectedResponseContract
 from elspeth.web.composer.state import (
@@ -322,6 +323,17 @@ def _execute_wire_secret_ref(
     option_key = validated.option_key
     target_id = validated.target_id
 
+    if not option_key_reads_as_one_step(option_key):
+        # Validation refuses a reference under such a key, so the tool refuses
+        # to write one: one contract on both paths.
+        return _saved_graph_rejection_result(
+            state,
+            f"Option key '{option_key}' contains a dot or is spelled like a list position such as [0], so no wiring "
+            "rule can name it. Give the plugin's own top-level credential option key.",
+            error_code="secret_ref_unaddressable",
+            rejected_component=None,
+        )
+
     # Validate the secret ref exists
     if not context.secret_service.has_ref(context.user_id, name):
         return _saved_graph_rejection_result(
@@ -532,7 +544,7 @@ _WIRE_SECRET_REF_DECLARATION = ToolDeclaration(
                 "description": "Which component to wire the secret into.",
             },
             "target_id": {"type": "string", "description": "Node ID or output name (required for node/output targets)."},
-            "option_key": {"type": "string", "description": "Config option key to set (e.g. 'api_key')."},
+            "option_key": {"type": "string", "description": "Top-level config option key to set (e.g. 'api_key')."},
         },
         "required": ["name", "target", "option_key"],
         "additionalProperties": False,

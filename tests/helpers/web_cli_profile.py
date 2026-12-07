@@ -21,6 +21,7 @@ from elspeth.web.execution.envelope import (
     validate_run_execution_input,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from elspeth.web.secrets.wiring_policy import EMPTY_SECRET_WIRING_POLICY
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.protocol import CompositionStateData, CompositionStateRecord, RunRecord
 from elspeth.web.sessions.schema import initialize_session_schema
@@ -87,12 +88,14 @@ class ProfileSessionService(SessionServiceImpl):
             resolver=None,
             implementation_fingerprint=implementation,
             deployment_generation=implementation,
+            secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
         )
         # This fixture contains no credential references or blob-backed sources.
         # Followers/resume use the verified retained path, never author YAML.
         assert restored.retained_inputs
         assert not restored.blob_inputs
-        assert not restored.env_ref_names
+        admitted = restored.settings.admitted_secret_sites
+        assert admitted is None or not admitted.sites
         self.profile_settings_path.write_text(yaml.safe_dump(deep_thaw(restored.settings.executable_config)), encoding="utf-8")
         return record
 

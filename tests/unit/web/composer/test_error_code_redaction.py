@@ -372,6 +372,24 @@ class TestRegistryCensus:
         )
         assert _unreviewed_forwarders(sites) == set()
 
+    def test_instrument_flags_a_planted_code_emitted_through_a_module_constant(self) -> None:
+        planted = "ZZ_CODE = 'zz_constant_unregistered'\ndef f():\n    return ValidationError(message='m', error_code=ZZ_CODE)\n"
+        assert _unregistered_literals(_code_sites("planted.py", planted)) == {("planted.py", "f", "zz_constant_unregistered")}
+        assert _unreviewed_forwarders(_code_sites("planted.py", planted)) == set()
+
+    def test_instrument_accepts_a_registered_code_emitted_through_a_module_constant(self) -> None:
+        planted = "ZZ_CODE = 'fabricated_secret'\ndef f():\n    return ValidationError(message='m', error_code=ZZ_CODE)\n"
+        assert _unregistered_literals(_code_sites("planted.py", planted)) == set()
+        assert _unreviewed_forwarders(_code_sites("planted.py", planted)) == set()
+
+    @pytest.mark.parametrize(
+        ("prelude", "expression"), [("from elsewhere import ZZ_CODE\n", "ZZ_CODE"), ("import codes\n", "codes.ZZ_CODE")]
+    )
+    def test_instrument_flags_a_code_constant_it_cannot_read_as_an_unreviewed_forwarder(self, prelude: str, expression: str) -> None:
+        planted = f"{prelude}def f():\n    return ValidationError(message='m', error_code={expression})\n"
+        assert _unregistered_literals(_code_sites("planted.py", planted)) == set()
+        assert _unreviewed_forwarders(_code_sites("planted.py", planted)) == {("planted.py", "f", expression)}
+
     def test_instrument_flags_a_planted_unreviewed_forwarder(self) -> None:
         planted = "def f(state, code):\n    return _failure_result(state, 'm', error_code=code)\n"
         assert _unreviewed_forwarders(_code_sites("planted.py", planted)) == {("planted.py", "f", "code")}
