@@ -9,7 +9,14 @@ from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.composer.tools.declarations import GRAPH_EFFECTS
 from tests.unit.web.composer.test_output_rejection_contracts import _context, _options
 from tests.unit.web.composer.test_tools import _empty_state
-from tests.unit.web.composer.tool_parity import Admission, ArgumentErrorFields, ExpectedOutcome, PathOutcomes, ToolParityFixture, ToolPath
+from tests.unit.web.composer.tool_parity import (
+    Admission,
+    ArgumentErrorFields,
+    ExpectedOutcome,
+    ParitySurface,
+    PathOutcomes,
+    ToolParityFixture,
+)
 
 
 def _plain(request: pytest.FixtureRequest) -> tuple[CompositionState, ToolContext]:
@@ -21,12 +28,12 @@ def _existing(request: pytest.FixtureRequest) -> tuple[CompositionState, ToolCon
     return state.with_output(OutputSpec(name="main", plugin="json", options=_options(), on_write_failure="discard")), context
 
 
-def _paths(name: str, model: str, missing: str) -> dict[ToolPath, PathOutcomes]:
+def _paths(name: str, model: str, missing: str) -> dict[ParitySurface, PathOutcomes]:
     argument = f"{name} arguments"
     expected = f"object conforming to {model}"
     valid = ExpectedOutcome(True, Admission.MODEL_ADMITTED, GRAPH_EFFECTS, state_advanced=True)
     return {
-        ToolPath.DIRECT: PathOutcomes(
+        ParitySurface.DIRECT: PathOutcomes(
             valid,
             ExpectedOutcome(
                 False,
@@ -35,7 +42,7 @@ def _paths(name: str, model: str, missing: str) -> dict[ToolPath, PathOutcomes]:
                 argument_error=ArgumentErrorFields(argument, expected, "ValidationError", ToolArgumentErrorCategory.MODEL_VALIDATION),
             ),
         ),
-        ToolPath.AUDITED: PathOutcomes(
+        ParitySurface.AUDITED: PathOutcomes(
             valid,
             ExpectedOutcome(
                 False,
@@ -51,7 +58,7 @@ def _paths(name: str, model: str, missing: str) -> dict[ToolPath, PathOutcomes]:
                 ),
             ),
         ),
-        ToolPath.APPROVAL_REPLAY: PathOutcomes(
+        ParitySurface.APPROVAL_REPLAY: PathOutcomes(
             valid,
             ExpectedOutcome(
                 False,

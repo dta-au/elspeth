@@ -5,21 +5,35 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import ClassVar
 
 import pytest
 
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.web.composer.protocol import SchemaViolation, ToolArgumentError
 from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.tool_dictionary.eligibility import Carrier, EntryPath
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.composer.tools.declarations import ToolEffects
 
 
-class ToolPath(StrEnum):
-    DIRECT = "direct"
-    AUDITED = "audited"
-    APPROVAL_REPLAY = "approval_replay"
-    DISCOVERY = "discovery"
+@dataclass(frozen=True, slots=True)
+class ParitySurface:
+    """A parity fixture selects the shared entry path plus its wrapper carrier."""
+
+    path: EntryPath
+    carrier: Carrier
+
+    DIRECT: ClassVar[ParitySurface]
+    AUDITED: ClassVar[ParitySurface]
+    APPROVAL_REPLAY: ClassVar[ParitySurface]
+    DISCOVERY: ClassVar[ParitySurface]
+
+
+ParitySurface.DIRECT = ParitySurface(EntryPath.DIRECT, Carrier.DIRECT)
+ParitySurface.AUDITED = ParitySurface(EntryPath.DIRECT, Carrier.AUDITED)
+ParitySurface.APPROVAL_REPLAY = ParitySurface(EntryPath.APPROVAL_REPLAY, Carrier.AUDITED)
+ParitySurface.DISCOVERY = ParitySurface(EntryPath.DISCOVERY, Carrier.DIRECT)
 
 
 class Admission(StrEnum):
@@ -73,7 +87,7 @@ class ToolParityFixture:
     """
 
     tool_name: str
-    paths: Mapping[ToolPath, PathOutcomes]
+    paths: Mapping[ParitySurface, PathOutcomes]
     context_factory: Callable[[pytest.FixtureRequest], tuple[CompositionState, ToolContext]]
     valid_arguments: dict[str, object]
     model_invalid_arguments: dict[str, object]

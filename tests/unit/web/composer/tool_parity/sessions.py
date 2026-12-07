@@ -10,7 +10,14 @@ from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.composer.tools.declarations import GRAPH_EFFECTS
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_tools import _empty_state
-from tests.unit.web.composer.tool_parity import Admission, ArgumentErrorFields, ExpectedOutcome, PathOutcomes, ToolParityFixture, ToolPath
+from tests.unit.web.composer.tool_parity import (
+    Admission,
+    ArgumentErrorFields,
+    ExpectedOutcome,
+    ParitySurface,
+    PathOutcomes,
+    ToolParityFixture,
+)
 from tests.unit.web.composer.tool_parity.generation import _read_context, _schema_refusal_paths
 
 SET_PIPELINE_MODEL_ERROR = ArgumentErrorFields(
@@ -70,7 +77,7 @@ FIXTURES: tuple[ToolParityFixture, ...] = (
     ),
     ToolParityFixture(
         "set_pipeline",
-        dict.fromkeys((ToolPath.DIRECT, ToolPath.AUDITED, ToolPath.APPROVAL_REPLAY), _WRITE_OUTCOMES),
+        dict.fromkeys((ParitySurface.DIRECT, ParitySurface.AUDITED, ParitySurface.APPROVAL_REPLAY), _WRITE_OUTCOMES),
         _write_context,
         _pipeline(),
         pipeline_with_invalid_timeout(),

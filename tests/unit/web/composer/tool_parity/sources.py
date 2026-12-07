@@ -17,7 +17,14 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_tools import _empty_state
-from tests.unit.web.composer.tool_parity import Admission, ArgumentErrorFields, ExpectedOutcome, PathOutcomes, ToolParityFixture, ToolPath
+from tests.unit.web.composer.tool_parity import (
+    Admission,
+    ArgumentErrorFields,
+    ExpectedOutcome,
+    ParitySurface,
+    PathOutcomes,
+    ToolParityFixture,
+)
 
 _SESSION = "test-session"
 _CSV_ID = "00000000-0000-4000-8000-000000000001"
@@ -81,7 +88,7 @@ def _paths(
     replay_reason: str,
     discovery: bool = False,
     schema_category: ToolArgumentErrorCategory = ToolArgumentErrorCategory.SCHEMA_SHAPE,
-) -> dict[ToolPath, PathOutcomes]:
+) -> dict[ParitySurface, PathOutcomes]:
     valid = ExpectedOutcome(True, Admission.MODEL_ADMITTED, ToolEffects() if discovery else GRAPH_EFFECTS, state_advanced=not discovery)
     model_error = ExpectedOutcome(
         False,
@@ -99,16 +106,16 @@ def _paths(
         False, Admission.NOT_REACHED, None, error_message=f"Invalid arguments for tool '{name}': {replay_reason}."
     )
     paths = {
-        ToolPath.DIRECT: PathOutcomes(valid, model_error),
-        ToolPath.AUDITED: PathOutcomes(valid, schema_error),
-        ToolPath.APPROVAL_REPLAY: PathOutcomes(valid, replay_refusal),
+        ParitySurface.DIRECT: PathOutcomes(valid, model_error),
+        ParitySurface.AUDITED: PathOutcomes(valid, schema_error),
+        ParitySurface.APPROVAL_REPLAY: PathOutcomes(valid, replay_refusal),
     }
     if discovery:
-        paths[ToolPath.DISCOVERY] = PathOutcomes(valid, schema_error)
+        paths[ParitySurface.DISCOVERY] = PathOutcomes(valid, schema_error)
     return paths
 
 
-def _missing_field_paths(name: str, model: str, field: str, *, discovery: bool = False) -> dict[ToolPath, PathOutcomes]:
+def _missing_field_paths(name: str, model: str, field: str, *, discovery: bool = False) -> dict[ParitySurface, PathOutcomes]:
     return _paths(
         name,
         argument=f"{name} arguments",
