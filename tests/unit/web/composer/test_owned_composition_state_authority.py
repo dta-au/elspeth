@@ -297,6 +297,24 @@ def test_owned_state_authority_names_a_field_the_state_model_does_not_define(
         restore_owned_composition_state_authority(payload, version=1)
 
 
+def test_owned_state_authority_reports_a_malformed_section_before_an_undeclared_field() -> None:
+    """Every section's container shape is checked before any record's field names."""
+    payload = _authority_payload()
+    payload["sources"]["source_1"]["undeclared"] = "x"
+    payload["outputs"].append("not a record")
+
+    with pytest.raises(AuditIntegrityError, match="owned composition-state authority sections are malformed"):
+        restore_owned_composition_state_authority(payload, version=1)
+
+
+def test_owned_state_authority_names_a_non_text_record_key_as_an_undeclared_field() -> None:
+    payload = _authority_payload()
+    payload["nodes"][0][1] = "x"
+
+    with pytest.raises(AuditIntegrityError, match="carries a field the composer state model does not define"):
+        restore_owned_composition_state_authority(payload, version=1)
+
+
 def test_owned_state_authority_names_an_explicit_null_encoding_of_an_absent_field() -> None:
     payload = _authority_payload()
     payload["nodes"][0]["condition"] = None
