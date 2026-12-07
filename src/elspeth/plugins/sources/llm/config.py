@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Any, ClassVar, Literal
+from typing import Annotated, Any, ClassVar, Literal
 
 from pydantic import Field, field_validator, model_validator
 
+from elspeth.contracts.emitted_option import EmittedToOutput
 from elspeth.contracts.identifiers import validate_field_name
 from elspeth.contracts.value_source import ValueSource
 from elspeth.core.templates import (
@@ -114,7 +115,13 @@ class LLMSourceConfig(DataPluginConfig):
         description="Sink name for non-conformant output, or 'discard' for explicit drop",
     )
 
-    lookup: dict[str, Any] | None = Field(default=None, description="Lookup data loaded from YAML file")
+    lookup: Annotated[
+        dict[str, Any] | None,
+        EmittedToOutput(
+            "the llm source renders lookup values into the prompt it sends to the provider, which is recorded with the response",
+            reject_at_validation=False,
+        ),
+    ] = Field(default=None, description="Lookup data loaded from YAML file")
     prompt_template_source: str | None = Field(default=None, description="Prompt template file path for audit")
     lookup_source: str | None = Field(default=None, description="Lookup file path for audit")
     system_prompt_source: str | None = Field(default=None, description="System prompt file path for audit")

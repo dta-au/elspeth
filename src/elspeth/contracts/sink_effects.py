@@ -276,8 +276,9 @@ def _reject_credential_bearing_reference(value: str, field_name: str) -> None:
 @trust_boundary(
     tier=3,
     source=(
-        "sink-plugin-returned evidence payloads (SinkEffectCommitResult/SinkEffectReconcileResult/"
-        "SinkEffectInspection.evidence) — constructed by third-party sink plugin code ELSPETH does not own"
+        "sink-effect evidence mappings (SinkEffectCommitResult/SinkEffectReconcileResult/"
+        "SinkEffectInspection.evidence) built by sink plugins; checked before the audit write for type, "
+        "size and credential material, and a violation is a plugin defect that raises"
     ),
     source_param="evidence",
     suppresses=("R5",),
@@ -365,7 +366,7 @@ def _require_returned_result_record_within_bound(
 @trust_boundary(
     tier=3,
     source=(
-        "pipeline row values assembled by source/transform plugin code ELSPETH does not own, forwarded here "
+        "pipeline row values from source data, carried through the pipeline's transforms and forwarded here "
         "via SinkEffectMember/SinkEffectMemberCandidate row construction"
     ),
     source_param="value",

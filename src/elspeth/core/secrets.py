@@ -6,13 +6,18 @@ Layer: L1 (core). Imports from L0 (contracts) only.
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Iterable, Mapping
-from copy import deepcopy
+from collections.abc import Callable, Collection, Iterable, Mapping
+from copy import copy, deepcopy
 from typing import Any
 
 from elspeth.contracts import credential_material as _credential_material
 from elspeth.contracts.emitted_option import EmittedOptionValue
 from elspeth.contracts.secrets import (
+    AdmittedSecretSite,
+    AdmittedSecretSites,
+    DocumentPathSegment,
+    NamedListEntry,
+    OptionSecretReference,
     ResolvedSecret,
     ScopedSecretResolverContract,
     SecretRefMarkerSite,
@@ -39,21 +44,33 @@ class SecretResolutionError(Exception):
         super().__init__(f"Cannot resolve secret references: {names}")
 
 
+class AdmittedSecretSiteMismatch(ValueError):
+    """An admitted position is missing, or no longer holds the reference it was admitted with.
+
+    Resolution fails closed: the run never falls back to resolving anything
+    it finds elsewhere. The message names the position only, never a value.
+    """
+
+    def __init__(self, path: tuple[DocumentPathSegment, ...]) -> None:
+        self.document_path = path
+        super().__init__(f"Admitted secret position does not hold its admitted reference: {document_path_text(path)}")
+
+
 def resolve_secret_refs(
     config: dict[str, Any],
     resolver: WebSecretResolver,
     user_id: str,
     *,
-    env_ref_names: Collection[str] = frozenset(),
+    sites: AdmittedSecretSites,
 ) -> tuple[dict[str, Any], list[ResolvedSecret]]:
-    """Walk a config dict tree and replace {"secret_ref": "NAME"} with resolved values.
+    """Resolve secrets at the admitted positions of a generated pipeline document, and nowhere else.
 
-    Exact ``${NAME}`` / ``${NAME:-default}`` strings are also treated as
-    secret refs when ``NAME`` is supplied in ``env_ref_names``. This lets
-    web-authored pipelines route known secret inventory names through the
-    same resolver/audit path instead of falling through to blind config
-    env-var expansion. Embedded strings such as ``"prefix-${NAME}"`` are
-    intentionally left alone.
+    Each admitted site names one exact position, the secret, its requested
+    scope and its written form (a ``{secret_ref: NAME}`` mapping or an exact
+    ``${NAME}`` string). The value at that position must be exactly that
+    reference, or resolution fails closed with ``AdmittedSecretSiteMismatch``.
+    A reference anywhere else in the document, whatever its name, stays the
+    literal data the author wrote: this function never searches the document.
 
     Returns (resolved_config, list_of_resolutions).
     Raises SecretResolutionError listing ALL missing refs (not one at a time).
@@ -62,10 +79,32 @@ def resolve_secret_refs(
     result = deepcopy(config)
     resolutions: list[ResolvedSecret] = []
     missing: list[str] = []
-    _walk(result, resolver, user_id, resolutions, missing, env_ref_names)
+
+    def resolve(site: AdmittedSecretSite, _held: object) -> str | None:
+        resolved = _resolve_marker(resolver, user_id, site.secret_name, site.requested_scope)
+        if resolved is None:
+            missing.append(site.secret_name)
+            return None
+        resolutions.append(resolved)
+        return resolved.value
+
+    replace_at_admitted_sites(result, sites, resolve)
     if missing:
         raise SecretResolutionError(missing)
     return result, resolutions
+
+
+def admitted_env_reference_as_marker(site: AdmittedSecretSite, _held: object) -> dict[str, str] | None:
+    """The replacement that writes an admitted ``${NAME}`` site as the equivalent marker mapping.
+
+    Applied with ``replace_at_admitted_sites``, it leaves an exact ``${NAME}``
+    string only at positions that were never admitted, so a check run over
+    the document with no names treats each as the literal text it is: the
+    check becomes position aware without searching for names.
+    """
+    if site.form == "env":
+        return {"secret_ref": site.secret_name}
+    return None
 
 
 @trust_boundary(
@@ -339,9 +378,39 @@ def collect_secret_ref_marker_sites(
     which must adjudicate every secret→destination pairing however the
     marker entered the composition. Names and paths only, never values.
     """
-    sites: list[SecretRefMarkerSite] = []
-    _collect_secret_ref_marker_sites(options, env_ref_names, path=(), sites=sites)
-    return sites
+    return [reference.marker_site() for reference in collect_option_secret_references(options, env_ref_names)]
+
+
+def collect_option_secret_references(
+    options: Any,
+    env_ref_names: Collection[str] = frozenset(),
+) -> list[OptionSecretReference]:
+    """Return every wired deferred-secret use in an options tree, with typed paths.
+
+    The single marker-walk authority: ``collect_secret_ref_marker_sites``,
+    the placement check and secret-site admission all derive from it. Names
+    and paths only, never values.
+    """
+    references: list[OptionSecretReference] = []
+    _collect_secret_ref_marker_sites(options, env_ref_names, path=(), addressable=True, references=references)
+    return references
+
+
+def option_key_reads_as_one_step(key: str) -> bool:
+    """Whether a mapping key reads back as itself in the dotted path the wiring allowlist matches.
+
+    A key with a dot reads as nested keys, and a key spelled ``[N]`` reads as
+    the list item at index ``N``: no rule can name either one alone. Admission
+    and ``wire_secret_ref`` both judge option keys with this one rule.
+    """
+    if "." in key:
+        return False
+    # The renderer writes a list index as ``[N]``: ASCII decimal digits, no
+    # leading zero except "0" itself. Decided without int(), which refuses a
+    # long enough digit string and would make this walk raise.
+    index = key[1:-1]
+    spells_an_index = key[:1] == "[" and key[-1:] == "]" and index.isascii() and index.isdecimal() and (index == "0" or index[:1] != "0")
+    return not spells_an_index
 
 
 @trust_boundary(
@@ -360,82 +429,163 @@ def _collect_secret_ref_marker_sites(
     obj: Any,
     env_ref_names: Collection[str],
     *,
-    path: tuple[str, ...],
-    sites: list[SecretRefMarkerSite],
+    path: tuple[str | int, ...],
+    addressable: bool,
+    references: list[OptionSecretReference],
 ) -> None:
+    # A reference standing for the whole options value is never addressable:
+    # its path reads as "<root>", as a top-level key of that name does.
+    at_named_position = addressable and bool(path)
     marker = parse_secret_ref_marker(obj)
-    ref_name = marker[0] if marker is not None else _is_secret_env_ref(obj, env_ref_names)
-    if ref_name is not None:
-        sites.append(
-            SecretRefMarkerSite(
-                field_path=".".join(path) if path else "<root>",
-                field_name=path[-1] if path else "",
-                secret_name=ref_name,
+    if marker is not None:
+        references.append(
+            OptionSecretReference(
+                option_path=path, addressable=at_named_position, secret_name=marker[0], requested_scope=marker[1], form="marker"
             )
+        )
+        return
+    env_name = _is_secret_env_ref(obj, env_ref_names)
+    if env_name is not None:
+        references.append(
+            OptionSecretReference(option_path=path, addressable=at_named_position, secret_name=env_name, requested_scope=None, form="env")
         )
         return
 
     if isinstance(obj, Mapping):
         for key, value in obj.items():
-            next_path = (*path, key) if isinstance(key, str) else (*path, f"<{type(key).__name__}>")
-            _collect_secret_ref_marker_sites(value, env_ref_names, path=next_path, sites=sites)
+            if isinstance(key, str):
+                _collect_secret_ref_marker_sites(
+                    value,
+                    env_ref_names,
+                    path=(*path, key),
+                    addressable=addressable and option_key_reads_as_one_step(key),
+                    references=references,
+                )
+            else:
+                _collect_secret_ref_marker_sites(
+                    value, env_ref_names, path=(*path, f"<{type(key).__name__}>"), addressable=False, references=references
+                )
     elif isinstance(obj, (list, tuple)):
         for index, item in enumerate(obj):
-            _collect_secret_ref_marker_sites(item, env_ref_names, path=(*path, f"[{index}]"), sites=sites)
+            _collect_secret_ref_marker_sites(item, env_ref_names, path=(*path, index), addressable=addressable, references=references)
+
+
+def document_path_text(path: tuple[DocumentPathSegment, ...]) -> str:
+    """Render a document path for diagnostics: names and positions only, never values."""
+    parts: list[str] = []
+    for segment in path:
+        if type(segment) is NamedListEntry:
+            parts.append(f"[name={segment.name}]")
+        elif type(segment) is int:
+            parts.append(f"[{segment}]")
+        else:
+            parts.append(str(segment))
+    return ".".join(parts)
+
+
+AdmittedSiteReplacement = Callable[[AdmittedSecretSite, object], str | dict[str, str] | None]
+"""What to write at one verified admitted site, given the site and the reference it holds; ``None`` leaves it in place."""
 
 
 @trust_boundary(
     tier=3,
-    source=("one node of a deep-copied web-authored config tree being resolved — an untyped value ELSPETH does not own"),
-    source_param="obj",
+    source="a generated pipeline document held as raw config data (a dict at its root) — an untyped config tree ELSPETH does not own",
+    source_param="document",
     suppresses=("R5",),
     invariant=(
-        "resolves wired markers in-place inside recognized Mapping/list shapes; unresolvable refs are "
-        "accumulated in `missing` for the caller's SecretResolutionError; unrecognized nodes are left "
-        "untouched; never raises on malformed input"
+        "visits only the admitted positions, in site order; each must exist and hold exactly the reference "
+        "its site was admitted with, or AdmittedSecretSiteMismatch is raised before anything is written there; "
+        "a missing step, a step of the wrong container type, or a named list entry that is absent or repeated "
+        "is a mismatch, as is a document whose root is not a dict; nothing is created or defaulted; a write first "
+        "replaces each container on the site's path with a shallow copy, so no value outside the admitted "
+        "positions changes even where containers are shared"
     ),
+    test_ref="tests/unit/core/test_resolve_secret_refs.py::test_the_admitted_site_walk_refuses_a_malformed_document_before_writing",
+    test_fingerprint="dd334ba15728c3d7801a6b04d691dd831445eecac785344959c5c422ff1a6fa5",
+)
+def replace_at_admitted_sites(
+    document: object,
+    sites: AdmittedSecretSites,
+    replacement: AdmittedSiteReplacement,
+) -> None:
+    """Verify each admitted site of ``document`` in place, and write ``replacement(site, held)`` there.
+
+    The one walk over admitted positions: resolution and the envelope's
+    position-aware checks both go through it. It never searches the
+    document; it follows each site's path and fails closed with
+    ``AdmittedSecretSiteMismatch`` when the position does not hold the
+    reference the site was admitted with.
+    """
+    for site in sites.sites:
+        path = site.document_path
+        if type(document) is not dict:
+            raise AdmittedSecretSiteMismatch(path)
+        current: Any = document
+        steps: list[str | int] = []
+        for segment in path[:-1]:
+            if type(segment) is str:
+                if type(current) is not dict or segment not in current:
+                    raise AdmittedSecretSiteMismatch(path)
+                steps.append(segment)
+                current = current[segment]
+            elif type(segment) is int:
+                if type(current) is not list or not 0 <= segment < len(current):
+                    raise AdmittedSecretSiteMismatch(path)
+                steps.append(segment)
+                current = current[segment]
+            elif type(segment) is NamedListEntry:
+                if type(current) is not list:
+                    raise AdmittedSecretSiteMismatch(path)
+                matches = [
+                    index
+                    for index, entry in enumerate(current)
+                    if type(entry) is dict and "name" in entry and entry["name"] == segment.name
+                ]
+                if len(matches) != 1:
+                    raise AdmittedSecretSiteMismatch(path)
+                steps.append(matches[0])
+                current = current[matches[0]]
+            else:
+                raise AdmittedSecretSiteMismatch(path)
+        last = path[-1]
+        if type(last) is str:
+            if type(current) is not dict or last not in current:
+                raise AdmittedSecretSiteMismatch(path)
+        elif type(last) is int:
+            if type(current) is not list or not 0 <= last < len(current):
+                raise AdmittedSecretSiteMismatch(path)
+        else:
+            raise AdmittedSecretSiteMismatch(path)
+        held = current[last]
+        if not _holds_admitted_reference(held, site):
+            raise AdmittedSecretSiteMismatch(path)
+        value = replacement(site, held)
+        if value is None:
+            continue
+        # Detach the path before writing: a container shared with another
+        # position is copied here, so only this position changes.
+        container: Any = document
+        for step in steps:
+            container[step] = copy(container[step])
+            container = container[step]
+        container[last] = value
+
+
+@trust_boundary(
+    tier=3,
+    source="the value found at an admitted position of a generated pipeline document — untyped config data",
+    source_param="value",
+    suppresses=("R5",),
+    invariant="returns True only when the value is exactly the reference the site was admitted with; never raises",
     non_raising=True,
 )
-def _walk(
-    obj: Any,
-    resolver: WebSecretResolver,
-    user_id: str,
-    resolutions: list[ResolvedSecret],
-    missing: list[str],
-    env_ref_names: Collection[str],
-) -> None:
-    """Recursively walk and replace secret refs in-place.
-
-    Uses Mapping for isinstance checks to cover dict, MappingProxyType,
-    OrderedDict, etc. After deepcopy(), MappingProxyType becomes dict,
-    so in-place mutation via obj[key] is safe at runtime.
-    """
-    if isinstance(obj, Mapping):
-        for key in list(obj.keys()):
-            marker = parse_secret_ref_marker(obj[key])
-            ref_name = marker[0] if marker is not None else _is_secret_env_ref(obj[key], env_ref_names)
-            if ref_name is not None:
-                resolved = _resolve_marker(resolver, user_id, ref_name, None if marker is None else marker[1])
-                if resolved is None:
-                    missing.append(ref_name)
-                else:
-                    obj[key] = resolved.value  # type: ignore[index]  # safe: deepcopy produces dict
-                    resolutions.append(resolved)
-            else:
-                _walk(obj[key], resolver, user_id, resolutions, missing, env_ref_names)
-    elif isinstance(obj, list):
-        for i, item in enumerate(obj):
-            marker = parse_secret_ref_marker(item)
-            ref_name = marker[0] if marker is not None else _is_secret_env_ref(item, env_ref_names)
-            if ref_name is not None:
-                resolved = _resolve_marker(resolver, user_id, ref_name, None if marker is None else marker[1])
-                if resolved is None:
-                    missing.append(ref_name)
-                else:
-                    obj[i] = resolved.value
-                    resolutions.append(resolved)
-            else:
-                _walk(item, resolver, user_id, resolutions, missing, env_ref_names)
+def _holds_admitted_reference(value: Any, site: AdmittedSecretSite) -> bool:
+    if site.form == "marker":
+        return parse_secret_ref_marker(value) == (site.secret_name, site.requested_scope)
+    if type(value) is not str:
+        return False
+    match = _EXACT_ENV_VAR_REF_PATTERN.fullmatch(value)
+    return match is not None and match.group(1) == site.secret_name
 
 
 def _resolve_marker(

@@ -238,6 +238,30 @@ def test_preflight_rejects_instance_shadowed_effect_method(method_name: str) -> 
         )
 
 
+@pytest.mark.parametrize(
+    ("sink_type", "method_name"),
+    [
+        pytest.param(_MemberEffectCapableSink, "commit_member_effect", id="commit_member_effect"),
+        pytest.param(_MemberEffectCapableSink, "reconcile_member_effect", id="reconcile_member_effect"),
+        pytest.param(_RestagingEffectCapableSink, "restage_effect", id="restage_effect"),
+    ],
+)
+@pytest.mark.parametrize("shadow_on_class", [False, True], ids=["instance", "class"])
+def test_preflight_rejects_noncallable_effect_extension_method(
+    sink_type: type[EffectCapableSink], method_name: str, *, shadow_on_class: bool
+) -> None:
+    sink = sink_type()
+    validate_sink_effect_capability(sink, mode="write", required_input_kind=SinkEffectInputKind.PIPELINE_MEMBERS)
+
+    if shadow_on_class:
+        sink = type("NonCallableExtensionSink", (sink_type,), {method_name: None})()
+    else:
+        setattr(sink, method_name, None)
+
+    with pytest.raises(SinkEffectCapabilityError):
+        validate_sink_effect_capability(sink, mode="write", required_input_kind=SinkEffectInputKind.PIPELINE_MEMBERS)
+
+
 def test_mode_and_input_kind_capabilities_are_independent_and_inverse() -> None:
     pipeline_type = type(
         "PipelineOnlySink",

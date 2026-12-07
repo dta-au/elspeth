@@ -192,6 +192,23 @@ def _run_example(workdir):
     assert all(shield.payloads for shield in guards.values())
 
 
+def _proxy_errors(workdir: Path) -> str:
+    """The local TLS proxy's error entries, so a failure says whether the proxy or the app answered."""
+    log = workdir / "https" / "caddy.log"
+    if not log.exists():
+        return "\nlocal TLS proxy log: not written"
+    errors = []
+    for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            errors.append(line)
+            continue
+        if type(entry) is dict and entry.get("level") == "error":
+            errors.append(line)
+    return "\nlocal TLS proxy errors:\n" + ("\n".join(errors[-20:]) if errors else "none")
+
+
 def test_public_pdf_client(tmp_path: Path):
     # Isolate the live factory and worker from ambient credentials, configured stores
     # and model endpoints. Only a loopback provider is used for the three roles.
@@ -216,7 +233,7 @@ def test_public_pdf_client(tmp_path: Path):
         capture_output=True,
         timeout=180,
     )
-    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.returncode == 0, result.stdout + result.stderr + _proxy_errors(tmp_path)
 
 
 if __name__ == "__main__":

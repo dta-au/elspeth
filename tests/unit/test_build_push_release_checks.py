@@ -291,7 +291,7 @@ def test_build_push_verifies_ruleset_required_checks_for_image_sha() -> None:
     assert "scripts/cicd/check_release_required_checks.py" in run
     assert '--sha "$IMAGE_SHA"' in run
     assert '--repo "$GITHUB_REPOSITORY"' in run
-    assert "--target-branch main" in run
+    assert "--ruleset-name main" in run
     assert "check_name=CI%20Success" not in run
     assert "Workflow run trigger already supplied successful CI conclusion" not in run
 
@@ -300,10 +300,9 @@ def test_build_push_grants_read_permissions_for_required_check_verifier() -> Non
     """The verifier must be able to read rulesets, check runs, and statuses."""
     job = _build_push_job()
 
-    assert job["permissions"]["actions"] == "read"
+    assert job["permissions"]["contents"] == "read"
     assert job["permissions"]["checks"] == "read"
     assert job["permissions"]["statuses"] == "read"
-    assert job["permissions"]["pull-requests"] == "read"
 
 
 def test_image_metadata_binds_oci_revision_to_the_checked_out_image_sha() -> None:

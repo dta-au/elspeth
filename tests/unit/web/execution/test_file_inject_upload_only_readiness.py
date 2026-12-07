@@ -183,7 +183,9 @@ def _run_admission(
     config = yaml.safe_load(pipeline_yaml)
     assert type(config) is dict
     frozen_run_settings = (
-        FrozenRunSettings(PluginAvailabilitySnapshot.for_trained_operator(create_catalog_service()), config, config) if governed else None
+        FrozenRunSettings(PluginAvailabilitySnapshot.for_trained_operator(create_catalog_service()), config, config, None)
+        if governed
+        else None
     )
     raised: BaseException | None = None
     with (

@@ -170,7 +170,8 @@ class _SinkEffectCapabilityAdmission:
     tier=3,
     source=(
         "sink plugin instance's declared capability class attributes "
-        "(supported_effect_modes, supported_effect_input_kinds) — plugin code ELSPETH does not own the shape of"
+        "(supported_effect_modes, supported_effect_input_kinds), read before their shape is checked; "
+        "a malformed declaration is a plugin defect that raises"
     ),
     source_param="sink",
     suppresses=("R5",),
@@ -262,7 +263,8 @@ def validate_sink_effect_capability(
     tier=3,
     source=(
         "sink plugin class's declared capability class attributes "
-        "(supported_effect_modes, supported_effect_input_kinds) — plugin code ELSPETH does not own the shape of"
+        "(supported_effect_modes, supported_effect_input_kinds), read before their shape is checked; "
+        "a malformed declaration is a plugin defect that raises"
     ),
     source_param="sink_type",
     suppresses=("R5",),
@@ -337,7 +339,10 @@ def validate_sink_effect_type_capability(
 
 @trust_boundary(
     tier=3,
-    source="sink plugin class's declared supported_audit_export_formats attribute — plugin code ELSPETH does not own the shape of",
+    source=(
+        "sink plugin class's declared supported_audit_export_formats attribute, read before its shape is checked; "
+        "a malformed declaration is a plugin defect that raises"
+    ),
     source_param="sink_type",
     suppresses=("R5",),
     invariant=(
