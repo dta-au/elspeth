@@ -207,6 +207,11 @@ class AdvisorPublicationReview:
     candidate_event_id: str | None = None
     capability_record: AdvisorEvidenceRecord | None = field(default=None, repr=False)
 
+    def __post_init__(self) -> None:
+        # Checked here so every construction path, ``replace`` included, refuses an unowned transcript.
+        if self.transcript is not None and type(self.transcript) is not AdvisorVisibleTranscript:
+            raise TypeError("Publication review transcript must be an owned visible snapshot")
+
     def current_request_text(self) -> str:
         """The complete centrally redacted request owned by this snapshot."""
         return cast(str, json.loads(self.provider_payload_json)["current_request"])
