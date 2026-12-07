@@ -161,8 +161,7 @@ def _entry_hash(name: str, entry: ToolRedaction) -> dict[str, Any]:
     Returns a dict with:
       - ``"hash"``: stable SHA-256 hex (deterministic across runs).
       - ``"shape"``: ``"type_driven"`` | ``"declarative"``.
-      - ``"sensitive_path_count"``: int — Task 18 uses this for the
-        direction-aware label gate without needing a live Python run.
+      - ``"sensitive_path_count"``: int — the number of sensitive paths for the entry.
 
     **Type-driven entries** (``argument_model`` is not None): hash over the
     schema-walk produced by the shared iterator.  Every node in the walk is

@@ -114,6 +114,26 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
 
 
+# pytest-dotenv 0.5.2 registers this default in pytest_dotenv.plugin.
+_PYTEST_DOTENV_DEFAULT_ENVFILE = "foo"
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_sessionstart(session: pytest.Session) -> None:
+    """Apply the session envfile only when explicitly requested."""
+    config = session.config
+    if not config.pluginmanager.has_plugin("dotenv") or config.getoption("envfile") != _PYTEST_DOTENV_DEFAULT_ENVFILE:
+        return
+
+    # The parsed value cannot distinguish the default from an explicit path of the same name.
+    for argument in config.invocation_params.args:
+        if argument == "--":
+            break
+        if argument == "--envfile" or argument.startswith("--envfile="):
+            return
+    config.option.envfile = None
+
+
 # ---------------------------------------------------------------------------
 # Auto-Marking by Directory
 # ---------------------------------------------------------------------------
@@ -227,6 +247,9 @@ def dotenv_free_environment(request: pytest.FixtureRequest, monkeypatch: pytest.
     value.  A variable the shell exported with a different value is kept: it
     did not come from ``.env``.
     """
+    if not request.config.pluginmanager.has_plugin("dotenv"):
+        return
+
     from dotenv import dotenv_values
 
     invocation_dir = request.config.invocation_params.dir
