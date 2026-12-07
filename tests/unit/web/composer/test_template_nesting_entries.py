@@ -148,7 +148,7 @@ async def test_advisor_checkpoint_reviews_a_pipeline_whose_prompt_cannot_be_anal
 
     assert verdict.ok, verdict.findings_text
     sent = service._advisor_checkpoint._call_advisor_with_audit.call_args.args[0]
-    assert UNKNOWN_LINE in sent["schema_excerpt"]
+    assert UNKNOWN_LINE in sent.schema_excerpt
 
 
 # ---------------------------------------------------------------- tool calls that write the text

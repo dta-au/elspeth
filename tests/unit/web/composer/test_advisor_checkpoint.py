@@ -7123,7 +7123,7 @@ def test_checkpoint_excerpt_is_byte_identical_when_within_budget(make_service, s
     full_summary = summarize_pipeline_for_advisor(state)
 
     for phase in ("early", "end"):
-        assert service._advisor_checkpoint._build_checkpoint_arguments(phase=phase, state=state)["schema_excerpt"] == full_summary
+        assert service._advisor_checkpoint._build_checkpoint_arguments(phase=phase, state=state).schema_excerpt == full_summary
     assert "additional_evidence_lines_withheld" not in full_summary
 
 
@@ -7846,7 +7846,7 @@ def test_budgeted_end_retains_mandatory_context_and_tail_graph_facts(make_servic
     assert 0 <= _optional_summary_chars(arguments, state) <= 16000 and review.provider_review_context_json() in prompt
     assert "late_model_canary" not in review.provider_payload_json and "late_sink_field_canary" not in review.provider_payload_json
     fitting = dataclass_replace(state, nodes=(tail,))
-    visible = service._advisor_checkpoint._build_checkpoint_arguments(phase="end", state=fitting)["schema_excerpt"]
+    visible = service._advisor_checkpoint._build_checkpoint_arguments(phase="end", state=fitting).schema_excerpt
     assert "late_model_canary" in visible and "late_sink_field_canary" in visible
 
 

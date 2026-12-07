@@ -354,7 +354,7 @@ def test_empty_graph_remains_explicitly_incomplete_in_advisor_evidence() -> None
     arguments = _owner()._build_checkpoint_arguments(phase="end", state=state)
     excerpt = arguments.schema_excerpt
     assert "Source: (none set)" in excerpt and "Nodes: (none)" in excerpt and "Sinks: (none)" in excerpt
-    assert "publication_verdict" not in arguments
+    assert arguments.publication_review is None
 
 
 @pytest.mark.parametrize("phase", ["early", "end"])
