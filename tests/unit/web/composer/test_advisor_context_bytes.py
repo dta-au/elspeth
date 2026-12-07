@@ -21,7 +21,7 @@ from elspeth.web.composer.advisor_context import (
     advisor_user_content_parts,
     build_advisor_user_message,
 )
-from elspeth.web.composer.advisor_policy import _ADVISOR_VERDICT_FORMAT_REPROMPT, _advisor_request_with_format_reprompt
+from elspeth.web.composer.advisor_policy import _ADVISOR_VERDICT_FORMAT_REPROMPT, advisor_request_with_format_reprompt
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptOwner
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.turn_effects import AdvisorPublicationReview
@@ -81,7 +81,7 @@ def _shape(name: str) -> AdvisorContextRequest:
     if name == "end_review":
         payload = json.dumps({"current_request": "Build the requested graph", "candidate_reply": "Done"})
         arguments = replace(arguments, publication_review=AdvisorPublicationReview("binding", "repair", payload, payload))
-    arguments = replace(arguments, _elspeth_advisor_summary_parts=_PARTS)
+    arguments = replace(arguments, summary_parts=_PARTS)
     if name == "retry_format":
         arguments = replace(
             arguments,
@@ -175,7 +175,7 @@ def test_internal_request_has_one_frozen_owned_shape() -> None:
 def test_retry_copy_matches_base_pinned_shape() -> None:
     pinned = _shape("retry_format")
     original = replace(pinned, problem_summary="Review the supplied graph evidence")
-    assert _advisor_request_with_format_reprompt(original, schema_valid=False) == pinned
+    assert advisor_request_with_format_reprompt(original, schema_valid=False) == pinned
 
 
 def test_end_retry_suffix_has_one_owner() -> None:

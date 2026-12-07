@@ -31,5 +31,5 @@ def advisor_request(
         advisor_transcript=advisor_transcript,
         abandonment_context=abandonment_context,
         publication_review=publication_review,
-        _elspeth_advisor_summary_parts=summary_parts,
+        summary_parts=summary_parts,
     )

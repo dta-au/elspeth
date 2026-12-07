@@ -61,7 +61,7 @@ from elspeth.web.composer.advisor_output import (
     parse_advisor_checkpoint_response,
     sanitize_advisor_note,
 )
-from elspeth.web.composer.advisor_policy import _advisor_request_with_format_reprompt
+from elspeth.web.composer.advisor_policy import advisor_request_with_format_reprompt
 from elspeth.web.composer.advisor_prompt_files import (
     UNREAD_PROMPT_FILES,
     AdvisorPromptFile,
@@ -490,7 +490,7 @@ class AdvisorCheckpointOwner:
                 internal_request = replace(
                     internal_request,
                     schema_excerpt="".join(part.text for part in summary.values),
-                    _elspeth_advisor_summary_parts=summary,
+                    summary_parts=summary,
                 )
             guidance, metadata = await self._call_advisor_with_audit(
                 internal_request,
@@ -1034,7 +1034,7 @@ class AdvisorCheckpointOwner:
             return replace(
                 early_arguments,
                 schema_excerpt="".join(part.text for part in summary_parts.values),
-                _elspeth_advisor_summary_parts=summary_parts,
+                summary_parts=summary_parts,
             )
         review_state = advisor_review_state or _AdvisorReviewState()
         current_evidence_hash = stable_hash({"advisor_evidence": pipeline_summary})
@@ -1109,7 +1109,7 @@ class AdvisorCheckpointOwner:
         return replace(
             end_arguments,
             schema_excerpt="".join(part.text for part in summary_parts.values),
-            _elspeth_advisor_summary_parts=summary_parts,
+            summary_parts=summary_parts,
         )
 
     def _advisor_blocked_result(
@@ -1657,7 +1657,7 @@ class AdvisorCheckpointOwner:
                 call_arguments = replace(
                     call_arguments,
                     schema_excerpt="".join(part.text for part in summary_parts.values),
-                    _elspeth_advisor_summary_parts=summary_parts,
+                    summary_parts=summary_parts,
                 )
             if continuation_budget is not None and not continuation_budget.reserve_attempt(now=_compose_deadline_time()):
                 # Withheld before this attempt went: the last call that did go keeps its rejection.
@@ -1735,7 +1735,7 @@ class AdvisorCheckpointOwner:
                     # for size) gets a plain retry, so the pass record stays true.
                     format_reprompt_pending = first_attempt_accepted is False
                     call_arguments = (
-                        _advisor_request_with_format_reprompt(arguments, schema_valid=False) if format_reprompt_pending else arguments
+                        advisor_request_with_format_reprompt(arguments, schema_valid=False) if format_reprompt_pending else arguments
                     )
                 else:
                     call_arguments = arguments
@@ -1796,7 +1796,7 @@ class AdvisorCheckpointOwner:
             # As for malformed text above: the re-prompt answers the first attempt's rejected text only.
             format_reprompt_pending = first_attempt_accepted is False
             call_arguments = (
-                _advisor_request_with_format_reprompt(arguments, schema_valid=verdict.response_schema_valid is True)
+                advisor_request_with_format_reprompt(arguments, schema_valid=verdict.response_schema_valid is True)
                 if format_reprompt_pending
                 else arguments
             )
