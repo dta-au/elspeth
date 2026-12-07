@@ -1005,10 +1005,12 @@ class AdvisorCheckpointOwner:
         (topology + node options + field contracts) is passed as
         ``schema_excerpt``.
 
-        ``user_message`` is the complete originating user turn, rendered as
-        untrusted data. END publication evidence already owns that complete
-        request, so its separate fallback is omitted rather than duplicated.
-        Required request text is not part of the optional graph-prose allowance.
+        ``user_message`` is the complete originating user turn. With no
+        publication review or visible transcript supplied, it becomes the
+        request of a visible transcript, rendered as untrusted data; END
+        publication evidence already owns the complete request, so it is not
+        added again. Required request text is not part of the optional
+        graph-prose allowance.
         """
         pipeline_summary = _advisor_context.summarize_pipeline_for_advisor(state, prompt_files)
         if publication_review is None and advisor_transcript is None and user_message is not None:
