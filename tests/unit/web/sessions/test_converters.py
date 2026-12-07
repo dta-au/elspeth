@@ -128,6 +128,7 @@ def test_state_from_record_keeps_current_node_values_and_branches() -> None:
 
 @pytest.mark.parametrize("status", ["pending", "resolved"])
 def test_a_stored_unregistered_decision_review_never_runs(status: str) -> None:
+    """Pins the readiness lane: the run gate's own outcome; run start refuses earlier with UnregisteredStoredDecisionReviewError."""
     # No current writer stores a pipeline_decision row with an unregistered
     # user_term; the row below is the shape an earlier release wrote. It is
     # never run: a resolved row is an integrity failure at execution, and a

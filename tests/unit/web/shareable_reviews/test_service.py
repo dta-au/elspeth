@@ -1114,6 +1114,47 @@ async def test_mark_ready_for_review_pending_review_gets_honest_reason(
 
 
 @pytest.mark.asyncio
+async def test_mark_ready_for_review_refuses_an_earlier_release_review_before_validation(
+    session_engine_with_row,
+    payload_store,
+    signer,
+    session_record,
+    state_record,
+    session_operation_context,
+):
+    # The head holds a decision review in the shape an earlier release wrote,
+    # whose term this release does not register. The mark would attest it, so
+    # it is refused as an earlier release's session: no validation, no write.
+    from elspeth.web.interpretation_state import UnregisteredStoredDecisionReviewError
+    from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_NODE_ID, earlier_release_state_dict
+
+    data = earlier_release_state_dict()
+    earlier_head = replace(state_record, sources=data["sources"], nodes=data["nodes"], edges=data["edges"], outputs=data["outputs"])
+    service, _session_service, execution_service, _readiness_service = _build_service(
+        engine=session_engine_with_row,
+        payload_store=payload_store,
+        signer=signer,
+        session_record=session_record,
+        state_record=earlier_head,
+        validation=_pending_review_validation(),
+        readiness=_readiness_snapshot(session_record.id),
+    )
+    with pytest.raises(UnregisteredStoredDecisionReviewError) as exc_info:
+        await service.mark_ready_for_review(
+            session_id=session_record.id,
+            user_id=session_record.user_id,
+            username=_OWNER_USERNAME,
+            session_operation_context=session_operation_context,
+        )
+
+    assert exc_info.value.component_id == EARLIER_RELEASE_NODE_ID
+    assert execution_service.validate_state_await_count == 0
+    with session_engine_with_row.connect() as conn:
+        rows = conn.execute(select(composer_completion_events_table)).all()
+    assert rows == []
+
+
+@pytest.mark.asyncio
 async def test_mark_ready_for_review_genuine_failure_keeps_validation_failed(
     session_engine_with_row,
     payload_store,

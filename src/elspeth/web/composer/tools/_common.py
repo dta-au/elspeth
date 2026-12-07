@@ -118,9 +118,11 @@ from elspeth.web.interpretation_state import (
     parse_interpretation_requirements,
     project_planner_context_interpretation_requirement,
     prompt_review_draft_from_options,
+    refuse_unregistered_stored_decision_review_refs,
     resolved_review_evidence_is_coherent,
     serialize_authoring_review_options,
     source_name_from_component_id,
+    stored_decision_review_refs,
     strip_authoring_options,
 )
 from elspeth.web.paths import (
@@ -2972,7 +2974,10 @@ def _normalize_echoed_interpretation_requirements(
     source="model-supplied composer node options payload",
     source_param="options",
     suppresses=("R1", "R5"),
-    invariant="only an exact echo of a stored server-staged row is dropped; changed model rows remain for admission; malformed stored rows raise",
+    invariant=(
+        "only an exact echo of a stored server-staged row is dropped; changed model rows remain for admission; "
+        "malformed stored rows raise, and so does a stored decision review whose term is not registered"
+    ),
 )
 def _server_staged_requirement_boundary(
     options: Mapping[str, object], *, stored_options: Mapping[str, object] | None, node_id: str
@@ -2984,6 +2989,10 @@ def _server_staged_requirement_boundary(
     stored_rows = stored_options[INTERPRETATION_REQUIREMENTS_KEY]
     if not isinstance(stored_rows, (list, tuple)):
         raise AuditIntegrityError(f"Stored interpretation requirements for node {node_id!r} are not rows")
+    # A stored decision review whose term this release does not register is
+    # not server-staged here, so the loop below would skip it and the model's
+    # rows would replace it unseen. Refuse the session instead.
+    refuse_unregistered_stored_decision_review_refs(stored_decision_review_refs(stored_options, component_id=node_id))
     echoes: dict[str, str] = {}
     for stored in stored_rows:
         if not isinstance(stored, Mapping):

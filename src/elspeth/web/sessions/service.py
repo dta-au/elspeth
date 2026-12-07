@@ -143,6 +143,7 @@ from elspeth.web.coordination.run_cancellation_authority import RepositoryRunCan
 from elspeth.web.coordination.run_diagnostics_authority import RepositoryRunDiagnosticsAuditAuthority
 from elspeth.web.coordination.run_recovery_authority import RepositoryGlobalRunRecoveryAuthority
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
+from elspeth.web.interpretation_state import refuse_unregistered_stored_decision_pipeline, refuse_unregistered_stored_decision_review
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.required_sql_outcomes import RequiredSQLFinishOnce, RequiredSQLRaised, RequiredSQLReturned
 from elspeth.web.required_work import (
@@ -5461,6 +5462,13 @@ class SessionServiceImpl:
                     )
 
                 kind = InterpretationKind(event_row.kind)
+                # A stored decision review whose term this release does not
+                # register cannot be resolved: refuse the session, typed,
+                # before any other check reads the event.
+                if type(event_row.user_term) is str:
+                    refuse_unregistered_stored_decision_review(
+                        kind=kind, user_term=event_row.user_term, component_id=event_row.affected_node_id
+                    )
                 if choice is InterpretationChoice.AMENDED and kind in {
                     InterpretationKind.INVENTED_SOURCE,
                     InterpretationKind.LLM_PROMPT_TEMPLATE,
@@ -5527,6 +5535,12 @@ class SessionServiceImpl:
                 if live_state_row is None:
                     raise AuditIntegrityError(f"resolve_interpretation_event: session {sid!r} has no composition state to patch")
                 state_record = self._effective_state_record_on_connection(conn, live_state_row)
+                # The head this resolve would patch and carry forward is stored
+                # too; any review in it with an unregistered decision term
+                # refuses the session the same way. The raw components are
+                # read, so a malformed sibling this resolve leaves untouched
+                # stays its own reader's concern.
+                refuse_unregistered_stored_decision_pipeline({"nodes": state_record.nodes, "sources": state_record.sources})
                 surfacing_state_record: CompositionStateRecord | None = None
                 if event_row.composition_state_id is not None:
                     surfacing_state_row = conn.execute(
@@ -7128,7 +7142,13 @@ class SessionServiceImpl:
                     effective_completion_gates=effective_gates,
                 )
 
-        return cast(GraphRecoveryAdmission, await self._run_sync(_sync))
+        admission = cast(GraphRecoveryAdmission, await self._run_sync(_sync))
+        # The turn seeds from this head. A stored decision review whose term
+        # this release does not register refuses the session (earlier release)
+        # here, before the turn writes its user row or calls any provider.
+        if admission.record is not None:
+            refuse_unregistered_stored_decision_pipeline({"nodes": admission.record.nodes, "sources": admission.record.sources})
+        return admission
 
     async def prepare_graph_recovery(
         self,

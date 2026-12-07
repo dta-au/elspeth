@@ -25,6 +25,7 @@ from elspeth.web.config import WebSettings
 from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.credential_guard import CredentialMaterialRefused
+from elspeth.web.interpretation_state import UnregisteredStoredDecisionReviewError
 from elspeth.web.middleware.request_id import MAX_REQUEST_ID_LENGTH
 from elspeth.web.preferences.service import CorruptPreferencesError
 from elspeth.web.required_executor import RequiredGenerationUnavailable
@@ -688,9 +689,23 @@ async def test_every_composer_error_envelope_carries_a_request_id(tmp_path: Path
     ]
     # Every registered handler that can render an ``error_type`` body is
     # covered; if a new one is registered, this assertion names it.
-    excluded = (StarletteHTTPException, RequestValidationError, WebSocketRequestValidationError, *_NONLEAKING_HANDLERS)
+    # The earlier-release review refusal renders through the ``HTTPException``
+    # boundary (the injector), so its request id sits inside the nested
+    # ``detail`` like every boundary envelope; it is pinned positively below.
+    excluded = (
+        StarletteHTTPException,
+        RequestValidationError,
+        WebSocketRequestValidationError,
+        UnregisteredStoredDecisionReviewError,
+        *_NONLEAKING_HANDLERS,
+    )
     structured = {key for key in app.exception_handlers if isinstance(key, type) and issubclass(key, Exception) and key not in excluded}
     assert structured == {case[0] for case in cases} | set(_ISSUED_CARRIER_HANDLERS)
+
+    earlier_release = await app.exception_handlers[UnregisteredStoredDecisionReviewError](
+        _audit_request("req-invariant-1"), UnregisteredStoredDecisionReviewError(component_id="node", user_term="term")
+    )
+    assert json.loads(earlier_release.body)["detail"]["request_id"] == "req-invariant-1"
 
     for exc_type, exc in cases:
         request = _audit_request("req-invariant-1")

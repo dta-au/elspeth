@@ -213,7 +213,11 @@ from elspeth.web.execution.secret_sites import admit_frozen_secret_sites
 from elspeth.web.execution.settlement import select_recovery_settlement, stored_recovery_settlement
 from elspeth.web.execution.validation_memo import BlobReadLog, BlobReads, ValidationMemoKey, ValidationResultMemo
 from elspeth.web.execution_lease_cleanup import ExecutionAcquisitionObligation, ExecutionLeaseReleaseRegistry
-from elspeth.web.interpretation_state import InterpretationReviewPending, materialize_state_for_execution
+from elspeth.web.interpretation_state import (
+    InterpretationReviewPending,
+    materialize_state_for_execution,
+    refuse_unregistered_stored_decision_reviews,
+)
 from elspeth.web.landscape_access import open_landscape_db
 from elspeth.web.plugin_policy.coverage import node_has_capability
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, WebPluginPolicy
@@ -1720,6 +1724,9 @@ class ExecutionServiceImpl:
         except CompositionStateNotFoundError as exc:
             raise StateAccessError(str(state_id)) from exc
         authored = state_from_committed_record(record)
+        # Run gate for an approval: a stored decision review whose term this
+        # release does not register refuses the session before any check.
+        refuse_unregistered_stored_decision_reviews(authored)
         semantic_errors, _, semantic_contracts = validate_semantic_contracts(authored)
         if semantic_errors:
             raise SemanticContractViolationError(entries=semantic_errors, contracts=semantic_contracts)
@@ -2690,6 +2697,11 @@ class ExecutionServiceImpl:
 
         # An unreadable owned row is an integrity failure, not absence or policy refusal.
         authored_state = state_from_committed_record(state_record)
+        # Run gate: a stored decision review whose term this release does not
+        # register refuses the session (409, earlier release) before any other
+        # check, pending or resolved alike. The validation lane keeps reporting
+        # the review through materialize_state_for_execution.
+        refuse_unregistered_stored_decision_reviews(authored_state)
         try:
             completion_gates = parse_completion_gates(state_record.composer_meta)
         except ValueError as exc:
@@ -3983,7 +3995,12 @@ class ExecutionServiceImpl:
         writes the memo. Callers whose verdict is written into a durable,
         audit-bearing record (the shareable-review mark) must pass it: such a
         record is never derived from an advisory cache.
+
+        Every caller passes a stored head (``/validate``, audit readiness, the
+        shareable-review mark), so a decision review whose term this release
+        does not register refuses the session here, before any validation.
         """
+        refuse_unregistered_stored_decision_reviews(state)
         secret_inventory = (
             frozenset(self._secret_service.list_refs(user_id)) if self._secret_service is not None and user_id is not None else frozenset()
         )

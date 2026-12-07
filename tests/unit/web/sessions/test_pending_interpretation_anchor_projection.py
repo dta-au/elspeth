@@ -876,6 +876,114 @@ async def test_saved_state_entry_points_separate_absent_from_unreadable_checkpoi
 
 
 @pytest.mark.asyncio
+async def test_approval_binding_refuses_an_earlier_release_review(tmp_path: Path) -> None:
+    """The saved state is the one an earlier release wrote: a decision review whose term this release does not register.
+
+    Compiling it for approval refuses the session as an earlier release's
+    before any semantic check, and no run is created.
+    """
+    from elspeth.web.interpretation_state import UnregisteredStoredDecisionReviewError
+    from elspeth.web.sessions.protocol import CompositionStateData
+    from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_NODE_ID, EARLIER_RELEASE_USER_TERM, earlier_release_state_dict
+
+    app = _fork_app(tmp_path)
+    service = app.state.session_service
+    async with LifespanManager(app):
+        execution = app.state.execution_service
+        owner = await service.create_session("forkuser", "Owner", "local")
+        data = earlier_release_state_dict()
+        context = _app_acquire(app, owner.id)
+        try:
+            saved = await service.save_composition_state(
+                owner.id,
+                CompositionStateData(
+                    sources=data["sources"],
+                    nodes=data["nodes"],
+                    edges=data["edges"],
+                    outputs=data["outputs"],
+                    metadata_=data["metadata"],
+                    is_valid=False,
+                ),
+                provenance="session_seed",
+                session_operation_context=context,
+            )
+        finally:
+            service.session_operation_authority.release(context)
+
+        read_lease = await SessionOperationLease.acquire(
+            service.session_operation_authority,
+            session_id=owner.id,
+            operation_kind=SessionOperationKind.BLOB_READ,
+            owner_instance_id=service.session_operation_owner_instance_id,
+            lease_seconds=30,
+        )
+        try:
+            with pytest.raises(UnregisteredStoredDecisionReviewError) as raised:
+                await execution.compile_approval_binding(
+                    owner.id, saved.id, user_id="forkuser", session_operation_context=read_lease.context
+                )
+        finally:
+            await read_lease.close()
+        assert (raised.value.component_id, raised.value.user_term) == (EARLIER_RELEASE_NODE_ID, EARLIER_RELEASE_USER_TERM)
+        with app.state.session_engine.connect() as conn:
+            assert conn.execute(select(runs_table)).first() is None
+
+
+@pytest.mark.asyncio
+async def test_audit_readiness_answers_the_earlier_release_409_and_a_clean_session_still_reads(tmp_path: Path) -> None:
+    """The head is the state an earlier release wrote: a decision review whose term this release does not register.
+
+    The readiness read refuses it with the earlier-release conversation 409
+    through the production handler; a session whose head holds no such review
+    still reads its snapshot.
+    """
+    from elspeth.web.sessions.protocol import CompositionStateData
+    from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL, earlier_release_state_dict
+
+    app = _fork_app(tmp_path)
+    service = app.state.session_service
+    async with LifespanManager(app), AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        login = await client.post("/api/auth/login", json={"username": "forkuser", "password": "testpass123"})
+        assert login.status_code == 200, login.text
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        data = earlier_release_state_dict()
+        clean_nodes = [
+            {**node, "options": {k: v for k, v in node["options"].items() if k != "interpretation_requirements"}} for node in data["nodes"]
+        ]
+        session_ids = {}
+        for label, nodes in (("earlier", data["nodes"]), ("clean", clean_nodes)):
+            created = await client.post("/api/sessions", headers=headers, json={"title": label})
+            assert created.status_code == 201, created.text
+            session_ids[label] = UUID(created.json()["id"])
+            context = _app_acquire(app, session_ids[label])
+            try:
+                await service.save_composition_state(
+                    session_ids[label],
+                    CompositionStateData(
+                        sources=data["sources"],
+                        nodes=nodes,
+                        edges=data["edges"],
+                        outputs=data["outputs"],
+                        metadata_=data["metadata"],
+                        is_valid=False,
+                    ),
+                    provenance="session_seed",
+                    session_operation_context=context,
+                )
+            finally:
+                service.session_operation_authority.release(context)
+
+        refused = await client.get(f"/api/sessions/{session_ids['earlier']}/audit-readiness", headers=headers)
+        clean = await client.get(f"/api/sessions/{session_ids['clean']}/audit-readiness", headers=headers)
+
+    assert refused.status_code == 409, refused.text
+    body = refused.json()
+    assert type(body["detail"].pop("request_id")) is str
+    assert body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
+    assert clean.status_code == 200, clean.text
+
+
+@pytest.mark.asyncio
 async def test_services_read_a_saved_state_only_within_the_requesting_session(tmp_path: Path) -> None:
     """Execution admission and approval binding refuse another session's checkpoint at the service, not only at a route."""
     app = _fork_app(tmp_path)

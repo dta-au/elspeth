@@ -726,7 +726,7 @@ def test_state_materialization_inventory_detects_new_consumer_and_removed_copy_c
         with_new_consumer = source + f"\n\ndef new_consumer(record):\n    return {materialization}(record)\n"
         assert _call_sites(with_new_consumer, path=path, names=names) == expected | {f"{path}:new_consumer.{materialization}"}
 
-    copy_check = "        state_from_record(record)\n"
+    copy_check = "        state = state_from_record(record)\n"
     assert source.count(copy_check) == 1
     without_copy_check = source.replace(copy_check, "        pass\n")
     assert _call_sites(without_copy_check, path=path, names=names) == expected - {f"{path}:require_copyable_state.state_from_record"}

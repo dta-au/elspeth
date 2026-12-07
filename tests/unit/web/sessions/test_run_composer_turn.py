@@ -53,6 +53,7 @@ from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.coordination.composer_operation_authority import ComposerAsyncOperationAuthority
 from elspeth.web.coordination.composer_progress_authority import ComposerRequestLeaseLost
 from elspeth.web.coordination.lifecycle import SessionOperationLease
+from elspeth.web.interpretation_state import UnregisteredStoredDecisionReviewError
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions import composer_turn
 from elspeth.web.sessions.composer_app_services import composer_app_services
@@ -71,7 +72,8 @@ from elspeth.web.sessions.routes._helpers import ComposerRequestLifecycle, compo
 from elspeth.web.sessions.routes.composer import pipeline_settlement
 from elspeth.web.sessions.schemas import MessageWithStateResponse, RecomposeRequest, SendMessageRequest
 from elspeth.web.sessions.service import SessionServiceImpl
-from tests.helpers.session_fences import make_compose_context
+from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_NODE_ID, EARLIER_RELEASE_USER_TERM, earlier_release_state_dict
+from tests.helpers.session_fences import fenced_operation_context, make_compose_context
 from tests.unit.web.sessions.test_routes import (
     _EMPTY_STATE,
     _cancelled_error_with_llm_call,
@@ -2402,6 +2404,42 @@ async def test_recompose_turn_binds_the_retried_user_row_without_inserting_one(t
     users = [message for message in await service.get_messages(session.id, limit=None) if message.role == "user"]
     assert [message.id for message in users] == [user_row.id]
     assert snapshot.request_id == str(user_row.id)
+
+
+@pytest.mark.asyncio
+async def test_turn_on_an_earlier_release_review_is_refused_before_any_provider_call(tmp_path: Path) -> None:
+    """The head holds the stored review shape an earlier release wrote, with a term this release does not register.
+
+    The turn refuses the session as an earlier release's before the user row is
+    written and before the provider is called; nothing settles here.
+    """
+    app, service = _make_app(tmp_path)
+    composer = _make_composer_mock()
+    app.state.composer_service = composer
+    session = await service.create_session("alice", "Earlier release", "local")
+    data = earlier_release_state_dict()
+    with fenced_operation_context(app.state.session_engine, str(session.id)) as context:
+        await service.save_composition_state(
+            session.id,
+            CompositionStateData(
+                sources=data["sources"],
+                nodes=data["nodes"],
+                edges=data["edges"],
+                outputs=data["outputs"],
+                metadata_=data["metadata"],
+                is_valid=False,
+            ),
+            provenance="session_seed",
+            session_operation_context=context,
+        )
+    async with _running_job(app, service, session.id, kind="compose_message", content="Remove the shield.") as job:
+        with pytest.raises(UnregisteredStoredDecisionReviewError) as raised:
+            await _run(app, job)
+        assert (await _row(job)).status == "running"
+
+    composer.compose.assert_not_awaited()
+    assert (raised.value.component_id, raised.value.user_term) == (EARLIER_RELEASE_NODE_ID, EARLIER_RELEASE_USER_TERM)
+    assert [message for message in await service.get_messages(session.id, limit=None) if message.role == "user"] == []
 
 
 @pytest.mark.asyncio

@@ -31,6 +31,7 @@ from elspeth.web.interpretation_state import (
     SOURCE_AUTHORING_KEY,
     WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
     InterpretationReviewPending,
+    UnregisteredStoredDecisionReviewError,
     current_source_data_contract_demand,
     interpretation_sites,
     materialize_state_for_execution,
@@ -1247,15 +1248,17 @@ def test_unknown_pipeline_decision_user_term_fails_closed() -> None:
         )
     )
 
-    with pytest.raises(ValueError, match="not a registered decision kind"):
+    # ``previous`` is stored: a decision review whose term the registry does
+    # not hold refuses the session as recorded by an earlier release, typed,
+    # and the message never echoes the stored term. A planner-proposed term
+    # keeps its admission refusal (test_stored_unregistered_decision_review).
+    with pytest.raises(UnregisteredStoredDecisionReviewError) as reconciled:
         reconcile_authoritative_reviews(previous, proposed)
+    assert "unknown-decision" not in str(reconciled.value)
 
-    result = call_declared_tool("set_pipeline", deep_thaw(_exact_arguments(previous).data), previous, _trained_context())
-    assert not result.success
-    assert result.updated_state is previous
-    assert result.updated_state.version == previous.version
-    assert result.validation.errors[0].error_code == "interpretation_requirements_invalid"
-    assert "unknown-decision" not in result.validation.errors[0].message
+    with pytest.raises(UnregisteredStoredDecisionReviewError) as replaced:
+        call_declared_tool("set_pipeline", deep_thaw(_exact_arguments(previous).data), previous, _trained_context())
+    assert (replaced.value.component_id, replaced.value.user_term) == ("model", "unknown-decision")
 
 
 def _reconciler_stale_hash_state() -> CompositionState:
