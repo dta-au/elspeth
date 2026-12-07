@@ -180,7 +180,6 @@ def test_checkpoint_keeps_every_component_before_optional_prompt_prose(phase: Ad
     for output in state.outputs:
         assert f"  - {output.name}:" in excerpt, f"Advisor lost sink {output.name}"
     assert 0 <= _optional_summary_chars(arguments, state) <= 4000 * ADVISOR_CHARS_PER_TOKEN
-    assert "additional_evidence_lines_withheld" not in excerpt
     _assert_mapper_contract(excerpt)
     message = build_advisor_user_message(arguments)
     assert "'input_11':'field_11'" in _canonical(message)

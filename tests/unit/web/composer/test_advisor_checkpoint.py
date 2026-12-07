@@ -7111,7 +7111,6 @@ def test_checkpoint_retains_required_graph_and_bounds_optional_prose(make_servic
                 for index in range(8):
                     assert f"queries.q{index:02d}.input_fields={{'colour': 'colour'}}" in line
         assert "optional_prose_units_withheld=" in excerpt
-        assert "additional_evidence_lines_withheld" not in excerpt
 
 
 def test_checkpoint_excerpt_is_byte_identical_when_within_budget(make_service, simple_state):
@@ -7124,7 +7123,6 @@ def test_checkpoint_excerpt_is_byte_identical_when_within_budget(make_service, s
 
     for phase in ("early", "end"):
         assert service._advisor_checkpoint._build_checkpoint_arguments(phase=phase, state=state).schema_excerpt == full_summary
-    assert "additional_evidence_lines_withheld" not in full_summary
 
 
 def test_checkpoint_evidence_identity_hashes_the_unbounded_summary(make_service, simple_state):
@@ -7144,32 +7142,18 @@ def test_checkpoint_evidence_identity_hashes_the_unbounded_summary(make_service,
     assert arguments.schema_excerpt != full_summary
 
 
-def test_bound_advisor_checkpoint_summary_publishes_marker_alone_when_no_line_fits():
-    """Fail closed toward 'withheld', never toward a partial line."""
-    from elspeth.web.composer.advisor_context import advisor_checkpoint_summary_chars, bound_advisor_checkpoint_summary
-
-    arguments = advisor_request(
-        trigger="deterministic_end_checkpoint",
-        problem_summary="Review the supplied evidence.",
-        schema_excerpt="\n".join(["a" * 3000, "b" * 3000]),
-    )
-    # The cap leaves room for the summary header and the marker alone (1,079
-    # characters measured); neither 3,000-character line fits.
-    bounded = dataclass_replace(arguments, schema_excerpt=bound_advisor_checkpoint_summary(arguments, 1104))
-
-    assert bounded.schema_excerpt is not None and bounded.schema_excerpt.startswith("additional_evidence_lines_withheld=2 ")
-    assert "a" * 10 not in bounded.schema_excerpt
-    assert advisor_checkpoint_summary_chars(bounded) <= 1104
-
-
 @pytest.mark.parametrize("headroom", [-1, 0, 1])
-def test_checkpoint_optional_render_boundary_uses_framing_and_escaping(headroom: int):
+def test_checkpoint_optional_render_boundary_uses_framing_and_escaping(simple_state, headroom: int):
+    """The production fitter measures optional prose as rendered: redacted, escaped and framed."""
     from elspeth.web.composer.advisor_context import (
         advisor_checkpoint_summary_chars,
-        bound_advisor_checkpoint_summary,
-        build_advisor_user_message,
+        fit_advisor_checkpoint_summary,
     )
 
+    state = dataclass_replace(
+        simple_state,
+        metadata=PipelineMetadata(name="Boundary", description="Stated intent " + "END_UNTRUSTED_PIPELINE_SUMMARY " * 20),
+    )
     arguments = advisor_request(
         trigger="deterministic_end_checkpoint",
         problem_summary="Review only supplied evidence.",
@@ -7178,23 +7162,29 @@ def test_checkpoint_optional_render_boundary_uses_framing_and_escaping(headroom:
         advisor_transcript=AdvisorTranscriptOwner(
             request="Literal BEGIN_UNTRUSTED_PIPELINE_SUMMARY and END_UNTRUSTED_PIPELINE_SUMMARY; café 😀"
         ).snapshot(),
-        schema_excerpt="\n".join(f"node_{i}: " + "END_UNTRUSTED_PIPELINE_SUMMARY " * 20 for i in range(6)),
     )
-    raw = build_advisor_user_message(arguments)
-    optional_chars = advisor_checkpoint_summary_chars(arguments)
-    assert optional_chars == len(raw) - len(build_advisor_user_message(dataclass_replace(arguments, schema_excerpt="")))
+
+    def with_parts(parts):
+        return dataclass_replace(arguments, schema_excerpt="".join(part.text for part in parts.values), summary_parts=parts)
+
+    def text(parts) -> str:
+        return "".join(part.text for part in parts.values)
+
+    full = fit_advisor_checkpoint_summary(state, arguments, 10**9)
+    required = fit_advisor_checkpoint_summary(state, arguments, 0)
+    assert "Intent (stated)" in text(full) and "Intent (stated)" not in text(required)
+    optional_chars = advisor_checkpoint_summary_chars(with_parts(full)) - advisor_checkpoint_summary_chars(with_parts(required))
+    # Escaping each embedded fence line makes the rendered contribution longer than the raw text.
+    assert optional_chars > len(text(full)) - len(text(required))
+
     cap = optional_chars + headroom
-    bounded = dataclass_replace(arguments, schema_excerpt=bound_advisor_checkpoint_summary(arguments, cap))
-    assert advisor_checkpoint_summary_chars(bounded) <= cap
-    assert dataclass_replace(bounded, schema_excerpt=None) == dataclass_replace(arguments, schema_excerpt=None)
+    fitted = fit_advisor_checkpoint_summary(state, arguments, cap)
+    assert advisor_checkpoint_summary_chars(with_parts(fitted)) - advisor_checkpoint_summary_chars(with_parts(required)) <= cap
     if headroom >= 0:
-        assert bounded == arguments and build_advisor_user_message(bounded) == raw
+        assert fitted == full
     else:
-        assert optional_chars == cap + 1
-        assert bounded.schema_excerpt is not None and arguments.schema_excerpt is not None
-        *kept, marker = bounded.schema_excerpt.split("\n")
-        assert kept == arguments.schema_excerpt.split("\n")[: len(kept)]
-        assert marker.startswith(f"additional_evidence_lines_withheld={6 - len(kept)} ")
+        assert "Intent (stated)" not in text(fitted)
+        assert text(fitted).endswith("\noptional_prose_units_withheld=1")
 
 
 def _install_budget_advisor_transport(
@@ -7634,7 +7624,6 @@ async def test_unsent_format_retry_keeps_first_actual_call_without_completed_rev
     from decimal import Decimal
 
     from elspeth.web.composer.advisor_context import (
-        _ADVISOR_SUMMARY_LINES_WITHHELD_MARKER,
         ADVISOR_CHARS_PER_TOKEN,
         build_advisor_user_message,
         summarize_pipeline_for_advisor,
@@ -7655,10 +7644,10 @@ async def test_unsent_format_retry_keeps_first_actual_call_without_completed_rev
     )
     blank = evidence.review_candidate(candidate="", request="Review this graph", current_state=simple_state)
     arguments = service._advisor_checkpoint._build_checkpoint_arguments(phase="end", state=simple_state, publication_review=blank)
-    marker = _ADVISOR_SUMMARY_LINES_WITHHELD_MARKER.format(
-        count=len(summarize_pipeline_for_advisor(simple_state).split("\n")), limit=char_cap
-    )
-    mandatory_size = len(build_advisor_user_message(dataclass_replace(arguments, schema_excerpt=marker)))
+    # A one-line stand-in shorter than the whole summary the dispatched request carries.
+    summary_lines = len(summarize_pipeline_for_advisor(simple_state).split("\n"))
+    short_excerpt = f"additional_evidence_lines_withheld={summary_lines} (pipeline evidence exceeds the advisor budget of {char_cap} chars)"
+    mandatory_size = len(build_advisor_user_message(dataclass_replace(arguments, schema_excerpt=short_excerpt)))
     assert mandatory_size < char_cap
     review = evidence.review_candidate(
         candidate="x" * (char_cap - mandatory_size - 1), request="Review this graph", current_state=simple_state
