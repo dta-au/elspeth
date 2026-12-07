@@ -216,12 +216,12 @@ def _neutralize_untrusted_summary_sentinels(text: str, *, json_encoded: bool = F
     fence — the INBOUND counterpart of :func:`fence_advisor_findings`'s
     neutralization for the OUTBOUND (advisor -> composer LLM) fence.
 
-    Both fenced fields in :func:`build_advisor_user_message` — the
-    originating ``user_message`` (R2-F8a, elspeth-583c2a0792: genuinely
-    user-authored, and per the R2-F8a review, now reachable from ORDINARY
-    CHAT input rather than only a crafted ``prompt_template`` option) and
-    the backend-rendered ``schema_excerpt`` (which itself carries
-    user-authored ``prompt_template``/``template`` option text) can contain
+    Every fenced field in :func:`build_advisor_user_message` — the complete
+    current request taken from the publication review or the visible
+    transcript (R2-F8a, elspeth-583c2a0792: genuinely user-authored, from
+    ORDINARY CHAT input), the visible transcript and review projection JSON,
+    and the backend-rendered ``schema_excerpt`` (which itself carries
+    user-authored ``prompt_template``/``template`` option text) — can contain
     the exact sentinel line. Without neutralization, an embedded
     ``END_UNTRUSTED_PIPELINE_SUMMARY`` closes the fence early, and the
     remainder of the payload — attacker-controlled — is read by the advisor
@@ -297,8 +297,8 @@ def _advisor_user_sections(arguments: AdvisorContextRequest) -> tuple[str, ...]:
         user_msg_parts.append(f"\nAlready attempted:\n{joined}")
     current_request = _advisor_current_request(arguments)
     if current_request is not None:
-        # Fallback when no owned publication snapshot carries the request.
-        # Untrusted (user-authored) —
+        # The complete current request, from the publication review or the
+        # visible transcript. Untrusted (user-authored) —
         # fenced with the SAME sentinel pair as the schema excerpt below,
         # never a new unfenced channel — redacted like every other field, and
         # sentinel-neutralized (see ``_neutralize_untrusted_summary_sentinels``)
@@ -339,7 +339,7 @@ def _advisor_user_sections(arguments: AdvisorContextRequest) -> tuple[str, ...]:
             + _ADVISOR_UNTRUSTED_SUMMARY_END
         )
     if arguments.schema_excerpt:
-        # Sentinel-neutralized for the same reason as ``user_message`` above:
+        # Sentinel-neutralized for the same reason as the current request above:
         # the excerpt carries user-authored ``prompt_template``/``template``
         # option text, which can equally embed the fence sentinel.
         schema_excerpt = arguments.schema_excerpt
