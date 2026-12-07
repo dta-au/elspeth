@@ -143,9 +143,8 @@ def _ancestors(pid: int) -> list[int]:
 def _seen_within(find_waiters: Callable[[], set[int]], attempts: int = 50, pause: float = 0.01) -> bool:
     """True if any of `attempts` reads of /proc/locks lists a waiter.
 
-    The kernel returns /proc/locks one page per read(2) and re-positions by record index between reads,
-    so lock churn elsewhere on the host can drop a live record from a single read. A listed waiter is
-    a live one, so absence counts only when it persists.
+    A single read of /proc/locks can omit a live record while other locks on the host change
+    (measured under lock churn), so absence counts only when it persists across reads.
     """
     for _ in range(attempts):
         if find_waiters():
