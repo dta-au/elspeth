@@ -738,13 +738,6 @@ _ADVISOR_SUMMARY_QUERY_INVALID_TEMPLATE_MARKER: Final[str] = "(template value is
 # the checkpoint-path optional summary bound. This character proxy does not
 # measure the provider's context window or reserve actual input tokens.
 ADVISOR_CHARS_PER_TOKEN: Final[int] = 4
-# Rubric-legible omission marker for a pipeline summary that exceeds the
-# checkpoint budget: the END rubric reads every ``additional_*_withheld``
-# count as "that many further entries exist but are not shown" and forbids a
-# FLAG on them, so the truncation cannot itself manufacture a finding.
-_ADVISOR_SUMMARY_LINES_WITHHELD_MARKER: Final[str] = (
-    "additional_evidence_lines_withheld={count} (pipeline evidence exceeds the advisor budget of {limit} chars)"
-)
 
 
 def advisor_checkpoint_summary_chars(arguments: AdvisorContextRequest) -> int:
@@ -756,42 +749,6 @@ def advisor_checkpoint_summary_chars(arguments: AdvisorContextRequest) -> int:
     The result counts characters, not actual provider tokens.
     """
     return len(build_advisor_user_message(arguments)) - len(build_advisor_user_message(replace(arguments, schema_excerpt="")))
-
-
-def bound_advisor_checkpoint_summary(arguments: AdvisorContextRequest, char_cap: int) -> str:
-    """Fit optional whole evidence lines within their rendered allowance.
-
-    Mandatory rubric, prior context, user text and publication authority stay
-    unchanged. Ordinary fitting input keeps its exact bytes. Otherwise retain
-    a known-fitting summary prefix and truthful original-line omission count,
-    measuring real redaction, escaping and framing for every candidate.
-
-    If even the omission marker's rendered contribution exceeds the cap,
-    return it intact: the checkpoint owner refuses it before dispatch.
-    A conservative prefix does not establish inspection of withheld values.
-    """
-    summary = arguments.schema_excerpt or ""
-    bounded = arguments
-    if advisor_checkpoint_summary_chars(bounded) <= char_cap:
-        return summary
-    if not summary:
-        return summary
-    lines = summary.split("\n")
-    bounded_summary = _ADVISOR_SUMMARY_LINES_WITHHELD_MARKER.format(count=len(lines), limit=char_cap)
-    bounded = replace(bounded, schema_excerpt=bounded_summary)
-    if advisor_checkpoint_summary_chars(bounded) > char_cap:
-        return bounded_summary
-    kept: list[str] = []
-    for index, line in enumerate(lines[:-1]):
-        marker = _ADVISOR_SUMMARY_LINES_WITHHELD_MARKER.format(count=len(lines) - index - 1, limit=char_cap)
-        candidate_summary = "\n".join([*kept, line, marker])
-        candidate = replace(bounded, schema_excerpt=candidate_summary)
-        if advisor_checkpoint_summary_chars(candidate) > char_cap:
-            break
-        kept.append(line)
-        bounded = candidate
-        bounded_summary = candidate_summary
-    return bounded_summary
 
 
 @observation_boundary(
