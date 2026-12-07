@@ -7,7 +7,7 @@ import { usePreferencesStore } from "@/stores/preferencesStore";
 import { useSessionStore } from "@/stores/sessionStore";
 import { resetStore } from "@/test/store-helpers";
 import { UNKNOWN_COMPONENT_PHRASE } from "@/components/chat/pipelineGloss";
-import type { NodeSpec, ValidationResult } from "@/types/index";
+import type { NodeSpec, ValidationCheckOutcomeCode, ValidationResult } from "@/types/index";
 
 const READY_READINESS = {
   authoring_valid: true,
@@ -62,7 +62,7 @@ function makePassResult(overrides: Partial<ValidationResult> = {}): ValidationRe
   };
 }
 
-function makeSkippedSecretResult(outcomeCode: string): ValidationResult {
+function makeSkippedSecretResult(outcomeCode: ValidationCheckOutcomeCode): ValidationResult {
   return makePassResult({
     checks: [
       { name: "graph_structure", passed: true, detail: "Graph structure is valid", affected_nodes: [], outcome_code: null },
