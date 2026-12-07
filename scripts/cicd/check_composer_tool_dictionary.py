@@ -5,12 +5,21 @@ from __future__ import annotations
 import argparse
 import subprocess
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
 
-from elspeth.web.composer.tool_dictionary.yaml_contracts import Backlog, EntryDocument, ReviewedClaim, parse_backlog_text, parse_entry_text
+from elspeth.web.composer.tool_dictionary.owners import ToolId
+from elspeth.web.composer.tool_dictionary.yaml_contracts import (
+    WITNESS_ROOT,
+    Backlog,
+    EntryDocument,
+    ReviewedClaim,
+    parse_backlog_text,
+    parse_entry_text,
+)
 
 BACKLOG_PATH = "config/cicd/composer-tool-contract-backlog.yaml"
 CHECKER_PATH = "scripts/cicd/check_composer_tool_dictionary.py"
@@ -42,6 +51,8 @@ def _base_blob(repo: Path, commit: str, path: str) -> bytes | None:
         subject = "base backlog"
     elif path == CHECKER_PATH:
         subject = "base dictionary checker"
+    elif path.startswith(f"{WITNESS_ROOT}/"):
+        subject = "base exception witness"
     else:
         subject = "base claim file"
     try:
@@ -62,6 +73,15 @@ def _base_blob(repo: Path, commit: str, path: str) -> bytes | None:
         return _git(repo, "cat-file", "blob", oid)
     except ValueError as exc:
         raise ValueError(f"{subject} unreadable") from exc
+
+
+def base_witness_reader(repo: Path, commit: str) -> Callable[[ToolId, str], bytes | None]:
+    """Read exception witnesses from one verified commit; the parser's shared envelope decoder checks their identities."""
+
+    def read(namespace: ToolId, case: str) -> bytes | None:
+        return _base_blob(repo, commit, f"{WITNESS_ROOT}/{namespace.value}/{case}.json")
+
+    return read
 
 
 def compare_named_base(
@@ -99,6 +119,7 @@ def compare_named_base(
     old_members, new_members = _members(previous), _members(current)
     added, removed = new_members - old_members, old_members - new_members
     carried_replacements: set[tuple[str, str]] = set()
+    read_base_witness = base_witness_reader(repo, merge_base)
     for entry in current_entries:
         base_path = f"config/cicd/composer-tool-contracts/{entry.namespace.value}.yaml"
         old_entry_raw = _base_blob(repo, merge_base, base_path)
@@ -107,16 +128,9 @@ def compare_named_base(
                 raise ValueError("retained base claim has no entry file")
             continue
         try:
-            old_entry = parse_entry_text(
-                old_entry_raw.decode("utf-8"),
-                entry.namespace.value,
-                witness_lookup=lambda namespace, case: (
-                    _base_blob(repo, merge_base, f"tests/fixtures/composer_tool_contracts/observed/{namespace.value}/{case}.json")
-                    is not None
-                ),
-            )
+            old_entry = parse_entry_text(old_entry_raw.decode("utf-8"), entry.namespace.value, witness_reader=read_base_witness)
         except (UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
-            raise ValueError("base claim file unreadable") from exc
+            raise ValueError(f"base claim file unreadable: {exc}") from exc
         old_claims = {claim.id: claim for claim in old_entry.claims}
         for claim in entry.claims:
             previous_claim = old_claims.get(claim.id)
@@ -154,16 +168,9 @@ def compare_named_base(
         if old_raw is None:
             raise ValueError("replacement old claim has no base entry")
         try:
-            old_entry = parse_entry_text(
-                old_raw.decode("utf-8"),
-                old_tool,
-                witness_lookup=lambda namespace, case: (
-                    _base_blob(repo, merge_base, f"tests/fixtures/composer_tool_contracts/observed/{namespace.value}/{case}.json")
-                    is not None
-                ),
-            )
+            old_entry = parse_entry_text(old_raw.decode("utf-8"), old_tool, witness_reader=read_base_witness)
         except (UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
-            raise ValueError("replacement base entry unreadable") from exc
+            raise ValueError(f"replacement base entry unreadable: {exc}") from exc
         if old not in {f"{old_tool}/{claim.id}" for claim in old_entry.claims}:
             raise ValueError(f"replacement old claim absent from base entry: {old} -> {new}")
         valid_replacements.add(new)

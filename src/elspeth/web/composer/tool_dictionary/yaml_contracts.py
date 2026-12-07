@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from typing import cast
@@ -12,8 +13,10 @@ import yaml
 from pydantic import JsonValue
 
 from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, SymbolRef, ToolId
-from elspeth.web.composer.tool_dictionary.records import ClaimRef, RequirementKind, SharedNamespace
+from elspeth.web.composer.tool_dictionary.records import ClaimRef, ObservationRef, RequirementKind, SharedNamespace
 from elspeth.web.composer.yaml_importer import _UniqueKeySafeLoader
+
+WITNESS_ROOT = "tests/fixtures/composer_tool_contracts/observed"
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +60,10 @@ class ExceptionDefinition:
     witness_assertion: str
     retirement_assertion: str
     retirement_condition: str
+    # Requested (tool, case, variant) identities that the well-formed witness does not hold: their proof outcome is
+    # missing, so the claim stays outstanding (records.evaluate_inventory). It is read from the witness, not reviewed
+    # YAML, so it takes no part in claim equality: a base and a current witness may legitimately differ.
+    missing_witness_variants: tuple[ObservationRef, ...] = field(default=(), compare=False)
 
 
 class ClaimSelector(StrEnum):
@@ -165,19 +172,69 @@ def _case(value: object) -> ReviewedCase:
     )
 
 
+def _unique_json_object(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
+    keys = [key for key, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate JSON object key")
+    return dict(pairs)
+
+
+def _refuse_json_constant(token: str) -> JsonValue:
+    raise ValueError(f"non-JSON constant {token}")
+
+
+_ENVELOPE_FIELDS = frozenset({"schema_version", "tool", "case_id", "observed_on", "variants"})
+_ENVELOPE_REQUIRED = frozenset({"schema_version", "tool", "case_id", "variants"})
+# The variant body (path ... steps) is decoded by the later observation-meaning records; identity needs variant_id.
+_VARIANT_FIELDS = frozenset({"variant_id", "path", "dialect", "admission", "lifecycle", "offer_profile", "steps"})
+
+
+def decode_witness_identities(raw: bytes, tool: ToolId, case_id: str) -> frozenset[ObservationRef]:
+    """The one strict decoder of a case-file observation envelope's identities, for every witness reader."""
+    try:
+        document: object = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_json_object, parse_constant=_refuse_json_constant)
+        envelope = _object(document, _ENVELOPE_FIELDS, _ENVELOPE_REQUIRED)
+        if type(envelope["schema_version"]) is not int or envelope["schema_version"] != 1:
+            raise ValueError("unsupported schema version")
+        if "observed_on" in envelope:
+            _string(envelope["observed_on"])
+        variants = _sequence(envelope["variants"])
+        if not variants:
+            raise ValueError("no variants")
+        variant_ids = [_string(_object(item, _VARIANT_FIELDS, frozenset({"variant_id"}))["variant_id"]) for item in variants]
+        envelope_tool, envelope_case = _string(envelope["tool"]), _string(envelope["case_id"])
+    except ValueError as exc:
+        raise ValueError(f"exception witness is not an observation envelope: {tool.value}/{case_id}: {exc}") from exc
+    if envelope_tool != tool.value or envelope_case != case_id:
+        raise ValueError(f"exception witness envelope identity differs from its path: {tool.value}/{case_id}")
+    identities = frozenset(ObservationRef(tool, case_id, variant_id) for variant_id in variant_ids)
+    if len(identities) != len(variant_ids):
+        raise ValueError(f"duplicate witness variant identity: {tool.value}/{case_id}")
+    return identities
+
+
+def _filesystem_witness_reader(source_root: Path | None) -> Callable[[ToolId, str], bytes | None]:
+    def read(namespace: ToolId, case: str) -> bytes | None:
+        if source_root is None:
+            return None
+        path = source_root / WITNESS_ROOT / namespace.value / f"{case}.json"
+        return path.read_bytes() if path.is_file() else None
+
+    return read
+
+
 def _exception(
-    value: object, namespace: ToolId, source_root: Path | None, witness_lookup: Callable[[ToolId, str], bool] | None
+    value: object, namespace: ToolId, source_root: Path | None, witness_reader: Callable[[ToolId, str], bytes | None] | None
 ) -> ExceptionDefinition:
     fields = frozenset({"id", "witness_case", "witness_variants", "witness_assertion", "retirement_assertion", "retirement_condition"})
     row = _object(value, fields, fields)
     case = _string(row["witness_case"])
     variants = tuple(_string(item) for item in _sequence(row["witness_variants"]))
-    witness = (
-        None if source_root is None else source_root / "tests/fixtures/composer_tool_contracts/observed" / namespace.value / f"{case}.json"
-    )
-    exists = witness_lookup(namespace, case) if witness_lookup is not None else witness is not None and witness.is_file()
-    if not variants or not exists:
+    raw = (witness_reader or _filesystem_witness_reader(source_root))(namespace, case)
+    if not variants or raw is None:
         raise ValueError("exception witness observation missing")
+    witnessed = decode_witness_identities(raw, namespace, case)
+    requested = tuple(ObservationRef(namespace, case, variant) for variant in variants)
     return ExceptionDefinition(
         _string(row["id"]),
         case,
@@ -185,6 +242,7 @@ def _exception(
         _string(row["witness_assertion"]),
         _string(row["retirement_assertion"]),
         _string(row["retirement_condition"]),
+        tuple(ref for ref in requested if ref not in witnessed),
     )
 
 
@@ -202,7 +260,7 @@ def parse_shared(path: Path) -> SharedDocument:
 
 
 def parse_entry_text(
-    text: str, stem: str, *, source_root: Path | None = None, witness_lookup: Callable[[ToolId, str], bool] | None = None
+    text: str, stem: str, *, source_root: Path | None = None, witness_reader: Callable[[ToolId, str], bytes | None] | None = None
 ) -> EntryDocument:
     root = _object(
         yaml.load(text, Loader=_UniqueKeySafeLoader),
@@ -234,7 +292,7 @@ def parse_entry_text(
             raise ValueError("reviewed claim requires rule, owner and assertion")
         replacements = tuple(Replacement(_claim_ref(item)) for item in _sequence(row.get("replaces", [])))
         cases = tuple(_case(item) for item in _sequence(row.get("cases", [])))
-        exceptions = tuple(_exception(item, namespace, source_root, witness_lookup) for item in _sequence(row.get("exceptions", [])))
+        exceptions = tuple(_exception(item, namespace, source_root, witness_reader) for item in _sequence(row.get("exceptions", [])))
         if "applies" in row:
             selector_row = _object(row["applies"], frozenset({"selector"}), frozenset({"selector"}))
             applies = ClaimSelector(_string(selector_row["selector"]))

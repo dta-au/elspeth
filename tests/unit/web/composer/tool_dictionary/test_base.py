@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
-from scripts.cicd.check_composer_tool_dictionary import compare_named_base
+from scripts.cicd.check_composer_tool_dictionary import base_witness_reader, compare_named_base
 
 from elspeth.web.composer.tool_dictionary.checker import BacklogMismatch, RegistrarSnapshot, check_inventory
 from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, SymbolRef, ToolId
-from elspeth.web.composer.tool_dictionary.records import ClaimRef, RequirementKind
+from elspeth.web.composer.tool_dictionary.records import ClaimRef, InventoryVerdict, ObservationRef, RequirementKind, evaluate_inventory
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     EntryDocument,
     InventoryClaim,
@@ -36,11 +37,30 @@ _REPLACED_ENTRY = (
     "    replaces:\n      - namespace: set_metadata\n        claim_id: qualification.complete\n"
     "    cases: []\n"
 )
-_EXCEPTION = (
-    "    exceptions:\n      - id: observed_mismatch\n        witness_case: empty_patch\n"
-    "        witness_variants: [direct.default]\n        witness_assertion: mismatch\n"
-    "        retirement_assertion: repaired\n        retirement_condition: Verify repaired call.\n"
-)
+
+
+def _exception_rows(*variants: str) -> str:
+    return (
+        "    exceptions:\n      - id: observed_mismatch\n        witness_case: empty_patch\n"
+        f"        witness_variants: [{', '.join(variants)}]\n        witness_assertion: mismatch\n"
+        "        retirement_assertion: repaired\n        retirement_condition: Verify repaired call.\n"
+    )
+
+
+_EXCEPTION = _exception_rows("direct.default")
+_WITNESS_PATH = "tests/fixtures/composer_tool_contracts/observed/set_metadata/empty_patch.json"
+
+
+def _envelope(*variants: str, tool: str = "set_metadata", case_id: str = "empty_patch") -> bytes:
+    """A case-file observation envelope (SCHEMA §5) holding only the identity fields the decoder reads."""
+    body = {
+        "schema_version": 1,
+        "tool": tool,
+        "case_id": case_id,
+        "observed_on": "synthetic",
+        "variants": [{"variant_id": variant} for variant in variants],
+    }
+    return json.dumps(body).encode("utf-8")
 
 
 def _git(repo: Path, *args: str) -> str:
@@ -56,7 +76,7 @@ def _repo(
     checker: bytes | None = b"# synthetic G4 checker\n",
     checker_directory: bool = False,
     entry_text: str | None = None,
-    base_witness: bool = False,
+    witness: bytes | None = None,
 ) -> tuple[Path, str]:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -78,10 +98,10 @@ def _repo(
                 or "schema_version: 1\nnamespace: set_metadata\nclaims:\n  - id: qualification.complete\n    kind: inventory\n    ruling: reviewed\n",
                 encoding="utf-8",
             )
-    if base_witness:
-        witness = repo / "tests/fixtures/composer_tool_contracts/observed/set_metadata/empty_patch.json"
-        witness.parent.mkdir(parents=True)
-        witness.write_text("{}", encoding="utf-8")
+    if witness is not None:
+        witness_path = repo / _WITNESS_PATH
+        witness_path.parent.mkdir(parents=True)
+        witness_path.write_bytes(witness)
     (repo / "anchor").write_text("anchor", encoding="utf-8")
     if checker is not None:
         checker_path = repo / "scripts/cicd/check_composer_tool_dictionary.py"
@@ -463,7 +483,7 @@ def test_g4_retained_base_member_without_base_entry_file_refused(tmp_path: Path)
 
 def test_g4_retained_exception_uses_base_witness(tmp_path: Path) -> None:
     text = _REPLACED_ENTRY + _EXCEPTION
-    repo, base = _repo(tmp_path, baseline=_REPLACED_BACKLOG, entry_text=text, base_witness=True)
+    repo, base = _repo(tmp_path, baseline=_REPLACED_BACKLOG, entry_text=text, witness=_envelope("direct.default"))
     current = parse_entry_text(text, "set_metadata", source_root=repo)
     comparison = compare_named_base(repo, base, _REPLACED_BACKLOG, current_entries=(current,))
     assert comparison.bootstrap is False
@@ -472,12 +492,187 @@ def test_g4_retained_exception_uses_base_witness(tmp_path: Path) -> None:
 def test_g4_worktree_only_witness_cannot_validate_base(tmp_path: Path) -> None:
     text = _REPLACED_ENTRY + _EXCEPTION
     repo, base = _repo(tmp_path, baseline=_REPLACED_BACKLOG, entry_text=text)
-    witness = repo / "tests/fixtures/composer_tool_contracts/observed/set_metadata/empty_patch.json"
+    witness = repo / _WITNESS_PATH
     witness.parent.mkdir(parents=True)
-    witness.write_text("{}", encoding="utf-8")
+    witness.write_bytes(_envelope("direct.default"))
     current = parse_entry_text(text, "set_metadata", source_root=repo)
-    with pytest.raises(ValueError, match="base claim file unreadable"):
+    with pytest.raises(ValueError, match="base claim file unreadable: exception witness observation missing"):
         compare_named_base(repo, base, _REPLACED_BACKLOG, current_entries=(current,))
+
+
+# Witness identity is (tool, case, variant) (SCHEMA §5). Every control runs on BOTH readers. For the merge-base blob
+# reader the worktree file is overwritten with a decoy envelope holding every requested variant, so a reader that looked
+# at the worktree, or skipped the decoder, would pass where the committed blob must not.
+_READERS = ("filesystem", "blob")
+_STRICT = ObservationRef(ToolId("set_metadata"), "empty_patch", "web.openai_strict")
+
+
+def _witness_entry(tmp_path: Path, reader: str, witness: bytes, *requested: str) -> tuple[Path, str, EntryDocument]:
+    text = _REPLACED_ENTRY + _exception_rows(*requested)
+    repo, base = _repo(tmp_path, baseline=_REPLACED_BACKLOG, entry_text=text, witness=witness)
+    if reader == "filesystem":
+        return repo, base, parse_entry_text(text, "set_metadata", source_root=repo)
+    (repo / _WITNESS_PATH).write_bytes(_envelope(*requested))
+    return repo, base, parse_entry_text(text, "set_metadata", witness_reader=base_witness_reader(repo, base))
+
+
+def _exception_of(entry: EntryDocument) -> tuple[ObservationRef, ...]:
+    claim = entry.claims[0]
+    assert isinstance(claim, ReviewedClaim)
+    return claim.exceptions[0].missing_witness_variants
+
+
+def _assert_run_completes_outstanding(repo: Path, base: str, entry: EntryDocument) -> None:
+    """NOT VERIFIED does not abort: inventory, the computed verdict and the named-base comparison all complete."""
+    owner = PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._dispatch", "get_tool_definitions"))
+    snapshot = RegistrarSnapshot(("set_metadata",), (), (), (), (ToolKind.MUTATION,), (), (), (), (), (), (owner, owner, owner, owner))
+    (record,) = check_inventory(snapshot, (entry,), parse_backlog_text(_REPLACED_BACKLOG.decode("utf-8")))
+    verdict = evaluate_inventory(record)
+    assert verdict.verdict is InventoryVerdict.INVENTORY_ONLY
+    assert ClaimRef(ToolId("set_metadata"), "effects.empty_patch") in verdict.outstanding
+    comparison = compare_named_base(repo, base, _REPLACED_BACKLOG, current_entries=(entry,))
+    assert comparison.bootstrap is False
+    assert comparison.added == comparison.removed == frozenset()
+
+
+@pytest.mark.parametrize("reader", _READERS)
+def test_g4_witness_requested_variant_present(tmp_path: Path, reader: str) -> None:
+    repo, base, entry = _witness_entry(tmp_path, reader, _envelope("direct.default", "web.openai_strict"), "web.openai_strict")
+    assert _exception_of(entry) == ()
+    _assert_run_completes_outstanding(repo, base, entry)
+
+
+@pytest.mark.parametrize("reader", _READERS)
+def test_g4_witness_wrong_variant_is_not_verified_and_run_completes(tmp_path: Path, reader: str) -> None:
+    repo, base, entry = _witness_entry(tmp_path, reader, _envelope("direct.default"), "web.openai_strict")
+    assert _exception_of(entry) == (_STRICT,)
+    _assert_run_completes_outstanding(repo, base, entry)
+
+
+@pytest.mark.parametrize("reader", _READERS)
+def test_g4_witness_missing_one_of_many_requested_variants(tmp_path: Path, reader: str) -> None:
+    witness = _envelope("direct.default", "web.none")
+    repo, base, entry = _witness_entry(tmp_path, reader, witness, "direct.default", "web.openai_strict", "web.none")
+    assert _exception_of(entry) == (_STRICT,)
+    _assert_run_completes_outstanding(repo, base, entry)
+
+
+@pytest.mark.parametrize("reader", _READERS)
+@pytest.mark.parametrize(
+    ("witness", "cause"),
+    [
+        (_envelope("direct.default", "direct.default"), r"duplicate witness variant identity: set_metadata/empty_patch$"),
+        (b"not-json", r"exception witness is not an observation envelope: set_metadata/empty_patch"),
+        (b"{}", r"exception witness is not an observation envelope: set_metadata/empty_patch"),
+        (_envelope("direct.default", tool="list_sources"), r"exception witness envelope identity differs from its path"),
+        (_envelope("direct.default", case_id="other_case"), r"exception witness envelope identity differs from its path"),
+        (_envelope("direct.default").replace(b'"schema_version": 1', b'"schema_version": 2'), r"empty_patch: unsupported schema version$"),
+        (_envelope(), r"empty_patch: no variants$"),
+        (
+            _envelope("direct.default").replace(b'{"variant_id": "direct.default"}', b'{"path": "direct"}'),
+            r"empty_patch: unexpected or missing",
+        ),
+        (_envelope("direct.default").replace(b'"observed_on"', b'"extra": 1, "observed_on"'), r"empty_patch: unexpected or missing"),
+        (_envelope("direct.default").replace(b'"variant_id"', b'"extra": 1, "variant_id"'), r"empty_patch: unexpected or missing"),
+        (_envelope("direct.default").replace(b'"tool"', b'"case_id": "empty_patch", "tool"'), r"empty_patch: duplicate JSON object key$"),
+        (_envelope("direct.default").replace(b'"schema_version": 1', b'"schema_version": NaN'), r"empty_patch: non-JSON constant NaN$"),
+        (_envelope("direct.default").replace(b'"observed_on": "synthetic"', b'"observed_on": 7'), r"empty_patch: expected nonempty"),
+    ],
+    ids=[
+        "duplicate-variant",
+        "non-json",
+        "empty-object",
+        "tool-mismatch",
+        "case-mismatch",
+        "schema-version",
+        "no-variants",
+        "variant-without-id",
+        "unknown-envelope-key",
+        "unknown-variant-key",
+        "duplicate-json-key",
+        "nan-constant",
+        "observed-on-not-string",
+    ],
+)
+def test_g4_schema_forbidden_witness_refused(tmp_path: Path, reader: str, witness: bytes, cause: str) -> None:
+    with pytest.raises(ValueError, match=cause):
+        _witness_entry(tmp_path, reader, witness, "direct.default")
+
+
+def test_g4_malformed_base_witness_refused_by_comparator(tmp_path: Path) -> None:
+    text = _REPLACED_ENTRY + _EXCEPTION
+    repo, base = _repo(tmp_path, baseline=_REPLACED_BACKLOG, entry_text=text, witness=b"{}")
+    (repo / _WITNESS_PATH).write_bytes(_envelope("direct.default"))
+    current = parse_entry_text(text, "set_metadata", source_root=repo)
+    with pytest.raises(ValueError, match=r"base claim file unreadable: exception witness is not an observation envelope"):
+        compare_named_base(repo, base, _REPLACED_BACKLOG, current_entries=(current,))
+
+
+@pytest.mark.parametrize("base_lacks", [True, False], ids=["base-witness-lacks-variant", "current-witness-lacks-variant"])
+def test_g4_witness_difference_is_not_a_claim_meaning_change(tmp_path: Path, base_lacks: bool) -> None:
+    # The witness result is read from the observation, not reviewed YAML: an unchanged claim whose witness gained or lost
+    # the variant is the ordinary repair path, never `claim meaning changed`.
+    text = _REPLACED_ENTRY + _exception_rows("web.openai_strict")
+    narrow, wide = _envelope("direct.default"), _envelope("direct.default", "web.openai_strict")
+    repo, base = _repo(tmp_path, baseline=_REPLACED_BACKLOG, entry_text=text, witness=narrow if base_lacks else wide)
+    (repo / _WITNESS_PATH).write_bytes(wide if base_lacks else narrow)
+    current = parse_entry_text(text, "set_metadata", source_root=repo)
+    assert _exception_of(current) == (() if base_lacks else (_STRICT,))
+    comparison = compare_named_base(repo, base, _REPLACED_BACKLOG, current_entries=(current,))
+    assert comparison.added == comparison.removed == frozenset()
+
+
+@pytest.mark.parametrize("malformed", [False, True], ids=["base-witness-lacks-variant", "base-witness-malformed"])
+def test_g4_cross_tool_replacement_reads_old_entry_witness_from_base(tmp_path: Path, malformed: bool) -> None:
+    # The old claim lives in another tool's base entry, which only the replacement check parses (the second blob call
+    # site); its exception witness must go through the same merge-base reader and decoder.
+    old_entry = (
+        "schema_version: 1\nnamespace: list_sources\nclaims:\n"
+        "  - id: effects.old_other\n    kind: effects\n    ruling: reviewed\n    rule: Old other.\n"
+        "    implementation_owner:\n      module: elspeth.web.composer.tools._dispatch\n      qualname: get_tool_definitions\n"
+        "    assertion: old_other\n    cases: []\n"
+        "    exceptions:\n      - id: observed_mismatch\n        witness_case: empty_patch\n"
+        "        witness_variants: [web.openai_strict]\n        witness_assertion: mismatch\n"
+        "        retirement_assertion: repaired\n        retirement_condition: Verify repaired call.\n"
+    )
+    base_backlog = (
+        b"schema_version: 1\noutstanding:\n  - tool: list_sources\n    claim:\n      namespace: list_sources\n"
+        b"      claim_id: effects.old_other\nadditions: []\n"
+    )
+    repo, _ = _repo(tmp_path, baseline=base_backlog)
+    (repo / "config/cicd/composer-tool-contracts/list_sources.yaml").write_text(old_entry, encoding="utf-8")
+    witness = repo / "tests/fixtures/composer_tool_contracts/observed/list_sources/empty_patch.json"
+    witness.parent.mkdir(parents=True)
+    witness.write_bytes(b"{}" if malformed else _envelope("direct.default", tool="list_sources"))
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "base with another tool's old claim")
+    base = _git(repo, "rev-parse", "HEAD")
+    current_row = _reviewed_row("effects.new").replace(
+        "    cases: []\n", "    replaces:\n      - namespace: list_sources\n        claim_id: effects.old_other\n    cases: []\n"
+    )
+    backlog = _backlog_bytes("effects.new")
+    entry = _inventoried(_entry_text(current_row), backlog)
+    if malformed:
+        with pytest.raises(ValueError, match=r"replacement base entry unreadable: exception witness is not an observation envelope"):
+            compare_named_base(repo, base, backlog, current_entries=(entry,))
+        return
+    comparison = compare_named_base(repo, base, backlog, current_entries=(entry,))
+    assert comparison.added == frozenset({"set_metadata/effects.new"})
+    assert comparison.removed == frozenset({"list_sources/effects.old_other"})
+
+
+@pytest.mark.parametrize("missing_last", [True, False], ids=["entry-missing-last", "entry-missing-first"])
+def test_g4_replacement_old_in_base_backlog_but_not_base_entry_refused(tmp_path: Path, missing_last: bool) -> None:
+    # The base backlog lists effects.previous but the base entry omits it: the pair passes membership and must fail
+    # at the base-entry claim check.
+    repo, base = _repo(tmp_path, baseline=_backlog_bytes("qualification.complete", "effects.previous"))
+    olds = ("qualification.complete", "effects.previous") if missing_last else ("effects.previous", "qualification.complete")
+    backlog = _backlog_bytes("effects.merged")
+    entry = _inventoried(_entry_text(_reviewed_row("effects.merged", *olds)), backlog)
+    with pytest.raises(
+        ValueError, match=r"replacement old claim absent from base entry: set_metadata/effects\.previous -> set_metadata/effects\.merged$"
+    ):
+        compare_named_base(repo, base, backlog, current_entries=(entry,))
 
 
 def test_g4_replacement_requires_old_base_identity(tmp_path: Path) -> None:
