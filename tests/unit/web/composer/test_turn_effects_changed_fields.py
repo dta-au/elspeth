@@ -51,10 +51,25 @@ OUTPUT_B = replace(OUTPUT_A, name="alpha")
 EMPTY = _state()
 
 
-def test_changed_fields_section_list_matches_state_payload() -> None:
-    expected = {"version", "metadata", "sources", "nodes", "edges", "outputs"}
-    actual = CompositionStatePayload.__required_keys__ | CompositionStatePayload.__optional_keys__
-    assert actual == expected, "Update _changed_fields when CompositionStatePayload gains a section"
+def test_changed_fields_reports_every_state_payload_section() -> None:
+    """Each section the stored state payload declares, apart from its version, is walked."""
+    sections = sorted((CompositionStatePayload.__required_keys__ | CompositionStatePayload.__optional_keys__) - {"version"})
+    full = _state(
+        metadata=PipelineMetadata(name="Named"),
+        sources={"zeta": SOURCE},
+        nodes=(NODE_A,),
+        edges=(EDGE,),
+        outputs=(OUTPUT_A,),
+    )
+    full_payload = dict(full.to_dict())
+    empty_payload = dict(EMPTY.to_dict())
+    assert sections
+    for section in sections:
+        assert full_payload[section] != empty_payload[section], f"give the {section} section a value in this fixture"
+        emptied = CompositionState.from_dict({**full_payload, section: empty_payload[section]})
+        changed = _changed_fields(full, emptied)
+        assert changed, f"_changed_fields does not report a change to the {section} section"
+        assert all(path in {section, f"{section}_order"} or path.startswith(f"{section}.") for path in changed), changed
 
 
 @pytest.mark.parametrize(
