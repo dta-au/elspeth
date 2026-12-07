@@ -155,6 +155,20 @@ This adapter reconciles durable member sub-effects. Recovery is per member;
 one uncertain member must not cause already proven members to be submitted
 again.
 
+When a member is first reconciled before any write attempt, a single existing
+record that differs from the plan does not block it: the member performs its
+declared upsert. An exact existing record lets the member finalize without a
+write. After any recorded write attempt, a differing record remains `UNKNOWN`
+until resolved.
+
+A reconcile verdict already recorded as `UNKNOWN` is kept when the same run is
+resumed, including one recorded by an earlier release; resuming does not
+write. Start a new run of the pipeline to perform the upsert.
+
+Rows that share an alternate key within one batch are refused before any
+write. Rows that share an alternate key in different batches of one run are
+written in order, each write is recorded, and the last row's values remain.
+
 ### Audit exports
 
 Audit exports derive a sealed snapshot into a private bounded spool, then

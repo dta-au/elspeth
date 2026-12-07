@@ -959,12 +959,11 @@ def create_server(
                         changed = replace_checkout or composition_content_hash(new_state) != composition_content_hash(snapshot.state)
                         revision = next_working_revision() if changed else snapshot.revision
                         state_ref = _WorkingSnapshot(new_state, revision)
-                    if name in ("new_session", "load_session"):
+                    if success and name in ("new_session", "load_session"):
                         baseline_ref[0] = new_state
-                        if result_dict["success"]:
-                            resolved_sid: str = result_dict["data"]["session_id"]
-                            session_id_ref[0] = resolved_sid
-                            audit_recorder.resolve_session(resolved_sid)
+                        resolved_sid: str = result_dict["data"]["session_id"]
+                        session_id_ref[0] = resolved_sid
+                        audit_recorder.resolve_session(resolved_sid)
                     # B4: Redact storage paths from the response sent to the agent.
                     if name == "generate_yaml":
                         result_dict["state"] = generate_public_composition_dict(snapshot.state)

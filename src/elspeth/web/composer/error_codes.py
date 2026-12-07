@@ -121,6 +121,7 @@ _EMITTED_VALIDATION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "gate_routes_empty",
         "interpretation_requirements_invalid",
         "interpretation_slot",
+        "interpretation_review_blocked",
         "interpretation_review_contract_unsatisfied",
         "interpretation_review_draft_malformed",
         "interpretation_review_orphaned",
@@ -297,6 +298,11 @@ _EMITTED_POLICY_AND_EXECUTION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         # Plugin construction refusals (web/execution/_validation_runtime.py).
         "runtime_plugin_instantiation_failed",
         "runtime_plugin_placement_invalid",
+        # Secret-site admission refusals (web/execution/_validation_authoring.py);
+        # secret_ref_unaddressable also from wire_secret_ref (web/composer/tools/secrets.py).
+        "secret_ref_outside_credential_option",
+        "secret_ref_unaccounted",
+        "secret_ref_unaddressable",
         "source_data_contract_analysis_limit_exceeded",
         "state_shape_materialization",
         "unauthorized_secret_ref",
@@ -374,6 +380,7 @@ EXACT_VALIDATION_EXPLANATION_FACTS: Final = MappingProxyType(
         "argument_error": "The tool call's arguments did not meet a requirement for the requested operation.",
         "canonical_schema": "The proposed pipeline did not match the canonical authoring schema.",
         "inspect_after_uncheckpointed_mutation": "Prompt target inspection was requested after a mutation in the same tool batch, before the next checkpoint.",
+        "interpretation_review_blocked": "An interpretation review was requested while runtime preflight still had errors. No review card was created.",
         "interpretation_review_orphaned": "A pending interpretation site has no matching review event the user can resolve.",
         "interpretation_review_pending": "An interpretation review still needs a user decision before execution.",
         "proof_repair_exhausted": "Source or graph proof still had blocking findings when the proof-repair budget was exhausted.",
@@ -461,6 +468,9 @@ EXACT_VALIDATION_EXPLANATION_FACTS: Final = MappingProxyType(
         "runtime_plugin_instantiation_failed": "A configured step could not be constructed during runtime validation. The run is blocked until that step's configuration, a stored secret value it uses, or a deployment setting is corrected.",
         "runtime_plugin_placement_invalid": "A step's plugin cannot run in that step's node kind, or with its trigger or output mode. The message names the step and the plugin and states what the placement requires.",
         "runtime_preflight_not_run": "Runtime-equivalent preflight did not run, so this result does not establish execution readiness.",
+        "secret_ref_outside_credential_option": "A secret reference sits outside every plugin's options, for example in a condition, a route, an edge or pipeline metadata, where it is never resolved.",
+        "secret_ref_unaccounted": "A secret reference sits at an option position that neither the pipeline's author wrote nor the selected operator profile binds.",
+        "secret_ref_unaddressable": "A secret reference is placed, or asked to be wired, where no wiring rule can name it: the whole options value, or under a key that is not text, contains a dot, or is spelled like a list position.",
         "source_data_contract_analysis_limit_exceeded": "Source data contract analysis exceeded its bounded proof budget.",
         "state_shape_materialization": "The composition could not be lowered to runtime YAML because of a missing or invalid node setting or an unknown node type.",
         "web_fetch_private_network_not_allowed": "An HTTP-fetch transform requests private-network access that web execution does not permit.",

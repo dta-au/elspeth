@@ -3022,7 +3022,7 @@ def test_review_blocked_census_rejects_an_untaught_payload_key(monkeypatch: pyte
             payloads = [
                 _data_expr(node)
                 for node in ast.walk(fn)
-                if isinstance(node, ast.Call) and _call_name(node) == "ToolResult" and isinstance(_data_expr(node), ast.Dict)
+                if isinstance(node, ast.Call) and _call_name(node) in {"ToolResult", "replace"} and isinstance(_data_expr(node), ast.Dict)
             ]
             assert len(payloads) == 1
             payload = payloads[0]

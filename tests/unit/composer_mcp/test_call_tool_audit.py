@@ -1012,6 +1012,42 @@ async def test_delete_session_persists_deletion_audit_record() -> None:
 
 
 @pytest.mark.asyncio
+async def test_new_session_makes_earlier_audit_records_durable_before_responding(tmp_path: Path) -> None:
+    """Records buffered before any session exists reach the new session's sidecar as soon as it resolves.
+
+    The resolving call itself is audited later, in its ``finally``. The earlier
+    records must not wait for that: if the call failed before its own record
+    landed, or the process ended, they would be lost.
+    """
+    from elspeth.composer_mcp import server as server_module
+
+    catalog = create_catalog_service()
+    server = create_server(catalog, tmp_path, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    await _call_handler(server.request_handlers, "list_sessions", {})
+    assert list(tmp_path.glob("*.events.jsonl")) == []
+
+    on_disk_while_responding: list[list[str]] = []
+    redact = server_module.redact_source_storage_path
+
+    def observe_then_redact(state):
+        on_disk_while_responding.append(
+            [line for sidecar in sorted(tmp_path.glob("*.events.jsonl")) for line in sidecar.read_text(encoding="utf-8").splitlines()]
+        )
+        return redact(state)
+
+    with patch.object(server_module, "redact_source_storage_path", side_effect=observe_then_redact):
+        response = await _call_handler(server.request_handlers, "new_session", {"name": "X"})
+
+    assert on_disk_while_responding, "new_session response was never redacted"
+    assert [json.loads(line)["tool_name"] for line in on_disk_while_responding[-1]] == ["list_sessions"]
+    session_id = json.loads(response.root.content[0].text)["data"]["session_id"]
+    from elspeth.composer_mcp.audit import events_sidecar_path
+
+    lines = events_sidecar_path(tmp_path, session_id).read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["tool_name"] for line in lines] == ["list_sessions", "new_session"]
+
+
+@pytest.mark.asyncio
 async def test_diff_pipeline_uses_saved_baseline_from_sdk_on_each_read(tmp_path: Path) -> None:
     catalog = create_catalog_service()
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)

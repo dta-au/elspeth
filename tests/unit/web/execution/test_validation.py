@@ -38,6 +38,7 @@ from elspeth.web.composer.state import (
     PipelineMetadata,
     SourceSpec,
 )
+from elspeth.web.composer.yaml_generator import generate_yaml
 from elspeth.web.config import WebSettings
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.execution import validation as validation_module
@@ -5263,11 +5264,9 @@ class TestSecretRefResolutionBeforeSettingsLoad:
         )
         settings = _make_settings()
         mock_yaml_gen = MagicMock(spec=YamlGenerator)
-        mock_yaml_gen.generate_yaml.return_value = (
-            "source:\n  plugin: csv\n  on_success: transform_in\n"
-            "  on_validation_failure: discard\n  options:\n"
-            "    api_key:\n      secret_ref: MY_KEY\n"
-        )
+        # The real generator's document for this state: the admitted site is a
+        # position in it, so a hand-written document would not hold it.
+        mock_yaml_gen.generate_yaml.return_value = generate_yaml(state)
         secret_svc = FakeSecretService(available_refs={"MY_KEY"})
 
         mock_settings = _fake_settings()
@@ -5290,7 +5289,8 @@ class TestSecretRefResolutionBeforeSettingsLoad:
         # secrets are not serialized back through YAML.
         mock_load_config.assert_called_once()
         resolved_config = mock_load_config.call_args.args[0]
-        assert resolved_config["source"]["options"]["api_key"] == "fake"
+        (source,) = resolved_config["sources"].values()
+        assert source["options"]["api_key"] == "fake"
         # Settings load check passed
         assert _check(result, "settings_load").passed is True
 
@@ -5309,11 +5309,7 @@ class TestSecretRefResolutionBeforeSettingsLoad:
         )
         settings = _make_settings()
         mock_yaml_gen = MagicMock(spec=YamlGenerator)
-        mock_yaml_gen.generate_yaml.return_value = (
-            "source:\n  plugin: csv\n  on_success: transform_in\n"
-            "  on_validation_failure: discard\n  options:\n"
-            "    api_key: ${OPENROUTER_API_KEY}\n"
-        )
+        mock_yaml_gen.generate_yaml.return_value = generate_yaml(state)
         secret_svc = FakeSecretService(available_refs={"OPENROUTER_API_KEY"})
 
         mock_settings = _fake_settings()
@@ -5334,7 +5330,8 @@ class TestSecretRefResolutionBeforeSettingsLoad:
 
         mock_load_config.assert_called_once()
         resolved_config = mock_load_config.call_args.args[0]
-        assert resolved_config["source"]["options"]["api_key"] == "fake"
+        (source,) = resolved_config["sources"].values()
+        assert source["options"]["api_key"] == "fake"
         assert _check(result, "settings_load").passed is True
 
     @patch("elspeth.web.execution.validation.load_settings_from_config_dict")

@@ -133,7 +133,13 @@ ENVELOPE_MAX_PROMPT_TOKENS_TRIVIAL_PROMPT = 50_000
 # Rebaselined 2026-11-25 by the measured growth of the largest turn (+69 B,
 # 300,460 → 300,529): the approval passage and the splice_transform
 # description say a splice may repair errors that were there before it.
-ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 300_531
+# Rebaselined 2026-12-07 by the measured growth of the largest turn (+342 B,
+# 300,229 → 300,571), keeping the 302 B headroom the previous cap had over it:
+# the composer skill's paragraph that a secret goes only into a plugin's
+# credential field through wire_secret_ref (+332 B) and the wire_secret_ref
+# option_key description naming a top-level key (+10 B). Each turn carries
+# each addition once; the turn count is unchanged.
+ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 300_873
 
 # Keep the existing two-payload allowance for catalog discovery followed by a
 # concrete clarification. The scenario has two legitimate provider transitions;

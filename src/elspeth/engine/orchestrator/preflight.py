@@ -38,6 +38,7 @@ from elspeth.contracts.sink_effect_http import HTTPSinkEffectCapability, SinkEff
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
     AuditExportFormat,
+    FreshMemberReconcileCapability,
     MemberSinkEffectCapability,
     ResolvedSinkEffectMode,
     RestagingSinkEffectCapability,
@@ -100,6 +101,14 @@ def _validate_instance_extension_capabilities(sink: object, sink_name: object) -
         raise SinkEffectCapabilityError(
             f"Sink {sink_name!r} nominally declares effect restaging but does not implement a callable restage_effect method"
         )
+    if isinstance(sink, FreshMemberReconcileCapability) and (
+        type(sink).reconcile_fresh_member_effect is FreshMemberReconcileCapability.reconcile_fresh_member_effect
+        or not callable(sink.reconcile_fresh_member_effect)
+    ):
+        raise SinkEffectCapabilityError(
+            f"Sink {sink_name!r} nominally declares fresh member reconciliation but does not implement "
+            "a callable reconcile_fresh_member_effect method"
+        )
 
 
 def _validate_type_extension_capabilities(sink_type: type[object], sink_name: object) -> None:
@@ -113,6 +122,13 @@ def _validate_type_extension_capabilities(sink_type: type[object], sink_name: ob
         )
     if issubclass(sink_type, RestagingSinkEffectCapability) and sink_type.restage_effect is RestagingSinkEffectCapability.restage_effect:
         raise SinkEffectCapabilityError(f"Sink {sink_name!r} nominally declares effect restaging but does not implement restage_effect")
+    if (
+        issubclass(sink_type, FreshMemberReconcileCapability)
+        and sink_type.reconcile_fresh_member_effect is FreshMemberReconcileCapability.reconcile_fresh_member_effect
+    ):
+        raise SinkEffectCapabilityError(
+            f"Sink {sink_name!r} nominally declares fresh member reconciliation but does not implement reconcile_fresh_member_effect"
+        )
 
 
 @final
@@ -154,7 +170,8 @@ class _SinkEffectCapabilityAdmission:
     tier=3,
     source=(
         "sink plugin instance's declared capability class attributes "
-        "(supported_effect_modes, supported_effect_input_kinds) — plugin code ELSPETH does not own the shape of"
+        "(supported_effect_modes, supported_effect_input_kinds), read before their shape is checked; "
+        "a malformed declaration is a plugin defect that raises"
     ),
     source_param="sink",
     suppresses=("R5",),
@@ -246,7 +263,8 @@ def validate_sink_effect_capability(
     tier=3,
     source=(
         "sink plugin class's declared capability class attributes "
-        "(supported_effect_modes, supported_effect_input_kinds) — plugin code ELSPETH does not own the shape of"
+        "(supported_effect_modes, supported_effect_input_kinds), read before their shape is checked; "
+        "a malformed declaration is a plugin defect that raises"
     ),
     source_param="sink_type",
     suppresses=("R5",),
@@ -321,7 +339,10 @@ def validate_sink_effect_type_capability(
 
 @trust_boundary(
     tier=3,
-    source="sink plugin class's declared supported_audit_export_formats attribute — plugin code ELSPETH does not own the shape of",
+    source=(
+        "sink plugin class's declared supported_audit_export_formats attribute, read before its shape is checked; "
+        "a malformed declaration is a plugin defect that raises"
+    ),
     source_param="sink_type",
     suppresses=("R5",),
     invariant=(
@@ -410,6 +431,13 @@ def _capability_fingerprint(sink: object) -> tuple[object, ...]:
     else:
         restaging_capable = False
         restaging_methods = ()
+    fresh_member_methods: tuple[object, ...]
+    if isinstance(sink, FreshMemberReconcileCapability):
+        fresh_member_capable = True
+        fresh_member_methods = (sink.reconcile_fresh_member_effect,)
+    else:
+        fresh_member_capable = False
+        fresh_member_methods = ()
     return (
         sink_type.effect_protocol_version,
         sink_type.supported_effect_modes,
@@ -417,6 +445,7 @@ def _capability_fingerprint(sink: object) -> tuple[object, ...]:
         sink_type.effect_mode_remediation,
         member_capable,
         restaging_capable,
+        fresh_member_capable,
         effect_sink._validate_sink_effect_capability_configuration,
         effect_sink.inspect_effect,
         effect_sink.prepare_effect,
@@ -424,6 +453,7 @@ def _capability_fingerprint(sink: object) -> tuple[object, ...]:
         effect_sink.reconcile_effect,
         *member_methods,
         *restaging_methods,
+        *fresh_member_methods,
     )
 
 

@@ -147,9 +147,24 @@ def _load_yaml_mapping(pipeline: RenderedPipelineYaml) -> dict[str, object]:
     return cast(dict[str, object], loaded)
 
 
+def _settings_validation_failure_text(exc: PydanticValidationError) -> str:
+    """Render a settings validation failure without the input it was given.
+
+    A pydantic error's own ``str()`` prints ``input_value=`` for every error,
+    and a container-level validator's input is the whole containing mapping:
+    the options of a component, resolved secrets included. Only the location,
+    message and error type are rendered here, so no input value is.
+    """
+    lines = [
+        f"{'.'.join(str(part) for part in error['loc']) or '<root>'}: {error['msg']} [type={error['type']}]"
+        for error in exc.errors(include_url=False, include_context=False, include_input=False)
+    ]
+    return f"{exc.error_count()} validation error(s) for {exc.title}\n" + "\n".join(lines)
+
+
 def _settings_failure(
     materialized: MaterializedYaml,
-    exc: PydanticValidationError | ValueError | TypeError,
+    failure_text: str,
     *,
     reframed: tuple[ValidationError, ...] = (),
 ) -> PhaseFailure:
@@ -161,7 +176,7 @@ def _settings_failure(
             ValidationError(
                 component_id=None,
                 component_type=None,
-                message=str(exc),
+                message=failure_text,
                 suggestion=None,
                 error_code=None,
             ),
@@ -169,7 +184,7 @@ def _settings_failure(
         readiness = _blocked_readiness(code="settings_load", detail="Settings failed to load.")
     return PhaseFailure(
         passed_checks=(),
-        failed_check=_check(CHECK_SETTINGS, passed=False, detail=str(exc)),
+        failed_check=_check(CHECK_SETTINGS, passed=False, detail=failure_text),
         errors=errors,
         readiness=readiness,
         semantic_contracts=materialized.authored.semantic_contracts,
@@ -202,13 +217,11 @@ def load_runtime_settings(
         if "replay_from" in config_dict and config_dict["replay_from"] is not None:
             raise ValueError("Web execution does not support nonlive run invocation")
         settings_config: dict[str, object] | None = None
-        if secret_service is not None and user_id is not None and authored.all_secret_refs:
-            resolved_dict, _resolutions = resolve_secret_refs(
-                config_dict,
-                secret_service,
-                user_id,
-                env_ref_names=set(authored.env_ref_names),
-            )
+        admitted = authored.admitted_secret_sites
+        if secret_service is not None and user_id is not None and admitted is not None and admitted.sites:
+            # Only the positions the secret evidence gate admitted are
+            # resolved; any other reference stays the literal text it is.
+            resolved_dict, _resolutions = resolve_secret_refs(config_dict, secret_service, user_id, sites=admitted)
             settings_config = resolved_dict
         elif secret_service is None and pipeline.mentions("secret_ref"):
             settings_config = redact_secret_refs_for_validation(config_dict)
@@ -221,9 +234,11 @@ def load_runtime_settings(
 
         runtime_settings = load_settings_dict(config_dict if settings_config is None else settings_config, expand_env_vars=False)
     except PydanticValidationError as exc:
-        return _settings_failure(materialized, exc, reframed=tuple(reframe_missing_parts(exc)))
+        return _settings_failure(materialized, _settings_validation_failure_text(exc), reframed=tuple(reframe_missing_parts(exc)))
     except (ValueError, TypeError) as exc:
-        return _settings_failure(materialized, exc)
+        # Raised outside pydantic validation, so not by a validator that is
+        # handed a containing mapping; rendered as before.
+        return _settings_failure(materialized, str(exc))
 
     return PhaseReport(
         artifact=LoadedRuntime(materialized=materialized, settings=runtime_settings),

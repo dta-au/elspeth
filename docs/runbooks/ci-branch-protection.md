@@ -6,8 +6,8 @@ The ruleset also requires five `ci.yaml` jobs directly by name:
 contention proofs)`, `Static analysis` and `State-engine catalog and selector
 validation`. `Integration Tests` runs on push only, by design, so a pull
 request's head commit is also pushed to a `release/**` branch before merge.
-The composer redaction policy gate is a separate governance check because it
-lives in its own workflow.
+CodeQL runs in its own workflow and is not a required status check (ruleset
+updated 2026-11-24).
 
 ## Required Repository Rules
 
@@ -22,25 +22,13 @@ The `main` ruleset should enforce:
 - `Integration Tests`, `Combined coverage`, `Testcontainer (PostgreSQL
   contention proofs)`, `Static analysis` and `State-engine catalog and
   selector validation` required before merge
-- `redaction-gate` from the `composer-redaction-gate` workflow required before
-  merge
+- no other required status checks (`CodeQL` is not required)
 - Copilot code review optional
 
-The `composer-redaction-gate` workflow is intentionally not declaratively
-path-filtered. It starts for every pull request targeting `main`, `master`, or
-an `RC*` branch, then its first shell step checks whether any
-redaction-sensitive files changed. If none changed, the job exits successfully
-with a "gate not applicable" summary. This always-starts/shell-skips shape
-keeps the status check available for branch protection without leaving unrelated
-PRs blocked on a skipped required workflow.
+## CODEOWNERS and Redaction-Sensitive Changes
 
-## CODEOWNERS Compensating Control
-
-This repository is owned by a personal account, so a team-based CODEOWNERS rule
-such as `@elspeth/security` is not available. Redaction-sensitive changes are
-covered by `.github/workflows/composer-redaction-gate.yml`, which requires the
-appropriate redaction-direction label and weakening rationale when the redaction
-snapshot shrinks.
+This repository does not use a team-based CODEOWNERS rule for
+redaction-sensitive changes.
 
 ## Verification
 
@@ -68,12 +56,10 @@ Acceptance check:
 
 - `main` reports `protected: true`
 - the active branch ruleset targets `~DEFAULT_BRANCH`
-- the ruleset includes a required status check for `CI Success`
-- the ruleset includes required status checks for `Integration Tests`,
-  `Combined coverage`, `Testcontainer (PostgreSQL contention proofs)`,
-  `Static analysis` and `State-engine catalog and selector validation`
-- the ruleset includes the `redaction-gate` job from
-  `.github/workflows/composer-redaction-gate.yml` as a required status check
+- the ruleset's required status checks are exactly these six contexts:
+  `CI Success`, `Integration Tests`, `Combined coverage`, `Testcontainer
+  (PostgreSQL contention proofs)`, `Static analysis` and `State-engine catalog
+  and selector validation`
 - pull-request rules remain active, with
   `require_extra_approval_for_unattributed_changes: true`
 - `strict_required_status_checks_policy` is `true`

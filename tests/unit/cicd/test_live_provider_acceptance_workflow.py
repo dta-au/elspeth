@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import tomllib
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -57,6 +58,12 @@ def _run_blocks(job: dict[str, Any]) -> str:
     return "\n".join(str(step["run"]) for step in job["steps"] if "run" in step)
 
 
+# Each test that starts this child pytest is marked timing_sensitive: the child
+# must finish inside a wall-clock budget, and a busy host can push it past the
+# budget while the live-provider policy under test still holds.
+_CHILD_BUDGET_SECONDS = 60
+
+
 def _run_synthetic_pytest(
     tmp_path: Path,
     source: str,
@@ -96,15 +103,25 @@ def _run_synthetic_pytest(
         command.append("--run-live-provider")
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join((str(REPO_ROOT / "src"), str(REPO_ROOT)))
-    return subprocess.run(
-        command,
-        cwd=tmp_path,
-        env=env,
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
+    started = time.monotonic()
+    try:
+        return subprocess.run(
+            command,
+            cwd=tmp_path,
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=_CHILD_BUDGET_SECONDS,
+        )
+    except subprocess.TimeoutExpired as expired:
+        arrived = bool(expired.stdout or expired.stderr)
+        expired.add_note(
+            f"the child pytest was stopped at its {_CHILD_BUDGET_SECONDS} s budget after "
+            f"{time.monotonic() - started:.1f} s; child output arrived: {arrived}. "
+            "A budget stop says the host was too busy to finish the child, not that the live-provider policy failed."
+        )
+        raise
 
 
 def test_live_provider_marker_is_strict_and_default_deselected() -> None:
@@ -115,6 +132,7 @@ def test_live_provider_marker_is_strict_and_default_deselected() -> None:
     assert "not live_provider" in marker_expression
 
 
+@pytest.mark.timing_sensitive
 def test_default_deselection_ignores_plausible_dotenv_credentials(tmp_path: Path) -> None:
     result = _run_synthetic_pytest(
         tmp_path,
@@ -127,6 +145,7 @@ def test_default_deselection_ignores_plausible_dotenv_credentials(tmp_path: Path
     assert "live node executed" not in result.stdout + result.stderr
 
 
+@pytest.mark.timing_sensitive
 def test_explicit_marker_selection_without_cli_gate_is_refused_even_with_dotenv(tmp_path: Path) -> None:
     result = _run_synthetic_pytest(
         tmp_path,
@@ -140,6 +159,7 @@ def test_explicit_marker_selection_without_cli_gate_is_refused_even_with_dotenv(
     assert "provider boundary reached" not in result.stdout + result.stderr
 
 
+@pytest.mark.timing_sensitive
 @pytest.mark.parametrize("remote_marker", ("live_aws", "slow"))
 def test_collection_rejects_remote_service_node_without_live_provider(tmp_path: Path, remote_marker: str) -> None:
     result = _run_synthetic_pytest(

@@ -87,7 +87,7 @@ async def test_refused_write_never_becomes_recovery_snapshot(tmp_path: Path, ope
                     operation_epoch=running.session_operation_context.fence.operation_epoch,
                     tool_call_id=f"refused-{mutation}",
                     tool_name=tool,
-                    status="refused",
+                    status="failed",
                     arguments_canonical="{}",
                     result_canonical="{}",
                 ),
