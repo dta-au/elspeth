@@ -563,6 +563,14 @@ def run_end_of_input_barrier_flush(
                         f"These tokens would never reach a terminal state."
                     )
 
+        # A forced close must not run ahead of a group failure that has not
+        # yet reached its enclosing closer. The intake passes at the top of
+        # the loop stage the parked verdict and then tell the closer, one pass
+        # each per nesting level. Forcing the closer first would close its
+        # group as incomplete and leave the lost member with no loss record.
+        if processor.owes_escalation():
+            continue
+
         if coalesce_executor is not None:
             flush_coalesce_pending(
                 coalesce_executor=coalesce_executor,
@@ -602,7 +610,9 @@ def run_end_of_input_barrier_flush(
                 # before terminal run accounting, including on resume.
                 intake_results = processor.run_barrier_intake(ctx)
                 accumulate_row_outcomes(intake_results, counters, pending_tokens)
-            if not processor.has_blocked_barrier_work():
+            # The flush above can itself fail a group whose verdict still has
+            # to reach an enclosing closer; the next round's intake carries it.
+            if not processor.has_blocked_barrier_work() and not processor.owes_escalation():
                 return
 
     collector_detail = ""
@@ -610,6 +620,7 @@ def run_end_of_input_barrier_flush(
         collector_detail = f" Collector members still buffered in memory: {collector_executor.buffered_member_count()}."
     raise OrchestrationInvariantError(
         f"End-of-input barrier flush for run '{processor.run_id}' did not converge within "
-        f"{flush_iteration_bound} intake/flush rounds; durable BLOCKED barrier holds remain. "
+        f"{flush_iteration_bound} intake/flush rounds; durable BLOCKED barrier holds or group failures not yet "
+        "carried to their enclosing closer remain. "
         f"Possible barrier cycle or a flush that re-deposits its own inputs.{collector_detail}"
     )

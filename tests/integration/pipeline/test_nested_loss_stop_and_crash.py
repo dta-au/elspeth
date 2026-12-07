@@ -316,14 +316,19 @@ _REFUSED_FAULTS = {_HELD_NOTHING: 5}
 
 
 def _build(
-    root: Path, shape: str, *, purpose: SinkEffectExecutionPurpose = SinkEffectExecutionPurpose.FRESH, database_url: str | None = None
+    root: Path,
+    shape: str,
+    *,
+    purpose: SinkEffectExecutionPurpose = SinkEffectExecutionPurpose.FRESH,
+    database_url: str | None = None,
+    docs: list[dict[str, Any]] = _DOCS,
 ) -> dict[str, Any]:
     """Build the pipeline through the production path, with every object new."""
     settings_yaml, _loses = _SHAPES[shape]
     root.mkdir(parents=True, exist_ok=True)
     input_path = root / "docs.jsonl"
     if purpose is SinkEffectExecutionPurpose.FRESH:
-        input_path.write_text("\n".join(json.dumps(doc) for doc in _DOCS) + "\n")
+        input_path.write_text("\n".join(json.dumps(doc) for doc in docs) + "\n")
     settings = load_settings_from_yaml_string(settings_yaml.format(input_path=input_path, out_path=root / "out.jsonl"))
     with passthrough_batch_plugins():
         bundle = instantiate_plugins_from_config(settings, preflight_mode=True, sink_effect_purpose=purpose)
@@ -429,9 +434,6 @@ def _leased_claims(env: dict[str, Any]) -> int:
         return len(conn.execute(select(token_work_items_table.c.work_item_id).where(token_work_items_table.c.status == "leased")).all())
 
 
-@pytest.mark.xfail(
-    strict=True, reason="A group verdict parked with no member held is never escalated. Owned by the barrier-restore work in 0.8.20."
-)
 def test_an_inner_group_that_loses_every_branch_settles_its_enclosing_member(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     shape = "coalesce-in-coalesce-losing-both-settled-at-once"
     monkeypatch.setattr(ValueTransform, "process", _lose(_SHAPES[shape][1], ValueTransform.process))
@@ -441,6 +443,84 @@ def test_an_inner_group_that_loses_every_branch_settles_its_enclosing_member(tmp
 
     assert _status(env) == "completed_with_failures"
     assert _undecided_tokens(env) == []
+    # The enclosing group failed because its member was lost, not because the end of input forced it.
+    assert len(_escalated_losses(env)) == 1
+    assert _record(env, tmp_path, shape)[-1] == ((("branch_lost:outer_a", ("outer_b",)), 1),)
+
+
+def _loses_both_inner_branches_of(row_id: int) -> Loses:
+    return lambda transform, row: _both_inner_branches(transform, row) and row["id"] == row_id
+
+
+_TWO_DOCS = [*_DOCS, {"id": 2, "value": 20, "items": [3, 4], "more": [9, 10]}]
+
+# A third bound level inside inner_a1: its own fork and require_all coalesce, which then
+# stands as inner_a1's branch at merge_inner.
+_THIRD_LEVEL = (
+    _HEAD.rstrip("\n")
+    + _INNER_FORK.replace("\ntransforms:", "")
+    + """
+  - name: deep_fork
+    input: inner_a1
+    condition: "True"
+    routes: {{"true": fork, "false": discard}}
+    fork_to: [deep_x1, deep_x2]
+transforms:"""
+    + _mark("mark_x1", "deep_x1", "in_x1", "x1")
+    + _mark("mark_x2", "deep_x2", "in_x2", "x2")
+    + _mark("mark_a2", "inner_a2", "in_a2", "a2")
+    + _PROMPT_BRANCH
+    + """
+coalesce:
+  - name: merge_deep
+    branches: {{deep_x1: in_x1, deep_x2: in_x2}}
+    policy: require_all
+    merge: nested
+  - name: merge_inner
+    branches: {{inner_a1: merge_deep, inner_a2: in_a2}}
+    policy: require_all
+    merge: nested"""
+    + _OUTER_COALESCE.replace("INNER", "merge_inner")
+)
+
+
+def _every_branch_below_outer_a(transform: ValueTransform, _row: object) -> bool:
+    return transform._operations[0].expression in {"'x1'", "'x2'", "'a2'"}
+
+
+@pytest.mark.parametrize("losing_row", [1, 2], ids=["losing-row-released-first", "losing-row-released-last"])
+def test_one_row_that_loses_every_inner_branch_fails_only_its_own_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, losing_row: int
+) -> None:
+    """The end-of-input batch releases both rows; the row that loses both inner branches fails alone, wherever it is released."""
+    shape = "coalesce-in-coalesce-losing-both-settled-at-once"
+    monkeypatch.setattr(ValueTransform, "process", _lose(_loses_both_inner_branches_of(losing_row), ValueTransform.process))
+    env = _build(tmp_path, shape, docs=_TWO_DOCS)
+
+    _run(env, threading.Event())
+
+    assert _status(env) == "completed_with_failures"
+    assert _undecided_tokens(env) == []
+    assert len(_escalated_losses(env)) == 1
+    assert _record(env, tmp_path, shape)[-1] == ((("branch_lost:outer_a", ("outer_b",)), 1),)
+    written = [json.loads(line) for line in (tmp_path / "out.jsonl").read_text().splitlines()]
+    assert [row["outer_b"]["id"] for row in written] == [3 - losing_row]
+
+
+def test_a_failure_three_levels_deep_settles_the_outermost_member(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each level's failure reaches the next closer one intake pass after it is recorded, so the end of input waits for all of them."""
+    shape = "coalesce-in-coalesce-in-coalesce-losing-every-branch"
+    monkeypatch.setitem(_SHAPES, shape, (_THIRD_LEVEL, _every_branch_below_outer_a))
+    monkeypatch.setattr(ValueTransform, "process", _lose(_every_branch_below_outer_a, ValueTransform.process))
+    env = _build(tmp_path, shape)
+
+    _run(env, threading.Event())
+
+    assert _status(env) == "completed_with_failures"
+    assert _undecided_tokens(env) == []
+    # inner_a1 at merge_inner and outer_a at merge_outer, each escalated once
+    assert len(_escalated_losses(env)) == 2
+    assert ((("branch_lost:outer_a", ("outer_b",)), 1)) in _record(env, tmp_path, shape)[-1]
 
 
 @pytest.mark.parametrize("shape", [*_SETTLED_AT_ONCE, _HELD_NOTHING])

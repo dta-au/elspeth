@@ -64,6 +64,9 @@ class _CollectorOnlyProcessor:
     def has_blocked_barrier_work(self) -> bool:
         return self.blocked_rows > 0
 
+    def owes_escalation(self) -> bool:
+        return False
+
     def get_aggregation_buffer_count(self, node_id: Any) -> int:
         raise AssertionError("no aggregation in a collector-only pipeline")
 
