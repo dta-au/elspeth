@@ -806,7 +806,7 @@ files:
     dict[str, Any]: 24
     dict[str, object]: 2
   src/elspeth/web/composer/pipeline_proposal.py:
-    Mapping[str, Any]: 14
+    Mapping[str, Any]: 13
     dict[str, Any]: 2
   src/elspeth/web/composer/planner_authoring_aids.py:
     Mapping[str, object]: 5
@@ -1076,10 +1076,10 @@ files:
   src/elspeth/web/shareable_reviews/service.py:
     dict[str, object]: 1
 totals:
-  Mapping[str, Any]: 791
+  Mapping[str, Any]: 790
   Mapping[str, object]: 310
   MutableMapping[str, Any]: 9
   boundary: 69
   dict[str, Any]: 980
   dict[str, object]: 391
-  soft: 2481
+  soft: 2480

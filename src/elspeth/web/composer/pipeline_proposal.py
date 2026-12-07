@@ -331,7 +331,7 @@ def _owned_composition_state_spec_entries(payload: Mapping[str, Any]) -> tuple[t
     return tuple(entries)
 
 
-def _reject_undeclared_owned_composition_state_fields(payload: Mapping[str, Any]) -> None:
+def _reject_undeclared_owned_composition_state_fields(entries: tuple[tuple[Any, type], ...]) -> None:
     """Preserve the authority-specific refusal for undeclared record keys.
 
     Each spec's admission keys match its declared fields, as pinned by
@@ -340,7 +340,7 @@ def _reject_undeclared_owned_composition_state_fields(payload: Mapping[str, Any]
     restored state. This preflight ensures both views account for the same
     declared record fields before nested value admission.
     """
-    for entry, spec in _owned_composition_state_spec_entries(payload):
+    for entry, spec in entries:
         if set(entry) - {field.name for field in dataclass_fields(spec)}:
             raise AuditIntegrityError("owned composition-state authority carries a field the composer state model does not define")
 
@@ -404,7 +404,7 @@ def restore_owned_composition_state_authority(
     else:
         detached = authority
     state_payload = {key: value for key, value in detached.items() if key != "authority_kind"}
-    _reject_undeclared_owned_composition_state_fields(state_payload)
+    _reject_undeclared_owned_composition_state_fields(_owned_composition_state_spec_entries(state_payload))
     try:
         try:
             state = CompositionState.from_dict({**state_payload, "version": version})
