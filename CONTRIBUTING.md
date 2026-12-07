@@ -133,6 +133,8 @@ apply to your change.
 
 ### Whole-tree gates
 
+The sample connection surface gate under `tests/unit/architecture/` compares shipped connection examples with each registered plugin's admission set and checks that test deployment values remain distinct.
+
 A large share of the test suite asserts over the **entire tree with exact
 expected sets**: the set of dynamic-attribute sites, the set of unadjudicated
 `getattr` probes, the count of registered plugins, the bytes of a golden file,
