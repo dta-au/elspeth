@@ -32,13 +32,15 @@ from sqlalchemy import select, update
 from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
+from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose, SinkEffectInputKind
 from elspeth.core.checkpoint import CheckpointManager
+from elspeth.core.checkpoint.recovery import RecoveryManager
 from elspeth.core.config import CheckpointSettings
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
-from elspeth.core.landscape.schema import group_losses_table, node_states_table, token_work_items_table
+from elspeth.core.landscape.schema import group_losses_table, node_states_table, runs_table, token_work_items_table
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator
 from elspeth.engine.orchestrator.preflight import (
@@ -48,6 +50,7 @@ from elspeth.engine.orchestrator.preflight import (
     sink_effect_modes_from_runtime_bindings,
     validate_pipeline_sink_effect_capabilities,
 )
+from elspeth.engine.orchestrator.run_status import assert_bound_groups_settled_from_audit
 from elspeth.plugins.infrastructure.runtime_factory import instantiate_plugins_from_config
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from tests.fixtures.passthrough_batch_plugins import passthrough_batch_plugins
@@ -259,6 +262,14 @@ def _both_inner_branches(transform: ValueTransform, _row: object) -> bool:
     return transform._operations[0].expression in {"'a1'", "'a2'"}
 
 
+def _both_collector_items(transform: ValueTransform, row: Any) -> bool:
+    return transform._operations[0].expression == "row['item'] * 10" and row["item"] in {1, 2}
+
+
+def _both_outer_branches(transform: ValueTransform, row: Any) -> bool:
+    return _both_inner_branches(transform, row) or transform._operations[0].expression == "'b'"
+
+
 _FINALIZE = _mark("finalize", "union_release", "out", "done")
 _OUTER_COALESCE_OVER_SCOPE = "\ncoalesce:" + _OUTER_COALESCE.replace("INNER", "stitched")
 
@@ -294,6 +305,9 @@ _SHAPES: dict[str, tuple[str, Loses]] = {
     # every inner branch lost: the inner group fails holding no member
     "coalesce-in-coalesce-losing-both": (_nested_fork(late_sibling=True), _both_inner_branches),
     "coalesce-in-coalesce-losing-both-settled-at-once": (_nested_fork(late_sibling=False), _both_inner_branches),
+    "coalesce-in-coalesce-losing-first": (_nested_fork(late_sibling=True), _writes("a1")),
+    "collector-in-coalesce-losing-all": (_nested_scope(late_sibling=True) + _OUTER_COALESCE_OVER_SCOPE, _both_collector_items),
+    "both-outer-branches-lost": (_nested_fork(late_sibling=False), _both_outer_branches),
 }
 
 _MERGES_WHAT_IT_HAS = ["coalesce-in-best-effort-coalesce", "collector-in-best-effort-coalesce"]
@@ -304,14 +318,11 @@ _SETTLED_AT_ONCE = [
     "collector-in-row-union-settled-at-once",
 ]
 
-# An inner group that fails while it holds no member only parks its verdict in memory; a later
-# intake pass writes the enclosing member's loss, and the end of input waits for that pass. A
-# stop or a fault before it loses the parked verdict, and the resume check then refuses, naming
-# the member that can never settle. That refusal is loud and is counted exactly here; every
-# other point of the shape is compared.
+# A failed inner group can be rebuilt from durable member losses. Every stop and
+# fault cut must either leave the source unread or resume to the control record.
 _HELD_NOTHING = "coalesce-in-coalesce-losing-both"
-_REFUSED_STOPS = {_HELD_NOTHING: 1}
-_REFUSED_FAULTS = {_HELD_NOTHING: 5}
+_REFUSED_STOPS: dict[str, int] = {}
+_REFUSED_FAULTS: dict[str, int] = {}
 
 
 def _build(
@@ -487,6 +498,9 @@ def _every_branch_below_outer_a(transform: ValueTransform, _row: object) -> bool
     return transform._operations[0].expression in {"'x1'", "'x2'", "'a2'"}
 
 
+_SHAPES["coalesce-depth-three-losing-all"] = (_THIRD_LEVEL, _every_branch_below_outer_a)
+
+
 @pytest.mark.parametrize("losing_row", [1, 2], ids=["losing-row-released-first", "losing-row-released-last"])
 def test_one_row_that_loses_every_inner_branch_fails_only_its_own_row(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, losing_row: int
@@ -563,7 +577,7 @@ def test_a_failure_three_levels_deep_in_the_row_released_last_fails_only_that_ro
     assert [row["outer_b"]["id"] for row in written] == [1]
 
 
-@pytest.mark.parametrize("shape", [*_SETTLED_AT_ONCE, _HELD_NOTHING])
+@pytest.mark.parametrize("shape", [*_SETTLED_AT_ONCE, _HELD_NOTHING, "both-outer-branches-lost"])
 def test_a_stop_that_leaves_nothing_to_do_is_not_interrupted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_property: Callable[[str, object], None], shape: str
 ) -> None:
@@ -713,7 +727,29 @@ class _FaultAtRead(threading.Event):
         return super().is_set()
 
 
-@pytest.mark.parametrize("shape", [*_OPEN_ENCLOSING_GROUP, _HELD_NOTHING])
+def test_entry_accepts_recoverable_group_while_terminal_refuses_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shape = _HELD_NOTHING
+    monkeypatch.setattr(ValueTransform, "process", _lose(_SHAPES[shape][1], ValueTransform.process))
+    env = _build(tmp_path, shape)
+    with pytest.raises(_ProcessFault):
+        _run(env, _FaultAtRead(119))
+    with env["db"].connection() as conn:
+        run_id = str(conn.execute(select(runs_table.c.run_id)).scalar_one())
+    assert RecoveryManager(env["db"], env["checkpoints"]).can_resume(run_id, env["graph"]).can_resume
+    with pytest.raises(OrchestrationInvariantError, match="never settled"):
+        assert_bound_groups_settled_from_audit(env["db"], run_id, env["graph"])
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        *_OPEN_ENCLOSING_GROUP,
+        _HELD_NOTHING,
+        "coalesce-in-coalesce-losing-first",
+        "collector-in-coalesce-losing-all",
+        "coalesce-depth-three-losing-all",
+    ],
+)
 def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_property: Callable[[str, object], None], shape: str
 ) -> None:
