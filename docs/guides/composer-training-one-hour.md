@@ -46,7 +46,7 @@ The first principles taught here are ELSPETH's, not computing's.
 
 | # | Item | Why |
 |---|------|-----|
-| 1 | A deployment with a working composer LLM and a required-control implementation (prompt shield + content safety) authorised. | Segment 5's best teaching moment — the auto-wired controls — only fires if the deployment has them. Check `Audit:` shows `Ready` on a known-good session. |
+| 1 | A deployment with a working composer LLM and a required-control implementation (prompt shield + content safety) authorised. | Segment 5's best teaching moment — the planner authors the required controls — only fires if the deployment has them. Check `Audit:` shows `Ready` on a known-good session. |
 | 2 | One trainer account plus one account per participant. Every fresh account starts on the **first-run tutorial**; decide (see §3, Segment 2 variant) whether participants do it as pre-work or skip it. | `App.tsx`: a new account lands on the tutorial, not the composer. |
 | 3 | `examples/threshold_gate/input.csv` on the trainer machine and on each participant's machine (8 rows: id, name, amount, category). | The hands-on build in Segment 3. |
 | 4 | **Pre-built sessions in the trainer account**, one per advanced shape (Segment 6): fork + coalesce with two LLM reviewers; row-union A/B; scope + collector over exploded pages; batch aggregation. Name them so they sort visibly in `Find a session…`. | Planner turns on advanced shapes take real time. Build once, load live. |
@@ -200,7 +200,7 @@ human response after a change commits.
 before the session (~10 min, needs the live LLM and network). Then Segment 2
 can be shorter and you can reference "the assumption callout you saw". **(B)
 Live opener:** run it yourself on a reset account in place of the shell demo —
-it hits web scrape, LLM, auto-wired controls, run, and the audit story in one
+it hits web scrape, LLM, planner-authored required controls, run, and the audit story in one
 pass. Do not do both; do not promise participants a re-run — a completed
 tutorial flow is not re-enterable within the same tutorial session.
 
@@ -322,17 +322,16 @@ that is ELSPETH surfacing the judgement so you can `Change…` it. Quote the
 tutorial: "The LLM made an assumption here … every assumption is surfaced in
 the audit trail, and you can correct it by telling the composer what you meant."
 
-**Slide 20 — The controls you did not ask for.**
+**Slide 20 — The controls the deployment requires.**
 - Look at the graph: a **prompt shield** before the LLM and a **content safety**
-  check after it — nodes you did not author
-- The deployment requires them on every path that carries LLM input/output.
-  ELSPETH wired them and staged a decision card saying so
+  check after it. The planner proposed both nodes.
+- The deployment requires coverage on every path that carries LLM input or output.
 - "Anything fetched from outside is untrusted, and text on a page can be
   written to steer a model." — tutorial shield note
 
 *Notes.* On a deployment where the controls are `required`, an LLM node
-without them is *rejected*, not warned about; the Composer auto-wires the
-deployment's chosen implementation and discloses it. If your deployment has no
+that introduces an uncovered path is *rejected*. The planner has to put the
+deployment’s chosen control in its proposal. If your deployment has no
 shield authorised, the tutorial's caveat is the line to use: "Running an LLM
 over fetched content without a shield is always a high-risk decision, not a
 default." Either way this is the slide where "the LLM is not the authority"

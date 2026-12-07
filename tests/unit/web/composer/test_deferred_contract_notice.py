@@ -928,39 +928,33 @@ def _join_fed_chain(tmp_path: Path) -> CompositionState:
     return replace(state, nodes=tuple(nodes))
 
 
-def test_required_controls_wire_over_a_deferring_join_and_the_wired_graph_is_valid_with_the_notice(tmp_path: Path) -> None:
-    """Wiring (b): every wiring call site re-validates and raises ``AuditIntegrityError`` on an invalid wired graph."""
-    from elspeth.web.composer.required_controls import wire_required_controls_state
+def test_new_required_control_gap_does_not_change_existing_contract_diagnostics(tmp_path: Path) -> None:
+    from elspeth.web.composer.required_controls import required_control_refusal
     from tests.unit.web.composer.test_planner_authoring_aids import _guardrail_profile_view
 
     view, snapshot = _guardrail_profile_view(tmp_path)
     state = _join_fed_chain(tmp_path)
-
-    before = view.validate_composition_state(state).validation
-    wired = wire_required_controls_state(state, snapshot, view)
-    after = view.validate_composition_state(wired).validation
-
-    assert before.is_valid, [entry.to_dict() for entry in before.errors]
-    inserted = [node.plugin for node in wired.nodes if node.id not in {existing.id for existing in state.nodes}]
-    assert inserted, "the REQUIRED controls were wired in"
-    assert after.is_valid, [entry.to_dict() for entry in after.errors]
-    assert _notices(after) == [_join_notice("join_rubric", "rubric_text")]
+    before = state.to_dict()
+    validation = view.validate_composition_state(state).validation
+    assert validation.is_valid, validation.errors
+    assert required_control_refusal(None, state, snapshot, view) is not None
+    assert state.to_dict() == before
+    assert _notices(validation) == [_join_notice("join_rubric", "rubric_text")]
 
 
-def test_a_real_missing_field_still_leaves_the_wired_deferring_chain_invalid(tmp_path: Path) -> None:
-    """Wiring (c): the deferral repairs nothing; a field nobody writes is still refused after wiring."""
-    from elspeth.web.composer.required_controls import wire_required_controls_state
+def test_a_real_missing_field_remains_a_contract_error(tmp_path: Path) -> None:
     from tests.unit.web.composer.test_planner_authoring_aids import _guardrail_profile_view
 
-    view, snapshot = _guardrail_profile_view(tmp_path)
+    view, _ = _guardrail_profile_view(tmp_path)
     state = _join_fed_chain(tmp_path)
     sink = state.outputs[0]
     fields = [*sink.options["schema"]["fields"], "never_written: str"]
     state = replace(state, outputs=(replace(sink, options={**sink.options, "schema": {"mode": "flexible", "fields": fields}}),))
 
-    wired = wire_required_controls_state(state, snapshot, view)
-    after = view.validate_composition_state(wired).validation
-
-    assert not after.is_valid
-    assert any("never_written" in entry.message for entry in after.errors)
-    assert _notices(after) == [_join_notice("join_rubric", "rubric_text")]
+    validation = view.validate_composition_state(state).validation
+    assert not validation.is_valid
+    assert any(
+        entry.error_code == "sink_contract_violation" and entry.contract is not None and "never_written" in entry.contract.missing_fields
+        for entry in validation.errors
+    )
+    assert _notices(validation) == [_join_notice("join_rubric", "rubric_text")]

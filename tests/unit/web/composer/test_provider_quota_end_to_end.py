@@ -261,7 +261,7 @@ async def _run_quota_planner(
             custody_config=custody_config,
             lifecycle=_lifecycle(),
             recorder=recorder,
-            candidate_finalizer=lambda candidate: candidate,
+            candidate_finalizer=lambda _before, _candidate: None,
             provider_service=turn.owner.service,
             provider_owner=turn.owner,
         )

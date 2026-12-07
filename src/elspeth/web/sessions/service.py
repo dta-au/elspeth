@@ -3834,7 +3834,7 @@ class SessionServiceImpl:
                         False,
                     )
                 if authority.row.status != "pending":
-                    raise ValueError(f"Proposal {pid} must be pending to commit; got {authority.row.status!r}")
+                    raise ProposalStateConflictError(f"Proposal {pid} must be pending to commit; got {authority.row.status!r}")
                 if terminal_rows:
                     raise AuditIntegrityError("pending pipeline proposal already has a terminal event")
                 if required_trust_mode is not None:
@@ -4748,7 +4748,7 @@ class SessionServiceImpl:
                     record = replace(authority.row, pipeline_metadata=_pipeline_public_metadata(authority))
                     return PipelineRejectionWriteResult(record, _proposal_event_record_from_row(terminal_rows[0]), False)
                 if authority.row.status != "pending":
-                    raise ValueError(f"Proposal {pid} must be pending to reject; got {authority.row.status!r}")
+                    raise ProposalStateConflictError(f"Proposal {pid} must be pending to reject; got {authority.row.status!r}")
                 if terminal_rows:
                     raise AuditIntegrityError("pending pipeline proposal already has a terminal event")
                 event_id = str(uuid.uuid4())

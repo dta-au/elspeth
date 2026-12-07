@@ -639,9 +639,12 @@ async def _app_commit_graph_review(app: Any, sid: UUID, state: CompositionStateR
     _engine, repository, authority, service, _sid = store
     owner = service.session_operation_owner_instance_id
     request = SendMessageRequest(operation_id=str(uuid4()), content="Explain", state_id=state.id)
-    record, _ = admit(authority, sid, request, actor="forkuser")
+    session = await service.get_session(sid)
+    record, _ = admit(authority, sid, request, actor=session.user_id, provider=session.auth_provider_type)
     (claim,) = authority.claim_next(limit=1)
-    context = repository.start_composer_async_operation(claim, owner_instance_id=owner, lease_seconds=30, auth_provider_type="local")
+    context = repository.start_composer_async_operation(
+        claim, owner_instance_id=owner, lease_seconds=30, auth_provider_type=session.auth_provider_type
+    )
     running = ComposerOperationRunning(claim=claim, session_operation_context=context)
     await service.add_message_with_transcript(
         sid,

@@ -1196,6 +1196,14 @@ export interface ExecutionSecretAck {
 
 // ── API Error Envelope ──────────────────────────────────────────────────────
 
+/** One required control a refusal names (backend `MissingRequiredControl.to_dict()`). */
+export interface MissingRequiredControl {
+  control_capability: "prompt_shield" | "content_safety";
+  control_role: "input" | "output";
+  control_plugin: string;
+  uncovered_llm_steps: number;
+}
+
 /**
  * Typed API error response.
  *
@@ -1213,6 +1221,8 @@ export interface ApiError {
   status: number;
   detail: string;
   error_type?: string;
+  /** The controls a `proposal_required_controls_changed` refusal names; decoded exactly or rejected. */
+  missing_controls?: MissingRequiredControl[];
   /** Message from the typed 409 refusing an earlier-release conversation. */
   earlier_release_conversation?: string;
   /** Scalar identity of an unreadable graph; never a replacement empty graph. */

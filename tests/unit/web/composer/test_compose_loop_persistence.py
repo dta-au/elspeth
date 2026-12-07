@@ -725,47 +725,6 @@ async def test_private_evidence_keeps_original_inline_blob_content_before_audit_
 
 
 @pytest.mark.asyncio
-async def test_private_evidence_keeps_received_ids_when_real_finalizer_rebinds_candidate(
-    composer_service_with_real_sessions: ComposerServiceImpl,
-    fake_llm_one_set_pipeline_tool_call: Any,
-    result_session_id: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    original = await fake_llm_one_set_pipeline_tool_call(None, None)
-    arguments = json.loads(original.tool_batch.calls[0].function.arguments)
-    pipeline = arguments["pipeline"]
-    finalized_ids: list[str] = []
-    real_wire_controls = tool_batch_module.wire_required_controls
-
-    def rename_required_candidate(*args: Any, **kwargs: Any) -> Any:
-        finalized = deep_thaw(real_wire_controls(*args, **kwargs))
-        finalized["nodes"][0]["id"] = "finalized_t1"
-        finalized["edges"][0]["to_node"] = "finalized_t1"
-        finalized_ids.append(finalized["nodes"][0]["id"])
-        return finalized
-
-    monkeypatch.setattr(tool_batch_module, "wire_required_controls", rename_required_candidate)
-    caught = await _capture_tool_batch_rejection(
-        composer_service_with_real_sessions,
-        session_id=result_session_id,
-        response=_tool_batch_response(("private-rebound", "set_pipeline", arguments)),
-    )
-    assert caught is None
-    assert finalized_ids == ["finalized_t1"]
-    sessions_service = composer_service_with_real_sessions._sessions_service
-    assert sessions_service is not None
-    current = await sessions_service.get_current_state(UUID(result_session_id))
-    assert current is not None
-    assert current.nodes is not None
-    assert current.nodes[0]["id"] == "finalized_t1"
-    evidence = _private_evidence_for_call(composer_service_with_real_sessions, result_session_id, "private-rebound")
-    assert evidence.arguments.content == canonical_json(pipeline)
-    assert evidence.authority_arguments is not None
-    assert evidence.authority_arguments.content == composer_authority_canonical_json(pipeline)
-    assert json.loads(evidence.arguments.content)["nodes"][0]["id"] == "t1"
-
-
-@pytest.mark.asyncio
 async def test_private_evidence_keeps_valid_json_rejected_wire_envelope_and_actual_error(
     composer_service_with_real_sessions: ComposerServiceImpl,
     result_session_id: str,

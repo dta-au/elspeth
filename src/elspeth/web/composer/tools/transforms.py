@@ -523,7 +523,7 @@ _UPSERT_NODE_DECLARATION = ToolDeclaration(
         "the call does not re-check them; the `validation` in the result covers the whole graph. Instead of the echo, "
         "the result carries `routing_update` (`id`, `input`, `on_success`, `on_error`), `options_preserved` true, "
         "`reopened_reviews` (`component_id`, `kind`, `user_term`; at most 32) and `reopened_review_count` (all of "
-        "them). A review of what feeds the step (prompt shield), of where an auto-wired control sits, or of a gate's "
+        "them). A review of what feeds the step (prompt shield) or of a gate's "
         "routes re-opens when the rewire changes that fact; each one must be approved again before a run. "
         "Fields are node_type-dependent: "
         "transform/aggregation use plugin+options; "

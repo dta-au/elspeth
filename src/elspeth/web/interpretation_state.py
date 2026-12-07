@@ -80,7 +80,6 @@ REGISTERED_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = frozenset(
         "drop_raw_html_fields",
         "web_scrape_http_identity",
         "prompt_injection_shield_recommendation",
-        "required_control_auto_wired",
         "gate_condition_authored",
     }
 )
@@ -88,11 +87,6 @@ REGISTERED_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = frozenset(
 RAW_HTML_CLEANUP_REVIEW_DRAFT: Final[str] = "Drop the scraped raw HTML and fingerprint fields before saving the output."
 WEB_SCRAPE_HTTP_IDENTITY_USER_TERM: Final[str] = "web_scrape_http_identity"
 PROMPT_SHIELD_USER_TERM: Final[str] = "prompt_injection_shield_recommendation"
-# Acknowledgeable disclosure for a control node the server spliced into the
-# graph because deployment policy makes that control REQUIRED (R2-F10,
-# elspeth-f99655f540). The row rides on the INSERTED node, staged pending by
-# ``web.composer.required_controls.wire_required_controls``.
-REQUIRED_CONTROL_AUTO_WIRED_USER_TERM: Final[str] = "required_control_auto_wired"
 # Planner-authored gate semantics (elspeth-c2c35e52ae). The composer prompt
 # doctrine tells the planner to escalate a gate threshold, category literal, or
 # route direction it CHOSE ITSELF rather than carrying the user's stated value
@@ -106,15 +100,8 @@ REQUIRED_CONTROL_AUTO_WIRED_USER_TERM: Final[str] = "required_control_auto_wired
 # binds on ``node_type == "gate"``.
 GATE_CONDITION_AUTHORED_USER_TERM: Final[str] = "gate_condition_authored"
 
-# The public composer may author only these pipeline-decision rows.  The full
-# registry above also contains server-staged disclosures, so teaching that set
-# to the model would invite it to forge server authority.
-COMPOSER_AUTHORED_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = REGISTERED_PIPELINE_DECISION_USER_TERMS - {
-    REQUIRED_CONTROL_AUTO_WIRED_USER_TERM
-}
-SERVER_STAGED_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = (
-    REGISTERED_PIPELINE_DECISION_USER_TERMS - COMPOSER_AUTHORED_PIPELINE_DECISION_USER_TERMS
-)
+COMPOSER_AUTHORED_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = REGISTERED_PIPELINE_DECISION_USER_TERMS
+SERVER_STAGED_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = frozenset()
 
 
 def is_server_staged_review(kind: object, user_term: object) -> bool:
@@ -124,16 +111,6 @@ def is_server_staged_review(kind: object, user_term: object) -> bool:
         and isinstance(user_term, str)
         and user_term in SERVER_STAGED_PIPELINE_DECISION_USER_TERMS
     )
-
-
-class ServerStagedRequiredControlUserTerm(str):
-    """Nominal in-process authority for a server-staged auto-wire disclosure.
-
-    Public composer payloads can carry only the ordinary string value. The
-    required-control finalizer uses this owned subtype while the candidate is
-    admitted; persisted canonical rows intentionally return to plain JSON
-    strings and use the existing internal-revalidation path thereafter.
-    """
 
 
 def composer_pipeline_decision_user_term_error(*, user_term: str, context: str) -> str | None:
@@ -2261,8 +2238,6 @@ def pipeline_decision_artifact_hash(
         return _raw_html_cleanup_artifact_hash(node, all_nodes)
     if normalized == WEB_SCRAPE_HTTP_IDENTITY_USER_TERM:
         return _web_scrape_http_identity_artifact_hash(node)
-    if normalized == REQUIRED_CONTROL_AUTO_WIRED_USER_TERM:
-        return _required_control_auto_wired_artifact_hash(node)
     if normalized == GATE_CONDITION_AUTHORED_USER_TERM:
         return _gate_condition_authored_artifact_hash(node)
     raise ValueError(f"pipeline_decision_artifact_hash: unknown pipeline_decision user_term {user_term!r}")
@@ -2300,31 +2275,6 @@ def _gate_condition_authored_artifact_hash(node: NodeSpec) -> str:
             "condition": node.condition,
             "routes": dict(node.routes) if node.routes is not None else None,
             "fork_to": list(node.fork_to) if node.fork_to is not None else None,
-        }
-    )
-
-
-def _required_control_auto_wired_artifact_hash(node: NodeSpec) -> str:
-    """Material-scoped hash for the auto-wired required-control disclosure.
-
-    The review acknowledges that the server spliced this control node onto a
-    specific edge because deployment policy requires the control. The hash
-    binds to exactly that adjudication — the inserted node's identity, its
-    plugin, and the edge it occupies (input and on_success). Re-pointing the
-    node to a different edge or swapping the control implementation drifts the
-    acknowledgement; unrelated option edits (thresholds, schema mode) do not
-    change what was inserted where, so they leave the review intact.
-    """
-
-    if node.plugin is None:
-        raise ValueError("pipeline_decision_artifact_hash: required_control_auto_wired requires a plugin-bearing node")
-    return stable_hash(
-        {
-            "review_kind": "required_control_auto_wired",
-            "node_id": node.id,
-            "plugin": node.plugin,
-            "input": node.input,
-            "on_success": node.on_success,
         }
     )
 

@@ -47,11 +47,11 @@ from elspeth.web.composer.pipeline_proposal import (
 )
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.redaction import semantic_redacted_pipeline_arguments_hash
-from elspeth.web.composer.required_controls import wire_required_controls_state
+from elspeth.web.composer.required_controls import required_control_refusal
 from elspeth.web.composer.reviewed_source_authority import (
     resolve_owned_composition_source_authority,
 )
-from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.state import CompositionState, MissingRequiredControl
 from elspeth.web.composer.tools._common import RuntimePreflight, ToolContext, ToolResult
 from elspeth.web.composer.tools._dispatch import execute_tool
 from elspeth.web.composer.tools.sessions import build_set_pipeline_candidate
@@ -260,11 +260,16 @@ class PipelineCommitError(RuntimeError):
         code: str,
         invocation: ComposerToolInvocation | None = None,
         dispatch: PipelineDispatchAuditBinding | None = None,
+        missing_controls: tuple[MissingRequiredControl, ...] = (),
     ) -> None:
         super().__init__(message)
         self.code = code
         self.invocation = invocation
         self.dispatch = dispatch
+        # Set exactly for REQUIRED_CONTROLS_CHANGED: the controls the refusal names.
+        if (code == "REQUIRED_CONTROLS_CHANGED") is not bool(missing_controls):
+            raise ValueError("REQUIRED_CONTROLS_CHANGED carries the missing controls, and only it does")
+        self.missing_controls = missing_controls
 
 
 class PipelineCommitMismatchError(PipelineCommitError):
@@ -557,16 +562,20 @@ async def prepare_pipeline_proposal_commit(
         if candidate_hash != recovery_executor_content_hash:
             raise PipelineCommitMismatchError(None, recovery_dispatch)
 
-    # What the user accepts is what commits. If the controls this deployment
-    # requires, or their availability to this user, changed after the proposal
-    # was made, wiring them now would change the graph the proposal showed;
-    # refuse it whole rather than commit an uncovered graph or add steps.
-    wired_state = await bounded(wire_required_controls_state, candidate.result.updated_state, plugin_snapshot, policy_catalog)
-    if wired_state is not candidate.result.updated_state:
+    # What the user accepts is what commits, and the server never adds a
+    # required control itself. If the controls this deployment requires, or
+    # their availability to this user, differ from when the proposal was made,
+    # the candidate can leave an LLM step without one; refuse it whole and
+    # name the controls rather than commit an uncovered graph.
+    control_refusal = await bounded(
+        required_control_refusal, current_state, candidate.result.updated_state, plugin_snapshot, policy_catalog
+    )
+    if control_refusal is not None:
         raise PipelineCommitError(
-            "pipeline proposal does not show the controls the deployment now requires",
+            control_refusal.message,
             code="REQUIRED_CONTROLS_CHANGED",
             dispatch=recovery_dispatch,
+            missing_controls=control_refusal.missing_controls,
         )
 
     if candidate_hash == composition_content_hash(current_state):

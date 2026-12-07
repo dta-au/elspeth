@@ -14,7 +14,6 @@ from elspeth.plugins.sources.null_source import NullSource
 from elspeth.web.composer.protocol import SchemaViolationCode, ToolArgumentError
 from elspeth.web.composer.redaction import redact_tool_call_arguments
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
-from elspeth.web.composer.required_controls import _parse_candidate_state
 from elspeth.web.composer.state import NodeSpec, OutputSpec, SourceSpec
 from elspeth.web.composer.tool_error_payloads import arg_error_payload
 from elspeth.web.composer.tools._dispatch import get_tool_definitions
@@ -441,7 +440,7 @@ def test_gate_omission_preserves_choice_and_null_clears_to_fail_fast():
     assert cleared.updated_state.nodes[0].on_error is None
 
 
-def test_full_replacement_missing_choices_cannot_be_autowired_or_borrowed():
+def test_full_replacement_missing_choices_cannot_be_borrowed():
     state = replace(
         _empty_state(), sources={"source": SourceSpec(plugin="csv", on_success="rows", options={}, on_validation_failure="discard")}
     )
@@ -451,7 +450,6 @@ def test_full_replacement_missing_choices_cannot_be_autowired_or_borrowed():
         "edges": [],
         "outputs": [{"sink_name": "out", "plugin": "json", "options": {"path": "out.json", "schema": {"mode": "observed"}}}],
     }
-    assert _parse_candidate_state(candidate) is None
     with pytest.raises(ToolArgumentError):
         execute_tool("set_pipeline", candidate, state, _mock_catalog(), validate_arguments=True, raise_schema_argument_errors=True)
     assert state.version == 1
