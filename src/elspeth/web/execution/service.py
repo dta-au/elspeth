@@ -236,6 +236,7 @@ from elspeth.web.sessions.protocol import (
     CompositionStateNotFoundError,
     IllegalRunTransitionError,
     RunAlreadyActiveError,
+    RunNotFoundError,
     RunRecord,
     SessionNotFoundError,
     SessionRunStatus,
@@ -267,7 +268,15 @@ def _preserve_original_on_drain(original: BaseException | None, *, run_id: str, 
     except _DRAIN_RECORDING_REFUSALS as refusal:
         slog.warning("run_recording_deferred_during_drain", run_id=run_id, step=step, refusal_class=type(refusal).__name__)
         if original is not None:
-            raise original from refusal
+            cause, context, suppress_context = original.__cause__, original.__context__, original.__suppress_context__
+            try:
+                raise original
+            finally:
+                # Python updates __context__ when raising an existing object
+                # inside this handler. Keep the original diagnostic chain intact.
+                original.__cause__ = cause
+                original.__context__ = context
+                original.__suppress_context__ = suppress_context
         raise
 
 
@@ -988,6 +997,19 @@ def _operator_exc_message(exc: BaseException) -> str:
         rendered = f"{exc.error_count()} schema contract violation(s)" + (f": {violations}" if violations else "")
         return _bounded_scrubbed_text(rendered)
     return _scrubbed_exception_message(exc)
+
+
+def _log_failure_before_recording(event: str, *, run_id: str, exc: BaseException, failed_node_id: str | None) -> None:
+    """Keep an operator diagnostic when a later drain refuses the audit write."""
+    slog.error(
+        event,
+        run_id=run_id,
+        exc_class=type(exc).__name__,
+        exc_class_chain=_exception_class_chain(exc),
+        exc_message=_operator_exc_message(exc),
+        failed_node_id=failed_node_id,
+        traceback_frames=_structural_traceback_frames(exc),
+    )
 
 
 def _operator_failure_diagnostic(
@@ -3232,6 +3254,7 @@ class ExecutionServiceImpl:
                         session_operation_context=session_operation_context,
                     )
         except BaseException as exc:
+            _log_failure_before_recording("run_pipeline_submission_failed", run_id=str(run_id), exc=exc, failed_node_id=None)
             with _preserve_original_on_drain(exc, run_id=str(run_id), step="submission_failure"):
                 await self._handle_pipeline_submission_failure(
                     run_id,
@@ -5323,15 +5346,29 @@ class ExecutionServiceImpl:
             raise
 
         except ExecutionEnvelopeRefused as exc:
+            _log_failure_before_recording(
+                "run_pipeline_recovery_required",
+                run_id=run_id,
+                exc=exc,
+                failed_node_id=self._lookup_failed_node_id(landscape_db, run_id=run_id).node_id,
+            )
             if resume_existing:
-                self._call_async(
-                    self._mark_recovery_required_unless_settled(run_uuid, session_operation_lease, _recovery_required_reason_for(exc))
-                )
+                with _preserve_original_on_drain(exc, run_id=run_id, step="envelope_resume_record"):
+                    self._call_async(
+                        self._mark_recovery_required_unless_settled(run_uuid, session_operation_lease, _recovery_required_reason_for(exc))
+                    )
             else:
-                self._call_async(self._record_recovery_refusal(run_uuid, session_operation_lease, exc))
+                with _preserve_original_on_drain(exc, run_id=run_id, step="envelope_record"):
+                    self._call_async(self._record_recovery_refusal(run_uuid, session_operation_lease, exc))
             return None
 
         except (NonResumableRunError, _RunRecoveryRequired) as exc:
+            _log_failure_before_recording(
+                "run_pipeline_recovery_required",
+                run_id=run_id,
+                exc=exc,
+                failed_node_id=self._lookup_failed_node_id(landscape_db, run_id=run_id).node_id,
+            )
             if isinstance(exc, NonResumableRunError) and exc.cause is ResumeRefusalCause.RUN_NOT_RUNNING:
                 # A takeover was refused because another process revived the
                 # run first. That process settles it; recording recovery-required
@@ -5353,9 +5390,12 @@ class ExecutionServiceImpl:
                 refusal: ResumeRefusalCause | RecoveryRequiredReason = exc.cause if isinstance(exc, NonResumableRunError) else exc.reason
                 engine_cause = refusal if isinstance(refusal, ResumeRefusalCause) else None
                 try:
-                    settled = self._call_async(self._settle_worker_recovery_refusal(run_uuid, session_operation_lease, engine_cause))
+                    with _preserve_original_on_drain(exc, run_id=run_id, step="recovery_decision"):
+                        settled = self._call_async(self._settle_worker_recovery_refusal(run_uuid, session_operation_lease, engine_cause))
                 except ExecutionEnvelopeRefused as refused:
-                    self._call_async(self._record_recovery_refusal(run_uuid, session_operation_lease, refused))
+                    _log_failure_before_recording("run_pipeline_recovery_required", run_id=run_id, exc=refused, failed_node_id=None)
+                    with _preserve_original_on_drain(refused, run_id=run_id, step="recovery_decision_refusal_record"):
+                        self._call_async(self._record_recovery_refusal(run_uuid, session_operation_lease, refused))
                     return None
                 if settled is WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY:
                     _log_refusal_deferred(run_id, engine_refusal=engine_cause is not None, refusal=refusal)
@@ -5370,19 +5410,23 @@ class ExecutionServiceImpl:
             if resume_existing:
                 # A user cancel committed after the decision is never
                 # overwritten: the write yields and the decision is taken once more.
-                if not self._call_async(self._mark_recovery_required_unless_cancelled(run_uuid, session_operation_lease, refusal_reason)):
-                    self._call_async(self._decide_again_after_a_late_cancel(run_uuid, session_operation_lease, engine_cause, refusal))
+                with _preserve_original_on_drain(exc, run_id=run_id, step="recovery_resume_record"):
+                    if not self._call_async(
+                        self._mark_recovery_required_unless_cancelled(run_uuid, session_operation_lease, refusal_reason)
+                    ):
+                        self._call_async(self._decide_again_after_a_late_cancel(run_uuid, session_operation_lease, engine_cause, refusal))
                 return None
-            self._call_async(
-                run_sync_in_worker(
-                    self._session_service.session_operation_authority.mutate,
-                    session_operation_context,
-                    lambda tx: tx.runs.mark_recovery_required(
-                        run_id=run_uuid,
-                        reason=refusal_reason,
-                    ),
+            with _preserve_original_on_drain(exc, run_id=run_id, step="recovery_record"):
+                self._call_async(
+                    run_sync_in_worker(
+                        self._session_service.session_operation_authority.mutate,
+                        session_operation_context,
+                        lambda tx: tx.runs.mark_recovery_required(
+                            run_id=run_uuid,
+                            reason=refusal_reason,
+                        ),
+                    )
                 )
-            )
             return None
 
         except GracefulShutdownError as gse:
@@ -5394,7 +5438,12 @@ class ExecutionServiceImpl:
                 raise
             # Orchestrator detected shutdown during processing and raised
             # after flushing in-progress work. Finalize → status → broadcast.
-            slog.warning("run_pipeline_graceful_shutdown", run_id=run_id, exc_class=type(gse).__name__)
+            _log_failure_before_recording(
+                "run_pipeline_graceful_shutdown",
+                run_id=run_id,
+                exc=gse,
+                failed_node_id=self._lookup_failed_node_id(landscape_db, run_id=run_id).node_id,
+            )
             with _preserve_original_on_drain(gse, run_id=run_id, step="shutdown_finalize"):
                 outputs_finalized = self._finalize_output_blobs(
                     run_id,
@@ -5440,7 +5489,15 @@ class ExecutionServiceImpl:
             terminal_event_persisted = True
             return _RUN_PIPELINE_GRACEFUL_SHUTDOWN_HANDLED
 
+        except (SessionNotFoundError, CompositionStateNotFoundError, RunNotFoundError):
+            # Stored-row absence remains a named failure, never a return from
+            # the broad failure handler's recovery-required branches.
+            raise
+
         except BaseException as exc:
+            exc_is_signal = isinstance(exc, (KeyboardInterrupt, SystemExit))
+            failed_node_id = None if exc_is_signal else self._lookup_failed_node_id(landscape_db, run_id=run_id).node_id
+            _log_failure_before_recording("run_pipeline_failed", run_id=run_id, exc=exc, failed_node_id=failed_node_id)
             if bridged_run.unsettled is not None:
                 # As above: no failure handling while a call's outcome is unknown.
                 raise
@@ -5457,15 +5514,17 @@ class ExecutionServiceImpl:
                 if resume_existing:
                     # A resume's late refusal takes the same decision as its
                     # prechecks: an ended run is left to the recovery pass.
-                    self._call_async(self._mark_recovery_required_unless_settled(run_uuid, session_operation_lease, reason))
+                    with _preserve_original_on_drain(exc, run_id=run_id, step="late_resume_record"):
+                        self._call_async(self._mark_recovery_required_unless_settled(run_uuid, session_operation_lease, reason))
                     return None
-                self._call_async(
-                    run_sync_in_worker(
-                        self._session_service.session_operation_authority.mutate,
-                        session_operation_context,
-                        lambda tx: tx.runs.mark_recovery_required(run_id=run_uuid, reason=reason),
+                with _preserve_original_on_drain(exc, run_id=run_id, step="late_recovery_record"):
+                    self._call_async(
+                        run_sync_in_worker(
+                            self._session_service.session_operation_authority.mutate,
+                            session_operation_context,
+                            lambda tx: tx.runs.mark_recovery_required(run_id=run_uuid, reason=reason),
+                        )
                     )
-                )
                 return None
             if not sink_effect_gate_passed and isinstance(exc, SinkEffectCapabilityError):
                 raise
@@ -5473,9 +5532,6 @@ class ExecutionServiceImpl:
             # B7 fix: Catch BaseException (not Exception) to handle
             # KeyboardInterrupt, SystemExit, and OOM-triggered exceptions.
             # Without this, the Run record stays in 'running' forever.
-
-            # Record the original failure before a bridged cleanup can be refused.
-            slog.error("run_pipeline_failure_before_recording", run_id=run_id, exc_class=type(exc).__name__)
 
             # Finalize blobs first — before any terminal event surfaces.
             with _preserve_original_on_drain(exc, run_id=run_id, step="failure_finalize"):
@@ -5505,26 +5561,6 @@ class ExecutionServiceImpl:
             # to open an audit read or do avoidable work.  A signal-killed run
             # therefore reports ``node_id=None``, which is honest — the run
             # was interrupted, not failed at a node.
-            exc_is_signal = isinstance(exc, (KeyboardInterrupt, SystemExit))
-            failed_node_id: str | None = None
-            if not exc_is_signal:
-                failed_node_id = self._lookup_failed_node_id(landscape_db, run_id=run_id).node_id
-                # Unconditional (both terminality branches below): this is the
-                # only channel carrying the scrubbed message, the failing node,
-                # and the frame list.  It is NOT a duplicate of
-                # ``_on_pipeline_done``'s safety net — that callback fires from
-                # the Future with no run_id, no node id, and no Landscape
-                # handle, so it can only ever emit the class chain.
-                slog.error(
-                    "run_pipeline_failed",
-                    run_id=run_id,
-                    exc_class=type(exc).__name__,
-                    exc_class_chain=_exception_class_chain(exc),
-                    exc_message=_operator_exc_message(exc),
-                    failed_node_id=failed_node_id,
-                    traceback_frames=_structural_traceback_frames(exc),
-                )
-
             # elspeth-879f6de6bd: when an exception fires AFTER the success
             # path has already committed a terminal status (post-completion
             # broadcast crash, audit-write failure, telemetry exhaustion,
