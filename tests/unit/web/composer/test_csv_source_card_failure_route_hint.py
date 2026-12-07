@@ -20,10 +20,8 @@ from tests.unit.web.composer.test_tools import (
     execute_tool,
 )
 
-_HINT = (
-    "Raw CSV config and set_pipeline require on_validation_failure (a quarantine sink name or 'discard' for audited drops). "
-    "With set_source_from_blob, provide it for a new source or omit it to keep the existing source's route."
-)
+_PIPELINE_HINT = "Raw CSV config submitted through set_pipeline requires on_validation_failure"
+_BLOB_HINT = "With set_source_from_blob, provide on_validation_failure"
 
 _CSV_OPTIONS = {"path": "rows.csv", "schema": {"mode": "observed"}}
 
@@ -51,7 +49,8 @@ def test_list_sources_serves_the_csv_failure_route_hint() -> None:
     result = execute_tool("list_sources", {}, _empty_state(), create_catalog_service(), validate_arguments=True)
     assert result.success
     [card] = [source for source in _wire("list_sources", result)["data"]["available"] if source["name"] == "csv"]
-    assert _HINT in card["composer_hints"]
+    assert any(_PIPELINE_HINT in hint["text"] and hint["requires_tools"] == ["set_pipeline"] for hint in card["composer_hints"])
+    assert any(_BLOB_HINT in hint["text"] and hint["requires_tools"] == ["set_source_from_blob"] for hint in card["composer_hints"])
 
 
 def test_raw_csv_config_requires_a_route_and_accepts_explicit_discard() -> None:

@@ -38,6 +38,11 @@ class SecretRequirementPayload(TypedDict):
     candidates: list[str]
 
 
+class ComposerHintPayload(TypedDict):
+    text: str
+    requires_tools: list[str]
+
+
 class PluginSummaryPayload(TypedDict, total=False):
     """JSON-ready plugin summary used by ``plugins list``."""
 
@@ -50,7 +55,7 @@ class PluginSummaryPayload(TypedDict, total=False):
     example_use: str | None
     capability_tags: list[str]
     audit_characteristics: list[str]
-    composer_hints: list[str]
+    composer_hints: list[ComposerHintPayload]
     secret_requirements: list[SecretRequirementPayload]
 
 
@@ -63,7 +68,7 @@ class PluginInspectPayload(TypedDict, total=False):
     json_schema: Required[dict[str, object]]
     knob_schema: Required[dict[str, object]]
     config_fields: Required[list[ConfigFieldPayload]]
-    composer_hints: list[str]
+    composer_hints: list[ComposerHintPayload]
     secret_requirements: list[SecretRequirementPayload]
 
 

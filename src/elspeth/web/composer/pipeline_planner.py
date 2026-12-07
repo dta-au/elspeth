@@ -3771,8 +3771,14 @@ async def _plan_pipeline_inner(
         # Fit a copy of the request to the context budget before cache
         # markers, so one request is measured, recorded and sent. ``messages``
         # keeps growing unshed and the transcript owner observes it unshed.
+        from elspeth.web.composer.hint_projection import project_request_messages
+
+        request_messages = project_request_messages(
+            messages,
+            frozenset(tool["function"]["name"] for tool in active_tools),
+        )
         budget_messages, context_budget = _fit_planner_context_budget(
-            messages=messages,
+            messages=request_messages,
             tools=active_tools,
             request_conversation_context=request_conversation_context,
             hatch_transcript_index=hatch_transcript_index,
@@ -4484,7 +4490,14 @@ async def _plan_pipeline_inner(
         hatch_error = error
         hatch_spent = True
         transcript_owner.observe_messages(messages)
+        from elspeth.web.composer.hint_projection import project_hatch_transcript
+
         transcript = transcript_owner.snapshot().with_request_reference("initial_planner_request.intent")
+        hatch_offer = frozenset(
+            tool["function"]["name"]
+            for tool in planner_tool_definitions(discovery_policy, dialect=model_config.escape_hatch_tool_contract_dialect)
+        )
+        transcript = project_hatch_transcript(transcript, hatch_offer)
         hatch_transcript = transcript
         hatch_request = dict(provider_request)
         if (

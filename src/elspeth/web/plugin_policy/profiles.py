@@ -30,7 +30,7 @@ from elspeth.contracts.aws_textract import (
 )
 from elspeth.contracts.azure_ai_search import AZURE_AI_SEARCH_PRIVATE_BINDING_OPTION_NAMES
 from elspeth.contracts.freeze import freeze_fields
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.contracts.wire_visible_identity import reject_operator_required_placeholder_value
@@ -1004,9 +1004,9 @@ class _S3SourceProfileResolver:
             knob_schema={"fields": fields},
             usage_when_not_to_use=_S3_PROFILED_USAGE_WHEN_NOT_TO_USE,
             composer_hints=(
-                "Select an operator-approved S3 source profile and provide only a relative object key.",
-                "The server supplies the profile's private runtime binding.",
-                "Choose the parser, schema, and validation-failure routing for the selected object.",
+                ComposerHint("Select an operator-approved S3 source profile and provide only a relative object key."),
+                ComposerHint("The server supplies the profile's private runtime binding."),
+                ComposerHint("Choose the parser, schema, and validation-failure routing for the selected object."),
             ),
             secret_requirements=(),
             web_config_authority=full_schema.web_config_authority,
@@ -1198,9 +1198,9 @@ class _TextractProfileResolver:
             knob_schema={"fields": fields},
             usage_when_not_to_use=full_schema.usage_when_not_to_use,
             composer_hints=(
-                "Select an operator-approved Textract document profile; the server supplies the private storage binding.",
-                "Rows carry relative object keys in key_field — never bucket names or document locations.",
-                "Choose feature_types and map at least one output field.",
+                ComposerHint("Select an operator-approved Textract document profile; the server supplies the private storage binding."),
+                ComposerHint("Rows carry relative object keys in key_field — never bucket names or document locations."),
+                ComposerHint("Choose feature_types and map at least one output field."),
             ),
             secret_requirements=(),
             web_config_authority=full_schema.web_config_authority,
@@ -1394,9 +1394,11 @@ class _AzureSearchProfileResolver:
             knob_schema={"fields": fields},
             usage_when_not_to_use=_AZURE_SEARCH_PROFILED_USAGE_WHEN_NOT_TO_USE,
             composer_hints=(
-                "This is the Azure RAG plugin: select an operator-approved Azure AI Search profile; the server supplies the private service binding.",
-                "Name an index the chosen profile admits.",
-                "Pair it with an llm transform that reads {output_prefix}__rag_context.",
+                ComposerHint(
+                    "This is the Azure RAG plugin: select an operator-approved Azure AI Search profile; the server supplies the private service binding."
+                ),
+                ComposerHint("Name an index the chosen profile admits."),
+                ComposerHint("Pair it with an llm transform that reads {output_prefix}__rag_context."),
             ),
             secret_requirements=(),
             web_config_authority=full_schema.web_config_authority,

@@ -11,7 +11,7 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Any, Final, Literal, TypedDict, assert_never, final
+from typing import Any, Final, Literal, TypedDict, assert_never, cast, final
 from uuid import UUID
 
 from opentelemetry import metrics
@@ -21,7 +21,7 @@ from sqlalchemy import Engine
 from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
-from elspeth.contracts.plugin_assistance import PluginAssistanceExample
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistanceExample
 from elspeth.contracts.plugin_protocols import SinkProtocol, SourceProtocol, TransformProtocol
 from elspeth.contracts.schema import FieldDefinition, get_aggregation_contract_options, get_raw_schema_config
 from elspeth.contracts.session_operation import SessionOperationContext
@@ -2350,7 +2350,7 @@ class _PluginAssistancePayload(TypedDict):
     summary: str | None
     suggested_fixes: list[str]
     examples: list[_PluginAssistanceExamplePayload]
-    composer_hints: list[str]
+    composer_hints: list[dict[str, str | list[str]]]
 
 
 def _serialize_plugin_assistance_example(example: PluginAssistanceExample) -> _PluginAssistanceExamplePayload:
@@ -2448,7 +2448,7 @@ def _get_plugin_assistance_admitted(
         "summary": assistance.summary,
         "suggested_fixes": list(assistance.suggested_fixes),
         "examples": [_serialize_plugin_assistance_example(ex) for ex in assistance.examples],
-        "composer_hints": list(assistance.composer_hints),
+        "composer_hints": [hint.to_wire() for hint in cast(tuple[ComposerHint, ...], assistance.composer_hints)],
     }
     return _discovery_result(state, payload)
 

@@ -199,6 +199,8 @@ def admitted_result_from_cached_discovery_payload(
     return AdmittedDiscoveryResult(result, response, contract)
 
 
-def make_cache_key(tool_name: str, arguments: dict[str, Any]) -> str:
-    """Build a deterministic cache key from tool name + arguments."""
-    return f"{tool_name}:{json.dumps(arguments, sort_keys=True)}"
+def make_cache_key(tool_name: str, arguments: dict[str, Any], offered: frozenset[str]) -> str:
+    """Build a deterministic key for arguments under the receiving offer."""
+    if type(offered) is not frozenset:
+        raise TypeError("offered tools must be a frozenset")
+    return json.dumps([tool_name, arguments, sorted(offered)], sort_keys=True, separators=(",", ":"))

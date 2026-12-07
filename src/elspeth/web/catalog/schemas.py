@@ -11,9 +11,10 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_serializer, field_validator
 
 from elspeth.contracts.enums import DerivedAuditCharacteristics
+from elspeth.contracts.plugin_assistance import ComposerHint, normalize_composer_hints
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, ControlMode, PluginCapability, WebConfigAuthority
 
 PluginKind = Literal["source", "transform", "sink"]
@@ -85,7 +86,16 @@ class PluginSummary(_StrictResponse):
     # ``plugin_cls.get_agent_assistance(issue_code=None).composer_hints``
     # when the plugin overrides the hook; ``()`` otherwise. Advisory
     # coaching only — not contract, not audit-hashed.
-    composer_hints: tuple[str, ...] = ()
+    composer_hints: tuple[ComposerHint, ...] = ()
+
+    @field_validator("composer_hints", mode="before")
+    @classmethod
+    def _admit_hints(cls, value: object) -> tuple[ComposerHint, ...]:
+        return normalize_composer_hints(value)
+
+    @field_serializer("composer_hints")
+    def _serialize_hints(self, hints: tuple[ComposerHint, ...]) -> list[dict[str, str | list[str]]]:
+        return [hint.to_wire() for hint in hints]
 
     # Secret availability gate for composer discovery. The composer filters
     # plugins with unsatisfied requirements before exposing them to the LLM.
@@ -117,7 +127,16 @@ class PluginSchemaInfo(_StrictResponse):
     # schema (e.g. to introspect config fields before set_source) sees
     # the same hints it would have seen from list_*. Avoids requiring
     # a follow-up get_plugin_assistance call to surface the hints.
-    composer_hints: tuple[str, ...] = ()
+    composer_hints: tuple[ComposerHint, ...] = ()
+
+    @field_validator("composer_hints", mode="before")
+    @classmethod
+    def _admit_hints(cls, value: object) -> tuple[ComposerHint, ...]:
+        return normalize_composer_hints(value)
+
+    @field_serializer("composer_hints")
+    def _serialize_hints(self, hints: tuple[ComposerHint, ...]) -> list[dict[str, str | list[str]]]:
+        return [hint.to_wire() for hint in hints]
 
     # Mirrors PluginSummary.secret_requirements on the full-schema surface so
     # get_plugin_schema and get_plugin_assistance can enforce the same gate.

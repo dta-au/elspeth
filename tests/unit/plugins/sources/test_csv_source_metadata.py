@@ -20,7 +20,7 @@ from tests.fixtures.catalog_reference import (
 def test_csv_assistance_distinguishes_uploaded_samples_from_source_guarantees() -> None:
     assistance = CSVSource.get_agent_assistance(issue_code=None)
     assert assistance is not None
-    hints = "\n".join(assistance.composer_hints)
+    hints = "\n".join(hint.text for hint in assistance.composer_hints)
     assert "case_study_ -> case_study" in hints
     assert "runtime_headers" in hints
     assert "must not author schema.guaranteed_fields" in hints

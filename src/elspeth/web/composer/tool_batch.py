@@ -1033,6 +1033,9 @@ async def run_tool_batch(
     last_validation = acc.last_validation
     last_runtime_preflight = acc.last_runtime_preflight
     advisor_calls_used = acc.advisor_calls_used
+    from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
+
+    offered_tools = frozenset(tool["function"]["name"] for tool in composer_loop_tool_definitions(ctx.tool_contract_dialect))
 
     completion = call_model.completion
     assistant_message = completion.message
@@ -1661,7 +1664,7 @@ async def run_tool_batch(
 
         # Check discovery cache before executing
         if is_cacheable_discovery_tool(tool_name):
-            cache_key = _make_cache_key(tool_name, arguments)
+            cache_key = _make_cache_key(tool_name, arguments, offered_tools)
             if cache_key in discovery_cache:
                 # Cache hit — return cached result, no budget charge.
                 # Audit-recorded with cache_hit=True so the trail
@@ -3678,7 +3681,7 @@ async def run_tool_batch(
 
         # Cached payloads omit rejection entries; only successful discovery is reusable.
         if is_cacheable_discovery_tool(tool_name) and result.success:
-            cache_key = _make_cache_key(tool_name, arguments)
+            cache_key = _make_cache_key(tool_name, arguments, offered_tools)
             discovery_cache[cache_key] = _cached_discovery_payload(admitted_result if admitted_result is not None else result)
 
         llm_messages.append(

@@ -8,6 +8,7 @@ from typing import cast
 from pydantic import JsonValue
 
 from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.plugin_assistance import ComposerHint, admit_composer_hint
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, ControlRole, PluginCapability, WebConfigAuthority
 from elspeth.web.catalog.schemas import AggregationOutputMode, PluginKind, PluginSchemaInfo, PluginSecretRequirement
 from elspeth.web.composer._schema_response_grammar import (
@@ -35,7 +36,7 @@ class PluginSchemaSnapshot:
     json_schema: JSONSchemaSnapshot
     knob_schema: KnobSchemaSnapshot
     usage_when_not_to_use: str | None
-    composer_hints: tuple[str, ...]
+    composer_hints: tuple[ComposerHint, ...]
     secret_requirements: tuple[SchemaSecretRequirement, ...]
     web_config_authority: WebConfigAuthority
     policy_capabilities: tuple[CapabilityDeclaration, ...]
@@ -60,6 +61,13 @@ def _tuple(value: object) -> tuple[object, ...]:
 
 def _texts(value: object) -> tuple[str, ...]:
     return tuple(_text(item) for item in _tuple(value))
+
+
+def _hints(value: object) -> tuple[ComposerHint, ...]:
+    try:
+        return tuple(admit_composer_hint(item) for item in _tuple(value))
+    except (TypeError, ValueError):
+        raise _bad() from None
 
 
 def _secret(value: object, *, owned: bool) -> SchemaSecretRequirement:
@@ -115,7 +123,7 @@ def _snapshot(value: object) -> PluginSchemaSnapshot:
         json_schema,
         knob_schema,
         None if value.usage_when_not_to_use is None else _text(value.usage_when_not_to_use),
-        _texts(value.composer_hints),
+        _hints(value.composer_hints),
         tuple(_secret(item, owned=type(value) is PluginSchemaSnapshot) for item in _tuple(value.secret_requirements)),
         value.web_config_authority,
         tuple(_capability(item) for item in _tuple(value.policy_capabilities)),
@@ -131,7 +139,7 @@ def _encode(value: PluginSchemaSnapshot) -> dict[str, JsonValue]:
         "json_schema": value.json_schema.to_wire(),
         "knob_schema": value.knob_schema.to_wire(),
         "usage_when_not_to_use": value.usage_when_not_to_use,
-        "composer_hints": list(value.composer_hints),
+        "composer_hints": [cast(JsonValue, hint.to_wire()) for hint in value.composer_hints],
         "secret_requirements": [{"field": item.field, "candidates": list(item.candidates)} for item in value.secret_requirements],
         "web_config_authority": value.web_config_authority.value,
         "policy_capabilities": [

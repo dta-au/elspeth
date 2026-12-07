@@ -25,8 +25,57 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
+from typing import cast
 
 from elspeth.contracts.freeze import freeze_fields
+
+
+@dataclass(frozen=True, slots=True)
+class ComposerHint:
+    """Plugin-authored guidance and the tools required to act on it."""
+
+    text: str
+    requires_tools: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        if type(self.text) is not str or not self.text:
+            raise ValueError("composer hint text must be nonempty")
+        if type(self.requires_tools) is not frozenset or any(type(name) is not str for name in self.requires_tools):
+            raise TypeError("composer hint requirements must be a frozenset of tool names")
+        _assert_safe_assistance_text(self.text, "ComposerHint.text")
+
+    def to_wire(self) -> dict[str, str | list[str]]:
+        return {"text": self.text, "requires_tools": sorted(self.requires_tools)}
+
+
+def admit_composer_hint(value: object) -> ComposerHint:
+    """Read an owned hint or the exact current wire shape."""
+    if type(value) is ComposerHint:
+        return value
+    if type(value) not in (dict, MappingProxyType):
+        raise TypeError("composer hint must have text and requires_tools")
+    row = cast(Mapping[str, object], value)
+    if set(row) != {"text", "requires_tools"}:
+        raise TypeError("composer hint must have text and requires_tools")
+    text = row["text"]
+    required = row["requires_tools"]
+    if type(text) is not str or type(required) not in (list, tuple, frozenset):
+        raise TypeError("composer hint wire shape is malformed")
+    required_values = cast(list[str] | tuple[str, ...] | frozenset[str], required)
+    if any(type(name) is not str for name in required_values):
+        raise TypeError("composer hint wire shape is malformed")
+    if len(required_values) != len(set(required_values)):
+        raise ValueError("composer hint requirements must be unique")
+    return ComposerHint(text, frozenset(required_values))
+
+
+def normalize_composer_hints(value: object) -> tuple[ComposerHint, ...]:
+    """Normalize plugin-authored plain hints and current annotated hints."""
+    if type(value) not in (tuple, list):
+        raise TypeError("composer_hints must be a sequence")
+    return tuple(ComposerHint(hint) if type(hint) is str else admit_composer_hint(hint) for hint in cast(Sequence[object], value))
+
 
 _UNSAFE_TEXT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bhttps?://[A-Za-z0-9][^\s`'\"]*", re.IGNORECASE), "raw URL"),
@@ -133,14 +182,14 @@ class PluginAssistance:
     summary: str
     suggested_fixes: tuple[str, ...] = ()
     examples: tuple[PluginAssistanceExample, ...] = ()
-    composer_hints: tuple[str, ...] = ()
+    composer_hints: tuple[ComposerHint | str, ...] = ()
 
     def __post_init__(self) -> None:
         _assert_safe_assistance_value(self.plugin_name, "PluginAssistance.plugin_name")
         _assert_safe_assistance_value(self.issue_code, "PluginAssistance.issue_code")
         _assert_safe_assistance_value(self.summary, "PluginAssistance.summary")
         _assert_safe_assistance_value(self.suggested_fixes, "PluginAssistance.suggested_fixes")
-        _assert_safe_assistance_value(self.composer_hints, "PluginAssistance.composer_hints")
+        object.__setattr__(self, "composer_hints", normalize_composer_hints(self.composer_hints))
         # The type annotations name tuples, but Python does not enforce that —
         # callers can pass lists. freeze_fields coerces list -> tuple
         # (identity-preserving when already a tuple). Element-level dict

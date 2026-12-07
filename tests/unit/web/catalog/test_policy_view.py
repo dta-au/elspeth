@@ -162,7 +162,7 @@ def test_textract_web_summary_schema_and_digest_use_operator_profile() -> None:
     assert "region:" not in summary.example_use
     assert "auth_mode" not in summary.example_use
     assert "bucket" not in summary.example_use
-    rendered_hints = " ".join(summary.composer_hints)
+    rendered_hints = " ".join(hint.text for hint in summary.composer_hints)
     assert "profile" in rendered_hints
     assert "credentials" not in rendered_hints.casefold()
 
@@ -200,7 +200,7 @@ def test_azure_ai_search_web_summary_schema_and_digest_use_operator_profile() ->
     assert "profile: policies" in summary.example_use
     for private_name in _AZURE_SEARCH_PRIVATE_NAMES:
         assert f"{private_name}:" not in summary.example_use
-    assert "Azure RAG" in " ".join((summary.usage_when_to_use or "", *summary.composer_hints))
+    assert "Azure RAG" in " ".join((summary.usage_when_to_use or "", *(hint.text for hint in summary.composer_hints)))
     assert "operator-private-marker" not in summary.model_dump_json()
 
     schema = view.get_schema("transform", "azure_ai_search")
@@ -234,7 +234,7 @@ def test_azure_ai_search_web_assistance_uses_only_profile_guidance() -> None:
 
     assert result.success is True
     payload = result.to_dict()["data"]
-    guidance = " ".join((payload["summary"], *payload["composer_hints"]))
+    guidance = " ".join((payload["summary"], *(hint["text"] for hint in payload["composer_hints"])))
     assert "Azure RAG" in guidance
     assert "profile" in guidance.casefold()
     for private_name in (*_AZURE_SEARCH_PRIVATE_NAMES, "secret_ref", "operator-private-marker"):
@@ -268,7 +268,7 @@ def test_textract_web_assistance_uses_only_profile_guidance() -> None:
 
     assert result.success is True
     payload = result.to_dict()["data"]
-    guidance = " ".join((payload["summary"], *payload["composer_hints"]))
+    guidance = " ".join((payload["summary"], *(hint["text"] for hint in payload["composer_hints"])))
     assert "profile" in guidance.casefold()
     for private_name in (
         "region",
@@ -295,7 +295,7 @@ def test_trained_operator_textract_assistance_retains_raw_configuration_guidance
 
     assert result.success is True
     payload = result.to_dict()["data"]
-    guidance = " ".join((payload["summary"], *payload["composer_hints"]))
+    guidance = " ".join((payload["summary"], *(hint["text"] for hint in payload["composer_hints"])))
     assert "default chain" in guidance
     assert "ELSPETH secret refs" in guidance
     assert "explicit AWS credentials" in guidance
@@ -361,7 +361,7 @@ def test_s3_source_web_discovery_and_assistance_expose_only_profile_safe_authori
         ToolContext(catalog=view, plugin_snapshot=view.snapshot),
     )
     assert result.success is True
-    guidance = " ".join((result.data["summary"], *result.data["composer_hints"]))
+    guidance = " ".join((result.data["summary"], *(hint["text"] for hint in result.data["composer_hints"])))
     assert "profile" in guidance.casefold()
     assert "relative" in guidance.casefold()
     assert "operator-private" not in guidance

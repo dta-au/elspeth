@@ -24,7 +24,7 @@ from pydantic import (
 )
 
 from elspeth.contracts.errors import FrameworkBugError
-from elspeth.contracts.plugin_assistance import PluginAssistanceExample
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistanceExample, admit_composer_hint
 from elspeth.web.composer._response_json import encode_response_json, parse_frozen_response_json, parse_response_json
 from elspeth.web.composer.response_contracts import SelectedResponseContract
 from elspeth.web.composer.state import NodeType
@@ -48,6 +48,9 @@ def _mapping(value: object) -> dict[str, object]:
 
 
 type Strings = Annotated[tuple[str, ...], BeforeValidator(_sequence)]
+type ComposerHints = Annotated[
+    tuple[ComposerHint, ...], BeforeValidator(lambda value, info: tuple(admit_composer_hint(item) for item in _sequence(value, info)))
+]
 type Integers = Annotated[tuple[int, ...], BeforeValidator(_sequence)]
 
 
@@ -167,7 +170,7 @@ class AssistanceResponse(_ResponseRecord):
     summary: str | None
     suggested_fixes: Strings
     examples: Annotated[tuple[AssistanceExample, ...], BeforeValidator(_sequence)]
-    composer_hints: Strings
+    composer_hints: ComposerHints
 
 
 class ModelListResponse(_ResponseRecord):

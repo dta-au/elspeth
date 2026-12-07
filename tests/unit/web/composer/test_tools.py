@@ -3294,7 +3294,7 @@ class TestGetPluginAssistance:
         )
         assert result.success is True
         payload = result.to_dict()["data"]
-        hints = " ".join(payload["composer_hints"])
+        hints = " ".join(hint["text"] for hint in payload["composer_hints"])
 
         assert "columns tells CSVSource how to parse headerless rows" in hints
         assert "downstream DAG validation still needs a field contract" in hints
@@ -3346,7 +3346,7 @@ class TestGetPluginAssistance:
         )
         assert result.success is True
         payload = result.to_dict()["data"]
-        hints = " ".join(payload["composer_hints"])
+        hints = " ".join(hint["text"] for hint in payload["composer_hints"])
 
         assert "JSON sink writes the row it receives" in hints
         assert "schema, format, sink name, and output name do not drop fields" in hints
@@ -3371,7 +3371,7 @@ class TestGetPluginAssistance:
         assert result.success is True
         payload = result.to_dict()["data"]
         assert payload["issue_code"] is None
-        hints = " ".join(payload["composer_hints"])
+        hints = " ".join(hint["text"] for hint in payload["composer_hints"])
         assert "transform" in hints
         assert "not a source" in hints
         assert "url_field" in hints
@@ -3398,7 +3398,7 @@ class TestGetPluginAssistance:
         )
         assert result.success is True
         payload = result.to_dict()["data"]
-        hints = " ".join(payload["composer_hints"])
+        hints = " ".join(hint["text"] for hint in payload["composer_hints"])
 
         assert "passes through upstream row fields" in hints
         assert "fetch_url_final" in hints
@@ -3433,7 +3433,7 @@ class TestGetPluginAssistance:
         assert result.success is True
         payload = result.to_dict()["data"]
         assert payload["issue_code"] is None
-        hints = " ".join(payload["composer_hints"])
+        hints = " ".join(hint["text"] for hint in payload["composer_hints"])
 
         assert "Use select_only: true" in hints
         assert "whitelist exactly the saved output fields" in hints
@@ -3452,7 +3452,7 @@ class TestGetPluginAssistance:
         assert "before raw scraped fields exist cannot satisfy scraped-content cleanup" in hints
         assert "preserve requested enrichment, extraction, scoring, or LLM response fields" in hints
         assert "stage a pipeline_decision interpretation requirement" in hints
-        assert "request its review after mutation succeeds" in hints
+        assert "Request the staged pipeline_decision review after the mutation succeeds" in hints
         assert "naming a sink or output" in hints
         assert "does not clean data" in hints
         assert "If the user already asked to remove, drop, exclude, or avoid saving raw scrape fields" in hints
@@ -3477,7 +3477,7 @@ class TestGetPluginAssistance:
         assert result.success is True
         payload = result.to_dict()["data"]
         assert payload["issue_code"] is None
-        hints = " ".join(payload["composer_hints"])
+        hints = " ".join(hint["text"] for hint in payload["composer_hints"])
         # run-2 G3 (decided): the advisory covers llms consuming externally-
         # fetched remote content — not "every unshielded llm"; the old hint
         # contradicted the skill and the aids' prompt_shield rule.

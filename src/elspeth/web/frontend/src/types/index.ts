@@ -449,6 +449,11 @@ export interface ComposerProgressSnapshot {
  * ``string`` and returns ``null`` (rendering nothing — PluginCard
  * filters the flag out before render) for a flag outside the union.
  */
+export interface ComposerHint {
+  text: string;
+  requires_tools: string[];
+}
+
 export interface PluginSummary {
   name: string;
   plugin_type: "source" | "transform" | "sink";
@@ -461,6 +466,7 @@ export interface PluginSummary {
   example_use: string | null;
   capability_tags: string[];
   audit_characteristics: AuditCharacteristicFlag[];
+  composer_hints: ComposerHint[];
 }
 
 export type CatalogKnobField = {
@@ -478,6 +484,7 @@ export interface PluginSchemaInfo {
   /** Lowered composer knob schema — already on the wire (catalog/schemas.py),
    *  now typed so pluginCatalogStore exposes it to the inspector. */
   knob_schema: { fields: CatalogKnobField[] };
+  composer_hints: ComposerHint[];
 }
 
 export type PluginPolicyCapability = "llm" | "prompt_shield" | "content_safety";

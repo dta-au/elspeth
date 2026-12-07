@@ -76,7 +76,7 @@ def test_assistance_producer_output_keeps_order_and_open_examples(tmp_path: Path
         ]
         if published
         else [],
-        "composer_hints": ["Consider the second example."] if published else [],
+        "composer_hints": [{"text": "Consider the second example.", "requires_tools": []}] if published else [],
     }
     assert json.dumps(web_payload["data"]) == json.dumps(expected_data)
     assert json.dumps(mcp) == json.dumps({**web_payload, "state": state.to_dict()})

@@ -36,7 +36,7 @@ from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.emitted_option import EmittedToOutput
 from elspeth.contracts.identifiers import validate_field_name
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig, declare_missing_guaranteed_fields
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.core.canonical import is_non_canonical_number
@@ -657,7 +657,7 @@ class FileInject(BaseTransform):
     name = "file_inject"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:984f1065b34bb6cc"
+    source_file_hash: str | None = "sha256:4cdf2880afd8b054"
     config_model = FileInjectConfig
     passes_through_input = True
     usage_when_to_use: str = (
@@ -756,8 +756,15 @@ class FileInject(BaseTransform):
                     "In the composer an entry's content must be a file the user uploaded; anything else is refused. "
                     "Do not use create_blob to supply file_inject content, and do not write literal text into "
                     "content. If the user has not uploaded the text, tell them to save it as a file and upload it.",
-                    "Then find the ready upload with list_blobs and get_blob_metadata. For an entry that already "
-                    "exists, attach it with wire_blob_inline_ref at 'node:<node_id>.options.files.<entry_name>.content'.",
+                    ComposerHint(
+                        "Then find the ready upload with list_blobs and get_blob_metadata.",
+                        frozenset({"list_blobs", "get_blob_metadata"}),
+                    ),
+                    ComposerHint(
+                        "For an entry that already exists, attach it with wire_blob_inline_ref at "
+                        "'node:<node_id>.options.files.<entry_name>.content'.",
+                        frozenset({"wire_blob_inline_ref"}),
+                    ),
                     "When the call creates the node or the entry, set that entry's content to "
                     '{"blob_ref": "<blob_id>", "mode": "inline_content", "sha256": "<content_hash>"} with the '
                     "blob's id and content_hash.",

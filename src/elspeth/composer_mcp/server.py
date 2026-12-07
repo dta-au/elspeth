@@ -969,6 +969,10 @@ def create_server(
                         result_dict["state"] = generate_public_composition_dict(snapshot.state)
                     else:
                         result_dict["state"] = redact_source_storage_path(result_dict["state"])
+                from elspeth.web.composer.hint_projection import project_wire_result
+
+                offered = frozenset(definition["name"] for definition in _build_tool_defs())
+                result_dict = project_wire_result(result_dict, offered)
                 response_text = json.dumps(result_dict, indent=2)
             except Exception as readback_exc:
                 # Tier-1 read-back failure on our own dispatch output.

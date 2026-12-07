@@ -145,7 +145,7 @@ def test_planner_plugin_contract_is_a_bounded_owned_projection() -> None:
     payload = contract.to_dict()
 
     assert payload["plugin_id"] == "transform/bounded_transform"
-    assert payload["composer_hints"] == ["Use this only after selecting it."]
+    assert payload["composer_hints"] == [{"text": "Use this only after selecting it.", "requires_tools": []}]
     assert payload["json_schema"] == {
         "type": "object",
         "properties": {"enabled": {"type": "boolean"}},

@@ -3857,7 +3857,7 @@ class TestComposerInterpolationGuidance:
 
         assistance = LLMTransform.get_agent_assistance(issue_code=None)
         assert assistance is not None
-        joined = "\n".join(assistance.composer_hints)
+        joined = "\n".join(hint.text for hint in assistance.composer_hints)
         assert "{{ row." in joined
         assert "identifier alone" in joined
         assert "identical input" in joined
@@ -4217,7 +4217,7 @@ class TestSingleQueryStructuredOutputExecution:
 
         assistance = transform.get_agent_assistance()
         assert assistance is not None
-        hints = " ".join(assistance.composer_hints)
+        hints = " ".join(hint.text for hint in assistance.composer_hints)
         assert "Prompt wording alone does not create separate JSON fields" in hints
         assert "output_fields" in hints
         assert "no downstream parser is needed" in hints

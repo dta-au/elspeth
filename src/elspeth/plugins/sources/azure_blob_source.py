@@ -29,7 +29,7 @@ from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identifiers import validate_field_names
 from elspeth.contracts.json_parser import check_json_depth
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.schema_contract_factory import create_contract_from_config
 from elspeth.contracts.source_read_verification import MAX_JSON_DEPTH
@@ -407,7 +407,7 @@ class AzureBlobSource(BaseSource):
     name = "azure_blob"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:daa2862abd6e672f"
+    source_file_hash: str | None = "sha256:b81642337119d43f"
     config_model = AzureBlobSourceConfig
 
     usage_when_to_use: str = (
@@ -445,7 +445,10 @@ class AzureBlobSource(BaseSource):
                     "Choose format explicitly; csv uses csv_options, while json/jsonl use json_options and optional data_key.",
                     "Set max_object_bytes to the largest approved input blob; downloads beyond that limit fail before parsing.",
                     "For headerless CSV set csv_options.has_header=false and provide columns; columns is invalid for headered CSV or non-CSV blobs.",
-                    "If you have been asked to generate source rows yourself, do not pick `azure_blob` — this source reads pre-existing storage blobs, not LLM-authored content. Switch to a local-blob source (`csv`, `json`, or `text`) via `create_blob` plus `set_source_from_blob`.",
+                    ComposerHint(
+                        "If you have been asked to generate source rows yourself, do not pick `azure_blob` — this source reads pre-existing storage blobs, not LLM-authored content. Switch to a local-blob source (`csv`, `json`, or `text`) via `create_blob` plus `set_source_from_blob`.",
+                        frozenset({"create_blob", "set_source_from_blob"}),
+                    ),
                     "Never synthesise an Azure container name, blob path, account URL, or credential for content you authored — the audit trail must reference a real, addressable blob.",
                     "Use field_mapping only to override normalized field names at the source boundary.",
                     "Set on_validation_failure to a quarantine sink unless deliberate discard is acceptable.",

@@ -1878,10 +1878,78 @@ async def test_discovery_round_uses_real_read_only_tool_then_terminal(
     result_index = next(index for index, message in enumerate(messages) if message["role"] == "tool")
     assert messages[result_index - 1]["tool_calls"][0]["id"] == messages[result_index]["tool_call_id"]
     assert json.loads(messages[result_index]["content"])["success"] is True
+    source_cards = json.loads(messages[result_index]["content"])["data"]["available"]
+    csv_card = next(card for card in source_cards if card["name"] == "csv")
+    assert isinstance(csv_card["composer_hints"][2], dict)
+    offered_hint_requirements = {frozenset(hint["requires_tools"]) for hint in csv_card["composer_hints"]}
+    assert frozenset({"inspect_source"}) in offered_hint_requirements
+    assert frozenset({"request_interpretation_review"}) not in offered_hint_requirements
     assert messages[result_index + 1]["content"] == ("All declared information gaps are closed; emit the terminal proposal now.")
     assert len(recorder.invocations) == 1
     assert recorder.invocations[0].tool_name == "list_sources"
     assert [call.planner_call_ordinal for call in recorder.llm_calls] == [1, 2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("receiving_path", ["normal", "repair_retry", "senior_hatch"])
+async def test_csv_discovery_hints_match_intercepted_planner_offer(tmp_path: Path, tool_context: ToolContext, receiving_path: str) -> None:
+    """The real planner request carries only CSV guidance actionable with its sent tools."""
+    from elspeth.web.dependencies import create_catalog_service
+
+    csv_hints = create_catalog_service().get_schema("source", "csv").composer_hints
+    inspect_text = csv_hints[2] if isinstance(csv_hints[2], str) else csv_hints[2].text
+    if isinstance(csv_hints[2], str):
+        review_text = csv_hints[17]
+    else:
+        review_text = next(hint.text for hint in csv_hints if hint.requires_tools == frozenset({"request_interpretation_review"}))
+
+    responses = [_response(("list_sources", {}))]
+    overrides: dict[str, object] = {}
+    if receiving_path == "repair_retry":
+        responses.append(_response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})))
+    elif receiving_path == "senior_hatch":
+        responses.extend(
+            [
+                _response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})),
+                _response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})),
+            ]
+        )
+        overrides = {"escape_hatch_model": "openrouter/advisor-under-test", "escape_hatch_provider": "openrouter"}
+    responses.append(_response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})))
+    completion = _ScriptedCompletion(*responses)
+
+    await _plan(
+        tmp_path=tmp_path,
+        tool_context=tool_context,
+        completion=completion,
+        repair_budget=1,
+        model_overrides=overrides,
+    )
+
+    request = completion.requests[-1]
+    assert len(completion.requests) == len(responses)
+    if receiving_path == "senior_hatch":
+        assert request["model"] == "openrouter/advisor-under-test"
+        tool_contents = [event["content"] for event in _hatch_visible_events(request) if event["role"] == "tool"]
+    else:
+        tool_contents = [message["content"] for message in request["messages"] if message["role"] == "tool"]
+    offered = {tool["function"]["name"] for tool in request["tools"]}
+    assert "inspect_source" in offered
+    assert "request_interpretation_review" not in offered
+    tool_payloads = [json.loads(content) for content in tool_contents]
+    csv_cards = [
+        card
+        for payload in tool_payloads
+        if type(payload) is dict and type(payload.get("data")) is dict and type(payload["data"].get("available")) is list
+        for card in payload["data"]["available"]
+        if card["name"] == "csv"
+    ]
+    assert csv_cards, "the intercepted request must contain the actual list_sources card"
+    for card in csv_cards:
+        texts = [hint if isinstance(hint, str) else hint["text"] for hint in card["composer_hints"]]
+        assert inspect_text in texts
+        assert review_text not in texts
+        assert all(set(hint["requires_tools"]) <= offered for hint in card["composer_hints"])
 
 
 @pytest.mark.asyncio

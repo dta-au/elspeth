@@ -1854,7 +1854,7 @@ async def test_request_interpretation_review_rejects_prompt_template_kind() -> N
 
     assistance = LLMTransform.get_agent_assistance()
     assert assistance is not None
-    hints = " ".join(assistance.composer_hints)
+    hints = " ".join(hint.text for hint in assistance.composer_hints)
     assert "backend automatically stages and surfaces llm_prompt_template" in hints
     assert "do not author or request that review" in hints
     assert "stage an llm_prompt_template review" not in hints
@@ -3655,7 +3655,7 @@ async def test_omitted_draft_resolves_staged_invented_source_draft(
 
     assistance = CSVSource.get_agent_assistance()
     assert assistance is not None
-    hints = " ".join(assistance.composer_hints)
+    hints = " ".join(hint.text for hint in assistance.composer_hints)
     assert "let the server supply the draft" in hints
     assert "server uses the exact staged source draft" in hints
     assert "llm_draft equal to the exact CSV text" not in hints

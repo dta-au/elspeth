@@ -183,7 +183,7 @@ def test_discovery_query_guidance_matches_accepted_configuration() -> None:
 
     assistance = DataverseSource.get_agent_assistance()
     assert assistance is not None
-    hints = " ".join(assistance.composer_hints)
+    hints = " ".join(hint.text for hint in assistance.composer_hints)
     assert "query_mode" not in hints
     assert "exactly one of entity (structured OData) or fetch_xml (FetchXML)" in hints
     assert "select/filter/orderby/top require entity" in hints

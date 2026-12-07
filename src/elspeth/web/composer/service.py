@@ -126,6 +126,7 @@ from elspeth.web.composer.discovery_cache import (
 )
 from elspeth.web.composer.discovery_response import admit_discovery_result, preview_source_proof_stop
 from elspeth.web.composer.graph_recovery import GraphRecoveryContext
+from elspeth.web.composer.hint_projection import project_request_messages
 from elspeth.web.composer.interpretation_surfacing import InterpretationSurfacing
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.llm_response_parsing import (
@@ -1641,6 +1642,10 @@ class ComposerServiceImpl:
             if reply_stage:
                 observed = [*messages, _reply_stage_messages(messages, turn_evidence=turn_evidence)[-1]]
             turn_evidence.transcript.observe_messages(observed)
+        selected_messages = project_request_messages(
+            selected_messages,
+            frozenset(tool["function"]["name"] for tool in selected_tools),
+        )
         refusal_scope = _ContextBudgetRefusalScope(
             state=state,
             initial_version=initial_version,

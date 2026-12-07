@@ -12,7 +12,7 @@ from pydantic import ConfigDict
 
 from elspeth.contracts import Determinism, PluginSchema, SourceRow
 from elspeth.contracts.contexts import SourceContext
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.plugins.infrastructure.base import BaseSource
 
 
@@ -48,7 +48,7 @@ class NullSource(BaseSource):
 
     name = "null"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:408b2d16f2aa156c"
+    source_file_hash: str | None = "sha256:b7fa52e1c4a025fe"
     config_model = None  # NullSource requires no config (resume-only)
     determinism = Determinism.DETERMINISTIC
     output_schema: type[PluginSchema] = NullSourceSchema
@@ -81,7 +81,10 @@ class NullSource(BaseSource):
                     "Use null only for resume/internal workflows where rows come from stored payloads.",
                     "Downstream schemas are restored from the original audit trail, not from NullSource output.",
                     "If you have been asked to generate source rows yourself, do not pick `null` — this source emits zero rows and is reserved for resume operations that read from the payload store.",
-                    "Choose `csv`, `json`, or `text` instead and bind a generated blob via `create_blob` plus `set_source_from_blob`.",
+                    ComposerHint(
+                        "Choose `csv`, `json`, or `text` instead and bind a generated blob via `create_blob` plus `set_source_from_blob`.",
+                        frozenset({"create_blob", "set_source_from_blob"}),
+                    ),
                 ),
             )
         return None

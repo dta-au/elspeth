@@ -40,6 +40,7 @@ from rfc8785 import CanonicalizationError
 
 from elspeth.contracts.freeze import deep_freeze, deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json, stable_hash
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.contracts.value_source import get_catalog_values
@@ -1216,7 +1217,7 @@ class PlannerPluginContract:
     schema_hash: str
     json_schema: Mapping[str, object]
     knob_schema: Mapping[str, object]
-    composer_hints: tuple[str, ...]
+    composer_hints: tuple[ComposerHint, ...]
     aggregation_output_modes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -1228,7 +1229,7 @@ class PlannerPluginContract:
             "schema_hash": self.schema_hash,
             "json_schema": deep_thaw(self.json_schema),
             "knob_schema": deep_thaw(self.knob_schema),
-            "composer_hints": list(self.composer_hints),
+            "composer_hints": [hint.to_wire() for hint in self.composer_hints],
             "aggregation_output_modes": list(self.aggregation_output_modes),
         }
 
@@ -1261,12 +1262,12 @@ def _planner_plugin_contract(
     name: str,
     raw_json_schema: Mapping[str, object],
     raw_knob_schema: Mapping[str, object],
-    composer_hints: tuple[str, ...],
+    composer_hints: tuple[ComposerHint, ...],
     aggregation_output_modes: tuple[str, ...] = (),
 ) -> PlannerPluginContract:
     _assert_projection_input_bounds(raw_json_schema)
     _assert_projection_input_bounds(raw_knob_schema)
-    _assert_projection_input_bounds(composer_hints)
+    _assert_projection_input_bounds([hint.to_wire() for hint in composer_hints])
     _assert_projection_input_bounds(aggregation_output_modes)
     json_schema = _contract_json_schema(raw_json_schema)
     knob_schema = _contract_knob_schema(raw_knob_schema)
@@ -1276,7 +1277,7 @@ def _planner_plugin_contract(
         "plugin_id": f"{plugin_type}/{name}",
         "json_schema": json_schema,
         "knob_schema": knob_schema,
-        "composer_hints": list(composer_hints),
+        "composer_hints": [hint.to_wire() for hint in composer_hints],
         "aggregation_output_modes": list(aggregation_output_modes),
     }
     try:

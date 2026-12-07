@@ -3040,7 +3040,7 @@ class TestWebScrapeAssistance:
         assert result.composer_hints  # non-empty
         # web_scrape's discovery-time hints document the SSRF guard and the
         # audit recording — those are the load-bearing properties.
-        joined = "\n".join(result.composer_hints)
+        joined = "\n".join(hint.text for hint in result.composer_hints)
         assert "audit" in joined.lower()
 
     def test_assistance_does_not_leak_secret_options(self):
@@ -3108,7 +3108,7 @@ class TestWebScrapeAssistance:
         for fix in result.suggested_fixes:
             _scan(fix)
         for hint in result.composer_hints:
-            _scan(hint)
+            _scan(hint.text)
         for example in result.examples:
             assert isinstance(example, PluginAssistanceExample)
             _scan(example.title)

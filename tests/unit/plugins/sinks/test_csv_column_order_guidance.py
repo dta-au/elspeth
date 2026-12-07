@@ -30,7 +30,7 @@ def test_csv_column_order_is_independent_of_display_mapping(tmp_path: Path, sche
 def test_csv_assistance_teaches_order_and_display_as_separate_controls() -> None:
     assistance = CSVSink.get_agent_assistance()
     assert assistance is not None
-    ordering_hints = [hint for hint in assistance.composer_hints if "column order" in hint]
+    ordering_hints = [hint.text for hint in assistance.composer_hints if "column order" in hint.text]
     assert len(ordering_hints) == 1
     hint = ordering_hints[0]
     assert "schema.fields" in hint
