@@ -55,6 +55,7 @@ from elspeth.contracts.types import NodeID, SinkName
 from elspeth.core.canonical import canonical_json
 from elspeth.core.checkpoint.compatibility import CheckpointCompatibilityValidator
 from elspeth.core.checkpoint.recovery import (
+    GroupSatisfiabilityMode,
     GroupUnsatisfiableResumeError,
     NonResumableRunError,
     check_group_satisfiability_resumable,
@@ -66,6 +67,7 @@ from elspeth.core.checkpoint.recovery import (
 )
 from elspeth.core.dag.group_bindings import CloserKind
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.group_settlement import GroupSettlementReads
 
 # The immutable-success family (COMPLETED / COMPLETED_WITH_FAILURES / EMPTY)
 # is deliberately imported from its single source of truth rather than
@@ -968,8 +970,12 @@ class ResumeCoordinator:
         # (elspeth-1f5b83cd28). READ-ONLY refusal before the first mutation
         # (prepare_for_run / rebase_sequence / the seat CAS): a bound-group
         # member that is terminal without settlement can never settle, so the
-        # resumed run would wedge at its closer forever (ADR-042 D4).
-        group_gate = check_group_satisfiability_resumable(self._db, guarded_run_id, group_binding_view_from_graph(graph))
+        # resumed run would wedge at its closer forever (ADR-042 D4). ENTRY
+        # mode accepts a member a failed inner group still owes a loss: the
+        # first intake pass after the restore parks and stages it.
+        group_gate = check_group_satisfiability_resumable(
+            self._db, guarded_run_id, group_binding_view_from_graph(graph), mode=GroupSatisfiabilityMode.ENTRY
+        )
         if not group_gate.check.can_resume:
             raise GroupUnsatisfiableResumeError(guarded_run_id, group_gate.unsatisfiable_members)
 
@@ -1074,6 +1080,7 @@ class ResumeCoordinator:
             pending_empty_collector_groups: tuple[tuple[str, str], ...] = ()
             collector_groups_awaiting_verdict: tuple[CollectorGroupAwaitingVerdict, ...] = ()
             has_unadopted_group_loss = False
+            has_owed_group_failure = False
             if not state.has_restored_barrier_work and not has_active_scheduler_work:
                 require_all_opener_node_ids = tuple(
                     str(node_id)
@@ -1094,7 +1101,18 @@ class ResumeCoordinator:
                 # A loss no leader has adopted is replayed by the first intake
                 # pass, whatever its closer and whatever the group's policy.
                 has_unadopted_group_loss = bool(factory.scheduler.list_unadopted_group_losses(run_id=run_id))
-            has_owed_group_work = bool(pending_empty_collector_groups or collector_groups_awaiting_verdict or has_unadopted_group_loss)
+                # A failed inner group whose enclosing member has no loss yet
+                # is owed one, and only the first intake pass parks and stages
+                # it, so the run takes the processing path for it too.
+                if not has_unadopted_group_loss:
+                    has_owed_group_failure = bool(
+                        GroupSettlementReads(
+                            execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler
+                        ).failed_groups(run_id=run_id, bindings=group_binding_view_from_graph(graph), restore=factory.barrier_restore)
+                    )
+            has_owed_group_work = bool(
+                pending_empty_collector_groups or collector_groups_awaiting_verdict or has_unadopted_group_loss or has_owed_group_failure
+            )
             if state.has_restored_barrier_work or has_active_scheduler_work or has_owed_group_work or snapshot_rows:
                 resume_failure_counter_baseline = _derive_resume_failure_counter_baseline(factory, run_id)
             else:

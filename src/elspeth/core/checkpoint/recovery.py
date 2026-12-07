@@ -10,8 +10,9 @@ The actual resume logic (Orchestrator.resume()) is implemented separately.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import or_, select
@@ -30,15 +31,19 @@ from elspeth.contracts.checkpoint import ResumeRefusalCause, check_stored_run_mo
 from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.errors import AuditIntegrityError, EmptyResumeStateError
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.identity import LineageFrame
 from elspeth.core.checkpoint.compatibility import CheckpointCompatibilityValidator
 from elspeth.core.checkpoint.manager import CheckpointCorruptionError, CheckpointManager
 from elspeth.core.checkpoint.serialization import checkpoint_loads
+from elspeth.core.dag.group_bindings import CloserKind
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.group_settlement import GroupBindingView, GroupSettlementReads
 from elspeth.core.landscape.model_loaders import RunLoader
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.scheduler import BarrierJournalRepository, SchedulerEventStore, SchedulerReadModel
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
+from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
     SOURCE_COMPLETE_LIFECYCLE_STATES,
     group_losses_table,
@@ -53,6 +58,7 @@ from elspeth.core.landscape.schema import (
 
 if TYPE_CHECKING:
     from elspeth.core.dag import ExecutionGraph
+    from elspeth.core.dag.group_bindings import GroupBinding
 
 _CHECKPOINT_STATE_CACHE_MAX = 16
 _RESUMABLE_RUN_STATUSES = frozenset({RunStatus.FAILED, RunStatus.INTERRUPTED})
@@ -63,6 +69,7 @@ _CheckpointStateCacheKey = tuple[str, str | None]
 
 __all__ = [
     "GroupBindingView",
+    "GroupSatisfiabilityMode",
     "GroupSatisfiabilityResumeGate",
     "GroupUnsatisfiableResumeError",
     "NonResumableRunError",
@@ -76,6 +83,7 @@ __all__ = [
     "check_run_canonical_version_resumable",
     "check_run_status_resumable",
     "check_source_lifecycle_resumable",
+    "group_binding_view_from_bindings",
     "group_binding_view_from_graph",
 ]
 
@@ -284,23 +292,19 @@ def check_source_lifecycle_resumable(db: LandscapeDB, run_id: str) -> SourceLife
     )
 
 
-@dataclass(frozen=True, slots=True)
-class GroupBindingView:
-    """Config-derived binding facts for the group-satisfiability gate.
+class GroupSatisfiabilityMode(StrEnum):
+    """Which question the group-satisfiability gate answers; chosen at each call site.
 
-    Built from the builder's group-binding registry by
-    :func:`group_binding_view_from_graph` (the ONE seam coupling this gate to
-    the DAG layer); unit tests construct it directly. Boundness is a config
-    fact, never a durable one — ``group_records`` deliberately carries no
-    binding column (spec §4.3).
+    ``ENTRY`` serves the resume entry gates (the advisory ``can_resume`` and
+    the enforcing guard in ``resume()``): can a resumed run still settle
+    every bound member? A member a failed inner group will settle once the
+    resumed run stages its loss is accepted there. ``TERMINAL`` serves the
+    end-of-run post-condition: has every bound member settled now? It never
+    accepts a member on the strength of work still owed.
     """
 
-    fork_branch_closers: Mapping[str, str]
-    fork_branch_rosters: Mapping[str, tuple[str, ...]]
-    scope_opener_closers: Mapping[str, str]
-
-    def __post_init__(self) -> None:
-        freeze_fields(self, "fork_branch_closers", "fork_branch_rosters", "scope_opener_closers")
+    ENTRY = "entry"
+    TERMINAL = "terminal"
 
 
 @dataclass(frozen=True, slots=True)
@@ -443,16 +447,25 @@ def check_group_satisfiability_resumable(
     db: LandscapeDB,
     run_id: str,
     bindings: GroupBindingView,
+    *,
+    mode: GroupSatisfiabilityMode,
 ) -> GroupSatisfiabilityResumeGate:
     """Group-satisfiability portion of :meth:`RecoveryManager.can_resume` (spec §8).
 
     SINGLE shared implementation for the advisory ``can_resume`` surface and
     the enforcing ``GroupUnsatisfiableResumeError`` guard in
     ``ResumeCoordinator.resume()`` — the two must never drift (the
-    check_source_lifecycle_resumable two-surface precedent). Every minted
-    member of every bound group must be non-terminal, arrived at its closer,
-    or named in ``group_losses``; otherwise refuse with closer, group, and
-    member named. Unbound groups are inert provenance and never refuse.
+    check_source_lifecycle_resumable two-surface precedent) — and for the
+    end-of-run post-condition. Every minted member of every bound group must
+    be non-terminal, arrived at its closer, or named in ``group_losses``;
+    otherwise refuse with closer, group, and member named. Unbound groups are
+    inert provenance and never refuse.
+
+    In ``ENTRY`` mode a member that fails those three checks is still
+    accepted when a bound group it encloses has durably failed and its loss
+    has not been written yet (:meth:`GroupSettlementReads.member_recoverable`):
+    the resumed run's first intake pass parks that failure and stages the
+    member's loss. ``TERMINAL`` mode never accepts on that ground.
     """
     unsatisfiable: list[UnsatisfiableGroupMember] = []
     with db.engine.connect() as conn:
@@ -546,6 +559,8 @@ def check_group_satisfiability_resumable(
                             )
                         )
 
+    if unsatisfiable and mode is GroupSatisfiabilityMode.ENTRY:
+        unsatisfiable = _members_no_resume_can_settle(db, run_id, bindings, unsatisfiable)
     if unsatisfiable:
         shown = unsatisfiable[:5]
         detail = "; ".join(f"{m.kind.value} group {m.group_id!r} member {m.member_key!r} at closer {m.closer_name!r}" for m in shown)
@@ -561,20 +576,49 @@ def check_group_satisfiability_resumable(
     return GroupSatisfiabilityResumeGate(unsatisfiable_members=(), check=ResumeCheck(can_resume=True))
 
 
-def group_binding_view_from_graph(graph: ExecutionGraph) -> GroupBindingView:
-    """Project the builder's group-binding registry into the gate's input.
+def _members_no_resume_can_settle(
+    db: LandscapeDB,
+    run_id: str,
+    bindings: GroupBindingView,
+    unsatisfiable: list[UnsatisfiableGroupMember],
+) -> list[UnsatisfiableGroupMember]:
+    """Drop the members a resumed run will settle by staging an owed group-failure loss.
 
-    THE single seam coupling the satisfiability gate to the DAG layer: a
-    FORK binding contributes every declared branch (whole-roster, ruling
-    23); an EXPAND binding contributes its opener node. The discriminator
-    is ``GroupBinding.kind`` — an EXPAND binding's ``member_roster`` is
-    ``()`` by contract (runtime roster authority is ``group_records``),
-    so roster emptiness must never be used to tell the kinds apart.
+    Each member here is already neither lost, live nor arrived. Reads only;
+    the repositories are built on the first unsatisfiable member, so a run
+    whose members all settle issues no extra query.
+    """
+    factory = RecorderFactory(db)
+    reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=TokenSchedulerRepository(db.engine))
+    return [
+        member
+        for member in unsatisfiable
+        if not reads.member_recoverable(
+            run_id=run_id,
+            bindings=bindings,
+            restore=factory.barrier_restore,
+            member=LineageFrame(kind=member.kind, group_id=member.group_id, member_key=member.member_key),
+        )
+    ]
+
+
+def group_binding_view_from_bindings(bindings: Iterable[GroupBinding]) -> GroupBindingView:
+    """Project group bindings into the binding facts the settlement reads take.
+
+    A FORK binding contributes every declared branch (whole-roster, ruling
+    23); an EXPAND binding contributes its opener node. The discriminator is
+    ``GroupBinding.kind`` — an EXPAND binding's ``member_roster`` is ``()``
+    by contract (runtime roster authority is ``group_records``), so roster
+    emptiness must never be used to tell the kinds apart. Coalesce and
+    collector closers also contribute their node ids; row-union closers do
+    not, because a failed row-union group is not recognised from the record.
     """
     fork_branch_closers: dict[str, str] = {}
     fork_branch_rosters: dict[str, tuple[str, ...]] = {}
     scope_opener_closers: dict[str, str] = {}
-    for binding in graph.get_group_bindings().bindings:
+    coalesce_closer_nodes: dict[str, str] = {}
+    collector_closer_nodes: dict[str, str] = {}
+    for binding in bindings:
         if binding.kind is FrameKind.FORK:
             roster = tuple(binding.member_roster)
             for branch in roster:
@@ -582,11 +626,26 @@ def group_binding_view_from_graph(graph: ExecutionGraph) -> GroupBindingView:
                 fork_branch_rosters[branch] = roster
         else:  # FrameKind.EXPAND
             scope_opener_closers[str(binding.opener_node_id)] = binding.closer_name
+        if binding.closer_kind is CloserKind.COALESCE:
+            coalesce_closer_nodes[binding.closer_name] = str(binding.closer_node_id)
+        elif binding.closer_kind is CloserKind.COLLECTOR:
+            collector_closer_nodes[binding.closer_name] = str(binding.closer_node_id)
     return GroupBindingView(
         fork_branch_closers=fork_branch_closers,
         fork_branch_rosters=fork_branch_rosters,
         scope_opener_closers=scope_opener_closers,
+        coalesce_closer_nodes=coalesce_closer_nodes,
+        collector_closer_nodes=collector_closer_nodes,
     )
+
+
+def group_binding_view_from_graph(graph: ExecutionGraph) -> GroupBindingView:
+    """Project the builder's group-binding registry into the gate's input.
+
+    THE single seam coupling the satisfiability gate to the DAG layer; the
+    projection itself is :func:`group_binding_view_from_bindings`.
+    """
+    return group_binding_view_from_bindings(graph.get_group_bindings().bindings)
 
 
 class RecoveryManager:
@@ -688,10 +747,14 @@ class RecoveryManager:
 
         # Group satisfiability (spec §8; ADR-038 amendment, ADR-042 D4):
         # every minted member of every bound group must be non-terminal,
-        # arrived at its closer, or named in group_losses — otherwise no
+        # arrived at its closer, or named in group_losses, or owed a loss by
+        # a failed inner group that the resumed run will stage — otherwise no
         # resume can ever close the roster and the run would wedge at the
-        # barrier. Same shared implementation as resume()'s enforcing guard.
-        group_gate = check_group_satisfiability_resumable(self._db, run_id, group_binding_view_from_graph(graph))
+        # barrier. Same shared implementation and mode as resume()'s
+        # enforcing guard.
+        group_gate = check_group_satisfiability_resumable(
+            self._db, run_id, group_binding_view_from_graph(graph), mode=GroupSatisfiabilityMode.ENTRY
+        )
         if not group_gate.check.can_resume:
             return group_gate.check
 

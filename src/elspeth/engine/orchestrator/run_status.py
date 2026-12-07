@@ -25,7 +25,11 @@ from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
 from elspeth.contracts.events import RunCompletionStatus
 from elspeth.contracts.run_result import derive_terminal_run_status
-from elspeth.core.checkpoint.recovery import check_group_satisfiability_resumable, group_binding_view_from_graph
+from elspeth.core.checkpoint.recovery import (
+    GroupSatisfiabilityMode,
+    check_group_satisfiability_resumable,
+    group_binding_view_from_graph,
+)
 from elspeth.engine.orchestrator.counter_classification import TERMINAL_PAIR_COUNTER_EFFECTS, apply_counter_increments
 from elspeth.engine.orchestrator.types import ExecutionCounters
 
@@ -60,9 +64,12 @@ def assert_bound_groups_settled_from_audit(db: LandscapeDB, run_id: str, graph: 
     while the run is still RUNNING, so a refusal takes the same failure
     ceremony as ``sweep_deferred_invariants_or_crash``: the run finalizes
     FAILED and the exception propagates. Unbound groups never refuse; a
-    pipeline with no bound groups issues no member queries at all.
+    pipeline with no bound groups issues no member queries at all. The gate
+    runs in ``TERMINAL`` mode: a member that a failed inner group still owes
+    a loss has not settled, and the entry gates' acceptance of it never
+    applies here.
     """
-    gate = check_group_satisfiability_resumable(db, run_id, group_binding_view_from_graph(graph))
+    gate = check_group_satisfiability_resumable(db, run_id, group_binding_view_from_graph(graph), mode=GroupSatisfiabilityMode.TERMINAL)
     if gate.unsatisfiable_members:
         raise OrchestrationInvariantError(
             f"Run '{run_id}' reached end of run with bound-group members that never settled: "

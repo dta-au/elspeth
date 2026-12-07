@@ -302,6 +302,7 @@ class GroupLossRepository:
         *,
         run_id: str,
         closer_names: frozenset[str] | None = None,
+        group_id: str | None = None,
     ) -> list[GroupLoss]:
         """ALL group-loss rows, adopted or not (§E.4 takeover restore read).
 
@@ -311,13 +312,17 @@ class GroupLossRepository:
         are then re-marked under its own epoch. Append-only ledger: rows are
         never deleted or consumed destructively. ``closer_names`` scopes a
         mixed-topology restore so unrelated row-union history is not
-        materialized. Read-only; no event.
+        materialized; ``group_id`` narrows the read to one group, so a
+        per-group settlement check does not scan the closer's whole ledger.
+        Read-only; no event.
         """
         if closer_names == frozenset():
             return []
         query = select(group_losses_table).where(group_losses_table.c.run_id == run_id)
         if closer_names is not None:
             query = query.where(group_losses_table.c.closer_name.in_(closer_names))
+        if group_id is not None:
+            query = query.where(group_losses_table.c.group_id == group_id)
         query = query.order_by(group_losses_table.c.recorded_at, group_losses_table.c.loss_id)
         with self._engine.connect() as conn:
             rows = conn.execute(query).mappings().all()

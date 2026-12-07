@@ -912,6 +912,108 @@ class BarrierRestoreReadModel:
         )
         return self._ops.execute_fetchone(query) is not None
 
+    def groups_opened_under(self, *, run_id: str, group_id: str, member_key: str) -> tuple[GroupRecordRow, ...]:
+        """Fork and expand groups whose opener token carries one member's frame.
+
+        The frame is carried at any depth, so a group opened two levels below
+        the member is returned as well; the caller decides which of them the
+        member encloses directly. Collector release groups are left out: their
+        opener is a member of the group they closed, never a declared opener.
+        """
+        query = (
+            select(
+                group_records_table.c.run_id,
+                group_records_table.c.group_id,
+                group_records_table.c.kind,
+                group_records_table.c.opener_token_id,
+                group_records_table.c.member_count,
+                group_records_table.c.closes_group_id,
+            )
+            .distinct()
+            .join(
+                token_lineage_frames_table,
+                and_(
+                    token_lineage_frames_table.c.run_id == group_records_table.c.run_id,
+                    token_lineage_frames_table.c.token_id == group_records_table.c.opener_token_id,
+                ),
+            )
+            .where(
+                group_records_table.c.run_id == run_id,
+                group_records_table.c.closes_group_id.is_(None),
+                token_lineage_frames_table.c.group_id == group_id,
+                token_lineage_frames_table.c.member_key == member_key,
+            )
+            .order_by(group_records_table.c.group_id)
+        )
+        return tuple(
+            GroupRecordRow(
+                run_id=str(row.run_id),
+                group_id=str(row.group_id),
+                kind=str(row.kind),
+                opener_token_id=str(row.opener_token_id),
+                member_count=int(row.member_count),
+                closes_group_id=None,
+            )
+            for row in self._ops.execute_fetchall(query)
+        )
+
+    def expand_group_opener_node(self, *, run_id: str, group_id: str, opener_node_ids: Sequence[str]) -> str | None:
+        """The one declared opener node an expand group's opener token passed through.
+
+        ``None`` when the group is not an expand group opened at any of
+        ``opener_node_ids`` (an undeclared expansion, or a release group).
+
+        Raises:
+            AuditIntegrityError: The opener token holds a node state at more
+                than one declared opener node.
+        """
+        if not opener_node_ids:
+            return None
+        query = (
+            select(node_states_table.c.node_id)
+            .distinct()
+            .select_from(
+                group_records_table.join(
+                    node_states_table,
+                    and_(
+                        node_states_table.c.run_id == group_records_table.c.run_id,
+                        node_states_table.c.token_id == group_records_table.c.opener_token_id,
+                    ),
+                )
+            )
+            .where(
+                group_records_table.c.run_id == run_id,
+                group_records_table.c.group_id == group_id,
+                group_records_table.c.kind == FrameKind.EXPAND.value,
+                group_records_table.c.closes_group_id.is_(None),
+                node_states_table.c.node_id.in_(list(opener_node_ids)),
+            )
+        )
+        nodes = sorted(str(row.node_id) for row in self._ops.execute_fetchall(query))
+        if len(nodes) > 1:
+            raise AuditIntegrityError(
+                f"Expand group {group_id!r} (run {run_id!r}) has an opener token with node states at several declared openers: {nodes}"
+            )
+        return nodes[0] if nodes else None
+
+    def collector_group_failure_node(self, *, run_id: str, group_id: str) -> str | None:
+        """The collector node of one group's recorded failure, or ``None`` when it has none."""
+        query = select(collector_group_failures_table.c.collector_node_id).where(
+            collector_group_failures_table.c.run_id == run_id,
+            collector_group_failures_table.c.group_id == group_id,
+        )
+        row = self._ops.execute_fetchone(query)
+        return None if row is None else str(row.collector_node_id)
+
+    def collector_group_failures(self, *, run_id: str) -> tuple[tuple[str, str], ...]:
+        """``(group_id, collector_node_id)`` for every recorded collector group failure in one run."""
+        query = (
+            select(collector_group_failures_table.c.group_id, collector_group_failures_table.c.collector_node_id)
+            .where(collector_group_failures_table.c.run_id == run_id)
+            .order_by(collector_group_failures_table.c.group_id)
+        )
+        return tuple((str(row.group_id), str(row.collector_node_id)) for row in self._ops.execute_fetchall(query))
+
     def get_completed_group_ids_for_nodes(
         self,
         run_id: str,

@@ -129,6 +129,7 @@ def _owed(**counts: int) -> OwedWork:
         buffered_aggregation_rows=counts.get("buffered_aggregation_rows", 0),
         unsettled_group_losses=counts.get("unsettled_group_losses", 0),
         pending_empty_groups=counts.get("pending_empty_groups", 0),
+        parked_group_failures=counts.get("parked_group_failures", 0),
     )
 
 

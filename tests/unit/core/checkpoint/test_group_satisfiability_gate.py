@@ -20,6 +20,7 @@ from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.checkpoint.recovery import (
     GroupBindingView,
+    GroupSatisfiabilityMode,
     check_group_satisfiability_resumable,
 )
 from elspeth.core.landscape.database import LandscapeDB
@@ -43,6 +44,11 @@ from tests.fixtures.group_lineage import (
 )
 from tests.fixtures.landscape import leader_member_token, make_factory
 
+# These cases pin the three-limb check every mode shares; the strict mode adds
+# nothing to it. What the entry mode accepts beyond it is pinned in
+# tests/integration/pipeline/test_nested_loss_stop_and_crash.py.
+_STRICT = GroupSatisfiabilityMode.TERMINAL
+
 _FORK_BINDINGS = GroupBindingView(
     fork_branch_closers={"path_a": "merger", "path_b": "merger"},
     fork_branch_rosters={
@@ -50,12 +56,18 @@ _FORK_BINDINGS = GroupBindingView(
         "path_b": ("path_a", "path_b"),
     },
     scope_opener_closers={},
+    coalesce_closer_nodes={"merger": COALESCE_NODE_ID},
+    collector_closer_nodes={},
 )
-_UNBOUND = GroupBindingView(fork_branch_closers={}, fork_branch_rosters={}, scope_opener_closers={})
+_UNBOUND = GroupBindingView(
+    fork_branch_closers={}, fork_branch_rosters={}, scope_opener_closers={}, coalesce_closer_nodes={}, collector_closer_nodes={}
+)
 _SCOPE_BINDINGS = GroupBindingView(
     fork_branch_closers={},
     fork_branch_rosters={},
     scope_opener_closers={OPENER_NODE_ID: "page_stitcher"},
+    coalesce_closer_nodes={},
+    collector_closer_nodes={},
 )
 
 
@@ -91,7 +103,7 @@ class TestForkGroups:
         seed_run(db)
         seed_fork_member(db, token_id="tok-a", member_key="path_a")
         seed_fork_member(db, token_id="tok-b", member_key="path_b")
-        gate = check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS)
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=_STRICT)
         assert gate.check.can_resume
         assert gate.unsatisfiable_members == ()
 
@@ -101,7 +113,7 @@ class TestForkGroups:
         seed_fork_member(db, token_id="tok-a", member_key="path_a")
         seed_fork_member(db, token_id="tok-b", member_key="path_b")
         terminalize(db, "tok-b")
-        gate = check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS)
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=_STRICT)
         assert not gate.check.can_resume
         assert len(gate.unsatisfiable_members) == 1
         member = gate.unsatisfiable_members[0]
@@ -123,7 +135,7 @@ class TestForkGroups:
             seed_fork_member(db, token_id="tok-b", member_key="path_b")
             terminalize(db, "tok-b")
             seed_loss(db, member_key="path_b", token_id="tok-b", adopted_epoch=adopted_epoch)
-            gate = check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS)
+            gate = check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=_STRICT)
             assert gate.check.can_resume, f"adopted_epoch={adopted_epoch} must not filter the loss read"
 
     def test_arrived_terminal_member_is_settled(self) -> None:
@@ -136,7 +148,7 @@ class TestForkGroups:
         _seed_arrival(db, token_id="tok-b")
         terminalize(db, "tok-a")
         terminalize(db, "tok-b")
-        gate = check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS)
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=_STRICT)
         assert gate.check.can_resume
 
     def test_unbound_fork_group_never_refuses(self) -> None:
@@ -144,7 +156,7 @@ class TestForkGroups:
         seed_run(db)
         seed_fork_member(db, token_id="tok-a", member_key="path_a")
         terminalize(db, "tok-a")
-        gate = check_group_satisfiability_resumable(db, RUN_ID, _UNBOUND)
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _UNBOUND, mode=_STRICT)
         assert gate.check.can_resume
 
     def test_declared_roster_member_never_minted_refuses(self) -> None:
@@ -154,7 +166,7 @@ class TestForkGroups:
         seed_fork_member(db, token_id="tok-a", member_key="path_a")
         terminalize(db, "tok-a")
         _seed_arrival(db, token_id="tok-a")
-        gate = check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS)
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=_STRICT)
         assert not gate.check.can_resume
         assert [m.member_key for m in gate.unsatisfiable_members] == ["path_b"]
 
@@ -168,9 +180,11 @@ class TestForkGroups:
             fork_branch_closers={"path_a": "merger"},
             fork_branch_rosters={"path_a": ("path_a", "path_b")},
             scope_opener_closers={},
+            coalesce_closer_nodes={"merger": COALESCE_NODE_ID},
+            collector_closer_nodes={},
         )
         with pytest.raises(AuditIntegrityError, match="whole-roster"):
-            check_group_satisfiability_resumable(db, RUN_ID, half_bound)
+            check_group_satisfiability_resumable(db, RUN_ID, half_bound, mode=_STRICT)
 
 
 class TestExpandGroups:
@@ -179,7 +193,7 @@ class TestExpandGroups:
         seed_run(db)
         members = seed_expand_group(db, member_count=2)
         terminalize(db, members[0])
-        gate = check_group_satisfiability_resumable(db, RUN_ID, _SCOPE_BINDINGS)
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _SCOPE_BINDINGS, mode=_STRICT)
         assert not gate.check.can_resume
         member = gate.unsatisfiable_members[0]
         assert member.kind is FrameKind.EXPAND
@@ -191,7 +205,7 @@ class TestExpandGroups:
         seed_run(db)
         members = seed_expand_group(db, member_count=2)
         terminalize(db, members[0])
-        gate = check_group_satisfiability_resumable(db, RUN_ID, _UNBOUND)
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _UNBOUND, mode=_STRICT)
         assert gate.check.can_resume
 
     def test_arrived_collector_member_is_settled_via_collector_name(self) -> None:
@@ -214,7 +228,7 @@ class TestExpandGroups:
                 .values(collector_name="page_stitcher", barrier_key=None, barrier_blocked_at=NOW)
             )
         terminalize(db, members[0])
-        gate = check_group_satisfiability_resumable(db, RUN_ID, _SCOPE_BINDINGS)
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _SCOPE_BINDINGS, mode=_STRICT)
         assert gate.check.can_resume, f"collector_name disjunct missing: {gate.check.reason}"
 
     def test_arrived_collector_member_settles_via_compound_barrier_key_alone(self) -> None:
@@ -237,7 +251,7 @@ class TestExpandGroups:
                 )
             )
         terminalize(db, members[0])
-        gate = check_group_satisfiability_resumable(db, RUN_ID, _SCOPE_BINDINGS)
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _SCOPE_BINDINGS, mode=_STRICT)
         assert gate.check.can_resume, f"compound barrier_key disjunct missing: {gate.check.reason}"
 
     def test_bound_but_never_held_member_is_unsatisfiable(self) -> None:
@@ -271,7 +285,7 @@ class TestExpandGroups:
                 )
             )
         terminalize(db, members[0])
-        gate = check_group_satisfiability_resumable(db, RUN_ID, _SCOPE_BINDINGS)
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _SCOPE_BINDINGS, mode=_STRICT)
         assert not gate.check.can_resume
         assert len(gate.unsatisfiable_members) == 1
         member = gate.unsatisfiable_members[0]
@@ -286,7 +300,7 @@ class TestExpandGroups:
         db = make_landscape_db()
         seed_run(db)
         seed_expand_group(db, member_count=0)
-        gate = check_group_satisfiability_resumable(db, RUN_ID, _SCOPE_BINDINGS)
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _SCOPE_BINDINGS, mode=_STRICT)
         assert gate.check.can_resume
 
     def test_member_count_mismatch_is_integrity_error(self) -> None:
@@ -296,7 +310,7 @@ class TestExpandGroups:
         with db.engine.begin() as conn:
             conn.execute(update(group_records_table).where(group_records_table.c.group_id == EXPAND_GROUP).values(member_count=3))
         with pytest.raises(AuditIntegrityError, match="member_count"):
-            check_group_satisfiability_resumable(db, RUN_ID, _SCOPE_BINDINGS)
+            check_group_satisfiability_resumable(db, RUN_ID, _SCOPE_BINDINGS, mode=_STRICT)
 
 
 class TestForkGroupMembership:
@@ -309,7 +323,7 @@ class TestForkGroupMembership:
         seed_fork_member(db, token_id="tok-1b", member_key="path_b", group_id="fork-1")
         seed_fork_member(db, token_id="tok-2b", member_key="path_b", group_id="fork-2")
         terminalize(db, "tok-2b")
-        gate = check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS)
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=_STRICT)
         assert [(member.group_id, member.member_key) for member in gate.unsatisfiable_members] == [("fork-2", "path_b")]
 
     def test_whole_roster_closure_is_judged_per_group(self) -> None:
@@ -321,7 +335,7 @@ class TestForkGroupMembership:
         seed_fork_member(db, token_id="tok-2a", member_key="path_a", group_id="fork-2")
         seed_fork_member(db, token_id="tok-2x", member_key="unbound_branch", group_id="fork-2")
         with pytest.raises(AuditIntegrityError, match=r"'fork-2'.*unbound_branch"):
-            check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS)
+            check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=_STRICT)
 
 
 class TestForkGroupScale:
@@ -402,7 +416,7 @@ class TestForkGroupScale:
             assert original_text_factory is str
             driver.text_factory = decode_group_key
             try:
-                gate = check_group_satisfiability_resumable(db, RUN_ID, _UNBOUND)
+                gate = check_group_satisfiability_resumable(db, RUN_ID, _UNBOUND, mode=_STRICT)
             finally:
                 driver.text_factory = original_text_factory
 

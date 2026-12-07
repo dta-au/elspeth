@@ -36,6 +36,7 @@ from elspeth.contracts.events import RunCompletionStatus
 from elspeth.contracts.run_result import RunResult
 from elspeth.core.checkpoint.recovery import (
     GroupBindingView,
+    GroupSatisfiabilityMode,
     GroupSatisfiabilityResumeGate,
     UnsatisfiableGroupMember,
 )
@@ -332,7 +333,9 @@ class TestAssertBoundGroupsSettledFromAudit:
 
     _DB = object()
     _GRAPH = object()
-    _VIEW = GroupBindingView(fork_branch_closers={}, fork_branch_rosters={}, scope_opener_closers={})
+    _VIEW = GroupBindingView(
+        fork_branch_closers={}, fork_branch_rosters={}, scope_opener_closers={}, coalesce_closer_nodes={}, collector_closer_nodes={}
+    )
 
     def _wire(self, monkeypatch: pytest.MonkeyPatch, gate: GroupSatisfiabilityResumeGate) -> list[tuple[object, str, object]]:
         calls: list[tuple[object, str, object]] = []
@@ -341,7 +344,10 @@ class TestAssertBoundGroupsSettledFromAudit:
             assert graph is self._GRAPH
             return self._VIEW
 
-        def fake_gate(db: object, run_id: str, bindings: object) -> GroupSatisfiabilityResumeGate:
+        def fake_gate(db: object, run_id: str, bindings: object, *, mode: GroupSatisfiabilityMode) -> GroupSatisfiabilityResumeGate:
+            # The end-of-run post-condition never accepts a member on the
+            # strength of a loss a resumed run would still stage.
+            assert mode is GroupSatisfiabilityMode.TERMINAL
             calls.append((db, run_id, bindings))
             return gate
 

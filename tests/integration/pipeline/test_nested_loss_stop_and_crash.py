@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 
 from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts.checkpoint import ResumeRefusalCause
@@ -40,7 +40,13 @@ from elspeth.core.config import CheckpointSettings
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
-from elspeth.core.landscape.schema import group_losses_table, node_states_table, runs_table, token_work_items_table
+from elspeth.core.landscape.schema import (
+    group_losses_table,
+    node_states_table,
+    runs_table,
+    token_lineage_frames_table,
+    token_work_items_table,
+)
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator
 from elspeth.engine.orchestrator.preflight import (
@@ -62,6 +68,7 @@ from tests.integration.pipeline.test_stop_probe_sweep import (
     _run,
     _signature,
     _status,
+    _StopAtRead,
     _undecided_tokens,
     _writes,
     sweep_stops,
@@ -500,6 +507,52 @@ def _every_branch_below_outer_a(transform: ValueTransform, _row: object) -> bool
 
 _SHAPES["coalesce-depth-three-losing-all"] = (_THIRD_LEVEL, _every_branch_below_outer_a)
 
+# Both inner branches fork once more, so every branch merge_inner waits for is itself the
+# member of a group: merge_inner has no loss of its own until a deeper failure reaches it.
+_FOUR_LEAVES = (
+    _HEAD.rstrip("\n")
+    + _INNER_FORK.replace("\ntransforms:", "")
+    + """
+  - name: deep_fork_x
+    input: inner_a1
+    condition: "True"
+    routes: {{"true": fork, "false": discard}}
+    fork_to: [deep_x1, deep_x2]
+  - name: deep_fork_y
+    input: inner_a2
+    condition: "True"
+    routes: {{"true": fork, "false": discard}}
+    fork_to: [deep_y1, deep_y2]
+transforms:"""
+    + _mark("mark_x1", "deep_x1", "in_x1", "x1")
+    + _mark("mark_x2", "deep_x2", "in_x2", "x2")
+    + _mark("mark_y1", "deep_y1", "in_y1", "y1")
+    + _mark("mark_y2", "deep_y2", "in_y2", "y2")
+    + _PROMPT_BRANCH
+    + """
+coalesce:
+  - name: merge_deep_x
+    branches: {{deep_x1: in_x1, deep_x2: in_x2}}
+    policy: require_all
+    merge: nested
+  - name: merge_deep_y
+    branches: {{deep_y1: in_y1, deep_y2: in_y2}}
+    policy: require_all
+    merge: nested
+  - name: merge_inner
+    branches: {{inner_a1: merge_deep_x, inner_a2: merge_deep_y}}
+    policy: require_all
+    merge: nested"""
+    + _OUTER_COALESCE.replace("INNER", "merge_inner")
+)
+
+
+def _every_leaf(transform: ValueTransform, _row: object) -> bool:
+    return transform._operations[0].expression in {"'x1'", "'x2'", "'y1'", "'y2'"}
+
+
+_SHAPES["coalesce-depth-three-losing-every-leaf"] = (_FOUR_LEAVES, _every_leaf)
+
 
 @pytest.mark.parametrize("losing_row", [1, 2], ids=["losing-row-released-first", "losing-row-released-last"])
 def test_one_row_that_loses_every_inner_branch_fails_only_its_own_row(
@@ -577,7 +630,7 @@ def test_a_failure_three_levels_deep_in_the_row_released_last_fails_only_that_ro
     assert [row["outer_b"]["id"] for row in written] == [1]
 
 
-@pytest.mark.parametrize("shape", [*_SETTLED_AT_ONCE, _HELD_NOTHING, "both-outer-branches-lost"])
+@pytest.mark.parametrize("shape", [*_SETTLED_AT_ONCE, _HELD_NOTHING])
 def test_a_stop_that_leaves_nothing_to_do_is_not_interrupted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_property: Callable[[str, object], None], shape: str
 ) -> None:
@@ -594,6 +647,75 @@ def test_a_stop_that_leaves_nothing_to_do_is_not_interrupted(
     assert result.refused_unsettled == []
     assert result.classes["resumed-equal"] > 0
     assert result.classes["refused-member-cannot-settle"] == _REFUSED_STOPS.get(shape, 0)
+
+
+def _loss_epochs(env: dict[str, Any], closer_name: str | None = None) -> list[int | None]:
+    query = select(group_losses_table.c.adopted_epoch)
+    if closer_name is not None:
+        query = query.where(group_losses_table.c.closer_name == closer_name)
+    with env["db"].connection() as conn:
+        return [epoch for (epoch,) in conn.execute(query).all()]
+
+
+def test_a_stop_owing_only_a_parked_group_failure_is_interrupted_and_resumes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_property: Callable[[str, object], None]
+) -> None:
+    """Both outer branches are lost, so once the inner group fails nothing is owed but outer_a's loss.
+
+    A stop that finds that failure parked in memory, its loss not yet written, records an interruption
+    instead of finishing the run into the end-of-run check, and the resume writes the loss and ends as
+    the uninterrupted run does. A stop that finds the loss written but not yet told to merge_outer is
+    interrupted as well, because that loss is still owed to its closer.
+    """
+    shape = "both-outer-branches-lost"
+    monkeypatch.setattr(ValueTransform, "process", _lose(_SHAPES[shape][1], ValueTransform.process))
+    control_root = tmp_path / "control"
+    control_env = _build(control_root, shape)
+    counting = _StopAtRead()
+    _run(control_env, counting)
+    control = _signature(control_env, control_root)
+    statuses: Counter[str] = Counter()
+    parked_only: list[int] = []
+    finished_but_owed: list[int] = []
+    different: list[tuple[int, str]] = []
+    for stop_at in range(1, counting.reads):
+        root = tmp_path / f"stop-{stop_at}"
+        env = _build(root, shape)
+        try:
+            _run(env, _StopAtRead(stop_at))
+        except Exception as exc:
+            raised = type(exc).__name__
+        else:
+            raised = "none"
+        status = _status(env)
+        statuses[status] += 1
+        parked = status == "interrupted" and not _escalated_losses(env) and len(_loss_epochs(env, "merge_inner")) == 2
+        if status == "interrupted" and not parked and _signature(env, root)[1:] == control[1:]:
+            finished_but_owed.append(stop_at)
+            if None not in _loss_epochs(env):
+                different.append((stop_at, f"interrupted after {raised} with every loss told to its closer"))
+        if not parked:
+            env["db"].close()
+            continue
+        parked_only.append(stop_at)
+        env["db"].close()
+        fresh = _build(root, shape, purpose=SinkEffectExecutionPurpose.RESUME)
+        try:
+            refused = _resume(fresh)
+            seen = _signature(fresh, root)
+        finally:
+            fresh["db"].close()
+        if refused is not None or seen != control:
+            different.append((stop_at, f"after {raised}: refused {refused}; saw {seen}; control {control}"))
+
+    summary = f"parked-failure stops [{shape}]: reads={counting.reads - 1} statuses={dict(sorted(statuses.items()))} parked_only={parked_only} finished_but_owed={len(finished_but_owed)}"
+    print(summary)
+    for line in different:
+        print(line)
+    record_property("tally", summary)
+    assert statuses["failed"] == 0
+    assert parked_only
+    assert different == []
 
 
 @pytest.mark.parametrize("shape", [*_OPEN_ENCLOSING_GROUP, *_SETTLED_AT_ONCE])
@@ -740,6 +862,110 @@ def test_entry_accepts_recoverable_group_while_terminal_refuses_it(tmp_path: Pat
         assert_bound_groups_settled_from_audit(env["db"], run_id, env["graph"])
 
 
+def _outer_groups(env: dict[str, Any]) -> list[str]:
+    """Every enclosing fork group, one per row."""
+    with env["db"].connection() as conn:
+        return sorted(
+            str(group_id)
+            for (group_id,) in conn.execute(
+                select(token_lineage_frames_table.c.group_id).where(token_lineage_frames_table.c.member_key == "outer_a").distinct()
+            ).all()
+        )
+
+
+def _forget_arrival(env: dict[str, Any], group_id: str) -> None:
+    """Erase the hold that records outer_a of ``group_id`` arriving at merge_outer."""
+    members = select(token_lineage_frames_table.c.token_id).where(
+        token_lineage_frames_table.c.group_id == group_id, token_lineage_frames_table.c.member_key == "outer_a"
+    )
+    with env["db"].engine.begin() as conn:
+        erased = conn.execute(
+            update(token_work_items_table)
+            .where(token_work_items_table.c.coalesce_name == "merge_outer", token_work_items_table.c.token_id.in_(members))
+            .values(barrier_blocked_at=None)
+        ).rowcount
+    assert erased > 0
+
+
+def _cut_at_last_read(tmp_path: Path, shape: str, *, docs: list[dict[str, Any]] = _DOCS) -> dict[str, Any]:
+    """The run cut at its last stop-signal read: every row is done and its resume record is still kept."""
+    counting = _FaultAtRead()
+    control = _build(tmp_path / "control", shape, docs=docs)
+    _run(control, counting)
+    control["db"].close()
+    env = _build(tmp_path / "cut", shape, docs=docs)
+    with pytest.raises(_ProcessFault):
+        _run(env, _FaultAtRead(counting.reads))
+    return env
+
+
+def _entry_check(env: dict[str, Any]) -> Any:
+    """The resume check on the run once it is recorded as failed."""
+    with env["db"].engine.begin() as conn:
+        conn.execute(update(runs_table).values(status="failed"))
+        run_id = str(conn.execute(select(runs_table.c.run_id)).scalar_one())
+    return RecoveryManager(env["db"], env["checkpoints"]).can_resume(run_id, env["graph"])
+
+
+def test_a_failed_group_in_another_row_does_not_vouch_for_a_member(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Row 1's inner group failed and its loss is not written yet; row 2's outer_a merged inside but never reached merge_outer.
+
+    The resume accepts row 1's member, which the resumed run settles, and refuses row 2's, which nothing can settle.
+    """
+    shape = "coalesce-in-coalesce-losing-both-settled-at-once"
+    monkeypatch.setattr(ValueTransform, "process", _lose(_loses_both_inner_branches_of(1), ValueTransform.process))
+    env = _cut_at_last_read(tmp_path, shape, docs=_TWO_DOCS)
+    with env["db"].engine.begin() as conn:
+        (failed_group,) = conn.execute(select(group_losses_table.c.group_id).where(group_losses_table.c.reason == "group_failed")).all()
+        conn.execute(delete(group_losses_table).where(group_losses_table.c.reason == "group_failed"))
+    (merged_group,) = [group for group in _outer_groups(env) if group != failed_group.group_id]
+    _forget_arrival(env, merged_group)
+
+    check = _entry_check(env)
+
+    assert check.cause is ResumeRefusalCause.GROUP_UNSATISFIABLE
+    assert check.reason.startswith("1 bound-group member(s)"), check.reason
+    assert f"group {merged_group!r} member 'outer_a'" in check.reason
+
+
+def test_an_inner_group_that_merged_does_not_vouch_for_its_enclosing_member(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The inner coalesce merges what it has after losing one branch; a loss alone is not a failure."""
+    shape = "coalesce-in-best-effort-inner-coalesce"
+    settings = _nested_fork(late_sibling=False)
+    settings = settings.replace(
+        _INNER_COALESCE, _INNER_COALESCE.replace("policy: require_all", "policy: best_effort\n    timeout_seconds: 30")
+    )
+    monkeypatch.setitem(_SHAPES, shape, (settings, _writes("a2")))
+    monkeypatch.setattr(ValueTransform, "process", _lose(_writes("a2"), ValueTransform.process))
+    env = _cut_at_last_read(tmp_path, shape)
+    (group,) = _outer_groups(env)
+    _forget_arrival(env, group)
+
+    check = _entry_check(env)
+
+    assert check.cause is ResumeRefusalCause.GROUP_UNSATISFIABLE
+    assert f"group {group!r} member 'outer_a'" in check.reason
+
+
+def test_a_collector_that_merges_what_it_has_does_not_fail_when_every_member_is_lost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A best_effort collector closes without a failure when every member is lost, so it never vouches for outer_a."""
+    shape = "collector-in-coalesce-best-effort-scope-losing-all"
+    settings = _nested_scope(late_sibling=False) + _OUTER_COALESCE_OVER_SCOPE
+    settings = settings.replace(_INNER_SCOPE_DECLARED, _INNER_SCOPE_DECLARED.replace("require_all", "best_effort"))
+    monkeypatch.setitem(_SHAPES, shape, (settings, _both_collector_items))
+    monkeypatch.setattr(ValueTransform, "process", _lose(_both_collector_items, ValueTransform.process))
+    env = _build(tmp_path, shape)
+    with pytest.raises(OrchestrationInvariantError, match="never settled"):
+        _run(env, threading.Event())
+
+    check = _entry_check(env)
+
+    assert check.cause is ResumeRefusalCause.GROUP_UNSATISFIABLE
+    assert "member 'outer_a' at closer 'merge_outer'" in check.reason
+
+
 @pytest.mark.parametrize(
     "shape",
     [
@@ -748,6 +974,7 @@ def test_entry_accepts_recoverable_group_while_terminal_refuses_it(tmp_path: Pat
         "coalesce-in-coalesce-losing-first",
         "collector-in-coalesce-losing-all",
         "coalesce-depth-three-losing-all",
+        "coalesce-depth-three-losing-every-leaf",
     ],
 )
 def test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_result(

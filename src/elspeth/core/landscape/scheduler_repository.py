@@ -716,9 +716,10 @@ class TokenSchedulerRepository:
         *,
         run_id: str,
         closer_names: frozenset[str] | None = None,
+        group_id: str | None = None,
     ) -> list[GroupLoss]:
-        """ALL group-loss rows, adopted or not (SE.4 takeover restore read)."""
-        return self.group_losses.list_group_losses(run_id=run_id, closer_names=closer_names)
+        """ALL group-loss rows, adopted or not (SE.4 takeover restore read); ``group_id`` narrows it to one group."""
+        return self.group_losses.list_group_losses(run_id=run_id, closer_names=closer_names, group_id=group_id)
 
     def adopt_group_losses(
         self,
