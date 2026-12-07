@@ -680,7 +680,7 @@ def test_audit_export_type_capability_rejects_undeclared_format() -> None:
 
 
 @pytest.mark.parametrize("capability", ["member", "restaging", "fresh"])
-def test_admission_fingerprint_rejects_nominal_capability_method_mutation(capability: str) -> None:
+def test_admission_fingerprint_rejects_nominal_capability_method_mutation(capability: str, monkeypatch: pytest.MonkeyPatch) -> None:
     if capability == "member":
         sink: EffectCapableSink = _MemberEffectCapableSink()
     elif capability == "restaging":
@@ -694,11 +694,11 @@ def test_admission_fingerprint_rejects_nominal_capability_method_mutation(capabi
         required_input_kind=SinkEffectInputKind.PIPELINE_MEMBERS,
     )
     if capability == "member":
-        sink.commit_member_effect = None  # type: ignore[attr-defined,method-assign,assignment]
+        monkeypatch.setattr(sink, "commit_member_effect", None)
     elif capability == "restaging":
-        sink.restage_effect = None  # type: ignore[attr-defined,method-assign,assignment]
+        monkeypatch.setattr(sink, "restage_effect", None)
     else:
-        sink.reconcile_fresh_member_effect = None  # type: ignore[attr-defined,method-assign,assignment]
+        monkeypatch.setattr(sink, "reconcile_fresh_member_effect", None)
 
     with pytest.raises(SinkEffectCapabilityError, match="does not bind"):
         require_sink_effect_admission(
