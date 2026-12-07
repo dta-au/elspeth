@@ -355,6 +355,7 @@ REGISTERED_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "RATE_CAP_PER_SESSION_DAY",
         "RATE_CAP_PER_TERM",
         "SCHEMA_VALIDATION",
+        "unfilled_placeholder_option",
         # Plugin-policy rejections carry the unavailability reason as their code.
         *(reason.value for reason in PluginUnavailableReason),
         # Argument-rejection categories are the pipeline planner's rejection
@@ -371,6 +372,7 @@ NON_EMITTING_REGISTERED_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "deferred_intent_claim",  # Planner information classifier only.
         "node_options_invalid",  # Exact-edit fallback cannot win over the patch handler's coded refusals.
         "surface_projection_unavailable",  # Registry only.
+        "unfilled_placeholder_option",  # Plugin config validation reports this typed reason.
     }
 )
 
