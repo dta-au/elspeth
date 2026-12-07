@@ -30,6 +30,7 @@ from sqlalchemy import insert
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.plugins.transforms.azure.prompt_shield import SAMPLE_CONNECTION_VALUES as SHIELD_SAMPLE_CONNECTION_VALUES
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.schemas import PluginSummary
 from elspeth.web.composer import planner_authoring_aids
@@ -920,7 +921,7 @@ class TestForkCoalesceExemplar:
         deployment's required-control-coverage validator rejects. The
         alias-less form authors the control directly: no ``profile`` option,
         the credential wired as the supported inline ``secret_ref`` marker,
-        and the remaining required service bindings as placeholders.
+        and the remaining required service bindings left for the deployment.
         """
         view, _snapshot = _direct_control_view(tmp_path)
         args = fork_coalesce_exemplar_args(view)
@@ -939,6 +940,7 @@ class TestForkCoalesceExemplar:
 
         for control in (shield, safety):
             assert "profile" not in control["options"]
+            assert "endpoint" not in control["options"]
             assert control["options"]["fields"]
             assert control["options"]["api_key"] == {"secret_ref": "AZURE_CONTENT_SAFETY_KEY"}
         # Effective blocking posture — all-6 thresholds are a coverage no-op.
@@ -1137,7 +1139,7 @@ class TestForkRowUnionExemplar:
         assert sink_contracts[0] != sink_contracts[1]
 
     def test_alias_less_control_exemplar_validates_through_the_real_candidate_builder(self, tmp_path: Path) -> None:
-        """The exact alias-less control exemplar bytes must build."""
+        """Required service bindings stay open until the deployment supplies them."""
         (tmp_path / "outputs").mkdir(exist_ok=True)
         view, snapshot = _direct_control_view(tmp_path)
         args = fork_coalesce_exemplar_args(view)
@@ -1146,9 +1148,29 @@ class TestForkRowUnionExemplar:
         context = _custody_context(tmp_path, content, view=view, snapshot=snapshot)
 
         candidate = build_set_pipeline_candidate(args, _empty_state(), context)
+        assert candidate.acceptable is False
+        option_errors = [error for error in candidate.result.validation.errors if error.error_code == "plugin_options_invalid"]
+        assert len(option_errors) == 2
+        assert all(error.component == "rejected_mutation" for error in option_errors)
+        assert all("endpoint: Field required" in error.message for error in option_errors)
+        assert all(name in " ".join(error.message for error in option_errors) for name in ("shield_ticket_text", "screen_assessments")), [
+            (error.component, error.error_code, error.message) for error in candidate.result.validation.errors
+        ]
 
-        rejection = None if candidate.acceptable else candidate.result.validation.errors[0].message
-        assert candidate.acceptable is True, f"alias-less control exemplar rejected: {rejection}"
+        for node in args["nodes"]:
+            if node.get("plugin") in {"azure_prompt_shield", "azure_content_safety"}:
+                node["options"]["endpoint"] = "https://deployment.cognitiveservices.azure.com"
+        completed = build_set_pipeline_candidate(args, _empty_state(), context)
+        assert completed.acceptable is True
+
+        shield = next(node for node in args["nodes"] if node.get("plugin") == "azure_prompt_shield")
+        shield["options"]["endpoint"] = min(SHIELD_SAMPLE_CONNECTION_VALUES)
+        sample_candidate = build_set_pipeline_candidate(args, _empty_state(), context)
+        assert sample_candidate.acceptable is False
+        assert any(
+            error.error_code == "plugin_options_invalid" and "deployment value" in error.message
+            for error in sample_candidate.result.validation.errors
+        )
 
     def test_recommended_alias_less_controls_do_not_mutate_the_exemplar(self, tmp_path: Path) -> None:
         view, _snapshot = _direct_control_view(tmp_path, control_mode="recommend")
@@ -2337,13 +2359,7 @@ class TestRequiredControlAuthoringAids:
         view, _ = _direct_control_view(tmp_path)
         monkeypatch.setattr(planner_authoring_aids, "_AIDS_MEMO", {})
         before = build_planner_authoring_aids(view)
-        other_binding = "https://binding.invalid"
         other_thresholds = {"hate": 1, "violence": 1, "sexual": 1, "self_harm": 1}
-        monkeypatch.setattr(
-            planner_authoring_aids,
-            "_DIRECT_CONTROL_SERVICE_BINDING_PLACEHOLDERS",
-            {plugin: {"endpoint": other_binding} for plugin in ("azure_prompt_shield", "azure_content_safety")},
-        )
         monkeypatch.setattr(
             planner_authoring_aids, "_DIRECT_CONTROL_POSTURE_DEFAULTS", {"azure_content_safety": {"thresholds": other_thresholds}}
         )
@@ -2354,9 +2370,13 @@ class TestRequiredControlAuthoringAids:
             assert after[capability.value]["rules"] == before[capability.value]["rules"]
             assert after[capability.value]["deployment_fields"] == ["endpoint"]
         assert after["content_safety"]["direct_options"]["thresholds"] == other_thresholds
-        # Control: the patched tables are live (the worked exemplar reads them).
+        # Control: the documented posture still reaches the worked example.
         exemplar_nodes = after["fork_coalesce"]["set_pipeline_exemplar"]["pipeline"]["nodes"]
-        assert {node["options"]["endpoint"] for node in exemplar_nodes if "endpoint" in node.get("options", {})} == {other_binding}
+        assert all("endpoint" not in node.get("options", {}) for node in exemplar_nodes)
+        assert (
+            next(node for node in exemplar_nodes if node.get("plugin") == "azure_content_safety")["options"]["thresholds"]
+            == other_thresholds
+        )
 
     def test_direct_control_authoring_partitions_every_control_plugin(self) -> None:
         """Every required option of every control plugin is shown, left to the deployment, or authored from the graph; never two."""

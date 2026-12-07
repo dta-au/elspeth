@@ -957,15 +957,6 @@ def _selected_control_profile(catalog: PolicyCatalogView, capability: PluginCapa
     return plugin_id.name, alias
 
 
-# Deployment-owned service bindings a direct-config control still requires.
-# Placeholder values that pass option prevalidation, in the same spirit as
-# PLACEHOLDER_BLOB_ID, used only by the worked exemplar: the planner
-# substitutes the deployment's real binding supplied by the user. The
-# authoring aid never shows these values; it names the fields instead.
-_DIRECT_CONTROL_SERVICE_BINDING_PLACEHOLDERS: Final[dict[str, dict[str, str]]] = {
-    "azure_prompt_shield": {"endpoint": "https://your-resource.cognitiveservices.azure.com"},
-    "azure_content_safety": {"endpoint": "https://your-resource.cognitiveservices.azure.com"},
-}
 # Documented posture defaults a direct-config control may start from.
 _DIRECT_CONTROL_POSTURE_DEFAULTS: Final[dict[str, dict[str, dict[str, int]]]] = {
     # The plugin's documented example thresholds — an effective blocking
@@ -1022,12 +1013,8 @@ def direct_control_authoring(summaries: Mapping[str, list[PluginSummary]], plugi
 def _direct_control_options(summaries: Mapping[str, list[PluginSummary]], plugin_name: str) -> dict[str, object]:
     """Required direct-config options for an alias-less control node.
 
-    A required control selected without operator profile aliases is authored
-    directly, so the exemplar must carry the plugin's remaining required
-    options or ``set_pipeline`` prevalidation rejects it. Declared credential
-    fields are wired as ``{"secret_ref": NAME}`` markers using the plugin's
-    canonical inventory candidate — the supported inline new-node form; the
-    remaining required service bindings come from the placeholder table.
+    Declared credential fields use their supported inline reference marker.
+    Required deployment fields remain unbound in the example.
     """
     plugin = next(entry for entry in summaries["transform"] if entry.name == plugin_name)
     declared_candidates = {requirement.field: requirement.candidates for requirement in plugin.secret_requirements}
@@ -1035,20 +1022,15 @@ def _direct_control_options(summaries: Mapping[str, list[PluginSummary]], plugin
     # A requirement that declares no inventory candidate names no deployment
     # binding, so it is dropped here rather than read back through a default.
     candidates_by_field = {name: candidates for name, candidates in declared_candidates.items() if candidates}
-    placeholders = {
-        **(
-            _DIRECT_CONTROL_SERVICE_BINDING_PLACEHOLDERS[plugin_name] if plugin_name in _DIRECT_CONTROL_SERVICE_BINDING_PLACEHOLDERS else {}
-        ),
-        **(_DIRECT_CONTROL_POSTURE_DEFAULTS[plugin_name] if plugin_name in _DIRECT_CONTROL_POSTURE_DEFAULTS else {}),
-    }
+    defaults = _DIRECT_CONTROL_POSTURE_DEFAULTS[plugin_name] if plugin_name in _DIRECT_CONTROL_POSTURE_DEFAULTS else {}
     options: dict[str, object] = {}
     for field in plugin.config_fields:
         if not field.required:
             continue
         if field.name in candidates_by_field:
             options[field.name] = {"secret_ref": candidates_by_field[field.name][0]}
-        elif field.name in placeholders:
-            options[field.name] = placeholders[field.name]
+        elif field.name in defaults:
+            options[field.name] = defaults[field.name]
     return options
 
 
