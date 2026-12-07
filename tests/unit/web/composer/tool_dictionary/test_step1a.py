@@ -247,6 +247,59 @@ def test_f19_nested_ast_owner_refuses_a_selector() -> None:
         resolve_owner(nested_ref, ROOT / "src")
 
 
+_NESTED_SOURCE = (
+    "def outer():\n"
+    "    def mid():\n"
+    "        def leaf():\n"
+    "            pass\n"
+    "    class Box:\n"
+    "        def meth(self):\n"
+    "            pass\n"
+    "    if True:\n"
+    "        def guarded():\n"
+    "            pass\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("qualname", "line"),
+    [
+        ("outer.<locals>.mid.<locals>.leaf", 3),
+        ("outer.<locals>.Box.meth", 6),
+        ("outer.<locals>.guarded", 9),
+        ("outer.<locals>.leaf", None),
+        ("outer.<locals>.meth", None),
+        ("outer.<locals>.mid.leaf", None),
+        ("outer.<locals>.Box.<locals>.meth", None),
+        ("outer.<locals>", None),
+    ],
+    ids=[
+        "nested-function",
+        "class-member",
+        "def-in-block",
+        "skips-a-function-level",
+        "skips-a-class-level",
+        "function-without-locals",
+        "class-with-locals",
+        "trailing-locals",
+    ],
+)
+def test_f19_nested_ast_owner_matches_the_whole_qualname(tmp_path: Path, qualname: str, line: int | None) -> None:
+    # A nested owner's identity is its whole qualname: a reference that skips a level, or misplaces "<locals>", names a
+    # different symbol and must not resolve to whichever definition happens to share the last segment.
+    source = tmp_path / "elspeth/web/composer/tools/sessions.py"
+    source.parent.mkdir(parents=True)
+    source.write_text(_NESTED_SOURCE, encoding="utf-8")
+    ref = PythonOwnerRef(SymbolRef("elspeth.web.composer.tools.sessions", qualname))
+    if line is None:
+        with pytest.raises(ValueError, match="unknown owner"):
+            resolve_owner(ref, tmp_path)
+        return
+    resolved = resolve_owner(ref, tmp_path)
+    assert isinstance(resolved, NestedAstOwner)
+    assert (resolved.qualname, resolved.line) == (qualname, line)
+
+
 def test_f14_mcp_session_parser_selector() -> None:
     from elspeth.composer_mcp.server import _SESSION_TOOL_VALIDATOR_BY_NAME
 

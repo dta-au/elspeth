@@ -21,6 +21,7 @@ from elspeth.web.composer.tool_dictionary.yaml_contracts import (
     parse_backlog_text,
     parse_entry,
     parse_entry_text,
+    parse_shared,
 )
 from elspeth.web.composer.tools.declarations import ToolKind
 from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_registrars
@@ -463,9 +464,19 @@ def test_g4_duplicate_backlog_member_in_yaml_refused() -> None:
         parse_backlog_text(duplicate.decode("utf-8"))
 
 
-def test_g4_backlog_namespace_mismatch_in_yaml_refused() -> None:
-    # The comparator's member key `tool/claim_id` relies on this: a claim cannot sit under another tool.
-    mismatched = _BACKLOG.replace(b"      namespace: set_metadata", b"      namespace: list_sources")
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        (b"      namespace: set_metadata", b"      namespace: list_sources"),
+        (b"tool: set_metadata\n    claim:\n      namespace: set_metadata", b"tool: shared\n    claim:\n      namespace: shared"),
+    ],
+    ids=["other-tool", "shared-namespace"],
+)
+def test_g4_backlog_namespace_mismatch_in_yaml_refused(old: bytes, new: bytes) -> None:
+    # The comparator's member key `tool/claim_id` relies on this: a claim cannot sit under another tool. The string key
+    # also renders the shared namespace and a tool named "shared" alike, so a shared claim must never be a member.
+    mismatched = _BACKLOG.replace(old, new)
+    assert mismatched != _BACKLOG
     with pytest.raises(ValueError, match="backlog claim namespace differs from tool"):
         parse_backlog_text(mismatched.decode("utf-8"))
 
@@ -597,6 +608,38 @@ def test_g4_witness_missing_one_of_many_requested_variants(tmp_path: Path, reade
 def test_g4_schema_forbidden_witness_refused(tmp_path: Path, reader: str, witness: bytes, cause: str) -> None:
     with pytest.raises(ValueError, match=cause):
         _witness_entry(tmp_path, reader, witness, "direct.default")
+
+
+@pytest.mark.parametrize("reader", _READERS)
+def test_g4_duplicate_requested_witness_variant_refused(tmp_path: Path, reader: str) -> None:
+    # Requested identities are unique too (SCHEMA §3 construction invariants), so each one has exactly one outcome.
+    with pytest.raises(ValueError, match=r"duplicate requested witness variant: set_metadata/empty_patch$"):
+        _witness_entry(tmp_path, reader, _envelope("direct.default", "web.none"), "web.none", "web.none")
+
+
+_SHARED_CLAIM = (
+    "schema_version: 1\nnamespace: shared\nclaims:\n"
+    "  - id: framing.q1b_i\n    kind: evidence\n    ruling: reviewed\n    rule: Identifiable framing.\n"
+    "    implementation_owner:\n      module: elspeth.web.composer.tools._dispatch\n      qualname: get_tool_definitions\n"
+    "    assertion: identifiable_framing\n    applies:\n      selector: web_planner_framing\n"
+)
+
+
+@pytest.mark.parametrize("with_exception", [False, True], ids=["no-exception", "exception"])
+def test_g4_shared_claim_exception_refused(tmp_path: Path, with_exception: bool) -> None:
+    # Observation identity is (tool, case, variant); "shared" is not a tool, and this grammar's exception names no
+    # per-observation tool. A well-formed envelope under observed/shared/ must not stand in for a real tool's witness.
+    shared = tmp_path / "config/cicd/composer-tool-contracts/shared.yaml"
+    shared.parent.mkdir(parents=True)
+    shared.write_text(_SHARED_CLAIM + (_exception_rows("web.none") if with_exception else ""), encoding="utf-8")
+    witness = tmp_path / "tests/fixtures/composer_tool_contracts/observed/shared/empty_patch.json"
+    witness.parent.mkdir(parents=True)
+    witness.write_bytes(_envelope("web.none", tool="shared"))
+    if not with_exception:
+        assert [claim.id for claim in parse_shared(shared).claims] == ["framing.q1b_i"]
+        return
+    with pytest.raises(ValueError, match=r"shared claim exception has no tool for its witness observation: framing\.q1b_i$"):
+        parse_shared(shared)
 
 
 def test_g4_malformed_base_witness_refused_by_comparator(tmp_path: Path) -> None:

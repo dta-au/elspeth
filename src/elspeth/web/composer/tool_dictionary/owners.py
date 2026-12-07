@@ -164,18 +164,38 @@ def resolve_owner(ref: PythonOwnerRef, source_root: Path) -> object | NestedAstO
         raise ValueError(f"unknown owner: {ref.symbol}")
     file = source_root / relative
     body = ast.parse(file.read_text(encoding="utf-8")).body
-    selected: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef | None = None
-    for segment in ref.symbol.qualname.split("."):
-        if segment == "<locals>":
-            continue
-        candidates = body if selected is None else [node for item in body for node in ast.walk(item)]
-        matches = [
-            node for node in candidates if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == segment
-        ]
+    selected: _Definition | None = None
+    segments = ref.symbol.qualname.split(".")
+    index = 0
+    while index < len(segments):
+        # The qualname is the whole path: a function's own names follow "<locals>", a class's members do not, and every
+        # segment names a definition bound in the scope of the one before it.
+        if isinstance(selected, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if segments[index] != "<locals>":
+                raise ValueError(f"unknown owner: {ref.symbol}")
+            index += 1
+        matches = [node for node in _scope_definitions(body) if index < len(segments) and node.name == segments[index]]
         if len(matches) != 1:
             raise ValueError(f"unknown owner: {ref.symbol}")
         selected = matches[0]
         body = selected.body
+        index += 1
     if selected is None:
         raise ValueError(f"unknown owner: {ref.symbol}")
     return NestedAstOwner(file, ref.symbol.qualname, selected.lineno)
+
+
+type _Definition = ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
+
+
+def _scope_definitions(body: list[ast.stmt]) -> list[_Definition]:
+    """Definitions bound in one scope: compound statements are searched, nested definitions are not entered."""
+    found: list[_Definition] = []
+    pending: list[ast.AST] = list(body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            found.append(node)
+        else:
+            pending.extend(ast.iter_child_nodes(node))
+    return found

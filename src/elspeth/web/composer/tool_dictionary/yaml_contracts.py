@@ -230,6 +230,8 @@ def _exception(
     row = _object(value, fields, fields)
     case = _string(row["witness_case"])
     variants = tuple(_string(item) for item in _sequence(row["witness_variants"]))
+    if len(set(variants)) != len(variants):
+        raise ValueError(f"duplicate requested witness variant: {namespace.value}/{case}")
     raw = (witness_reader or _filesystem_witness_reader(source_root))(namespace, case)
     if not variants or raw is None:
         raise ValueError("exception witness observation missing")
@@ -292,7 +294,12 @@ def parse_entry_text(
             raise ValueError("reviewed claim requires rule, owner and assertion")
         replacements = tuple(Replacement(_claim_ref(item)) for item in _sequence(row.get("replaces", [])))
         cases = tuple(_case(item) for item in _sequence(row.get("cases", [])))
-        exceptions = tuple(_exception(item, namespace, source_root, witness_reader) for item in _sequence(row.get("exceptions", [])))
+        exception_rows = _sequence(row.get("exceptions", []))
+        # A witness observation is (tool, case, variant); the shared namespace is not a tool, and this grammar's
+        # exception carries no per-observation tool, so a shared exception has no observation identity to check.
+        if exception_rows and namespace.value == "shared":
+            raise ValueError(f"shared claim exception has no tool for its witness observation: {claim_id}")
+        exceptions = tuple(_exception(item, namespace, source_root, witness_reader) for item in exception_rows)
         if "applies" in row:
             selector_row = _object(row["applies"], frozenset({"selector"}), frozenset({"selector"}))
             applies = ClaimSelector(_string(selector_row["selector"]))
