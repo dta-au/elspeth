@@ -38,6 +38,7 @@ from elspeth.contracts.plugin_capabilities import ContentTrust
 from elspeth.contracts.schema import FieldDefinition
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.results import TransformResult
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.transforms.azure.analyze_lro import (
     AnalyzeRequest,
@@ -50,6 +51,7 @@ from elspeth.plugins.transforms.azure.content_understanding_result import parse_
 from elspeth.plugins.transforms.azure.errors import MalformedResponseError
 
 _SUPPORTED_API_VERSIONS: frozenset[str] = frozenset({"2025-11-01"})
+SAMPLE_CONNECTION_VALUES = frozenset({"https://catalogue-ai.services.ai.azure.com"})
 
 # Content Understanding 2025-11-01 OperationState -> service-neutral status.
 _STATUS_MAP: dict[str, AnalyzeStatus] = {
@@ -152,7 +154,9 @@ class AzureContentUnderstandingConfig(AzureAnalyzeConfig):
     @field_validator("endpoint")
     @classmethod
     def _validate_endpoint(cls, v: str) -> str:
-        return _validate_azure_content_understanding_endpoint(v)
+        return require_deployment_connection_value(
+            _validate_azure_content_understanding_endpoint(v), field_name="endpoint", samples=SAMPLE_CONNECTION_VALUES
+        )
 
     @field_validator("api_version")
     @classmethod
@@ -244,7 +248,7 @@ class AzureContentUnderstanding(AzureAnalyzeTransform):
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "1.0.0"
     # Placeholder must be a sha256: literal so the hash normalizer matches it; recomputed by scripts/cicd/plugin_hash.
-    source_file_hash: str | None = "sha256:d22104c803766847"
+    source_file_hash: str | None = "sha256:556a634897391e53"
     config_model = AzureContentUnderstandingConfig
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED
@@ -270,7 +274,7 @@ class AzureContentUnderstanding(AzureAnalyzeTransform):
         "transform:\n"
         "  plugin: azure_content_understanding\n"
         "  options:\n"
-        "    endpoint: https://catalogue-ai.services.ai.azure.com\n"
+        f"    endpoint: {next(iter(SAMPLE_CONNECTION_VALUES))}\n"
         "    api_key: {secret_ref: AZURE_CONTENT_UNDERSTANDING_KEY}\n"
         "    analyzer_id: prebuilt-invoice\n"
         "    source_mode: url\n"
