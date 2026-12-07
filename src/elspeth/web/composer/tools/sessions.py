@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from types import MappingProxyType
-from typing import Annotated, Any, Final, Literal, NotRequired, TypedDict, cast
+from typing import Annotated, Any, Final, Literal, cast
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictInt, field_validator
@@ -240,14 +240,6 @@ ADVISOR_TRIGGER_DETERMINISTIC_END: Final[str] = "deterministic_end_checkpoint"
 _MAX_REPORTED_COMPONENT_REJECTIONS: Final[int] = 8
 
 
-class _AdvisorHintRequest(TypedDict):
-    trigger: Literal["proactive_security_safety", "proactive_red_listed_plugin", "cannot_complete"]
-    problem_summary: str
-    recent_errors: list[str]
-    attempted_actions: list[str]
-    schema_excerpt: NotRequired[str]
-
-
 class RequestAdvisorHintArgumentsModel(BaseModel):
     """Public advisor input; backend checkpoint fields are not authorable."""
 
@@ -258,18 +250,6 @@ class RequestAdvisorHintArgumentsModel(BaseModel):
     schema_excerpt: _OmittableString = Field(default=None, max_length=8000)
 
     model_config = ConfigDict(extra="forbid")
-
-    def to_internal_request(self) -> _AdvisorHintRequest:
-        """Project typed public fields into the shared checkpoint formatter."""
-        request: _AdvisorHintRequest = {
-            "trigger": self.trigger,
-            "problem_summary": self.problem_summary,
-            "recent_errors": self.recent_errors,
-            "attempted_actions": self.attempted_actions,
-        }
-        if self.schema_excerpt is not None:
-            request["schema_excerpt"] = self.schema_excerpt
-        return request
 
 
 class GetPipelineStateArgumentsModel(BaseModel):

@@ -33,6 +33,7 @@ from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.helpers.prompt_guard_audit import assert_prompt_guard_wire_payload
 from tests.helpers.session_fences import fenced_operation_context
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 from tests.unit.web.composer._helpers import _composer_service_with_session, _make_settings, _mock_catalog
 from tests.unit.web.composer.test_service import _assert_checkpoint_reply
 
@@ -327,14 +328,9 @@ async def test_bedrock_advisor_uses_default_chain_without_tools_or_gateway_overr
     request.addfinalizer(engine.dispose)
     recorder = BufferingRecorder()
 
-    arguments = {
-        "trigger": "end",
-        "problem_summary": "Review the complete pipeline.",
-        "recent_errors": [],
-        "attempted_actions": [],
-    }
-    # A free-form phase label is not an owned checkpoint trigger. The
-    # original fixture must remain rejected before any provider dispatch.
+    arguments = advisor_request(trigger="proactive_security_safety", problem_summary="Review the complete pipeline.")
+    # A public hint trigger is not a checkpoint trigger. Structured output
+    # must still be rejected before any provider dispatch.
     with pytest.raises(InvariantError, match=r"^Structured advisor request requires an owned checkpoint trigger$"):
         await service._advisor_checkpoint._call_advisor_with_audit(
             arguments,
@@ -343,7 +339,7 @@ async def test_bedrock_advisor_uses_default_chain_without_tools_or_gateway_overr
             on_provider_dispatch=lambda: dispatches.append(True),
         )
     assert dispatches == [] and captured == [] and recorder.llm_calls == ()
-    arguments["trigger"] = ADVISOR_TRIGGER_DETERMINISTIC_END
+    arguments = advisor_request(trigger=ADVISOR_TRIGGER_DETERMINISTIC_END, problem_summary="Review the complete pipeline.")
     with fenced_operation_context(engine, session_id) as context:
         sessions = service._require_sessions_service()
         user_message = await sessions.add_message(

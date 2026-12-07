@@ -29,6 +29,7 @@ from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.prompt_guard_config import PromptGuardSettings
 from tests.fixtures import prompt_guard_invocation
 from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 from tests.unit.web.composer.test_prompt_guard_wiring import _guarded_service
 
 invocation = prompt_guard_invocation.invocation
@@ -345,7 +346,13 @@ async def test_real_advisor_uses_lossless_producer_parts(invocation, monkeypatch
             "schema_excerpt": "Whole field evidence. " * 300,
         }
         admitted = advisor._validate_advisor_arguments(arguments)
-        arguments = admitted.to_internal_request()
+        arguments = advisor_request(
+            trigger=admitted.trigger,
+            problem_summary=admitted.problem_summary,
+            recent_errors=admitted.recent_errors,
+            attempted_actions=admitted.attempted_actions,
+            schema_excerpt=admitted.schema_excerpt,
+        )
     from elspeth.web.composer.advisor_context import build_advisor_user_message
 
     original = build_advisor_user_message(arguments)
@@ -436,7 +443,7 @@ async def test_real_advisor_inspects_individual_evidence_values_without_changing
     summary = summarize_pipeline_for_advisor(state)
     assert len(summary) > 10_000
     arguments = advisor._build_checkpoint_arguments(phase=phase, state=state, user_message=_USER)
-    assert arguments["schema_excerpt"] == summary
+    assert arguments.schema_excerpt == summary
     original = build_advisor_user_message(arguments)
     parts = advisor_user_content_parts(arguments)
     assert "".join(part.text for part in parts) == original
@@ -521,13 +528,13 @@ async def test_real_advisor_inspects_decoded_prompt_words_on_unchanged_wire(invo
     service = _guarded_service(invocation, monkeypatch, advisor_client=client)
     advisor = service._advisor_checkpoint
     arguments = advisor._build_checkpoint_arguments(phase=phase, state=state, user_message=_USER)
-    assert arguments["schema_excerpt"] == summarize_pipeline_for_advisor(state)
+    assert arguments.schema_excerpt == summarize_pipeline_for_advisor(state)
     original = build_advisor_user_message(arguments)
     parts = advisor_user_content_parts(arguments)
     assert "".join(part.text for part in parts) == original
     assert all(part.trust is None for part in parts)
     cap = service._settings.composer_advisor_max_prompt_tokens * ADVISOR_CHARS_PER_TOKEN
-    assert len(arguments["schema_excerpt"]) < cap
+    assert arguments.schema_excerpt is not None and len(arguments.schema_excerpt) < cap
     for key, value in (("prompt_template", fallback), ("system_prompt", system), ("queries.question.template", query)):
         encoded = f"{key}_untrusted_json={json.dumps(value)}"
         matching = [part for part in parts if encoded in part.text]
@@ -587,14 +594,12 @@ def test_advisor_decoded_projection_redacts_and_neutralizes_both_views():
     prompt = f"境界 {address} {sentinel} {{{{ row.record }}}}"
     state = _advisor_projection_state({"prompt_template": prompt})
     summary = summarize_pipeline_for_advisor(state)
-    arguments = {
-        "trigger": "deterministic_end",
-        "problem_summary": "Inspect only supplied evidence.",
-        "recent_errors": [],
-        "attempted_actions": [],
-        "schema_excerpt": summary,
-        "_elspeth_advisor_summary_parts": advisor_summary_parts(state, summary),
-    }
+    arguments = advisor_request(
+        trigger="deterministic_end_checkpoint",
+        problem_summary="Inspect only supplied evidence.",
+        schema_excerpt=summary,
+        summary_parts=advisor_summary_parts(state, summary),
+    )
     parts = advisor_user_content_parts(arguments)
     assert "".join(part.text for part in parts) == build_advisor_user_message(arguments)
     decoded = [part.inspection_text for part in parts if part.inspection_text is not None]
@@ -624,14 +629,12 @@ def test_advisor_cross_unit_redaction_keeps_exact_opaque_fallback(monkeypatch):
 
     state = _advisor_projection_state({"required_input_fields": ["record"], "prompt_template": "Inspect {{ row.record }}. 境界"})
     summary = advisor_context.summarize_pipeline_for_advisor(state)
-    arguments = {
-        "trigger": "deterministic_end",
-        "problem_summary": "Inspect only supplied evidence.",
-        "recent_errors": [],
-        "attempted_actions": [],
-        "schema_excerpt": summary,
-        "_elspeth_advisor_summary_parts": advisor_context.advisor_summary_parts(state, summary),
-    }
+    arguments = advisor_request(
+        trigger="deterministic_end_checkpoint",
+        problem_summary="Inspect only supplied evidence.",
+        schema_excerpt=summary,
+        summary_parts=advisor_context.advisor_summary_parts(state, summary),
+    )
     # A controlled spanning transform must choose the existing exact whole
     # section fallback; the separate real redaction test checks egress policy.
     monkeypatch.setattr(
@@ -662,7 +665,7 @@ async def test_real_advisor_keeps_oversized_indivisible_summary_scalar_refused(i
     service = _guarded_service(invocation, monkeypatch, advisor_client=client)
     advisor = service._advisor_checkpoint
     arguments = advisor._build_checkpoint_arguments(phase=phase, state=state, user_message=_USER)
-    assert arguments["schema_excerpt"] == summarize_pipeline_for_advisor(state)
+    assert arguments.schema_excerpt == summarize_pipeline_for_advisor(state)
     assert "x" * 10_001 in build_advisor_user_message(arguments)
     completion = _ScriptedCompletion(_text_response("This response must never be requested."))
     monkeypatch.setattr(litellm, "acompletion", completion)
