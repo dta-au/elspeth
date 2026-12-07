@@ -17,13 +17,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import sys
 import threading
 import time
 import traceback
-from collections.abc import Callable, Coroutine, Mapping, Sequence
+from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError as FutureCancelledError
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -255,6 +256,21 @@ if TYPE_CHECKING:
     )
 
 slog = structlog.get_logger()
+_DRAIN_RECORDING_REFUSALS: tuple[type[RequiredGenerationUnavailable], ...] = (RequiredGenerationUnavailable,)
+
+
+@contextmanager
+def _preserve_original_on_drain(original: BaseException | None, *, run_id: str, step: str) -> Iterator[None]:
+    """Keep an in-flight outcome primary when drain refuses its record step."""
+    try:
+        yield
+    except _DRAIN_RECORDING_REFUSALS as refusal:
+        slog.warning("run_recording_deferred_during_drain", run_id=run_id, step=step, refusal_class=type(refusal).__name__)
+        if original is not None:
+            raise original from refusal
+        raise
+
+
 _meter = metrics.get_meter(__name__)
 _BLOB_INLINE_HASH_MISMATCH_TOTAL = _meter.create_counter(
     name="composer.blob_inline.hash_mismatch_total",
@@ -3216,11 +3232,12 @@ class ExecutionServiceImpl:
                         session_operation_context=session_operation_context,
                     )
         except BaseException as exc:
-            await self._handle_pipeline_submission_failure(
-                run_id,
-                exc,
-                session_operation_lease=session_operation_lease,
-            )
+            with _preserve_original_on_drain(exc, run_id=str(run_id), step="submission_failure"):
+                await self._handle_pipeline_submission_failure(
+                    run_id,
+                    exc,
+                    session_operation_lease=session_operation_lease,
+                )
             raise
 
         return _PreparedPipelineExecution(
@@ -4785,32 +4802,35 @@ class ExecutionServiceImpl:
                             session_operation_context=session_operation_context,
                         )
                     )
-            except IllegalRunTransitionError:
-                session_operation_lease.guard_external_effect()
-                current = self._call_async(self._session_service.get_run(run_uuid))
+            except IllegalRunTransitionError as transition_error:
+                with _preserve_original_on_drain(transition_error, run_id=run_id, step="cancel_race_probe"):
+                    session_operation_lease.guard_external_effect()
+                    current = self._call_async(self._session_service.get_run(run_uuid))
                 if current.status == "cancelled":
-                    outputs_finalized = self._finalize_output_blobs(
-                        run_id,
-                        success=False,
-                        session_operation_lease=session_operation_lease,
-                    )
-                    self._persist_and_broadcast_run_event(
-                        run_id,
-                        RunEvent(
-                            run_id=run_id,
-                            timestamp=datetime.now(tz=UTC),
-                            event_type="cancelled",
-                            data=CancelledData(
-                                source_rows_processed=0,
-                                tokens_succeeded=0,
-                                tokens_failed=0,
-                                tokens_quarantined=0,
-                                tokens_routed_success=0,
-                                tokens_routed_failure=0,
+                    with _preserve_original_on_drain(transition_error, run_id=run_id, step="cancel_race_finalize"):
+                        outputs_finalized = self._finalize_output_blobs(
+                            run_id,
+                            success=False,
+                            session_operation_lease=session_operation_lease,
+                        )
+                    with _preserve_original_on_drain(transition_error, run_id=run_id, step="cancel_race_event"):
+                        self._persist_and_broadcast_run_event(
+                            run_id,
+                            RunEvent(
+                                run_id=run_id,
+                                timestamp=datetime.now(tz=UTC),
+                                event_type="cancelled",
+                                data=CancelledData(
+                                    source_rows_processed=0,
+                                    tokens_succeeded=0,
+                                    tokens_failed=0,
+                                    tokens_quarantined=0,
+                                    tokens_routed_success=0,
+                                    tokens_routed_failure=0,
+                                ),
                             ),
-                        ),
-                        session_operation_lease=session_operation_lease,
-                    )
+                            session_operation_lease=session_operation_lease,
+                        )
                     terminal_event_persisted = True
                     return None
                 raise
@@ -5148,9 +5168,10 @@ class ExecutionServiceImpl:
                         session_operation_context=session_operation_context,
                     )
                 )
-            except IllegalRunTransitionError:
-                session_operation_lease.guard_external_effect()
-                current = self._call_async(self._session_service.get_run(run_uuid))
+            except IllegalRunTransitionError as transition_error:
+                with _preserve_original_on_drain(transition_error, run_id=run_id, step="cancel_race_probe"):
+                    session_operation_lease.guard_external_effect()
+                    current = self._call_async(self._session_service.get_run(run_uuid))
                 if current.status == "cancelled":
                     slog.warning(
                         "run_completed_but_externally_cancelled",
@@ -5159,28 +5180,30 @@ class ExecutionServiceImpl:
                         rows_processed=result.rows_processed,
                         rows_failed=result.rows_failed,
                     )
-                    outputs_finalized = self._finalize_output_blobs(
-                        run_id,
-                        success=False,
-                        session_operation_lease=session_operation_lease,
-                    )
-                    self._persist_and_broadcast_run_event(
-                        run_id,
-                        RunEvent(
-                            run_id=run_id,
-                            timestamp=datetime.now(tz=UTC),
-                            event_type="cancelled",
-                            data=CancelledData(
-                                source_rows_processed=result.rows_processed,
-                                tokens_succeeded=result.rows_succeeded,
-                                tokens_failed=result.rows_failed,
-                                tokens_quarantined=result.rows_quarantined,
-                                tokens_routed_success=result.rows_routed_success,
-                                tokens_routed_failure=result.rows_routed_failure,
+                    with _preserve_original_on_drain(transition_error, run_id=run_id, step="cancel_race_finalize"):
+                        outputs_finalized = self._finalize_output_blobs(
+                            run_id,
+                            success=False,
+                            session_operation_lease=session_operation_lease,
+                        )
+                    with _preserve_original_on_drain(transition_error, run_id=run_id, step="cancel_race_event"):
+                        self._persist_and_broadcast_run_event(
+                            run_id,
+                            RunEvent(
+                                run_id=run_id,
+                                timestamp=datetime.now(tz=UTC),
+                                event_type="cancelled",
+                                data=CancelledData(
+                                    source_rows_processed=result.rows_processed,
+                                    tokens_succeeded=result.rows_succeeded,
+                                    tokens_failed=result.rows_failed,
+                                    tokens_quarantined=result.rows_quarantined,
+                                    tokens_routed_success=result.rows_routed_success,
+                                    tokens_routed_failure=result.rows_routed_failure,
+                                ),
                             ),
-                        ),
-                        session_operation_lease=session_operation_lease,
-                    )
+                            session_operation_lease=session_operation_lease,
+                        )
                     terminal_event_persisted = True
                     return None
                 raise
@@ -5371,44 +5394,49 @@ class ExecutionServiceImpl:
                 raise
             # Orchestrator detected shutdown during processing and raised
             # after flushing in-progress work. Finalize → status → broadcast.
-            outputs_finalized = self._finalize_output_blobs(
-                run_id,
-                success=False,
-                session_operation_lease=session_operation_lease,
-            )
-            # R14 (Task I1): calls made before the shutdown are spent.
-            self._record_run_token_usage(run_uuid, session_operation_lease, landscape_db=landscape_db, landscape_run_id=run_id)
-            session_operation_lease.guard_external_effect()
-            self._call_async(
-                self._session_service.update_run_status(
-                    run_uuid,
-                    status="cancelled",
-                    rows_processed=gse.rows_processed,
-                    rows_succeeded=gse.rows_succeeded,
-                    rows_failed=gse.rows_failed,
-                    rows_routed_success=gse.rows_routed_success,
-                    rows_routed_failure=gse.rows_routed_failure,
-                    rows_quarantined=gse.rows_quarantined,
-                    session_operation_context=session_operation_context,
+            slog.warning("run_pipeline_graceful_shutdown", run_id=run_id, exc_class=type(gse).__name__)
+            with _preserve_original_on_drain(gse, run_id=run_id, step="shutdown_finalize"):
+                outputs_finalized = self._finalize_output_blobs(
+                    run_id,
+                    success=False,
+                    session_operation_lease=session_operation_lease,
                 )
-            )
-            self._persist_and_broadcast_run_event(
-                run_id,
-                RunEvent(
-                    run_id=run_id,
-                    timestamp=datetime.now(tz=UTC),
-                    event_type="cancelled",
-                    data=CancelledData(
-                        source_rows_processed=gse.rows_processed,
-                        tokens_succeeded=gse.rows_succeeded,
-                        tokens_failed=gse.rows_failed,
-                        tokens_quarantined=gse.rows_quarantined,
-                        tokens_routed_success=gse.rows_routed_success,
-                        tokens_routed_failure=gse.rows_routed_failure,
+            # R14 (Task I1): calls made before the shutdown are spent.
+            with _preserve_original_on_drain(gse, run_id=run_id, step="shutdown_token_usage"):
+                self._record_run_token_usage(run_uuid, session_operation_lease, landscape_db=landscape_db, landscape_run_id=run_id)
+            with _preserve_original_on_drain(gse, run_id=run_id, step="shutdown_status"):
+                session_operation_lease.guard_external_effect()
+                self._call_async(
+                    self._session_service.update_run_status(
+                        run_uuid,
+                        status="cancelled",
+                        rows_processed=gse.rows_processed,
+                        rows_succeeded=gse.rows_succeeded,
+                        rows_failed=gse.rows_failed,
+                        rows_routed_success=gse.rows_routed_success,
+                        rows_routed_failure=gse.rows_routed_failure,
+                        rows_quarantined=gse.rows_quarantined,
+                        session_operation_context=session_operation_context,
+                    )
+                )
+            with _preserve_original_on_drain(gse, run_id=run_id, step="shutdown_event"):
+                self._persist_and_broadcast_run_event(
+                    run_id,
+                    RunEvent(
+                        run_id=run_id,
+                        timestamp=datetime.now(tz=UTC),
+                        event_type="cancelled",
+                        data=CancelledData(
+                            source_rows_processed=gse.rows_processed,
+                            tokens_succeeded=gse.rows_succeeded,
+                            tokens_failed=gse.rows_failed,
+                            tokens_quarantined=gse.rows_quarantined,
+                            tokens_routed_success=gse.rows_routed_success,
+                            tokens_routed_failure=gse.rows_routed_failure,
+                        ),
                     ),
-                ),
-                session_operation_lease=session_operation_lease,
-            )
+                    session_operation_lease=session_operation_lease,
+                )
             terminal_event_persisted = True
             return _RUN_PIPELINE_GRACEFUL_SHUTDOWN_HANDLED
 
@@ -5446,12 +5474,16 @@ class ExecutionServiceImpl:
             # KeyboardInterrupt, SystemExit, and OOM-triggered exceptions.
             # Without this, the Run record stays in 'running' forever.
 
+            # Record the original failure before a bridged cleanup can be refused.
+            slog.error("run_pipeline_failure_before_recording", run_id=run_id, exc_class=type(exc).__name__)
+
             # Finalize blobs first — before any terminal event surfaces.
-            outputs_finalized = self._finalize_output_blobs(
-                run_id,
-                success=False,
-                session_operation_lease=session_operation_lease,
-            )
+            with _preserve_original_on_drain(exc, run_id=run_id, step="failure_finalize"):
+                outputs_finalized = self._finalize_output_blobs(
+                    run_id,
+                    success=False,
+                    session_operation_lease=session_operation_lease,
+                )
 
             client_msg = _sanitize_error_for_client(exc)
             if type(exc) is PydanticValidationError:
@@ -5535,12 +5567,13 @@ class ExecutionServiceImpl:
             # observed in the wild.
             run_already_terminal = False
             if not exc_is_signal:
-                probe_outcome = self._probe_run_already_terminal(
-                    run_uuid,
-                    run_id=run_id,
-                    original_exc_class=type(exc).__name__,
-                    session_operation_lease=session_operation_lease,
-                )
+                with _preserve_original_on_drain(exc, run_id=run_id, step="failure_probe"):
+                    probe_outcome = self._probe_run_already_terminal(
+                        run_uuid,
+                        run_id=run_id,
+                        original_exc_class=type(exc).__name__,
+                        session_operation_lease=session_operation_lease,
+                    )
                 run_already_terminal = probe_outcome.run_already_terminal
 
                 if run_already_terminal:
@@ -5577,17 +5610,18 @@ class ExecutionServiceImpl:
                     pass
                 else:
                     try:
-                        status_update_exc_class = self._persist_failed_run_status(
-                            run_uuid,
-                            landscape_db=landscape_db,
-                            error=_operator_failure_diagnostic(
-                                class_chain=_exception_class_chain(exc),
-                                exc_message=_operator_exc_message(exc),
-                                node_id=failed_node_id,
-                                frames=_structural_traceback_frames(exc),
-                            ),
-                            session_operation_lease=session_operation_lease,
-                        )
+                        with _preserve_original_on_drain(exc, run_id=run_id, step="failure_status"):
+                            status_update_exc_class = self._persist_failed_run_status(
+                                run_uuid,
+                                landscape_db=landscape_db,
+                                error=_operator_failure_diagnostic(
+                                    class_chain=_exception_class_chain(exc),
+                                    exc_message=_operator_exc_message(exc),
+                                    node_id=failed_node_id,
+                                    frames=_structural_traceback_frames(exc),
+                                ),
+                                session_operation_lease=session_operation_lease,
+                            )
                     except IllegalRunTransitionError as irte:
                         # elspeth-879f6de6bd recovery branch 3 (probe-failed
                         # AND row-actually-terminal — see the comment block
@@ -5678,19 +5712,21 @@ class ExecutionServiceImpl:
             # and is what lets the run panel highlight the failing step
             # instead of only reporting that the run failed.
             if not run_already_terminal:
-                self._persist_and_broadcast_run_event(
-                    run_id,
-                    RunEvent(
-                        run_id=run_id,
-                        timestamp=datetime.now(tz=UTC),
-                        event_type="failed",
-                        data=FailedData(detail=client_msg, node_id=failed_node_id),
-                    ),
-                    session_operation_lease=session_operation_lease,
-                )
+                with _preserve_original_on_drain(exc, run_id=run_id, step="failure_event"):
+                    self._persist_and_broadcast_run_event(
+                        run_id,
+                        RunEvent(
+                            run_id=run_id,
+                            timestamp=datetime.now(tz=UTC),
+                            event_type="failed",
+                            data=FailedData(detail=client_msg, node_id=failed_node_id),
+                        ),
+                        session_operation_lease=session_operation_lease,
+                    )
                 terminal_event_persisted = True
             raise
         finally:
+            in_flight_exception = sys.exception()
             # Always clean up, regardless of success or failure
             with self._shutdown_events_lock:
                 # Idempotent cleanup of an internal bookkeeping key. Access it
@@ -5718,16 +5754,17 @@ class ExecutionServiceImpl:
                 # only after both and the terminal event have succeeded, under
                 # the owner's live fence. Missing events or unfinished outputs
                 # remain discoverable by peer recovery.
-                session_operation_lease.guard_external_effect()
-                # The mutation rechecks terminal status inside its fenced
-                # transaction; a separate status read would add a race.
-                self._call_async(
-                    run_sync_in_worker(
-                        self._session_service.session_operation_authority.mutate,
-                        session_operation_context,
-                        lambda tx: tx.runs.mark_recovery_outputs_finalized(run_id=run_uuid, finalize_failure=None),
+                with _preserve_original_on_drain(in_flight_exception, run_id=run_id, step="recovery_output_settlement"):
+                    session_operation_lease.guard_external_effect()
+                    # The mutation rechecks terminal status inside its fenced
+                    # transaction; a separate status read would add a race.
+                    self._call_async(
+                        run_sync_in_worker(
+                            self._session_service.session_operation_authority.mutate,
+                            session_operation_context,
+                            lambda tx: tx.runs.mark_recovery_outputs_finalized(run_id=run_uuid, finalize_failure=None),
+                        )
                     )
-                )
         return None
 
     def _admit_run_llm_call(

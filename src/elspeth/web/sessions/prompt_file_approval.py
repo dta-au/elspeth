@@ -17,6 +17,7 @@ from sqlalchemy import Connection, insert, select, update
 from elspeth.contracts.blobs import BlobRecord
 from elspeth.contracts.blobs_inline import WidenedBlobRefShape, is_widened_blob_ref
 from elspeth.contracts.enums import CreationModality
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.web.blobs.service import _inline_custody_directory_fds
@@ -187,8 +188,11 @@ def _current_snapshot(conn: Connection, request: PromptFileApprovalRequest, opti
 
     def read_blob(blob_id: UUID) -> tuple[BlobRecord, bytes]:
         if blob_id not in records:
-            record = _blob_record(conn, request.session_id, blob_id)
-            records[blob_id] = (record, _read_custody_bytes(record))
+            try:
+                record = _blob_record(conn, request.session_id, blob_id)
+                records[blob_id] = (record, _read_custody_bytes(record))
+            except (KeyError, TypeError, ValueError) as exc:
+                raise AuditIntegrityError("stored prompt blob row failed hydration") from exc
         return records[blob_id]
 
     try:
@@ -563,8 +567,11 @@ def assert_latest_prompt_file_approvals_attest_surface(
 
     def read_blob(blob_id: UUID) -> tuple[BlobRecord, bytes]:
         if blob_id not in records:
-            record = _blob_record(conn, session_id, blob_id)
-            records[blob_id] = (record, _read_custody_bytes(record))
+            try:
+                record = _blob_record(conn, session_id, blob_id)
+                records[blob_id] = (record, _read_custody_bytes(record))
+            except (KeyError, TypeError, ValueError) as exc:
+                raise AuditIntegrityError("stored prompt blob row failed hydration") from exc
         return records[blob_id]
 
     try:

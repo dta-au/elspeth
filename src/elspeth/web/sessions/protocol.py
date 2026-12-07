@@ -1749,21 +1749,15 @@ class InvalidForkTargetError(Exception):
         super().__init__(f"Can only fork from user messages, got role '{role}' for message {message_id}")
 
 
-class SessionNotFoundError(ValueError):
-    """Raised when a session id has no matching sessions row.
-
-    Subclasses ``ValueError`` so older callers that still catch
-    ``ValueError`` retain compatibility. New IDOR-sensitive route helpers
-    catch this narrower type so unrelated value-construction failures do
-    not collapse into not-found responses.
-    """
+class SessionNotFoundError(Exception):
+    """Raised when a session id has no matching sessions row."""
 
     def __init__(self, session_id: UUID) -> None:
         self.session_id = session_id
         super().__init__(f"Session not found: {session_id}")
 
 
-class CompositionStateNotFoundError(ValueError):
+class CompositionStateNotFoundError(Exception):
     """No checkpoint matched the requested ID and any supplied session scope."""
 
     def __init__(self, state_id: UUID) -> None:
@@ -1808,7 +1802,7 @@ class RecoverySettlementSupersededError(Exception):
         super().__init__(f"User cancellation superseded the recovery settlement of run {run_id}")
 
 
-class RunNotFoundError(ValueError):
+class RunNotFoundError(Exception):
     """The requested run ID has no durable run row."""
 
 

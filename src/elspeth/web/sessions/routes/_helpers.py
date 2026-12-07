@@ -173,6 +173,7 @@ from elspeth.web.sessions.protocol import (
     RunDiagnosticsAuditDraft,
     RunDiagnosticsAuthorityLostError,
     RunRecord,
+    SessionNotFoundError,
     SessionRecord,
     SessionServiceProtocol,
     TransitionAssistantDraft,
@@ -3039,7 +3040,7 @@ async def _verify_session_ownership(
     service: SessionServiceProtocol = request.app.state.session_service
     try:
         session = await service.get_session(session_id)
-    except ValueError:
+    except SessionNotFoundError:
         raise HTTPException(status_code=404, detail="Session not found") from None
 
     settings = request.app.state.settings

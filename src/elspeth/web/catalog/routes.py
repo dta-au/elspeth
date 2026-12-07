@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from elspeth.contracts.plugin_capabilities import PluginCapability
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
-from elspeth.web.catalog.policy_view import PolicyCatalogView
+from elspeth.web.catalog.policy_view import PluginNotEnabledError, PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.catalog.schemas import (
     PluginKind,
@@ -140,7 +140,7 @@ async def get_schema(
         result = catalog.get_schema(singular, name)
         _set_private_headers(response, snapshot)
         return result
-    except ValueError as exc:
+    except PluginNotEnabledError as exc:
         raise HTTPException(
             status_code=404,
             detail="plugin_not_enabled",

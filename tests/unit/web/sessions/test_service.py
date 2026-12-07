@@ -60,6 +60,7 @@ from elspeth.web.sessions.protocol import (
     LANDSCAPE_RECONCILIATION_PENDING_SUFFIX,
     ChatMessageRecord,
     CompositionStateData,
+    CompositionStateNotFoundError,
     CompositionStateRecord,
     CompositionValidationError,
     MessageIngressFresh,
@@ -67,7 +68,9 @@ from elspeth.web.sessions.protocol import (
     RunDiagnosticsAuditAuthority,
     RunDiagnosticsAuditDraft,
     RunDiagnosticsAuthorityLostError,
+    RunNotFoundError,
     RunRecord,
+    SessionNotFoundError,
     SessionRecord,
 )
 from elspeth.web.sessions.schema import initialize_session_schema
@@ -160,7 +163,7 @@ class TestSessionCRUD:
 
     @pytest.mark.asyncio
     async def test_get_session_not_found_raises(self, service) -> None:
-        with pytest.raises(ValueError, match="not found"):
+        with pytest.raises(SessionNotFoundError, match="not found"):
             await service.get_session(uuid.uuid4())
 
     @pytest.mark.asyncio
@@ -193,7 +196,7 @@ class TestSessionCRUD:
         await service.add_message(session.id, "user", "hello", writer_principal="route_user_message")
         await service.archive_session(session.id)
 
-        with pytest.raises(ValueError):
+        with pytest.raises(SessionNotFoundError):
             await service.get_session(session.id)
 
         messages = await service.get_messages(session.id)
@@ -263,7 +266,7 @@ class TestSessionCRUD:
         assert not blob_dir.exists()
 
         # Session should be gone
-        with pytest.raises(ValueError):
+        with pytest.raises(SessionNotFoundError):
             await service_with_dir.get_session(session.id)
 
     @pytest.mark.asyncio
@@ -369,7 +372,7 @@ class TestSessionCRUD:
             assert "permission denied removing staged blob directory" not in flattened
             assert str(data_dir) not in flattened
 
-        with pytest.raises(ValueError):
+        with pytest.raises(SessionNotFoundError):
             await service_with_dir.get_session(session.id)
 
         assert not blob_dir.exists()
@@ -876,7 +879,7 @@ class TestGetState:
 
     @pytest.mark.asyncio
     async def test_get_state_not_found_raises(self, service) -> None:
-        with pytest.raises(ValueError, match="not found"):
+        with pytest.raises(CompositionStateNotFoundError, match="not found"):
             await service.get_state(uuid.uuid4())
 
 
@@ -915,14 +918,14 @@ class TestGetStateInSession:
             await service.get_state_in_session(state_in_a.id, session_b.id)
 
     @pytest.mark.asyncio
-    async def test_raises_value_error_when_state_missing(self, service) -> None:
-        """Nonexistent state_id must still raise ValueError, not AuditIntegrityError.
+    async def test_raises_named_error_when_state_missing(self, service) -> None:
+        """Nonexistent state_id raises its owned absence type.
 
         Absence is distinguishable from corruption — callers that map to
         404 rely on the exception class to know which is which.
         """
         session = await service.create_session("alice", "Pipeline", "local")
-        with pytest.raises(ValueError, match="not found"):
+        with pytest.raises(CompositionStateNotFoundError, match="not found"):
             await service.get_state_in_session(uuid.uuid4(), session.id)
 
 
@@ -944,7 +947,7 @@ class TestGetRun:
     async def test_get_run_not_found_raises(self, service) -> None:
         run_id = uuid.uuid4()
         assert await service.find_run(run_id) is None
-        with pytest.raises(ValueError, match="not found"):
+        with pytest.raises(RunNotFoundError, match="not found"):
             await service.get_run(run_id)
 
 

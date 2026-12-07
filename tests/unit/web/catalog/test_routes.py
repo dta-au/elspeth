@@ -2,21 +2,30 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from fastapi import FastAPI
+from pydantic import SecretBytes
 
+from elspeth.plugins.infrastructure.discovery import create_dynamic_hookimpl
 from elspeth.plugins.infrastructure.manager import PluginManager, get_shared_plugin_manager
 from elspeth.plugins.sinks.database_sink import DatabaseSink
 from elspeth.plugins.sources.csv_source import CSVSource
+from elspeth.plugins.transforms.llm.transform import LLMTransform
 from elspeth.plugins.transforms.report_assemble import ReportAssemble
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
+from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.routes import catalog_router
 from elspeth.web.catalog.service import CatalogServiceImpl
+from elspeth.web.composer.tools import _common as tool_common
+from elspeth.web.composer.tools._common import ToolContext, _validate_plugin_name
 from elspeth.web.config import WebSettings
 from elspeth.web.plugin_policy.availability import build_plugin_snapshot
 from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
+from elspeth.web.plugin_policy.models import PluginUnavailableReason
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 
@@ -29,15 +38,25 @@ def catalog(plugin_manager: PluginManager) -> CatalogServiceImpl:
 @pytest.fixture
 def client(catalog: CatalogServiceImpl) -> TestClient:
     """TestClient with catalog router mounted."""
+    return _build_client(catalog)
+
+
+def _build_client(
+    catalog: CatalogServiceImpl,
+    *,
+    snapshot_catalog: CatalogServiceImpl | None = None,
+    raise_server_exceptions: bool = True,
+) -> TestClient:
     app = FastAPI()
     app.state.catalog_service = catalog
     settings = WebSettings(
         composer_max_composition_turns=4,
         composer_context_max_prompt_tokens=200_000,
+        composer_planner_max_request_bytes=1_600_000,
         composer_max_discovery_turns=4,
         composer_timeout_seconds=60,
         composer_rate_limit_per_minute=20,
-        shareable_link_signing_key=b"0123456789abcdef0123456789abcdef",
+        shareable_link_signing_key=SecretBytes(b"0123456789abcdef0123456789abcdef"),
         llm_profiles={
             "task-role": {
                 "provider": "bedrock",
@@ -75,7 +94,7 @@ def client(catalog: CatalogServiceImpl) -> TestClient:
     app.state.operator_profile_registry = profiles
     app.state.plugin_snapshot_factory = lambda user: build_plugin_snapshot(
         policy=policy,
-        catalog=catalog,
+        catalog=snapshot_catalog if snapshot_catalog is not None else catalog,
         profiles=profiles,
         principal_scope=f"local:{user.user_id}",
         secret_inventory=_Inventory(),
@@ -83,7 +102,18 @@ def client(catalog: CatalogServiceImpl) -> TestClient:
     )
     app.dependency_overrides[get_current_user] = lambda: UserIdentity(user_id="alice", username="alice")
     app.include_router(catalog_router, prefix="/api/catalog")
-    return TestClient(app)
+    return TestClient(app, raise_server_exceptions=raise_server_exceptions)
+
+
+def _catalog_with_malformed_profile_schema() -> CatalogServiceImpl:
+    class _MalformedLLM(LLMTransform):
+        @classmethod
+        def get_config_schema(cls) -> dict[str, Any]:
+            return {**super().get_config_schema(), "discriminator": []}
+
+    manager = PluginManager()
+    manager.register(create_dynamic_hookimpl([_MalformedLLM], "elspeth_get_transforms"))
+    return CatalogServiceImpl(manager)
 
 
 class TestListSources:
@@ -245,6 +275,18 @@ class TestGetSchema:
         assert resp.headers["vary"] == "Authorization, Cookie"
         assert resp.headers["x-elspeth-plugin-snapshot"]
 
+    def test_snapshot_listed_unknown_plugin_is_server_error(self, catalog: CatalogServiceImpl) -> None:
+        missing_catalog = CatalogServiceImpl(PluginManager())
+        with _build_client(missing_catalog, snapshot_catalog=catalog, raise_server_exceptions=False) as client:
+            response = client.get("/api/catalog/sources/csv/schema")
+        assert response.status_code == 500
+
+    def test_malformed_profile_schema_is_server_error(self, catalog: CatalogServiceImpl) -> None:
+        malformed_catalog = _catalog_with_malformed_profile_schema()
+        with _build_client(malformed_catalog, snapshot_catalog=catalog, raise_server_exceptions=False) as client:
+            response = client.get("/api/catalog/transforms/llm/schema")
+        assert response.status_code == 500
+
     def test_unknown_type_returns_404(self, client: TestClient) -> None:
         resp = client.get("/api/catalog/widgets/csv/schema")
         assert resp.status_code == 404
@@ -263,6 +305,36 @@ class TestGetSchema:
         response = client.get("/api/catalog/transforms/azure_prompt_shield/schema")
         assert response.status_code == 404
         assert "azure_prompt_shield" not in response.json()["detail"]
+
+
+def test_composer_plugin_name_keeps_not_enabled_code(client: TestClient) -> None:
+    user = UserIdentity(user_id="alice", username="alice")
+    snapshot = client.app.state.plugin_snapshot_factory(user)
+    view = PolicyCatalogView(client.app.state.catalog_service, snapshot, client.app.state.operator_profile_registry)
+    violation = _validate_plugin_name(ToolContext(catalog=view, plugin_snapshot=snapshot), "source", "null")
+    assert violation is not None
+    assert violation.error_code is PluginUnavailableReason.NOT_AUTHORIZED
+
+
+def test_composer_plugin_name_refuses_catalog_inconsistency(client: TestClient) -> None:
+    assert "ComposerCatalogInternalError" in vars(tool_common)
+    user = UserIdentity(user_id="alice", username="alice")
+    snapshot = client.app.state.plugin_snapshot_factory(user)
+    view = PolicyCatalogView(CatalogServiceImpl(PluginManager()), snapshot, client.app.state.operator_profile_registry)
+    with pytest.raises(tool_common.ComposerCatalogInternalError) as caught:
+        _validate_plugin_name(ToolContext(catalog=view, plugin_snapshot=snapshot), "source", "csv")
+    assert type(caught.value.__cause__) is ValueError
+
+
+def test_composer_plugin_name_refuses_malformed_profile_schema(client: TestClient) -> None:
+    assert "ComposerCatalogInternalError" in vars(tool_common)
+    malformed_catalog = _catalog_with_malformed_profile_schema()
+    user = UserIdentity(user_id="alice", username="alice")
+    snapshot = client.app.state.plugin_snapshot_factory(user)
+    view = PolicyCatalogView(malformed_catalog, snapshot, client.app.state.operator_profile_registry)
+    with pytest.raises(tool_common.ComposerCatalogInternalError) as caught:
+        _validate_plugin_name(ToolContext(catalog=view, plugin_snapshot=snapshot), "transform", "llm")
+    assert type(caught.value.__cause__) is ValueError
 
 
 def test_policy_and_catalog_responses_are_private_and_fingerprinted(client: TestClient) -> None:

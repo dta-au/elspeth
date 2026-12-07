@@ -5,6 +5,7 @@ from typing import Annotated
 
 from elspeth.web.execution.schemas import RunAccounting, RunAccountingCorruption
 from elspeth.web.execution.settlement import stored_recovery_settlement
+from elspeth.web.sessions.protocol import RunNotFoundError
 
 from ._helpers import (
     SESSION_TERMINAL_RUN_STATUS_VALUES,
@@ -150,7 +151,7 @@ def register_run_routes(router: APIRouter) -> None:
         service: SessionServiceProtocol = request.app.state.session_service
         try:
             run = await service.get_run(run_id)
-        except ValueError:
+        except RunNotFoundError:
             raise HTTPException(status_code=404, detail="Run not found") from None
         if run.session_id != session.id:
             raise HTTPException(status_code=404, detail="Run not found")

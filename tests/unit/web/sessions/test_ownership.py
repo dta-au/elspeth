@@ -38,7 +38,11 @@ class _MissingSessionService:
 
 class _BuggySessionService:
     async def get_session(self, session_id: UUID) -> SessionRecord:
-        raise ValueError("UUID coercion broke while constructing SessionRecord")
+        raise _StoredRowValueError("UUID coercion broke while constructing SessionRecord")
+
+
+class _StoredRowValueError(ValueError):
+    """An unrelated row construction failure."""
 
 
 @pytest.mark.asyncio
@@ -52,5 +56,5 @@ async def test_missing_session_maps_to_idor_safe_404() -> None:
 
 @pytest.mark.asyncio
 async def test_unrelated_value_error_propagates() -> None:
-    with pytest.raises(ValueError, match="UUID coercion broke"):
+    with pytest.raises(_StoredRowValueError, match="UUID coercion broke"):
         await verify_session_ownership(_SESSION_ID, _USER, _request(_BuggySessionService()))  # type: ignore[arg-type]

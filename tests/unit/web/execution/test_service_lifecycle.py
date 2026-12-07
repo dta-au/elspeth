@@ -2435,10 +2435,10 @@ class TestPostCompletionExceptionRecovery:
             result=self._make_completed_orchestrator(RunStatus.COMPLETED).run.return_value,
         )
 
-        # Probe raises ValueError — the canonical Tier 1 signal from get_run
-        # ("Run not found", malformed UUID, or non-UTC datetime).  All three
-        # share this exception class and must surface, not be absorbed.
-        mock_session_service.get_run.side_effect = ValueError("Run not found: simulated Tier 1 corruption")
+        # Probe raises ValueError from simulated stored-row hydration.
+        # Absence has its own owned exception class; this unrelated
+        # construction failure must surface, not be absorbed.
+        mock_session_service.get_run.side_effect = ValueError("stored run hydration failure")
 
         self._wrap_broadcaster_to_raise(
             service,
@@ -2447,8 +2447,8 @@ class TestPostCompletionExceptionRecovery:
         )
 
         run_id = str(uuid4())
-        # The visible exception MUST be the probe's ValueError (Tier 1
-        # corruption surfaces as itself).  The original RuntimeError is
+        # The visible exception MUST be the probe's ValueError (stored-row
+        # corruption surfaces as itself). The original RuntimeError is
         # preserved on ``__context__`` by Python's normal exception chaining.
         with (
             patch("elspeth.web.execution.service.slog") as mock_slog,
@@ -2456,7 +2456,7 @@ class TestPostCompletionExceptionRecovery:
                 "elspeth.web.execution.service.load_run_accounting_from_db",
                 return_value=_run_accounting_for_status(RunStatus.COMPLETED),
             ),
-            pytest.raises(ValueError, match="Run not found") as exc_info,
+            pytest.raises(ValueError, match="stored run hydration") as exc_info,
         ):
             service._run_pipeline(run_id, "source:\n  plugin: csv", threading.Event(), session_operation_lease=_execute_lease())
 
