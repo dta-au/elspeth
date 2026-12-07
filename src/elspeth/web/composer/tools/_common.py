@@ -46,7 +46,7 @@ from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.contracts.plugin_capabilities import PluginCapability
 from elspeth.contracts.plugin_protocols import PluginConfigProtocol
 from elspeth.contracts.plugin_semantics import SemanticEdgeContract
-from elspeth.contracts.secrets import WebSecretResolver
+from elspeth.contracts.secrets import DeferredSecretValueValidation, WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.contracts.sink import FILE_SINK_PLUGINS
 from elspeth.contracts.trust_boundary import observation_boundary
@@ -54,6 +54,8 @@ from elspeth.core.config import TriggerConfig
 from elspeth.core.secrets import (
     collect_credential_field_violations,
     collect_disallowed_secret_ref_markers,
+    collect_secret_ref_marker_sites,
+    deferred_secret_value_validation,
     parse_secret_ref_marker,
     redact_secret_refs_for_validation,
 )
@@ -2710,6 +2712,7 @@ def _prevalidate_plugin_options(
     # bare {"secret_ref"} form and the scoped {"secret_ref", "secret_scope"}
     # form profile lowering emits.
     placeholder_options = redact_secret_refs_for_validation(merged)
+    has_secret_ref = bool(collect_secret_ref_marker_sites(merged))
     secret_ref_keys: set[str] = set()
     for key, value in list(merged.items()):
         if parse_secret_ref_marker(value) is not None:
@@ -2737,12 +2740,12 @@ def _prevalidate_plugin_options(
             if isinstance(cause, PydanticValidationError)
             else set()
         )
-        if not secret_ref_keys and not blob_inline_ref_keys and not nested_blob_keys:
+        if not has_secret_ref and not blob_inline_ref_keys and not nested_blob_keys:
             # No secret refs were stripped — report the error as-is.
             msg = exc.cause if exc.cause is not None else str(exc)
             return f"Invalid options for {plugin_type} '{plugin_name}': {msg}"
 
-        if secret_ref_keys:
+        if has_secret_ref:
             # A missing deferred credential can prevent Pydantic from running
             # EVERY model validator, so the primary error shape cannot tell us
             # whether unrelated model-level errors exist. Retry with the same
@@ -2750,7 +2753,8 @@ def _prevalidate_plugin_options(
             # primary error locations. A successful retry yields a real config
             # that must continue into value-source validation below.
             try:
-                config = config_cls.from_dict(placeholder_options, plugin_name=plugin_name)
+                with deferred_secret_value_validation(DeferredSecretValueValidation()):
+                    config = config_cls.from_dict(placeholder_options, plugin_name=plugin_name)
             except PluginConfigError as placeholder_exc:
                 # Inline blob content is another deferred value, but it has no
                 # type-safe generic placeholder. Preserve its established
@@ -2781,7 +2785,7 @@ def _prevalidate_plugin_options(
                 msg = placeholder_exc.cause if placeholder_exc.cause is not None else str(placeholder_exc)
                 return f"Invalid options for {plugin_type} '{plugin_name}': {msg}"
 
-        if not secret_ref_keys:
+        if not has_secret_ref:
             # Only inline blob refs were withheld. Filter out field-level
             # errors on those deferred fields while retaining every unrelated
             # validation failure.

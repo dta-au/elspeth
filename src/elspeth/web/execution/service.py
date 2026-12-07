@@ -79,7 +79,7 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_lifecycle_repository import is_valid_sha256_hex
 from elspeth.core.landscape.schema import calls_table, node_states_table, nodes_table, operations_table
 from elspeth.core.payload_store import FilesystemPayloadStore
-from elspeth.core.secrets import SecretResolutionError, collect_secret_ref_marker_sites
+from elspeth.core.secrets import SecretResolutionError, collect_secret_ref_marker_sites, refuse_deferred_secret_validation_in_run
 from elspeth.engine.orchestrator.core import Orchestrator
 from elspeth.engine.orchestrator.preflight import (
     SinkEffectCapabilityError,
@@ -2553,6 +2553,7 @@ class ExecutionServiceImpl:
         Note: async because SessionService methods are async. The pipeline
         itself runs in a background thread — only setup is async.
         """
+        refuse_deferred_secret_validation_in_run()
         if type(session_operation_lease) is not SessionOperationLease:
             raise TypeError("session_operation_lease must be an exact SessionOperationLease")
         session_operation_context = session_operation_lease.context
@@ -3348,6 +3349,7 @@ class ExecutionServiceImpl:
         """
         from elspeth.web.coordination.contracts import RecoveryRequiredReason, StartPermitState
 
+        refuse_deferred_secret_validation_in_run()
         obligation = self._execution_obligation(session_operation_lease)
         if session_operation_lease.context.fence.session_id != str(run.session_id):
             raise AuditIntegrityError("Recovered execution lease belongs to another session")
@@ -3667,6 +3669,7 @@ class ExecutionServiceImpl:
     ) -> RestoredExecutionEnvelope:
         from elspeth.web.execution.envelope import EnvelopeRecoveryReason
 
+        refuse_deferred_secret_validation_in_run()
         execution_input = await self._session_service.get_run_execution_input(run.id)
         if execution_input is None or ExecutionEnvelope(execution_input.envelope_json).digest != execution_input.canonical_input_digest:
             raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.INVALID_ENVELOPE)
@@ -4082,6 +4085,7 @@ class ExecutionServiceImpl:
         loading settings. Resolved values exist only in the worker thread's
         local memory — never persisted.
         """
+        refuse_deferred_secret_validation_in_run()
         landscape_db: LandscapeDB | None = None
         rate_limit_registry: Any | None = None
         telemetry_manager: Any | None = None

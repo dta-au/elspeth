@@ -27,6 +27,7 @@ from elspeth.core.config import (
     resolve_config,
 )
 from elspeth.core.dag.graph import ExecutionGraph
+from elspeth.core.secrets import is_deferred_secret_value, refuse_deferred_secret_validation_in_run
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.infrastructure.runtime_factory import (
     PluginBundle,
@@ -305,7 +306,12 @@ def _require_metered_web_sink_storage(settings: ElspethSettings, sink_name: str)
     """
     sink = settings.sinks[sink_name]
     detail: str | None = None
-    if sink.plugin == "database" and "url" in sink.options and type(sink.options["url"]) is str:
+    if (
+        sink.plugin == "database"
+        and "url" in sink.options
+        and type(sink.options["url"]) is str
+        and not is_deferred_secret_value(sink.options["url"])
+    ):
         try:
             backend = make_url(sink.options["url"]).get_backend_name()
         except ArgumentError:
@@ -750,6 +756,7 @@ def build_validated_runtime_graph(
     The web wrapper always constructs under preflight mode. Lifecycle methods
     still run normally once the approved bundle reaches the orchestrator.
     """
+    refuse_deferred_secret_validation_in_run()
     profiled_s3_source = PluginId("source", "aws_s3") in _profiled_plugin_ids(plugin_snapshot)
     if profiled_s3_source and audit_safe_settings is None:
         raise ValueError("profiled S3 runtime requires audit-safe settings")

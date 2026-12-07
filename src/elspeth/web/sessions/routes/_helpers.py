@@ -52,6 +52,7 @@ from elspeth.contracts.composer_progress import (
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.secret_scrub import scrub_text_for_audit
+from elspeth.contracts.secrets import DeferredSecretValueValidation
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.canonical import stable_hash
@@ -1988,6 +1989,7 @@ async def _runtime_preflight_for_state(
     profile_registry: OperatorProfileRegistry,
     catalog: CatalogServiceProtocol,
     blob_get_content: Callable[[UUID], tuple[BlobRecord, bytes]] | None = None,
+    deferred_secret_values: DeferredSecretValueValidation | None = None,
 ) -> ValidationResult:
     def blob_get_metadata(blob_id: UUID) -> BlobRecord | None:
         if blob_get_content is None:
@@ -2005,6 +2007,7 @@ async def _runtime_preflight_for_state(
             settings,
             yaml_generator,
             secret_service=secret_service,
+            deferred_secret_values=deferred_secret_values,
             secret_wiring_policy=runtime_secret_wiring_policy(settings.secret_wiring_allowlist),
             user_id=user_id,
             session_id=str(session_id),

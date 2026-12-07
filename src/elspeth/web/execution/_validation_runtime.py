@@ -6,10 +6,13 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Protocol, cast
 
 from pydantic import ValidationError as PydanticValidationError
+from sqlalchemy.exc import ArgumentError
 
 from elspeth.contracts import SinkProtocol, SourceProtocol, TransformProtocol
+from elspeth.contracts.errors import SinkEffectCapabilityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.secrets import WebSecretResolver
+from elspeth.contracts.security import SecretFingerprintError
 from elspeth.core.config import AggregationSettings, ElspethSettings
 from elspeth.core.dag.graph import ExecutionGraph
 from elspeth.core.dag.models import EdgeContractError, GraphValidationError, GraphValidationWarning
@@ -19,7 +22,7 @@ from elspeth.engine.orchestrator.types import PipelineConfig, RouteValidationErr
 from elspeth.engine.orchestrator.value_source_validation import ValueSourceValidationError
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.infrastructure.manager import PluginNotFoundError
-from elspeth.plugins.infrastructure.runtime_factory import PluginBundle
+from elspeth.plugins.infrastructure.runtime_factory import PluginBundle, PluginPlacementError
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.config import WebSettings
 from elspeth.web.execution._rendered_pipeline_yaml import RenderedPipelineYaml
@@ -352,6 +355,45 @@ def validate_runtime_plugins(
                 detail="Plugin filesystem target validation failed.",
                 component_type="sink",
             ),
+            semantic_contracts=semantic_contracts,
+        )
+    except PluginPlacementError as exc:
+        detail = "A step is declared where its plugin cannot run."
+        return PhaseFailure(
+            passed_checks=(),
+            failed_check=_check(RUNTIME_CHECK_PLUGIN_INSTANTIATION, passed=False, detail=detail),
+            errors=(
+                ValidationError(
+                    component_id=exc.component_id,
+                    component_type=exc.component_type,
+                    message=str(exc),
+                    suggestion=None,
+                    error_code="runtime_plugin_placement_invalid",
+                ),
+            ),
+            readiness=_blocked_readiness(
+                code="plugin_instantiation",
+                detail=detail,
+                component_id=exc.component_id,
+                component_type=exc.component_type,
+            ),
+            semantic_contracts=semantic_contracts,
+        )
+    except (SinkEffectCapabilityError, ArgumentError, SecretFingerprintError):
+        detail = "A configured step could not be constructed during runtime validation."
+        return PhaseFailure(
+            passed_checks=(),
+            failed_check=_check(RUNTIME_CHECK_PLUGIN_INSTANTIATION, passed=False, detail=detail),
+            errors=(
+                ValidationError(
+                    component_id=None,
+                    component_type=None,
+                    message=detail,
+                    suggestion=None,
+                    error_code="runtime_plugin_instantiation_failed",
+                ),
+            ),
+            readiness=_blocked_readiness(code="plugin_instantiation", detail=detail),
             semantic_contracts=semantic_contracts,
         )
 

@@ -95,3 +95,13 @@ reasons:
     reason: >-
       Moved unchanged with the candidate body from build_set_pipeline_candidate into its typed core; the
       same site is removed under the old name, so the file's count does not grow.
+  - file: src/elspeth/web/composer/_validation_probe.py
+    context: _power_automate_sas_probe_trigger_url
+    position: param:original
+    form: erasure:object
+    boundary: true
+    count: 1
+    reason: >-
+      Declared non-raising Tier-3 boundary over one power_automate node's thawed, web-authored options before
+      redaction. It reads only the auth mapping's wired trigger_url_secret marker and the authored allowed_origin
+      through the owned parsers and returns a probe-only SAS trigger URL or None; nothing else is built from the mapping.

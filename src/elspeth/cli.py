@@ -42,6 +42,7 @@ from elspeth.contracts.types import AggregationName
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.config import ElspethSettings, resolve_config
 from elspeth.core.dag import ExecutionGraph, GraphValidationError
+from elspeth.core.secrets import refuse_deferred_secret_validation_in_run
 from elspeth.core.security.config_secrets import SecretLoadError, load_secrets_from_config
 from elspeth.core.template_materialization import TemplateFileError
 from elspeth.engine.orchestrator.preflight import SinkEffectCapabilityError
@@ -285,6 +286,7 @@ def _join_after_follower_sink_preflight(
     graph: ExecutionGraph,
 ) -> tuple[WorkerMembershipToken, PluginBundle, Mapping[str, SinkProtocol], Mapping[str, str], object]:
     """Join only after the exact follower execution sinks earn admission."""
+    refuse_deferred_secret_validation_in_run()
     from elspeth.engine.orchestrator.preflight import SinkEffectExecutionPurpose
 
     plugins = _instantiate_plugins_for_runtime_preflight(settings, purpose=SinkEffectExecutionPurpose.FOLLOWER)
@@ -1163,6 +1165,7 @@ def run(
     Requires --execute flag to actually run (safety feature).
     Use --dry-run to validate configuration without executing.
     """
+    refuse_deferred_secret_validation_in_run()
     settings_path = Path(settings).expanduser()
 
     # Load and validate config with Key Vault secrets (same flow as other commands)
@@ -1939,6 +1942,7 @@ def _execute_pipeline_with_instances(
     Returns:
         ExecutionResult with run_id, status, rows_processed
     """
+    refuse_deferred_secret_validation_in_run()
     from elspeth.core.landscape import LandscapeDB
 
     # Warn if JSONL journal is enabled alongside SQLCipher — journal is plaintext
@@ -2033,6 +2037,7 @@ def _execute_pipeline_with_instances(
 
 def bootstrap_and_run(settings_path: Path) -> RunResult:
     """Run a dependency pipeline under exact discovery when non-live."""
+    refuse_deferred_secret_validation_in_run()
     from elspeth.plugins.infrastructure.manager import scoped_plugin_manager
     from elspeth.plugins.infrastructure.run_mode_capabilities import build_nonlive_plugin_manager
 
@@ -2050,6 +2055,7 @@ def _bootstrap_and_run_impl(settings_path: Path, *, source_settings: object | No
     dependency resolution. It lives in the CLI layer because it intentionally
     shares CLI secret loading and output-directory preparation.
     """
+    refuse_deferred_secret_validation_in_run()
     from elspeth.cli_helpers import resolve_audit_passphrase
     from elspeth.core.landscape import LandscapeDB
     from elspeth.core.payload_store import FilesystemPayloadStore
@@ -3117,6 +3123,7 @@ def _execute_resume_with_instances(
     Returns:
         RunResult from orchestrator.resume()
     """
+    refuse_deferred_secret_validation_in_run()
     if payload_store is None:
         raise ValueError("payload_store is required for resume operations")
 
@@ -3474,6 +3481,7 @@ def resume(
         # Resume with explicit database path
         elspeth resume run-abc123 --database ./landscape.db --execute
     """
+    refuse_deferred_secret_validation_in_run()
     from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
     from elspeth.core.landscape import LandscapeDB
 
@@ -4453,6 +4461,7 @@ def join(
         # Attach with explicit settings and database
         elspeth join run-abc123 --settings ./settings.yaml --database ./landscape.db
     """
+    refuse_deferred_secret_validation_in_run()
     import traceback
 
     from elspeth.contracts.errors import FollowerSeatDeadError, JoinNotReadyError, JoinRefusedError

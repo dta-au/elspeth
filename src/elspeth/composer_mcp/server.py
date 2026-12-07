@@ -46,6 +46,7 @@ from elspeth.contracts.composer_audit import (
 )
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.secrets import DeferredSecretValueValidation
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.catalog.policy_view import PolicyCatalogView
@@ -1104,6 +1105,7 @@ def _build_stdio_server(
             profile_registry=None,
             catalog=catalog,
             secret_service=None,
+            deferred_secret_values=DeferredSecretValueValidation(),
             mcp_root_authority=authority,
         )
 

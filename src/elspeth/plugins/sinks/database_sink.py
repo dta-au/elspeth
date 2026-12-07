@@ -52,6 +52,7 @@ from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.contracts.url import SanitizedDatabaseUrl
 from elspeth.contracts.wire_visible_identity import reject_operator_required_placeholder_value
 from elspeth.core.canonical import canonical_json
+from elspeth.core.secrets import is_deferred_secret_value
 from elspeth.plugins.infrastructure.base import BaseSink
 from elspeth.plugins.infrastructure.config_base import DataPluginConfig
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
@@ -276,7 +277,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     name = "database"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:5d5567f4cf51a1b8"
+    source_file_hash: str | None = "sha256:0b701d52f84226ab"
     config_model = DatabaseSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.SQL
@@ -330,6 +331,8 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     def _validate_effect_config(cls, cfg: DatabaseSinkConfig) -> None:
         if cfg.effect_ledger is None:
             raise SinkEffectCapabilityError("Database sink recoverable publication requires an operator-declared target-side effect ledger")
+        if is_deferred_secret_value(cfg.url):
+            return
         dialect = make_url(cfg.url).get_backend_name()
         if dialect not in _DATABASE_EFFECT_SUPPORTED_DIALECTS:
             raise SinkEffectCapabilityError(

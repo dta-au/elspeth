@@ -21,6 +21,7 @@ from elspeth.contracts.composer_interpretation import InterpretationSurfaceOrigi
 from elspeth.contracts.enums import is_llm_authored_creation_modality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.secrets import DeferredSecretValueValidation
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.secrets import collect_credential_field_violations
@@ -1952,6 +1953,7 @@ async def _require_yaml_export_preflight(
             state,
             settings=request.app.state.settings,
             secret_service=None,
+            deferred_secret_values=DeferredSecretValueValidation(),
             user_id=None,
             session_id=session_id,
             plugin_snapshot=plugin_snapshot,

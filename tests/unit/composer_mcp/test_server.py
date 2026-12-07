@@ -75,6 +75,13 @@ def _empty_state() -> CompositionState:
     )
 
 
+def test_stdio_registered_tools_do_not_expose_run_or_execute() -> None:
+    names = {tool["name"] for tool in _build_tool_defs()}
+    assert "preview_pipeline" in names
+    assert "generate_yaml" in names
+    assert not {"run", "execute", "run_pipeline", "execute_pipeline"} & names
+
+
 def _invalid_contract_state() -> CompositionState:
     return CompositionState(
         source=SourceSpec(

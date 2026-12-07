@@ -6,13 +6,17 @@ Layer: L1 (core). Imports from L0 (contracts) only.
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from typing import Any
 
 from elspeth.contracts import credential_material as _credential_material
 from elspeth.contracts.emitted_option import EmittedOptionValue
+from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.secrets import (
+    DeferredSecretValueValidation,
     ResolvedSecret,
     ScopedSecretResolverContract,
     SecretRefMarkerSite,
@@ -99,6 +103,35 @@ def parse_secret_ref_marker(value: Any) -> tuple[str, SecretScope | None] | None
 # Long enough not to trip a plausible credential-field min-length check, and
 # self-describing so it can never be mistaken for a real credential.
 SECRET_REF_VALIDATION_PLACEHOLDER = "elspeth-preflight-secret-placeholder"
+
+
+_DEFERRED_SECRET_VALUE_VALIDATION: ContextVar[DeferredSecretValueValidation | None] = ContextVar(
+    "deferred_secret_value_validation", default=None
+)
+
+
+@contextmanager
+def deferred_secret_value_validation(context: DeferredSecretValueValidation) -> Iterator[None]:
+    if type(context) is not DeferredSecretValueValidation:
+        raise TypeError("Deferred secret validation requires its owned context")
+    token = _DEFERRED_SECRET_VALUE_VALIDATION.set(context)
+    try:
+        yield
+    finally:
+        _DEFERRED_SECRET_VALUE_VALIDATION.reset(token)
+
+
+def is_deferred_secret_value(value: object) -> bool:
+    return (
+        type(_DEFERRED_SECRET_VALUE_VALIDATION.get()) is DeferredSecretValueValidation
+        and type(value) is str
+        and value == SECRET_REF_VALIDATION_PLACEHOLDER
+    )
+
+
+def refuse_deferred_secret_validation_in_run() -> None:
+    if _DEFERRED_SECRET_VALUE_VALIDATION.get() is not None:
+        raise FrameworkBugError("A run cannot start during deferred secret validation")
 
 
 def redact_secret_refs_for_validation(config: dict[str, Any]) -> dict[str, Any]:

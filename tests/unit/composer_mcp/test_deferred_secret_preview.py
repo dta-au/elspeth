@@ -1,0 +1,120 @@
+"""The shipped stdio preview keeps secret values deferred until run admission."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
+
+from elspeth.composer_mcp.server import _build_stdio_server
+from elspeth.web.dependencies import create_catalog_service
+
+_SCHEMA = {"mode": "fixed", "fields": ["text: str"]}
+_LEDGER = {"table": "_elspeth_effects", "schema_version": 1, "permissions": ["select", "insert"]}
+
+
+async def _call(server: Any, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    request = CallToolRequest(method="tools/call", params=CallToolRequestParams(name=name, arguments=arguments))
+    result = (await server.request_handlers[CallToolRequest](request)).root
+    assert isinstance(result, CallToolResult)
+    texts = [item.text for item in result.content if isinstance(item, TextContent)]
+    assert len(texts) == 1
+    return cast(dict[str, Any], json.loads(texts[0]))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("plugin", "options"),
+    [
+        (
+            "database",
+            {"url": {"secret_ref": "DB_URL"}, "table": "records", "schema": _SCHEMA, "effect_ledger": _LEDGER},
+        ),
+        (
+            "power_automate",
+            {
+                "allowed_origin": "https://flow.example.invalid",
+                "auth": {"method": "sas_url", "trigger_url_secret": {"secret_ref": "FLOW_URL"}},
+                "fields": ["text"],
+                "schema": _SCHEMA,
+            },
+        ),
+    ],
+)
+async def test_nested_and_database_secret_refs_are_admitted_in_stdio_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plugin: str, options: dict[str, Any]
+) -> None:
+    if plugin == "power_automate":
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "fake-test-fingerprint-key")
+    scratch = tmp_path / "scratch"
+    data_dir = tmp_path / "data"
+    scratch.mkdir()
+    data_dir.mkdir()
+    server = _build_stdio_server(create_catalog_service(), scratch, data_dir)
+    source = await _call(
+        server,
+        "set_source",
+        {"plugin": "null", "on_success": "main", "options": {"schema": _SCHEMA}, "on_validation_failure": "discard"},
+    )
+    assert source["success"] is True
+    output = await _call(
+        server,
+        "set_output",
+        {"sink_name": "main", "plugin": plugin, "options": options, "on_write_failure": "discard"},
+    )
+    assert output["success"] is True
+    preview = await _call(server, "preview_pipeline", {})
+    assert preview["runtime_preflight"]["is_valid"] is True
+    secret_check = next(check for check in preview["runtime_preflight"]["checks"] if check["name"] == "secret_refs")
+    assert secret_check["outcome_code"] == "secret_refs.skipped_no_service"
+
+
+@pytest.mark.asyncio
+async def test_nested_sas_marker_is_admitted_by_set_pipeline_and_patch_output_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "fake-test-fingerprint-key")
+    scratch = tmp_path / "scratch"
+    data_dir = tmp_path / "data"
+    scratch.mkdir()
+    data_dir.mkdir()
+    server = _build_stdio_server(create_catalog_service(), scratch, data_dir)
+    source = {"plugin": "null", "on_success": "main", "options": {"schema": _SCHEMA}, "on_validation_failure": "discard"}
+    marker_options = {
+        "allowed_origin": "https://flow.example.invalid",
+        "auth": {"method": "sas_url", "trigger_url_secret": {"secret_ref": "FLOW_URL"}},
+        "fields": ["text"],
+        "schema": _SCHEMA,
+    }
+    output = {"sink_name": "main", "plugin": "power_automate", "options": marker_options, "on_write_failure": "discard"}
+    set_pipeline = await _call(server, "set_pipeline", {"source": source, "nodes": [], "edges": [], "outputs": [output]})
+    assert set_pipeline["success"] is True
+
+    another_scratch = tmp_path / "scratch-patch"
+    another_scratch.mkdir()
+    server = _build_stdio_server(create_catalog_service(), another_scratch, data_dir)
+    assert (await _call(server, "set_source", source))["success"] is True
+    literal_options = {
+        "allowed_origin": "https://flow.example.invalid",
+        "trigger_url": "https://flow.example.invalid/workflows/abc/triggers/manual/paths/invoke?api-version=1",
+        "auth": {"method": "managed_identity", "client_id": "00000000-0000-4000-8000-000000000001"},
+        "fields": ["text"],
+        "schema": _SCHEMA,
+    }
+    assert (await _call(server, "set_output", {**output, "options": literal_options}))["success"] is True
+    patched = await _call(
+        server,
+        "patch_output_options",
+        {
+            "sink_name": "main",
+            "patch": {
+                "trigger_url": None,
+                "auth": {"method": "sas_url", "trigger_url_secret": {"secret_ref": "FLOW_URL"}},
+            },
+        },
+    )
+    assert patched["success"] is True
+    assert patched["state"]["outputs"][0]["options"]["auth"]["trigger_url_secret"] == {"secret_ref": "FLOW_URL"}

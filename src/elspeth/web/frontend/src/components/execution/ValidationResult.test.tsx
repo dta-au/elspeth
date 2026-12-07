@@ -62,6 +62,15 @@ function makePassResult(overrides: Partial<ValidationResult> = {}): ValidationRe
   };
 }
 
+function makeSkippedSecretResult(outcomeCode: string): ValidationResult {
+  return makePassResult({
+    checks: [
+      { name: "graph_structure", passed: true, detail: "Graph structure is valid", affected_nodes: [], outcome_code: null },
+      { name: "secret_refs", passed: true, detail: "No secret service — check skipped", affected_nodes: [], outcome_code: outcomeCode },
+    ],
+  });
+}
+
 describe("ValidationResultBanner", () => {
   // Review round 1, Important-1: this describe block has no store reset, so
   // the two tests below that set showAdvanced:true were leaking it into
@@ -82,6 +91,47 @@ describe("ValidationResultBanner", () => {
     expect(summaryBtn).toHaveAttribute("aria-expanded", "false");
     expect(summaryBtn).toHaveTextContent("2 checks");
     expect(screen.queryByText(/plugin_enablement passed/)).toBeNull();
+  });
+
+  it("counts a deferred secret check as skipped in the standard summary", async () => {
+    const user = userEvent.setup();
+    render(<ValidationResultBanner result={makeSkippedSecretResult("secret_refs.skipped_no_service")} />);
+
+    const summaryBtn = screen.getByRole("button", { name: /validation passed\. show details\./i });
+    expect(summaryBtn).toHaveTextContent("1 passed, 1 skipped");
+    await user.click(summaryBtn);
+
+    expect(screen.getByText("1 passed, 1 skipped.")).toBeInTheDocument();
+    expect(screen.queryByText("All 2 checks passed.")).toBeNull();
+  });
+
+  it("shows a neutral icon only for the skipped check in advanced details", async () => {
+    usePreferencesStore.setState({ showAdvanced: true });
+    const user = userEvent.setup();
+    render(<ValidationResultBanner result={makeSkippedSecretResult("secret_refs.skipped_no_service")} />);
+
+    await user.click(screen.getByRole("button", { name: /validation passed\. show details\./i }));
+
+    const skippedRow = screen.getByTitle("secret_refs");
+    expect(skippedRow).toHaveClass("validation-banner-check-item--skipped");
+    expect(skippedRow.querySelector('[data-icon="status-unknown"]')).not.toBeNull();
+    expect(skippedRow.querySelector('[data-icon="check"]')).toBeNull();
+
+    const passedRow = screen.getByTitle("graph_structure");
+    expect(passedRow).not.toHaveClass("validation-banner-check-item--skipped");
+    expect(passedRow.querySelector('[data-icon="check"]')).not.toBeNull();
+  });
+
+  it("counts a check skipped after failure separately from passed checks", async () => {
+    const user = userEvent.setup();
+    render(<ValidationResultBanner result={makeSkippedSecretResult("validation.skipped_after_failure")} />);
+
+    const summaryBtn = screen.getByRole("button", { name: /validation passed\. show details\./i });
+    expect(summaryBtn).toHaveTextContent("1 passed, 1 skipped");
+    await user.click(summaryBtn);
+
+    expect(screen.getByText("1 passed, 1 skipped.")).toBeInTheDocument();
+    expect(screen.queryByText("All 2 checks passed.")).toBeNull();
   });
 
   it("expands to check details on click and collapses again via Collapse", async () => {

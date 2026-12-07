@@ -37,6 +37,11 @@ follows this Literal.
 _ALLOWED_UNAVAILABILITY_REASONS = frozenset(literal_values(SecretUnavailabilityReason))
 
 
+@dataclass(frozen=True, slots=True)
+class DeferredSecretValueValidation:
+    """Owned authority for checks that require a deferred secret value."""
+
+
 def _validate_secret_scope(owner: str, scope: SecretScope) -> None:
     if scope not in _ALLOWED_SECRET_SCOPES:
         raise ValueError(f"{owner}: scope must be one of {sorted(_ALLOWED_SECRET_SCOPES)}, got {scope!r}")

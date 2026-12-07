@@ -9,10 +9,13 @@ from unittest.mock import ANY, MagicMock, create_autospec
 import pytest
 from pydantic import BaseModel
 from pydantic import ValidationError as PydanticValidationError
+from sqlalchemy.exc import ArgumentError
 
 from elspeth.config_loading import load_settings_from_config_dict
 from elspeth.contracts.data import CompatibilityResult
+from elspeth.contracts.errors import FrameworkBugError, SinkEffectCapabilityError
 from elspeth.contracts.secrets import WebSecretResolver
+from elspeth.contracts.security import SecretFingerprintError
 from elspeth.core.config import ElspethSettings, load_bounded_pipeline_yaml
 from elspeth.core.dag.graph import ExecutionGraph
 from elspeth.core.dag.models import EdgeContractError, GraphValidationError, GraphValidationWarning
@@ -21,7 +24,7 @@ from elspeth.engine.orchestrator.types import RouteValidationError
 from elspeth.engine.orchestrator.value_source_validation import ValueSourceFinding, ValueSourceValidationError
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.infrastructure.manager import PluginNotFoundError
-from elspeth.plugins.infrastructure.runtime_factory import PluginBundle
+from elspeth.plugins.infrastructure.runtime_factory import PluginBundle, PluginPlacementError
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.execution._rendered_pipeline_yaml import RenderedPipelineYaml
 from elspeth.web.execution._validation_diagnostics import (
@@ -454,6 +457,81 @@ def test_plugin_phase_propagates_unexpected_exceptions() -> None:
                 instantiate_runtime_plugins,
                 side_effect=RuntimeError("plugin invariant"),
             ),
+        )
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        SinkEffectCapabilityError("DUMMYPASSWORDMARKER unavailable dialect"),
+        ArgumentError("postgresql://u:DUMMYPASSWORDMARKER@h/db?x"),  # secret-scan: allow-this-line
+        SecretFingerprintError("DUMMYPASSWORDMARKER"),
+    ],
+)
+def test_plugin_phase_input_errors_are_typed_and_scrubbed(error: Exception, caplog: pytest.LogCaptureFixture) -> None:
+    result = validate_runtime_plugins(
+        _loaded(),
+        plugin_snapshot=_snapshot(),
+        instantiate_plugins=_autospec_callable(instantiate_runtime_plugins, side_effect=error),
+    )
+    assert isinstance(result, PhaseFailure)
+    assert result.failed_check.name == "plugin_instantiation"
+    assert result.errors[0].error_code == "runtime_plugin_instantiation_failed"
+    assert result.errors[0].message == "A configured step could not be constructed during runtime validation."
+    assert "DUMMYPASSWORDMARKER" not in repr(result)
+    assert "DUMMYPASSWORDMARKER" not in caplog.text
+
+
+def test_plugin_phase_placement_refusal_preserves_authored_fix_and_node_attribution() -> None:
+    error = PluginPlacementError(
+        "Aggregation 'summary' requires a batch-aware transform.",
+        component_id="summary",
+        component_type="aggregation",
+    )
+    result = validate_runtime_plugins(
+        _loaded(),
+        plugin_snapshot=_snapshot(),
+        instantiate_plugins=_autospec_callable(instantiate_runtime_plugins, side_effect=error),
+    )
+
+    assert isinstance(result, PhaseFailure)
+    assert result.failed_check.name == "plugin_instantiation"
+    assert result.failed_check.detail == "A step is declared where its plugin cannot run."
+    assert result.errors[0].error_code == "runtime_plugin_placement_invalid"
+    assert result.errors[0].message == str(error)
+    assert result.errors[0].component_id == "summary"
+    assert result.errors[0].component_type == "aggregation"
+    assert result.errors[0].suggestion is None
+    assert result.readiness.blockers[0].code == "plugin_instantiation"
+    assert result.readiness.blockers[0].detail == "A step is declared where its plugin cannot run."
+    assert result.readiness.blockers[0].component_id == "summary"
+    assert result.readiness.blockers[0].component_type == "aggregation"
+
+
+def test_plugin_phase_contract_error_still_propagates() -> None:
+    with pytest.raises(TypeError, match="nominal contract"):
+        validate_runtime_plugins(
+            _loaded(),
+            plugin_snapshot=_snapshot(),
+            instantiate_plugins=_autospec_callable(instantiate_runtime_plugins, side_effect=TypeError("nominal contract")),
+        )
+
+
+def test_plugin_phase_invariant_value_error_still_propagates() -> None:
+    with pytest.raises(ValueError, match="factory invariant"):
+        validate_runtime_plugins(
+            _loaded(),
+            plugin_snapshot=_snapshot(),
+            instantiate_plugins=_autospec_callable(instantiate_runtime_plugins, side_effect=ValueError("factory invariant")),
+        )
+
+
+def test_plugin_phase_framework_bug_still_propagates() -> None:
+    with pytest.raises(FrameworkBugError, match="factory invariant"):
+        validate_runtime_plugins(
+            _loaded(),
+            plugin_snapshot=_snapshot(),
+            instantiate_plugins=_autospec_callable(instantiate_runtime_plugins, side_effect=FrameworkBugError("factory invariant")),
         )
 
 
