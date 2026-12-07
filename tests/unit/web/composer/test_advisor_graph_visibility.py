@@ -30,6 +30,7 @@ from elspeth.web.composer.chargeable_admission import ComposerChargeableAdmissio
 from elspeth.web.composer.prompt_guard import _request
 from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.turn_effects import TurnEvidence
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 from tests.unit.web.composer._helpers import _make_settings
 
 
@@ -137,7 +138,7 @@ def _component(summary: str, identity: str) -> str:
 
 def _optional_summary_chars(arguments, state: CompositionState) -> int:
     required = "\n".join("".join(part.text for part in unit) for unit in _pipeline_advisor_summary_units(state, include_optional=False))
-    return advisor_checkpoint_summary_chars(arguments) - advisor_checkpoint_summary_chars({**arguments, "schema_excerpt": required})
+    return advisor_checkpoint_summary_chars(arguments) - advisor_checkpoint_summary_chars(replace(arguments, schema_excerpt=required))
 
 
 def _canonical(text: str) -> str:
@@ -172,7 +173,7 @@ def test_checkpoint_keeps_every_component_before_optional_prompt_prose(phase: Ad
     assert len(state.nodes) == 10 and len(state.outputs) == 2
     owner = _owner()
     arguments = owner._build_checkpoint_arguments(phase=phase, state=state)
-    excerpt = arguments["schema_excerpt"]
+    excerpt = arguments.schema_excerpt
     assert "Source: plugin=csv" in excerpt
     for node in state.nodes:
         assert f"  - {node.id}:" in excerpt, f"Advisor lost node {node.id}"
@@ -195,7 +196,7 @@ def test_checkpoint_preserves_field_eleven_type_and_csv_header_beyond_eight_fiel
 @pytest.mark.parametrize("phase", ["early", "end"])
 def test_checkpoint_preserves_a_wrong_order_instead_of_normalizing_to_expected_position(phase: AdvisorCheckpointPhase) -> None:
     arguments = _owner()._build_checkpoint_arguments(phase=phase, state=_graph(many=True, reordered=True))
-    _assert_mapper_contract(arguments["schema_excerpt"], reordered=True)
+    _assert_mapper_contract(arguments.schema_excerpt, reordered=True)
 
 
 def test_checkpoint_includes_complete_structural_flow_and_explicit_edge_records() -> None:
@@ -264,7 +265,7 @@ async def test_required_graph_larger_than_optional_allowance_reaches_advisor_com
 
     async def dispatch(self: AdvisorCheckpointOwner, arguments, **kwargs):
         calls.append(arguments)
-        _assert_mapper_contract(arguments["schema_excerpt"])
+        _assert_mapper_contract(arguments.schema_excerpt)
         assert advisor_checkpoint_summary_chars(arguments) > ADVISOR_CHARS_PER_TOKEN
         assert 0 <= _optional_summary_chars(arguments, state) <= ADVISOR_CHARS_PER_TOKEN
         kwargs["on_provider_dispatch"]()
@@ -345,15 +346,15 @@ def test_small_fitting_graph_retains_existing_summary_bytes() -> None:
         "  - result: plugin=csv on_write_failure=discard [no options]"
     )
     assert summarize_pipeline_for_advisor(state) == expected
-    assert _owner()._build_checkpoint_arguments(phase="end", state=state)["schema_excerpt"] == expected
+    assert _owner()._build_checkpoint_arguments(phase="end", state=state).schema_excerpt == expected
 
 
 def test_empty_graph_remains_explicitly_incomplete_in_advisor_evidence() -> None:
     state = CompositionState(source=None, nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1)
     arguments = _owner()._build_checkpoint_arguments(phase="end", state=state)
-    excerpt = arguments["schema_excerpt"]
+    excerpt = arguments.schema_excerpt
     assert "Source: (none set)" in excerpt and "Nodes: (none)" in excerpt and "Sinks: (none)" in excerpt
-    assert "publication_verdict" not in arguments
+    assert arguments.publication_review is None
 
 
 @pytest.mark.parametrize("phase", ["early", "end"])
@@ -390,8 +391,8 @@ def test_header_modes_describe_order_provenance_without_inventing_observed_order
     original = replace(state.outputs[0], options={"schema": _schema(_field_names()), "headers": "original"})
     observed = replace(state.outputs[1], options={"schema": {"mode": "observed"}, "headers": "normalized"})
     arguments = _owner()._build_checkpoint_arguments(phase=phase, state=replace(state, outputs=(original, observed)))
-    first = _component(arguments["schema_excerpt"], "result")
-    second = _component(arguments["schema_excerpt"], "failures")
+    first = _component(arguments.schema_excerpt, "result")
+    second = _component(arguments.schema_excerpt, "failures")
     assert "original" in first and "schema field order" in first and "runtime" in first
     assert "normalized" in second and "runtime" in second and "order" in second
 
@@ -435,7 +436,7 @@ async def test_format_retry_keeps_complete_fitted_structural_facts(monkeypatch: 
     )
     assert verdict.ok and len(captured) == 2
     for arguments in captured:
-        excerpt = arguments["schema_excerpt"]
+        excerpt = arguments.schema_excerpt
         assert isinstance(excerpt, str)
         _assert_mapper_contract(excerpt)
         assert "  - step_09:" in excerpt and "  - failures:" in excerpt
@@ -503,7 +504,7 @@ def test_all_authored_semantic_options_keep_values_and_named_source_identity() -
     ):
         assert marker in message, marker
     assert "Source 'named_records'" in message
-    assert "values withheld" not in arguments["schema_excerpt"]
+    assert arguments.schema_excerpt is not None and "values withheld" not in arguments.schema_excerpt
 
 
 def test_nested_llm_queries_keep_complete_semantics_and_effective_interpolation() -> None:
@@ -612,14 +613,12 @@ def test_real_cross_unit_credential_redaction_preserves_exact_opaque_fallback() 
     summary = AdvisorSummaryParts(
         (PromptGuardContentPart("VISIBLE_BEFORE api_"), PromptGuardContentPart("key=PRIVATE_JOINED_CANARY VISIBLE_AFTER"))
     )
-    arguments = {
-        "trigger": "deterministic_end",
-        "problem_summary": "Inspect supplied evidence.",
-        "recent_errors": [],
-        "attempted_actions": [],
-        "schema_excerpt": "".join(part.text for part in summary.values),
-        "_elspeth_advisor_summary_parts": summary,
-    }
+    arguments = advisor_request(
+        trigger="deterministic_end_checkpoint",
+        problem_summary="Inspect supplied evidence.",
+        schema_excerpt="".join(part.text for part in summary.values),
+        summary_parts=summary,
+    )
     message = build_advisor_user_message(arguments)
     assert "PRIVATE_JOINED_CANARY" not in message
     assert "VISIBLE_BEFORE" in message and "VISIBLE_AFTER" in message

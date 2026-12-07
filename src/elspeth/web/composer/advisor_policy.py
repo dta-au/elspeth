@@ -8,8 +8,9 @@ advisor checkpoint owner.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Final
 
 from elspeth.contracts.composer_progress import CONTEXT_BUDGET_REFUSAL_DETAIL
 from elspeth.contracts.errors import AuditIntegrityError
@@ -17,6 +18,7 @@ from elspeth.contracts.provider_rejection import SafeRequestRejection
 from elspeth.web.composer import no_tool_policy as _no_tool_policy
 from elspeth.web.composer.advisor_audit import ADVISOR_ORDINARY_FLAG_REASONS, AdvisorTerminalBlockReason
 from elspeth.web.composer.advisor_checkpoint_telemetry import AdvisorPreflightShape
+from elspeth.web.composer.advisor_context import AdvisorContextRequest
 from elspeth.web.composer.advisor_output import AdvisorFindingCategory, is_advisor_finding_category
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools.sessions import ADVISOR_TRIGGER_DETERMINISTIC_END
@@ -405,7 +407,7 @@ _ADVISOR_VERDICT_CONTRACT_REPROMPT: Final[str] = (
 )
 
 
-def advisor_arguments_with_format_reprompt(arguments: Mapping[str, Any], *, schema_valid: bool) -> dict[str, Any]:
+def _advisor_request_with_format_reprompt(arguments: AdvisorContextRequest, *, schema_valid: bool) -> AdvisorContextRequest:
     """Return checkpoint arguments with a fixed re-prompt matching the rejection.
 
     The retry must not lose the original problem summary (the rubric, the
@@ -414,14 +416,12 @@ def advisor_arguments_with_format_reprompt(arguments: Mapping[str, Any], *, sche
     Neither path echoes the rejected provider text.
     """
     reprompt = _ADVISOR_VERDICT_CONTRACT_REPROMPT if schema_valid else _ADVISOR_VERDICT_FORMAT_REPROMPT
-    if arguments["trigger"] == ADVISOR_TRIGGER_DETERMINISTIC_END:
+    if arguments.trigger == ADVISOR_TRIGGER_DETERMINISTIC_END:
         reprompt += (
             " END requires all six fields, including publication_verdict=ADMIT|WITHHOLD. "
             "WITHHOLD requires nonempty findings even when graph verdict is CLEAN."
         )
-    retry = dict(arguments)
-    retry["problem_summary"] = f"{arguments['problem_summary']} {reprompt}"
-    return retry
+    return replace(arguments, problem_summary=f"{arguments.problem_summary} {reprompt}")
 
 
 def advisor_signoff_blocked_wording(

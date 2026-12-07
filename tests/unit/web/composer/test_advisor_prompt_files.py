@@ -34,7 +34,7 @@ import pytest
 from elspeth.contracts.blobs import BlobContentMissingError, BlobCreator, BlobNotFoundError, BlobRecord, BlobStateError, BlobStatus
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationFence, SessionOperationKind
-from elspeth.web.composer.advisor_context import build_advisor_user_message, summarize_pipeline_for_advisor
+from elspeth.web.composer.advisor_context import AdvisorContextRequest, build_advisor_user_message, summarize_pipeline_for_advisor
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, SourceSpec
@@ -205,9 +205,9 @@ class _CapturedAdvisor:
     """Stands in for the provider call; records the exact arguments the advisor would receive."""
 
     def __init__(self) -> None:
-        self.arguments: list[dict[str, Any]] = []
+        self.arguments: list[AdvisorContextRequest] = []
 
-    async def __call__(self, arguments: dict[str, Any], **kwargs: Any) -> tuple[str, dict[str, Any]]:
+    async def __call__(self, arguments: AdvisorContextRequest, **kwargs: Any) -> tuple[str, dict[str, Any]]:
         self.arguments.append(arguments)
         if "on_provider_dispatch" in kwargs:
             kwargs["on_provider_dispatch"]()
@@ -229,7 +229,7 @@ async def _checkpoint(
     *,
     context: SessionOperationContext | None,
     phase: Literal["early", "end"] = "end",
-) -> tuple[dict[str, Any], str]:
+) -> tuple[AdvisorContextRequest, str]:
     await service._advisor_checkpoint._run_advisor_checkpoint(
         phase=phase,
         state=state,
@@ -534,7 +534,8 @@ async def test_sent_text_takes_the_inline_prompt_redaction_guard_parts_and_fence
     )
     assert message.count("END_UNTRUSTED_PIPELINE_SUMMARY") == benign_message.count("END_UNTRUSTED_PIPELINE_SUMMARY")
     assert 'file="odd \\"name\\".md"' in message
-    parts = arguments["_elspeth_advisor_summary_parts"].values
+    assert arguments._elspeth_advisor_summary_parts is not None
+    parts = arguments._elspeth_advisor_summary_parts.values
     prose = [part for part in parts if "prompt_template_untrusted_json=" in part.text]
     assert len(prose) == 1
     assert prose[0].inspection_text is not None and 'prompt_template_untrusted_json="' in prose[0].inspection_text
@@ -659,7 +660,7 @@ async def test_measure_many_query_shape(tmp_path: Path, composer: bool) -> None:
     arguments, message = await _checkpoint(service, advisor, _state(_many_query_node(store, composer=composer)), context=_context())
     print(
         f"MEASURE composer={composer} user_message_chars={len(message)} "
-        f"excerpt_chars={len(arguments['schema_excerpt'])} metadata_reads={store.metadata_reads} content_reads={store.content_reads}"
+        f"excerpt_chars={len(arguments.schema_excerpt or '')} metadata_reads={store.metadata_reads} content_reads={store.content_reads}"
     )
     assert message
 

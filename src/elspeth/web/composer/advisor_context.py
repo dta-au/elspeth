@@ -6,7 +6,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from uuid import UUID
 
 from jinja2 import TemplateSyntaxError
@@ -38,7 +38,9 @@ from elspeth.web.composer.tools.sessions import (
 from elspeth.web.validation import _redact_sensitive_content
 
 if TYPE_CHECKING:
+    from elspeth.web.composer.advisor_abandonment import AdvisorAbandonmentReview
     from elspeth.web.composer.advisor_transcript import AdvisorVisibleTranscript
+    from elspeth.web.composer.turn_effects import AdvisorPublicationReview
 
 _ADVISOR_SYSTEM_INSTRUCTIONS: Final[str] = (
     "Advisor mode:\n"
@@ -244,44 +246,33 @@ def _neutralize_untrusted_summary_sentinels(text: str, *, json_encoded: bool = F
     return text
 
 
-def _advisor_current_request(arguments: Mapping[str, Any]) -> str | None:
+def _advisor_current_request(arguments: AdvisorContextRequest) -> str | None:
     """Choose the owned whole request once; no model-authored source marker."""
-    if "publication_review" in arguments:
-        from elspeth.web.composer.turn_effects import AdvisorPublicationReview
-
-        review = arguments["publication_review"]
-        if type(review) is not AdvisorPublicationReview:
-            raise TypeError("Publication review must be an owned snapshot")
-        return review.current_request_text()
+    if arguments.publication_review is not None:
+        return arguments.publication_review.current_request_text()
     transcript = advisor_request_transcript(arguments)
-    return transcript.request if transcript is not None else cast(str | None, arguments.get("user_message"))
+    return transcript.request if transcript is not None else None
 
 
-def advisor_request_transcript(arguments: Mapping[str, Any]) -> AdvisorVisibleTranscript | None:
+def advisor_request_transcript(arguments: AdvisorContextRequest) -> AdvisorVisibleTranscript | None:
     """The owned visible transcript this Advisor request renders, from its publication review or its own argument."""
-    from elspeth.web.composer.advisor_transcript import AdvisorVisibleTranscript
-    from elspeth.web.composer.turn_effects import AdvisorPublicationReview
-
-    review = arguments.get("publication_review")
-    transcript = review.transcript if type(review) is AdvisorPublicationReview else arguments.get("advisor_transcript")
-    if transcript is not None and type(transcript) is not AdvisorVisibleTranscript:
-        raise TypeError("Advisor transcript must be an owned visible snapshot")
-    return transcript
+    review = arguments.publication_review
+    return review.transcript if review is not None else arguments.advisor_transcript
 
 
-def _advisor_user_sections(arguments: Mapping[str, Any]) -> tuple[str, ...]:
+def _advisor_user_sections(arguments: AdvisorContextRequest) -> tuple[str, ...]:
     """Build the exact variable user message sent to the advisor LLM.
 
     The validation path uses this same helper for prompt-size accounting, so
     bullets, section labels, and newlines cannot drift from the wire payload.
     Callers validate the Tier-3 argument shapes before invoking this helper.
     """
-    problem_summary = _redact_sensitive_content(cast(str, arguments["problem_summary"]))
+    problem_summary = _redact_sensitive_content(arguments.problem_summary)
     user_msg_parts: list[str] = [
-        f"Advisor trigger: {arguments['trigger']}",
+        f"Advisor trigger: {arguments.trigger}",
         f"Problem: {problem_summary}",
     ]
-    recent = cast(list[str], arguments["recent_errors"])
+    recent = arguments.recent_errors
     if recent:
         joined = "\n".join(f"- {_redact_sensitive_content(e)}" for e in recent)
         joined = joined.replace(
@@ -299,7 +290,7 @@ def _advisor_user_sections(arguments: Mapping[str, Any]) -> tuple[str, ...]:
             + "\n"
             + _ADVISOR_UNTRUSTED_PRIOR_FINDINGS_END
         )
-    attempted = cast(list[str], arguments["attempted_actions"])
+    attempted = arguments.attempted_actions
     if attempted:
         joined = "\n".join(f"- {_redact_sensitive_content(a)}" for a in attempted)
         user_msg_parts.append(f"\nAlready attempted:\n{joined}")
@@ -346,15 +337,13 @@ def _advisor_user_sections(arguments: Mapping[str, Any]) -> tuple[str, ...]:
             + "\n"
             + _ADVISOR_UNTRUSTED_SUMMARY_END
         )
-    if "schema_excerpt" in arguments and arguments["schema_excerpt"]:
+    if arguments.schema_excerpt:
         # Sentinel-neutralized for the same reason as ``user_message`` above:
         # the excerpt carries user-authored ``prompt_template``/``template``
         # option text, which can equally embed the fence sentinel.
-        schema_excerpt = cast(str, arguments["schema_excerpt"])
-        if "_elspeth_advisor_summary_parts" in arguments:
-            summary = arguments["_elspeth_advisor_summary_parts"]
-            if type(summary) is not AdvisorSummaryParts:
-                raise InvariantError("Advisor summary parts lack producer ownership")
+        schema_excerpt = arguments.schema_excerpt
+        if arguments._elspeth_advisor_summary_parts is not None:
+            summary = arguments._elspeth_advisor_summary_parts
             if "".join(part.text for part in summary.values) == schema_excerpt:
                 schema_excerpt = _redact_advisor_summary(summary)
             else:
@@ -372,12 +361,8 @@ def _advisor_user_sections(arguments: Mapping[str, Any]) -> tuple[str, ...]:
             + "\n"
             + _ADVISOR_UNTRUSTED_SUMMARY_END
         )
-    if "publication_review" in arguments:
-        from elspeth.web.composer.turn_effects import AdvisorPublicationReview
-
-        publication_review = arguments["publication_review"]
-        if type(publication_review) is not AdvisorPublicationReview:
-            raise TypeError("Publication review must be an owned snapshot")
+    if arguments.publication_review is not None:
+        publication_review = arguments.publication_review
         if publication_review.capability_record is not None:
             user_msg_parts.append(publication_review.capability_record.provider_message()["content"])
         review = _neutralize_untrusted_summary_sentinels(publication_review.provider_review_context_json(), json_encoded=True)
@@ -394,7 +379,7 @@ def _advisor_user_sections(arguments: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(user_msg_parts)
 
 
-def build_advisor_user_message(arguments: Mapping[str, Any]) -> str:
+def build_advisor_user_message(arguments: AdvisorContextRequest) -> str:
     """Render the same complete variable message used for budget admission."""
     return "\n".join(_advisor_user_sections(arguments))
 
@@ -433,6 +418,41 @@ class AdvisorSummaryParts:
             ):
                 raise InvariantError("Advisor configured source reference does not cover its exact parsed value")
             previous_end = span.end
+
+
+@dataclass(frozen=True, slots=True)
+class AdvisorContextRequest:
+    """One backend-owned request for tool hints and deterministic checkpoints."""
+
+    trigger: Literal[
+        "proactive_security_safety",
+        "proactive_red_listed_plugin",
+        "cannot_complete",
+        "deterministic_early_checkpoint",
+        "deterministic_end_checkpoint",
+    ]
+    problem_summary: str
+    recent_errors: tuple[str, ...]
+    attempted_actions: tuple[str, ...]
+    schema_excerpt: str | None = None
+    advisor_transcript: AdvisorVisibleTranscript | None = None
+    abandonment_context: AdvisorAbandonmentReview | None = None
+    publication_review: AdvisorPublicationReview | None = None
+    _elspeth_advisor_summary_parts: AdvisorSummaryParts | None = None
+
+    def __post_init__(self) -> None:
+        from elspeth.web.composer.advisor_abandonment import AdvisorAbandonmentReview
+        from elspeth.web.composer.advisor_transcript import AdvisorVisibleTranscript
+        from elspeth.web.composer.turn_effects import AdvisorPublicationReview
+
+        if self.advisor_transcript is not None and type(self.advisor_transcript) is not AdvisorVisibleTranscript:
+            raise TypeError("Advisor transcript must be an owned visible snapshot")
+        if self.abandonment_context is not None and type(self.abandonment_context) is not AdvisorAbandonmentReview:
+            raise TypeError("Advisor abandonment context must be an owned review")
+        if self.publication_review is not None and type(self.publication_review) is not AdvisorPublicationReview:
+            raise TypeError("Advisor publication review must be an owned snapshot")
+        if self._elspeth_advisor_summary_parts is not None and type(self._elspeth_advisor_summary_parts) is not AdvisorSummaryParts:
+            raise TypeError("Advisor summary parts must be owned semantic units")
 
 
 def _redact_advisor_summary(summary: AdvisorSummaryParts) -> str:
@@ -499,7 +519,7 @@ def _join_advisor_summary_units(
 
 def fit_advisor_checkpoint_summary(
     state: CompositionState,
-    arguments: Mapping[str, Any],
+    arguments: AdvisorContextRequest,
     char_cap: int,
     prompt_files: AdvisorPromptFiles = UNREAD_PROMPT_FILES,
 ) -> AdvisorSummaryParts:
@@ -517,14 +537,14 @@ def fit_advisor_checkpoint_summary(
     )
     required = _join_advisor_summary_units(required_units, tuple(required_references))
     required_chars = advisor_checkpoint_summary_chars(
-        {**arguments, "schema_excerpt": "".join(part.text for part in required.values), "_elspeth_advisor_summary_parts": required}
+        replace(arguments, schema_excerpt="".join(part.text for part in required.values), _elspeth_advisor_summary_parts=required)
     )
     optional_limit = required_chars + char_cap
 
     def fits(parts: AdvisorSummaryParts) -> bool:
         return (
             advisor_checkpoint_summary_chars(
-                {**arguments, "schema_excerpt": "".join(part.text for part in parts.values), "_elspeth_advisor_summary_parts": parts}
+                replace(arguments, schema_excerpt="".join(part.text for part in parts.values), _elspeth_advisor_summary_parts=parts)
             )
             <= optional_limit
         )
@@ -596,12 +616,12 @@ def advisor_summary_parts(
     )
 
 
-def advisor_user_content_parts(arguments: Mapping[str, Any]) -> tuple[PromptGuardContentPart, ...]:
+def advisor_user_content_parts(arguments: AdvisorContextRequest) -> tuple[PromptGuardContentPart, ...]:
     """Partition at owned field/component boundaries; every value is untrusted."""
     sections = _advisor_user_sections(arguments)
     replacements: dict[int, tuple[PromptGuardContentPart, ...]] = {}
     index = 2
-    recent = cast(list[str], arguments["recent_errors"])
+    recent = arguments.recent_errors
     if recent:
         # Each prior finding remains atomic, including embedded newlines.
         prefix = sections[index].index(_ADVISOR_UNTRUSTED_PRIOR_FINDINGS_BEGIN) + len(_ADVISOR_UNTRUSTED_PRIOR_FINDINGS_BEGIN) + 1
@@ -619,7 +639,7 @@ def advisor_user_content_parts(arguments: Mapping[str, Any]) -> tuple[PromptGuar
         parts.append(PromptGuardContentPart("\n" + _ADVISOR_UNTRUSTED_PRIOR_FINDINGS_END))
         replacements[index] = tuple(parts)
         index += 1
-    attempted = cast(list[str], arguments["attempted_actions"])
+    attempted = arguments.attempted_actions
     if attempted:
         replacements[index] = (
             PromptGuardContentPart("\nAlready attempted:\n"),
@@ -651,11 +671,9 @@ def advisor_user_content_parts(arguments: Mapping[str, Any]) -> tuple[PromptGuar
             PromptGuardContentPart("\n" + _ADVISOR_UNTRUSTED_SUMMARY_END),
         )
         index += 1
-    if "schema_excerpt" in arguments and arguments["schema_excerpt"]:
-        if "_elspeth_advisor_summary_parts" in arguments:
-            summary = arguments["_elspeth_advisor_summary_parts"]
-            if type(summary) is not AdvisorSummaryParts:
-                raise InvariantError("Advisor summary parts lack producer ownership")
+    if arguments.schema_excerpt:
+        if arguments._elspeth_advisor_summary_parts is not None:
+            summary = arguments._elspeth_advisor_summary_parts
             replacements[index] = (
                 PromptGuardContentPart("\n" + _ADVISOR_UNTRUSTED_SUMMARY_HEADER + "\n" + _ADVISOR_UNTRUSTED_SUMMARY_BEGIN + "\n"),
                 *(
@@ -670,12 +688,8 @@ def advisor_user_content_parts(arguments: Mapping[str, Any]) -> tuple[PromptGuar
                 PromptGuardContentPart("\n" + _ADVISOR_UNTRUSTED_SUMMARY_END),
             )
         index += 1
-    if "publication_review" in arguments:
-        from elspeth.web.composer.turn_effects import AdvisorPublicationReview
-
-        review = arguments["publication_review"]
-        if type(review) is not AdvisorPublicationReview:
-            raise InvariantError("Advisor publication review lacks producer ownership")
+    if arguments.publication_review is not None:
+        review = arguments.publication_review
         if review.capability_record is not None:
             replacements[index] = review.capability_record.provider_message()["_elspeth_prompt_guard_content_parts"]
             index += 1
@@ -726,7 +740,7 @@ _ADVISOR_SUMMARY_LINES_WITHHELD_MARKER: Final[str] = (
 )
 
 
-def advisor_checkpoint_summary_chars(arguments: Mapping[str, Any]) -> int:
+def advisor_checkpoint_summary_chars(arguments: AdvisorContextRequest) -> int:
     """Measure only the optional summary's exact rendered contribution.
 
     Both renderings retain the same mandatory context. Their difference
@@ -734,10 +748,10 @@ def advisor_checkpoint_summary_chars(arguments: Mapping[str, Any]) -> int:
     without charging immutable publication evidence to a hint-sized allowance.
     The result counts characters, not actual provider tokens.
     """
-    return len(build_advisor_user_message(arguments)) - len(build_advisor_user_message({**arguments, "schema_excerpt": ""}))
+    return len(build_advisor_user_message(arguments)) - len(build_advisor_user_message(replace(arguments, schema_excerpt="")))
 
 
-def bound_advisor_checkpoint_summary(arguments: Mapping[str, Any], char_cap: int) -> str:
+def bound_advisor_checkpoint_summary(arguments: AdvisorContextRequest, char_cap: int) -> str:
     """Fit optional whole evidence lines within their rendered allowance.
 
     Mandatory rubric, prior context, user text and publication authority stay
@@ -749,22 +763,22 @@ def bound_advisor_checkpoint_summary(arguments: Mapping[str, Any], char_cap: int
     return it intact: the checkpoint owner refuses it before dispatch.
     A conservative prefix does not establish inspection of withheld values.
     """
-    summary = cast(str, arguments["schema_excerpt"])
-    bounded = dict(arguments)
+    summary = arguments.schema_excerpt or ""
+    bounded = arguments
     if advisor_checkpoint_summary_chars(bounded) <= char_cap:
         return summary
     if not summary:
         return summary
     lines = summary.split("\n")
     bounded_summary = _ADVISOR_SUMMARY_LINES_WITHHELD_MARKER.format(count=len(lines), limit=char_cap)
-    bounded["schema_excerpt"] = bounded_summary
+    bounded = replace(bounded, schema_excerpt=bounded_summary)
     if advisor_checkpoint_summary_chars(bounded) > char_cap:
         return bounded_summary
     kept: list[str] = []
     for index, line in enumerate(lines[:-1]):
         marker = _ADVISOR_SUMMARY_LINES_WITHHELD_MARKER.format(count=len(lines) - index - 1, limit=char_cap)
         candidate_summary = "\n".join([*kept, line, marker])
-        candidate = {**bounded, "schema_excerpt": candidate_summary}
+        candidate = replace(bounded, schema_excerpt=candidate_summary)
         if advisor_checkpoint_summary_chars(candidate) > char_cap:
             break
         kept.append(line)

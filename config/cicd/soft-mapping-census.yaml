@@ -735,18 +735,14 @@ files:
   src/elspeth/web/composer/advisor_abandonment.py:
     Mapping[str, Any]: 1
   src/elspeth/web/composer/advisor_checkpoint.py:
-    Mapping[str, Any]: 3
-    dict[str, Any]: 11
+    dict[str, Any]: 7
   src/elspeth/web/composer/advisor_content.py:
     Mapping[str, Any]: 3
   src/elspeth/web/composer/advisor_context.py:
-    Mapping[str, Any]: 12
+    Mapping[str, Any]: 4
     dict[str, Any]: 1
   src/elspeth/web/composer/advisor_output.py:
     dict[str, object]: 2
-  src/elspeth/web/composer/advisor_policy.py:
-    Mapping[str, Any]: 1
-    dict[str, Any]: 1
   src/elspeth/web/composer/advisor_request.py:
     Mapping[str, object]: 1
     dict[str, object]: 3
@@ -1076,10 +1072,10 @@ files:
   src/elspeth/web/shareable_reviews/service.py:
     dict[str, object]: 1
 totals:
-  Mapping[str, Any]: 790
+  Mapping[str, Any]: 778
   Mapping[str, object]: 310
   MutableMapping[str, Any]: 9
   boundary: 69
-  dict[str, Any]: 980
+  dict[str, Any]: 975
   dict[str, object]: 391
-  soft: 2480
+  soft: 2463
