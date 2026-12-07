@@ -610,7 +610,7 @@ Place a secret reference marker in the pipeline config. The secret is resolved a
 | `name` | string | **Yes** | Secret reference name |
 | `target` | string | **Yes** | `"source"`, `"node"`, or `"output"` |
 | `target_id` | string | No | Node ID or output name (required for `"node"` and `"output"` targets) |
-| `option_key` | string | **Yes** | Config option key to set (e.g. `"api_key"`) |
+| `option_key` | string | **Yes** | Top-level config option key to set (e.g. `"api_key"`). A key that contains a dot or is spelled like a list position such as `[0]` is refused (`secret_ref_unaddressable`). |
 
 **When to use:** When a plugin needs a credential. Always use `list_secret_refs` first to check availability, then `validate_secret_ref` to confirm access, then `wire_secret_ref` to connect it.
 

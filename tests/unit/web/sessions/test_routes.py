@@ -9646,6 +9646,9 @@ async def test_runtime_preflight_for_state_threads_session_id_to_validate_pipeli
     assert seen_kwargs == [
         {
             "secret_service": None,
+            # The helper forwards its deferral context as is; this call
+            # supplies none, so validation stays strict.
+            "deferred_secret_values": None,
             # Derived inside the helper from settings.secret_wiring_allowlist
             # (elspeth-f3c1aafd25); empty allowlist = deny-by-default policy.
             "secret_wiring_policy": SecretWiringPolicy(rules=()),

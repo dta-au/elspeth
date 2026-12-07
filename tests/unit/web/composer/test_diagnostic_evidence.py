@@ -11,6 +11,7 @@ from elspeth.web.composer.diagnostic_evidence import (
     DIAGNOSTIC_EVIDENCE_KIND,
     ComposerDiagnosticEvidence,
     build_private_tool_evidence,
+    diagnostic_evidence_identity,
     is_diagnostic_evidence_envelope,
 )
 
@@ -251,16 +252,17 @@ def test_planner_evidence_identity_is_separate_from_tool_call_identity() -> None
         operation_id="operation-a",
         operation_epoch=2,
         tool_call_id="reused-call",
-        evidence_id="provider-b:reused-call:received",
+        evidence_id="planner-response:provider-b:1:0",
         tool_name="set_pipeline",
-        status="received",
+        status="received_response",
         arguments_canonical='{"prompt":"ordinary"}',
         result_canonical=None,
     )
     assert evidence.tool_call_id == "reused-call"
-    assert evidence.evidence_id == "provider-b:reused-call:received"
+    assert evidence.evidence_id == "planner-response:provider-b:1:0"
     envelope = evidence.to_envelope()
-    envelope["evidence_id"] = "different-evidence"
+    # Another well-formed identity, so the refusal comes from the envelope binding.
+    envelope["evidence_id"] = "planner-response:provider-b:1:1"
     with pytest.raises(AuditIntegrityError):
         ComposerDiagnosticEvidence.from_envelope(envelope, expected_session_id="session-a")
 
@@ -434,6 +436,7 @@ def test_planner_emit_authority_preserves_wrapped_pipeline_order() -> None:
         operation_id="operation-a",
         operation_epoch=1,
         tool_call_id="emit-a",
+        evidence_id=diagnostic_evidence_identity("planner-candidate", "namespace-a:1:emit-a"),
         tool_name="emit_pipeline_proposal",
         status="received_not_dispatched",
         arguments_canonical=canonical_json(arguments),
@@ -457,7 +460,7 @@ def test_authority_projection_bound_does_not_lose_admitted_generic_arguments() -
         operation_epoch=1,
         tool_call_id="call-a",
         tool_name="set_pipeline",
-        status="argument_error",
+        status="arg_error",
         arguments_canonical=canonical_json(arguments),
         authority_arguments_canonical=composer_authority_canonical_json(arguments),
         result_canonical=None,
@@ -474,7 +477,7 @@ def test_raw_number_outside_canonical_domain_is_explicitly_unavailable() -> None
         operation_epoch=1,
         tool_call_id="call-a",
         tool_name="set_metadata",
-        status="argument_error",
+        status="arg_error",
         arguments_canonical=canonical_json({"_canonicalization_error": "unsupported numeric domain"}),
         result_canonical=None,
         raw_arguments='{"value":1152921504606846976}',

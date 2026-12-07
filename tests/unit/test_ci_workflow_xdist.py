@@ -33,7 +33,6 @@ LONG_RUN_CASES = {
 PR_WORKFLOWS = (
     CI_WORKFLOW,
     CODEQL_WORKFLOW,
-    EXECUTABLE_WORKFLOWS / "composer-redaction-gate.yml",
     JUDGE_GATES_WORKFLOW,
 )
 _SHELL_CONTROL_TOKENS = frozenset({"&&", "||", ";", "|"})

@@ -249,7 +249,12 @@ async def test_unwind_counter_counts_prepared_variable_private_diagnostics(
         private_failure=facts,
         private_diagnostics=tuple(
             PrivateReceivedDiagnostic(
-                f"received:{index}", f"received:{index}", "list_sources", canonical_json({}), canonical_json({"slot_index": index}), None
+                f"planner-response:namespace-a:1:{index}",
+                f"planner-response:namespace-a:1:{index}",
+                "list_sources",
+                canonical_json({}),
+                canonical_json({"slot_index": index}),
+                None,
             )
             for index in range(2)
         ),

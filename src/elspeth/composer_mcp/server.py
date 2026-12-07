@@ -46,6 +46,7 @@ from elspeth.contracts.composer_audit import (
 )
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.secrets import DeferredSecretValueValidation
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.catalog.policy_view import PolicyCatalogView
@@ -958,12 +959,11 @@ def create_server(
                         changed = replace_checkout or composition_content_hash(new_state) != composition_content_hash(snapshot.state)
                         revision = next_working_revision() if changed else snapshot.revision
                         state_ref = _WorkingSnapshot(new_state, revision)
-                    if name in ("new_session", "load_session"):
+                    if success and name in ("new_session", "load_session"):
                         baseline_ref[0] = new_state
-                        if result_dict["success"]:
-                            resolved_sid: str = result_dict["data"]["session_id"]
-                            session_id_ref[0] = resolved_sid
-                            audit_recorder.resolve_session(resolved_sid)
+                        resolved_sid: str = result_dict["data"]["session_id"]
+                        session_id_ref[0] = resolved_sid
+                        audit_recorder.resolve_session(resolved_sid)
                     # B4: Redact storage paths from the response sent to the agent.
                     if name == "generate_yaml":
                         result_dict["state"] = generate_public_composition_dict(snapshot.state)
@@ -1104,6 +1104,7 @@ def _build_stdio_server(
             profile_registry=None,
             catalog=catalog,
             secret_service=None,
+            deferred_secret_values=DeferredSecretValueValidation(),
             mcp_root_authority=authority,
         )
 

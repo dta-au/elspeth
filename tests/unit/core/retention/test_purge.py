@@ -385,7 +385,7 @@ class TestFindExpiredPayloadRefs:
         store = FilesystemPayloadStore(tmp_path / "payloads")
         manager = PurgeManager(db, store)
         ref = store.store(b"ordinary retained payload")
-        result = manager.purge_payloads([ref, ref])
+        result = manager._purge_payloads_body([ref, ref])
         assert result.deleted_count == 1
         assert result.skipped_count == 1
         assert not result.failed_refs
@@ -472,7 +472,7 @@ class TestFindExpiredPayloadRefs:
         with pytest.raises(AuditIntegrityError):
             manager.find_expired_payload_refs(retention_days=30, as_of=now)
         with pytest.raises(AuditIntegrityError):
-            manager.purge_payloads([metadata_ref, child_ref])
+            manager._purge_payloads_body([metadata_ref, child_ref])
         assert store.exists(metadata_ref)
         assert store.exists(child_ref)
 
@@ -510,7 +510,7 @@ class TestFindExpiredPayloadRefs:
         with pytest.raises(TypeError):
             setitem(dependencies.classification_inputs, output_ref, frozenset({"substituted-input"}))
         assert set(manager.find_expired_payload_refs(retention_days=30, as_of=now)) == expected_refs
-        result = manager.purge_payloads(sorted(expected_refs))
+        result = manager._purge_payloads_body(sorted(expected_refs))
         assert result.deleted_count == len(expected_refs)
         assert not store.exists(output_ref)
 
@@ -544,7 +544,7 @@ class TestFindExpiredPayloadRefs:
             )
 
         assert set(manager.find_expired_payload_refs(retention_days=30, as_of=now)) == {output_ref}
-        result = manager.purge_payloads([output_ref])
+        result = manager._purge_payloads_body([output_ref])
         assert result.deleted_count == 1
         assert not store.exists(output_ref)
 
@@ -600,7 +600,7 @@ class TestFindExpiredPayloadRefs:
             assert manager.find_expired_payload_refs(retention_days=30, as_of=now) == []
             return
         if retention_case == "retained-output":
-            first = manager.purge_payloads([input_ref])
+            first = manager._purge_payloads_body([input_ref])
             assert first.deleted_count == 0
             assert first.failed_refs == (input_ref,)
         else:
@@ -612,14 +612,14 @@ class TestFindExpiredPayloadRefs:
                 return delete(ref)
 
             monkeypatch.setattr(store, "delete", fail_output)
-            first = manager.purge_payloads([input_ref, output_ref])
+            first = manager._purge_payloads_body([input_ref, output_ref])
             assert first.deleted_count == 0
             assert set(first.failed_refs) == {input_ref, output_ref}
             monkeypatch.setattr(store, "delete", delete)
         assert store.exists(input_ref)
         assert store.exists(output_ref)
         assert set(manager.find_expired_payload_refs(retention_days=30, as_of=now)) == {input_ref, output_ref}
-        second = manager.purge_payloads([input_ref, output_ref])
+        second = manager._purge_payloads_body([input_ref, output_ref])
         assert second.deleted_count == 2
         assert not second.failed_refs
         assert not store.exists(input_ref)
@@ -653,7 +653,7 @@ class TestFindExpiredPayloadRefs:
                     )
                 )
         with pytest.raises(ValueError, match="cyclic source-output payload dependencies"):
-            manager.purge_payloads([first_ref, second_ref])
+            manager._purge_payloads_body([first_ref, second_ref])
         assert store.exists(first_ref)
         assert store.exists(second_ref)
 
@@ -710,7 +710,7 @@ class TestFindExpiredPayloadRefs:
                 )
             )
         assert manager.find_expired_payload_refs(retention_days=30, as_of=now) == [output_ref]
-        result = manager.purge_payloads([output_ref])
+        result = manager._purge_payloads_body([output_ref])
         assert result.deleted_count == 0
         assert result.skipped_count == 1
 
@@ -750,7 +750,7 @@ class TestFindExpiredPayloadRefs:
             return delete(ref)
 
         monkeypatch.setattr(store, "delete", fail_child_once)
-        first = manager.purge_payloads([input_ref, metadata_ref, child_ref])
+        first = manager._purge_payloads_body([input_ref, metadata_ref, child_ref])
         assert first.deleted_count == 1
         assert set(first.failed_refs) == {metadata_ref, child_ref}
         assert not store.exists(input_ref)
@@ -758,7 +758,7 @@ class TestFindExpiredPayloadRefs:
         assert store.exists(child_ref)
         assert set(manager.find_expired_payload_refs(retention_days=30, as_of=now)) == {input_ref, metadata_ref, child_ref}
         monkeypatch.setattr(store, "delete", delete)
-        second = manager.purge_payloads([input_ref, metadata_ref, child_ref])
+        second = manager._purge_payloads_body([input_ref, metadata_ref, child_ref])
         assert second.deleted_count == 2
         assert second.skipped_count == 1
         assert not store.exists(metadata_ref)
@@ -794,7 +794,7 @@ class TestFindExpiredPayloadRefs:
         with pytest.raises(AuditIntegrityError):
             manager.find_expired_payload_refs(retention_days=30, as_of=now)
         with pytest.raises(AuditIntegrityError):
-            manager.purge_payloads([metadata_ref])
+            manager._purge_payloads_body([metadata_ref])
         assert store.exists(child_ref)
         assert store.exists(metadata_ref)
 
@@ -827,7 +827,7 @@ class TestFindExpiredPayloadRefs:
         with pytest.raises(AuditIntegrityError, match=r"metadata is malformed|canonical bindings"):
             manager.find_expired_payload_refs(retention_days=30, as_of=now)
         with pytest.raises(AuditIntegrityError, match=r"metadata is malformed|canonical bindings"):
-            manager.purge_payloads([child_ref, metadata_ref])
+            manager._purge_payloads_body([child_ref, metadata_ref])
         assert store.exists(child_ref)
         assert store.exists(metadata_ref)
 
@@ -868,14 +868,14 @@ class TestFindExpiredPayloadRefs:
         with pytest.raises(TypeError):
             setitem(dependencies.snapshot_children, metadata_ref, "substituted-child")
         with pytest.raises(ValueError, match="without its admitted child"):
-            manager.purge_payloads([metadata_ref])
+            manager._purge_payloads_body([metadata_ref])
         assert store.exists(spool_ref)
         assert store.exists(metadata_ref)
         with db.write_connection() as conn:
             conn.execute(runs_table.update().where(runs_table.c.run_id == "active-snapshot").values(completed_at=old))
         monkeypatch.setattr(store, "retrieve", lambda _ref: pytest.fail("purge used unbounded retrieve"))
         assert set(manager.find_expired_payload_refs(retention_days=30, as_of=now)) == {spool_ref, metadata_ref}
-        result = manager.purge_payloads([spool_ref, metadata_ref])
+        result = manager._purge_payloads_body([spool_ref, metadata_ref])
         assert result.deleted_count == 2
         assert not store.exists(spool_ref)
         assert not store.exists(metadata_ref)
@@ -1402,7 +1402,7 @@ class TestPurgePayloads:
             update_grade_after_purge(db_obj, coordination_token=coordination_token, deleted_refs=deleted_refs)
 
         monkeypatch.setattr("elspeth.core.retention.purge.update_grade_after_purge", _transient_grade_failure)
-        first = manager.purge_payloads([response_ref])
+        first = manager._purge_payloads_body([response_ref])
         assert first.deleted_count == 1
         assert first.grade_update_failures == (("run-retry-grade",) if fail_first else ())
         assert not store.exists(response_ref)
@@ -1415,7 +1415,7 @@ class TestPurgePayloads:
         refs = manager.find_expired_payload_refs(retention_days=30, as_of=datetime(2026, 3, 1, tzinfo=UTC))
         assert refs == [response_ref]
         for _ in range(2):
-            retry = manager.purge_payloads(refs)
+            retry = manager._purge_payloads_body(refs)
             assert retry.deleted_count == 0
             assert retry.skipped_count == 1
             assert retry.failed_refs == ()
@@ -1472,7 +1472,7 @@ class TestPurgePayloads:
                 response_ref=response_ref,
             )
 
-        result = manager.purge_payloads([response_ref])
+        result = manager._purge_payloads_body([response_ref])
 
         assert result.deleted_count == 1
         assert result.failed_refs == ()
@@ -1497,7 +1497,7 @@ class TestPurgePayloads:
         authority = coordination.acquire_export_leadership(
             run_id="held", worker_id=mint_worker_id("held"), window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
         )
-        result = PurgeManager(db, store).purge_payloads([ref])
+        result = PurgeManager(db, store)._purge_payloads_body([ref])
         assert result.grade_update_failures == ("held",)
         leader = coordination.seat_holder(run_id="held")
         assert leader is not None
@@ -1524,7 +1524,7 @@ class TestPurgePayloads:
 
         monkeypatch.setattr(manager, "_find_affected_run_ids", _record_affected_lookup)
 
-        result = manager.purge_payloads([stale_ref])
+        result = manager._purge_payloads_body([stale_ref])
 
         assert result.deleted_count == 0
         assert result.skipped_count == 1
@@ -1561,7 +1561,7 @@ class TestPurgePayloads:
         values = iter([10.0, 13.25])
         monkeypatch.setattr("elspeth.core.retention.purge.perf_counter", lambda: next(values))
 
-        result = manager.purge_payloads([ok_ref, "missing-ref", false_ref, exists_error_ref, delete_error_ref])
+        result = manager._purge_payloads_body([ok_ref, "missing-ref", false_ref, exists_error_ref, delete_error_ref])
 
         assert result.deleted_count == 2
         assert result.skipped_count == 2
@@ -1593,7 +1593,7 @@ class TestPurgePayloads:
             lambda db_obj, run_id, *, deleted_refs=None: None,
         )
 
-        result = manager.purge_payloads([deleted_ref, absent_ref, failed_ref])
+        result = manager._purge_payloads_body([deleted_ref, absent_ref, failed_ref])
 
         assert result.deleted_count == 1
         assert result.skipped_count == 1
@@ -1608,7 +1608,7 @@ class TestPurgePayloads:
             lambda db_obj, run_id, *, deleted_refs=None: None,
         )
 
-        result = manager.purge_payloads([])
+        result = manager._purge_payloads_body([])
         assert result.deleted_count == 0
         assert result.skipped_count == 0
         assert result.failed_refs == ()
@@ -1680,7 +1680,7 @@ class TestPurgePayloads:
             false_delete_ref,
         ]
 
-        result = manager.purge_payloads(all_refs)
+        result = manager._purge_payloads_body(all_refs)
 
         # Accounting invariant
         assert result.deleted_count == 3
@@ -1719,7 +1719,7 @@ def test_purge_reports_concurrent_resume_without_misclassifying_corruption(db: L
         return affected
 
     monkeypatch.setattr(manager, "_find_affected_run_ids", resume_after_snapshot)
-    result = manager.purge_payloads([ref])
+    result = manager._purge_payloads_body([ref])
     assert result.grade_update_failures == ("resuming",)
     assert result.deleted_count == 1
     with db.connection() as conn:
@@ -1744,7 +1744,7 @@ def test_purge_release_failure_preserves_original_integrity_error(db: LandscapeD
 
     monkeypatch.setattr(RunCoordinationRepository, "release_seat", fail_release)
     with pytest.raises(AuditIntegrityError) as caught:
-        PurgeManager(db, store).purge_payloads([ref])
+        PurgeManager(db, store)._purge_payloads_body([ref])
     assert caught.value.__cause__ is release_error
 
 
@@ -1897,7 +1897,7 @@ class TestPurgeGradeUpdateFailureResilience:
             _failing_grade_update,
         )
 
-        result = manager.purge_payloads([ref])
+        result = manager._purge_payloads_body([ref])
 
         # All non-failing runs should still get their grade update
         assert set(grade_updates) == {"run-ok-1", "run-ok-2"}
@@ -1939,7 +1939,7 @@ class TestPurgeGradeUpdateFailureResilience:
         )
 
         with pytest.raises(AuditIntegrityError, match="audit data corruption"):
-            manager.purge_payloads([ref])
+            manager._purge_payloads_body([ref])
 
     def test_grade_update_failures_logged(self, db: LandscapeDB, monkeypatch: pytest.MonkeyPatch) -> None:
         """Grade update failures (transient DB errors, non-integrity) must be logged with structlog."""
@@ -1968,7 +1968,7 @@ class TestPurgeGradeUpdateFailureResilience:
         )
 
         with structlog.testing.capture_logs() as cap_logs:
-            result = manager.purge_payloads([ref])
+            result = manager._purge_payloads_body([ref])
 
         assert result.grade_update_failures == ("run-fail",)
         log_events = [e["event"] for e in cap_logs]
@@ -2009,7 +2009,7 @@ class TestPurgeGradeUpdateFailureResilience:
         )
 
         with pytest.raises(TypeError, match="bug in our own grade-update code"):
-            manager.purge_payloads([ref])
+            manager._purge_payloads_body([ref])
         with db.connection() as conn:
             seat = conn.execute(run_coordination_table.select().where(run_coordination_table.c.run_id == "run-buggy")).one()
         assert seat.leader_worker_id is None

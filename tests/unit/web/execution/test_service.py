@@ -2812,6 +2812,7 @@ class TestBlobRowsDiscoveryReadsFrozenConfig:
             plugin_snapshot=PluginAvailabilitySnapshot.for_trained_operator(create_catalog_service()),
             executable_config=config,
             audit_safe_config={},
+            admitted_secret_sites=None,
         )
         frozen = settings.executable_config
         # The producer really did freeze: without this the pin degrades to

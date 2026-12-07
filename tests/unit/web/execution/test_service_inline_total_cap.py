@@ -18,6 +18,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from elspeth.contracts.blobs_inline import BlobContentResolutionError
+from elspeth.contracts.secrets import AdmittedSecretSites
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.core.blobs_inline import BLOB_INLINE_AGGREGATE_BYTE_CAP, BLOB_INLINE_PER_REF_BYTE_CAP
 from elspeth.web.execution.protocol import FrozenRunSettings
@@ -126,7 +127,9 @@ def test_approval_compile_enforces_the_total(service: ExecutionServiceImpl, size
     record = _composition_state_record(session_id=session_id, source_path=Path("input.csv"), output_path=Path("output.jsonl"), nodes=[])
     cast(MagicMock, service._session_service).get_state_in_session.return_value = record
     snapshot = service._plugin_snapshot_for_user("author", operation="approval test")
-    frozen = FrozenRunSettings(plugin_snapshot=snapshot, executable_config=config, audit_safe_config=config)
+    frozen = FrozenRunSettings(
+        plugin_snapshot=snapshot, executable_config=config, audit_safe_config=config, admitted_secret_sites=AdmittedSecretSites(())
+    )
 
     expected: type[BaseException] = _ReachedContentRead if admitted else BlobContentResolutionError
     with pytest.raises(expected) as raised:

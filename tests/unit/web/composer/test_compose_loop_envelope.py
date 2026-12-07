@@ -133,13 +133,28 @@ ENVELOPE_MAX_PROMPT_TOKENS_TRIVIAL_PROMPT = 50_000
 # Rebaselined 2026-11-25 by the measured growth of the largest turn (+69 B,
 # 300,460 → 300,529): the approval passage and the splice_transform
 # description say a splice may repair errors that were there before it.
-# Rebaselined 2026-12-07 by the measured growth of the largest turn (+364 B,
-# 300,229 → 300,593; both turns grow by the same amount): the required-control
-# teaching (a required_control_coverage refusal lists missing_controls, and
+# Rebaselined 2026-12-07 by the measured growth of the largest turn (+342 B,
+# 300,229 → 300,571), keeping the 302 B headroom the previous cap had over it:
+# the composer skill's paragraph that a secret goes only into a plugin's
+# credential field through wire_secret_ref (+332 B) and the wire_secret_ref
+# option_key description naming a top-level key (+10 B). Each turn carries
+# each addition once; the turn count is unchanged.
+# Rebaselined 2026-12-07 by the measured growth of the largest turn (+1,239 B,
+# 300,571 → 301,810), on top of the rebaseline above and keeping its 302 B
+# headroom: the composer skill's two refusal rows for
+# runtime_plugin_instantiation_failed and runtime_plugin_placement_invalid
+# (+1,237 B of text, +1,239 B once JSON-escaped). The turn count is unchanged.
+# Rebaselined 2026-12-07, on a separate line from the two above, by the
+# measured growth of the largest turn (+364 B, 300,229 → 300,593; both turns
+# grow by the same amount): the required-control teaching (a
+# required_control_coverage refusal lists missing_controls, and
 # deployment-required controls are added in the first candidate), less the
 # removed auto-wired-control wording in the skill, the authoring aids and one
-# tool description. The previous headroom over the largest turn is kept.
-ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 300_895
+# tool description.
+# Rebaselined 2026-12-07 where the two lines merge, by the measured largest
+# turn of the merged tree (302,174; both turns carry every addition above
+# once, so the growths add), keeping the 302 B headroom.
+ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 302_476
 
 # Keep the existing two-payload allowance for catalog discovery followed by a
 # concrete clarification. The scenario has two legitimate provider transitions;

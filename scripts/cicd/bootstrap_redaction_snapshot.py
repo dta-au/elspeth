@@ -16,8 +16,7 @@ Usage::
     .venv/bin/python scripts/cicd/bootstrap_redaction_snapshot.py --write
 
 After regenerating, review the diff against your manifest changes before
-merging.  The label-gate CI step (Task 18 / spec §4.4.5) requires a
-direction-appropriate PR label when the snapshot changes.
+merging.
 
 Idempotency verification::
 

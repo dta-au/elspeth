@@ -951,8 +951,6 @@ files:
   src/elspeth/web/doctor.py:
     dict[str, Any]: 1
     dict[str, object]: 1
-  src/elspeth/web/execution/_validation_authoring.py:
-    Mapping[str, object]: 1
   src/elspeth/web/execution/_validation_materialization.py:
     Mapping[str, Any]: 1
     boundary: 4
@@ -1071,9 +1069,9 @@ files:
     dict[str, object]: 1
 totals:
   Mapping[str, Any]: 769
-  Mapping[str, object]: 310
+  Mapping[str, object]: 309
   MutableMapping[str, Any]: 9
   boundary: 67
   dict[str, Any]: 978
   dict[str, object]: 380
-  soft: 2446
+  soft: 2445

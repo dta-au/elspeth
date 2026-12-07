@@ -29,6 +29,10 @@ The full history is in the repository's releases and commit history.
 - A CSV source whose header cannot be encoded as UTF-8 is refused when the source starts, before any row is read. JSON and JSONL rows with such a key are quarantined individually.
 - Source schemas quarantine an otherwise valid row that contains text that is not valid UTF-8.
 - Accepting a Composer proposal, whether a single change or a whole pipeline, returns HTTP 422 (`proposal_required_controls_changed`) when the safety checks the deployment requires, or their availability, changed after the proposal was made, so that accepting it would commit required control steps the proposal did not show or a pipeline without the controls now required. Nothing is applied and the proposal is rejected; ask the Composer to propose the change again. Earlier releases committed the added steps for a single change and the uncovered pipeline for a whole-pipeline proposal. A single change staged before the session had a saved state is now refused as stale (HTTP 409 `proposal_base_state_changed`, the proposal stays pending) once a state exists, before it runs, instead of failing later at commit.
+- Stores written before this release are not carried forward.
+- Payload purge is not available in this release. `elspeth purge` prints an error, exits 1 and changes nothing, whatever options are given (including `--dry-run`); its earlier options are no longer listed. Remove or disable scheduled purge jobs. Stored payloads are kept: `payload_store.retention_days` and the web setting `payload_store_retention_days` are still accepted but have no effect, so plan payload storage accordingly. The audit-readiness Retention row and the Explain narrative state that payload purge is not available instead of showing a retention period. Library callers: `PurgeManager.purge_payloads` raises `PurgeUnavailableError`, and `elspeth.core.retention` no longer re-exports `PurgeManager` or `PurgeResult`.
+- A Dataverse write already recorded as UNKNOWN before upgrading stays UNKNOWN when its run is resumed. Start a new run of the affected pipeline to perform the write.
+- A sink that declares `FreshMemberReconcileCapability` must implement `reconcile_fresh_member_effect`. Preflight refuses a sink that does not, before the run starts.
 
 ### Fixed
 
@@ -42,6 +46,7 @@ The full history is in the repository's releases and commit history.
 - Accepting a stored proposal for a tool that is never staged for approval is refused and the proposal is rejected, instead of replaying the call.
 - The planner is no longer told that a pending proposal made before the session had any saved pipeline can still be accepted once one exists.
 - The refusal for a query-template file that would strand pending term reviews stays the same size however many reviews are pending.
+- When a row's first Dataverse write finds one existing record with the same alternate key and different values, the sink now updates that record instead of stopping the write as UNKNOWN. Rows sharing an alternate key in different batches of one run are written in order, and the last row's values remain. Rows sharing a key within one batch are still refused before any write.
 
 ## 0.8.20 - 2026-12-01
 

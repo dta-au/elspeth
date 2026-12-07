@@ -14,6 +14,7 @@ import yaml
 
 from elspeth.contracts.blobs import BlobRecord
 from elspeth.contracts.enums import CreationModality
+from elspeth.contracts.secrets import AdmittedSecretSites
 from elspeth.core.llm_profiles import LLMProfileSettings, RuntimeLLMProfile, lower_llm_profile_options
 from elspeth.plugins.transforms.llm.providers.openrouter import OPENROUTER_BASE_URL
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
@@ -112,12 +113,13 @@ def _interpretation(
         policy=PolicyLoweredState(
             authored_state=policy_state,
             state=policy_state,
+            operator_profile_secret_references=(),
             profiled_s3_audit_identities=(),
             profiled_textract_audit_identities=(),
             operator_resolved_model_node_ids=frozenset(),
         ),
         all_secret_refs=(),
-        env_ref_names=frozenset(),
+        admitted_secret_sites=AdmittedSecretSites(()),
         semantic_contracts=contracts,
     )
     return InterpretationValidatedState(authored=authored, materialized_state=materialized_state or policy_state)

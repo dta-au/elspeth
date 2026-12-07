@@ -70,6 +70,7 @@ from elspeth.web.composer.prompts import render_system_prompt
 from elspeth.web.composer.protocol import ComposerPluginCrashError, ToolArgumentError
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
+from elspeth.web.composer.session_tool import _INTERPRETATION_REVIEW_BLOCKED_MESSAGE
 from elspeth.web.composer.source_demand import SOURCE_DATA_CONTRACT_USER_TERM
 from elspeth.web.composer.state import (
     CompositionState,
@@ -97,6 +98,7 @@ from elspeth.web.interpretation_state import (
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
+    composition_rejection_events_table,
     sessions_table,
     skill_markdown_history_table,
 )
@@ -1710,6 +1712,90 @@ async def test_staged_review_over_masked_invalid_wired_state_spends_a_repair_tur
 
     # Instrument guard: both masked passes ran (fail before repair, clean after).
     assert fake.calls.count(True) >= 2
+
+
+@pytest.mark.asyncio
+async def test_review_block_is_recorded_as_the_refusal_not_a_standing_error(
+    tmp_path: Path,
+    sessions_service: SessionServiceImpl,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A review refused by the runtime preflight is recorded as that refusal.
+
+    The refused ``request_interpretation_review`` call's rejection record
+    names ``interpretation_review_blocked`` and the refusal's message in its
+    queryable columns, as the owner audit view reads them, never a standing
+    composition-state error of the draft (here ``llm_system_prompt_missing``).
+    The unredacted ``planner_payload`` keeps the whole refusal: its ``data``
+    and the runtime preflight finding that caused it.
+    """
+    from elspeth.web.composer import composer_preflight as preflight_module
+
+    composer = _build_composer(tmp_path, sessions_service, with_csv_sink=True)
+    session_id = await _seed_bare_session(sessions_service, "Review block is recorded as the refusal")
+    monkeypatch.setattr(
+        preflight_module,
+        "validate_pipeline",
+        _ModeSequencedValidatePipeline([_masked_structural_failure(), _masked_valid()]),
+    )
+    sink_dir = tmp_path / "outputs" / str(session_id)
+    llm = _ScriptedLLM(
+        [
+            *_staged_review_script_prefix(sink_path=str(sink_dir / "output.csv")),
+            _fake_response_with_tool_call(
+                tool_call_id="call_repair_patch_output",
+                tool_name="patch_output_options",
+                arguments={"sink_name": "scored_rows", "patch": {"path": str(sink_dir / "output2.csv")}},
+            ),
+            _fake_response_with_tool_call(
+                tool_call_id="call_review_after_repair",
+                tool_name="request_interpretation_review",
+                arguments={
+                    "affected_node_id": "rate_node",
+                    "kind": "vague_term",
+                    "user_term": "cool",
+                    "llm_draft": "modern, useful, engaging, and clear for the public.",
+                },
+            ),
+            _fake_text_response("Fixed the contract violation — review still pending."),
+        ]
+    )
+
+    await composer._run_one_turn_for_test(
+        llm=llm,
+        session_id=str(session_id),
+        current_state_id=None,
+        message="create a workflow that rates how cool pages are",
+    )
+
+    # The owner audit view's reader: exactly the refused call, as its refusal.
+    events = await sessions_service.list_composition_rejection_events(session_id)
+    assert [(event.tool_call_id, event.tool_name) for event in events] == [("call_review", "request_interpretation_review")]
+    assert events[0].error_code == "interpretation_review_blocked"
+    assert events[0].message == _INTERPRETATION_REVIEW_BLOCKED_MESSAGE
+
+    # The single unredacted copy of the cause stays whole.
+    with sessions_service._engine.begin() as conn:
+        payloads = (
+            conn.execute(
+                select(composition_rejection_events_table.c.planner_payload).where(
+                    composition_rejection_events_table.c.tool_call_id == "call_review"
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert len(payloads) == 1
+    assert "<redacted" not in payloads[0]
+    payload = json.loads(payloads[0])
+    assert payload["success"] is False
+    assert payload["data"] == {"_kind": "interpretation_review_blocked", "message": _INTERPRETATION_REVIEW_BLOCKED_MESSAGE}
+    assert payload["validation"]["errors"][0]["component"] == "rejected_mutation"
+    assert payload["validation"]["errors"][0]["error_code"] == "interpretation_review_blocked"
+    assert payload["validation"]["errors"][0]["message"] == _INTERPRETATION_REVIEW_BLOCKED_MESSAGE
+    assert [(error["error_code"], error["message"]) for error in payload["runtime_preflight"]["errors"]] == [
+        ("graph_structure", "consumer requires 'str', producer emits 'Any' for field 'price_display'")
+    ]
 
 
 @pytest.mark.asyncio
