@@ -112,6 +112,27 @@ def test_g4_duplicate_backlog_identity() -> None:
         check_inventory(snapshot_live_registrars(), _entries(), changed)
 
 
+def test_g4_backlog_claim_cannot_reappear_under_another_tool() -> None:
+    backlog = parse_backlog(BACKLOG)
+    original = backlog.outstanding[0]
+    changed = Backlog((*backlog.outstanding, BacklogMember(ToolId("other_tool"), original.claim)), ())
+    with pytest.raises(ValueError, match="backlog claim namespace differs from tool"):
+        check_inventory(snapshot_live_registrars(), _entries(), changed)
+
+
+def test_g4_duplicate_claim_identity_in_nominal_entry() -> None:
+    entries = _entries()
+    changed = replace(entries[0], claims=(*entries[0].claims, entries[0].claims[0]))
+    with pytest.raises(ValueError, match="duplicate claim identity"):
+        check_inventory(snapshot_live_registrars(), (changed, *entries[1:]), parse_backlog(BACKLOG))
+
+
+def test_g4_duplicate_entry_namespace() -> None:
+    entries = _entries()
+    with pytest.raises(ValueError, match="duplicate entry namespace"):
+        check_inventory(snapshot_live_registrars(), (*entries, entries[0]), parse_backlog(BACKLOG))
+
+
 def test_g4_duplicate_registrar_name() -> None:
     snapshot = snapshot_live_registrars()
     changed = replace(snapshot, mcp=(*snapshot.mcp, snapshot.mcp[0]))

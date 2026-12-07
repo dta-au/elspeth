@@ -240,6 +240,88 @@ def test_g4_modified_carried_replacement_refused(tmp_path: Path) -> None:
         compare_named_base(repo, base, _REPLACED_BACKLOG, current_entries=(changed,))
 
 
+@pytest.mark.parametrize("new_first", [True, False], ids=["new-first", "carried-first"])
+@pytest.mark.parametrize("addition_note", [True, False], ids=["with-note", "without-note"])
+def test_g4_duplicate_old_replacement_identity_refused(tmp_path: Path, new_first: bool, addition_note: bool) -> None:
+    repo, base = _repo(tmp_path, baseline=_REPLACED_BACKLOG, entry_text=_REPLACED_ENTRY)
+    new_claim = (
+        "  - id: effects.new\n    kind: effects\n    ruling: reviewed\n"
+        "    rule: New effect.\n    implementation_owner:\n"
+        "      module: elspeth.web.composer.tools._dispatch\n"
+        "      qualname: get_tool_definitions\n"
+        "    assertion: metadata_new_effect\n"
+        "    replaces:\n      - namespace: set_metadata\n"
+        "        claim_id: qualification.complete\n    cases: []\n"
+    )
+    if new_first:
+        entry_text = _REPLACED_ENTRY.replace("claims:\n", "claims:\n" + new_claim, 1)
+    else:
+        entry_text = _REPLACED_ENTRY + new_claim
+    current_entry = parse_entry_text(entry_text, "set_metadata")
+    current_backlog = _REPLACED_BACKLOG.replace(
+        b"additions: []",
+        b"  - tool: set_metadata\n    claim:\n      namespace: set_metadata\n      claim_id: effects.new\nadditions: []",
+    )
+    if addition_note:
+        current_backlog = current_backlog.replace(
+            b"additions: []",
+            b"additions:\n  - tool: set_metadata\n    claim:\n      namespace: set_metadata\n"
+            b"      claim_id: effects.new\n    reason: New reviewed effect.\n    ruling: reviewed",
+        )
+    backlog = parse_backlog_text(current_backlog.decode("utf-8"))
+    owner = PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._dispatch", "get_tool_definitions"))
+    snapshot = RegistrarSnapshot(("set_metadata",), (), (), (), (ToolKind.MUTATION,), (), (), (), (), (), (owner, owner, owner, owner))
+    assert len(check_inventory(snapshot, (current_entry,), backlog)) == 1
+    with pytest.raises(ValueError, match=r"duplicate replacement old identity: set_metadata/qualification\.complete"):
+        compare_named_base(repo, base, current_backlog, current_entries=(current_entry,))
+
+
+def test_g4_duplicate_new_replacement_identity_refused(tmp_path: Path) -> None:
+    base_backlog = _BACKLOG.replace(
+        b"additions: []",
+        b"  - tool: set_metadata\n    claim:\n      namespace: set_metadata\n      claim_id: effects.empty_patch\nadditions: []",
+    )
+    base_entry = _REPLACED_ENTRY.replace(
+        "claims:\n",
+        "claims:\n  - id: qualification.complete\n    kind: inventory\n    ruling: reviewed\n",
+        1,
+    )
+    repo, base = _repo(tmp_path, baseline=base_backlog, entry_text=base_entry)
+    current_entry = parse_entry_text(
+        _REPLACED_ENTRY.replace("effects.empty_patch", "effects.new").replace(
+            "        claim_id: qualification.complete\n",
+            "        claim_id: qualification.complete\n      - namespace: set_metadata\n        claim_id: effects.empty_patch\n",
+        ),
+        "set_metadata",
+    )
+    current_backlog = _BACKLOG.replace(b"qualification.complete", b"effects.new")
+    backlog = parse_backlog_text(current_backlog.decode("utf-8"))
+    owner = PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._dispatch", "get_tool_definitions"))
+    snapshot = RegistrarSnapshot(("set_metadata",), (), (), (), (ToolKind.MUTATION,), (), (), (), (), (), (owner, owner, owner, owner))
+    assert len(check_inventory(snapshot, (current_entry,), backlog)) == 1
+    with pytest.raises(ValueError, match=r"duplicate replacement new identity: set_metadata/effects\.new"):
+        compare_named_base(repo, base, current_backlog, current_entries=(current_entry,))
+
+
+def test_g4_duplicate_claim_in_yaml_refused() -> None:
+    claim_rows = _REPLACED_ENTRY.split("claims:\n", 1)[1]
+    with pytest.raises(ValueError, match="duplicate claim identity"):
+        parse_entry_text(_REPLACED_ENTRY + claim_rows, "set_metadata")
+
+
+def test_g4_duplicate_addition_note_in_yaml_refused() -> None:
+    note_rows = _CARRIED_NOTE.split(b"additions:\n", 1)[1]
+    with pytest.raises(ValueError, match="duplicate backlog or addition identity"):
+        parse_backlog_text((_CARRIED_NOTE + note_rows).decode("utf-8"))
+
+
+def test_g4_duplicate_backlog_member_in_yaml_refused() -> None:
+    outstanding_rows = _BACKLOG.split(b"outstanding:\n", 1)[1].split(b"additions:", 1)[0]
+    duplicate = _BACKLOG.replace(b"additions: []", outstanding_rows + b"additions: []")
+    with pytest.raises(ValueError, match="duplicate backlog or addition identity"):
+        parse_backlog_text(duplicate.decode("utf-8"))
+
+
 def test_g4_retained_exception_uses_base_witness(tmp_path: Path) -> None:
     text = _REPLACED_ENTRY + _EXCEPTION
     repo, base = _repo(tmp_path, baseline=_REPLACED_BACKLOG, entry_text=text, base_witness=True)

@@ -42,6 +42,8 @@ class BacklogMismatch(ValueError):
 
 def check_backlog_members(backlog: Backlog, computed_outstanding: frozenset[ClaimRef]) -> None:
     """Compare exact debt members, including a synthetic resolved-member control."""
+    if any(member.claim.namespace != member.tool for member in backlog.outstanding):
+        raise ValueError("backlog claim namespace differs from tool")
     if len(backlog.outstanding) != len(set(backlog.outstanding)):
         raise ValueError("duplicate backlog identity")
     actual = {member.claim for member in backlog.outstanding}
@@ -61,6 +63,9 @@ def check_inventory(snapshot: RegistrarSnapshot, entries: tuple[EntryDocument, .
     extra = set(stems) - snapshot.universe
     if missing or extra:
         raise ValueError(f"missing entries: {sorted(missing)}; orphan entries: {sorted(extra)}")
+    for entry in entries:
+        if len(entry.claims) != len({claim.id for claim in entry.claims}):
+            raise ValueError(f"duplicate claim identity: {entry.namespace.value}")
     claims = {ClaimRef(entry.namespace, claim.id) for entry in entries for claim in entry.claims}
     check_backlog_members(backlog, frozenset(claims))
     records: list[InventoryRecord] = []

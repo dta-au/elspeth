@@ -127,15 +127,24 @@ def compare_named_base(
                     (f"{replacement.old.namespace.value}/{replacement.old.claim_id}", f"{entry.namespace.value}/{claim.id}")
                     for replacement in previous_claim.replaces
                 )
-    replacements = {
-        f"{replacement.old.namespace.value}/{replacement.old.claim_id}": f"{entry.namespace.value}/{claim.id}"
+    replacements = tuple(
+        (f"{replacement.old.namespace.value}/{replacement.old.claim_id}", f"{entry.namespace.value}/{claim.id}")
         for entry in current_entries
         for claim in entry.claims
         if isinstance(claim, ReviewedClaim)
         for replacement in claim.replaces
-    }
+    )
+    seen_old_replacements: set[str] = set()
+    seen_new_replacements: set[str] = set()
+    for old, new in replacements:
+        if old in seen_old_replacements:
+            raise ValueError(f"duplicate replacement old identity: {old}")
+        if new in seen_new_replacements:
+            raise ValueError(f"duplicate replacement new identity: {new}")
+        seen_old_replacements.add(old)
+        seen_new_replacements.add(new)
     valid_replacements: set[str] = set()
-    for old, new in replacements.items():
+    for old, new in replacements:
         if (old, new) in carried_replacements:
             continue
         if old not in removed or new not in added:
@@ -166,7 +175,7 @@ def compare_named_base(
     if any(old_notes[identity] != new_notes[identity] for identity in old_notes.keys() & new_notes.keys()):
         raise ValueError("carried addition note changed")
     additions = set(new_notes)
-    if removed - {old for old, new in replacements.items() if (old, new) not in carried_replacements}:
+    if removed - {old for old, new in replacements if (old, new) not in carried_replacements}:
         raise ValueError(f"backlog members changed: added {sorted(added)}; removed {sorted(removed)}")
     if additions - old_notes.keys() != added - valid_replacements:
         raise ValueError(f"unreviewed backlog additions: {sorted(added - valid_replacements)}")
