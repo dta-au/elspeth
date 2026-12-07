@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from elspeth.contracts.prompt_guard import PromptGuardContentPart
-from elspeth.web.composer.advisor_context import AdvisorSummaryParts
+from elspeth.web.composer.advisor_context import AdvisorContextRequest, AdvisorSummaryParts
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptOwner
 from elspeth.web.composer.turn_effects import AdvisorPublicationReview
 from tests.unit.web.composer._advisor_request_builders import advisor_request
@@ -79,3 +79,9 @@ def test_request_accepts_its_owned_parts() -> None:
         summary_parts=AdvisorSummaryParts((PromptGuardContentPart("Node A -> B"),)),
     )
     assert request.publication_review is not None and request.publication_review.transcript is transcript
+
+
+def test_request_refuses_a_trigger_outside_its_vocabulary() -> None:
+    unowned_trigger: str = "deterministic_end"
+    with pytest.raises(TypeError, match="Advisor trigger must be an owned trigger value"):
+        AdvisorContextRequest(trigger=unowned_trigger, problem_summary="Review", recent_errors=(), attempted_actions=())

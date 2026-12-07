@@ -14,6 +14,7 @@ from pydantic import JsonValue
 
 from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT, is_secret_field, scrub_credential_material
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.prompt_guard import PROMPT_GUARD_MAX_TEXT_CHARACTERS, PromptGuardContentPart
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.trust_boundary import observation_boundary
@@ -420,17 +421,21 @@ class AdvisorSummaryParts:
             previous_end = span.end
 
 
+type AdvisorTrigger = Literal[
+    "proactive_security_safety",
+    "proactive_red_listed_plugin",
+    "cannot_complete",
+    "deterministic_early_checkpoint",
+    "deterministic_end_checkpoint",
+]
+_ADVISOR_TRIGGERS: Final = literal_values(AdvisorTrigger)
+
+
 @dataclass(frozen=True, slots=True)
 class AdvisorContextRequest:
     """One backend-owned request for tool hints and deterministic checkpoints."""
 
-    trigger: Literal[
-        "proactive_security_safety",
-        "proactive_red_listed_plugin",
-        "cannot_complete",
-        "deterministic_early_checkpoint",
-        "deterministic_end_checkpoint",
-    ]
+    trigger: AdvisorTrigger
     problem_summary: str
     recent_errors: tuple[str, ...]
     attempted_actions: tuple[str, ...]
@@ -445,6 +450,8 @@ class AdvisorContextRequest:
         from elspeth.web.composer.advisor_transcript import AdvisorVisibleTranscript
         from elspeth.web.composer.turn_effects import AdvisorPublicationReview
 
+        if self.trigger not in _ADVISOR_TRIGGERS:
+            raise TypeError("Advisor trigger must be an owned trigger value")
         if self.advisor_transcript is not None and type(self.advisor_transcript) is not AdvisorVisibleTranscript:
             raise TypeError("Advisor transcript must be an owned visible snapshot")
         if self.abandonment_context is not None and type(self.abandonment_context) is not AdvisorAbandonmentReview:
