@@ -500,6 +500,29 @@ def test_nominal_fresh_member_capability_requires_concrete_method() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("sink_type", "method_name"),
+    [
+        (_MemberEffectCapableSink, "commit_member_effect"),
+        (_MemberEffectCapableSink, "reconcile_member_effect"),
+        (_RestagingEffectCapableSink, "restage_effect"),
+        (_FreshMemberEffectCapableSink, "reconcile_fresh_member_effect"),
+    ],
+)
+def test_nominal_capability_refuses_a_non_callable_instance_method(
+    sink_type: type[EffectCapableSink], method_name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sink = sink_type()
+    monkeypatch.setattr(sink, method_name, None)
+
+    with pytest.raises(SinkEffectCapabilityError, match="callable"):
+        validate_pipeline_sink_effect_capabilities(
+            {"output": sink},  # type: ignore[dict-item]
+            configured_modes={"output": "write"},
+            required_input_kind=SinkEffectInputKind.PIPELINE_MEMBERS,
+        )
+
+
 def test_admission_fingerprint_rejects_fresh_member_method_replacement() -> None:
     # The coordinator calls reconcile_fresh_member_effect, so admission must bind it like every
     # other entry point. Only that method differs between the two classes.
@@ -565,12 +588,14 @@ def test_audit_export_type_capability_rejects_undeclared_format() -> None:
         validate_audit_export_sink_type_capability(sink_type, AuditExportFormat.CSV)
 
 
-@pytest.mark.parametrize("capability", ["member", "restaging"])
+@pytest.mark.parametrize("capability", ["member", "restaging", "fresh"])
 def test_admission_fingerprint_rejects_nominal_capability_method_mutation(capability: str) -> None:
     if capability == "member":
         sink: EffectCapableSink = _MemberEffectCapableSink()
-    else:
+    elif capability == "restaging":
         sink = _RestagingEffectCapableSink()
+    else:
+        sink = _FreshMemberEffectCapableSink()
     sinks = {"output": sink}
     admission = validate_pipeline_sink_effect_capabilities(
         sinks,  # type: ignore[arg-type]
@@ -579,8 +604,10 @@ def test_admission_fingerprint_rejects_nominal_capability_method_mutation(capabi
     )
     if capability == "member":
         sink.commit_member_effect = None  # type: ignore[attr-defined,method-assign,assignment]
-    else:
+    elif capability == "restaging":
         sink.restage_effect = None  # type: ignore[attr-defined,method-assign,assignment]
+    else:
+        sink.reconcile_fresh_member_effect = None  # type: ignore[attr-defined,method-assign,assignment]
 
     with pytest.raises(SinkEffectCapabilityError, match="does not bind"):
         require_sink_effect_admission(
