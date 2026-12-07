@@ -11,7 +11,7 @@ from __future__ import annotations
 import urllib.parse
 from typing import TYPE_CHECKING, Any, Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.errors import FrameworkBugError, RuntimePreflightFailedError
@@ -19,10 +19,13 @@ from elspeth.contracts.plugin_assistance import PluginAssistance
 from elspeth.contracts.plugin_capabilities import ContentTrust, WebConfigAuthority
 from elspeth.plugins.infrastructure.clients.retrieval.azure_search import AzureSearchProvider, AzureSearchProviderConfig
 from elspeth.plugins.infrastructure.clients.retrieval.base import RetrievalError
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.transforms.rag.core import RetrievalOutputConfig, RetrievalTransformBase
 
 if TYPE_CHECKING:
     from elspeth.contracts.contexts import LifecycleContext
+
+SAMPLE_CONNECTION_VALUES = frozenset({"https://catalogue-reference.search.windows.net", "https://<service>.search.windows.net"})
 
 
 class AzureAISearchConfig(RetrievalOutputConfig):
@@ -53,6 +56,11 @@ class AzureAISearchConfig(RetrievalOutputConfig):
     field_url: str | None = Field(default=None, description="Optional index field emitted as source_link citation metadata.")
     select: tuple[str, ...] | None = Field(default=None, description="Fields to return; must include every mapped field.")
     filter: str | None = Field(default=None, description="Literal OData $filter sent with every query.")
+
+    @field_validator("endpoint")
+    @classmethod
+    def require_deployment_target(cls, value: str, info: Any) -> str:
+        return require_deployment_connection_value(value, field_name=info.field_name, samples=SAMPLE_CONNECTION_VALUES)
 
     def provider_config(self) -> AzureSearchProviderConfig:
         """The provider's own config model, which owns every Azure validation rule."""
@@ -86,7 +94,7 @@ class AzureAISearchTransform(RetrievalTransformBase):
 
     name = "azure_ai_search"
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:619153c20bac6efa"
+    source_file_hash: str | None = "sha256:917e684bf4e8b6c4"
     determinism: Determinism = Determinism.EXTERNAL_CALL
     config_model = AzureAISearchConfig
     passes_through_input = True
@@ -113,7 +121,7 @@ class AzureAISearchTransform(RetrievalTransformBase):
         "  options:\n"
         "    output_prefix: policy\n"
         "    query_field: question\n"
-        "    endpoint: https://catalogue-reference.search.windows.net\n"
+        f"    endpoint: {next(value for value in SAMPLE_CONNECTION_VALUES if value.startswith('https://catalogue-'))}\n"
         "    index: approved-documents\n"
         "    api_key: {secret_ref: AZURE_SEARCH_API_KEY}\n"
         "    search_mode: hybrid\n"
