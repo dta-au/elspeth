@@ -43,6 +43,7 @@ from elspeth.contracts.sink_effects import (
 from elspeth.core.config import sanitize_node_config_for_audit
 from elspeth.plugins.infrastructure.base import BaseSink
 from elspeth.plugins.infrastructure.power_automate import (
+    EXAMPLE_WRITE_TRIGGER_URL,
     PROTOCOL,
     PowerAutomateApplied,
     PowerAutomateEffectResponse,
@@ -68,7 +69,7 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
 
     name = "power_automate"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:760d8ed428da2285"
+    source_file_hash: str | None = "sha256:56a599ade635b65f"
     determinism = Determinism.EXTERNAL_CALL
     config_model = PowerAutomateSinkConfig
     idempotent = True
@@ -84,17 +85,21 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
         "Do not use trigger acknowledgements, non-deduplicated actions, arbitrary destinations or audit export."
     )
     capability_tags: tuple[str, ...] = ("power-automate", "http", "flow", "recoverable")
-    example_use: str | None = """sinks:
+    example_use: str | None = (
+        """sinks:
   publish:
     plugin: power_automate
     on_write_failure: discard
     options:
       auth: {method: managed_identity, client_id: example-user-assigned-client}
-      trigger_url: https://flow-endpoint.example.org/workflows/example/triggers/manual/paths/invoke
+      trigger_url: """
+        + EXAMPLE_WRITE_TRIGGER_URL
+        + """
       allowed_origin: https://flow-endpoint.example.org
       fields: [record_id, result]
       schema: {mode: flexible, fields: ["record_id: str", "result: str"]}
 """
+    )
 
     def __init__(self, config: dict[str, Any]) -> None:
         cfg = PowerAutomateSinkConfig.from_dict(config, plugin_name=self.name)
@@ -157,8 +162,8 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
         del cls
         return {
             "auth": {"method": "managed_identity", "client_id": "example-user-assigned-client"},
-            "trigger_url": "https://flow-endpoint.example.org/workflows/example/triggers/manual/paths/invoke",
-            "allowed_origin": "https://flow-endpoint.example.org",
+            "trigger_url": "https://flow-probe.example.org/workflows/probe/triggers/manual/paths/invoke",
+            "allowed_origin": "https://flow-probe.example.org",
             "fields": ["record_id", "result"],
             "schema": {"mode": "flexible", "fields": ["record_id: str", "result: str"]},
         }

@@ -35,6 +35,9 @@ from elspeth.plugins.infrastructure.clients.dataverse import (
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.sinks.dataverse import DataverseSink, DataverseSinkConfig
 from tests.fixtures.base_classes import inject_write_failure
+from tests.fixtures.deployment_options import DATAVERSE_OPTIONS
+
+_ENV_URL = DATAVERSE_OPTIONS["environment_url"]
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -51,7 +54,7 @@ _BASE_AUTH = {
 
 # alternate_key must be a Dataverse column name (a *value* in field_mapping)
 _BASE_CONFIG: dict[str, Any] = {
-    "environment_url": "https://myorg.crm.dynamics.com",
+    "environment_url": _ENV_URL,
     "auth": _BASE_AUTH,
     "entity": "contacts",
     "alternate_key": "emailaddress1",
@@ -104,7 +107,7 @@ def _make_204_response() -> DataversePageResponse:
         latency_ms=12.0,
         headers={"content-length": "0"},
         request_headers={"Authorization": "Bearer fake-token"},
-        request_url="https://myorg.crm.dynamics.com/api/data/v9.2/contacts",
+        request_url=f"{_ENV_URL}/api/data/v9.2/contacts",
         next_link=None,
         paging_cookie=None,
         more_records=None,  # No body → no morerecords field
@@ -677,7 +680,7 @@ class TestBuildUpsertUrl:
     def test_normal_value(self) -> None:
         sink = self._make_sink()
         url = sink._build_upsert_url("alice@example.com")
-        assert url == ("https://myorg.crm.dynamics.com/api/data/v9.2/contacts(emailaddress1='alice%40example.com')")
+        assert url == f"{_ENV_URL}/api/data/v9.2/contacts(emailaddress1='alice%40example.com')"
 
     def test_special_characters(self) -> None:
         sink = self._make_sink()

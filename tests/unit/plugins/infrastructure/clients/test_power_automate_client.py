@@ -9,6 +9,7 @@ import traceback
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime
 from unittest.mock import create_autospec
+from urllib.parse import urlsplit
 
 import httpx
 import pytest
@@ -35,6 +36,7 @@ from elspeth.plugins.infrastructure.power_automate_nonlive import (
     ArchivedPowerAutomateSourceConfig,
     DeferredPowerAutomateCredential,
 )
+from tests.fixtures.deployment_options import POWER_AUTOMATE_OPTIONS
 
 URL = "https://flows.example.org/encoded%2Fpath?sig=fake-SAS-capability"
 ORIGIN = "https://flows.example.org"
@@ -48,7 +50,7 @@ def options(method="sas_url"):
     if method == "sas_url":
         auth["trigger_url_secret"] = URL
     else:
-        result["trigger_url"] = "https://flows.example.org/read"
+        result.update(POWER_AUTOMATE_OPTIONS)
         auth["client_id"] = "fake-user-client"
         if method == "service_principal":
             auth.update(tenant_id="fake-tenant", client_secret="fake-client-secret")
@@ -180,7 +182,9 @@ def test_oauth_is_lazy_uses_fixed_scope_and_closes(public_dns, monkeypatch, meth
 
     constructor = "ManagedIdentityCredential" if method == "managed_identity" else "ClientSecretCredential"
     monkeypatch.setattr(f"azure.identity.{constructor}", Credential)
-    route = respx.post(f"https://{IP}:443/read").mock(return_value=httpx.Response(200, json={"ok": True}))
+    route = respx.post(f"https://{IP}:443{urlsplit(POWER_AUTOMATE_OPTIONS['trigger_url']).path}").mock(
+        return_value=httpx.Response(200, json={"ok": True})
+    )
     audit = recorder()
     with client(PowerAutomateSourceConfig.from_dict(options(method)), audit=audit) as transport:
         assert events == []

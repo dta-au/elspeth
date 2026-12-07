@@ -48,6 +48,7 @@ from elspeth.plugins.infrastructure.config_base import (
     NormalizedFieldMappingOption,
     declared_source_schema_field_names,
 )
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.sources._schema_admission import admit_source_row
 from elspeth.plugins.sources.field_normalization import (
@@ -75,6 +76,8 @@ _FORMATTED_VALUE_ANNOTATION = "OData.Community.Display.V1.FormattedValue"
 _FORMATTED_VALUE_SUFFIX = f"@{_FORMATTED_VALUE_ANNOTATION}"
 _DATAVERSE_LOGICAL_NAME_PATTERN = re.compile(r"^[a-z_][a-z0-9_]*$")
 _DATAVERSE_ENTITY_SET_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_EXAMPLE_ENVIRONMENT_URL = "https://tenant.crm.dynamics.com"
+SAMPLE_CONNECTION_VALUES = frozenset({_EXAMPLE_ENVIRONMENT_URL, "https://myorg.crm.dynamics.com"})
 
 
 def _validate_dataverse_logical_name(value: object, *, field_name: str) -> str:
@@ -184,6 +187,11 @@ class DataverseSourceConfig(DataPluginConfig):
     def validate_environment_url_https(cls, v: str) -> str:
         """HTTPS required. Bearer tokens sent over plain HTTP would be unencrypted."""
         return validate_credential_safe_https_url(v, field_name="environment_url")
+
+    @field_validator("environment_url")
+    @classmethod
+    def require_deployment_environment_url(cls, value: str) -> str:
+        return require_deployment_connection_value(value, field_name="environment_url", samples=SAMPLE_CONNECTION_VALUES)
 
     @field_validator("additional_domains")
     @classmethod
@@ -304,7 +312,7 @@ class DataverseSource(BaseSource):
     _normalizes_external_names = True
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:9160817e07449049"
+    source_file_hash: str | None = "sha256:c69d8e69996cf076"
     determinism = Determinism.EXTERNAL_CALL  # Live REST API, not static file read
     config_model = DataverseSourceConfig
 
@@ -316,12 +324,15 @@ class DataverseSource(BaseSource):
         "Do not use for Dataverse writes, webhooks, change streams, local files, or when the environment URL, entity, query, "
         "or authentication facts would have to be invented."
     )
-    example_use: str = """sources:
+    example_use: str = (
+        """sources:
   contacts:
     plugin: dataverse
     on_success: output
     options:
-      environment_url: https://tenant.crm.dynamics.com
+      environment_url: """
+        + _EXAMPLE_ENVIRONMENT_URL
+        + """
       auth:
         method: managed_identity
       entity: contact
@@ -332,6 +343,7 @@ class DataverseSource(BaseSource):
         mode: observed
       on_validation_failure: discard
 """
+    )
     capability_tags: tuple[str, ...] = ("microsoft", "dataverse", "odata", "fetchxml", "batch")
 
     def __init__(self, config: dict[str, Any]) -> None:

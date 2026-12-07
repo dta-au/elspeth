@@ -32,8 +32,9 @@ from elspeth.plugins.infrastructure.clients.dataverse import (
     DataverseClientError,
     DataversePageResponse,
 )
+from tests.fixtures.deployment_options import DATAVERSE_OPTIONS
 
-ENV_URL = "https://myorg.crm.dynamics.com"
+ENV_URL = DATAVERSE_OPTIONS["environment_url"]
 FETCH_XML = '<fetch count="2"><entity name="contact"><attribute name="fullname" /></entity></fetch>'
 MORERECORDS = "@Microsoft.Dynamics.CRM.morerecords"
 PAGINGCOOKIE = "@Microsoft.Dynamics.CRM.fetchxmlpagingcookie"
