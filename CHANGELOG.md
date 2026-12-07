@@ -54,6 +54,10 @@ The full history is in the repository's releases and commit history.
 - The validation summary counts skipped checks as skipped rather than passed.
 - The database sink's guidance states that web runs accept only PostgreSQL URLs; command-line runs also accept SQLite.
 
+### Dependencies
+
+- filelock moves to 4.3.3 in the application and gateway locks, for published advisories. A `filelock>=4.3.0` floor in the application's dependency constraints keeps earlier releases out of its lock.
+
 ## 0.8.20 - 2026-12-01
 
 The Web Composer's per-row input cost estimate on LLM nodes, added in
