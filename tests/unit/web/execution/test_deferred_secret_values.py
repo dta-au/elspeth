@@ -143,10 +143,18 @@ def test_run_entry_points_refuse_active_deferral_before_io() -> None:
             build_validated_runtime_graph(cast(ElspethSettings, object()), plugin_snapshot=cast(PluginAvailabilitySnapshot, object()))
         with pytest.raises(FrameworkBugError):
             asyncio.run(ExecutionServiceImpl.execute(service, UUID(int=0), session_operation_lease=cast(SessionOperationLease, None)))
+        # recover_run refuses right after its obligation check and before its own I/O:
+        # the stand-in service offers only that check, so touching anything else first
+        # fails differently. The real check's own behaviour is not exercised here.
+        obligation_checks: list[object] = []
+        recovering = cast(ExecutionServiceImpl, SimpleNamespace(_execution_obligation=obligation_checks.append))
         with pytest.raises(FrameworkBugError):
             asyncio.run(
-                ExecutionServiceImpl.recover_run(service, cast(RunRecord, None), cast(SessionOperationLease, None), resume_existing=False)
+                ExecutionServiceImpl.recover_run(
+                    recovering, cast(RunRecord, None), cast(SessionOperationLease, None), resume_existing=False
+                )
             )
+        assert obligation_checks == [None]
         with pytest.raises(FrameworkBugError):
             asyncio.run(
                 ExecutionServiceImpl._restore_admitted_run(

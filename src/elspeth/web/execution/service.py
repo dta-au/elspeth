@@ -3397,8 +3397,8 @@ class ExecutionServiceImpl:
         """
         from elspeth.web.coordination.contracts import RecoveryRequiredReason, StartPermitState
 
-        refuse_deferred_secret_validation_in_run()
         obligation = self._execution_obligation(session_operation_lease)
+        refuse_deferred_secret_validation_in_run()
         if session_operation_lease.context.fence.session_id != str(run.session_id):
             raise AuditIntegrityError("Recovered execution lease belongs to another session")
         if run.cancel_requested_at is not None:

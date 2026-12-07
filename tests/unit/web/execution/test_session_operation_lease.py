@@ -2940,7 +2940,11 @@ def _expected_recovery_refusal_handler(name: str) -> ast.ExceptHandler:
     return function.body[0].handlers[0]
 
 
-_RECOVERY_REVIEWED_SHAPE = "f734b6f92fd30fd45c1de5eda9421220b64b1bfaf4891d035ae22890649f31ec"
+# Repinned 2026-12-07 after review: recover_run now refuses an active deferred
+# secret-value validation scope right after the obligation check, before
+# recover_run's own I/O. The refusal is a bare call that raises or returns
+# None, in the same place as the session-mismatch raise that follows it.
+_RECOVERY_REVIEWED_SHAPE = "ca068de549a7db84b04d39f37e949dc7afe7f3207496ecafaddd2d0d182cc77f"
 
 
 def _exact_recovery_lease_owner_edges(

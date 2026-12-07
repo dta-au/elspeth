@@ -1453,9 +1453,12 @@ def _assert_background_lease_transfer(execute_source: str, submit_source: str, o
 
     # Exact reviewed producer bodies close the remaining early-return and
     # branch-placement gap around the direct edges proved above. A changed
-    # owner path requires a deliberate source review and repin.
+    # owner path requires a deliberate source review and repin. execute was
+    # repinned 2026-12-07 after review: its first statement refuses an active
+    # deferred secret-value validation scope, before the lease type check and
+    # before the caller's lease is transferred.
     reviewed_shapes = {
-        "execute": (execute_method, "578d693630fb3c4f8d4efcde21fcbbc650dfa423a74a686550c582cfc2679a88"),
+        "execute": (execute_method, "a22721125ae747566428d35e2fd23aba18cd132bdef00744d7c4835a3982b149"),
         "_submit_owned_pipeline": (submit_method, "a358f1a5c6af74f99a0d46dc62bd51dc9bf93fb0757b0e658576da6347bdd493"),
         "_observe_pipeline_done": (observer_method, "754a630635377e47b41c2ef660ee899473b0ee8df7f9acd52a50068ba25b72c9"),
     }
