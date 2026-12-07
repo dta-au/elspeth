@@ -5,14 +5,14 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from elspeth.web.composer.advisor_abandonment import AdvisorAbandonmentReview
-from elspeth.web.composer.advisor_context import AdvisorContextRequest, AdvisorSummaryParts
+from elspeth.web.composer.advisor_context import AdvisorContextRequest, AdvisorSummaryParts, AdvisorTrigger
 from elspeth.web.composer.advisor_transcript import AdvisorVisibleTranscript
 from elspeth.web.composer.turn_effects import AdvisorPublicationReview
 
 
 def advisor_request(
     *,
-    trigger: str = "proactive_security_safety",
+    trigger: AdvisorTrigger = "proactive_security_safety",
     problem_summary: str = "Review the supplied evidence.",
     recent_errors: Sequence[str] = (),
     attempted_actions: Sequence[str] = (),

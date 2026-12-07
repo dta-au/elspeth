@@ -1017,7 +1017,7 @@ class AdvisorCheckpointOwner:
         char_cap = self._settings.composer_advisor_max_prompt_tokens * _advisor_context.ADVISOR_CHARS_PER_TOKEN
         if phase == "early":
             early_arguments = _advisor_context.AdvisorContextRequest(
-                trigger="deterministic_early_checkpoint",
+                trigger=ADVISOR_TRIGGER_DETERMINISTIC_EARLY,
                 problem_summary=(
                     "Review this pipeline APPROACH early (it was just established). "
                     "Is the topology internally coherent? Are producer->consumer "
@@ -1064,7 +1064,7 @@ class AdvisorCheckpointOwner:
             else:
                 attempted_actions = ["No successful pipeline mutation occurred since the prior advisor pass."]
         end_arguments = _advisor_context.AdvisorContextRequest(
-            trigger="deterministic_end_checkpoint",
+            trigger=ADVISOR_TRIGGER_DETERMINISTIC_END,
             problem_summary=(
                 pass_context + "Advisory review of the supplied evidence. Assess whether the visible "
                 "pipeline evidence is internally sound and whether the complete current user request, when supplied, "
