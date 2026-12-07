@@ -1,4 +1,10 @@
-"""Pin every internal advisor request shape before the owned-record change."""
+"""Pin the rendered bytes of each internal advisor request shape.
+
+Each shape is built by hand to mirror what the tool and checkpoint producers
+build. The pins are the provider message and the prompt-guard parts of each
+shape, recorded with the owned request record; they catch later drift in the
+renderers. They do not by themselves show equivalence with an earlier form.
+"""
 
 from __future__ import annotations
 
@@ -11,7 +17,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.prompt_guard import PromptGuardContentPart
 from elspeth.web.composer.advisor_abandonment import AdvisorAbandonmentReview
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
@@ -42,7 +47,7 @@ _SHAPES = (
 
 
 def _shape(name: str) -> AdvisorContextRequest:
-    """Mirror the tool (:452-480) and checkpoint (:1014-1106) producers."""
+    """Mirror the requests ``_call_advisor_for_tool`` and ``_build_checkpoint_arguments`` build."""
     transcript = AdvisorTranscriptOwner(request="Build the requested graph").snapshot()
     if name.startswith("tool_"):
         arguments = AdvisorContextRequest(
@@ -101,60 +106,47 @@ def test_advisor_request_shape_bytes(shape: str) -> None:
     parts = advisor_user_content_parts(arguments)
     part_pairs = [(part.text, part.inspection_text) for part in parts]
     part_bytes = json.dumps(part_pairs, ensure_ascii=False, separators=(",", ":")).encode()
-    # advisor_checkpoint.py:1011-1033 hashes the complete, unfitted summary.
-    identity = stable_hash({"advisor_evidence": _SUMMARY})
     assert "".join(part.text for part in parts) == message
     assert hashlib.sha256(message.encode()).hexdigest() == _PINNED[shape][0]
     assert hashlib.sha256(part_bytes).hexdigest() == _PINNED[shape][1]
-    assert identity == _PINNED[shape][2]
 
 
-_IDENTITY = "6f0627c4d8c8d88cb2c94a9ad7dcd45343cd0ee60c3716583b493ccfdbc08fb0"
 _PINNED = {
     "tool_plain": (
         "510b62555a79c15dba69b4c383434c5bc6bc3292a8e5ea3ac540a9f9c2c684a3",
         "83c26043b69f5b9a93775497dba02492592f3a5463b97fcb9ed3fb7d5bf986bd",
-        _IDENTITY,
     ),
     "tool_transcript": (
         "91277e3ebc7561d7cc5929b72572b78d6fd6dbf21e0611b2e9f87ae2c3c838b6",
         "aa26e06e08c35455c30c3a77b172fa1a8efd8c83cebccaff46399fbfccaa8757",
-        _IDENTITY,
     ),
     "tool_abandonment": (
         "38e75cf040023d40586340f9a36cf9d6c3523e833d4100872329338d4ca3f7d2",
         "f235db8eb19a9f893defa3d711c4c1165a2dfd12637c487590f414bc3eb8a365",
-        _IDENTITY,
     ),
     "early_plain": (
         "943a82f348b2bcc2d596ddf9b8e233956076b19a78839ff46902ddb413670fc8",
         "6c2500bd50c5d2849a5ff78e820ca836ce33fa0f7f68e6ab0c053dcc7e6e7803",
-        _IDENTITY,
     ),
     "early_transcript": (
         "5f1f9aa39da16f9bcaebbf09fca5a66a9906deefe199d4e2f674fccb0ca415d9",
         "a294cda87fd484aa72afd223ed210a89b6546ac14c10a78d7b259b072c805ab9",
-        _IDENTITY,
     ),
     "end_review": (
         "0d3736361061e9ea8a317be5db369ad511216a985d11538e72b8e1df3d05b0ab",
         "c6e088916b6f772815498785041756e348fb3eaaeef14ff6de292767636e2f16",
-        _IDENTITY,
     ),
     "end_transcript": (
         "0e5effc266d5227db225fe62cd0e82b5861baa8339620e3815330d2d25ba0b64",
         "e48512dbe71d36e998f7229b70bc9a057fe396970db40585b70dfedd86ec1472",
-        _IDENTITY,
     ),
     "end_plain": (
         "fce4a5ccd2db79583715567676b97f207d8d80b570bb55ab182afd0ec1f80625",
         "3b8c66f77a9e80a92724042a723fe151f3fceaab6287444de330162f7d237ce8",
-        _IDENTITY,
     ),
     "retry_format": (
         "2ff076bd8ec10a744bbc44155a4bd53a12c76f26cdde2a709dd2749448e8fd6c",
         "555148231e4d5f3e7c15f71c6ce898f178c9f8a4e864431f2df096cf7da82ca3",
-        _IDENTITY,
     ),
 }
 
@@ -172,7 +164,7 @@ def test_internal_request_has_one_frozen_owned_shape() -> None:
         request.problem_summary = "Changed"
 
 
-def test_retry_copy_matches_base_pinned_shape() -> None:
+def test_retry_copy_matches_the_pinned_retry_shape() -> None:
     pinned = _shape("retry_format")
     original = replace(pinned, problem_summary="Review the supplied graph evidence")
     assert advisor_request_with_format_reprompt(original, schema_valid=False) == pinned
