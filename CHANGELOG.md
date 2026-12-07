@@ -47,6 +47,12 @@ The full history is in the repository's releases and commit history.
 - The planner is no longer told that a pending proposal made before the session had any saved pipeline can still be accepted once one exists.
 - The refusal for a query-template file that would strand pending term reviews stays the same size however many reviews are pending.
 - When a row's first Dataverse write finds one existing record with the same alternate key and different values, the sink now updates that record instead of stopping the write as UNKNOWN. Rows sharing an alternate key in different batches of one run are written in order, and the last row's values remain. Rows sharing a key within one batch are still refused before any write.
+- YAML export and the Composer MCP server's preview no longer reject a pipeline whose database URL or Power Automate trigger URL is wired as a secret reference. Checks that need the secret's value run on the resolved value before the run starts.
+- The Composer can check a Power Automate source whose SAS trigger URL is wired as a secret reference.
+- Secret references nested inside a step's options are recognised when the Composer checks those options.
+- Runtime validation reports a step placed where its plugin cannot run as `runtime_plugin_placement_invalid`, naming the step, and reports construction failures caused by a step's configuration, a stored secret value or a deployment setting as `runtime_plugin_instantiation_failed`, instead of failing with a server error.
+- The validation summary counts skipped checks as skipped rather than passed.
+- The database sink's guidance states that web runs accept only PostgreSQL URLs; command-line runs also accept SQLite.
 
 ## 0.8.20 - 2026-12-01
 
