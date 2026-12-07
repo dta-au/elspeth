@@ -40,6 +40,15 @@ if TYPE_CHECKING:
     from elspeth.plugins.infrastructure.power_automate_nonlive import PowerAutomateNonliveConstruction
 
 
+class PluginPlacementError(ValueError):
+    """A configured plugin cannot be used at the authored pipeline position."""
+
+    def __init__(self, message: str, *, component_id: str, component_type: str) -> None:
+        super().__init__(message)
+        self.component_id = component_id
+        self.component_type = component_type
+
+
 @dataclass(frozen=True, slots=True)
 class PluginBundle:
     """Pre-instantiated plugin instances from configuration.
@@ -164,11 +173,13 @@ def instantiate_plugins_from_config(
             # are (elspeth-98a0a9e732); the composer's Stage-1 placement rule
             # (_batch_aware_placement_error) reads the same two declarations.
             if transform_cls.is_batch_aware and not transform_cls.supports_row_mode_when_batch_aware:
-                raise ValueError(
+                raise PluginPlacementError(
                     f"Transform '{plugin_config.name}' uses transform '{plugin_config.plugin}' which is "
                     f"batch-aware: it processes a whole batch of rows at once and does not support row mode. "
                     f"Declare it under aggregations: (with a trigger) or collectors: (as a scope closer), "
-                    f"not transforms:."
+                    f"not transforms:.",
+                    component_id=plugin_config.name,
+                    component_type="transform",
                 )
             transform = transform_cls(dict(plugin_config.options))
             transform.on_success = plugin_config.on_success
@@ -185,12 +196,14 @@ def instantiate_plugins_from_config(
             # must be refused for THAT reason, not for whatever its own config
             # validator happens to reject first (elspeth-98a0a9e732).
             if not transform_cls.is_batch_aware:
-                raise ValueError(
+                raise PluginPlacementError(
                     f"Aggregation '{agg_config.name}' uses transform '{agg_config.plugin}' "
                     f"which has is_batch_aware=False. Aggregations require batch-aware "
                     f"transforms that can process multiple rows at once. "
                     f"Use a batch-aware transform like 'batch_stats' or 'batch_replicate', "
-                    f"or set is_batch_aware=True on your custom transform."
+                    f"or set is_batch_aware=True on your custom transform.",
+                    component_id=agg_config.name,
+                    component_type="aggregation",
                 )
             # output_mode: passthrough continues each buffered token with its
             # own output row, so it carries only a plugin whose flush emits
@@ -198,18 +211,22 @@ def instantiate_plugins_from_config(
             # run on its first flush. Decided on the class declaration, before
             # construction; the composer's placement rule reads the same one.
             if agg_config.output_mode is OutputMode.PASSTHROUGH and not transform_cls.flush_emits_one_row_per_buffered_row:
-                raise ValueError(
+                raise PluginPlacementError(
                     f"Aggregation '{agg_config.name}' uses transform '{agg_config.plugin}' with output_mode: "
                     f"passthrough, but '{agg_config.plugin}' does not declare that its flush emits exactly one row "
                     f"per buffered row, which is what passthrough carries. Use output_mode: transform, so the rows "
                     f"its flush emits become new downstream tokens. A custom batch plugin whose flush does emit one "
-                    f"row per buffered row declares flush_emits_one_row_per_buffered_row = True on its class."
+                    f"row per buffered row declares flush_emits_one_row_per_buffered_row = True on its class.",
+                    component_id=agg_config.name,
+                    component_type="aggregation",
                 )
             if transform_cls.requires_complete_source_batch and (
                 agg_config.trigger.has_count or agg_config.trigger.has_timeout or agg_config.trigger.has_condition
             ):
-                raise ValueError(
-                    f"Aggregation '{agg_config.name}' uses '{agg_config.plugin}', which requires an EOF-only trigger; omit trigger or use {{}}"
+                raise PluginPlacementError(
+                    f"Aggregation '{agg_config.name}' uses '{agg_config.plugin}', which requires an EOF-only trigger; omit trigger or use {{}}",
+                    component_id=agg_config.name,
+                    component_type="aggregation",
                 )
             # A count trigger above the plugin's declared batch cap fails
             # every full batch at flush; refuse it here, from the class
@@ -219,7 +236,7 @@ def instantiate_plugins_from_config(
                 agg_config.name, agg_config.plugin, transform_cls.max_batch_rows, agg_config.trigger.count
             )
             if batch_cap_error is not None:
-                raise ValueError(batch_cap_error)
+                raise PluginPlacementError(batch_cap_error, component_id=agg_config.name, component_type="aggregation")
             transform = transform_cls(dict(agg_config.options))
             transform.on_success = agg_config.on_success
             transform.on_error = agg_config.on_error
@@ -233,22 +250,26 @@ def instantiate_plugins_from_config(
             # from the class, before the plugin's own constructor can fail on
             # its config and hide the real problem (elspeth-98a0a9e732).
             if not transform_cls.is_batch_aware:
-                raise ValueError(
+                raise PluginPlacementError(
                     f"Collector '{collector_config.name}' uses transform '{collector_config.plugin}' "
                     f"which has is_batch_aware=False. Collectors reuse the batch-transform plugin "
-                    f"contract and require batch-aware plugins."
+                    f"contract and require batch-aware plugins.",
+                    component_id=collector_config.name,
+                    component_type="collector",
                 )
             # A collector flushes on end_of_group, so it has no aggregation
             # flush window to put on ctx.aggregation_batch; a plugin that
             # reads one would abort on every group (the composer mirror is the
             # collector arm of _batch_aware_placement_error).
             if transform_cls.requires_aggregation_batch_context:
-                raise ValueError(
+                raise PluginPlacementError(
                     f"Collector '{collector_config.name}' uses transform '{collector_config.plugin}' which "
                     f"requires an aggregation flush window (its trigger and row positions); a collector's "
                     f"end_of_group flush does not have one. Close the scope with a batch-aware plugin that reads "
                     f"no flush window; to keep this plugin, declare it under aggregations: (with a trigger) "
-                    f"downstream of the collector."
+                    f"downstream of the collector.",
+                    component_id=collector_config.name,
+                    component_type="collector",
                 )
             transform = transform_cls(dict(collector_config.options))
             transform.on_success = collector_config.on_success

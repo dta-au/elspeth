@@ -32,6 +32,7 @@ from elspeth.contracts.identifiers import validate_field_names
 from elspeth.contracts.json_parser import check_json_depth, parse_json_strict
 from elspeth.contracts.source_read_verification import MAX_JSON_DEPTH
 from elspeth.core.canonical import canonical_json, stable_hash
+from elspeth.core.secrets import is_deferred_secret_value
 from elspeth.plugins.infrastructure.clients.fingerprinting import is_sensitive_query_param
 from elspeth.plugins.infrastructure.clients.json_utils import contains_non_finite
 from elspeth.plugins.infrastructure.config_base import DataPluginConfig, NormalizedFieldMappingOption, declared_source_schema_field_names
@@ -392,7 +393,9 @@ def _validate_live_endpoint(auth: PowerAutomateAuth, trigger_url: str | None, al
     if isinstance(auth, PowerAutomateSASAuth):
         if trigger_url is not None:
             raise ValueError("mixed_trigger_url")
-        validate_trigger_url(auth.trigger_url_secret.get_secret_value(), allowed_origin=allowed_origin, sas=True)
+        secret_value = auth.trigger_url_secret.get_secret_value()
+        if not is_deferred_secret_value(secret_value):
+            validate_trigger_url(secret_value, allowed_origin=allowed_origin, sas=True)
     else:
         if trigger_url is None:
             raise ValueError("trigger_url_required")
