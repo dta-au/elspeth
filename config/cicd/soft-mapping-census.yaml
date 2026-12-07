@@ -925,7 +925,6 @@ files:
     dict[str, Any]: 1
   src/elspeth/web/composer/turn_effects.py:
     Mapping[str, Any]: 4
-    dict[str, Any]: 1
   src/elspeth/web/composer/tutorial_models.py:
     dict[str, Any]: 1
   src/elspeth/web/composer/tutorial_service.py:
@@ -1076,6 +1075,6 @@ totals:
   Mapping[str, object]: 310
   MutableMapping[str, Any]: 9
   boundary: 69
-  dict[str, Any]: 975
+  dict[str, Any]: 974
   dict[str, object]: 391
-  soft: 2463
+  soft: 2462
