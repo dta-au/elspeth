@@ -99,7 +99,7 @@ safe to move forward?"
 | Validation | Whether the current YAML shape passes runtime-oriented validation. |
 | Plugin trust | Whether the chosen plugins fit the expected trust and capability model. |
 | Provenance | Whether source and composition evidence can be traced. |
-| Retention | Whether output and audit retention expectations are visible. |
+| Retention | States that payload purge is not available in this release, so stored payloads are kept. |
 | LLM interpretations | Whether subjective LLM interpretation points have been reviewed or opted out. |
 | Secrets | Whether credentials are referenced safely and resolvably. |
 

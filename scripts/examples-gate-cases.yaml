@@ -837,10 +837,11 @@ cases:
 
   - id: retention_purge
     example: retention_purge
-    command: elspeth run --settings examples/retention_purge/settings.yaml --execute
-    expect_exit: [0]
+    command: elspeth run --settings examples/retention_purge/settings.yaml --execute && elspeth purge --settings examples/retention_purge/settings.yaml --dry-run
+    expect_exit: [1]
     configs: [examples/retention_purge/settings.yaml]
-    expectation_source: "AGENTS.md L51: 5 rows"
+    expectation_source: "AGENTS.md L51: 5 rows; README step 3: payload purge is not available in this release, so purge exits non-zero, changes nothing and the run stays completed"
+    log_markers: ["Error: Payload purge is not available in this release."]
     audit:
       - {db: examples/retention_purge/runs/audit.db, runs: 1, status: [completed], source_rows: 5}
 

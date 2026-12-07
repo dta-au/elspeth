@@ -76,7 +76,7 @@ Options:
 | `validate` | Validate configuration without running |
 | `explain` | Explain lineage for a row or token |
 | `plugins list` | List available plugins |
-| `purge` | Delete old payloads to free storage |
+| `purge` | Not available in this release: prints an error and changes nothing; payloads are retained |
 | `resume` | Resume a failed run from checkpoint |
 | `export-resume` | Resume a finalized run's unfinished audit export |
 | `audit-export verify` | Verify a bounded private snapshot of a delivered JSON file or portable CSV bundle without its Landscape database, and report its artifact digest |
@@ -318,23 +318,7 @@ terminals or CI, prefer `--no-tui` or `--json`.
 
 ### Purge Old Payloads
 
-Over time, payload storage grows. Purge old data while preserving audit metadata:
-
-```bash
-# See what would be deleted (dry run)
-elspeth purge --dry-run --retention-days 90
-
-# Actually delete (with confirmation)
-elspeth purge --retention-days 90
-
-# Skip confirmation prompt
-elspeth purge --retention-days 90 --yes
-
-# Specify database and payload directory explicitly
-elspeth purge --database ./runs/audit.db --payload-dir ./runs/payloads --retention-days 30
-```
-
-**Note:** Purging deletes payload blobs but preserves hashes in the audit trail. You can still verify what data existed, you just can't retrieve the content.
+Payload purge is not available in this release. `elspeth purge` prints an error, exits non-zero and changes nothing, including with `--dry-run`. Payloads are retained, and `payload_store.retention_days` has no effect. Over time, payload storage grows; plan payload storage accordingly. Landscape audit data is unaffected.
 
 ---
 

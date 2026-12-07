@@ -1998,7 +1998,14 @@ class PayloadStoreSettings(BaseModel):
         default=Path(".elspeth/payloads"),
         description="Base path for filesystem backend",
     )
-    retention_days: int = Field(default=90, gt=0, description="Payload retention in days")
+    retention_days: int = Field(
+        default=90,
+        gt=0,
+        description=(
+            "Payload retention in days. Accepted, but has no effect in this release: "
+            "payload purge is not available, so stored payloads are kept."
+        ),
+    )
 
 
 class ExporterSettings(BaseModel):

@@ -1,6 +1,7 @@
 """Textract retries and replay retain the producing HeadBucket flight."""
 
 import json
+import time
 
 import pytest
 import yaml
@@ -21,15 +22,32 @@ from elspeth.engine.orchestrator import Orchestrator
 from elspeth.engine.orchestrator.preflight import assemble_and_validate_pipeline_config
 from elspeth.plugins.transforms.aws.textract_document_analysis import AWSTextractDocumentAnalysis
 
+_real_monotonic = time.monotonic
+
+
+class _JumpingMonotonicClock:
+    """The Textract plugin's monotonic clock in a test: real time plus the jumps the test makes."""
+
+    def __init__(self) -> None:
+        self._offset = 0.0
+
+    def monotonic(self) -> float:
+        return _real_monotonic() + self._offset
+
+    def jump(self, seconds: float) -> None:
+        self._offset += seconds
+
 
 @pytest.mark.parametrize("stage", ["head", "start", "poll"])
 def test_real_retry_attempts_have_replayable_flight_bindings(tmp_path, monkeypatch, stage):
     settings_path, _ = _settings_document(tmp_path)
     document = yaml.safe_load(settings_path.read_text())
     document["retry"] = {"max_attempts": 2, "initial_delay_seconds": 0.01, "max_delay_seconds": 0.1}
-    if stage == "poll":
-        document["transforms"][0]["options"]["poll_timeout_seconds"] = 0.02
     settings_path.write_text(yaml.safe_dump(document))
+    poll_timeout_seconds = document["transforms"][0]["options"]["poll_timeout_seconds"]
+    clock = _JumpingMonotonicClock()
+    if stage == "poll":
+        monkeypatch.setattr("elspeth.plugins.transforms.aws.textract_document_analysis.time", clock)
     s3 = _FakeS3SDK()
     textract = _FakeTextractSDK()
     target, method = (
@@ -43,6 +61,10 @@ def test_real_retry_attempts_have_replayable_flight_bindings(tmp_path, monkeypat
     def fail_once(**kwargs):
         attempts.append(kwargs)
         if (stage == "poll" and len(textract.start_requests) == 1) or (stage != "poll" and len(attempts) == 1):
+            if stage == "poll":
+                # The first attempt's throttled poll outlasts its whole poll deadline, so the
+                # plugin escalates to a row retry by the clock it reads, not by host load.
+                clock.jump(poll_timeout_seconds)
             raise ClientError(
                 {"Error": {"Code": "ThrottlingException", "Message": "transient"}, "ResponseMetadata": {"HTTPStatusCode": 503}}, method
             )

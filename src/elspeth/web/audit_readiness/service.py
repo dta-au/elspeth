@@ -611,7 +611,7 @@ class ReadinessService:
             _build_validation_row(validation),
             _build_plugin_trust_row(state),
             _build_provenance_row(validation),
-            _build_retention_row(self._settings.payload_store_retention_days),
+            _build_retention_row(),
             _build_llm_interpretations_row(
                 has_llm_transform=has_llm_transform,
                 has_llm_source=has_llm_source,
@@ -1025,14 +1025,21 @@ def _build_provenance_row(result: ValidationResult) -> ReadinessRow:
     )
 
 
-def _build_retention_row(retention_days: int) -> ReadinessRow:
-    """System-configured; no user requirement to compare against."""
+RETENTION_ROW_SUMMARY = "Payload purge is not available in this release"
+RETENTION_ROW_DETAIL = (
+    "Stored payloads are kept. The configured payload retention period has no effect in this release. "
+    "Row-level hashes are retained indefinitely."
+)
+
+
+def _build_retention_row() -> ReadinessRow:
+    """System-scoped; payload purge is not available in this release, so stored payloads are kept."""
     return ReadinessRow(
         id="retention",
         label="Retention",
         status="not_applicable",
-        summary=f"System retention: {retention_days} days",
-        detail=("Per-composition retention configuration is not yet exposed; configured retention applies to all payloads."),
+        summary=RETENTION_ROW_SUMMARY,
+        detail=RETENTION_ROW_DETAIL,
         component_ids=(),
     )
 

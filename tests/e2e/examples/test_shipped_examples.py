@@ -882,11 +882,11 @@ class TestShippedExamples:
         assert "WORKER_FAILED" in run_sh
 
     def test_retention_purge_readme_uses_current_cli_contract(self, example_pipeline_dir: Path) -> None:
-        """Retention instructions use positive ages and selector-aware explain."""
+        """The README gives no purge command (payload purge is not available in this release) and uses selector-aware explain."""
         readme = (example_pipeline_dir / "retention_purge" / "README.md").read_text()
 
-        assert "--retention-days 0" not in readme
-        assert readme.count("--retention-days 7") >= 2
+        assert "elspeth purge --" not in readme
+        assert "--retention-days" not in readme
         assert '--row "$ROW_ID"' in readme
         assert "--no-tui" in readme
         assert "interactive TUI" in readme
