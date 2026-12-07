@@ -2186,10 +2186,16 @@ def test_summarize_schema_preserves_opaque_authored_values_as_untrusted_guard_ev
     assert _OPAQUE_SCHEMA_INJECTION_SENTINEL in "\n".join(request.documents)
 
 
-def test_render_schema_separates_observed_contracts_from_complete_redacted_authored_values() -> None:
-    from elspeth.web.composer.advisor_context import _render_options_for_advisor
+def _render_production_options(options: dict[str, Any], *, plugin: str, component: str = "node") -> str:
+    from elspeth.web.composer.advisor_context import _render_options_for_advisor_parts
 
-    rendered = _render_options_for_advisor(
+    return "".join(part.text for part in _render_options_for_advisor_parts(options, plugin=plugin, component=component))
+
+
+@pytest.mark.parametrize(("plugin", "component"), [("llm", "node"), ("csv", "source")])
+def test_render_schema_separates_observed_contracts_from_complete_redacted_authored_values(plugin: str, component: str) -> None:
+
+    rendered = _render_production_options(
         {
             "schema": {
                 "mode": "observed",
@@ -2199,7 +2205,9 @@ def test_render_schema_separates_observed_contracts_from_complete_redacted_autho
                 "opaque": _OPAQUE_SCHEMA_INJECTION_SENTINEL,
                 "api_key": "PRIVATE_SCHEMA_CREDENTIAL_CANARY",  # secret-scan: allow-this-line
             }
-        }
+        },
+        plugin=plugin,
+        component=component,
     )
 
     for schema_fact in ('"mode":"observed"', "doc_bucket", "doc_key", "trace_id"):
@@ -2218,9 +2226,7 @@ def test_render_schema_separates_observed_contracts_from_complete_redacted_autho
 
 
 def test_render_schema_canonicalizes_field_type_flexible_contract() -> None:
-    from elspeth.web.composer.advisor_context import _render_options_for_advisor
-
-    rendered = _render_options_for_advisor(
+    rendered = _render_production_options(
         {
             "schema": {
                 "mode": "flexible",
@@ -2235,7 +2241,9 @@ def test_render_schema_canonicalizes_field_type_flexible_contract() -> None:
                 "required_fields": ["doc_bucket"],
                 "unknown_schema_metadata": _UNKNOWN_SCHEMA_METADATA_SENTINEL,
             }
-        }
+        },
+        plugin="csv",
+        component="source",
     )
 
     for schema_fact in ('"mode":"flexible"', '"name":"doc_bucket"', '"type":"str"', '"required":true'):
@@ -5540,8 +5548,8 @@ def test_build_advisor_user_message_neutralizes_begin_end_spoof_in_schema_excerp
 
 
 @pytest.mark.parametrize("choice", [None, False, True], ids=["absent", "false", "true"])
-def test_render_options_exposes_retention_and_semantic_values_while_redacting_credentials(choice):
-    from elspeth.web.composer.advisor_context import _render_options_for_advisor
+@pytest.mark.parametrize(("plugin", "component"), [("llm", "node"), ("csv", "source"), ("csv", "sink")])
+def test_render_options_exposes_retention_and_semantic_values_while_redacting_credentials(choice, plugin: str, component: str):
 
     options = {
         "path": "withheld-output-location.csv",
@@ -5557,7 +5565,7 @@ def test_render_options_exposes_retention_and_semantic_values_while_redacting_cr
             include_disposition_reason=choice,
         )
     before = options.copy()
-    rendered = _render_options_for_advisor(options)
+    rendered = _render_production_options(options, plugin=plugin, component=component)
     for key in ("require_all_rows", "include_audit_context", "include_error_reason", "include_disposition_reason"):
         if choice is None:
             assert key not in rendered
@@ -5615,13 +5623,11 @@ def test_checkpoint_retention_evidence_preserves_choices_and_untrusted_wire(make
 
 def test_render_options_preserves_complete_prompt_and_expression_values():
     """Semantic expressions and prompts both retain their authored tails."""
-    from elspeth.web.composer.advisor_context import _render_options_for_advisor
-
     tail_anchor = "RETURN_JSON_OUTPUT_CONTRACT_TAIL"
     long_prompt = ("Judge the page. " * 50) + tail_anchor  # ~800+ chars, anchor at end
     long_expression = "x" * 800  # allowlisted, but NOT prompt-shaped
 
-    rendered = _render_options_for_advisor({"prompt_template": long_prompt, "expression": long_expression})
+    rendered = _render_production_options({"prompt_template": long_prompt, "expression": long_expression}, plugin="llm")
 
     # Complete prompt and non-prompt semantics remain visible.
     assert tail_anchor in rendered
@@ -5632,8 +5638,6 @@ def test_render_options_preserves_complete_prompt_and_expression_values():
 
 
 def test_render_options_preserves_every_complete_schema_field():
-    from elspeth.web.composer.advisor_context import _render_options_for_advisor
-
     schema = {
         "mode": "fixed",
         "fields": [
@@ -5647,7 +5651,7 @@ def test_render_options_preserves_every_complete_schema_field():
         ],
     }
 
-    rendered = _render_options_for_advisor({"schema": schema})
+    rendered = _render_production_options({"schema": schema}, plugin="csv", component="source")
     canonical, authored = _schema_advisor_projections(rendered)
 
     assert canonical == schema and authored == schema
@@ -5655,8 +5659,6 @@ def test_render_options_preserves_every_complete_schema_field():
 
 
 def test_render_options_never_slices_a_long_required_field_contract():
-    from elspeth.web.composer.advisor_context import _render_options_for_advisor
-
     oversized_name = "field_" + "x" * 4000
     schema = {
         "mode": "fixed",
@@ -5670,7 +5672,7 @@ def test_render_options_never_slices_a_long_required_field_contract():
         ],
     }
 
-    rendered = _render_options_for_advisor({"schema": schema})
+    rendered = _render_production_options({"schema": schema}, plugin="csv", component="source")
     canonical, authored = _schema_advisor_projections(rendered)
 
     assert canonical == schema and authored == schema
@@ -5680,11 +5682,9 @@ def test_render_options_never_slices_a_long_required_field_contract():
 
 def test_render_options_template_key_also_untruncated():
     """B1: the ``template`` alias is treated as prompt-shaped too."""
-    from elspeth.web.composer.advisor_context import _render_options_for_advisor
-
     tail = "TEMPLATE_TAIL_ANCHOR"
     long_template = ("rate this. " * 70) + tail
-    rendered = _render_options_for_advisor({"template": long_template})
+    rendered = _render_production_options({"template": long_template}, plugin="llm")
     assert tail in rendered
 
 
@@ -6990,9 +6990,9 @@ def test_summarize_malformed_query_template_cannot_hide_behind_valid_sibling(sim
 
 def test_advisor_render_keeps_the_complete_multi_query_prompt_vocabulary():
     """Prompt templates retain their data framing after local detector retirement."""
-    from elspeth.web.composer.advisor_context import _advisor_query_option_values, _render_options_for_advisor
+    from elspeth.web.composer.advisor_context import _advisor_query_option_values
 
-    rendered = _render_options_for_advisor(_COLOUR_QUESTIONS_OPTIONS)
+    rendered = _render_production_options(_COLOUR_QUESTIONS_OPTIONS, plugin="llm")
     query_values = _advisor_query_option_values(_COLOUR_QUESTIONS_OPTIONS)
     projected = {key: text for key, text, _prose in query_values}
     projected.update({key: _COLOUR_QUESTIONS_OPTIONS[key] for key in ("system_prompt", "prompt_template")})

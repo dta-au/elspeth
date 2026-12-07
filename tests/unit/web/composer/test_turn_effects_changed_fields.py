@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import pytest
 
+from elspeth.contracts.composer_state import CompositionStatePayload
 from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.turn_effects import _changed_fields
 
@@ -48,6 +49,12 @@ EDGE = EdgeSpec(id="zeta", from_node="source", to_node="zeta", edge_type="on_suc
 OUTPUT_A = OutputSpec(name="zeta", plugin="csv", options={"path": "out.csv"}, on_write_failure="discard")
 OUTPUT_B = replace(OUTPUT_A, name="alpha")
 EMPTY = _state()
+
+
+def test_changed_fields_section_list_matches_state_payload() -> None:
+    expected = {"version", "metadata", "sources", "nodes", "edges", "outputs"}
+    actual = CompositionStatePayload.__required_keys__ | CompositionStatePayload.__optional_keys__
+    assert actual == expected, "Update _changed_fields when CompositionStatePayload gains a section"
 
 
 @pytest.mark.parametrize(

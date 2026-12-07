@@ -1628,11 +1628,6 @@ def _render_options_for_advisor_parts(
     return tuple(segments)
 
 
-def _render_options_for_advisor(options: Mapping[str, Any]) -> str:
-    """Preserve the public descriptive text while retaining producer boundaries."""
-    return "".join(part.text for part in _render_options_for_advisor_parts(options))
-
-
 def truncate_advisor_text(value: str, limit: int = _ADVISOR_SUMMARY_VALUE_MAX_CHARS) -> str:
     """Bound optional diagnostic text; never use this for configured graph data."""
     if len(value) <= limit:

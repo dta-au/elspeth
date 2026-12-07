@@ -739,7 +739,7 @@ files:
   src/elspeth/web/composer/advisor_content.py:
     Mapping[str, Any]: 3
   src/elspeth/web/composer/advisor_context.py:
-    Mapping[str, Any]: 4
+    Mapping[str, Any]: 3
     dict[str, Any]: 1
   src/elspeth/web/composer/advisor_output.py:
     dict[str, object]: 2
@@ -1071,10 +1071,10 @@ files:
   src/elspeth/web/shareable_reviews/service.py:
     dict[str, object]: 1
 totals:
-  Mapping[str, Any]: 778
+  Mapping[str, Any]: 777
   Mapping[str, object]: 310
   MutableMapping[str, Any]: 9
   boundary: 69
   dict[str, Any]: 974
   dict[str, object]: 391
-  soft: 2462
+  soft: 2461
