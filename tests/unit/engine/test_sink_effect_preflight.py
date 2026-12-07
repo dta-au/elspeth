@@ -20,12 +20,14 @@ from elspeth.cli import (
     _preflight_follower_sink_effects,
     _start_follower_plugin_lifecycle,
 )
-from elspeth.contracts import CallType, RunMode
+from elspeth.contracts import CallType, Determinism, PluginSchema, RunMode
 from elspeth.contracts.audit_export import AuditExportContentStoreResolver
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.diversion import SinkWriteResult
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
     AuditExportFormat,
+    FreshMemberReconcileCapability,
     MemberSinkEffectCapability,
     ResolvedSinkEffectMode,
     RestagingSinkEffectCapability,
@@ -48,6 +50,7 @@ from elspeth.engine.orchestrator.preflight import (
     validate_sink_effect_capability,
     validate_sink_effect_type_capability,
 )
+from elspeth.plugins.infrastructure.base import BaseSink
 from tests.fixtures.landscape import make_landscape_db
 
 
@@ -120,6 +123,12 @@ class _MemberEffectCapableSink(EffectCapableSink, MemberSinkEffectCapability):
 class _RestagingEffectCapableSink(EffectCapableSink, RestagingSinkEffectCapability):
     def restage_effect(self, *args: object) -> None:
         del args
+
+
+class _FreshMemberEffectCapableSink(_MemberEffectCapableSink, FreshMemberReconcileCapability):
+    def reconcile_fresh_member_effect(self, *args: object) -> SinkEffectReconcileResult:
+        del args
+        raise AssertionError("preflight must not invoke member effects")
 
 
 def _audit_export_binding(sink_name: str, sink: object, mode: str | None) -> object:
@@ -235,6 +244,7 @@ def test_preflight_rejects_instance_shadowed_effect_method(method_name: str) -> 
         pytest.param(_MemberEffectCapableSink, "commit_member_effect", id="commit_member_effect"),
         pytest.param(_MemberEffectCapableSink, "reconcile_member_effect", id="reconcile_member_effect"),
         pytest.param(_RestagingEffectCapableSink, "restage_effect", id="restage_effect"),
+        pytest.param(_FreshMemberEffectCapableSink, "reconcile_fresh_member_effect", id="reconcile_fresh_member_effect"),
     ],
 )
 @pytest.mark.parametrize("shadow_on_class", [False, True], ids=["instance", "class"])
@@ -497,6 +507,145 @@ def test_nominal_member_capability_requires_concrete_methods() -> None:
         )
 
 
+def test_nominal_fresh_member_capability_requires_concrete_method() -> None:
+    # Declaring the fresh-member opt-in without implementing it is refused at preflight,
+    # not at the first fresh member of a run.
+    class _IncompleteFreshMemberSink(_MemberEffectCapableSink, FreshMemberReconcileCapability):
+        pass
+
+    with pytest.raises(SinkEffectCapabilityError, match="fresh member reconciliation"):
+        validate_sink_effect_type_capability(
+            _IncompleteFreshMemberSink,
+            "write",
+            SinkEffectInputKind.PIPELINE_MEMBERS,
+        )
+    with pytest.raises(SinkEffectCapabilityError, match="fresh member reconciliation"):
+        validate_pipeline_sink_effect_capabilities(
+            cast("dict[str, Any]", {"output": _IncompleteFreshMemberSink()}),
+            configured_modes={"output": "write"},
+            required_input_kind=SinkEffectInputKind.PIPELINE_MEMBERS,
+        )
+
+
+class _TypedEffectCapableSink(BaseSink):
+    """Protocol-compliant preflight double; no effect operation may run."""
+
+    name = "typed-effect-preflight"
+    input_schema = PluginSchema
+    determinism = Determinism.IO_WRITE
+    effect_call_type = CallType.FILESYSTEM
+    effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
+    supported_effect_modes = frozenset({"write"})
+    supported_effect_input_kinds = frozenset({SinkEffectInputKind.PIPELINE_MEMBERS})
+
+    def __init__(self) -> None:
+        super().__init__({"mode": "write"})
+
+    def write(self, _rows: object, _ctx: object) -> SinkWriteResult:
+        raise AssertionError("preflight must not write")
+
+    def flush(self) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+    def inspect_effect(self, *_args: object) -> None:
+        raise AssertionError("preflight must not inspect effects")
+
+    def prepare_effect(self, *_args: object) -> None:
+        raise AssertionError("preflight must not prepare effects")
+
+    def commit_effect(self, *_args: object) -> None:
+        raise AssertionError("preflight must not commit effects")
+
+    def reconcile_effect(self, *_args: object) -> None:
+        raise AssertionError("preflight must not reconcile effects")
+
+
+class _TypedMemberEffectCapableSink(_TypedEffectCapableSink, MemberSinkEffectCapability):
+    determinism = Determinism.IO_WRITE
+
+    def commit_member_effect(self, *args: object) -> SinkEffectCommitResult:
+        del args
+        raise AssertionError("preflight must not invoke member effects")
+
+    def reconcile_member_effect(self, *args: object) -> SinkEffectReconcileResult:
+        del args
+        raise AssertionError("preflight must not invoke member effects")
+
+
+class _TypedRestagingEffectCapableSink(_TypedEffectCapableSink, RestagingSinkEffectCapability):
+    determinism = Determinism.IO_WRITE
+
+    def restage_effect(self, *args: object) -> None:
+        del args
+        raise AssertionError("preflight must not restage effects")
+
+
+class _TypedFreshMemberEffectCapableSink(_TypedMemberEffectCapableSink, FreshMemberReconcileCapability):
+    determinism = Determinism.IO_WRITE
+
+    def reconcile_fresh_member_effect(self, *args: object) -> SinkEffectReconcileResult:
+        del args
+        raise AssertionError("preflight must not invoke member effects")
+
+
+@pytest.mark.parametrize(
+    ("sink_type", "method_name"),
+    [
+        (_TypedMemberEffectCapableSink, "commit_member_effect"),
+        (_TypedMemberEffectCapableSink, "reconcile_member_effect"),
+        (_TypedRestagingEffectCapableSink, "restage_effect"),
+        (_TypedFreshMemberEffectCapableSink, "reconcile_fresh_member_effect"),
+    ],
+)
+def test_nominal_capability_refuses_a_non_callable_instance_method(
+    sink_type: type[_TypedEffectCapableSink], method_name: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sink = sink_type()
+    monkeypatch.setattr(sink, method_name, None)
+
+    with pytest.raises(SinkEffectCapabilityError, match="callable"):
+        validate_pipeline_sink_effect_capabilities(
+            {"output": sink},
+            configured_modes={"output": "write"},
+            required_input_kind=SinkEffectInputKind.PIPELINE_MEMBERS,
+        )
+
+
+def test_admission_fingerprint_rejects_fresh_member_method_replacement() -> None:
+    # The coordinator calls reconcile_fresh_member_effect, so admission must bind it like every
+    # other entry point. Only that method differs between the two classes.
+    class _ReplacedFreshMethodSink(_FreshMemberEffectCapableSink):
+        def reconcile_fresh_member_effect(self, *args: object) -> SinkEffectReconcileResult:
+            del args
+            raise AssertionError("replaced after admission")
+
+    sink = _FreshMemberEffectCapableSink()
+    sinks = cast("dict[str, Any]", {"output": sink})
+    admission = validate_pipeline_sink_effect_capabilities(
+        sinks,
+        configured_modes={"output": "write"},
+        required_input_kind=SinkEffectInputKind.PIPELINE_MEMBERS,
+    )
+    require_sink_effect_admission(
+        sinks,
+        configured_modes={"output": "write"},
+        required_input_kind=SinkEffectInputKind.PIPELINE_MEMBERS,
+        admission=admission,
+    )
+    sink.__class__ = _ReplacedFreshMethodSink
+
+    with pytest.raises(SinkEffectCapabilityError, match="does not bind"):
+        require_sink_effect_admission(
+            sinks,
+            configured_modes={"output": "write"},
+            required_input_kind=SinkEffectInputKind.PIPELINE_MEMBERS,
+            admission=admission,
+        )
+
+
 @pytest.mark.parametrize("kind", ["pipeline_members", "unknown"])
 def test_class_capability_requires_nominal_input_kind(kind: str) -> None:
     with pytest.raises(SinkEffectCapabilityError, match="exact SinkEffectInputKind"):
@@ -530,12 +679,14 @@ def test_audit_export_type_capability_rejects_undeclared_format() -> None:
         validate_audit_export_sink_type_capability(sink_type, AuditExportFormat.CSV)
 
 
-@pytest.mark.parametrize("capability", ["member", "restaging"])
-def test_admission_fingerprint_rejects_nominal_capability_method_mutation(capability: str) -> None:
+@pytest.mark.parametrize("capability", ["member", "restaging", "fresh"])
+def test_admission_fingerprint_rejects_nominal_capability_method_mutation(capability: str, monkeypatch: pytest.MonkeyPatch) -> None:
     if capability == "member":
         sink: EffectCapableSink = _MemberEffectCapableSink()
-    else:
+    elif capability == "restaging":
         sink = _RestagingEffectCapableSink()
+    else:
+        sink = _FreshMemberEffectCapableSink()
     sinks = {"output": sink}
     admission = validate_pipeline_sink_effect_capabilities(
         sinks,  # type: ignore[arg-type]
@@ -543,9 +694,11 @@ def test_admission_fingerprint_rejects_nominal_capability_method_mutation(capabi
         required_input_kind=SinkEffectInputKind.PIPELINE_MEMBERS,
     )
     if capability == "member":
-        sink.commit_member_effect = None  # type: ignore[attr-defined,method-assign,assignment]
+        monkeypatch.setattr(sink, "commit_member_effect", None)
+    elif capability == "restaging":
+        monkeypatch.setattr(sink, "restage_effect", None)
     else:
-        sink.restage_effect = None  # type: ignore[attr-defined,method-assign,assignment]
+        monkeypatch.setattr(sink, "reconcile_fresh_member_effect", None)
 
     with pytest.raises(SinkEffectCapabilityError, match="does not bind"):
         require_sink_effect_admission(
