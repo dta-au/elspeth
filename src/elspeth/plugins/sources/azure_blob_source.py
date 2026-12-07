@@ -45,6 +45,7 @@ from elspeth.plugins.infrastructure.config_base import (
     declared_source_schema_field_names,
 )
 from elspeth.plugins.infrastructure.config_content import reject_nonfinite_constant
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.text_decoding import (
     BYTE_ESCAPE_ERRORS,
@@ -68,6 +69,14 @@ if TYPE_CHECKING:
     from azure.storage.blob import BlobClient, BlobServiceClient
 
 logger = structlog.get_logger(__name__)
+
+SAMPLE_CONNECTION_VALUES = frozenset(
+    {
+        "https://records.blob.core.windows.net",
+        "https://mystorageaccount.blob.core.windows.net",
+        "https://youraccount.blob.core.windows.net",
+    }
+)
 
 _DOWNLOAD_CHUNK_BYTES = 64 * 1024
 
@@ -188,6 +197,13 @@ class AzureBlobSourceConfig(DataPluginConfig):
         description="Azure Storage account URL (e.g., https://mystorageaccount.blob.core.windows.net)",
         repr=False,
     )
+
+    @field_validator("account_url")
+    @classmethod
+    def require_deployment_account_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return require_deployment_connection_value(value, field_name="account_url", samples=SAMPLE_CONNECTION_VALUES)
 
     # Auth Option 4: Service Principal
     tenant_id: str | None = Field(
@@ -407,7 +423,7 @@ class AzureBlobSource(BaseSource):
     name = "azure_blob"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:daa2862abd6e672f"
+    source_file_hash: str | None = "sha256:d50249a50ace1fba"
     config_model = AzureBlobSourceConfig
 
     usage_when_to_use: str = (
@@ -417,13 +433,13 @@ class AzureBlobSource(BaseSource):
     usage_when_not_to_use: str = (
         "Do not use for Composer uploads, prefix or whole-container reads, event streams, or objects larger than max_object_bytes."
     )
-    example_use: str = """sources:
+    example_use: str = f"""sources:
   azure_input:
     plugin: azure_blob
     on_success: output
     options:
       use_managed_identity: true
-      account_url: https://records.blob.core.windows.net
+      account_url: {next(value for value in SAMPLE_CONNECTION_VALUES if value.startswith("https://records."))}
       container: inbound
       blob_path: data/customers.jsonl
       format: jsonl

@@ -61,6 +61,7 @@ from elspeth.plugins.infrastructure.display_headers import (
     init_display_headers,
     set_resume_field_resolution,
 )
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.templates import TemplateError, create_sandboxed_environment
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, build_diversion_attribution
@@ -105,6 +106,13 @@ class AzureBlobRecordSerializationError(ValueError):
 
 # Characters of JSON-array text batched into one streamed body chunk.
 _JSON_CHUNK_CHARS = 64 * 1024
+SAMPLE_CONNECTION_VALUES = frozenset(
+    {
+        "https://records.blob.core.windows.net",
+        "https://mystorageaccount.blob.core.windows.net",
+        "https://youraccount.blob.core.windows.net",
+    }
+)
 
 
 def _azure_provider_exception_types() -> tuple[type[Exception], ...]:
@@ -212,6 +220,13 @@ class AzureBlobSinkConfig(DataPluginConfig):
         description="Azure Storage account URL (e.g., https://mystorageaccount.blob.core.windows.net)",
         repr=False,
     )
+
+    @field_validator("account_url")
+    @classmethod
+    def require_deployment_account_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return require_deployment_connection_value(value, field_name="account_url", samples=SAMPLE_CONNECTION_VALUES)
 
     # Auth Option 4: Service Principal
     tenant_id: str | None = Field(
@@ -389,7 +404,7 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
     name = "azure_blob"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:362c6fffeca8ccad"
+    source_file_hash: str | None = "sha256:8d21a3a229953ca3"
     config_model = AzureBlobSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP
@@ -408,14 +423,14 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
         "Do not use for append/resume, per-row blobs, mixed authentication methods, or an upload whose serialized "
         "content cannot be kept within the configured bound."
     )
-    example_use: str = """sinks:
+    example_use: str = f"""sinks:
   results:
     plugin: azure_blob
     options:
       use_managed_identity: true
-      account_url: https://records.blob.core.windows.net
+      account_url: {next(value for value in SAMPLE_CONNECTION_VALUES if value.startswith("https://records."))}
       container: outbound
-      blob_path: "runs/{{ run_id }}/results.jsonl"
+      blob_path: "runs/{{{{ run_id }}}}/results.jsonl"
       format: jsonl
       overwrite: false
       schema:

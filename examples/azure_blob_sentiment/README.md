@@ -31,7 +31,7 @@ You need an Azure Storage account with a container. This example uses **SAS toke
 
 ```bash
 # Get these from Azure Portal > Storage Account > Shared access signature
-export AZURE_STORAGE_ACCOUNT_URL="https://youraccount.blob.core.windows.net"
+: "${AZURE_STORAGE_ACCOUNT_URL:?Set your Azure Storage account URL}"
 export AZURE_STORAGE_SAS_TOKEN="sv=2022-11-02&ss=b&srt=sco&sp=rwdlacyx..."
 export AZURE_STORAGE_CONTAINER="elspeth-demo"
 ```
@@ -159,7 +159,7 @@ source:
   plugin: azure_blob
   options:
     use_managed_identity: true
-    account_url: "https://mystorageaccount.blob.core.windows.net"
+    account_url: "${AZURE_STORAGE_ACCOUNT_URL}"
     container: "my-container"
     blob_path: "data/input.csv"
 ```
@@ -175,7 +175,7 @@ source:
     tenant_id: "${AZURE_TENANT_ID}"
     client_id: "${AZURE_CLIENT_ID}"
     client_secret: "${AZURE_CLIENT_SECRET}"
-    account_url: "https://mystorageaccount.blob.core.windows.net"
+    account_url: "${AZURE_STORAGE_ACCOUNT_URL}"
     container: "my-container"
     blob_path: "data/input.csv"
 ```
