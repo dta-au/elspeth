@@ -8,6 +8,7 @@ import pytest
 from fastapi import FastAPI
 from pydantic import SecretBytes
 
+from elspeth.contracts.enums import Determinism
 from elspeth.plugins.infrastructure.discovery import create_dynamic_hookimpl
 from elspeth.plugins.infrastructure.manager import PluginManager, get_shared_plugin_manager
 from elspeth.plugins.sinks.database_sink import DatabaseSink
@@ -18,6 +19,7 @@ from elspeth.plugins.transforms.value_transform import ValueTransform
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.catalog.policy_view import PolicyCatalogView
+from elspeth.web.catalog.protocol import PluginKind
 from elspeth.web.catalog.routes import catalog_router
 from elspeth.web.catalog.service import CatalogServiceImpl
 from elspeth.web.composer.tools import _common as tool_common
@@ -107,6 +109,8 @@ def _build_client(
 
 def _catalog_with_malformed_profile_schema() -> CatalogServiceImpl:
     class _MalformedLLM(LLMTransform):
+        determinism = Determinism.NON_DETERMINISTIC
+
         @classmethod
         def get_config_schema(cls) -> dict[str, Any]:
             return {**super().get_config_schema(), "discriminator": []}
@@ -316,25 +320,36 @@ def test_composer_plugin_name_keeps_not_enabled_code(client: TestClient) -> None
     assert violation.error_code is PluginUnavailableReason.NOT_AUTHORIZED
 
 
+def _composer_catalog_fault(context: ToolContext, plugin_type: PluginKind, name: str) -> BaseException:
+    """Run the composer's plugin-name check and return the fault it raised.
+
+    The owned fault type is looked up only once an exception is in flight, so a
+    tree where the check answers a catalog fault with a policy verdict fails on
+    that verdict, not on the lookup.
+    """
+    verdict = None
+    try:
+        verdict = _validate_plugin_name(context, plugin_type, name)
+    except tool_common.ComposerCatalogInternalError as fault:
+        return fault
+    pytest.fail(f"a catalog fault was answered with the policy verdict {verdict!r}; it must fail closed")
+
+
 def test_composer_plugin_name_refuses_catalog_inconsistency(client: TestClient) -> None:
-    assert "ComposerCatalogInternalError" in vars(tool_common)
     user = UserIdentity(user_id="alice", username="alice")
     snapshot = client.app.state.plugin_snapshot_factory(user)
     view = PolicyCatalogView(CatalogServiceImpl(PluginManager()), snapshot, client.app.state.operator_profile_registry)
-    with pytest.raises(tool_common.ComposerCatalogInternalError) as caught:
-        _validate_plugin_name(ToolContext(catalog=view, plugin_snapshot=snapshot), "source", "csv")
-    assert type(caught.value.__cause__) is ValueError
+    fault = _composer_catalog_fault(ToolContext(catalog=view, plugin_snapshot=snapshot), "source", "csv")
+    assert type(fault.__cause__) is ValueError
 
 
 def test_composer_plugin_name_refuses_malformed_profile_schema(client: TestClient) -> None:
-    assert "ComposerCatalogInternalError" in vars(tool_common)
     malformed_catalog = _catalog_with_malformed_profile_schema()
     user = UserIdentity(user_id="alice", username="alice")
     snapshot = client.app.state.plugin_snapshot_factory(user)
     view = PolicyCatalogView(malformed_catalog, snapshot, client.app.state.operator_profile_registry)
-    with pytest.raises(tool_common.ComposerCatalogInternalError) as caught:
-        _validate_plugin_name(ToolContext(catalog=view, plugin_snapshot=snapshot), "transform", "llm")
-    assert type(caught.value.__cause__) is ValueError
+    fault = _composer_catalog_fault(ToolContext(catalog=view, plugin_snapshot=snapshot), "transform", "llm")
+    assert type(fault.__cause__) is ValueError
 
 
 def test_policy_and_catalog_responses_are_private_and_fingerprinted(client: TestClient) -> None:

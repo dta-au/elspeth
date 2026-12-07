@@ -22,9 +22,29 @@ _BROAD = {"ValueError", "Exception", "BaseException"}
 _REVIEWED_UNRESOLVED: dict[tuple[str, str], str] = {
     ("src/elspeth/cli.py", "elspeth.cli.health"): "SQL connection execute is not an owned session reader.",
     (
+        "src/elspeth/core/landscape/data_flow/tokens.py",
+        "elspeth.core.landscape.data_flow.tokens.RowTokenRepository.finalize_coalesce_effect",
+    ): "Landscape SQL execute does not dispatch a session reader.",
+    (
         "src/elspeth/core/rate_limit/limiter.py",
         "elspeth.core.rate_limit.limiter.RateLimiter.acquire",
     ): "Rate-limit SQL execute does not dispatch a session reader.",
+    (
+        "src/elspeth/engine/orchestrator/join_admission.py",
+        "elspeth.engine.orchestrator.join_admission.JoinAdmissionService.join_run",
+    ): "Landscape run-lifecycle read; core code cannot raise the session-store absence errors.",
+    (
+        "src/elspeth/web/_aws_ecs_acceptance/operator_telemetry.py",
+        "elspeth.web._aws_ecs_acceptance.operator_telemetry._read_landscape_started_at",
+    ): "Landscape run-lifecycle read, not a session reader.",
+    (
+        "src/elspeth/web/_aws_ecs_acceptance/operator_telemetry.py",
+        "elspeth.web._aws_ecs_acceptance.operator_telemetry._read_landscape_terminal_status",
+    ): "Landscape run-lifecycle read, not a session reader.",
+    (
+        "src/elspeth/web/blobs/service.py",
+        "elspeth.web.blobs.service.BlobServiceImpl._cleanup_blobs_for_fork_sync",
+    ): "Blob-store SQL execute does not dispatch a session reader.",
     (
         "src/elspeth/web/doctor.py",
         "elspeth.web.doctor._initialize_via_engine",
@@ -56,6 +76,10 @@ _REVIEWED_UNRESOLVED: dict[tuple[str, str], str] = {
     (
         "tests/integration/web/test_compose_loop_concurrent_sessions.py",
         "tests.integration.web.test_compose_loop_concurrent_sessions.test_cross_allocator_save_state_serialises_with_persist_turn._persist_worker",
+    ): "Test SQL execute is not an owned session reader.",
+    (
+        "tests/property/web/composer/test_compose_loop_invariants.py",
+        "tests.property.web.composer.test_compose_loop_invariants._make_harness",
     ): "Test SQL execute is not an owned session reader.",
     (
         "tests/unit/core/landscape/test_write_intent_begin.py",
@@ -92,6 +116,60 @@ _REVIEWED_UNRESOLVED: dict[tuple[str, str], str] = {
 }
 
 
+# A broad production arm that raises something other than the exception it
+# caught turns whatever reached it, a corrupt stored row included, into that
+# new exception. Each such arm around a reader is listed here with the reason
+# the replacement is safe, keyed by file and enclosing function.
+_REVIEWED_REPLACEMENTS: dict[tuple[str, str], str] = {
+    (
+        "src/elspeth/web/sessions/routes/workflow/library.py",
+        "elspeth.web.sessions.routes.workflow.library.create_library_router.fork_entry",
+    ): "A failed compensating archive re-raises the seed failure it compensates, with the archive failure as its cause.",
+    (
+        "src/elspeth/web/shareable_reviews/importer.py",
+        "elspeth.web.shareable_reviews.importer.import_shared_snapshot",
+    ): "A failed compensating archive re-raises the import failure it compensates, with the archive failure as its cause.",
+}
+# A test that expects ValueError from a call whose resolved target can raise a
+# typed absence error. Each listed test expects a ValueError from another source
+# on that path; a test that expected the absence itself must name the owned type.
+_REVIEWED_TEST_VALUE_ERRORS: dict[tuple[str, str], str] = {
+    (
+        "tests/unit/web/execution/test_service.py",
+        "tests.unit.web.execution.test_service.TestOperatorFailureDiagnostic.test_diagnostic_log_fires_even_when_audit_row_is_already_terminal",
+    ): "The orchestrator stub raises a bare ValueError; the stubbed session reads cannot raise an absence error.",
+    (
+        "tests/unit/web/execution/test_service.py",
+        "tests.unit.web.execution.test_service.TestWebRuntimeConfigLoading.test_file_backed_template_options_fail_before_runtime_graph",
+    ): "Settings validation rejects the file-backed option with a ValueError; the stubbed session reads cannot raise.",
+    (
+        "tests/unit/web/execution/test_service_lifecycle.py",
+        "tests.unit.web.execution.test_service_lifecycle.TestCancelMechanism.test_running_transition_does_not_swallow_non_illegal_value_errors",
+    ): "The status stub raises a bare ValueError to prove only the transition subclass is handled.",
+    (
+        "tests/unit/web/execution/test_service_lifecycle.py",
+        "tests.unit.web.execution.test_service_lifecycle.TestCompletionPathExternalCancellation.test_completion_guard_does_not_swallow_non_illegal_value_errors",
+    ): "The status stub raises a bare ValueError to prove only the transition subclass is handled.",
+    (
+        "tests/unit/web/execution/test_service_lifecycle.py",
+        "tests.unit.web.execution.test_service_lifecycle.TestPostCompletionExceptionRecovery.test_post_completion_get_run_probe_value_error_propagates",
+    ): "The run probe stub raises a hydration ValueError, which must surface as itself.",
+}
+_FIXTURE_DECORATORS = frozenset({"pytest.fixture", "pytest_asyncio.fixture"})
+_ITERATOR_ANNOTATIONS = frozenset(
+    {
+        "collections.abc.AsyncGenerator",
+        "collections.abc.AsyncIterator",
+        "collections.abc.Generator",
+        "collections.abc.Iterator",
+        "typing.AsyncGenerator",
+        "typing.AsyncIterator",
+        "typing.Generator",
+        "typing.Iterator",
+    }
+)
+
+
 @dataclass(frozen=True)
 class _Site:
     path: str
@@ -99,13 +177,19 @@ class _Site:
     line: int
     shape: str
     caught: frozenset[str]
-    reraises: bool = False
+    # How control leaves an ``except`` arm: "reraise" (the caught object, unchanged),
+    # "replace" (every path raises, but not always the caught object) or "swallow".
+    exit: str = "swallow"
 
 
 def _module(path: Path) -> str:
     parts = path.with_suffix("").parts
     marker = parts.index("src") if "src" in parts else parts.index("tests")
     return ".".join(parts[marker + (1 if parts[marker] == "src" else 0) :])
+
+
+def _is_test_module(path: Path) -> bool:
+    return _module(path).split(".", 1)[0] == "tests"
 
 
 def _imports(tree: ast.Module, module: str) -> dict[str, str]:
@@ -172,8 +256,72 @@ class _Function:
     field_types: dict[str, str]
 
 
-def _functions(tree: ast.Module, module: str) -> dict[str, _Function]:
+def _class_bases(tree: ast.Module, module: str) -> dict[str, tuple[str, ...]]:
+    """Map each class defined in the module to its import-resolved base classes."""
     imports = _imports(tree, module)
+    bases: dict[str, tuple[str, ...]] = {}
+
+    def visit(statements: list[ast.stmt], parent: str) -> None:
+        for node in statements:
+            if isinstance(node, ast.ClassDef):
+                qualified = f"{parent}.{node.name}"
+                bases[qualified] = tuple(resolved for base in node.bases if (resolved := _name(base, imports, module)) is not None)
+                visit(node.body, qualified)
+
+    visit(tree.body, module)
+    return bases
+
+
+def _fixture_types(tree: ast.Module, module: str) -> dict[str, str]:
+    """Map each pytest fixture defined in the module to the class of the value it provides.
+
+    The class comes from the return annotation (the element type of an iterator
+    annotation for a yield fixture), else from the constructor call the fixture
+    returns or yields, directly or through one local name.
+    """
+    imports = _imports(tree, module)
+    found: dict[str, str] = {}
+
+    def provided(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
+        annotation = node.returns
+        if isinstance(annotation, ast.Subscript) and _name(annotation.value, imports, module) in _ITERATOR_ANNOTATIONS:
+            element = annotation.slice
+            annotation = element.elts[0] if isinstance(element, ast.Tuple) and element.elts else element
+        if annotation is not None and (resolved := _name(annotation, imports, module)) is not None:
+            return resolved
+        constructed: dict[str, ast.Call] = {}
+        for child in _effects(node.body):
+            if isinstance(child, ast.Assign) and isinstance(child.value, ast.Call):
+                for target in child.targets:
+                    if isinstance(target, ast.Name):
+                        constructed[target.id] = child.value
+            value = child.value if isinstance(child, (ast.Return, ast.Yield)) else None
+            if isinstance(value, ast.Name) and value.id in constructed:
+                value = constructed[value.id]
+            if isinstance(value, ast.Call) and (resolved := _name(value.func, imports, module)) is not None:
+                return resolved
+        return None
+
+    def visit(statements: list[ast.stmt]) -> None:
+        for node in statements:
+            if isinstance(node, ast.ClassDef):
+                visit(node.body)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+                _name(decorator.func if isinstance(decorator, ast.Call) else decorator, imports, module) in _FIXTURE_DECORATORS
+                for decorator in node.decorator_list
+            ):
+                resolved = provided(node)
+                if resolved is not None:
+                    found[node.name] = resolved
+
+    visit(tree.body)
+    return found
+
+
+def _functions(tree: ast.Module, module: str, fixtures: dict[str, str] | None = None) -> dict[str, _Function]:
+    """Index the module's functions; an unannotated parameter named after a fixture takes the fixture's class."""
+    imports = _imports(tree, module)
+    fixture_types = fixtures or {}
     result: dict[str, _Function] = {}
 
     def visit(statements: list[ast.stmt], parent: str, owner: str | None, field_types: dict[str, str]) -> None:
@@ -203,6 +351,8 @@ def _functions(tree: ast.Module, module: str) -> dict[str, _Function]:
                 for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
                     if arg.annotation is not None and (resolved := _name(arg.annotation, imports, module)) is not None:
                         local_types[arg.arg] = resolved
+                    elif arg.annotation is None and arg.arg in fixture_types:
+                        local_types[arg.arg] = fixture_types[arg.arg]
                 for child in _effects(node.body):
                     if (
                         isinstance(child, ast.AnnAssign)
@@ -253,7 +403,7 @@ def _caught_absence_for_node(function: _Function) -> dict[int, frozenset[str]]:
             handled = frozenset(
                 error
                 for arm in node.handlers
-                if not any(isinstance(child, ast.Raise) and child.exc is None for child in _effects(arm.body))
+                if _arm_exit(arm) != "reraise"
                 for error in _ERRORS
                 if error.rsplit(".", 1)[-1] in _caught(arm.type)
             )
@@ -272,10 +422,41 @@ def _caught_absence_for_node(function: _Function) -> dict[int, frozenset[str]]:
     return caught
 
 
-def _raising_functions(index: dict[str, _Function], *, last_name_fallback: bool = False) -> dict[str, frozenset[str]]:
+def _ancestors(cls: str, bases: dict[str, tuple[str, ...]]) -> list[str]:
+    """Breadth-first base classes of ``cls``, nearest first, each once."""
+    order: list[str] = []
+    queue = list(bases.get(cls, ()))
+    while queue:
+        base = queue.pop(0)
+        if base in order or base == cls:
+            continue
+        order.append(base)
+        queue.extend(bases.get(base, ()))
+    return order
+
+
+def _raising_functions(
+    index: dict[str, _Function],
+    *,
+    bases: dict[str, tuple[str, ...]] | None = None,
+    last_name_fallback: bool = False,
+) -> dict[str, frozenset[str]]:
     known = set(index)
     direct: dict[str, set[str]] = {name: set() for name in known}
     edges: dict[str, list[tuple[str, frozenset[str]]]] = {}
+    # An inherited method resolves to the nearest base that defines it, so a
+    # subclass (a test harness included) dispatches to the owned reader.
+    methods: dict[str, set[str]] = {}
+    for name in known:
+        owner, _, attr = name.rpartition(".")
+        methods.setdefault(owner, set()).add(attr)
+    for cls in bases or {}:
+        for ancestor in _ancestors(cls, bases or {}):
+            for attr in methods.get(ancestor, set()):
+                alias = f"{cls}.{attr}"
+                if alias not in known and alias not in direct:
+                    direct[alias] = set()
+                    edges[alias] = [(f"{ancestor}.{attr}", frozenset())]
     for name, function in index.items():
         effects = _effects(function.node.body)
         blocked_nodes = _caught_absence_for_node(function)
@@ -342,6 +523,41 @@ def _always_reraises(statements: list[ast.stmt]) -> bool:
     return False
 
 
+def _raises_in(statements: list[ast.stmt], *, nested: bool = False) -> list[tuple[ast.Raise, bool]]:
+    """Every ``raise`` the statements can run, flagged when it sits inside a nested handler."""
+    found: list[tuple[ast.Raise, bool]] = []
+
+    def visit(node: ast.AST, inside_handler: bool) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            return
+        if isinstance(node, ast.Raise):
+            found.append((node, inside_handler))
+        for child in ast.iter_child_nodes(node):
+            visit(child, inside_handler or isinstance(node, ast.ExceptHandler))
+
+    for statement in statements:
+        visit(statement, nested)
+    return found
+
+
+def _arm_exit(arm: ast.ExceptHandler) -> str:
+    """Classify how control leaves an ``except`` arm.
+
+    Only a bare ``raise`` at the arm's own level, or ``raise <the caught name>``,
+    re-raises the caught object. A bare ``raise`` inside a nested handler
+    re-raises that handler's exception, so it counts as a replacement.
+    """
+    if not _always_reraises(arm.body):
+        return "swallow"
+    for node, inside_handler in _raises_in(arm.body):
+        if node.exc is None and not inside_handler:
+            continue
+        if isinstance(node.exc, ast.Name) and arm.name is not None and node.exc.id == arm.name:
+            continue
+        return "replace"
+    return "reraise"
+
+
 def _review_key(path: Path, function: str) -> tuple[str, str]:
     return (str(path.relative_to(_ROOT)) if path.is_relative_to(_ROOT) else str(path), function)
 
@@ -378,12 +594,15 @@ def _sites(
     raising: dict[str, frozenset[str]],
     *,
     last_name_fallback: bool = False,
+    inherited_fixtures: dict[str, str] | None = None,
 ) -> tuple[list[_Site], list[str]]:
     sites: list[_Site] = []
     unresolved: list[str] = []
-    known = set(index)
+    known = set(index) | set(raising)
     raising_tails = frozenset(name.rsplit(".", 1)[-1] for name in raising)
-    for function in _functions(tree, _module(path)).values():
+    module = _module(path)
+    fixtures = {**(inherited_fixtures or {}), **_fixture_types(tree, module)} if _is_test_module(path) else None
+    for function in _functions(tree, module, fixtures).values():
         for node in _effects(function.node.body):
             if isinstance(node, (ast.Try, ast.TryStar)):
                 broad = [arm for arm in node.handlers if _caught(arm.type) & _BROAD]
@@ -396,7 +615,7 @@ def _sites(
                 }
                 if named == _ERRORS:
                     continue
-                risky = [arm for arm in broad if "ValueError" in _caught(arm.type) or not _always_reraises(arm.body)]
+                risky = [arm for arm in broad if "ValueError" in _caught(arm.type) or _arm_exit(arm) != "reraise"]
                 if risky:
                     for call in (child for child in _effects(node.body) if isinstance(child, ast.Call)):
                         target = _call_target(call, function, known)
@@ -412,7 +631,7 @@ def _sites(
                     raising_tails=raising_tails,
                 ):
                     for arm in broad:
-                        sites.append(_Site(str(path), function.name, arm.lineno, "except", _caught(arm.type), _always_reraises(arm.body)))
+                        sites.append(_Site(str(path), function.name, arm.lineno, "except", _caught(arm.type), _arm_exit(arm)))
                     for arm in node.handlers:
                         if any(
                             isinstance(child, ast.Call)
@@ -430,7 +649,10 @@ def _sites(
                     if not isinstance(item.context_expr, ast.Call):
                         continue
                     target = _name(item.context_expr.func, function.imports, function.module)
-                    names = frozenset().union(*(_caught(arg) for arg in item.context_expr.args))
+                    names = frozenset().union(
+                        *(_caught(arg) for arg in item.context_expr.args),
+                        *(_caught(keyword.value) for keyword in item.context_expr.keywords if keyword.arg == "expected_exception"),
+                    )
                     if target in {"contextlib.suppress", "pytest.raises"} and names & _BROAD:
                         sites.append(_Site(str(path), function.name, node.lineno, target, names))
             elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
@@ -443,30 +665,82 @@ def _inventory(paths: tuple[Path, ...] | None = None, *, last_name_fallback: boo
     if paths is None:
         paths = (*(_ROOT / "src" / "elspeth").rglob("*.py"), *(_ROOT / "tests").rglob("*.py"))
     parsed = {path: ast.parse(path.read_text()) for path in paths}
-    source = {path: tree for path, tree in parsed.items() if "src" in path.parts}
+    source = {path: tree for path, tree in parsed.items() if not _is_test_module(path)}
     index = _function_index(source)
-    raising = _raising_functions(index, last_name_fallback=last_name_fallback)
+    bases = {name: found for path, tree in parsed.items() for name, found in _class_bases(tree, _module(path)).items()}
+    raising = _raising_functions(index, bases=bases, last_name_fallback=last_name_fallback)
+    fixtures = {path: _fixture_types(tree, _module(path)) for path, tree in parsed.items() if path.name == "conftest.py"}
     sites: list[_Site] = []
     unresolved: list[str] = []
     for path, tree in parsed.items():
-        found, unknown = _sites(path, tree, index, raising, last_name_fallback=last_name_fallback)
+        inherited: dict[str, str] = {}
+        for directory in reversed(path.parents):
+            conftest = directory / "conftest.py"
+            if conftest != path:
+                inherited.update(fixtures.get(conftest, {}))
+        found, unknown = _sites(path, tree, index, raising, last_name_fallback=last_name_fallback, inherited_fixtures=inherited)
         sites.extend(found)
         unresolved.extend(unknown)
     return sites, unresolved
 
 
+@dataclass(frozen=True)
+class _Findings:
+    unsafe: list[tuple[str, str, int, str]]
+    unexpected_unresolved: set[tuple[str, str]]
+    stale_unresolved: set[tuple[str, str]]
+    stale_replacements: set[tuple[str, str]]
+    stale_test_value_errors: set[tuple[str, str]]
+
+
 def _gate_findings(
-    sites: list[_Site], unresolved: list[str], reviewed: dict[tuple[str, str], str]
-) -> tuple[list[tuple[str, str, int, str]], set[tuple[str, str]], set[tuple[str, str]]]:
-    unsafe = [
-        (site.path, site.function, site.line, site.shape)
-        for site in sites
-        if "/src/elspeth/" in site.path
-        and ("ValueError" in site.caught or (site.caught & {"Exception", "BaseException"} and not site.reraises))
-    ]
+    sites: list[_Site],
+    unresolved: list[str],
+    reviewed: dict[tuple[str, str], str],
+    *,
+    replacements: dict[tuple[str, str], str] | None = None,
+    test_value_errors: dict[tuple[str, str], str] | None = None,
+) -> _Findings:
+    """Judge an inventory against the reviewed lists.
+
+    Production: a ValueError catch around a reader always fails; a broad arm
+    fails when it swallows, and when it raises anything but the caught object
+    unless its file and function are a reviewed replacement. Tests: a
+    ValueError catch around a reader fails unless reviewed as expecting an
+    unrelated ValueError. Every list fails on an entry that no longer matches.
+    """
+    reviewed_replacements = replacements or {}
+    reviewed_test_value_errors = test_value_errors or {}
+    for reasons in (reviewed, reviewed_replacements, reviewed_test_value_errors):
+        assert all(reason.strip() for reason in reasons.values())
+    unsafe: list[tuple[str, str, int, str]] = []
+    replacing: set[tuple[str, str]] = set()
+    test_value_error_keys: set[tuple[str, str]] = set()
+    for site in sites:
+        key = _review_key(Path(site.path), site.function)
+        if _is_test_module(Path(site.path)):
+            if "ValueError" in site.caught:
+                test_value_error_keys.add(key)
+                if key not in reviewed_test_value_errors:
+                    unsafe.append((site.path, site.function, site.line, site.shape))
+            continue
+        broad = site.caught & {"Exception", "BaseException"}
+        if broad and site.exit == "replace":
+            replacing.add(key)
+        if (
+            "ValueError" in site.caught
+            or (broad and site.exit == "swallow")
+            or (broad and site.exit == "replace" and key not in reviewed_replacements)
+        ):
+            unsafe.append((site.path, site.function, site.line, site.shape))
     observed = {_review_key(Path(site.split(":", 1)[0]), site.split(" ", 1)[1].split(": ", 1)[0]) for site in unresolved}
-    assert all(reason.strip() for reason in reviewed.values())
-    return unsafe, observed - reviewed.keys(), reviewed.keys() - observed
+    return _Findings(
+        unsafe=unsafe,
+        unexpected_unresolved=observed - reviewed.keys(),
+        stale_unresolved=reviewed.keys() - observed,
+        stale_replacements=reviewed_replacements.keys() - replacing,
+        stale_test_value_errors=reviewed_test_value_errors.keys() - test_value_error_keys,
+    )
 
 
 def test_inventory_controls(tmp_path: Path) -> None:
@@ -523,13 +797,12 @@ def test_gate_detects_new_value_error_arm_around_owned_read(tmp_path: Path) -> N
     assert not any("new_reader:" in site for site in unresolved)
     planted = [(site.function, site.shape, site.caught) for site in hits if site.function.endswith(".new_reader")]
     assert planted == [("elspeth.web.blobs.routes.new_reader", "except", frozenset({"ValueError"}))]
-    unsafe, _, _ = _gate_findings(hits, unresolved, {})
+    unsafe = _gate_findings(hits, unresolved, {}).unsafe
     assert any(function.endswith(".new_reader") for _, function, _, _ in unsafe)
     fixture.write_text(original)
     clean_hits, clean_unresolved = _sites(fixture, ast.parse(original), index, raising)
     assert not any(site.function.endswith(".new_reader") for site in clean_hits)
-    clean_unsafe, _, _ = _gate_findings(clean_hits, clean_unresolved, {})
-    assert clean_unsafe == []
+    assert _gate_findings(clean_hits, clean_unresolved, {}).unsafe == []
 
 
 def test_gate_detects_swallowing_broad_arm_and_unresolved_receiver(tmp_path: Path) -> None:
@@ -552,8 +825,8 @@ def test_gate_detects_swallowing_broad_arm_and_unresolved_receiver(tmp_path: Pat
         "    try:\n        return service.get_session(session_id)\n"
         "    except Exception:\n        return None\n"
     )
-    assert any(site.function.endswith(".broad_reader") and not site.reraises for site in broad)
-    broad_unsafe, _, _ = _gate_findings(broad, broad_unresolved, {})
+    assert any(site.function.endswith(".broad_reader") and site.exit == "swallow" for site in broad)
+    broad_unsafe = _gate_findings(broad, broad_unresolved, {}).unsafe
     assert any(function.endswith(".broad_reader") for _, function, _, _ in broad_unsafe)
     _, unresolved = scan(
         original + "\n\ndef unresolved_reader(receiver, run_id):\n"
@@ -561,17 +834,124 @@ def test_gate_detects_swallowing_broad_arm_and_unresolved_receiver(tmp_path: Pat
         "    except ValueError:\n        return None\n"
     )
     assert any(".unresolved_reader:" in site for site in unresolved)
+    planted_key = _review_key(fixture, "elspeth.web.blobs.routes.unresolved_reader")
+    assert planted_key in _gate_findings([], unresolved, {}).unexpected_unresolved
     clean, clean_unresolved = scan(original)
     assert not any(site.function.endswith((".broad_reader", ".unresolved_reader")) for site in clean)
     assert not any(".unresolved_reader:" in site for site in clean_unresolved)
-    clean_unsafe, _, _ = _gate_findings(clean, clean_unresolved, {})
-    assert clean_unsafe == []
+    clean_findings = _gate_findings(clean, clean_unresolved, {planted_key: "reviewed receiver"})
+    assert clean_findings.unsafe == []
+    assert clean_findings.stale_unresolved == {planted_key}
 
 
 def test_gate_rejects_stale_reviewed_unresolved_entry() -> None:
-    _, unexpected, stale = _gate_findings([], [], {("src/elspeth/web/absent.py", "absent.reader"): "reviewed receiver"})
-    assert not unexpected
-    assert stale == {("src/elspeth/web/absent.py", "absent.reader")}
+    findings = _gate_findings([], [], {("src/elspeth/web/absent.py", "absent.reader"): "reviewed receiver"})
+    assert not findings.unexpected_unresolved
+    assert findings.stale_unresolved == {("src/elspeth/web/absent.py", "absent.reader")}
+
+
+def test_gate_rejects_broad_arm_that_replaces_the_caught_exception(tmp_path: Path) -> None:
+    """A broad arm around a reader that raises a new exception turns a corrupt row into that exception."""
+    fixture = tmp_path / "src/elspeth/web/blobs/routes.py"
+    fixture.parent.mkdir(parents=True)
+    original = (_ROOT / "src/elspeth/web/blobs/routes.py").read_text()
+    related = {
+        _ROOT / "src/elspeth/web/sessions/service.py": ast.parse((_ROOT / "src/elspeth/web/sessions/service.py").read_text()),
+        _ROOT / "src/elspeth/web/sessions/protocol.py": ast.parse((_ROOT / "src/elspeth/web/sessions/protocol.py").read_text()),
+    }
+
+    def scan(text: str) -> list[_Site]:
+        fixture.write_text(text)
+        parsed = ast.parse(text)
+        index = _function_index({**related, fixture: parsed})
+        return _sites(fixture, parsed, index, _raising_functions(index))[0]
+
+    def exits(sites: list[_Site], suffix: str) -> list[str]:
+        return [site.exit for site in sites if site.function.endswith(suffix)]
+
+    planted = scan(
+        original + "\n\ndef translated_reader(service: SessionServiceProtocol, session_id):\n"
+        "    try:\n        return service.get_session(session_id)\n"
+        "    except Exception:\n        raise HTTPException(status_code=404)\n"
+        "\n\ndef nested_bare_reader(service: SessionServiceProtocol, session_id):\n"
+        "    try:\n        return service.get_session(session_id)\n"
+        "    except Exception:\n"
+        "        try:\n            service.get_session(session_id)\n"
+        "        except Exception:\n            raise\n"
+        "        raise\n"
+        "\n\ndef reraising_reader(service: SessionServiceProtocol, session_id):\n"
+        "    try:\n        return service.get_session(session_id)\n"
+        "    except Exception as failure:\n        raise failure\n"
+        "\n\ndef bare_reraising_reader(service: SessionServiceProtocol, session_id):\n"
+        "    try:\n        return service.get_session(session_id)\n"
+        "    except BaseException:\n        raise\n"
+    )
+    assert exits(planted, ".translated_reader") == ["replace"]
+    # The outer arm re-raises the inner handler's exception; the inner arm itself re-raises.
+    assert exits(planted, ".nested_bare_reader") == ["replace", "reraise"]
+    assert exits(planted, ".reraising_reader") == ["reraise"]
+    assert exits(planted, ".bare_reraising_reader") == ["reraise"]
+    unsafe = {function.rsplit(".", 1)[-1] for _, function, _, _ in _gate_findings(planted, [], {}).unsafe}
+    assert unsafe == {"translated_reader", "nested_bare_reader"}
+
+    translated_key = _review_key(fixture, "elspeth.web.blobs.routes.translated_reader")
+    nested_key = _review_key(fixture, "elspeth.web.blobs.routes.nested_bare_reader")
+    reviewed = {translated_key: "reviewed replacement", nested_key: "reviewed replacement"}
+    assert _gate_findings(planted, [], {}, replacements=reviewed).unsafe == []
+
+    clean = scan(original)
+    assert not any(site.function.endswith("_reader") for site in clean)
+    clean_findings = _gate_findings(clean, [], {}, replacements=reviewed)
+    assert clean_findings.unsafe == []
+    assert clean_findings.stale_replacements == {translated_key, nested_key}
+
+
+def test_gate_rejects_value_error_test_catch_around_resolved_reader(tmp_path: Path) -> None:
+    """A test expecting ValueError from a typed-absence reader pins the conflation the class fix removed."""
+    fixture = tmp_path / "tests/unit/web/sessions/test_planted_reader.py"
+    fixture.parent.mkdir(parents=True)
+    unrelated = "def test_unrelated_value_error():\n    with pytest.raises(ValueError):\n        int('not a number')\n"
+    clean_text = (
+        "import pytest\n"
+        "from elspeth.web.sessions.service import SessionServiceImpl\n\n\n"
+        "class _Harness(SessionServiceImpl):\n    pass\n\n\n"
+        "@pytest.fixture\n"
+        "def service(engine):\n    return _Harness(engine)\n\n\n" + unrelated
+    )
+    planted_text = clean_text + (
+        "\n\nasync def test_missing_run(service, run_id):\n"
+        "    with pytest.raises(ValueError, match='not found'):\n"
+        "        await service.get_run(run_id)\n"
+        "\n\nasync def test_missing_session(service, session_id):\n"
+        "    try:\n        await service.get_session(session_id)\n"
+        "    except (KeyError, ValueError):\n        return\n"
+    )
+    related = {
+        _ROOT / "src/elspeth/web/sessions/service.py": ast.parse((_ROOT / "src/elspeth/web/sessions/service.py").read_text()),
+        _ROOT / "src/elspeth/web/sessions/protocol.py": ast.parse((_ROOT / "src/elspeth/web/sessions/protocol.py").read_text()),
+    }
+    index = _function_index(related)
+
+    def scan(text: str) -> tuple[list[_Site], list[str]]:
+        fixture.write_text(text)
+        parsed = ast.parse(text)
+        raising = _raising_functions(index, bases=_class_bases(parsed, _module(fixture)))
+        return _sites(fixture, parsed, index, raising)
+
+    planted, planted_unresolved = scan(planted_text)
+    planted_unsafe = {function.rsplit(".", 1)[-1] for _, function, _, _ in _gate_findings(planted, planted_unresolved, {}).unsafe}
+    assert planted_unsafe == {"test_missing_run", "test_missing_session"}
+
+    reviewed_key = _review_key(fixture, "tests.unit.web.sessions.test_planted_reader.test_missing_run")
+    reviewed = {reviewed_key: "expects an unrelated ValueError"}
+    still_unsafe = _gate_findings(planted, planted_unresolved, {}, test_value_errors=reviewed).unsafe
+    assert {function.rsplit(".", 1)[-1] for _, function, _, _ in still_unsafe} == {"test_missing_session"}
+
+    clean, clean_unresolved = scan(clean_text)
+    assert not any(site.function.endswith(("test_missing_run", "test_missing_session", "test_unrelated_value_error")) for site in clean)
+    clean_findings = _gate_findings(clean, clean_unresolved, {}, test_value_errors=reviewed)
+    assert clean_findings.unsafe == []
+    assert clean_findings.stale_test_value_errors == {reviewed_key}
 
 
 @pytest.mark.parametrize("error_type", (SessionNotFoundError, CompositionStateNotFoundError, RunNotFoundError))
@@ -581,7 +961,15 @@ def test_absence_errors_do_not_inherit_value_error(error_type: type[Exception]) 
 
 def test_stored_read_handlers_do_not_catch_value_error() -> None:
     sites, unresolved = _inventory()
-    unsafe, unexpected, stale = _gate_findings(sites, unresolved, _REVIEWED_UNRESOLVED)
-    assert unsafe == []
-    assert unexpected == set(), sorted(unexpected)
-    assert stale == set(), sorted(stale)
+    findings = _gate_findings(
+        sites,
+        unresolved,
+        _REVIEWED_UNRESOLVED,
+        replacements=_REVIEWED_REPLACEMENTS,
+        test_value_errors=_REVIEWED_TEST_VALUE_ERRORS,
+    )
+    assert findings.unsafe == []
+    assert findings.unexpected_unresolved == set(), sorted(findings.unexpected_unresolved)
+    assert findings.stale_unresolved == set(), sorted(findings.stale_unresolved)
+    assert findings.stale_replacements == set(), sorted(findings.stale_replacements)
+    assert findings.stale_test_value_errors == set(), sorted(findings.stale_test_value_errors)

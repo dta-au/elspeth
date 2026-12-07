@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
@@ -25,7 +26,7 @@ def _blob(env: dict[str, Any], *, filename: str) -> tuple[UUID, dict[str, str]]:
     result = blob_tools._create_blob(env, filename=filename, content="Prompt content")
     assert result.success
     data = result.data
-    assert isinstance(data, dict)
+    assert isinstance(data, Mapping)
     raw_blob_id = data["blob_id"]
     content_hash = data["content_hash"]
     assert isinstance(raw_blob_id, str) and isinstance(content_hash, str)

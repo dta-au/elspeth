@@ -2680,6 +2680,9 @@ class ExecutionServiceImpl:
                     failures: list[BaseException] = [exc]
                     if watcher_error is not None:
                         failures.append(watcher_error)
+                    # A drain refusal of the status write comes back as ``exc``
+                    # itself, which the identity de-duplication below collapses,
+                    # so the original leaves alone rather than in a group.
                     try:
                         await self._handle_pipeline_submission_failure(
                             prepared.run_id,
@@ -3254,13 +3257,11 @@ class ExecutionServiceImpl:
                         session_operation_context=session_operation_context,
                     )
         except BaseException as exc:
-            _log_failure_before_recording("run_pipeline_submission_failed", run_id=str(run_id), exc=exc, failed_node_id=None)
-            with _preserve_original_on_drain(exc, run_id=str(run_id), step="submission_failure"):
-                await self._handle_pipeline_submission_failure(
-                    run_id,
-                    exc,
-                    session_operation_lease=session_operation_lease,
-                )
+            await self._handle_pipeline_submission_failure(
+                run_id,
+                exc,
+                session_operation_lease=session_operation_lease,
+            )
             raise
 
         return _PreparedPipelineExecution(
@@ -3811,27 +3812,37 @@ class ExecutionServiceImpl:
         *,
         session_operation_lease: SessionOperationLease,
     ) -> None:
-        """Terminalize a prepared run when the worker cannot be submitted."""
+        """Unregister, diagnose, then terminalize a prepared run whose worker cannot be submitted.
+
+        The run leaves the live set first, so nothing after it, the operator
+        diagnostic included, can leave it looking live to recovery. The full
+        diagnostic is written next, before the guarded status write. If drain
+        refuses that write, ``exc`` itself is raised from here and the run stays
+        nonterminal for recovery. If the diagnostic raises, that failure
+        propagates with ``exc`` as its context and the status write does not run.
+        """
         session_operation_context = session_operation_lease.context
         with self._shutdown_events_lock:
             run_key = str(run_id)
             if run_key in self._shutdown_events:
                 del self._shutdown_events[run_key]
-        try:
-            await run_sync_in_worker(session_operation_lease.guard_external_effect)
-            await self._session_service.update_run_status(
-                run_id,
-                status="failed",
-                error=f"Setup failed: {_sanitize_error_for_client(exc)}",
-                session_operation_context=session_operation_context,
-            )
-        except (SQLAlchemyError, OSError) as cleanup_err:
-            slog.error(
-                "run_cleanup_status_update_failed",
-                run_id=str(run_id),
-                original_exc_class=type(exc).__name__,
-                cleanup_exc_class=type(cleanup_err).__name__,
-            )
+        _log_failure_before_recording("run_pipeline_submission_failed", run_id=str(run_id), exc=exc, failed_node_id=None)
+        with _preserve_original_on_drain(exc, run_id=str(run_id), step="submission_failure"):
+            try:
+                await run_sync_in_worker(session_operation_lease.guard_external_effect)
+                await self._session_service.update_run_status(
+                    run_id,
+                    status="failed",
+                    error=f"Setup failed: {_sanitize_error_for_client(exc)}",
+                    session_operation_context=session_operation_context,
+                )
+            except (SQLAlchemyError, OSError) as cleanup_err:
+                slog.error(
+                    "run_cleanup_status_update_failed",
+                    run_id=str(run_id),
+                    original_exc_class=type(exc).__name__,
+                    cleanup_exc_class=type(cleanup_err).__name__,
+                )
 
     async def _signal_shutdown_on_operation_loss(
         self,
@@ -4183,6 +4194,9 @@ class ExecutionServiceImpl:
         prompt_snapshots: tuple[PromptReviewSnapshot, ...] = ()
         outputs_finalized = False
         terminal_event_persisted = False
+        # The exception an inner arm already wrote the full operator diagnostic
+        # for, so the broad handler below does not write it a second time.
+        diagnosed_failure: BaseException | None = None
         # Not reset: this thread runs pipelines only, the cleanup below still
         # bridges calls for this run, and the next run sets its own.
         bridged_run = _BridgedRun(run_id)
@@ -4826,6 +4840,13 @@ class ExecutionServiceImpl:
                         )
                     )
             except IllegalRunTransitionError as transition_error:
+                _log_failure_before_recording(
+                    "run_status_transition_refused",
+                    run_id=run_id,
+                    exc=transition_error,
+                    failed_node_id=self._lookup_failed_node_id(landscape_db, run_id=run_id).node_id,
+                )
+                diagnosed_failure = transition_error
                 with _preserve_original_on_drain(transition_error, run_id=run_id, step="cancel_race_probe"):
                     session_operation_lease.guard_external_effect()
                     current = self._call_async(self._session_service.get_run(run_uuid))
@@ -5192,6 +5213,13 @@ class ExecutionServiceImpl:
                     )
                 )
             except IllegalRunTransitionError as transition_error:
+                _log_failure_before_recording(
+                    "run_status_transition_refused",
+                    run_id=run_id,
+                    exc=transition_error,
+                    failed_node_id=self._lookup_failed_node_id(landscape_db, run_id=run_id).node_id,
+                )
+                diagnosed_failure = transition_error
                 with _preserve_original_on_drain(transition_error, run_id=run_id, step="cancel_race_probe"):
                     session_operation_lease.guard_external_effect()
                     current = self._call_async(self._session_service.get_run(run_uuid))
@@ -5489,15 +5517,18 @@ class ExecutionServiceImpl:
             terminal_event_persisted = True
             return _RUN_PIPELINE_GRACEFUL_SHUTDOWN_HANDLED
 
-        except (SessionNotFoundError, CompositionStateNotFoundError, RunNotFoundError):
+        except (SessionNotFoundError, CompositionStateNotFoundError, RunNotFoundError) as absence:
             # Stored-row absence remains a named failure, never a return from
             # the broad failure handler's recovery-required branches.
+            _log_failure_before_recording(
+                "run_pipeline_failed",
+                run_id=run_id,
+                exc=absence,
+                failed_node_id=self._lookup_failed_node_id(landscape_db, run_id=run_id).node_id,
+            )
             raise
 
         except BaseException as exc:
-            exc_is_signal = isinstance(exc, (KeyboardInterrupt, SystemExit))
-            failed_node_id = None if exc_is_signal else self._lookup_failed_node_id(landscape_db, run_id=run_id).node_id
-            _log_failure_before_recording("run_pipeline_failed", run_id=run_id, exc=exc, failed_node_id=failed_node_id)
             if bridged_run.unsettled is not None:
                 # As above: no failure handling while a call's outcome is unknown.
                 raise
@@ -5505,6 +5536,12 @@ class ExecutionServiceImpl:
                 # The terminal refusal is already durable; preserve its pending
                 # reconciliation marker so a peer retries failed cleanup.
                 raise
+            exc_is_signal = isinstance(exc, (KeyboardInterrupt, SystemExit))
+            failed_node_id = None if exc_is_signal else self._lookup_failed_node_id(landscape_db, run_id=run_id).node_id
+            # Before any guarded step below. Signals skip it, as they skip the
+            # status write: the event loop is shutting down.
+            if not exc_is_signal and exc is not diagnosed_failure:
+                _log_failure_before_recording("run_pipeline_failed", run_id=run_id, exc=exc, failed_node_id=failed_node_id)
             if durable_admission and isinstance(exc, (SinkEffectCapabilityError, IncompleteSourceResumeError)):
                 reason = (
                     RecoveryRequiredReason.UNSAFE_EFFECT
