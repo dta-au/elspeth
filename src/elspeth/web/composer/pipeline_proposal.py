@@ -44,7 +44,7 @@ from elspeth.web.composer.bounded_json import (
 )
 
 if TYPE_CHECKING:
-    from elspeth.web.composer.state import CompositionState
+    from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 
 _DRAFT_HASH_SCHEMA = "composer.pipeline-proposal-envelope.v4"
 _REVIEWED_ANCHOR_SCHEMA = "composer.reviewed-anchors.v1"
@@ -301,7 +301,27 @@ def _only_string_source_names[SourceValue](sources: dict[object, SourceValue]) -
     return all(type(source_name) is str for source_name in sources)
 
 
-def _owned_composition_state_spec_entries(payload: Mapping[str, Any]) -> tuple[tuple[Any, type], ...]:
+type _OwnedCompositionStateSpec = type[SourceSpec] | type[NodeSpec] | type[EdgeSpec] | type[OutputSpec] | type[PipelineMetadata]
+_UNDECLARED_OWNED_COMPOSITION_STATE_FIELD = "owned composition-state authority carries a field the composer state model does not define"
+
+
+@dataclass(frozen=True, slots=True)
+class _OwnedCompositionStateSectionEntry:
+    """One authored record of an authority section, paired with the spec that parses it.
+
+    The record is still unparsed: only its container type and its text keys
+    are established. ``Spec.from_dict`` admits its values later, from the
+    authority itself; this frozen copy is read only for its field names.
+    """
+
+    record: Mapping[str, object]
+    spec: _OwnedCompositionStateSpec
+
+    def __post_init__(self) -> None:
+        freeze_fields(self, "record")
+
+
+def _owned_composition_state_spec_entries(payload: Mapping[str, Any]) -> tuple[_OwnedCompositionStateSectionEntry, ...]:
     """Pair every authored sub-object in an authority with the spec that parses it.
 
     The closed six-field guard above proves the five section keys exist; this
@@ -319,19 +339,29 @@ def _owned_composition_state_spec_entries(payload: Mapping[str, Any]) -> tuple[t
     metadata = payload["metadata"]
     if type(sources) is not dict or not _only_string_source_names(sources):
         raise AuditIntegrityError("owned composition-state authority sections are malformed")
-    entries: list[tuple[Any, type]] = [(source, SourceSpec) for source in sources.values()]
-    for section_key, spec in (("nodes", NodeSpec), ("edges", EdgeSpec), ("outputs", OutputSpec)):
+    entries: list[tuple[object, _OwnedCompositionStateSpec]] = [(source, SourceSpec) for source in sources.values()]
+    for section_key, section_spec in (("nodes", NodeSpec), ("edges", EdgeSpec), ("outputs", OutputSpec)):
         section = payload[section_key]
         if type(section) is not list:
             raise AuditIntegrityError("owned composition-state authority sections are malformed")
-        entries.extend((entry, spec) for entry in section)
+        entries.extend((entry, section_spec) for entry in section)
     entries.append((metadata, PipelineMetadata))
-    if any(type(entry) is not dict for entry, _spec in entries):
-        raise AuditIntegrityError("owned composition-state authority sections are malformed")
-    return tuple(entries)
+    records: list[tuple[dict[object, object], _OwnedCompositionStateSpec]] = []
+    for entry, spec in entries:
+        if type(entry) is not dict:
+            raise AuditIntegrityError("owned composition-state authority sections are malformed")
+        records.append((entry, spec))
+    owned: list[_OwnedCompositionStateSectionEntry] = []
+    for record, spec in records:
+        text_keyed = {key: value for key, value in record.items() if type(key) is str}
+        # A key that is not text is a field no spec declares: the guard's refusal, raised here.
+        if len(text_keyed) != len(record):
+            raise AuditIntegrityError(_UNDECLARED_OWNED_COMPOSITION_STATE_FIELD)
+        owned.append(_OwnedCompositionStateSectionEntry(record=text_keyed, spec=spec))
+    return tuple(owned)
 
 
-def _reject_undeclared_owned_composition_state_fields(entries: tuple[tuple[Any, type], ...]) -> None:
+def _reject_undeclared_owned_composition_state_fields(entries: tuple[_OwnedCompositionStateSectionEntry, ...]) -> None:
     """Preserve the authority-specific refusal for undeclared record keys.
 
     Each spec's admission keys match its declared fields, as pinned by
@@ -340,9 +370,9 @@ def _reject_undeclared_owned_composition_state_fields(entries: tuple[tuple[Any, 
     restored state. This preflight ensures both views account for the same
     declared record fields before nested value admission.
     """
-    for entry, spec in entries:
-        if set(entry) - {field.name for field in dataclass_fields(spec)}:
-            raise AuditIntegrityError("owned composition-state authority carries a field the composer state model does not define")
+    for entry in entries:
+        if set(entry.record) - {field.name for field in dataclass_fields(entry.spec)}:
+            raise AuditIntegrityError(_UNDECLARED_OWNED_COMPOSITION_STATE_FIELD)
 
 
 _OWNED_COMPOSITION_STATE_STALE = "owned composition-state authority does not round-trip under the current composer state normalisation"
