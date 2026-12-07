@@ -15,7 +15,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, TypedDict
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
@@ -27,11 +27,21 @@ from elspeth.contracts.plugin_capabilities import (
     WebConfigAuthority,
 )
 from elspeth.plugins.infrastructure.results import TransformResult
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.transforms.azure.base import (
     BaseAzureSafetyConfig,
     BaseAzureSafetyTransform,
 )
 from elspeth.plugins.transforms.azure.errors import MalformedResponseError
+
+SAMPLE_CONNECTION_VALUES = frozenset(
+    {
+        "https://catalogue-safety.cognitiveservices.azure.com",
+        "https://my-resource.cognitiveservices.azure.com",
+        "https://your-resource.cognitiveservices.azure.com",
+        "https://your-resource.cognitiveservices.azure.com/",
+    }
+)
 
 
 class ContentSafetyThresholds(BaseModel):
@@ -82,6 +92,11 @@ class AzureContentSafetyConfig(BaseAzureSafetyConfig):
               schema:
                 mode: observed
     """
+
+    @field_validator("endpoint")
+    @classmethod
+    def require_deployment_endpoint(cls, value: str) -> str:
+        return require_deployment_connection_value(value, field_name="endpoint", samples=SAMPLE_CONNECTION_VALUES)
 
     thresholds: ContentSafetyThresholds = Field(
         ...,
@@ -163,7 +178,7 @@ class AzureContentSafety(BaseAzureSafetyTransform):
 
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:20e51c74725215d4"
+    source_file_hash: str | None = "sha256:cc85eb51fe33157c"
     config_model = AzureContentSafetyConfig
     passes_through_input = True
     capability_tags: tuple[str, ...] = ("azure", "content-safety", "moderation")
@@ -180,7 +195,7 @@ class AzureContentSafety(BaseAzureSafetyTransform):
         "transform:\n"
         "  plugin: azure_content_safety\n"
         "  options:\n"
-        "    endpoint: https://catalogue-safety.cognitiveservices.azure.com\n"
+        f"    endpoint: {min(SAMPLE_CONNECTION_VALUES)}\n"
         "    api_key: {secret_ref: AZURE_CONTENT_SAFETY_KEY}\n"
         "    fields: [generated_text]\n"
         "    thresholds:\n"
