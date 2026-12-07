@@ -33,7 +33,9 @@ from elspeth.web.sessions.pipeline_rejection_custody import (
     read_composition_rejection_authority,
     reject_pipeline_with_required_custody,
 )
+from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
 from elspeth.web.sessions.protocol import (
+    InterpretationResolveError,
     ProposalAcceptanceRefusal,
     ProposalEffectRequiresAcceptanceError,
     ProposalStateConflictError,
@@ -851,7 +853,11 @@ async def accept_composition_proposal(
                 cancellation_deferred = cancellation_deferred or was_cancelled
             except KeyError:
                 raise HTTPException(status_code=404, detail="Proposal not found") from None
-            except (StaleComposeStateError, ProposalStateConflictError) as error:
+            except (StaleComposeStateError, ProposalStateConflictError, InterpretationResolveError, PromptFileReviewStale) as error:
+                # Owned refusal types only: the state moved, or the card
+                # writer refused a review card (draft or shape mismatch) or
+                # its prompt file. Any other ValueError is a broken invariant
+                # or a corrupt stored row and must stay a 500, not a conflict.
                 raise HTTPException(status_code=409, detail=str(error)) from error
 
             durable_transition = True

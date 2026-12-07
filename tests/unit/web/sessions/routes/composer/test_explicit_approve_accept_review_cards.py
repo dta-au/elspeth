@@ -27,7 +27,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 from unittest.mock import patch
 from uuid import UUID
 
@@ -43,7 +43,8 @@ from tests.unit.web.composer.test_tools import _mock_catalog
 from tests.unit.web.sessions.test_blob_proposal_accept import _save_composition_state
 from tests.unit.web.sessions.test_routes import _make_app
 
-from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind
+from elspeth.contracts.blobs import BlobNotFoundError, InlineBlobNotAdmittedError
+from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationEventRecord, InterpretationKind
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.core.blobs_inline import BLOB_INLINE_PER_REF_BYTE_CAP
 from elspeth.web.blobs.service import BlobServiceImpl
@@ -70,11 +71,14 @@ from elspeth.web.interpretation_state import (
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.models import interpretation_events_table
+from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
 from elspeth.web.sessions.protocol import (
     CompositionStateData,
     InterpretationDraftMismatchError,
     InterpretationPlaceholderConsumedError,
     PromptFileTooLargeError,
+    SessionPendingInterpretationCommand,
+    SessionPendingInterpretationValidator,
 )
 from elspeth.web.sessions.routes.composer import proposals as proposal_routes
 
@@ -569,12 +573,22 @@ def _prompt_card_refused(_original: Any) -> Any:
     return writer
 
 
+def _prompt_requirement_consumed(_original: object) -> Callable[..., NoReturn]:
+    """Another owned refusal of the writer: the prompt card's requirement is no longer pending."""
+
+    def writer(*_args: object, **_kwargs: object) -> NoReturn:
+        raise InterpretationPlaceholderConsumedError("injected: the prompt review requirement is no longer pending")
+
+    return writer
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("fault", "status_code"),
     [
         pytest.param(_storage_fault, 500, id="storage_fault"),
         pytest.param(_prompt_card_refused, 409, id="prompt_card_refused_by_writer"),
+        pytest.param(_prompt_requirement_consumed, 409, id="prompt_requirement_consumed_by_writer"),
     ],
 )
 async def test_fault_while_recording_the_card_leaves_no_new_head(
@@ -601,6 +615,67 @@ async def test_fault_while_recording_the_card_leaves_no_new_head(
     # Nothing was consumed: the same proposal accepts once the fault is gone.
     retried = await _accept(harness, proposal.id)
     assert retried.status_code == 200, retried.text
+    head = await harness.service.get_current_state(harness.session_id)
+    assert str(head.id) == retried.json()["committed_state_id"]
+    cards = await _pending_cards(harness)
+    assert _card_sites(cards) == [PROMPT_SITE]
+    assert cards[0].composition_state_id == head.id
+
+
+@pytest.mark.asyncio
+async def test_prompt_file_unverifiable_at_accept_is_a_conflict_and_leaves_no_new_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A prompt file whose bytes cannot be verified at accept makes its card stale: 409, nothing committed.
+
+    The session's custody read of the bound file fails, so the accept's
+    snapshot holds no verified bytes for it and the card writer itself
+    refuses the prompt card with ``PromptFileReviewStale``
+    (``_live_prompt_review_snapshot`` in the coordination repository). That
+    is the stale-file refusal every other route answers 409. The head and its
+    card are one transaction, so nothing is written, and the same proposal
+    accepts once the file reads again.
+
+    The failing read is injected; the test pins the route's answer to the
+    writer's refusal, not a reproduced production sequence.
+    """
+    harness = await _harness(tmp_path, monkeypatch, "explicit_approve")
+    await _compose_turn(harness, _wire_created_file)
+    proposal = await _only_pending_proposal(harness, "wire_blob_inline_ref")
+    original = _RepositoryInterpretationMutations.create_or_reconcile_pending
+    refusals: list[tuple[type[BaseException], type[BaseException] | None]] = []
+
+    def recording_writer(
+        mutations: _RepositoryInterpretationMutations,
+        command: SessionPendingInterpretationCommand,
+        validator: SessionPendingInterpretationValidator,
+    ) -> InterpretationEventRecord:
+        try:
+            return original(mutations, command, validator)
+        except BaseException as refusal:
+            cause = refusal.__cause__
+            refusals.append((type(refusal), type(cause) if cause is not None else None))
+            raise
+
+    def unreadable(_context: object, blob_id: UUID) -> NoReturn:
+        raise BlobNotFoundError(str(blob_id))
+
+    monkeypatch.setattr(_RepositoryInterpretationMutations, "create_or_reconcile_pending", recording_writer)
+    with monkeypatch.context() as injected:
+        injected.setattr(harness.service, "_inline_blob_read", unreadable)
+        failed = await _accept(harness, proposal.id)
+
+    assert failed.status_code == 409, failed.text
+    # The refusal came from the real writer: the stale-file type, raised from
+    # the snapshot's refusal to hand over unverified bytes.
+    assert refusals == [(PromptFileReviewStale, InlineBlobNotAdmittedError)]
+    assert (await harness.service.get_current_state(harness.session_id)).id == harness.seed_state_id
+    assert (await _only_pending_proposal(harness, "wire_blob_inline_ref")).id == proposal.id
+    assert _event_rows(harness) == []
+
+    retried = await _accept(harness, proposal.id)
+    assert retried.status_code == 200, retried.text
+    assert refusals == [(PromptFileReviewStale, InlineBlobNotAdmittedError)]
     head = await harness.service.get_current_state(harness.session_id)
     assert str(head.id) == retried.json()["committed_state_id"]
     cards = await _pending_cards(harness)
