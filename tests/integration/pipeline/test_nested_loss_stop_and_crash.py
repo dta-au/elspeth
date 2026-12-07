@@ -304,12 +304,11 @@ _SETTLED_AT_ONCE = [
     "collector-in-row-union-settled-at-once",
 ]
 
-# An inner group that fails while it holds no member only parks its verdict in memory; the
-# enclosing member's loss is written by a later intake pass. A stop or a fault before that
-# pass loses the parked verdict, and the resume check then refuses, naming the member that
-# can never settle. Where the enclosing group's other member is already held, an
-# uninterrupted run ends the same way. Both are loud. Owned by the barrier-restore work in
-# 0.8.20. The refusals are counted exactly; every other point of the shape is compared.
+# An inner group that fails while it holds no member only parks its verdict in memory; a later
+# intake pass writes the enclosing member's loss, and the end of input waits for that pass. A
+# stop or a fault before it loses the parked verdict, and the resume check then refuses, naming
+# the member that can never settle. That refusal is loud and is counted exactly here; every
+# other point of the shape is compared.
 _HELD_NOTHING = "coalesce-in-coalesce-losing-both"
 _REFUSED_STOPS = {_HELD_NOTHING: 1}
 _REFUSED_FAULTS = {_HELD_NOTHING: 5}
@@ -521,6 +520,47 @@ def test_a_failure_three_levels_deep_settles_the_outermost_member(tmp_path: Path
     # inner_a1 at merge_inner and outer_a at merge_outer, each escalated once
     assert len(_escalated_losses(env)) == 2
     assert ((("branch_lost:outer_a", ("outer_b",)), 1)) in _record(env, tmp_path, shape)[-1]
+
+
+def _loses_in_row(expressions: frozenset[str], row_id: int) -> Loses:
+    return lambda transform, row: transform._operations[0].expression in expressions and row["id"] == row_id
+
+
+@pytest.mark.parametrize(
+    ("lost", "verdicts"),
+    [
+        (frozenset({"'x1'", "'x2'", "'a2'"}), ((("branch_lost:outer_a", ("outer_b",)), 1),)),
+        (
+            frozenset({"'x1'", "'x2'"}),
+            ((("branch_lost:inner_a1", ("inner_a2",)), 1), (("branch_lost:outer_a", ("outer_b",)), 1)),
+        ),
+    ],
+    ids=["every-branch-below-outer_a", "both-deepest-branches"],
+)
+def test_a_failure_three_levels_deep_in_the_row_released_last_fails_only_that_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lost: frozenset[str], verdicts: tuple[Any, ...]
+) -> None:
+    """The losing row is the last one the end-of-input batch releases, so its failures are still climbing when the batch ends.
+
+    Each enclosing group fails because its member was lost, not because the end of input forced it, and
+    every escalated loss has been told to its enclosing closer.
+    """
+    shape = "coalesce-in-coalesce-in-coalesce-losing-in-the-last-row"
+    loses = _loses_in_row(lost, 2)
+    monkeypatch.setitem(_SHAPES, shape, (_THIRD_LEVEL, loses))
+    monkeypatch.setattr(ValueTransform, "process", _lose(loses, ValueTransform.process))
+    env = _build(tmp_path, shape, docs=_TWO_DOCS)
+
+    _run(env, threading.Event())
+
+    assert _status(env) == "completed_with_failures"
+    assert _undecided_tokens(env) == []
+    escalated = _escalated_losses(env)
+    assert len(escalated) == 2
+    assert None not in escalated
+    assert _record(env, tmp_path, shape)[-1] == verdicts
+    written = [json.loads(line) for line in (tmp_path / "out.jsonl").read_text().splitlines()]
+    assert [row["outer_b"]["id"] for row in written] == [1]
 
 
 @pytest.mark.parametrize("shape", [*_SETTLED_AT_ONCE, _HELD_NOTHING])

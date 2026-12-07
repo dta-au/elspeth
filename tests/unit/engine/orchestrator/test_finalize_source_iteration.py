@@ -93,6 +93,7 @@ class _ProcessorDouble:
         self.summarize_unquiesced_scheduler_work = _CallRecorder(())
         self.run_barrier_intake = _CallRecorder([])
         self.has_blocked_barrier_work = _CallRecorder(False)
+        self.owes_escalation = _CallRecorder(False)
 
 
 class _RunLifecycleDouble:

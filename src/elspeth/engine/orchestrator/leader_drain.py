@@ -498,12 +498,17 @@ def run_end_of_input_barrier_flush(
     worker-pool slices (4/5).
 
     Step 3 — loop ``{ journal-first intake -> trigger evaluation
-    (END_OF_SOURCE) -> flush }`` until no BLOCKED barrier holds remain: a
-    flush output can itself block at a downstream barrier (passthrough
-    members feeding a coalesce, coalesce merges feeding an aggregation), so
-    one pass is not exhaustive. Late-branch rejections are journal-released
-    INSIDE the loop by the intake's §E.3a arm. Terminates because step 2
-    guarantees nothing outside the loop can newly ``mark_blocked``.
+    (END_OF_SOURCE) -> flush }`` until no BLOCKED barrier holds remain and
+    no group failure is still owed to its enclosing closer: a flush output
+    can itself block at a downstream barrier (passthrough members feeding a
+    coalesce, coalesce merges feeding an aggregation), so one pass is not
+    exhaustive. While a failure is owed, the round runs its intake and skips
+    the forced coalesce and row_union flush. Late-branch rejections are
+    journal-released INSIDE the loop by the intake's §E.3a arm. Terminates
+    because step 2 guarantees nothing outside the loop can newly
+    ``mark_blocked``, and because at N=1 each intake pass consumes what is
+    owed: it stages every parked failure whose roster has settled and
+    replays every staged loss.
     """
     row_union_executor = processor.row_union_executor
     collector_executor = processor.collector_executor
