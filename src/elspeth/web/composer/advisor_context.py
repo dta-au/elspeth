@@ -343,8 +343,8 @@ def _advisor_user_sections(arguments: AdvisorContextRequest) -> tuple[str, ...]:
         # the excerpt carries user-authored ``prompt_template``/``template``
         # option text, which can equally embed the fence sentinel.
         schema_excerpt = arguments.schema_excerpt
-        if arguments._elspeth_advisor_summary_parts is not None:
-            summary = arguments._elspeth_advisor_summary_parts
+        if arguments.summary_parts is not None:
+            summary = arguments.summary_parts
             if "".join(part.text for part in summary.values) == schema_excerpt:
                 schema_excerpt = _redact_advisor_summary(summary)
             else:
@@ -443,7 +443,7 @@ class AdvisorContextRequest:
     advisor_transcript: AdvisorVisibleTranscript | None = None
     abandonment_context: AdvisorAbandonmentReview | None = None
     publication_review: AdvisorPublicationReview | None = None
-    _elspeth_advisor_summary_parts: AdvisorSummaryParts | None = None
+    summary_parts: AdvisorSummaryParts | None = None
 
     def __post_init__(self) -> None:
         from elspeth.web.composer.advisor_abandonment import AdvisorAbandonmentReview
@@ -458,7 +458,7 @@ class AdvisorContextRequest:
             raise TypeError("Advisor abandonment context must be an owned review")
         if self.publication_review is not None and type(self.publication_review) is not AdvisorPublicationReview:
             raise TypeError("Advisor publication review must be an owned snapshot")
-        if self._elspeth_advisor_summary_parts is not None and type(self._elspeth_advisor_summary_parts) is not AdvisorSummaryParts:
+        if self.summary_parts is not None and type(self.summary_parts) is not AdvisorSummaryParts:
             raise TypeError("Advisor summary parts must be owned semantic units")
 
 
@@ -544,14 +544,14 @@ def fit_advisor_checkpoint_summary(
     )
     required = _join_advisor_summary_units(required_units, tuple(required_references))
     required_chars = advisor_checkpoint_summary_chars(
-        replace(arguments, schema_excerpt="".join(part.text for part in required.values), _elspeth_advisor_summary_parts=required)
+        replace(arguments, schema_excerpt="".join(part.text for part in required.values), summary_parts=required)
     )
     optional_limit = required_chars + char_cap
 
     def fits(parts: AdvisorSummaryParts) -> bool:
         return (
             advisor_checkpoint_summary_chars(
-                replace(arguments, schema_excerpt="".join(part.text for part in parts.values), _elspeth_advisor_summary_parts=parts)
+                replace(arguments, schema_excerpt="".join(part.text for part in parts.values), summary_parts=parts)
             )
             <= optional_limit
         )
@@ -679,8 +679,8 @@ def advisor_user_content_parts(arguments: AdvisorContextRequest) -> tuple[Prompt
         )
         index += 1
     if arguments.schema_excerpt:
-        if arguments._elspeth_advisor_summary_parts is not None:
-            summary = arguments._elspeth_advisor_summary_parts
+        if arguments.summary_parts is not None:
+            summary = arguments.summary_parts
             replacements[index] = (
                 PromptGuardContentPart("\n" + _ADVISOR_UNTRUSTED_SUMMARY_HEADER + "\n" + _ADVISOR_UNTRUSTED_SUMMARY_BEGIN + "\n"),
                 *(

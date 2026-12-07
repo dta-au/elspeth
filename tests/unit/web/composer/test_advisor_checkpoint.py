@@ -7268,11 +7268,11 @@ async def test_physical_advisor_does_not_resend_a_429_or_an_unreadable_response(
 async def test_actual_checkpoint_dispatch_and_retry_fit_optional_summary(
     make_service, simple_state, monkeypatch, physical_advisor, phase, first
 ):
-    from elspeth.web.composer.advisor_checkpoint import _advisor_request_with_format_reprompt
     from elspeth.web.composer.advisor_context import (
         build_advisor_user_message,
         summarize_pipeline_for_advisor,
     )
+    from elspeth.web.composer.advisor_policy import advisor_request_with_format_reprompt
 
     service = make_service()
     state = _pathological_multi_query_state(simple_state)
@@ -7295,7 +7295,7 @@ async def test_actual_checkpoint_dispatch_and_retry_fit_optional_summary(
     assert _optional_summary_chars(dataclass_replace(arguments, schema_excerpt=full), state) > cap
     assert arguments.schema_excerpt is not None and all(f"  - {node.id}:" in arguments.schema_excerpt for node in state.nodes)
     if first in {"schema", "contract"}:
-        unfitted_retry = _advisor_request_with_format_reprompt(arguments, schema_valid=first == "contract")
+        unfitted_retry = advisor_request_with_format_reprompt(arguments, schema_valid=first == "contract")
         assert advisor_checkpoint_summary_chars(unfitted_retry) == advisor_checkpoint_summary_chars(arguments)
         assert len(build_advisor_user_message(unfitted_retry)) > len(build_advisor_user_message(arguments))
         assert 0 <= _optional_summary_chars(unfitted_retry, state) <= cap

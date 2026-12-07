@@ -407,7 +407,7 @@ _ADVISOR_VERDICT_CONTRACT_REPROMPT: Final[str] = (
 )
 
 
-def _advisor_request_with_format_reprompt(arguments: AdvisorContextRequest, *, schema_valid: bool) -> AdvisorContextRequest:
+def advisor_request_with_format_reprompt(arguments: AdvisorContextRequest, *, schema_valid: bool) -> AdvisorContextRequest:
     """Return checkpoint arguments with a fixed re-prompt matching the rejection.
 
     The retry must not lose the original problem summary (the rubric, the

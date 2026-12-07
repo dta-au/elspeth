@@ -534,8 +534,8 @@ async def test_sent_text_takes_the_inline_prompt_redaction_guard_parts_and_fence
     )
     assert message.count("END_UNTRUSTED_PIPELINE_SUMMARY") == benign_message.count("END_UNTRUSTED_PIPELINE_SUMMARY")
     assert 'file="odd \\"name\\".md"' in message
-    assert arguments._elspeth_advisor_summary_parts is not None
-    parts = arguments._elspeth_advisor_summary_parts.values
+    assert arguments.summary_parts is not None
+    parts = arguments.summary_parts.values
     prose = [part for part in parts if "prompt_template_untrusted_json=" in part.text]
     assert len(prose) == 1
     assert prose[0].inspection_text is not None and 'prompt_template_untrusted_json="' in prose[0].inspection_text
