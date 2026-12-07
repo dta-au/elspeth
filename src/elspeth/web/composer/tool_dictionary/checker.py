@@ -56,6 +56,8 @@ def check_inventory(snapshot: RegistrarSnapshot, entries: tuple[EntryDocument, .
     for family in (snapshot.declared, snapshot.async_names, snapshot.mcp, snapshot.planner):
         if len(family) != len(set(family)):
             raise ValueError("duplicate name within registrar family")
+    if len(snapshot.declared_kinds) != len(snapshot.declared):
+        raise ValueError("declared kinds do not pair one-to-one with declared names")
     stems = tuple(entry.namespace.value for entry in entries)
     if len(stems) != len(set(stems)):
         raise ValueError("duplicate entry namespace")

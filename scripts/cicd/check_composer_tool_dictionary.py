@@ -134,21 +134,20 @@ def compare_named_base(
         if isinstance(claim, ReviewedClaim)
         for replacement in claim.replaces
     )
-    seen_old_replacements: set[str] = set()
-    seen_new_replacements: set[str] = set()
+    # A relation is the whole (old, new) pair: one old may split into several new claims and one new claim may merge
+    # several old ones, so only an exact repeated pair is a duplicate.
+    seen_replacements: set[tuple[str, str]] = set()
     for old, new in replacements:
-        if old in seen_old_replacements:
-            raise ValueError(f"duplicate replacement old identity: {old}")
-        if new in seen_new_replacements:
-            raise ValueError(f"duplicate replacement new identity: {new}")
-        seen_old_replacements.add(old)
-        seen_new_replacements.add(new)
+        if (old, new) in seen_replacements:
+            raise ValueError(f"duplicate replacement pair: {old} -> {new}")
+        seen_replacements.add((old, new))
     valid_replacements: set[str] = set()
+    replaced_old: set[str] = set()
     for old, new in replacements:
         if (old, new) in carried_replacements:
             continue
         if old not in removed or new not in added:
-            raise ValueError("replacement must pair a removed base claim with an added current claim")
+            raise ValueError(f"replacement must pair a removed base claim with an added current claim: {old} -> {new}")
         old_tool, _ = old.split("/", 1)
         old_path = f"config/cicd/composer-tool-contracts/{old_tool}.yaml"
         old_raw = _base_blob(repo, merge_base, old_path)
@@ -166,8 +165,9 @@ def compare_named_base(
         except (UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
             raise ValueError("replacement base entry unreadable") from exc
         if old not in {f"{old_tool}/{claim.id}" for claim in old_entry.claims}:
-            raise ValueError("replacement old claim absent from base entry")
+            raise ValueError(f"replacement old claim absent from base entry: {old} -> {new}")
         valid_replacements.add(new)
+        replaced_old.add(old)
     old_notes = {f"{note.tool.value}/{note.claim.claim_id}": note for note in previous.additions}
     new_notes = {f"{note.tool.value}/{note.claim.claim_id}": note for note in current.additions}
     if old_notes.keys() - new_notes.keys():
@@ -175,7 +175,7 @@ def compare_named_base(
     if any(old_notes[identity] != new_notes[identity] for identity in old_notes.keys() & new_notes.keys()):
         raise ValueError("carried addition note changed")
     additions = set(new_notes)
-    if removed - {old for old, new in replacements if (old, new) not in carried_replacements}:
+    if removed - replaced_old:
         raise ValueError(f"backlog members changed: added {sorted(added)}; removed {sorted(removed)}")
     if additions - old_notes.keys() != added - valid_replacements:
         raise ValueError(f"unreviewed backlog additions: {sorted(added - valid_replacements)}")

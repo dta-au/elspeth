@@ -71,7 +71,10 @@ def test_g4_register_without_entry(family: str) -> None:
         "planner": snapshot.planner,
     }[family]
     if family == "declared":
-        changed = replace(snapshot, declared=(*members, "synthetic_tool"))
+        # A declared registration always carries its kind; the pair is registered together.
+        changed = replace(
+            snapshot, declared=(*members, "synthetic_tool"), declared_kinds=(*snapshot.declared_kinds, snapshot.declared_kinds[0])
+        )
     elif family == "async_names":
         changed = replace(snapshot, async_names=(*members, "synthetic_tool"))
     elif family == "mcp":
@@ -145,6 +148,15 @@ def test_g4_omitted_registrar() -> None:
     changed = replace(snapshot, planner=())
     with pytest.raises(ValueError, match=r"orphan entries.*emit_pipeline_proposal"):
         check_inventory(changed, _entries(), parse_backlog(BACKLOG))
+
+
+@pytest.mark.parametrize("change", ("drop-first-kind", "extra-kind"))
+def test_g4_declared_kinds_pair_one_to_one_with_declared_names(change: str) -> None:
+    # Kinds are read by the position of the tool name; a shifted or padded tuple would silently mis-pair them.
+    snapshot = snapshot_live_registrars()
+    kinds = snapshot.declared_kinds[1:] if change == "drop-first-kind" else (*snapshot.declared_kinds, snapshot.declared_kinds[0])
+    with pytest.raises(ValueError, match="declared kinds do not pair one-to-one with declared names"):
+        check_inventory(replace(snapshot, declared_kinds=kinds), _entries(), parse_backlog(BACKLOG))
 
 
 def test_g4_missing_inventory_obligation() -> None:
@@ -224,6 +236,15 @@ def test_f19_closed_module_owner_and_nested_ast_owner() -> None:
     assert resolved.qualname == nested_ref.symbol.qualname
     with pytest.raises(ValueError, match="unknown owner"):
         resolve_owner(PythonOwnerRef(SymbolRef("elspeth.web.composer.tools.sessions", "missing")), ROOT / "src")
+
+
+def test_f19_nested_ast_owner_refuses_a_selector() -> None:
+    # An owner reference is the whole (symbol, selector) pair; a nested owner has no member-path resolver.
+    nested_ref = PythonOwnerRef(
+        SymbolRef("elspeth.web.composer.tools.sessions", "_build_set_pipeline_candidate.<locals>._failure_result"), ("member",)
+    )
+    with pytest.raises(ValueError, match=r"unknown owner selector: \('member',\)"):
+        resolve_owner(nested_ref, ROOT / "src")
 
 
 def test_f14_mcp_session_parser_selector() -> None:

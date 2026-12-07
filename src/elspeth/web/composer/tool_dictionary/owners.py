@@ -157,6 +157,8 @@ def resolve_owner(ref: PythonOwnerRef, source_root: Path) -> object | NestedAstO
         if ref.selector:
             raise ValueError(f"unknown owner selector: {ref.selector}")
         return owner
+    if ref.selector:
+        raise ValueError(f"unknown owner selector: {ref.selector}")
     relative = _NESTED_SOURCE_FILES.get(ref.symbol.module)
     if relative is None:
         raise ValueError(f"unknown owner: {ref.symbol}")

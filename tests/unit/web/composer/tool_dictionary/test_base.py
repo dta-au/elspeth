@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 from scripts.cicd.check_composer_tool_dictionary import compare_named_base
 
-from elspeth.web.composer.tool_dictionary.checker import RegistrarSnapshot, check_inventory
+from elspeth.web.composer.tool_dictionary.checker import BacklogMismatch, RegistrarSnapshot, check_inventory
 from elspeth.web.composer.tool_dictionary.owners import PythonOwnerRef, SymbolRef, ToolId
 from elspeth.web.composer.tool_dictionary.records import ClaimRef, RequirementKind
 from elspeth.web.composer.tool_dictionary.yaml_contracts import (
@@ -242,7 +242,7 @@ def test_g4_modified_carried_replacement_refused(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("new_first", [True, False], ids=["new-first", "carried-first"])
 @pytest.mark.parametrize("addition_note", [True, False], ids=["with-note", "without-note"])
-def test_g4_duplicate_old_replacement_identity_refused(tmp_path: Path, new_first: bool, addition_note: bool) -> None:
+def test_g4_second_relation_to_carried_old_refused(tmp_path: Path, new_first: bool, addition_note: bool) -> None:
     repo, base = _repo(tmp_path, baseline=_REPLACED_BACKLOG, entry_text=_REPLACED_ENTRY)
     new_claim = (
         "  - id: effects.new\n    kind: effects\n    ruling: reviewed\n"
@@ -272,35 +272,156 @@ def test_g4_duplicate_old_replacement_identity_refused(tmp_path: Path, new_first
     owner = PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._dispatch", "get_tool_definitions"))
     snapshot = RegistrarSnapshot(("set_metadata",), (), (), (), (ToolKind.MUTATION,), (), (), (), (), (), (owner, owner, owner, owner))
     assert len(check_inventory(snapshot, (current_entry,), backlog)) == 1
-    with pytest.raises(ValueError, match=r"duplicate replacement old identity: set_metadata/qualification\.complete"):
+    # The carried pair stays carried; the second pair names an old claim the base had already retired.
+    with pytest.raises(
+        ValueError,
+        match=r"replacement must pair a removed base claim with an added current claim: "
+        r"set_metadata/qualification\.complete -> set_metadata/effects\.new$",
+    ):
         compare_named_base(repo, base, current_backlog, current_entries=(current_entry,))
 
 
-def test_g4_duplicate_new_replacement_identity_refused(tmp_path: Path) -> None:
-    base_backlog = _BACKLOG.replace(
-        b"additions: []",
-        b"  - tool: set_metadata\n    claim:\n      namespace: set_metadata\n      claim_id: effects.empty_patch\nadditions: []",
+# Replacement cardinality: every (old, new) pair is its own relation, through the real YAML parsers and check_inventory.
+_INVENTORY_ROW = "  - id: qualification.complete\n    kind: inventory\n    ruling: reviewed\n"
+
+
+def _reviewed_row(claim_id: str, *olds: str) -> str:
+    row = (
+        f"  - id: {claim_id}\n    kind: effects\n    ruling: reviewed\n    rule: Reviewed {claim_id}.\n"
+        "    implementation_owner:\n      module: elspeth.web.composer.tools._dispatch\n"
+        "      qualname: get_tool_definitions\n"
+        f"    assertion: metadata_{claim_id.replace('.', '_')}\n"
     )
-    base_entry = _REPLACED_ENTRY.replace(
-        "claims:\n",
-        "claims:\n  - id: qualification.complete\n    kind: inventory\n    ruling: reviewed\n",
-        1,
+    if olds:
+        row += "    replaces:\n" + "".join(f"      - namespace: set_metadata\n        claim_id: {old}\n" for old in olds)
+    return row + "    cases: []\n"
+
+
+def _entry_text(*rows: str) -> str:
+    return "schema_version: 1\nnamespace: set_metadata\nclaims:\n" + "".join(rows)
+
+
+def _backlog_bytes(*claim_ids: str) -> bytes:
+    rows = "".join(
+        f"  - tool: set_metadata\n    claim:\n      namespace: set_metadata\n      claim_id: {claim_id}\n" for claim_id in claim_ids
     )
-    repo, base = _repo(tmp_path, baseline=base_backlog, entry_text=base_entry)
-    current_entry = parse_entry_text(
-        _REPLACED_ENTRY.replace("effects.empty_patch", "effects.new").replace(
-            "        claim_id: qualification.complete\n",
-            "        claim_id: qualification.complete\n      - namespace: set_metadata\n        claim_id: effects.empty_patch\n",
-        ),
-        "set_metadata",
-    )
-    current_backlog = _BACKLOG.replace(b"qualification.complete", b"effects.new")
-    backlog = parse_backlog_text(current_backlog.decode("utf-8"))
+    return f"schema_version: 1\noutstanding:\n{rows}additions: []\n".encode()
+
+
+def _inventoried(entry_text: str, backlog: bytes) -> EntryDocument:
+    """Parse the current entry and prove it passes the exact inventory before the base comparison."""
+    entry = parse_entry_text(entry_text, "set_metadata")
     owner = PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._dispatch", "get_tool_definitions"))
     snapshot = RegistrarSnapshot(("set_metadata",), (), (), (), (ToolKind.MUTATION,), (), (), (), (), (), (owner, owner, owner, owner))
-    assert len(check_inventory(snapshot, (current_entry,), backlog)) == 1
-    with pytest.raises(ValueError, match=r"duplicate replacement new identity: set_metadata/effects\.new"):
-        compare_named_base(repo, base, current_backlog, current_entries=(current_entry,))
+    assert len(check_inventory(snapshot, (entry,), parse_backlog_text(backlog.decode("utf-8")))) == 1
+    return entry
+
+
+def test_g4_one_to_one_replacement_accepted(tmp_path: Path) -> None:
+    repo, base = _repo(tmp_path)
+    backlog = _backlog_bytes("effects.single")
+    entry = _inventoried(_entry_text(_reviewed_row("effects.single", "qualification.complete")), backlog)
+    comparison = compare_named_base(repo, base, backlog, current_entries=(entry,))
+    assert comparison.added == frozenset({"set_metadata/effects.single"})
+    assert comparison.removed == frozenset({"set_metadata/qualification.complete"})
+
+
+def test_g4_one_to_many_split_accepted(tmp_path: Path) -> None:
+    repo, base = _repo(tmp_path)
+    backlog = _backlog_bytes("effects.split_a", "effects.split_b")
+    entry = _inventoried(
+        _entry_text(_reviewed_row("effects.split_a", "qualification.complete"), _reviewed_row("effects.split_b", "qualification.complete")),
+        backlog,
+    )
+    comparison = compare_named_base(repo, base, backlog, current_entries=(entry,))
+    assert comparison.added == frozenset({"set_metadata/effects.split_a", "set_metadata/effects.split_b"})
+    assert comparison.removed == frozenset({"set_metadata/qualification.complete"})
+
+
+def test_g4_many_to_one_merge_accepted(tmp_path: Path) -> None:
+    # A clean base: the second old claim is an ordinary reviewed claim with no replacement history.
+    base_backlog = _backlog_bytes("qualification.complete", "effects.previous")
+    repo, base = _repo(tmp_path, baseline=base_backlog, entry_text=_entry_text(_INVENTORY_ROW, _reviewed_row("effects.previous")))
+    backlog = _backlog_bytes("effects.merged")
+    entry = _inventoried(_entry_text(_reviewed_row("effects.merged", "qualification.complete", "effects.previous")), backlog)
+    comparison = compare_named_base(repo, base, backlog, current_entries=(entry,))
+    assert comparison.added == frozenset({"set_metadata/effects.merged"})
+    assert comparison.removed == frozenset({"set_metadata/qualification.complete", "set_metadata/effects.previous"})
+
+
+@pytest.mark.parametrize("invalid_last", [True, False], ids=["invalid-last", "invalid-first"])
+def test_g4_many_to_one_with_one_old_absent_from_base_refused(tmp_path: Path, invalid_last: bool) -> None:
+    repo, base = _repo(tmp_path)
+    olds = ("qualification.complete", "qualification.missing") if invalid_last else ("qualification.missing", "qualification.complete")
+    backlog = _backlog_bytes("effects.merged")
+    entry = _inventoried(_entry_text(_reviewed_row("effects.merged", *olds)), backlog)
+    with pytest.raises(
+        ValueError,
+        match=r"replacement must pair a removed base claim with an added current claim: "
+        r"set_metadata/qualification\.missing -> set_metadata/effects\.merged$",
+    ):
+        compare_named_base(repo, base, backlog, current_entries=(entry,))
+
+
+def test_g4_one_to_many_with_one_new_already_in_base_backlog_refused(tmp_path: Path) -> None:
+    # The only way to reach the pair check with a not-added new claim: the base backlog lists it but its base entry
+    # does not hold it (a consistent base gives `claim meaning changed` first; see the next test).
+    repo, base = _repo(tmp_path, baseline=_backlog_bytes("qualification.complete", "effects.split_b"))
+    backlog = _backlog_bytes("effects.split_a", "effects.split_b")
+    entry = _inventoried(
+        _entry_text(_reviewed_row("effects.split_a", "qualification.complete"), _reviewed_row("effects.split_b", "qualification.complete")),
+        backlog,
+    )
+    with pytest.raises(
+        ValueError,
+        match=r"replacement must pair a removed base claim with an added current claim: "
+        r"set_metadata/qualification\.complete -> set_metadata/effects\.split_b$",
+    ):
+        compare_named_base(repo, base, backlog, current_entries=(entry,))
+
+
+def test_g4_one_to_many_with_one_carried_new_claim_refused(tmp_path: Path) -> None:
+    base_backlog = _backlog_bytes("qualification.complete", "effects.split_b")
+    repo, base = _repo(tmp_path, baseline=base_backlog, entry_text=_entry_text(_INVENTORY_ROW, _reviewed_row("effects.split_b")))
+    backlog = _backlog_bytes("effects.split_a", "effects.split_b")
+    entry = _inventoried(
+        _entry_text(_reviewed_row("effects.split_a", "qualification.complete"), _reviewed_row("effects.split_b", "qualification.complete")),
+        backlog,
+    )
+    with pytest.raises(ValueError, match=r"claim meaning changed: set_metadata/effects\.split_b$"):
+        compare_named_base(repo, base, backlog, current_entries=(entry,))
+
+
+def test_g4_one_to_many_with_one_new_claim_absent_from_backlog_refused(tmp_path: Path) -> None:
+    repo, base = _repo(tmp_path)
+    entry = parse_entry_text(
+        _entry_text(_reviewed_row("effects.split_a", "qualification.complete"), _reviewed_row("effects.split_b", "qualification.complete")),
+        "set_metadata",
+    )
+    backlog = _backlog_bytes("effects.split_a")
+    owner = PythonOwnerRef(SymbolRef("elspeth.web.composer.tools._dispatch", "get_tool_definitions"))
+    snapshot = RegistrarSnapshot(("set_metadata",), (), (), (), (ToolKind.MUTATION,), (), (), (), (), (), (owner, owner, owner, owner))
+    with pytest.raises(BacklogMismatch) as mismatch:
+        check_inventory(snapshot, (entry,), parse_backlog_text(backlog.decode("utf-8")))
+    assert mismatch.value.missing == frozenset({ClaimRef(ToolId("set_metadata"), "effects.split_b")})
+    assert mismatch.value.unexpected == frozenset()
+    # The comparator refuses the same input on its own, at the pair that names the claim outside the backlog.
+    with pytest.raises(
+        ValueError,
+        match=r"replacement must pair a removed base claim with an added current claim: "
+        r"set_metadata/qualification\.complete -> set_metadata/effects\.split_b$",
+    ):
+        compare_named_base(repo, base, backlog, current_entries=(entry,))
+
+
+def test_g4_exact_duplicate_replacement_pair_refused(tmp_path: Path) -> None:
+    repo, base = _repo(tmp_path)
+    backlog = _backlog_bytes("effects.single")
+    entry = _inventoried(_entry_text(_reviewed_row("effects.single", "qualification.complete", "qualification.complete")), backlog)
+    with pytest.raises(
+        ValueError, match=r"duplicate replacement pair: set_metadata/qualification\.complete -> set_metadata/effects\.single$"
+    ):
+        compare_named_base(repo, base, backlog, current_entries=(entry,))
 
 
 def test_g4_duplicate_claim_in_yaml_refused() -> None:
@@ -320,6 +441,24 @@ def test_g4_duplicate_backlog_member_in_yaml_refused() -> None:
     duplicate = _BACKLOG.replace(b"additions: []", outstanding_rows + b"additions: []")
     with pytest.raises(ValueError, match="duplicate backlog or addition identity"):
         parse_backlog_text(duplicate.decode("utf-8"))
+
+
+def test_g4_backlog_namespace_mismatch_in_yaml_refused() -> None:
+    # The comparator's member key `tool/claim_id` relies on this: a claim cannot sit under another tool.
+    mismatched = _BACKLOG.replace(b"      namespace: set_metadata", b"      namespace: list_sources")
+    with pytest.raises(ValueError, match="backlog claim namespace differs from tool"):
+        parse_backlog_text(mismatched.decode("utf-8"))
+
+
+def test_g4_retained_base_member_without_base_entry_file_refused(tmp_path: Path) -> None:
+    # The tool -> claims relation is keyed by tool: a base member under this tool needs this tool's base entry file.
+    repo, _ = _repo(tmp_path)
+    _git(repo, "rm", "-q", "config/cicd/composer-tool-contracts/set_metadata.yaml")
+    _git(repo, "commit", "-qm", "drop base entry")
+    base = _git(repo, "rev-parse", "HEAD")
+    entry = _inventoried(_entry_text(_INVENTORY_ROW), _BACKLOG)
+    with pytest.raises(ValueError, match="retained base claim has no entry file"):
+        compare_named_base(repo, base, _BACKLOG, current_entries=(entry,))
 
 
 def test_g4_retained_exception_uses_base_witness(tmp_path: Path) -> None:
