@@ -947,6 +947,17 @@ session_operation_receipt_events_table = Table(
 #   Canonical pipeline rows use schema="pipeline_proposal_rejected.v1" with a
 #   closed reason_code and an optional durable dispatch binding; free-form
 #   request/provider/exception text is never persisted in the terminal event.
+#   Generic tool proposals use exactly one of two closed shapes, both written
+#   by ``protocol.ordinary_proposal_rejected_payload``:
+#   - {status="rejected"}: an ordinary rejection (user or system). This
+#     default shape carries no schema tag; it is read by exact equality only.
+#   - {schema="tool_proposal_rejected.v1", status="rejected",
+#     operation_status="failed", error_code="proposal_tool_not_eligible"}:
+#     the accept itself failed and no tool ran, because the stored tool cannot
+#     be accepted from a proposal. operation_status vocabulary: 'failed';
+#     error_code vocabulary: 'proposal_tool_not_eligible' (a registered
+#     composer error code). Readers dispatch on the tag; an untagged payload
+#     carrying these fields is refused, never inferred.
 proposal_events_table = Table(
     "proposal_events",
     metadata,
@@ -1356,7 +1367,10 @@ Index(
 # ``chat_messages.raw_content`` (B2): the session store is the private
 # audit-attribution surface; redaction governs the public projections, not
 # this table. ``error_code`` / ``message`` are extracted columns for
-# queryability (first coded validation entry, else the failure class).
+# queryability. For an argument error or plugin crash they hold the failure
+# class and its error message. For a failed tool result they hold the leading ``rejected_mutation``
+# entry as its producer stamped it (its code may be NULL); with no leading
+# refusal, the first coded validation entry, else the first entry.
 #
 # ``composition_state_id`` is the state that was CURRENT when the tool was
 # refused — a rejection commits no state of its own, so the linkage names the

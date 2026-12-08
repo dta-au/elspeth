@@ -16,6 +16,7 @@ from elspeth.contracts.composer_audit import ComposerToolStatus, PipelineDispatc
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json, is_lower_sha256_hex, stable_hash
+from elspeth.contracts.literal_values import literal_values
 from elspeth.web.compartments import is_compartment_id
 from elspeth.web.composer.authority_hashing import composer_authority_hash
 from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding
@@ -94,18 +95,7 @@ _PROPOSAL_COMPOSER_PROVENANCE_FIELDS = (
 )
 
 
-_PIPELINE_REJECTION_REASONS = frozenset(
-    {
-        "operator_rejected",
-        "candidate_executor_mismatch",
-        "validation_failed",
-        "no_change",
-        "policy_changed",
-        "base_conflict",
-        "request_cancelled",
-        "superseded",
-    }
-)
+_PIPELINE_REJECTION_REASONS = frozenset(literal_values(PipelineProposalRejectionReason))
 
 _PIPELINE_ACCEPTED_FIELDS = frozenset(
     {

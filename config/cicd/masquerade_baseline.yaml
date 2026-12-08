@@ -241,6 +241,15 @@ entries:
   classification: reflection-owned-table
   justification: Reconciles the owned ExecutionCounters through the closed CounterEffect.increments
     table used by the matching increment operation.
+- path: src/elspeth/engine/orchestrator/source_stream.py
+  qualname: managed_source_rows
+  kind: getattr
+  occurrences: 1
+  probe_shapes:
+  - 53910d3a497f687e2f57c125c2c1abde7b5a34486321aab0f8cc1433435e1b8e
+  classification: external-parse
+  justification: A source plugin can return any iterator. Its optional close method
+    is checked for callability before teardown.
 - path: src/elspeth/plugins/infrastructure/base.py
   qualname: BaseTransform.__init_subclass__
   kind: getattr_static

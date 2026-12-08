@@ -8,8 +8,8 @@ from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.secrets import ResolvedSecret, SecretInventoryItem
 from elspeth.web.composer.state import CompositionState, NodeSpec, PipelineMetadata
 from elspeth.web.composer.tools._common import ToolContext
-from elspeth.web.composer.tools.secrets import _execute_wire_secret_ref
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy, SecretWiringRule
+from tests.helpers.composer_tool_calls import call_declared_tool
 
 
 class _AvailableSecretService:
@@ -79,7 +79,8 @@ def test_wire_collector_target_authorized_by_transform_rule() -> None:
         )
     )
 
-    result = _execute_wire_secret_ref(
+    result = call_declared_tool(
+        "wire_secret_ref",
         {"name": "COLLECTOR_API_KEY", "target": "node", "target_id": "collect_pages", "option_key": "api_key"},
         state,
         _context(policy),
@@ -94,7 +95,8 @@ def test_wire_collector_target_without_policy_reaches_authorization_denial() -> 
     """An unallowlisted collector is denied by policy without mutation."""
     state = _collector_state()
 
-    result = _execute_wire_secret_ref(
+    result = call_declared_tool(
+        "wire_secret_ref",
         {"name": "COLLECTOR_API_KEY", "target": "node", "target_id": "collect_pages", "option_key": "api_key"},
         state,
         _context(None),

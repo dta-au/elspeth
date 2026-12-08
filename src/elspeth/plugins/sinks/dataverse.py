@@ -12,13 +12,14 @@ import re
 import urllib.parse
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Any, ClassVar, Literal, NamedTuple, Self
+from typing import Annotated, Any, ClassVar, Literal, NamedTuple, Self
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from elspeth.contracts import Determinism, PluginSchema
 from elspeth.contracts.contexts import LifecycleContext, SinkContext
 from elspeth.contracts.diversion import SinkWriteResult
+from elspeth.contracts.emitted_option import EmittedToOutput
 from elspeth.contracts.enums import CallType
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
@@ -27,6 +28,7 @@ from elspeth.contracts.plugin_assistance import PluginAssistance
 from elspeth.contracts.results import ArtifactDescriptor
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
+    FreshMemberReconcileCapability,
     MemberSinkEffectCapability,
     ResolvedSinkEffectMode,
     RestrictedSinkEffectContext,
@@ -205,7 +207,10 @@ class DataverseSinkConfig(DataPluginConfig):
     )
 
     # Field mapping (mandatory — no passthrough)
-    field_mapping: dict[str, str] = Field(
+    field_mapping: Annotated[
+        dict[str, str],
+        EmittedToOutput("the Dataverse sink writes these values as column names in the target table"),
+    ] = Field(
         ...,
         description="Pipeline field → Dataverse column mapping",
     )
@@ -338,7 +343,7 @@ class DataverseSinkConfig(DataPluginConfig):
 DataverseSinkConfig.model_rebuild()
 
 
-class DataverseSink(BaseSink, MemberSinkEffectCapability):
+class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCapability):
     """Write rows to Microsoft Dataverse via OData v4 REST API.
 
     Day-one supports upsert mode only (PATCH with alternate key).
@@ -348,7 +353,7 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability):
 
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:7bbae2e647bbbc3d"
+    source_file_hash: str | None = "sha256:5866ff265cf26788"
     determinism = Determinism.EXTERNAL_CALL
     config_model = DataverseSinkConfig
     idempotent = True  # PATCH upsert is idempotent — safe for retries and crash recovery (engine does not yet read this flag)
@@ -780,6 +785,26 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability):
         ctx: RestrictedSinkEffectContext,
     ) -> SinkEffectReconcileResult:
         del ctx
+        return self._reconcile_member_lookup(plan, member, effect_input, fresh=False)
+
+    def reconcile_fresh_member_effect(
+        self,
+        plan: SinkEffectPlan,
+        member: SinkEffectMember,
+        effect_input: SinkEffectPipelineMembersInput,
+        ctx: RestrictedSinkEffectContext,
+    ) -> SinkEffectReconcileResult:
+        del ctx
+        return self._reconcile_member_lookup(plan, member, effect_input, fresh=True)
+
+    def _reconcile_member_lookup(
+        self,
+        plan: SinkEffectPlan,
+        member: SinkEffectMember,
+        effect_input: SinkEffectPipelineMembersInput,
+        *,
+        fresh: bool,
+    ) -> SinkEffectReconcileResult:
         if self._client is None:
             raise FrameworkBugError("Dataverse client is unavailable — on_start() was not called")
         url, expected, descriptor = self._validate_member_effect(plan, member, effect_input)
@@ -795,6 +820,8 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability):
             return SinkEffectReconcileResult.unknown(evidence=self._member_group_evidence(plan, "ambiguous"))
         exact = all(_reconciled_property_matches(response, key, value) for key, value in expected.items())
         if not exact:
+            if fresh:
+                return SinkEffectReconcileResult.not_applied(evidence=self._member_group_evidence(plan, "divergent_unwritten"))
             return SinkEffectReconcileResult.unknown(evidence=self._member_group_evidence(plan, "divergent"))
         return SinkEffectReconcileResult.applied(
             descriptor,

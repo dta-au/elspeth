@@ -32,6 +32,7 @@ from fastapi.responses import JSONResponse
 from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.web.auth.middleware import get_current_user, require_pipeline_user
 from elspeth.web.auth.models import UserIdentity
+from elspeth.web.composer.state import CompositionRestoreError
 from elspeth.web.coordination.contracts import SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.middleware.rate_limit import (
@@ -41,7 +42,7 @@ from elspeth.web.middleware.rate_limit import (
 )
 from elspeth.web.sessions.ownership import verify_session_ownership
 from elspeth.web.sessions.protocol import SessionServiceProtocol
-from elspeth.web.shareable_reviews.importer import ImportNotAllowedError, import_shared_snapshot
+from elspeth.web.shareable_reviews.importer import ImportNotAllowedError, import_shared_snapshot, unreadable_shared_composition
 from elspeth.web.shareable_reviews.models import (
     MarkReadyForReviewRequest,
     MarkReadyForReviewResponse,
@@ -240,6 +241,8 @@ def create_shareable_reviews_router() -> APIRouter:
         ``PayloadNotFoundError`` (token verifies but the payload-store
         blob has been reaped under retention) → 404 with a message
         directing the recipient to request a fresh link.
+        ``CompositionRestoreError`` (the stored snapshot cannot be read)
+        → the same 422 the import route answers.
         """
         await rate_limiter.check(user.user_id)
         service: ShareableReviewService = request.app.state.shareable_review_service
@@ -252,6 +255,8 @@ def create_shareable_reviews_router() -> APIRouter:
                 status_code=404,
                 detail="Shared snapshot is no longer available; ask the sender for a fresh link",
             ) from None
+        except CompositionRestoreError as exc:
+            raise unreadable_shared_composition(exc) from exc
         return JSONResponse(
             content=result.model_dump(mode="json"),
             headers={"Cache-Control": _NO_STORE},

@@ -604,7 +604,7 @@ class TestTransformErrorSinkRouting:
 # ===========================================================================
 
 
-def _make_minimal_settings(tmp_path: Path, *, config_hash_override: str | None = None) -> Path:
+def _make_minimal_settings(tmp_path: Path, *, config_hash_override: str | None = None, dump_to_jsonl: bool = False) -> Path:
     """Write a minimal settings.yaml and return the path.
 
     The config_hash stored in the run row is whatever ``stable_hash(resolve_config(settings))``
@@ -635,7 +635,7 @@ def _make_minimal_settings(tmp_path: Path, *, config_hash_override: str | None =
                 },
             },
         },
-        "landscape": {"url": f"sqlite:///{tmp_path / 'landscape.db'}"},
+        "landscape": {"url": f"sqlite:///{tmp_path / 'landscape.db'}", "dump_to_jsonl": dump_to_jsonl},
         "payload_store": {"backend": "filesystem", "base_path": str(tmp_path / "payloads")},
     }
     (tmp_path / "payloads").mkdir(mode=0o700, exist_ok=True)
@@ -644,7 +644,7 @@ def _make_minimal_settings(tmp_path: Path, *, config_hash_override: str | None =
     return settings_path
 
 
-def _seed_joinable_completed_pipeline_run(tmp_path: Path) -> tuple[Path, str]:
+def _seed_joinable_completed_pipeline_run(tmp_path: Path, *, dump_to_jsonl: bool = False) -> tuple[Path, str]:
     """Run a real pipeline, then reopen it as RUNNING under a live leader seat so join admits a follower.
 
     The real run registers the graph, sources and edges that join checks.
@@ -656,7 +656,7 @@ def _seed_joinable_completed_pipeline_run(tmp_path: Path) -> tuple[Path, str]:
     from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
     from elspeth.core.landscape.schema import runs_table
 
-    settings_path = _make_minimal_settings(tmp_path)
+    settings_path = _make_minimal_settings(tmp_path, dump_to_jsonl=dump_to_jsonl)
     initial = runner.invoke(app, ["run", "--settings", str(settings_path), "--execute"])
     assert initial.exit_code == 0, initial.output
     db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}", create_tables=False)
@@ -729,6 +729,31 @@ def _seed_running_run(
                 )
     finally:
         db.close()
+
+
+def _assert_joined_worker_departed_once(tmp_path: Path, worker_id: str) -> None:
+    from sqlalchemy import select
+
+    from elspeth.core.landscape import LandscapeDB
+    from elspeth.core.landscape.schema import run_coordination_events_table, run_workers_table
+
+    db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}", create_tables=False)
+    try:
+        with db.engine.connect() as conn:
+            status = conn.execute(select(run_workers_table.c.status).where(run_workers_table.c.worker_id == worker_id)).scalar_one()
+            events = (
+                conn.execute(
+                    select(run_coordination_events_table.c.event_type)
+                    .where(run_coordination_events_table.c.worker_id == worker_id)
+                    .order_by(run_coordination_events_table.c.seq)
+                )
+                .scalars()
+                .all()
+            )
+    finally:
+        db.close()
+    assert status == "departed"
+    assert events == ["worker_register", "worker_depart"]
 
 
 class TestJoinCommand:
@@ -829,29 +854,14 @@ class TestJoinCommand:
 
         settings_path, run_id = _seed_joinable_completed_pipeline_run(tmp_path)
 
-        # Stub build_follower_processor to return a no-op spec'd mock so the
-        # drain loop exits immediately.  This tests: admission → worker_id minted
-        # → follower built → run() called → clean departure path → exit 0.
-        from unittest.mock import create_autospec
+        with patch("elspeth.engine.orchestrator.follower.FollowerProcessor._drain_loop", autospec=True, return_value=None):
+            result = runner.invoke(app, ["join", run_id, "--settings", str(settings_path), "--format", "json"])
 
-        from elspeth.engine.orchestrator.follower import FollowerProcessor
-
-        mock_follower = create_autospec(FollowerProcessor, instance=True)
-        mock_follower.run.return_value = None  # Immediate clean exit
-
-        with patch(
-            "elspeth.engine.orchestrator.follower.build_follower_processor",
-            return_value=mock_follower,
-        ):
-            result = runner.invoke(
-                app,
-                ["join", run_id, "--settings", str(settings_path)],
-            )
-
-        assert result.exit_code == 0, f"Expected exit 0 but got {result.exit_code}.\nOutput:\n{result.output}"
-        combined = result.output
-        # Should mention the run was joined and departed cleanly.
-        assert run_id in combined
+        assert result.exit_code == 0, result.output
+        joined, departed = [json.loads(line) for line in result.stdout.splitlines()]
+        assert (joined["event"], departed["event"]) == ("joined", "departed")
+        assert joined["worker_id"] == departed["worker_id"]
+        _assert_joined_worker_departed_once(tmp_path, joined["worker_id"])
 
     @pytest.mark.parametrize(
         "status_value",
@@ -896,6 +906,39 @@ class TestJoinCommand:
                 assert departed[0]["run_status"] == status_value
                 assert type(departed[0]["message"]) is str and departed[0]["message"]
                 assert departed[0]["run_id"] == run_id
+
+    @pytest.mark.parametrize(
+        ("failure_site", "expected_exit", "diagnostic"),
+        [
+            ("payloads", 1, "Payload directory not found"),
+            ("journal", 4, "worker journal unavailable"),
+            ("processor", 4, "AuditIntegrityError"),
+        ],
+    )
+    def test_join_setup_failure_departs_admitted_worker(
+        self, tmp_path: Path, failure_site: str, expected_exit: int, diagnostic: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from elspeth.cli import app
+        from elspeth.contracts.errors import AuditIntegrityError
+
+        settings_path, run_id = _seed_joinable_completed_pipeline_run(tmp_path, dump_to_jsonl=failure_site == "journal")
+        if failure_site == "payloads":
+            (tmp_path / "payloads").rename(tmp_path / "offline-payloads")
+        elif failure_site == "journal":
+            monkeypatch.setattr("elspeth.core.landscape.database.LandscapeJournal", _CallRecorder(side_effect=OSError(diagnostic)))
+        else:
+            monkeypatch.setattr(
+                "elspeth.engine.orchestrator.follower.build_follower_processor",
+                _CallRecorder(side_effect=AuditIntegrityError("invalid follower graph")),
+            )
+        result = runner.invoke(app, ["join", run_id, "--settings", str(settings_path), "--format", "json"])
+
+        assert result.exit_code == expected_exit, result.output
+        joined = json.loads(result.stdout)
+        assert joined["event"] == "joined"
+        assert diagnostic in result.stderr
+
+        _assert_joined_worker_departed_once(tmp_path, joined["worker_id"])
 
     def test_join_startup_failure_departs_admitted_worker_and_cleans_plugins(self, tmp_path: Path) -> None:
         """Partial follower startup cleans only plugins whose on_start completed."""

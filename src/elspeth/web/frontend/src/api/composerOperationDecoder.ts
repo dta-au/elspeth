@@ -132,11 +132,21 @@ function decodeTerminalMessage(value: unknown, sessionId: string, role: "assista
   if (!Array.isArray(message.segments) || (message.tool_calls !== null && !Array.isArray(message.tool_calls))) throw new ComposerOperationDecodeError("Invalid final lists");
   if (role === "system" && message.tool_calls !== null) throw new ComposerOperationDecodeError("Recovery receipt cannot carry tool calls");
   if (Array.isArray(message.tool_calls)) for (const value of message.tool_calls) {
-    const call = exactRecord(value, ["id", "type", "function", "outcome", "applied_state_version", "related_proposal_id"], ["id", "type", "function"]);
+    const call = exactRecord(value, ["id", "type", "function", "outcome", "applied_state_version", "related_proposal_id", "rejection"], ["id", "type", "function"]);
     text(call.id); text(call.type);
     const fn = exactRecord(call.function, ["name", "arguments"]); text(fn.name); text(fn.arguments);
     if (call.outcome !== undefined && !["applied", "rejected", "failed", "cancelled", "completed"].includes(text(call.outcome))) throw new ComposerOperationDecodeError("Invalid tool outcome");
-    if (call.applied_state_version !== undefined && call.applied_state_version !== null) integer(call.applied_state_version, 1);
+    if (call.applied_state_version !== undefined && call.applied_state_version !== null) {
+      if (call.outcome !== "applied") throw new ComposerOperationDecodeError("Unapplied tool call has an applied version");
+      integer(call.applied_state_version, 1);
+    }
+    if (call.rejection !== undefined) {
+      if (call.outcome !== "rejected") throw new ComposerOperationDecodeError("Tool rejection lacks a rejected outcome");
+      const rejection = exactRecord(call.rejection, ["error_code", "guidance"]);
+      text(rejection.error_code);
+      if (!Array.isArray(rejection.guidance) || rejection.guidance.length !== 2) throw new ComposerOperationDecodeError("Invalid tool rejection guidance");
+      text(rejection.guidance[0]); text(rejection.guidance[1]);
+    }
     if (call.related_proposal_id !== undefined && call.related_proposal_id !== null) canonicalUuid(call.related_proposal_id);
   }
   if (message.rejection !== undefined && message.rejection !== null) throw new ComposerOperationDecodeError("Assistant cannot carry a tool rejection");

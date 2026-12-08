@@ -483,15 +483,22 @@ class TestPendingTokenConsumption:
 
         assert pending_tokens == {"output": []}
 
-    def test_callback_flush_failure_keeps_group_pending(self) -> None:
+    @pytest.mark.parametrize("prior_group_written", [False, True])
+    def test_callback_flush_failure_keeps_group_pending(self, prior_group_written: bool) -> None:
         """Groups are retained when post-sink callback flush fails."""
         from elspeth.engine.executors.sink import DiversionCounts
+
+        flushes = 0
 
         class _FailingFlushCallback:
             def __call__(self, _token: TokenInfo) -> None:
                 return None
 
             def flush(self) -> None:
+                nonlocal flushes
+                flushes += 1
+                if prior_group_written and flushes == 1:
+                    return
                 raise RuntimeError("checkpoint flush failed")
 
         orchestrator = self._make_orchestrator()
@@ -501,6 +508,9 @@ class TestPendingTokenConsumption:
         tok = make_token_info(token_id="tok-1")
         pending_pair = (tok, _completed_pending())
         pending_tokens = {"output": [pending_pair]}
+        if prior_group_written:
+            # FAILURE sorts before SUCCESS despite its later intake position.
+            pending_tokens["output"].append((make_token_info(token_id="tok-2"), _quarantined_pending(error_hash="first")))
 
         def write_side_effect(*, tokens, on_token_written, **_kwargs):
             assert on_token_written is not None
@@ -526,6 +536,7 @@ class TestPendingTokenConsumption:
                 )
 
         assert pending_tokens == {"output": [pending_pair]}
+        assert flushes == 1 + int(prior_group_written)
 
 
 @pytest.mark.parametrize(

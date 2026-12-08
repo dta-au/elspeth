@@ -83,6 +83,7 @@ def test_web_auth_event_export_authorization(request: pytest.FixtureRequest, fro
             plugin_snapshot=PluginAvailabilitySnapshot.for_trained_operator(create_catalog_service()),
             executable_config=config,
             audit_safe_config=config,
+            admitted_secret_sites=None,
         )
         if frozen
         else None

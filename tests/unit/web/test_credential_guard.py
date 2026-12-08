@@ -15,7 +15,7 @@ from elspeth.web.composer.prompt_guard import prompt_guard_user_scope
 from elspeth.web.composer.provider_gateway import ProviderGateway
 from elspeth.web.composer.provider_quota import ProviderCallCustody, ProviderInvocationFamily, ProviderInvocationOwner
 from elspeth.web.composer.service import ComposerServiceImpl
-from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.state import CompositionRestoreError, CompositionState
 from elspeth.web.credential_guard import (
     CredentialMaterialRefused,
     credential_material_tool_arguments_projection,
@@ -235,12 +235,8 @@ async def test_gateway_patch_context_is_not_sent_to_provider(monkeypatch: pytest
     assert "credential_state" not in requests[0]
 
 
-@pytest.mark.parametrize("component_type", ["source", "transform", "sink"])
-@pytest.mark.parametrize("plugin", [[], {}], ids=["list", "mapping"])
-@pytest.mark.parametrize("credential", [False, True], ids=["ordinary", "credential"])
-def test_state_guard_scans_components_before_malformed_plugin_admission(component_type: str, plugin: object, credential: bool) -> None:
-    options = {"api_key": "sk-" + "a" * 24} if credential else {}
-    component = {"plugin": plugin, "options": options}
+def _guard_component_payload(component_type: str, plugin: object, *, option_values: dict[str, str]) -> dict[str, Any]:
+    component = {"plugin": plugin, "options": option_values}
     state_data: dict[str, Any] = {
         "sources": {},
         "nodes": [],
@@ -257,13 +253,56 @@ def test_state_guard_scans_components_before_malformed_plugin_admission(componen
         ]
     else:
         state_data["outputs"] = [{"name": "output", "on_write_failure": "discard", **component}]
-    state = CompositionState.from_dict(state_data)
+    return state_data
+
+
+@pytest.mark.parametrize(("component_type", "plugin"), [("source", "csv"), ("transform", "field_mapper"), ("sink", "json")])
+@pytest.mark.parametrize("credential", [False, True], ids=["ordinary", "credential"])
+def test_state_guard_scans_admitted_components(component_type: str, plugin: str, credential: bool) -> None:
+    synthetic = "sk-" + "a" * 24
+    options = {"api_key": synthetic} if credential else {"note": "ordinary"}
+    state = CompositionState.from_dict(_guard_component_payload(component_type, plugin, option_values=options))
 
     if credential:
-        with pytest.raises(CredentialMaterialRefused):
+        with pytest.raises(CredentialMaterialRefused) as refusal:
             require_no_credential_material_in_state(state, surface="test_surface")
+        assert synthetic not in str(refusal.value)
+        assert synthetic not in json.dumps(refusal.value.to_payload())
     else:
         require_no_credential_material_in_state(state, surface="test_surface")
+
+
+@pytest.mark.parametrize(("component_type", "field"), [("source", "source"), ("transform", "node"), ("sink", "output")])
+@pytest.mark.parametrize("plugin", [[], {}], ids=["list", "mapping"])
+@pytest.mark.parametrize("credential", [False, True], ids=["ordinary", "credential"])
+def test_malformed_component_plugins_are_rejected_at_restore_and_do_not_hide_tool_wire_credentials(
+    component_type: str, field: str, plugin: object, credential: bool
+) -> None:
+    synthetic = "sk-" + "a" * 24
+    options = {"api_key": synthetic} if credential else {"note": "ordinary"}
+    stored = _guard_component_payload(component_type, plugin, option_values=options)
+
+    with pytest.raises(CompositionRestoreError) as restore:
+        CompositionState.from_dict(stored)
+    assert str(restore.value) == f"{field}.plugin must be text"
+
+    # The provider's raw tool-argument scan is independent of stored-state
+    # admission. A malformed plugin must not hide options from that scan.
+    arguments = {name: stored[name] for name in ("sources", "nodes", "edges")}
+    arguments["outputs"] = [
+        {("sink_name" if key == "name" else key): value for key, value in output.items()} for output in stored["outputs"]
+    ]
+    wire = json.dumps(arguments)
+    if credential:
+        with pytest.raises(CredentialMaterialRefused) as refusal:
+            require_no_credential_material_in_tool_wire("set_pipeline", wire, surface="composer_tool_wire")
+        payload = refusal.value.to_payload()
+        assert payload["failure_code"] == "credential_material_rejected"
+        assert payload["surface"] == "composer_tool_wire"
+        assert synthetic not in str(refusal.value)
+        assert synthetic not in json.dumps(payload)
+    else:
+        require_no_credential_material_in_tool_wire("set_pipeline", wire, surface="composer_tool_wire")
 
 
 def test_state_guard_still_scans_database_url_as_a_credential_field() -> None:
@@ -409,19 +448,26 @@ def test_blob_body_content_remains_outside_control_plane_admission() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "target",
+    (
+        {"kind": "node_option", "node_id": "code_themes", "option": "prompt_template"},
+        {"kind": "prompt_part", "node_id": "code_themes", "part_index": 0},
+    ),
+)
 @pytest.mark.parametrize("fragment", ("old", "replacement"))
-def test_inline_substring_fragments_remain_in_credential_projection(fragment: str) -> None:
+def test_inline_substring_fragments_remain_in_credential_projection(target: dict[str, str | int], fragment: str) -> None:
     candidate = "sk-" + "a" * 24
     edit = {"old": "benign", "replacement": "clean", "replace_all": False}
     edit[fragment] = candidate
     arguments = {
-        "target": {"kind": "node_option", "node_id": "code_themes", "option": "prompt_template"},
+        "target": target,
         "edits": [edit],
     }
     projected = credential_material_tool_arguments_projection("change_substring", arguments)
-    assert projected["edits"][0][fragment] == candidate
+    assert projected == arguments
     with pytest.raises(CredentialMaterialRefused):
-        require_no_credential_material_for_tool("change_substring", arguments, surface="test_surface")
+        require_no_credential_material_for_tool("change_substring", arguments, surface="composer_tool_arguments")
 
 
 def test_benign_inline_substring_edit_passes_credential_projection() -> None:
@@ -433,16 +479,16 @@ def test_benign_inline_substring_edit_passes_credential_projection() -> None:
     require_no_credential_material_for_tool("change_substring", arguments, surface="test_surface")
 
 
-def test_blob_substring_fragments_keep_data_plane_exclusion() -> None:
+def test_invalid_blob_substring_fragments_are_scanned_by_credential_guard() -> None:
     candidate = "sk-" + "a" * 24
     arguments = {
         "target": {"kind": "blob", "blob_id": "test-blob"},
         "edits": [{"old": candidate, "replacement": candidate, "replace_all": False}],
     }
     projected = credential_material_tool_arguments_projection("change_substring", arguments)
-    assert projected["edits"][0]["old"] == "<data-plane-content>"
-    assert projected["edits"][0]["replacement"] == "<data-plane-content>"
-    require_no_credential_material_for_tool("change_substring", arguments, surface="test_surface")
+    assert projected == arguments
+    with pytest.raises(CredentialMaterialRefused):
+        require_no_credential_material_for_tool("change_substring", arguments, surface="composer_tool_arguments")
 
 
 def test_wire_secret_ref_scans_the_option_name_without_treating_it_as_a_secret_value() -> None:

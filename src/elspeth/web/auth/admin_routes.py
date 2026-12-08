@@ -21,7 +21,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from elspeth.core.landscape.auth_audit_repository import AUTH_AUDIT_PRINCIPAL_MAX_LENGTH
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.auth.local import LocalAuthCredentialChanged, LocalAuthProvider, LocalAuthRegistrationConflict
-from elspeth.web.auth.middleware import get_current_user
+from elspeth.web.auth.middleware import get_current_user, user_bearer
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.auth.routes import _mark_sensitive_auth_response_uncacheable
 from elspeth.web.config import WebSettings
@@ -170,7 +170,7 @@ async def _require_local_account_admin(request: Request) -> UserIdentity:
 
 def create_dev_admin_router() -> APIRouter:
     """Create the local account management router."""
-    router = APIRouter(prefix="/api/auth/admin/users", tags=["dev-admin"])
+    router = APIRouter(prefix="/api/auth/admin/users", tags=["dev-admin"], dependencies=[Depends(user_bearer)])
 
     @router.get("", response_model=UserListResponse)
     async def list_users(

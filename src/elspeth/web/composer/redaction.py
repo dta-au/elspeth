@@ -2332,13 +2332,6 @@ class PromptPartSubstringTarget(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
-class BlobSubstringTarget(BaseModel):
-    kind: Literal["blob"]
-    blob_id: str
-
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-
 class SubstringEditModel(BaseModel):
     old: Annotated[str, Sensitive(summarizer=_summarize_inline_blob_content)]
     replacement: Annotated[str, Sensitive(summarizer=_summarize_inline_blob_content)]
@@ -2348,7 +2341,7 @@ class SubstringEditModel(BaseModel):
 
 
 class ChangeSubstringArgumentsModel(BaseModel):
-    target: Annotated[NodeOptionSubstringTarget | PromptPartSubstringTarget | BlobSubstringTarget, Field(discriminator="kind")]
+    target: Annotated[NodeOptionSubstringTarget | PromptPartSubstringTarget, Field(discriminator="kind")]
     expected_sha256: str
     expected_state_id: str | None = None
     edits: list[SubstringEditModel] = Field(min_length=1, max_length=32)
@@ -3123,30 +3116,15 @@ def _summarize_blob_content(content: str) -> str:
     return "<redacted-blob-content>"
 
 
-class _AffectedConsumerShadowModel(BaseModel):
-    """Redaction shadow for ``_AffectedConsumer`` (tools/_common.py).
-
-    One pipeline-structural scalar string, the consumer's node id; it carries
-    no operator payload.
-    """
-
-    id: str
-
-    model_config = ConfigDict(extra="forbid")
-
-
 class _GraphRepairSuggestionShadowModel(BaseModel):
     """Redaction shadow for ``_GraphRepairSuggestion`` (tools/_common.py).
 
-    Mirrors a serialized ``graph_repair_suggestions[*]`` dict: the facts of one
-    duplicate consumer. Every field is a structural scalar or a list of
-    :class:`_AffectedConsumerShadowModel`; there is no open-carrier leaf.
+    Mirrors a serialized ``graph_repair_suggestions[*]`` dict. Both fields
+    are scalar strings. Only validation errors name connections and readers.
     """
 
     code: str
-    connection: str
     reason: str
-    affected_consumers: list[_AffectedConsumerShadowModel]
 
     model_config = ConfigDict(extra="forbid")
 

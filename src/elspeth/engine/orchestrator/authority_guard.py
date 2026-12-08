@@ -2,6 +2,8 @@
 
 from collections.abc import Callable
 
+from elspeth.engine._tier_1_chain import raise_keeping_own_links, tier_1_error_in_chain
+
 
 class CallerAuthorityGuard:
     """Latch caller refusal separately from processing failures.
@@ -25,8 +27,11 @@ class CallerAuthorityGuard:
                 self._failure = exc
                 raise
 
-    def release_on_loss(self, release: Callable[[], object]) -> None:
-        """Call only after stopping heartbeat; never synthesize a terminal result."""
+    @property
+    def lost(self) -> bool:
+        return self._failure is not None
+
+    def raise_on_loss(self, pending: BaseException) -> None:
         if self._failure is not None:
-            release()
-            raise self._failure
+            integrity_failure = tier_1_error_in_chain(pending)
+            raise_keeping_own_links(self._failure if integrity_failure is None else integrity_failure)

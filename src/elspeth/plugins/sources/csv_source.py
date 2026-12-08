@@ -32,7 +32,7 @@ from elspeth.plugins.infrastructure.config_base import CSVDelimiter, TabularSour
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.text_decoding import decoding_codec
 from elspeth.plugins.sources._schema_admission import admit_source_row
-from elspeth.plugins.sources.field_normalization import ExternalHeaderError, FieldResolution, resolve_field_names
+from elspeth.plugins.sources.field_normalization import ExternalHeaderError, FieldResolution, UnencodableHeaderError, resolve_field_names
 
 _DECODE_CHUNK_BYTES = 64 * 1024
 _LINE_TERMINATOR = re.compile(r"\r\n|\r|\n")
@@ -163,7 +163,7 @@ class CSVSource(BaseSource):
     name = "csv"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:371b7d169533bae2"
+    source_file_hash: str | None = "sha256:3c99cd516232f5c0"
     # Structural observed-cell fact (elspeth-e6e552ce34): csv.reader yields
     # strings, and observed schemas preserve parsed cells untouched (module
     # docstring), so under mode: observed EVERY emitted cell is str by
@@ -474,6 +474,9 @@ class CSVSource(BaseSource):
                 field_mapping=self._field_mapping,
                 columns=self._columns,
             )
+        except UnencodableHeaderError:
+            # The single file header supplies the original spelling for every row.
+            raise
         except ExternalHeaderError as e:
             # ExternalHeaderError is only raised on the normalization path, which
             # resolve_field_names takes exclusively when raw_headers is not None.
@@ -652,6 +655,7 @@ class CSVSource(BaseSource):
                     if self._on_validation_failure != "discard":
                         yield SourceRow.quarantined(
                             row=validated_row,
+                            header_contract=self._field_resolution.quarantine_headers(validated_row),
                             error=str(exc),
                             destination=self._on_validation_failure,
                             source_row_index=row_num - 1,
@@ -677,6 +681,7 @@ class CSVSource(BaseSource):
                     yield SourceRow.quarantined(
                         row=row,
                         error=error_text,
+                        header_contract=self._field_resolution.quarantine_headers(row),
                         destination=self._on_validation_failure,
                         source_row_index=row_num - 1,
                     )
@@ -732,16 +737,21 @@ class CSVSource(BaseSource):
                     "Never generate headerless CSV — the audit trail and downstream contracts need the header to be self-describing.",
                     "columns tells CSVSource how to parse headerless rows, but downstream DAG validation still needs a field contract.",
                     "For uploaded/path-bound CSV, an inspected header is only a sample: you must not author schema.guaranteed_fields.",
-                    "Declare a flexible/fixed runtime contract with non-optional schema.fields, or retain observed mode and request_interpretation_review(kind='source_data_contract'), omit llm_draft, and let the user acknowledge the server-computed promise.",
+                    "Declare a flexible/fixed runtime contract with non-optional schema.fields. In observed mode, call "
+                    "request_interpretation_review with affected_node_id='source', kind='source_data_contract', "
+                    "user_term='source_data_contract'; let the server supply the draft the user acknowledges.",
                     "This review requires the intended source and demanding consumers to be saved already; it cannot review a rejected candidate or a scaffold without those consumers.",
                     "For a rejected full replacement, prefer an explicit runtime contract.",
                     "Composer-authored content receives verified guarantees through source binding.",
                     "CSV source options do not have url_field; if a downstream web_scrape needs URLs, keep the URL column in the CSV schema and set url_field on the web_scrape node.",
                     "If you authored CSV rows or chose source values for this CSV, bind the exact artifact as a blob-backed source, stage invented_source on source.options.interpretation_requirements.",
-                    "Then call request_interpretation_review with affected_node_id='source' and omit llm_draft; the server uses the exact staged source draft, avoiding newline or escaping drift.",
+                    "Then call request_interpretation_review with affected_node_id='source', kind='invented_source', the "
+                    "staged source's exact user_term, and let the server supply the draft; the server uses the exact "
+                    "staged source draft, avoiding newline or escaping drift.",
                     "For source-level interpretation reviews, source is not a transform node; do not search nodes[] for source before calling the review tool.",
                     "Excel-exported CSVs are often cp1252 or have a UTF-16 BOM — verify encoding before pinning schema.",
-                    "Set on_validation_failure deliberately: a sink name quarantines invalid rows; 'discard' drops them with audit. Raw CSV config requires it; set_pipeline and set_source_from_blob default to discard when it is omitted.",
+                    "Raw CSV config and set_pipeline require on_validation_failure (a quarantine sink name or 'discard' for audited drops). "
+                    "With set_source_from_blob, provide it for a new source or omit it to keep the existing source's route.",
                 ),
             )
         return None

@@ -7,6 +7,7 @@ from typing import ClassVar, TypedDict
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, AggregationMemberAction, TerminalOutcome, TerminalPath
 from elspeth.contracts.freeze import require_int
+from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.node_state_context import NodeStateContext
 
 
@@ -126,6 +127,7 @@ class CommittedCoalesceResidual:
     coalesce_name: str
     row_id: str
     result_token_id: str
+    result_lineage_path: tuple[LineageFrame, ...]
     result_join_group_id: str
     token_data_ref: str
     step_in_pipeline: int

@@ -48,6 +48,7 @@ from elspeth.web.composer.advisor_audit import (
     AdvisorCheckpointPassRecord,
     AdvisorTerminalBlockReason,
     AdvisorTerminalPublication,
+    AdvisorUnrenderedFailureClass,
     persist_advisor_checkpoint_pass,
     persist_advisor_terminal_publication,
 )
@@ -263,9 +264,7 @@ def _parse_advisor_checkpoint_guidance(guidance: str, *, phase: AdvisorCheckpoin
 # "malformed". Rendered reasons (publication_withheld and the flagged ones)
 # carry an ok verdict and do not reach the unrendered composers; they keep the
 # value the previous fall-through gave them.
-_UNRENDERED_FAILURE_CLASS_BY_REASON: Final[
-    Mapping[str, Literal["unavailable", "request_rejected", "malformed", "budget_exhausted", "prior_call_cost_unknown"]]
-] = MappingProxyType(
+_UNRENDERED_FAILURE_CLASS_BY_REASON: Final[Mapping[AdvisorTerminalBlockReason, AdvisorUnrenderedFailureClass]] = MappingProxyType(
     {
         "unavailable": "unavailable",
         "request_rejected": "request_rejected",
@@ -280,9 +279,22 @@ _UNRENDERED_FAILURE_CLASS_BY_REASON: Final[
 )
 
 
-def _unrendered_failure_class(
-    reason: AdvisorTerminalBlockReason,
-) -> Literal["unavailable", "request_rejected", "malformed", "budget_exhausted", "prior_call_cost_unknown"]:
+_BLOCK_CAUSE_BY_REASON: Final[Mapping[AdvisorTerminalBlockReason, AdvisorBlockCause]] = MappingProxyType(
+    {
+        "unavailable": AdvisorBlockCause.UNAVAILABLE,
+        "request_rejected": AdvisorBlockCause.REQUEST_REJECTED,
+        "malformed": AdvisorBlockCause.MALFORMED,
+        "budget_exhausted": AdvisorBlockCause.BUDGET_EXHAUSTED,
+        "prior_call_cost_unknown": AdvisorBlockCause.PRIOR_CALL_COST_UNKNOWN,
+        "publication_withheld": AdvisorBlockCause.PUBLICATION_REJECTED,
+        "flagged_unrepairable": AdvisorBlockCause.MESSAGE_REJECTED,
+        "flagged_final_pass": AdvisorBlockCause.GRAPH_REJECTED,
+        "flagged_no_repair": AdvisorBlockCause.GRAPH_REJECTED,
+    }
+)
+
+
+def _unrendered_failure_class(reason: AdvisorTerminalBlockReason) -> AdvisorUnrenderedFailureClass:
     if reason not in _UNRENDERED_FAILURE_CLASS_BY_REASON:
         raise AuditIntegrityError(f"END block reason {reason!r} has no unrendered verdict class")
     return _UNRENDERED_FAILURE_CLASS_BY_REASON[reason]
@@ -543,7 +555,7 @@ class AdvisorCheckpointOwner:
         (timeouts, auth errors, malformed responses) just as cleanly as
         the success path. The outer ``ComposerToolInvocation`` record is
         the caller's responsibility: success and recognised provider failure
-        close with ``finish_success`` because both are explicit tool feedback;
+        close with ``finish_advisor_disposition`` because both are explicit tool feedback;
         an unclassified first-party failure closes with
         ``finish_plugin_crash`` and propagates after P4.
 
@@ -1200,17 +1212,7 @@ class AdvisorCheckpointOwner:
         # a reviewer's note, so it carries none.
         step_ids = _advisor_policy.validated_advisor_step_ids(state, verdict.affected_step_ids)
         note = None if verdict.findings_backend_authored else verdict.note
-        cause = {
-            "unavailable": AdvisorBlockCause.UNAVAILABLE,
-            "request_rejected": AdvisorBlockCause.REQUEST_REJECTED,
-            "malformed": AdvisorBlockCause.MALFORMED,
-            "budget_exhausted": AdvisorBlockCause.BUDGET_EXHAUSTED,
-            "prior_call_cost_unknown": AdvisorBlockCause.PRIOR_CALL_COST_UNKNOWN,
-            "publication_withheld": AdvisorBlockCause.PUBLICATION_REJECTED,
-            "flagged_unrepairable": AdvisorBlockCause.MESSAGE_REJECTED,
-            "flagged_final_pass": AdvisorBlockCause.GRAPH_REJECTED,
-            "flagged_no_repair": AdvisorBlockCause.GRAPH_REJECTED,
-        }[reason]
+        cause = _BLOCK_CAUSE_BY_REASON[reason]
         rejection = verdict.provider_failure.details if verdict.provider_failure is not None else None
         if (reason == "request_rejected" and rejection is None) or (
             rejection is not None and reason not in {"request_rejected", "budget_exhausted"}

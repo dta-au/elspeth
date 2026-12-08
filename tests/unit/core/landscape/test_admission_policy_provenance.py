@@ -9,6 +9,7 @@ from elspeth.contracts.chargeable_admission import AdmissionPolicyEvidence, Char
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.plugin_policy_audit import decode_admission_decision
 from elspeth.contracts.run_start import RunStartPermitBinding
+from elspeth.contracts.secrets import AdmittedSecretSites
 from elspeth.core.landscape.export_read_model import open_export_read_transaction
 from elspeth.core.landscape.exporter import LandscapeExporter
 from elspeth.core.landscape.schema import run_web_plugin_policy_table
@@ -19,7 +20,7 @@ from elspeth.web.execution.envelope import (
     restore_execution_envelope,
 )
 from elspeth.web.execution.protocol import FrozenRunSettings
-from elspeth.web.secrets.wiring_policy import SecretWiringPolicy, SecretWiringRule
+from elspeth.web.secrets.wiring_policy import EMPTY_SECRET_WIRING_POLICY, SecretWiringPolicy, SecretWiringRule
 from tests.unit.core.landscape.test_run_lifecycle_repository import _make_repo, _web_policy_evidence
 from tests.unit.web.execution.test_execution_envelope import SecretStore, snapshot
 
@@ -85,16 +86,16 @@ def test_wiring_hash_describes_effective_authorization() -> None:
 
 
 def test_extended_evidence_survives_envelope_projection() -> None:
-    frozen = FrozenRunSettings(snapshot(), {}, {})
+    frozen = FrozenRunSettings(snapshot(), {}, {}, AdmittedSecretSites(()))
     evidence = replace(_web_policy_evidence(), admission_decision=_decision())
     envelope = capture_execution_envelope(
         frozen,
         user_id="user",
         auth_provider_type="oidc",
         resolver=SecretStore(),
-        env_ref_names=frozenset(),
         implementation_fingerprint="d" * 64,
         deployment_generation="image",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
         openrouter_catalog_sha256="e" * 64,
         openrouter_catalog_source="bundled",
         web_plugin_policy_evidence=evidence,
@@ -109,6 +110,7 @@ def test_extended_evidence_survives_envelope_projection() -> None:
         resolver=SecretStore(),
         implementation_fingerprint="d" * 64,
         deployment_generation="image",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
     )
     assert restored.web_plugin_policy_evidence == evidence
 

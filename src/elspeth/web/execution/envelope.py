@@ -12,6 +12,7 @@ import json
 import platform
 import sys
 from collections.abc import Callable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from enum import StrEnum
 from importlib.metadata import distributions
@@ -27,6 +28,8 @@ from elspeth.contracts.blobs_inline import BlobContentResolutionError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
 from elspeth.contracts.secrets import (
+    AdmittedSecretSite,
+    AdmittedSecretSites,
     ResolvedSecret,
     ScopedSecretResolverContract,
     SecretInventoryItem,
@@ -35,10 +38,12 @@ from elspeth.contracts.secrets import (
 )
 from elspeth.core.blobs_inline import _discover_blob_content_refs
 from elspeth.core.secrets import (
+    AdmittedSecretSiteMismatch,
     SecretResolutionError,
+    admitted_env_reference_as_marker,
     collect_credential_field_violations,
+    replace_at_admitted_sites,
     resolve_secret_refs,
-    secret_env_ref_name,
 )
 from elspeth.plugins.sources.blob_rows import BlobRowsEntry
 from elspeth.web.execution.protocol import FrozenRunSettings
@@ -68,6 +73,20 @@ class ExecutionEnvelopeRefused(ValueError):
     def __init__(self, reason: EnvelopeRecoveryReason) -> None:
         self.reason = reason
         super().__init__(reason.value)
+
+
+class LiteralCredentialEnvelopeRefused(ExecutionEnvelopeRefused):
+    """Pipeline content contains a literal credential that cannot be retained."""
+
+    def __init__(self) -> None:
+        super().__init__(EnvelopeRecoveryReason.LITERAL_CREDENTIAL)
+
+
+class EnvironmentReferenceEnvelopeRefused(ExecutionEnvelopeRefused):
+    """Pipeline content contains an environment reference that cannot be retained."""
+
+    def __init__(self) -> None:
+        super().__init__(EnvelopeRecoveryReason.ENVIRONMENT_REFERENCE)
 
 
 class SecretVersionReference(BaseModel):
@@ -101,10 +120,42 @@ class RetainedBlobInput:
     mime_type: str
 
 
+EXECUTION_INPUT_SCHEMA_VERSION: Literal[2] = 2
+"""The one version of the execution-input row and its envelope payload.
+
+Version 2 records the admitted secret sites in place of the principal's
+secret names. A row or payload of any other version is refused as
+SCHEMA_INCOMPATIBLE before its payload is parsed: an envelope is never read in
+a second format.
+"""
+
+
+class _EnvelopeVersion(BaseModel):
+    """Only the payload's version, read before anything else in it."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    schema_version: int
+
+
+def _parse_envelope_payload(serialized: str) -> _EnvelopePayload:
+    """Refuse any other payload version before parsing the payload itself."""
+    try:
+        version = _EnvelopeVersion.model_validate_json(serialized).schema_version
+    except ValidationError:
+        raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.INVALID_ENVELOPE) from None
+    if version != EXECUTION_INPUT_SCHEMA_VERSION:
+        raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SCHEMA_INCOMPATIBLE)
+    try:
+        return _EnvelopePayload.model_validate_json(serialized)
+    except ValidationError:
+        raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.INVALID_ENVELOPE) from None
+
+
 class _EnvelopePayload(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    schema_version: Literal[1] = 1
+    schema_version: Literal[2] = EXECUTION_INPUT_SCHEMA_VERSION
     user_id: str | None
     auth_provider_type: str | None
     implementation_fingerprint: str
@@ -116,7 +167,10 @@ class _EnvelopePayload(BaseModel):
     profiled_s3_audit_identities: S3ProfiledAuditIdentities
     profiled_textract_audit_identities: TextractProfiledAuditIdentities
     secret_versions: tuple[SecretVersionReference, ...]
-    env_ref_names: frozenset[str]
+    admitted_secret_sites: AdmittedSecretSites | None
+    # The secret wiring allowlist the admitted sites were judged under. A run
+    # restores only under the same allowlist.
+    secret_wiring_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
     retained_inputs: tuple[RetainedRunInput, ...]
     openrouter_catalog_sha256: str | None
     openrouter_catalog_source: Literal["live", "bundled"] | None
@@ -154,13 +208,16 @@ class CancelledExecutionEnvelope:
 
 
 def read_cancelled_execution_envelope(execution_input: RunExecutionInput) -> CancelledExecutionEnvelope:
-    """Cancellation needs admitted identity, without resolving executable inputs."""
+    """Cancellation needs admitted identity, without resolving executable inputs.
+
+    The row's version is read first: a row of another version is refused as
+    SCHEMA_INCOMPATIBLE before its payload is parsed.
+    """
     if ExecutionEnvelope(execution_input.envelope_json).digest != execution_input.canonical_input_digest:
         raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.INVALID_ENVELOPE)
-    try:
-        payload = _EnvelopePayload.model_validate_json(execution_input.envelope_json)
-    except ValidationError:
-        raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.INVALID_ENVELOPE) from None
+    if execution_input.schema_version != EXECUTION_INPUT_SCHEMA_VERSION:
+        raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SCHEMA_INCOMPATIBLE)
+    payload = _parse_envelope_payload(execution_input.envelope_json)
     if payload.openrouter_catalog_sha256 is None or payload.openrouter_catalog_source is None:
         raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.INVALID_ENVELOPE)
     return CancelledExecutionEnvelope(
@@ -232,7 +289,6 @@ class PinnedSecretResolver(ScopedSecretResolverContract):
 class RestoredExecutionEnvelope:
     settings: FrozenRunSettings
     secret_resolver: PinnedSecretResolver
-    env_ref_names: frozenset[str]
     retained_inputs: tuple[RetainedRunInput, ...]
     openrouter_catalog_sha256: str | None
     openrouter_catalog_source: Literal["live", "bundled"] | None
@@ -274,15 +330,27 @@ class _RecordingResolver(ScopedSecretResolverContract):
         return self._record(resolver.resolve_scoped(user_id, name, scope), scope)
 
 
-def _validate_environment_refs(value: JsonValue, env_ref_names: frozenset[str]) -> None:
+def _validate_environment_refs(value: JsonValue) -> None:
+    """Refuse any ``${...}`` text: an admitted ``${NAME}`` site has already been written as a marker."""
     if isinstance(value, dict):
         for child in value.values():
-            _validate_environment_refs(child, env_ref_names)
+            _validate_environment_refs(child)
     elif isinstance(value, list):
         for child in value:
-            _validate_environment_refs(child, env_ref_names)
-    elif isinstance(value, str) and "${" in value and (":-" in value or secret_env_ref_name(value, env_ref_names) is None):
-        raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.ENVIRONMENT_REFERENCE)
+            _validate_environment_refs(child)
+    elif isinstance(value, str) and "${" in value:
+        raise EnvironmentReferenceEnvelopeRefused()
+
+
+def _exact_env_reference_as_marker(site: AdmittedSecretSite, held: object) -> dict[str, str] | None:
+    """Write an admitted ``${NAME}`` site as its marker; refuse one written with fallback text.
+
+    An admitted site holds exactly ``${NAME}``. Fallback syntax (``${NAME:-text}``)
+    is not a deferred secret a run can pin, so it is refused here, as before.
+    """
+    if site.form == "env" and held != "${" + site.secret_name + "}":
+        raise EnvironmentReferenceEnvelopeRefused()
+    return admitted_env_reference_as_marker(site, held)
 
 
 def capture_execution_envelope(
@@ -291,9 +359,9 @@ def capture_execution_envelope(
     user_id: str | None,
     auth_provider_type: str | None,
     resolver: WebSecretResolver | None,
-    env_ref_names: frozenset[str],
     implementation_fingerprint: str,
     deployment_generation: str,
+    secret_wiring_hash: str,
     retained_inputs: tuple[RetainedRunInput, ...] = (),
     openrouter_catalog_sha256: str | None = None,
     openrouter_catalog_source: Literal["live", "bundled"] | None = None,
@@ -306,19 +374,37 @@ def capture_execution_envelope(
     _verify_blob_manifest(discover_execution_blob_inputs(frozen), blob_inputs)
     executable = deep_thaw(frozen.executable_config)
     audit_safe = deep_thaw(frozen.audit_safe_config)
-    for config in (executable, audit_safe):
-        from elspeth.web.credential_guard import field_mapper_credential_runtime_projection
+    sites = frozen.admitted_secret_sites
+    # Both checks are position aware. Each admitted ``${NAME}`` site is first
+    # written as its marker, so a ``${...}`` string left anywhere else, or a
+    # credential field holding one, is the literal text it is. The authored
+    # (audit-safe) document holds only the author's sites; the operator
+    # profile's sites exist only in the executable document.
+    authored_sites = None if sites is None else AdmittedSecretSites(tuple(site for site in sites.sites if site.origin == "authored"))
+    from elspeth.web.credential_guard import field_mapper_credential_runtime_projection
 
-        if collect_credential_field_violations(field_mapper_credential_runtime_projection(config), env_ref_names):
-            raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.LITERAL_CREDENTIAL)
-        _validate_environment_refs(config, env_ref_names)
+    for config, config_sites in ((executable, sites), (audit_safe, authored_sites)):
+        try:
+            # A separate copy: ``executable`` itself must keep each admitted
+            # ``${NAME}`` for the version capture below.
+            checked = deepcopy(config)
+            if config_sites is not None:
+                replace_at_admitted_sites(checked, config_sites, _exact_env_reference_as_marker)
+        except AdmittedSecretSiteMismatch:
+            raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.INVALID_ENVELOPE) from None
+        if collect_credential_field_violations(field_mapper_credential_runtime_projection(checked)):
+            raise LiteralCredentialEnvelopeRefused()
+        _validate_environment_refs(checked)
     recording = _RecordingResolver(resolver)
-    try:
-        # The resolved copy is deliberately discarded; only version metadata
-        # crosses the durable boundary. No YAML expansion runs during capture.
-        resolve_secret_refs(executable, recording, user_id or "", env_ref_names=env_ref_names)
-    except SecretResolutionError:
-        raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE) from None
+    if sites is not None:
+        try:
+            # The resolved copy is deliberately discarded; only version metadata
+            # crosses the durable boundary. No YAML expansion runs during capture.
+            resolve_secret_refs(executable, recording, user_id or "", sites=sites)
+        except SecretResolutionError:
+            raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE) from None
+        except AdmittedSecretSiteMismatch:
+            raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.INVALID_ENVELOPE) from None
     payload = _EnvelopePayload(
         user_id=user_id,
         auth_provider_type=auth_provider_type,
@@ -331,14 +417,14 @@ def capture_execution_envelope(
         profiled_s3_audit_identities=frozen.profiled_s3_audit_identities,
         profiled_textract_audit_identities=frozen.profiled_textract_audit_identities,
         secret_versions=tuple(sorted(recording.references, key=lambda ref: (ref.name, ref.requested_scope or ""))),
-        env_ref_names=env_ref_names,
+        admitted_secret_sites=sites,
+        secret_wiring_hash=secret_wiring_hash,
         retained_inputs=retained_inputs,
         openrouter_catalog_sha256=openrouter_catalog_sha256,
         openrouter_catalog_source=openrouter_catalog_source,
         blob_inputs=blob_inputs,
     )
     document = payload.model_dump(mode="json")
-    document["env_ref_names"] = sorted(document["env_ref_names"])
     document["plugin_snapshot"]["available"] = sorted(
         document["plugin_snapshot"]["available"], key=lambda plugin: (plugin["kind"], plugin["name"])
     )
@@ -354,13 +440,11 @@ def restore_execution_envelope(
     resolver: WebSecretResolver | None,
     implementation_fingerprint: str,
     deployment_generation: str,
+    secret_wiring_hash: str,
     blob_verifier: Callable[[RetainedBlobInput], None] | None = None,
 ) -> RestoredExecutionEnvelope:
     """Re-admit current authority and pin exact admitted credential versions."""
-    try:
-        payload = _EnvelopePayload.model_validate_json(serialized)
-    except ValidationError:
-        raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.INVALID_ENVELOPE) from None
+    payload = _parse_envelope_payload(serialized)
     admitted = payload.plugin_snapshot
     if (payload.user_id, payload.auth_provider_type) != (
         user_id,
@@ -368,6 +452,9 @@ def restore_execution_envelope(
     ) or admitted.principal_scope != current_snapshot.principal_scope:
         raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.PRINCIPAL_CHANGED)
     if admitted.policy_hash != current_snapshot.policy_hash:
+        raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.POLICY_CHANGED)
+    if payload.secret_wiring_hash != secret_wiring_hash:
+        # The admitted sites were judged under another wiring allowlist.
         raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.POLICY_CHANGED)
     if admitted != current_snapshot:
         raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.BINDING_CHANGED)
@@ -384,6 +471,7 @@ def restore_execution_envelope(
         plugin_snapshot=admitted,
         executable_config=payload.executable_config,
         audit_safe_config=payload.audit_safe_config,
+        admitted_secret_sites=payload.admitted_secret_sites,
         profiled_s3_audit_identities=payload.profiled_s3_audit_identities,
         profiled_textract_audit_identities=payload.profiled_textract_audit_identities,
     )
@@ -393,6 +481,17 @@ def restore_execution_envelope(
     if blob_verifier is not None:
         for blob in payload.blob_inputs:
             blob_verifier(blob)
+    # The version records are exactly the admitted references, one each, as
+    # capture writes them: none when nothing was admitted. Anything else is
+    # refused before any lookup.
+    admitted_identities = (
+        set()
+        if payload.admitted_secret_sites is None
+        else {(site.secret_name, site.requested_scope) for site in payload.admitted_secret_sites.sites}
+    )
+    recorded_identities = [(reference.name, reference.requested_scope) for reference in payload.secret_versions]
+    if len(set(recorded_identities)) != len(recorded_identities) or set(recorded_identities) != admitted_identities:
+        raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.INVALID_ENVELOPE)
     pinned: list[tuple[SecretVersionReference, ResolvedSecret]] = []
     for reference in payload.secret_versions:
         if resolver is None or user_id is None:
@@ -408,13 +507,13 @@ def restore_execution_envelope(
         pinned.append((reference, value))
     pinned_resolver = PinnedSecretResolver(user_id, tuple(pinned))
     try:
-        resolve_secret_refs(payload.executable_config, pinned_resolver, user_id or "", env_ref_names=payload.env_ref_names)
-    except SecretResolutionError:
+        if payload.admitted_secret_sites is not None:
+            resolve_secret_refs(payload.executable_config, pinned_resolver, user_id or "", sites=payload.admitted_secret_sites)
+    except (SecretResolutionError, AdmittedSecretSiteMismatch):
         raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.INVALID_ENVELOPE) from None
     return RestoredExecutionEnvelope(
         settings=frozen,
         secret_resolver=pinned_resolver,
-        env_ref_names=payload.env_ref_names,
         retained_inputs=payload.retained_inputs,
         openrouter_catalog_sha256=payload.openrouter_catalog_sha256,
         openrouter_catalog_source=payload.openrouter_catalog_source,
@@ -556,10 +655,11 @@ def build_run_execution_input(
     from elspeth.web.coordination.contracts import WEB_COORDINATION_PROTOCOL_VERSION
     from elspeth.web.sessions.models import SESSION_SCHEMA_EPOCH
 
-    payload = _EnvelopePayload.model_validate_json(envelope.to_json())
+    payload = _parse_envelope_payload(envelope.to_json())
     if (
         payload.executable_config != deep_thaw(frozen.executable_config)
         or payload.audit_safe_config != deep_thaw(frozen.audit_safe_config)
+        or payload.admitted_secret_sites != frozen.admitted_secret_sites
         or payload.plugin_snapshot != frozen.plugin_snapshot
         or payload.implementation_fingerprint != implementation_fingerprint
         or payload.deployment_generation != deployment_generation
@@ -579,7 +679,7 @@ def build_run_execution_input(
     document = payload.model_dump(mode="json")
     registry_ids: list[JsonValue] = [str(plugin_id) for plugin_id in sorted(frozen.plugin_snapshot.available)]
     return RunExecutionInput(
-        schema_version=1,
+        schema_version=EXECUTION_INPUT_SCHEMA_VERSION,
         envelope_json=envelope.to_json(),
         canonical_input_digest=envelope.digest,
         topology_digest=graph_digest,
@@ -607,7 +707,10 @@ def validate_run_execution_input(execution_input: RunExecutionInput) -> None:
     envelope = ExecutionEnvelope(execution_input.envelope_json)
     if envelope.digest != execution_input.canonical_input_digest:
         raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.INVALID_ENVELOPE)
-    if execution_input.schema_version != 1 or (execution_input.session_epoch, execution_input.landscape_epoch) != (
+    if execution_input.schema_version != EXECUTION_INPUT_SCHEMA_VERSION or (
+        execution_input.session_epoch,
+        execution_input.landscape_epoch,
+    ) != (
         SESSION_SCHEMA_EPOCH,
         SQLITE_SCHEMA_EPOCH,
     ):
@@ -618,14 +721,12 @@ def validate_run_execution_input(execution_input: RunExecutionInput) -> None:
         raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.RUNTIME_CHANGED)
     if not execution_input.automatic_recovery_eligible:
         raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.AUTOMATIC_RECOVERY_INELIGIBLE)
-    try:
-        payload = _EnvelopePayload.model_validate_json(envelope.to_json())
-    except ValidationError:
-        raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.INVALID_ENVELOPE) from None
+    payload = _parse_envelope_payload(envelope.to_json())
     frozen = FrozenRunSettings(
         plugin_snapshot=payload.plugin_snapshot,
         executable_config=payload.executable_config,
         audit_safe_config=payload.audit_safe_config,
+        admitted_secret_sites=payload.admitted_secret_sites,
         profiled_s3_audit_identities=payload.profiled_s3_audit_identities,
         profiled_textract_audit_identities=payload.profiled_textract_audit_identities,
     )

@@ -736,7 +736,7 @@ class NodeStateRepository:
 
     def complete_node_states_failed_many(
         self,
-        failures: Sequence[tuple[str, float, ExecutionError]],
+        failures: Sequence[tuple[str, float, ExecutionError | CoalesceFailureReason]],
         *,
         conn: Connection,
         metadata_by_state: Mapping[str, SerializedCompletionMetadata] | None = None,

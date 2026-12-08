@@ -55,10 +55,7 @@ docs/audit/triage/
 docs-archive/
 # Local review notes and reports.
 /docs/reviews/
-/docs/agents/*
-# Linked from AGENTS.md, CONTRIBUTING.md and the explore-and-pin skill, so they stay tracked.
-!/docs/agents/recent-code-hints.md
-!/docs/agents/explore-and-pin-methodology.md
+/docs/agents/
 /docs/architecture/composer-remediation/
 /docs/architecture/composer-tool-assessment/
 /docs/superpowers/plans/
@@ -79,16 +76,15 @@ docs-archive/
 # .agents/; only the machine-local subpaths named here are ignored.
 # ---------------------------------------------------------------------------
 .claude/settings.local.json
+/.claude/hooks/session-start-integration-book.sh
 .claude/scheduled_tasks.lock
 .claude/worktrees/
 .claude/plans/
 .claude/lanes/
 .claude/projects/
-# lane-manager per-lane state — working state, never public.
+# Local state left by the retired lane-manager skill (ADR-043) — never public.
 .lanes/
-# orchestrator control plane: lane locks, step log, model observations.
-# Tests sit OUTSIDE it so `rm -rf .orchestrator` (a state reset) cannot
-# take them with it; agent tooling is not tested in the tracked tree.
+# Local state left by the retired orchestrator skill (ADR-043) — never public.
 .orchestrator/
 .orchestrator-tests/
 .claude/handovers/
@@ -354,20 +350,22 @@ docs/release/pdf/output/
 
 # Planning and review documents
 docs/analysis
-docs/arch-analysis*
+docs/arch-analysis
 docs/audit
 docs/composer
 docs/design
 docs/diagnostics
+docs/development
 docs/operator/*
+# Keep migrations traversable for the .gitkeep rule below.
 !docs/operator/migrations/
 docs/operator/migrations/*
-!docs/operator/migrations/adr-019.md
 docs/reviews
 docs/github-issues
 docs/plans
 docs/specs
 docs/quality-audit
+
 
 # ---------------------------------------------------------------------------
 # OS
@@ -377,4 +375,3 @@ Thumbs.db
 
 # FINAL RULE: keep .gitkeep files everywhere (overrides earlier ignores).
 !.gitkeep
-evals/composer-battery/planner_probe.py

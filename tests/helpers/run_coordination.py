@@ -14,8 +14,23 @@ pair from the test side.
 from __future__ import annotations
 
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.enums import RunMode
+from elspeth.core.config import ElspethSettings
 from elspeth.core.landscape.database import begin_write
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
+
+
+def make_worker_settings(mode: RunMode = RunMode.LIVE) -> ElspethSettings:
+    """Settings for worker admission tests that seed the graph and config hash separately."""
+    return ElspethSettings.model_validate(
+        {
+            "sources": {"primary": {"plugin": "csv", "on_success": "out"}},
+            "sinks": {"out": {"plugin": "csv", "on_write_failure": "discard"}},
+            "run_mode": mode,
+            "concurrency": {"max_workers": 1},
+            "replay_from": None if mode is RunMode.LIVE else "source",
+        }
+    )
 
 
 def register_run_leader(

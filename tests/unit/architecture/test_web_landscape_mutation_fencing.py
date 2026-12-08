@@ -67,7 +67,7 @@ from tests.helpers import web_reserve_worker_caller as _reserve_worker_caller
 from tests.helpers import web_reserve_worker_six as _reserve_worker_six
 from tests.helpers import web_worker_whole_scope_origin as _reserve_worker_whole_scope_origin
 from tests.helpers.tree_gate import iter_gate_files
-from tests.helpers.web_recovery_producer_contract import recovery_cell_contract as _reserve_recovery_cell_contract
+from tests.helpers.web_recovery_producer_contract import recovery_cell_contract as _reserve_recovery_cell_contract_uncached
 from tests.unit.architecture.test_session_db_mutation_authority import _attach_parents as _attach_session_inventory_parents
 from tests.unit.architecture.test_session_db_mutation_authority import _ProductionWriterCollector
 from tests.unit.core.landscape.test_database_clock_authority import (
@@ -156,6 +156,25 @@ class SourceUnit:
     path: str
     source: str
     tree: ast.Module
+
+
+_reserve_recovery_cell_cache: dict[int, tuple[tuple[SourceUnit, ...], tuple[tuple[str, ...], frozenset[int], frozenset[int]]]] = {}
+
+
+def _reserve_recovery_cell_contract(units):
+    if not isinstance(units, tuple):
+        return _reserve_recovery_cell_contract_uncached(units)
+    key = id(units)
+    entry = _reserve_recovery_cell_cache.pop(key, None)
+    if entry is not None and entry[0] is units:
+        _reserve_recovery_cell_cache[key] = entry
+        failures, stores, globals_ = entry[1]
+        return list(failures), stores, globals_
+    failures, stores, globals_ = _reserve_recovery_cell_contract_uncached(units)
+    _reserve_recovery_cell_cache[key] = (units, (tuple(failures), stores, globals_))
+    if len(_reserve_recovery_cell_cache) > 4:
+        _reserve_recovery_cell_cache.pop(next(iter(_reserve_recovery_cell_cache)))
+    return failures, stores, globals_
 
 
 class InventoryScanError(AssertionError):
@@ -254,6 +273,7 @@ _MUTATION_APIS: tuple[MutationApi, ...] = (
             "complete_aggregation_result",
             "complete_aggregation_failure",
             "complete_collector_failure",
+            "complete_coalesce_failure",
             "retry_batch",
         ),
     ),
@@ -330,7 +350,7 @@ _EXPECTED_API_CATEGORY_COUNTS = {
     # ExecutionRepository.complete_aggregation_failure, the batch's one verdict write.
     # CODEX-R2 (elspeth-5887fb7928 R4): 20 -> 21,
     # ExecutionRepository.complete_collector_failure, a collector group's one verdict write.
-    "execution": 21,
+    "execution": 22,
     # QR (lane 5887): 23 -> 24, TokenSchedulerRepository.ingest_quarantine_row_with_pending_sink.
     "scheduler": 24,
     "sink-effect": 11,
@@ -1026,7 +1046,11 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
 # contract handler this source did not have). Measured with this file's own
 # scanner against a git archive of faf7b8bad, which reproduces 277.
 # Both together: 277 -> 276 (278 less the net two departures above).
-_EXPECTED_CALL_COUNT = 276
+# Source boundary failure reporting owns the begin/complete pair. Successful
+# source ingress records its state in the scheduler transaction.
+# Four terminal writers converge in RunFinalization, coalesce uses one group
+# verdict, and the sink now persists each original-header output contract.
+_EXPECTED_CALL_COUNT = 273
 # Release integration retains the ACA callers and the Dataverse lifecycle
 # wrapper: six validation writes move from load() to _load_rows().
 # AGG-ERROR-EDGE: 0b7a9382… -> d82c45a5…, the one caller added above.
@@ -1049,20 +1073,24 @@ _EXPECTED_CALL_COUNT = 276
 # _EXPECTED_CALL_COUNT.
 # P3 cloud-blob (#19): 9a8cb7c5… -> 9b4ad473…, the one arrival named at
 # _EXPECTED_CALL_COUNT.
+# Textract replay (on its own branch): NodeStateGuard.__exit__ ->
+# NodeStateGuard.complete_failed_exception; 9b4ad473… -> fffe33cd….
 # 0.8.18 Chroma removal (2026-11-26): 9b4ad473… -> 9e9a57ec…, the eleven
 # departures named at _EXPECTED_CALL_COUNT.
 # Collector pre-hold restore: 9e9a57ec… -> da17a1b4…, the one arrival
 # named at _EXPECTED_CALL_COUNT.
 # Response-lost cause: da17a1b4… -> a63b9285…, the two arrivals named at
 # _EXPECTED_CALL_COUNT.
-# Refusal clauses split: a63b9285… -> the value below, the arrival and
+# Refusal clauses split: a63b9285… -> b7256fe4…, the arrival and
 # departure named at _EXPECTED_CALL_COUNT.
 # Work admission: b7256fe4… -> the value below, the move and the arrival
 # named at _EXPECTED_CALL_COUNT.
 # Source admission (2026-11-30): b7256fe4… -> the value below, the one arrival
 # and three departures named at _EXPECTED_CALL_COUNT.
-# Both together: the value below, measured on the tree that carries both.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "5888154bf45a607ccc06518923758d4b7f6d37deb48526c4a9f3e81a63c875d2"
+# Both together: 094209da…, measured on the tree that carries both.
+# Textract replay port: 094209da… -> the value below, with the
+# NodeStateGuard.__exit__ -> complete_failed_exception move (still 273).
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "e924adee7e140a26a16f4879b4f7ba67a6bf003bfd9ddbad310a8b9ac69bebd8"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -1114,7 +1142,9 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "5888154bf45a607ccc06518923758d4b7f6d37deb4
 # value below. Against release a375d7f13: arrived 9, departed 2, moved 0 — exactly the
 # QR arrivals and departures named above. Measured by scripts/fencing_inventory.py
 # --baseline against a git archive of a375d7f13.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 154
+# Coalesce completes failed holds on its fenced connection. Quarantine
+# forwards the source contract to the existing row/token insertion helper.
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 155
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1131,7 +1161,7 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 154
 # metadata_by_state (9e5ea854d66cd366 -> 1ba889449a0b3026). 154 edges remain.
 # Measured by scripts/fencing_inventory.py --baseline against a git archive of
 # 47ce88025: two moved, no arrivals/departures.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "014d2579afb509b993713522977c473c3ee66599de8772371f57279e7f77556c"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "93fdb50f664aef4267e29a3d7d14608fade4408c954ae7d4e8a14c8441ca0b03"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -1139,8 +1169,15 @@ _EXPECTED_SUBORDINATE_EDGE_SHA256 = "014d2579afb509b993713522977c473c3ee66599de8
 # each departing the follower: depart_worker ordinals 2 and 3 in join_run arrive.
 # Measured by scripts/fencing_inventory.py --baseline against a git archive of
 # 398655945: 44/a980dd0f… -> 46/d7f7be08…; arrived 2, departed 0, moved 0.
-_EXPECTED_COORDINATION_CALL_COUNT = 46
-_EXPECTED_COORDINATION_CALL_SHA256 = "d7f7be08c9f2c7b6460235c5d9268d5203df0beb93f25afb3b2c852a4508bd20"
+# Payload purge refusal: PurgeManager.purge_payloads now refuses and then calls the
+# private PurgeManager._purge_payloads_body, which holds the deletion logic unchanged
+# and is reached only after the refusal. Its two release_seat(coordination) calls,
+# ordinals 1 and 2, move from symbol purge_payloads to _purge_payloads_body; method,
+# receiver and ordinals are unchanged. 30/20ced1bf… -> 30/1c27e480…; nothing arrived
+# or departed. Measured by the gate's scanner against git archives of 7ae29fc119
+# (which reproduced the old pin) and the change.
+_EXPECTED_COORDINATION_CALL_COUNT = 30
+_EXPECTED_COORDINATION_CALL_SHA256 = "1c27e480b5144e9ad1774c75e8b1d4c9a27d666fa1731ca63b9808bd31ad0210"
 _EXPECTED_INTERNAL_EDGE_COUNT = 93
 # QR (lane 5887): d1af3e66… -> the value below, 92 -> 93: the internal
 # insert_row_with_token_on edge moves from DataFlowRepository.create_quarantine_row_with_token
@@ -1238,6 +1275,28 @@ def _lexical_scope(node: ast.AST) -> ast.AST:
         current = parent
 
 
+def _reserve_annotation_reference(node: ast.AST, *, deferred_annotations: bool) -> bool:
+    for ancestor in _ancestors(node):
+        if isinstance(ancestor, ast.AnnAssign):
+            if node not in ast.walk(ancestor.annotation):
+                return False
+            # Function-local attribute annotations never execute, even without a future import.
+            return deferred_annotations or (
+                isinstance(ancestor.target, ast.Attribute) and isinstance(_lexical_scope(ancestor), (ast.FunctionDef, ast.AsyncFunctionDef))
+            )
+        if isinstance(ancestor, ast.arg) and ancestor.annotation is not None and node in ast.walk(ancestor.annotation):
+            return deferred_annotations
+        if (
+            isinstance(ancestor, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and ancestor.returns is not None
+            and node in ast.walk(ancestor.returns)
+        ):
+            return deferred_annotations
+        if isinstance(ancestor, ast.stmt):
+            return False
+    return False
+
+
 def _resolver_for_node(node: ast.AST) -> _Resolver:
     current = node
     while not isinstance(current, ast.Module):
@@ -1317,14 +1376,10 @@ class _Resolver:
                 if isinstance(node.target, ast.Name):
                     key = (id(scope), node.target.id)
                     self.annotation_assignments.setdefault(key, []).append(node)
-                value = node.value
-                if value is None:
-                    continue
-                for name in self._target_names(node.target):
                     if not isinstance(scope, ast.Module):
-                        self.local_names.setdefault(id(scope), set()).add(name)
-                if isinstance(node.target, ast.Name):
-                    self.assignments.setdefault(key, []).append((node.lineno, value))
+                        self.local_names.setdefault(id(scope), set()).add(node.target.id)
+                    if node.value is not None:
+                        self.assignments.setdefault(key, []).append((node.lineno, node.value))
             elif isinstance(node, ast.Assign):
                 value = node.value
                 for target in node.targets:
@@ -1351,9 +1406,16 @@ class _Resolver:
                 if not isinstance(scope, ast.Module):
                     self.local_names.setdefault(id(scope), set()).add(node.name)
 
-    @staticmethod
-    def _target_names(target: ast.AST) -> set[str]:
-        return {child.id for child in ast.walk(target) if isinstance(child, ast.Name)}
+    @classmethod
+    def _target_names(cls, target: ast.AST) -> set[str]:
+        """Names bound by a target, excluding expressions evaluated to locate it."""
+        if isinstance(target, ast.Name):
+            return {target.id}
+        if isinstance(target, ast.Starred):
+            return cls._target_names(target.value)
+        if isinstance(target, (ast.List, ast.Tuple)):
+            return {name for element in target.elts for name in cls._target_names(element)}
+        return set()
 
     def _absolute_import_module(self, node: ast.ImportFrom) -> str:
         module = node.module or ""
@@ -5948,7 +6010,7 @@ _reserve_FULL_SOURCE_PATHS = (
 )
 
 _reserve_CANCEL_ROUTE_PATH = "src/elspeth/web/sessions/routes/composer/operations.py"
-_reserve_CANCEL_ROUTE_SHA256 = "084791796bc88481d879d0a09b7ab43e8f483c378d56cff6bc46d9e075c8a4e6"
+_reserve_CANCEL_ROUTE_SHA256 = "04f8b27323e16ba9c21551911316e915158cd6ac7d4e662da17a81b18bf87187"
 _reserve_CANCEL_CONSUMERS = {
     "src/elspeth/web/composer_watch_reads.py": "099b7e92f3617d5d9f39b479c1f21f229375e24e20208d294c822d7099cf6e3f",
     "src/elspeth/web/sessions/composer_turn.py": "b0a326ae16a369285d785d58bc57f6f5f1fba5b5c88f1d6201e3eefcc223ae5e",
@@ -7620,16 +7682,17 @@ def _reserve_selected_origin_effect_failures(
             )
 
         @cache
-        def instance_binders(scope, name, *, parents=parents, instance_scopes=instance_scopes):
+        def instance_binder_index(scope, *, parents=parents, instance_scopes=instance_scopes):
             """Find every binder in this compiler scope, including nested branches.
 
             A nested function's stores do not bind its enclosing module.  A
             branch store does bind that module even if the branch is not the
             direct child of its statement list.
             """
-            bindings = []
+            bindings = {}
             for node in ast.walk(scope):
-                if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, (ast.Store, ast.Del)):
+                if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                    name = node.id
                     lexical = enclosing_instance_scope(node)
                     if lexical is not scope and not (
                         isinstance(lexical, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
@@ -7648,14 +7711,19 @@ def _reserve_selected_origin_effect_failures(
                             owner = None
                             break
                         owner = parents.get(id(owner))
-                    bindings.append((node, owner.value if owner is not None and isinstance(node.ctx, ast.Store) else None))
-                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == name:
+                    bindings.setdefault(name, []).append(
+                        (node, owner.value if owner is not None and isinstance(node.ctx, ast.Store) else None)
+                    )
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                     if enclosing_instance_scope(node) is scope:
-                        bindings.append((node, None))
+                        bindings.setdefault(node.name, []).append((node, None))
                 elif isinstance(node, (ast.Import, ast.ImportFrom)) and enclosing_instance_scope(node) is scope:
-                    if any((alias.asname or alias.name.split(".", 1)[0]) == name for alias in node.names):
-                        bindings.append((node, None))
-            return tuple(bindings)
+                    for name in dict.fromkeys(alias.asname or alias.name.split(".", 1)[0] for alias in node.names):
+                        bindings.setdefault(name, []).append((node, None))
+            return {name: tuple(sites) for name, sites in bindings.items()}
+
+        def instance_binders(scope, name):
+            return instance_binder_index(scope).get(name, ())
 
         def guarded_constructed_instance(value, use, seen=frozenset(), *, parents=parents, unit=unit):
             """Find an owned protected instance before an argument/formal transfer."""
@@ -9952,11 +10020,11 @@ def _reserve_sink_effect_disjoint_receipts(units):
     this receipt can establish disjointness from Web required work.
     """
     classes = (
-        ("src/elspeth/core/landscape/factory.py", "RecorderFactory", "44c1659a1db50ef011fd74a4277b33ab40f6f1dda75e517203de8c77462f5340"),
+        ("src/elspeth/core/landscape/factory.py", "RecorderFactory", "a3425f28f0225c1c17f833058136ae48a3f4cf12f78ac635c81774393afbf26e"),
         (
             "src/elspeth/core/landscape/execution_repository.py",
             "ExecutionRepository",
-            "80eae07fc9156300619ddec2e0fd9301cccb58ffd37283e374ba5b2d41ab8986",
+            "f7a7e8cd26384d9adefd64f228a73e14bc8bba5ad6849e9fa5f7669355759384",
         ),
         (
             "src/elspeth/core/landscape/execution/sink_effects.py",
@@ -9971,7 +10039,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/engine/executors/sink_effects.py",
             "SinkEffectCoordinator",
-            "5ae38329b912d68ab56ed0f9a2cada1b1eb31262943555fbd8fda5d4551165d8",
+            "a21e39f922d826c7fc4b14ba431b2f3036bafb92dfa969e39d2341e40b72d8e6",
         ),
     )
     indexed = {unit.path: unit for unit in units}
@@ -10030,10 +10098,11 @@ def _reserve_sink_effect_disjoint_receipts(units):
         return ["sink-effect read dependency source missing " + read_dependency_path], frozenset()
     if (
         hashlib.sha256(stable_ast_dump(read_dependency.tree).encode("utf-8")).hexdigest()
-        != "f30f7b887cdb4e5283d7da738e08228246d85c1e41c4955d2d2db63dfe909af7"
+        != "73a9edd197005ee90d339d1f0e5c2a0ca70648e3e434687d35c22558edcb99e8"
     ):
         return ["sink-effect read dependency source changed " + read_dependency_path], frozenset()
     protected_sink_fields = {
+        "_bind_original_headers",
         "_execution",
         "_payload_store",
         "_effects",
@@ -10094,7 +10163,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/engine/executors/sink_effects.py",
             "SinkEffectExecutionRequest",
-            "e664e9f8132994f20151cd0221f66e0cdd898df41bea9e6d21adcc12faf83b03",
+            "9159539c7a1b4958ae47617bfe28f4c0d18ff11c3c9ba4f7ece519804f12a323",
         ),
         (
             "src/elspeth/contracts/sink_effects.py",
@@ -10312,9 +10381,16 @@ def _reserve_sink_effect_disjoint_receipts(units):
             "SinkExecutor": "elspeth.engine.executors.sink",
             "execute_audit_export_effect": "elspeth.engine.orchestrator.audit_export_effects",
         }[callable_name]
+        import_body = caller.body
+        if callable_name == "execute_audit_export_effect":
+            # Export owns cleanup from its first lazy import through effect publication.
+            cleanup = caller.body[-1]
+            if not isinstance(cleanup, ast.Try):
+                return ["sink-effect audit export cleanup scope changed"], {}
+            import_body = cleanup.body
         imports = [
             statement
-            for statement in caller.body
+            for statement in import_body
             if isinstance(statement, ast.ImportFrom)
             and statement.level == 0
             and statement.module == expected_import
@@ -10357,6 +10433,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         ]
         if (
             len(calls) != 1
+            or not _reserve_statement_dominates_same_body(caller, imports[0], calls[0])
             or parameter not in keyword_defaults
             or not isinstance(keyword_defaults[parameter], ast.Constant)
             or keyword_defaults[parameter].value is not None
@@ -10366,7 +10443,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         no_fault_hook_callers.add((caller_path, id(calls[0])))
     inline_requests = set()
     sink_unit = indexed.get("src/elspeth/engine/executors/sink.py")
-    for method_name in ("_write_primary_effect", "_handle_failsink_effect_diversions"):
+    for method_name, sink_name in (("_write_primary_effect", "sink"), ("_handle_failsink_effect_diversions", "failsink")):
         method = _reserve_node_at(sink_unit, "SinkExecutor." + method_name) if sink_unit is not None else None
         calls = (
             []
@@ -10391,6 +10468,12 @@ def _reserve_sink_effect_disjoint_receipts(units):
             or (sink_unit.path, id(calls[0].func.value)) not in constructors
         ):
             return ["sink-effect inline request construction or transfer changed"], {}
+        constructor = calls[0].func.value
+        header_binders = [ast.unparse(keyword.value) for keyword in constructor.keywords if keyword.arg == "bind_original_headers"]
+        if any(keyword.arg is None for keyword in constructor.keywords) or header_binders != [
+            f"{sink_name}.bind_original_header_contract if ctx.run_mode is RunMode.LIVE and {sink_name}.needs_resume_field_resolution else None"
+        ]:
+            return ["sink-effect original-header supplier changed " + method_name], {}
         inline_requests.add((sink_unit.path, id(calls[0].args[0])))
     export_path = "src/elspeth/engine/orchestrator/audit_export_effects.py"
     export_unit = indexed.get(export_path)
@@ -10415,6 +10498,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         or not isinstance(coordinator_store, ast.Assign)
         or ast.unparse(coordinator_store.targets[0]) != "coordinator"
         or (export_path, id(coordinator_store.value)) not in constructors
+        or any(keyword.arg in {"bind_original_headers", None} for keyword in coordinator_store.value.keywords)
         or not isinstance(result_return, ast.Return)
         or not isinstance(result_return.value, ast.Call)
         or ast.unparse(result_return.value.func) != "coordinator.execute_with_lease_wait"
@@ -10432,7 +10516,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/engine/orchestrator/authority_guard.py",
             "CallerAuthorityGuard",
-            "8a5c661a1b42a33c63257754932214b438ae2aac14ecfd37f99e451ff9654505",
+            "76e99571f3b81281b9c40357a00fd25732ae1ea3a8f99429e573e60a01819c35",
         ),
         (
             "src/elspeth/web/coordination/lifecycle.py",
@@ -12188,22 +12272,6 @@ class _reserve_ReserveProof:
                 for n in unit.tree.body
             )
 
-            def annotation_reference(node, deferred_annotations=deferred_annotations):
-                if not deferred_annotations:
-                    return False
-                for ancestor in _ancestors(node):
-                    if isinstance(ancestor, ast.arg) and ancestor.annotation is not None and (node in ast.walk(ancestor.annotation)):
-                        return True
-                    if isinstance(ancestor, ast.AnnAssign) and node in ast.walk(ancestor.annotation):
-                        return True
-                    if (
-                        isinstance(ancestor, (ast.FunctionDef, ast.AsyncFunctionDef))
-                        and ancestor.returns is not None
-                        and (node in ast.walk(ancestor.returns))
-                    ):
-                        return True
-                return False
-
             quota_scope = any(isinstance(n, ast.ClassDef) and n.name == "ProviderCallCustody" for n in ast.walk(unit.tree)) or any(
                 isinstance(n, ast.ImportFrom)
                 and n.module == "elspeth.web.composer.provider_quota"
@@ -12884,7 +12952,9 @@ class _reserve_ReserveProof:
                             and isinstance(transport.args[0].value.args[0], ast.Name)
                             and transport.args[0].value.args[0].id == "request"
                         )
-                    if not (direct_call or cancelled_handoff or annotation_reference(n)):
+                    if not (
+                        direct_call or cancelled_handoff or _reserve_annotation_reference(n, deferred_annotations=deferred_annotations)
+                    ):
                         failures.append("protected supplier callable/namespace escape " + unit.path)
                 if (
                     isinstance(n, (ast.Name, ast.Attribute))
@@ -12966,7 +13036,7 @@ class _reserve_ReserveProof:
                         and parent.attr == "model_validate_json"
                     )
                     if not (
-                        annotation_reference(n)
+                        _reserve_annotation_reference(n, deferred_annotations=deferred_annotations)
                         or direct_constructor
                         or direct_type_check
                         or tuple_type_check
@@ -12984,7 +13054,7 @@ class _reserve_ReserveProof:
                     parent = getattr(n, "_landscape_parent", None)
                     if (
                         not isinstance(parent, ast.Attribute) or parent.value is not n or parent.attr in {"__dict__", "__getattribute__"}
-                    ) and not annotation_reference(n):
+                    ) and not _reserve_annotation_reference(n, deferred_annotations=deferred_annotations):
                         failures.append("protected supplier module namespace escape " + unit.path)
                 if isinstance(n, ast.Attribute) and r.qualified_name(n, use=n) in data_reader_symbols:
                     parent = getattr(n, "_landscape_parent", None)
@@ -13068,7 +13138,7 @@ class _reserve_ReserveProof:
                         )
                         if (
                             isinstance(parent, (ast.Dict, ast.List, ast.Tuple, ast.Set))
-                            and (not annotation_reference(n))
+                            and (not _reserve_annotation_reference(n, deferred_annotations=deferred_annotations))
                             and (not guard_tuple)
                             and (not exception_tuple)
                         ):
@@ -14497,7 +14567,7 @@ def _raw_attribute_collector(unit: SourceUnit, units: tuple[SourceUnit, ...]) ->
 # The EMPTY-only admission, locked callback and stamp are unchanged.
 _NEW_LANDSCAPE_STAMP_SOURCES = {
     "src/elspeth/web/schema_probe.py": "0e4ba641686cba00c9b459e3cc241ce686847211197c2563a4991f5a5d31c4cd",
-    "src/elspeth/core/landscape/database.py": "39e9a510defefdc59656abda19b3863727288435ccc60ed1459f955d2773bccf",
+    "src/elspeth/core/landscape/database.py": "bc374bd3706226dae2f0a75c6f45a63df77dbcee3f8dd3f54a224801733b00dd",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -16090,7 +16160,8 @@ def _non_run_writer_violation(node: ast.FunctionDef | ast.AsyncFunctionDef, dml:
 _REVIEWED_REGISTRY_MODULES = {
     # Nominal identities, outer-transaction ownership, exact issued expiry,
     # reserve arithmetic, no renewal DML/callbacks, and physical rollback.
-    "src/elspeth/core/landscape/lease_deadlines.py": "44de6eafb463b54cdb75087ca45a41eb4259bec4122a3eff44a1045af7c3f009",
+    # Expiry propagates as a coordination decision across plugin retry handlers.
+    "src/elspeth/core/landscape/lease_deadlines.py": "065768c880dbd3a0ec5baa9f39ce78860919a0d0a7549911d97265a2cfff2bf5",
     # Separate fresh database sample, dialect-specific shape/UTC validation.
     "src/elspeth/core/landscape/database_clock.py": "e9c23dc544de396b4dab3421dba030908898eda27da4685b82c7b042ec909e65",
     # Guard registration after serialization/outbox INSERT; precommit failure
@@ -16147,7 +16218,8 @@ _REVIEWED_REGISTRY_MODULES = {
     # and nothing in the journal, guard or clock modules calls the helper.
     # Epoch 51 adds the append-only run_prompt_inputs table and required
     # trigger; constructor and deadline-guard ordering stay as before.
-    "src/elspeth/core/landscape/database.py": "63edf0d3b00f02f3572b3d02cf9af02e38e947bc3003c8cce01de6f25ddcd2d6",
+    # The incompatible-store diagnostic now links the published operator procedure.
+    "src/elspeth/core/landscape/database.py": "08ab20472b51312927bd2faf0b081b71d0e5b03b0aa90df7a84b9046b84da323",
 }
 
 
@@ -17380,6 +17452,19 @@ def _deadline_dependency_mutation_violations_for_units(units: tuple[SourceUnit, 
                         child = pending.pop()
                         child_name = resolver.qualified_name(child, use=child) if isinstance(child, (ast.Name, ast.Attribute)) else None
                         if namespace(child_name) or child_name in reviewed_callables:
+                            # The builtin consumes this exception type as class information.
+                            # Other tuple elements and uses of the same class are checked independently.
+                            if (
+                                child_name == "elspeth.core.landscape.lease_deadlines.LeaseDeadlineExpiredError"
+                                and isinstance(node, ast.Tuple)
+                                and child in node.elts
+                                and isinstance(parent, ast.Call)
+                                and not parent.keywords
+                                and len(parent.args) == 2
+                                and parent.args[1] is node
+                                and _reserve_proven_builtin_binding(parent, resolver, {"isinstance"}) == "isinstance"
+                            ):
+                                continue
                             problems.add(f"deadline-dependency container/choice escape: {unit.path}:{node.lineno}")
                             break
                         if isinstance(child, (ast.Dict, ast.List, ast.Set, ast.Tuple, ast.IfExp)):
@@ -19516,6 +19601,24 @@ def test_non_issuing_deadline_external_caller_or_escape_is_refused(extra):
 
 def _namespace_fixture(extra):
     return (_parse_source("src/elspeth/namespace_consumer.py", "import elspeth.core.landscape.lease_deadlines as d\n" + extra),)
+
+
+@pytest.mark.parametrize(
+    ("use", "admitted"),
+    (
+        ("isinstance(error, (ValueError, d.LeaseDeadlineExpiredError))", True),
+        ("packed = (ValueError, d.LeaseDeadlineExpiredError)", False),
+        ("callback(error, (ValueError, d.LeaseDeadlineExpiredError))", False),
+        ("isinstance = callback\nisinstance(error, (ValueError, d.LeaseDeadlineExpiredError))", False),
+        ("isinstance((ValueError, d.LeaseDeadlineExpiredError), tuple)", False),
+        ("isinstance(error, (d.record_issued_deadline, d.LeaseDeadlineExpiredError))", False),
+    ),
+)
+def test_deadline_exception_type_tuple_is_consumed_only_by_the_builtin_check(use, admitted):
+    path = "src/elspeth/core/landscape/lease_deadlines.py"
+    source = _parse_source(path, (_repo_root() / path).read_text())
+    violations = _deadline_dependency_mutation_violations((source, *_namespace_fixture(use)), _DEADLINE_REGISTRY_NAMESPACES)
+    assert (not violations) is admitted
 
 
 def test_deadline_namespace_direct_audited_calls_are_not_mutations():
@@ -23169,6 +23272,27 @@ def test_statement_walkers_key_their_cycle_guard_on_the_binding_site_not_the_nam
     assert _statement_contains_dml(cyclic_call.args[0], cyclic_resolver, use=cyclic_call)
 
 
+@pytest.mark.parametrize(
+    ("assignment", "qualified"),
+    [
+        ("items[marker] = 1", "pathlib.Path"),
+        ("marker.label: str = 'name'", "pathlib.Path"),
+        ("items[tuple(marker for marker in items)] = 1", "pathlib.Path"),
+        ("(items[marker], *rest) = values", "pathlib.Path"),
+        ("(first, *marker) = values", None),
+        ("marker: str", None),
+    ],
+)
+def test_resolver_assignment_target_bindings(assignment: str, qualified: str | None) -> None:
+    unit = _parse_source(
+        "example.py",
+        f"from pathlib import Path as marker\ndef example(items, values):\n    {assignment}\n    return marker\n",
+    )
+    returned = next(node for node in ast.walk(unit.tree) if isinstance(node, ast.Return))
+    assert isinstance(returned.value, ast.Name)
+    assert _resolver_for_unit(unit).qualified_name(returned.value) == qualified
+
+
 def test_resolver_cycle_guard_survives_the_callable_name_hop() -> None:
     """elspeth-5a50d4b9f3: ``seen`` must be carried through ``_resolved_callable_name``.
 
@@ -25408,7 +25532,7 @@ def test_landscape_mutation_api_inventory_is_literal_complete_and_cardinality_on
     # CODEX-R2 (elspeth-5887fb7928 R4): 92 -> 93, ExecutionRepository.complete_collector_failure.
     # QR (lane 5887): 93 unchanged — DataFlowRepository.create_quarantine_row_with_token leaves,
     # TokenSchedulerRepository.ingest_quarantine_row_with_pending_sink (the fenced quarantine ingest) arrives.
-    assert len(_MUTATION_APIS) == 93
+    assert len(_MUTATION_APIS) == 94
     assert Counter(api.category for api in _MUTATION_APIS) == Counter(_EXPECTED_API_CATEGORY_COUNTS)
     assert len({(api.path, api.symbol) for api in _MUTATION_APIS}) == len(_MUTATION_APIS)
 
@@ -25629,11 +25753,98 @@ def test_landscape_subordinate_helper_edge_set_is_frozen() -> None:
     )
 
 
+@pytest.mark.parametrize("deferred_annotations", [False, True])
+def test_reserve_annotation_reference_keeps_runtime_expressions(deferred_annotations: bool) -> None:
+    unit = _parse_source(
+        "annotations.py",
+        textwrap.dedent(
+            """\
+            module_receiver.field: ModuleType = None
+            def update(param: ParameterType = default_value) -> ReturnType:
+                receiver().field: dict[str, FieldType] = supplied_value()
+                ordinary = [runtime_item]
+                class Nested:
+                    class_receiver.field: ClassType = None
+            async def async_update():
+                self.field: AsyncFieldType = None
+            """
+        ),
+    )
+    names = {
+        node.id
+        for node in ast.walk(unit.tree)
+        if isinstance(node, ast.Name) and _reserve_annotation_reference(node, deferred_annotations=deferred_annotations)
+    }
+    expected = {"dict", "str", "FieldType", "AsyncFieldType"}
+    if deferred_annotations:
+        expected.update({"ModuleType", "ParameterType", "ReturnType", "ClassType"})
+    assert names == expected
+
+
 @pytest.mark.landscape_long_run
 def test_required_work_reserve_admission_on_actual_sources() -> None:
     result = _reserve_run(_production_units())
     assert not result["global_failures"], result["global_failures"]
     assert not result["unproven_web_rows"], result["unproven_web_rows"]
+
+
+@pytest.mark.parametrize(
+    ("requires_python", "deferred"),
+    [
+        (">=3.14", True),
+        (">=3.14,<4", True),
+        (">=3.15", True),
+        (">=3.13", False),
+        ("~=3.14", False),
+        ("==3.14.*", False),
+        (">3.14", False),
+        ("<4", False),
+    ],
+)
+def test_role_annotation_deferral_follows_the_declared_interpreter_floor(requires_python: str, deferred: bool) -> None:
+    """Only a floor that excludes every evaluating interpreter defers annotations; anything else fails closed."""
+    assert _reserve_dependency_roles.requires_python_defers_annotations(requires_python) is deferred
+
+
+def test_role_annotation_deferral_reads_the_repository_floor() -> None:
+    assert _reserve_dependency_roles.declared_floor_defers_annotations() is True
+
+
+_ROLE_PLANT_PATH = "src/elspeth/web/operator_telemetry_dispatch.py"
+_ROLE_PLANT_HEADER = (
+    'def _owned_method(value: object, name: Literal["reserve", "assert_process"], expected: Callable[..., object]) -> None:'
+)
+
+
+def _family_role_records_with_planted_parameter(parameter: str) -> tuple[dict[str, dict[str, object]], frozenset[str]]:
+    """Plant one fresh import and one extra parameter in a reviewed family method, then classify roles."""
+    units = _production_units()
+    dispatch = next(unit for unit in units if unit.path == _ROLE_PLANT_PATH)
+    assert dispatch.source.count(_ROLE_PLANT_HEADER) == 1
+    planted = _parse_source(
+        _ROLE_PLANT_PATH,
+        "from decimal import Decimal\n"
+        + dispatch.source.replace(_ROLE_PLANT_HEADER, _ROLE_PLANT_HEADER.replace(") -> None:", ", " + parameter + ") -> None:")),
+    )
+    planted_units = tuple(planted if unit.path == _ROLE_PLANT_PATH else unit for unit in units)
+    roles = _reserve_dependency_roles.family_dependency_roles(planted_units, _reserve_family_contracts.__dict__)
+    return {record["identity"]: record for record in roles["records"]}, frozenset(roles["origin_seeds"])
+
+
+def test_role_annotation_only_reference_does_not_seed_a_protected_origin() -> None:
+    """On the deferring floor a signature annotation never runs at definition, so it is not a dependency."""
+    records, seeds = _family_role_records_with_planted_parameter("planted: Decimal | None = None")
+    assert records["decimal.Decimal"]["annotation_only"] is True
+    assert records["decimal.Decimal"]["executed_global_uses"] == []
+    assert "decimal.Decimal" not in seeds
+
+
+def test_role_definition_time_reference_seeds_a_protected_origin() -> None:
+    """A default runs at definition on every floor, so the same reference becomes a protected origin."""
+    records, seeds = _family_role_records_with_planted_parameter("planted: object = Decimal")
+    assert records["decimal.Decimal"]["annotation_only"] is False
+    assert [use["scope"] for use in records["decimal.Decimal"]["executed_global_uses"]] == ["definition"]
+    assert "decimal.Decimal" in seeds
 
 
 @pytest.mark.landscape_long_run
@@ -27021,28 +27232,56 @@ def other_member(c: RunLifecycleCoordinator):
 
 def test_actual_lifecycle_release_calls_have_proven_authority():
     units = _production_units()
-    unit = next(unit for unit in units if unit.path == "src/elspeth/engine/orchestrator/run_lifecycle.py")
-    calls = [
-        part
-        for part in ast.walk(unit.tree)
-        if isinstance(part, ast.Call) and isinstance(part.func, ast.Attribute) and part.func.attr == "release_seat"
-    ]
-    assert Counter(_symbol(call) for call in calls) == {
-        "RunLifecycleCoordinator.initialize_database_phase": 1,
-        "RunLifecycleCoordinator.run": 10,
+    expected = {
+        "src/elspeth/engine/orchestrator/run_lifecycle.py": {
+            "RunLifecycleCoordinator.initialize_database_phase": 1,
+            "RunLifecycleCoordinator.run": 1,
+        },
+        "src/elspeth/engine/orchestrator/resume.py": {"ResumeCoordinator.reconstruct_resume_state": 1},
+        "src/elspeth/engine/orchestrator/run_finalization.py": {"RunFinalization.release": 1},
     }
+    expected_forwarders = {
+        "RunLifecycleCoordinator.initialize_database_phase": 1,
+        "RunLifecycleCoordinator.run": 2,
+        "ResumeCoordinator.reconstruct_resume_state": 1,
+        "ResumeCoordinator._finalize_successful_resume": 1,
+        "ResumeCoordinator.resume": 1,
+    }
+    forwarders = Counter()
     proof = _AuthorityProof(units)
-    resolver = _resolver_for_unit(unit)
-    for call in calls:
-        arguments = _exact_keyword_arguments(call)
-        assert arguments is not None and set(arguments) == {"token"}, f"line {call.lineno}: release must bind only its exact token"
-        owner = _owner_function(call)
-        use = call
-        if owner is None:
-            context = _closed_release_callback_context(call, resolver, proof)
-            assert context is not None, f"line {call.lineno}: release callback must be immediate and source-proven"
-            owner, use = context
-        assert proof.expression(arguments["token"], owner, resolver, use, _LEADER_SCOPE), f"line {call.lineno}: release token is unproven"
+    for path, owners in expected.items():
+        unit = next(unit for unit in units if unit.path == path)
+        calls = [
+            part
+            for part in ast.walk(unit.tree)
+            if isinstance(part, ast.Call) and isinstance(part.func, ast.Attribute) and part.func.attr == "release_seat"
+        ]
+        assert Counter(_symbol(call) for call in calls) == owners
+        resolver = _resolver_for_unit(unit)
+        for call in calls:
+            arguments = _exact_keyword_arguments(call)
+            assert arguments is not None and set(arguments) == {"token"}, f"{path}:{call.lineno}: release must bind only its exact token"
+            owner = _owner_function(call)
+            assert owner is not None, f"{path}:{call.lineno}: release must run directly in its owning function"
+            assert proof.expression(arguments["token"], owner, resolver, call, _LEADER_SCOPE), (
+                f"{path}:{call.lineno}: release token is unproven"
+            )
+        for call in ast.walk(unit.tree):
+            if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute) or call.func.attr != "release":
+                continue
+            forwarders[_symbol(call)] += 1
+            assert _helper_receiver_owner(call.func.value, resolver, call) == "elspeth.engine.orchestrator.run_finalization.RunFinalization"
+            assert len(call.args) == 1 and not isinstance(call.args[0], ast.Starred)
+            arguments = {keyword.arg: keyword.value for keyword in call.keywords}
+            assert len(arguments) == len(call.keywords) and set(arguments) in (
+                {"coordination_token"},
+                {"coordination_token", "authority_lost"},
+            )
+            owner = _owner_function(call)
+            assert owner is not None and proof.expression(arguments["coordination_token"], owner, resolver, call, _LEADER_SCOPE), (
+                f"{path}:{call.lineno}: finalization release must receive the current leader token"
+            )
+    assert forwarders == expected_forwarders
 
 
 def test_returned_carrier_and_twohop_authority_extended_controls():

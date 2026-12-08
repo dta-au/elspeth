@@ -34,11 +34,13 @@ from elspeth.contracts.types import (
     SinkName,
 )
 from elspeth.core.canonical import stable_hash
+from elspeth.core.landscape.schema import RunSourceLifecycleState
 from elspeth.engine.orchestrator.graph_wiring import build_source_id_map
 from elspeth.engine.orchestrator.landscape_registration import (
     register_nodes_with_landscape,
     resolve_node_audit_metadata,
     resolve_source_contracts_by_node_id,
+    source_for_graph_name,
 )
 from elspeth.engine.orchestrator.run_state import GraphArtifacts
 from elspeth.engine.orchestrator.validation import (
@@ -225,7 +227,7 @@ class GraphRegistrationService:
         refuses rather than fabricating source exhaustion.
         """
         for source_name, source_node_id in source_id_map.items():
-            source = config.sources[source_name]
+            source = source_for_graph_name(config, source_name)
             factory.run_lifecycle.record_run_source(
                 source_node_id=source_node_id,
                 source_name=source_name,
@@ -233,6 +235,6 @@ class GraphRegistrationService:
                 config_hash=stable_hash(source.config),
                 source_schema_json=json.dumps(source.output_schema.model_json_schema()),
                 schema_contract=source.get_schema_contract(),
-                lifecycle_state="ready",
+                lifecycle_state=RunSourceLifecycleState.READY,
                 coordination_token=coordination_token,
             )

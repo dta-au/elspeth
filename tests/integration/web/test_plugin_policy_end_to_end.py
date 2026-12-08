@@ -19,7 +19,6 @@ import sqlalchemy as sa
 from fastapi import Request, Response
 from sqlalchemy.pool import StaticPool
 
-from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
 from elspeth.core.secrets import resolve_secret_refs
@@ -33,14 +32,12 @@ from elspeth.web.catalog.schemas import PluginKind, PluginPolicyResponse, Plugin
 from elspeth.web.composer.prompts import build_catalog_context_string, build_context_string
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tools._common import ToolContext
-from elspeth.web.composer.tools.generation import _execute_get_plugin_assistance, _handle_get_plugin_schema
-from elspeth.web.composer.tools.sources import _handle_list_sources
-from elspeth.web.composer.tools.transforms import _handle_list_sinks, _handle_list_transforms, _handle_upsert_node
-from elspeth.web.composer.yaml_generator import generate_public_yaml
+from elspeth.web.composer.yaml_generator import generate_pipeline_dict, generate_public_yaml
 from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
 from elspeth.web.config import WebSettings
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.execution.preflight import require_settings_plugins_available, require_settings_sink_available
+from elspeth.web.execution.secret_sites import admit_secret_sites
 from elspeth.web.execution.service import _build_web_plugin_policy_evidence
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
 from elspeth.web.plugin_policy.availability import RequestPluginSnapshotFactory
@@ -58,11 +55,13 @@ from elspeth.web.plugin_policy.validation import validate_plugin_policy
 from elspeth.web.secrets.server_store import ServerSecretStore
 from elspeth.web.secrets.service import ScopedSecretResolver, WebSecretService
 from elspeth.web.secrets.user_store import UserSecretStore
+from elspeth.web.secrets.wiring_policy import EMPTY_SECRET_WIRING_POLICY
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import blobs_table, sessions_table
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers import execution_custody
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.tree_gate import iter_gate_files, iter_gate_sources
 
@@ -419,9 +418,9 @@ def test_policy_surface_parity_matrix(case: _MatrixCase, tmp_path: Path) -> None
     context = ToolContext(catalog=view, plugin_snapshot=snapshot, session_engine=engine, session_id=session_id)
 
     catalog_api, policy_wire = asyncio.run(_catalog_http_surfaces(snapshot=snapshot, policy=policy, profiles=profiles))
-    source_result = _handle_list_sources({}, empty_state, context)
-    transform_result = _handle_list_transforms({}, empty_state, context)
-    sink_result = _handle_list_sinks({}, empty_state, context)
+    source_result = call_declared_tool("list_sources", {}, empty_state, context)
+    transform_result = call_declared_tool("list_transforms", {}, empty_state, context)
+    sink_result = call_declared_tool("list_sinks", {}, empty_state, context)
     # list_transforms returns a selection index: each entry is a mapping with a
     # name and no plugin_type, because the tool itself fixes the kind.
     tool_discovery = frozenset(
@@ -485,12 +484,14 @@ def test_policy_surface_parity_matrix(case: _MatrixCase, tmp_path: Path) -> None
     )
 
     for plugin_id in _CORE_IDS | _ALL_CONTROLS:
-        schema_result = _handle_get_plugin_schema(
+        schema_result = call_declared_tool(
+            "get_plugin_schema",
             {"plugin_type": plugin_id.kind, "name": plugin_id.name},
             empty_state,
             context,
         )
-        assistance_result = _execute_get_plugin_assistance(
+        assistance_result = call_declared_tool(
+            "get_plugin_assistance",
             {"plugin_type": plugin_id.kind, "plugin_name": plugin_id.name},
             empty_state,
             context,
@@ -522,7 +523,8 @@ def test_policy_surface_parity_matrix(case: _MatrixCase, tmp_path: Path) -> None
             profile_registry=profiles,
             catalog=create_catalog_service(),
         )
-        direct_tool = _handle_upsert_node(
+        direct_tool = call_declared_tool(
+            "upsert_node",
             {
                 "id": "control_probe",
                 "node_type": "transform",
@@ -872,22 +874,81 @@ def test_server_profile_scope_survives_lowering_and_same_name_user_shadow(
     runtime = RuntimeWebPluginConfig.from_settings(settings)
     policy = compile_web_plugin_policy(registry=get_shared_plugin_manager(), settings=runtime)
     profiles = OperatorProfileRegistry(policy=policy, settings=runtime)
-    lowered = profiles.lower_options(
-        PluginId("transform", "llm"),
-        alias="server-profile",
-        safe_options={"prompt_template": "{{ row }}", "schema": {"mode": "observed"}},
+    catalog = create_catalog_service()
+    snapshot = RequestPluginSnapshotFactory(
+        policy=policy,
+        catalog=catalog,
+        profiles=profiles,
+        auth_provider="local",
+        secret_service=service,
+        server_store=server_store,
+        user_store=user_store,
+        generation_key=b"profile-scope-test-generation-key",
+    ).for_user_id("alice")
+    authored = CompositionState(
+        source=SourceSpec(
+            plugin="csv",
+            on_success="rows",
+            options={"path": "in.csv", "schema": {"mode": "observed"}},
+            on_validation_failure="discard",
+        ),
+        nodes=(
+            NodeSpec(
+                id="classifier",
+                node_type="transform",
+                plugin="llm",
+                input="rows",
+                on_success="labelled",
+                on_error="discard",
+                options={"profile": "server-profile", "prompt_template": "{{ row }}", "schema": {"mode": "observed"}},
+                condition=None,
+                routes=None,
+                fork_to=None,
+                branches=None,
+                policy=None,
+                merge=None,
+            ),
+        ),
+        edges=(),
+        outputs=(
+            OutputSpec(
+                name="labelled",
+                plugin="json",
+                options={"path": "outputs/labelled.jsonl", "format": "jsonl", "schema": {"mode": "observed"}},
+                on_write_failure="discard",
+            ),
+        ),
+        metadata=PipelineMetadata(),
+        version=1,
     )
 
+    # The same seams a run uses: the policy lowers the profile and reports the
+    # reference it placed, and admission judges the pair. No wiring rule
+    # exists, so the site can come only from the lowering seam's report.
+    lowering = validate_plugin_policy(authored, snapshot=snapshot, profile_registry=profiles, catalog=catalog)
+    admission = admit_secret_sites(
+        authored=authored,
+        lowered=lowering.executable_state,
+        operator_profile_references=lowering.operator_profile_secret_references,
+        inventory_names=frozenset(item.name for item in resolver.list_refs("alice")),
+        secret_wiring_policy=EMPTY_SECRET_WIRING_POLICY,
+    )
+    assert not admission.refused
+    assert [(site.secret_name, site.requested_scope, site.origin) for site in admission.sites.sites] == [
+        ("SHARED_LLM_KEY", "server", "operator_profile")
+    ]
+
     resolved, evidence = resolve_secret_refs(
-        {"options": deep_thaw(lowered.executable_options)},
+        dict(generate_pipeline_dict(lowering.executable_state)),
         resolver,
         "alice",
+        sites=admission.sites,
     )
     _server_value, server_ref = server_store.get_secret("SHARED_LLM_KEY")
 
-    assert resolved["options"]["api_key"] == "server-value"
-    assert evidence[0].scope == "server"
-    assert evidence[0].fingerprint == server_ref.fingerprint
+    # The user's secret of the same name never shadows the server scope the profile pinned.
+    assert [transform["options"]["api_key"] for transform in resolved["transforms"]] == ["server-value"]
+    assert [(item.scope, item.fingerprint) for item in evidence] == [("server", server_ref.fingerprint)]
 
 
 def test_validate_pipeline_resolves_server_profile_before_plugin_construction(

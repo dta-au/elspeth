@@ -51,7 +51,7 @@ def load_committed_source_snapshot(
         raise AuditIntegrityError(f"Source {source_name!r} snapshot metadata exceeds its bound")
     try:
         metadata = canonical_json_loads(metadata_bytes)
-    except json.JSONDecodeError as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise AuditIntegrityError("Source snapshot metadata is invalid") from exc
     if type(metadata) is not dict or set(metadata) != {"source_snapshot_ref", "source_snapshot_version"}:
         raise AuditIntegrityError("Source snapshot metadata has an invalid shape")
@@ -78,16 +78,19 @@ def capture_source_snapshot_rows(
     Consume provenance before requesting the next emission, while the source's
     context still owns the pending error. Equal payloads remain separate
     emissions with separate IDs; resume never reconstructs identity from data.
-    ``check_advance`` may refuse an advance or exhausted capture by raising;
-    its exception propagates rather than presenting a truncated stream as EOF.
+    Check admission before acquiring the iterator, before each subsequent
+    advance, and again at exhaustion. If supplied, ``check_advance`` runs
+    first at each check and its exception propagates rather than appearing as EOF.
     """
-    source_iterator = iter(rows)
+    source_iterator: Iterator[SourceRow] | None = None
     while True:
         if check_advance is not None:
             check_advance()
         permit = admit_work(ctx.shutdown_event)
         if permit is None:
             raise WorkAdmissionRefused("shutdown requested during source snapshot capture")
+        if source_iterator is None:
+            source_iterator = iter(rows)
         try:
             source_row = advance_source(permit, source_iterator)
         except StopIteration:
@@ -127,6 +130,7 @@ def encode_source_snapshot(rows: Iterable[SourceRow], *, source_name: str, max_b
             if source_row.validation_error_id in seen_error_ids:
                 raise ValueError("source snapshot contains duplicate validation error identities")
             seen_error_ids.add(source_row.validation_error_id)
+        contract = source_row.quarantine_header_contract if source_row.is_quarantined else source_row.contract
         record = {
             "source_row_index": source_row.source_row_index,
             "row": source_row.row,
@@ -134,7 +138,7 @@ def encode_source_snapshot(rows: Iterable[SourceRow], *, source_name: str, max_b
             "quarantine_error": source_row.quarantine_error,
             "quarantine_destination": source_row.quarantine_destination,
             "validation_error_id": source_row.validation_error_id,
-            "contract": source_row.contract.to_checkpoint_format() if source_row.contract is not None else None,
+            "contract": contract.to_checkpoint_format() if contract is not None else None,
         }
         encoded = (checkpoint_dumps(record) + "\n").encode("utf-8")
         if len(content) + len(encoded) > max_bytes:
@@ -179,8 +183,9 @@ def decode_source_snapshot(content: bytes, *, source_name: str) -> tuple[SourceR
                 raise AuditIntegrityError("source snapshot row index is invalid or duplicated")
             seen_indexes.add(source_row_index)
             if record["is_quarantined"] is True:
-                if record["contract"] is not None:
-                    raise AuditIntegrityError("quarantined source snapshot row has a contract")
+                header_data = record["contract"]
+                if header_data is not None and type(header_data) is not dict:
+                    raise AuditIntegrityError("quarantined source snapshot row has invalid header metadata")
                 if type(record["validation_error_id"]) is not str or not record["validation_error_id"].strip():
                     raise AuditIntegrityError("quarantined source snapshot row has no validation error identity")
                 if record["validation_error_id"] in seen_error_ids:
@@ -192,6 +197,7 @@ def decode_source_snapshot(content: bytes, *, source_name: str) -> tuple[SourceR
                     destination=record["quarantine_destination"],
                     source_row_index=source_row_index,
                     validation_error_id=record["validation_error_id"],
+                    header_contract=SchemaContract.from_checkpoint(header_data) if header_data is not None else None,
                 )
             elif record["is_quarantined"] is False:
                 if record["quarantine_error"] is not None or record["quarantine_destination"] is not None:

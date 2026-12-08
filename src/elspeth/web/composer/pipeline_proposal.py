@@ -17,12 +17,24 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from dataclasses import fields as dataclass_fields
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, Self, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, Self, TypedDict, TypeGuard, cast, get_origin, get_type_hints
 from uuid import UUID
 
+from elspeth.contracts.composer_state import (
+    CompositionContentPayload,
+    CompositionGraphPayload,
+    CompositionJsonObject,
+    CompositionNodePayload,
+    CompositionObjectPayload,
+    CompositionOutputPayload,
+    CompositionSourcePayload,
+    CompositionStatePayload,
+)
+from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import FrozenJsonArray, deep_thaw, freeze_fields
 from elspeth.core.canonical import canonical_json, stable_hash
+from elspeth.web.composer._state_json import thaw_composition_authority_object
 from elspeth.web.composer.authority_hashing import composer_authority_hash, project_composer_authority_payload
 from elspeth.web.composer.bounded_json import (
     JSON_MAX_ITEMS,
@@ -38,25 +50,6 @@ _DRAFT_HASH_SCHEMA = "composer.pipeline-proposal-envelope.v4"
 _REVIEWED_ANCHOR_SCHEMA = "composer.reviewed-anchors.v1"
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 OWNED_COMPOSITION_STATE_AUTHORITY: Final = "owned_composition_state.v1"
-_OWNED_COMPOSITION_STATE_FIELDS = frozenset(
-    {
-        "authority_kind",
-        "sources",
-        "nodes",
-        "edges",
-        "outputs",
-        "metadata",
-    }
-)
-_PROPOSAL_FIELDS = frozenset(
-    {
-        "pipeline",
-        "draft_hash",
-        "base",
-        "repair_count",
-        "skill_hash",
-    }
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,35 +92,35 @@ class PipelineProposalData(TypedDict):
     skill_hash: str
 
 
-class OwnedCompositionStateAuthorityData(TypedDict):
-    """Closed, version-free authored-state proposal authority."""
+class OwnedCompositionStateAuthorityData(CompositionContentPayload):
+    """Closed proposer-owned state after its current shape and exact round trip."""
 
     authority_kind: Literal["owned_composition_state.v1"]
-    sources: dict[str, dict[str, Any]]
-    nodes: list[dict[str, Any]]
-    edges: list[dict[str, Any]]
-    outputs: list[dict[str, Any]]
-    metadata: dict[str, Any]
 
 
-class OwnedCompositionStateSections(TypedDict):
-    """The five authored sections of an owned-state authority, minus its kind."""
-
-    sources: dict[str, dict[str, Any]]
-    nodes: list[dict[str, Any]]
-    edges: list[dict[str, Any]]
-    outputs: list[dict[str, Any]]
-    metadata: dict[str, Any]
+def _payload_field_names(schema: type) -> frozenset[str]:
+    required, optional = resolve_payload_schema_key_sets(schema)
+    return required | optional
 
 
-class OwnedCompositionStateSetPipelineArguments(TypedDict):
+_OWNED_COMPOSITION_STATE_FIELDS = _payload_field_names(OwnedCompositionStateAuthorityData)
+_PROPOSAL_FIELDS = _payload_field_names(PipelineProposalData)
+_ABSENT_BASE_FIELDS = frozenset(field.name for field in dataclass_fields(AbsentBase))
+_PRESENT_BASE_FIELDS = frozenset(field.name for field in dataclass_fields(PresentBase))
+
+
+class _OwnedCompositionExecutionOutput(TypedDict):
+    sink_name: str
+    plugin: str
+    options: CompositionJsonObject
+    on_write_failure: str
+    description: NotRequired[str]
+
+
+class OwnedCompositionStateSetPipelineArguments(CompositionGraphPayload):
     """Internal lossless set_pipeline execution/review projection."""
 
-    sources: dict[str, dict[str, Any]]
-    nodes: list[dict[str, Any]]
-    edges: list[dict[str, Any]]
-    outputs: list[dict[str, Any]]
-    metadata: dict[str, Any]
+    outputs: list[_OwnedCompositionExecutionOutput]
 
 
 def _require_hash(value: object, field_name: str) -> None:
@@ -304,6 +297,10 @@ def owned_composition_state_authority(state: CompositionState) -> OwnedCompositi
     return authority
 
 
+def _only_string_source_names[SourceValue](sources: dict[object, SourceValue]) -> TypeGuard[dict[str, SourceValue]]:
+    return all(type(source_name) is str for source_name in sources)
+
+
 def _owned_composition_state_spec_entries(payload: Mapping[str, Any]) -> tuple[tuple[Any, type], ...]:
     """Pair every authored sub-object in an authority with the spec that parses it.
 
@@ -320,7 +317,7 @@ def _owned_composition_state_spec_entries(payload: Mapping[str, Any]) -> tuple[t
 
     sources = payload["sources"]
     metadata = payload["metadata"]
-    if type(sources) is not dict or any(type(source_name) is not str for source_name in sources):
+    if type(sources) is not dict or not _only_string_source_names(sources):
         raise AuditIntegrityError("owned composition-state authority sections are malformed")
     entries: list[tuple[Any, type]] = [(source, SourceSpec) for source in sources.values()]
     for section_key, spec in (("nodes", NodeSpec), ("edges", EdgeSpec), ("outputs", OutputSpec)):
@@ -335,105 +332,28 @@ def _owned_composition_state_spec_entries(payload: Mapping[str, Any]) -> tuple[t
 
 
 def _reject_undeclared_owned_composition_state_fields(payload: Mapping[str, Any]) -> None:
-    """Reject any authored key the composer state model would silently drop.
+    """Preserve the authority-specific refusal for undeclared record keys.
 
-    Every spec's ``from_dict`` reads exactly the names its dataclass declares —
-    pinned mechanically by ``test_spec_from_dict_reads_exactly_its_dataclass_fields``
-    — so the declared field names ARE the set of keys a restore observes, and
-    anything outside it is discarded on the way in.
-
-    This is the only integrity-relevant limb of the old byte-equality guard, and
-    it is checked separately because it is the only one whose consequence is
-    disclosure rather than fidelity. ``tool_arguments_hash`` and
-    ``private_arguments_hash`` bind the RAW payload, while
-    ``arguments_redacted_json`` is built from the RESTORED state
-    (``sessions/service.py``), so a dropped key is persisted verbatim and never
-    reaches ``redact_tool_call_arguments`` — an unreviewed egress channel, not
-    merely a lossy reload.
+    Each spec's admission keys match its declared fields, as pinned by
+    ``test_spec_from_dict_reads_exactly_its_dataclass_fields``. The proposal's
+    hashes bind the authored payload, whereas review redaction operates on
+    restored state. This preflight ensures both views account for the same
+    declared record fields before nested value admission.
     """
     for entry, spec in _owned_composition_state_spec_entries(payload):
         if set(entry) - {field.name for field in dataclass_fields(spec)}:
             raise AuditIntegrityError("owned composition-state authority carries a field the composer state model does not define")
 
 
-def _authored_and_projected_pairs(
-    payload: Mapping[str, Any],
-    emitted: Mapping[str, Any],
-) -> list[tuple[Any, Any]]:
-    """Pair each authored sub-object with the projection of its restored self."""
-    emitted_sources = emitted["sources"]
-    pairs: list[tuple[Any, Any]] = [
-        (source, emitted_sources[source_name] if source_name in emitted_sources else None)
-        for source_name, source in payload["sources"].items()
-    ]
-    for section_key in ("nodes", "edges", "outputs"):
-        emitted_section = emitted[section_key]
-        for index, entry in enumerate(payload[section_key]):
-            pairs.append((entry, emitted_section[index] if index < len(emitted_section) else None))
-    pairs.append((payload["metadata"], emitted["metadata"]))
-    return pairs
+_OWNED_COMPOSITION_STATE_STALE = "owned composition-state authority does not round-trip under the current composer state normalisation"
 
 
-def _authority_without_written_out_nulls(
-    payload: Mapping[str, Any],
-    emitted: Mapping[str, Any],
-) -> OwnedCompositionStateSections | None:
-    """Return ``payload`` minus every written-out null, or None if it has none.
-
-    ``CompositionState.to_dict`` emits an optional field only when it is not
-    None — it never writes a null out — so an absence spelled as
-    ``"condition": null`` is a shape no serialiser version ever produced. It
-    compares unequal whether construction leaves the field None (the key
-    vanishes from the projection) or defaults it (the key comes back with a
-    value), and both forms are removed here.
-
-    Undeclared keys are rejected before this runs, so an authored null the
-    projection does not carry back verbatim is always a declared optional whose
-    absence was written out rather than omitted. Selecting on that observed
-    null, rather than on the field's NAME, is deliberate: a name-keyed rule
-    would grant the same amnesty to an unrelated transform that happens to
-    touch the same field.
-    """
-    stripped = OwnedCompositionStateSections(
-        sources={source_name: dict(source) for source_name, source in payload["sources"].items()},
-        nodes=[dict(node) for node in payload["nodes"]],
-        edges=[dict(edge) for edge in payload["edges"]],
-        outputs=[dict(output) for output in payload["outputs"]],
-        metadata=dict(payload["metadata"]),
-    )
-    found = False
-    for entry, projected in _authored_and_projected_pairs(stripped, emitted):
-        if type(projected) is not dict:
-            continue
-        for key in [key for key, value in entry.items() if value is None and (key not in projected or projected[key] is not None)]:
-            del entry[key]
-            found = True
-    return stripped if found else None
-
-
-def _round_trips_once_written_out_nulls_are_dropped(
-    payload: Mapping[str, Any],
-    emitted: Mapping[str, Any],
-) -> bool:
-    """Return whether written-out nulls are the ONLY reason the round trip failed.
-
-    Reporting the null class on the mere PRESENCE of an authored null is
-    misdirection when the payload is ALSO stale: the operator removes the null,
-    resubmits, and hits a second fatal rejection. So the nulls are stripped and
-    the round trip re-checked — the class is claimed only when the stripped
-    payload restores exactly, which makes the message's implied remedy a real
-    one.
-
-    ``emitted`` is reused as the stripped payload's projection rather than
-    restoring a second time, because dropping a written-out null cannot change
-    what ``from_dict`` builds: every strippable key is optional BY
-    CONSTRUCTION. A field the serialiser emits unconditionally comes back as an
-    explicit None in the projection and is therefore never selected for
-    stripping; what remains is read through the ``"key" in d`` idiom, for which
-    an authored None and an absent key produce the identical value.
-    """
-    stripped = _authority_without_written_out_nulls(payload, emitted)
-    return stripped is not None and emitted == {"authority_kind": OWNED_COMPOSITION_STATE_AUTHORITY, **stripped}
+def _without_written_out_optional_nulls(records: Sequence[CompositionObjectPayload], schema: type) -> list[CompositionObjectPayload]:
+    """Copy records for diagnosis, preserving required nullable keys."""
+    optional_keys = {
+        key for key, annotation in get_type_hints(schema, include_extras=True).items() if get_origin(annotation) is NotRequired
+    }
+    return [{key: value for key, value in record.items() if value is not None or key not in optional_keys} for record in records]
 
 
 def restore_owned_composition_state_authority(
@@ -443,24 +363,15 @@ def restore_owned_composition_state_authority(
 ) -> CompositionState:
     """Restore and exact-round-trip one private owned-state authority.
 
-    Fail-closed on anything the current serialiser would not re-emit verbatim.
-    The three rejections are deliberately distinct, because they are materially
-    different conditions that used to share one message and one remedy:
+    Undeclared fields are refused before reconstruction. Name an explicit
+    optional null only if omitting such nulls would make the whole payload
+    round-trip. Otherwise report the remaining admission failure, so the
+    diagnosis does not suggest an ineffective remedy.
 
-    * an undeclared field is silently DROPPED on restore, so the authored bytes
-      and the restored state disagree about content (see the helper above);
-    * an explicit null encodes an absence the serialiser writes by omission —
-      faithful, and REMOVABLE, which is why this class is claimed only when
-      removing the nulls actually makes the payload restore;
-    * anything else means the payload does not round-trip under the composer
-      state normalisation THIS build applies.
+    A record that constructs must still round-trip verbatim. A shape which would
+    require authoring normalization, or another round-trip mismatch, is stale.
 
-    The order matters as much as the split. A payload that is both null-shaped
-    and stale must report as stale, because "remove the null" is a remedy that
-    would not work; a message the operator can act on and still fail is worse
-    than the single uninformative one this replaced.
-
-    The last class is why stale bytes stay fatal rather than being tolerated.
+    Stale bytes stay fatal rather than being tolerated.
     ``NodeSpec.__post_init__`` reads its coalesce defaults from
     ``CoalesceSettings.model_fields`` precisely so composer state tracks the
     runtime, so a payload that omits ``merge``/``policy`` carries no record of
@@ -470,30 +381,56 @@ def restore_owned_composition_state_authority(
     never be rewritten, so an authority that predates a normalisation is
     quarantined, not migrated (elspeth-da00e1c1cb).
     """
-    from elspeth.web.composer.state import CompositionState
+    from elspeth.web.composer.state import CompositionNormalizationMismatchError, CompositionOptionalNullError, CompositionState
 
     if type(version) is not int or version < 1:
         raise AuditIntegrityError("owned composition-state version must be a positive exact integer")
-    detached = deep_thaw(authority)
-    if type(detached) is not dict or set(detached) != _OWNED_COMPOSITION_STATE_FIELDS:
+    if (
+        (type(authority) is not dict and type(authority) is not MappingProxyType)
+        or any(type(key) is not str for key in authority)
+        or set(authority) != _OWNED_COMPOSITION_STATE_FIELDS
+    ):
         raise AuditIntegrityError("owned composition-state authority fields are malformed")
-    # Membership read, not a probe: the guard above proves ``set(detached)``
-    # is exactly ``_OWNED_COMPOSITION_STATE_FIELDS``, which contains
-    # "authority_kind" — so a missing key here is a broken invariant that must
-    # crash, not be folded into the malformed-kind branch.
-    if detached["authority_kind"] != OWNED_COMPOSITION_STATE_AUTHORITY:
+    kind = authority["authority_kind"]
+    if type(kind) is not str or kind != OWNED_COMPOSITION_STATE_AUTHORITY:
         raise AuditIntegrityError("owned composition-state authority kind is malformed")
+    # Plain authority objects go straight to the strict reader. A frozen
+    # proposal uses tagged JSON arrays, not arbitrary Python sequences.
+    if type(authority) is MappingProxyType:
+        try:
+            detached = thaw_composition_authority_object(authority, "owned composition-state authority")
+        except ValueError as exc:
+            raise AuditIntegrityError("owned composition-state authority payload is malformed") from exc
+    else:
+        detached = authority
     state_payload = {key: value for key, value in detached.items() if key != "authority_kind"}
     _reject_undeclared_owned_composition_state_fields(state_payload)
     try:
-        state = CompositionState.from_dict({**state_payload, "version": version})
+        try:
+            state = CompositionState.from_dict({**state_payload, "version": version})
+        except CompositionOptionalNullError as exc:
+            # The preflight established the record containers, not their values.
+            sources = cast(dict[str, CompositionObjectPayload], state_payload["sources"])
+            nodes = cast(list[CompositionObjectPayload], state_payload["nodes"])
+            outputs = cast(list[CompositionObjectPayload], state_payload["outputs"])
+            stripped = {
+                **state_payload,
+                "sources": dict(
+                    zip(sources, _without_written_out_optional_nulls(list(sources.values()), CompositionSourcePayload), strict=True)
+                ),
+                "nodes": _without_written_out_optional_nulls(nodes, CompositionNodePayload),
+                "outputs": _without_written_out_optional_nulls(outputs, CompositionOutputPayload),
+            }
+            candidate = CompositionState.from_dict({**stripped, "version": version})
+            if _project_owned_composition_state(candidate) != {"authority_kind": kind, **stripped}:
+                raise AuditIntegrityError(_OWNED_COMPOSITION_STATE_STALE) from exc
+            raise AuditIntegrityError("owned composition-state authority encodes an absent optional field as an explicit null") from exc
+    except CompositionNormalizationMismatchError as exc:
+        raise AuditIntegrityError(_OWNED_COMPOSITION_STATE_STALE) from exc
     except (KeyError, TypeError, ValueError) as exc:
         raise AuditIntegrityError("owned composition-state authority payload is malformed") from exc
-    emitted = _project_owned_composition_state(state)
-    if emitted != detached:
-        if _round_trips_once_written_out_nulls_are_dropped(state_payload, emitted):
-            raise AuditIntegrityError("owned composition-state authority encodes an absent optional field as an explicit null")
-        raise AuditIntegrityError("owned composition-state authority does not round-trip under the current composer state normalisation")
+    if _project_owned_composition_state(state) != detached:
+        raise AuditIntegrityError(_OWNED_COMPOSITION_STATE_STALE)
     return state
 
 
@@ -503,7 +440,33 @@ def owned_composition_state_execution_arguments(
     version: int,
 ) -> OwnedCompositionStateSetPipelineArguments:
     """Build private set-pipeline execution arguments without losing state."""
-    return owned_composition_state_execution_arguments_from_restored(restore_owned_composition_state_authority(authority, version=version))
+    state = restore_owned_composition_state_authority(authority, version=version)
+    return owned_composition_state_execution_arguments_from_restored(state)
+
+
+def _execution_output_from_restored(output: CompositionOutputPayload) -> _OwnedCompositionExecutionOutput:
+    projected: _OwnedCompositionExecutionOutput = {
+        "sink_name": output["name"],
+        "plugin": output["plugin"],
+        "options": output["options"],
+        "on_write_failure": output["on_write_failure"],
+    }
+    if "description" in output:
+        projected["description"] = output["description"]
+    return projected
+
+
+def _execution_arguments(
+    payload: CompositionStatePayload,
+    sources: dict[str, CompositionSourcePayload],
+) -> OwnedCompositionStateSetPipelineArguments:
+    return OwnedCompositionStateSetPipelineArguments(
+        sources=sources,
+        nodes=payload["nodes"],
+        edges=payload["edges"],
+        outputs=[_execution_output_from_restored(output) for output in payload["outputs"]],
+        metadata=payload["metadata"],
+    )
 
 
 def owned_composition_state_execution_arguments_from_restored(state: CompositionState) -> OwnedCompositionStateSetPipelineArguments:
@@ -517,15 +480,7 @@ def owned_composition_state_execution_arguments_from_restored(state: Composition
     to what a second restore of the same authority would emit).
     """
     payload = state.to_dict()
-    return OwnedCompositionStateSetPipelineArguments(
-        sources=payload["sources"],
-        nodes=payload["nodes"],
-        edges=payload["edges"],
-        outputs=[
-            {"sink_name": output["name"], **{key: value for key, value in output.items() if key != "name"}} for output in payload["outputs"]
-        ],
-        metadata=payload["metadata"],
-    )
+    return _execution_arguments(payload, payload["sources"])
 
 
 def owned_composition_state_review_arguments(authority: Mapping[str, Any]) -> OwnedCompositionStateSetPipelineArguments:
@@ -537,10 +492,10 @@ def owned_composition_state_review_arguments(authority: Mapping[str, Any]) -> Ow
     from elspeth.web.interpretation_state import SOURCE_AUTHORING_KEY
 
     state = restore_owned_composition_state_authority(authority, version=1)
-    payload = owned_composition_state_execution_arguments_from_restored(state)
-    safe_sources: dict[str, Any] = {}
-    for source_name, source in state.sources.items():
-        options = deep_thaw(source.options)
+    payload = state.to_dict()
+    safe_sources: dict[str, CompositionSourcePayload] = {}
+    for source_name, source in payload["sources"].items():
+        options = dict(source["options"])
         for key in ("blob_ref", "path", "file", SOURCE_AUTHORING_KEY):
             # Membership-then-del: absence of a redactable key is first-class
             # in web-authored options; no defaulted pop masking either state.
@@ -552,13 +507,12 @@ def owned_composition_state_review_arguments(authority: Mapping[str, Any]) -> Ow
         if "mode" in options and options["mode"] == "bind_source":
             del options["mode"]
         safe_sources[source_name] = {
-            "plugin": source.plugin,
-            "on_success": source.on_success,
+            "plugin": source["plugin"],
+            "on_success": source["on_success"],
             "options": options,
-            "on_validation_failure": source.on_validation_failure,
+            "on_validation_failure": source["on_validation_failure"],
         }
-    payload["sources"] = safe_sources
-    return payload
+    return _execution_arguments(payload, safe_sources)
 
 
 def pipeline_draft_hash(
@@ -720,11 +674,11 @@ class PipelineProposal:
         base_mapping = cast(Mapping[str, Any], raw_base)
         base_kind = base_mapping["kind"] if "kind" in base_mapping else None
         if base_kind == "absent":
-            if set(base_mapping) != {"kind"}:
+            if set(base_mapping) != _ABSENT_BASE_FIELDS:
                 raise AuditIntegrityError("AbsentBase persisted fields are malformed")
             base: ProposalBase = AbsentBase()
         elif base_kind == "present":
-            if set(base_mapping) != {"kind", "state_id", "composition_content_hash"}:
+            if set(base_mapping) != _PRESENT_BASE_FIELDS:
                 raise AuditIntegrityError("PresentBase persisted fields are malformed")
             state_id_text = _canonical_uuid_text(base_mapping["state_id"], "base.state_id")
             base = PresentBase(

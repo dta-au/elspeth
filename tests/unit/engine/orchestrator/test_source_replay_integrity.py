@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import copy
 import json
+import traceback
 from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import pytest
 
@@ -16,6 +17,7 @@ from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import RunMode, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
 from elspeth.contracts.plugin_context import PluginContext
+from elspeth.contracts.schema_contract import FieldContract, SchemaContract
 from elspeth.core.canonical import stable_hash
 from elspeth.core.checkpoint.serialization import checkpoint_dumps
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
@@ -31,6 +33,8 @@ from tests.unit.engine.orchestrator.test_source_replay import _failed_source_sta
         ("incomplete", "was not exhausted"),
         ("missing-node", "node is missing"),
         ("plugin", "plugin identity differs"),
+        ("config-json", "audited config is corrupt"),
+        ("config-number", "audited config is corrupt"),
         ("config-shape", "audited config is corrupt"),
         ("config-hash", "audited config is corrupt"),
         ("missing-name", "audited name is missing"),
@@ -45,6 +49,8 @@ from tests.unit.engine.orchestrator.test_source_replay import _failed_source_sta
         ("missing-contract", "source contract missing"),
         ("contract-json", "malformed source contract"),
         ("contract-shape", "malformed source contract"),
+        ("contract-fields", "malformed source contract"),
+        ("duplicate-contract-fields", "malformed source contract"),
         ("restored-hash", "restored payload hash mismatch"),
     ],
 )
@@ -63,6 +69,10 @@ def test_admission_refuses_corrupt_source_identity_and_rows(corruption: str, rea
         factory.data_flow.get_nodes.return_value = []
     elif corruption == "plugin":
         node.plugin_name = "other"
+    elif corruption == "config-json":
+        node.config_json = "{"
+    elif corruption == "config-number":
+        node.config_json = '{"threshold":1e999}'
     elif corruption == "config-shape":
         node.config_json = "[]"
     elif corruption == "config-hash":
@@ -94,6 +104,14 @@ def test_admission_refuses_corrupt_source_identity_and_rows(corruption: str, rea
         row.source_contract_json = "{"
     elif corruption == "contract-shape":
         row.source_contract_json = checkpoint_dumps([])
+    elif corruption == "contract-fields":
+        row.source_contract_json = checkpoint_dumps({"fields": 1})
+    elif corruption == "duplicate-contract-fields":
+        _, original = factory.data_flow.get_node_contracts.return_value
+        field = FieldContract.inferred("value", "value", 7)
+        checkpoint = replace(original, fields=(field,)).to_checkpoint_format()
+        checkpoint["fields"] *= 2
+        row.source_contract_json = checkpoint_dumps(checkpoint)
     else:
         assert corruption == "restored-hash"
         row.source_data_hash = "f" * 64
@@ -144,7 +162,7 @@ def test_multisource_admission_preserves_the_audited_source_order(corruption: st
 
 def _quarantine_audit(*, original: object = "bad") -> tuple[MagicMock, SimpleNamespace, SimpleNamespace]:
     payload = original if type(original) is dict else {"_raw": original}
-    factory, source, row = _source_audit(payload=payload)
+    factory, source, row = _source_audit(payload=payload, quarantine_run="previous-run")
     # Reuse the fixture's token-shaped record; do not introduce structural
     # stand-ins for the production failure record, which is nominally checked.
     token = copy.copy(row)
@@ -173,6 +191,16 @@ def _quarantine_audit(*, original: object = "bad") -> tuple[MagicMock, SimpleNam
     return factory, source, row
 
 
+def test_replay_classifies_schema_failure_without_rendering_row_payload() -> None:
+    factory, source, _row = _source_audit(payload={"value": "private row content"})
+
+    with pytest.raises(AuditIntegrityError, match=r"row-1.*stored schema") as failure:
+        prepare_audited_sources(factory, "previous-run", {"primary": source})
+
+    assert "private row content" not in "".join(traceback.format_exception(failure.value))
+    source.load.assert_not_called()
+
+
 def test_generic_source_preserves_mapping_quarantine_without_validation_ledger() -> None:
     """SourceRow permits a source's own quarantine decision without a ledger ID."""
     original = {"value": "bad"}
@@ -188,6 +216,20 @@ def test_generic_source_preserves_mapping_quarantine_without_validation_ledger()
     source.load.assert_not_called()
 
 
+@pytest.mark.parametrize("original", ["bad", {"other": "bad"}, {"value": "bad"}])
+def test_quarantine_header_contract_must_describe_original_row_keys(original: object) -> None:
+    factory, source, row = _quarantine_audit(original=original)
+    contract = SchemaContract("OBSERVED", (FieldContract("value", "Value", object, False, "inferred", nullable=True),))
+    row.source_contract_json = checkpoint_dumps(contract.to_checkpoint_format())
+    if original == {"value": "bad"}:
+        restored = prepare_audited_sources(factory, "previous-run", {"primary": source})["primary"].rows[0]
+        assert restored.quarantine_header_contract == contract
+        assert restored.contract is None
+    else:
+        with pytest.raises(AuditIntegrityError, match="malformed quarantine metadata"):
+            prepare_audited_sources(factory, "previous-run", {"primary": source})
+
+
 @pytest.mark.parametrize(
     "corruption,reason",
     [
@@ -195,6 +237,7 @@ def test_generic_source_preserves_mapping_quarantine_without_validation_ledger()
         ("missing-error", "source validation error evidence missing"),
         ("duplicate-outcome", "ambiguous quarantine outcomes"),
         ("missing-sink", "quarantine destination missing"),
+        ("invalid-json", "malformed source validation error evidence"),
         ("envelope", "malformed source validation error evidence"),
         ("missing-exception", "malformed source validation error evidence"),
         ("exception-type", "malformed source validation error evidence"),
@@ -219,8 +262,9 @@ def test_quarantine_admission_requires_one_complete_original_decision(corruption
         factory.data_flow.get_token_outcomes_for_row.return_value.append(copy.copy(outcome))
     elif corruption == "missing-sink":
         outcome.sink_name = None
-    elif corruption in {"envelope", "missing-exception", "exception-type", "exception-empty"}:
+    elif corruption in {"invalid-json", "envelope", "missing-exception", "exception-type", "exception-empty"}:
         envelopes = {
+            "invalid-json": "{",
             "envelope": "[]",
             "missing-exception": "{}",
             "exception-type": '{"exception":7}',
@@ -249,6 +293,9 @@ def test_quarantine_admission_requires_one_complete_original_decision(corruption
     assert factory.query.get_row_data.return_value.data == retained_payload
     assert factory.execution.mock_calls == []
     assert factory.payload_store.mock_calls == []
+    reason_ref = stable_hash({"quarantine_error": "bad value"})
+    expected_reads = [call(reason_ref)] if corruption in {"row-hash", "missing-validation", "divergent-validation"} else []
+    assert factory.payload_store.retrieve.call_args_list == expected_reads
 
 
 @pytest.mark.parametrize("original", ["bad", {"_raw": "bad"}], ids=["primitive", "single-key-dictionary"])

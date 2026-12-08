@@ -853,3 +853,38 @@ async def test_owned_physical_receipt_reaches_private_sql_read_without_reaccount
     finally:
         authority.release(context)
         engine.dispose()
+
+
+def test_diagnostic_evidence_identity_keeps_domain_and_raw_utf8_correlation() -> None:
+    from elspeth.web.composer.diagnostic_evidence import diagnostic_evidence_identity
+
+    correlation = " provider:雪/row \n"
+    digest = "9a2423fba1f3fc65652dc79bf8aa288f015850e025382be2ecb0c94f336360ff"
+    identities = {
+        "tool-authoring": diagnostic_evidence_identity("tool-authoring", correlation),
+        "tool-failure": diagnostic_evidence_identity("tool-failure", correlation),
+        "provider-failure": diagnostic_evidence_identity("provider-failure", correlation),
+        "provider-request": diagnostic_evidence_identity("provider-request", correlation),
+        "planner-candidate": diagnostic_evidence_identity("planner-candidate", correlation),
+        "operation-failure": diagnostic_evidence_identity("operation-failure", correlation),
+    }
+    assert identities == {domain: f"{domain}:{digest}" for domain in identities}
+    assert diagnostic_evidence_identity("tool-authoring", correlation + " ") != identities["tool-authoring"]
+    bad_domain = json.loads('"planner-candiate"')
+    with pytest.raises(AuditIntegrityError, match="Unknown private evidence identity domain"):
+        diagnostic_evidence_identity(bad_domain, correlation)
+
+
+def test_each_declared_private_evidence_domain_is_accepted_by_the_runtime_guard() -> None:
+    from elspeth.contracts.literal_values import literal_values
+    from elspeth.web.composer.diagnostic_evidence import DiagnosticEvidenceDomain, diagnostic_evidence_identity
+
+    domains = literal_values(DiagnosticEvidenceDomain)
+    admitted: list[str] = []
+    for domain in domains:
+        try:
+            identity = diagnostic_evidence_identity(domain, "")
+        except AuditIntegrityError:
+            continue
+        admitted.append(identity.split(":", maxsplit=1)[0])
+    assert tuple(admitted) == domains

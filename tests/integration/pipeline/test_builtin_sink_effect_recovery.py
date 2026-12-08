@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Literal
 
@@ -15,9 +16,10 @@ from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.contracts.sink_effects import SinkEffectRole, SinkEffectState
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.engine.executors.sink import DiversionCounts, SinkExecutor
-from elspeth.engine.executors.sink_effects import SinkEffectExecutionSeam, SinkEffectInjectedFault
+from elspeth.engine.executors.sink_effects import SinkEffectCoordinator, SinkEffectExecutionSeam, SinkEffectInjectedFault
 from elspeth.engine.spans import SpanFactory
 from elspeth.plugins.infrastructure.base import BaseSink
 from elspeth.plugins.sinks.csv_sink import CSVSink
@@ -203,7 +205,7 @@ def test_csv_mixed_primary_publishes_accepted_row_and_discards_exact_diversion(t
         db.close()
 
 
-def test_csv_primary_routes_one_diversion_through_linked_json_failsink(tmp_path: Path) -> None:
+def test_csv_primary_routes_one_diversion_through_linked_json_failsink(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     primary_output = tmp_path / "primary.csv"
     failsink_output = tmp_path / "failsink.jsonl"
     db = LandscapeDB(f"sqlite:///{tmp_path / 'linked.db'}")
@@ -326,6 +328,15 @@ def test_csv_primary_routes_one_diversion_through_linked_json_failsink(tmp_path:
         assert primary_effect.state is SinkEffectState.FINALIZED
         assert failsink_effect.state is SinkEffectState.FINALIZED
         assert failsink_effect.primary_effect_id == primary_effect.effect_id
+        coordinator = SinkEffectCoordinator(
+            factory=recovered_factory, worker_id="worker-a", coordination_token=leader_coordination_token(recovered_factory, run_id)
+        )
+        members = coordinator._effects.get_members(failsink_effect.effect_id)
+        restored = coordinator._restore_routing_context_members(failsink_effect, members)
+        assert [member.token_id for member in restored] == [diverted.token_id]
+        monkeypatch.setattr(coordinator._effects, "get_effect", lambda _effect_id: replace(primary_effect, effect_id="f" * 64))
+        with pytest.raises(LandscapeRecordError, match="primary effect is divergent"):
+            coordinator._restore_routing_context_members(failsink_effect, members)
         primary_state = next(
             state for state in recovered_factory.query.get_node_states_for_token(diverted.token_id) if state.node_id == primary_id
         )

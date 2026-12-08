@@ -13,7 +13,7 @@ from sqlalchemy.pool import StaticPool
 from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, OutputSpec
-from elspeth.web.composer.tools import _execute_create_blob, _execute_set_source_from_blob, _handle_request_interpretation_review
+from elspeth.web.composer.tools import _handle_request_interpretation_review
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
@@ -28,6 +28,7 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.composer.test_promote_set_source_from_blob import ToolContext, _empty_state, _mock_catalog
 from tests.unit.web.composer.test_request_interpretation_review_tool import (
@@ -116,14 +117,16 @@ async def test_historical_orphan_rebind_requests_new_term_and_resolves_strictly(
         )
         for source_name in source_names:
             content = f"url\nhttps://example.gov.au/{source_name}/café\n"
-            created = _execute_create_blob(
+            created = call_declared_tool(
+                "create_blob",
                 {"filename": f"{source_name}.csv", "mime_type": "text/csv", "content": content},
                 state,
                 bound_context,
             )
             assert created.success, created.validation.errors
             blob_ids[source_name] = created.data["blob_id"]
-            bound = _execute_set_source_from_blob(
+            bound = call_declared_tool(
+                "set_source_from_blob",
                 {
                     "blob_id": blob_ids[source_name],
                     "source_name": source_name,
@@ -169,7 +172,8 @@ async def test_historical_orphan_rebind_requests_new_term_and_resolves_strictly(
                 session_operation_context=operation,
                 session_operation_authority=SQLiteLocalSessionOperationAuthority(service._engine),
             )
-            rebound = _execute_set_source_from_blob(
+            rebound = call_declared_tool(
+                "set_source_from_blob",
                 {
                     "blob_id": blob_ids[source_name],
                     "source_name": source_name,

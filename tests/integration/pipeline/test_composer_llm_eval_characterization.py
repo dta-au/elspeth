@@ -32,7 +32,7 @@ from elspeth.contracts.composer_progress import ComposerProgressEvent
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
 from elspeth.contracts.schema_contract import SchemaContract
-from elspeth.contracts.secrets import SecretInventoryItem
+from elspeth.contracts.secrets import AdmittedSecretSite, AdmittedSecretSites, SecretInventoryItem
 from elspeth.core.secrets import SecretResolutionError, resolve_secret_refs
 from elspeth.core.security.secret_loader import EnvSecretLoader
 from elspeth.plugins.transforms.batch_stats import BatchStats
@@ -1224,7 +1224,7 @@ def test_known_secret_env_marker_cannot_bypass_unavailable_web_secret_contract(
             {"api_key": f"${{{secret_name}}}"},
             resolver,
             EVAL_USER_ID,
-            env_ref_names=frozenset({secret_name}),
+            sites=AdmittedSecretSites((AdmittedSecretSite(("api_key",), secret_name, None, "env", "authored"),)),
         )
 
     assert exc_info.value.missing == [secret_name]

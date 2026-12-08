@@ -7,14 +7,16 @@ credential policy, not arbitrary-secret detection or an encrypted raw store.
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, cast
+from typing import Final, Literal, TypeIs, assert_never, cast
 
 from pydantic import JsonValue
 from rfc8785 import CanonicalizationError
 
+from elspeth.contracts.composer_audit import ComposerToolStatus
 from elspeth.contracts.credential_material import (
     CREDENTIAL_DETECTOR_VERSION,
     KNOWN_CREDENTIAL_DETECTOR_VERSIONS,
@@ -24,7 +26,9 @@ from elspeth.contracts.credential_material import (
     is_secret_field,
 )
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.hashing import canonical_json, canonical_json_loads
+from elspeth.contracts.hashing import canonical_json, canonical_json_loads, is_lower_sha256_hex
+from elspeth.contracts.literal_values import literal_values
+from elspeth.web.composer.audit import PrivateCandidateStatus
 from elspeth.web.composer.authority_hashing import project_composer_authority_payload, restore_composer_authority_payload
 from elspeth.web.composer.bounded_json import (
     JSON_MAX_DEPTH,
@@ -197,6 +201,8 @@ class ComposerDiagnosticEvidence:
                 or find_credential_material(value, _POLICY, purpose="admission") is not None
             ):
                 raise AuditIntegrityError("Private evidence correlation metadata is invalid")
+        if self.status not in DiagnosticEvidenceIdentity.parse(self.evidence_id).statuses:
+            raise AuditIntegrityError("Private evidence status does not belong to its identity domain")
         if type(self.operation_epoch) is not int or self.operation_epoch < 1:
             raise AuditIntegrityError("Private evidence operation epoch is invalid")
         for payload in (self.arguments, self.result, self.wire_arguments):
@@ -261,14 +267,18 @@ class ComposerDiagnosticEvidence:
                 "wire_arguments",
             },
         )
+        status = data["status"]
+        evidence_id = data["evidence_id"]
+        if type(status) is not str or type(evidence_id) is not str:
+            raise AuditIntegrityError("Private evidence correlation metadata is invalid")
         return cls(
             session_id=cast(str, data["session_id"]),
             operation_id=cast(str, data["operation_id"]),
             operation_epoch=cast(int, data["operation_epoch"]),
             tool_call_id=cast(str, data["tool_call_id"]),
             tool_name=cast(str, data["tool_name"]),
-            status=cast(str, data["status"]),
-            evidence_id=cast(str, data["evidence_id"]),
+            status=status,
+            evidence_id=evidence_id,
             arguments=DiagnosticPayload.from_dict(data["arguments"]),
             authority_arguments=DiagnosticPayload.from_dict(data["authority_arguments"])
             if data["authority_arguments"] is not None
@@ -437,9 +447,90 @@ def _canonical_payload(
     return _retained(_project(value, tool_name=tool_name, additional_fields=additional_fields, reasons=reasons, root=True), reasons)
 
 
-def diagnostic_evidence_identity(domain: str, correlation: str) -> str:
+type DiagnosticEvidenceDomain = Literal[
+    "tool-authoring",
+    "tool-failure",
+    "provider-failure",
+    "provider-request",
+    "planner-candidate",
+    "operation-failure",
+]
+# Received-response receipts carry a readable identity rather than a digest.
+type ReceiptEvidenceDomain = Literal["planner-response"]
+type StoredEvidenceDomain = DiagnosticEvidenceDomain | ReceiptEvidenceDomain
+_DIAGNOSTIC_EVIDENCE_DOMAINS: Final = frozenset(literal_values(DiagnosticEvidenceDomain))
+_STORED_EVIDENCE_DOMAINS: Final = _DIAGNOSTIC_EVIDENCE_DOMAINS | frozenset(literal_values(ReceiptEvidenceDomain))
+_TOOL_AUTHORING_DOMAIN: Final[DiagnosticEvidenceDomain] = "tool-authoring"
+_RECEIPT_DOMAIN: Final[ReceiptEvidenceDomain] = "planner-response"
+_TOOL_AUTHORING_STATUSES: Final = frozenset(status.value for status in ComposerToolStatus)
+_PLANNER_CANDIDATE_STATUSES: Final = frozenset(status.value for status in PrivateCandidateStatus)
+_RECEIPT_ORDINAL: Final = re.compile(r"[1-9][0-9]*")
+# capture_received_response records at most 32 indexed slots, plus a summary.
+_RECEIPT_SLOTS: Final = frozenset({"summary", *(str(index) for index in range(32))})
+
+
+def _is_stored_evidence_domain(value: str) -> TypeIs[StoredEvidenceDomain]:
+    return value in _STORED_EVIDENCE_DOMAINS
+
+
+def _domain_statuses(domain: StoredEvidenceDomain) -> frozenset[str]:
+    """The statuses the producers of each evidence domain write."""
+    match domain:
+        case "tool-authoring":
+            return _TOOL_AUTHORING_STATUSES
+        case "tool-failure":
+            return frozenset({"tool_failure"})
+        case "provider-failure":
+            return frozenset({"provider_failure"})
+        case "provider-request":
+            return frozenset({"provider_request"})
+        case "planner-candidate":
+            return _PLANNER_CANDIDATE_STATUSES
+        case "operation-failure":
+            return frozenset({"operation_failure"})
+        case "planner-response":
+            return frozenset({"received_response"})
+        case _:
+            assert_never(domain)
+
+
+def _is_valid_identity(domain: object, correlation: object) -> bool:
+    if type(domain) is not str or type(correlation) is not str or not _is_stored_evidence_domain(domain):
+        return False
+    if domain == _RECEIPT_DOMAIN:
+        # The namespace may be a provider call id, so the fixed parts are
+        # taken from the right.
+        parts = correlation.rsplit(":", 2)
+        return len(parts) == 3 and parts[0] != "" and _RECEIPT_ORDINAL.fullmatch(parts[1]) is not None and parts[2] in _RECEIPT_SLOTS
+    return is_lower_sha256_hex(correlation)
+
+
+@dataclass(frozen=True, slots=True)
+class DiagnosticEvidenceIdentity:
+    """An evidence_id parsed into its producer domain and correlation."""
+
+    domain: StoredEvidenceDomain
+    correlation: str
+
+    def __post_init__(self) -> None:
+        if not _is_valid_identity(self.domain, self.correlation):
+            raise AuditIntegrityError("Private evidence identity is invalid")
+
+    @classmethod
+    def parse(cls, evidence_id: str) -> DiagnosticEvidenceIdentity:
+        domain, _, correlation = evidence_id.partition(":")
+        if not _is_stored_evidence_domain(domain):
+            raise AuditIntegrityError("Private evidence identity is invalid")
+        return cls(domain, correlation)
+
+    @property
+    def statuses(self) -> frozenset[str]:
+        return _domain_statuses(self.domain)
+
+
+def diagnostic_evidence_identity(domain: DiagnosticEvidenceDomain, correlation: str) -> str:
     """Keep owned evidence domains disjoint from arbitrary provider call IDs."""
-    if domain not in {"tool-authoring", "tool-failure", "provider-failure", "provider-request", "planner-candidate", "operation-failure"}:
+    if domain not in _DIAGNOSTIC_EVIDENCE_DOMAINS:
         raise AuditIntegrityError("Unknown private evidence identity domain")
     return f"{domain}:{hashlib.sha256(correlation.encode('utf-8')).hexdigest()}"
 
@@ -536,7 +627,7 @@ def build_private_tool_evidence(
         tool_call_id,
         tool_name,
         status,
-        diagnostic_evidence_identity("tool-authoring", tool_call_id) if evidence_id is None else evidence_id,
+        diagnostic_evidence_identity(_TOOL_AUTHORING_DOMAIN, tool_call_id) if evidence_id is None else evidence_id,
         arguments,
         authority,
         result,

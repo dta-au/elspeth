@@ -21,7 +21,7 @@ live surface/tool/path census), the attribution maps (which owned payload type a
 never a silent skip) and the fence fixture (``tool_result_envelope_fence.json``):
 keys deliberately left untaught, each with a reason a reviewer can check. A
 fence that has since become taught, or whose key no longer ships, is itself a
-failure. Method: docs/agents/explore-and-pin-methodology.md (elspeth-e405ad7cd2).
+failure.
 """
 
 from __future__ import annotations
@@ -31,13 +31,13 @@ import importlib
 import json
 import re
 import typing
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, MutableSequence, Sequence
 from pathlib import Path
 from types import ModuleType
-from typing import NamedTuple, NotRequired, TypedDict
+from typing import NamedTuple, NotRequired, Required, TypedDict
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 from scripts.cicd.composer_teaching import (
     REPO_ROOT,
     WEB_SRC,
@@ -55,12 +55,24 @@ from scripts.cicd.composer_teaching import (
     validate_teaching_scopes,
 )
 
+from elspeth.contracts.composer_state import CompositionJsonObject
+from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.web.catalog.schemas import PluginSchemaInfo
-from elspeth.web.composer import provider_discovery_response, redaction, state, tool_batch
+from elspeth.web.composer import discovery_response, pipeline_commit, provider_discovery_response, redaction, state, tool_batch
 from elspeth.web.composer import tool_result_envelope as env
 from elspeth.web.composer.prompts import build_system_prompt
 from elspeth.web.composer.tools import _common as common
-from elspeth.web.composer.tools import _dispatch, _registry, blobs, reports, secrets, state_responses, transforms
+from elspeth.web.composer.tools import (
+    _dispatch,
+    _generation_responses,
+    _registry,
+    blobs,
+    generation,
+    reports,
+    secrets,
+    state_responses,
+    transforms,
+)
 from elspeth.web.composer.tools._dispatch import get_tool_definitions
 from elspeth.web.composer.tools.prompt_target_responses import PromptTargetMetadata
 from elspeth.web.composer.tools.schema_contract import canonical_set_pipeline_schema
@@ -171,7 +183,9 @@ _DATA_HELPER_PAYLOADS: dict[str, type | _ListPayload | _Literal | None] = {
     "_blob_inventory_entries": _Literal(TOOLS_DIR / "blobs.py", "_blob_inventory_entries"),
     "_blob_inline_descriptors": _ListPayload(blobs.BlobInlineDescriptor),
     "facts_to_dict": _Literal(COMPOSER / "source_inspection.py", "facts_to_dict"),
-    "diff_states": _Literal(COMMON, "diff_states"),
+    "diff_states": common._StateDiffPayload,
+    "_explanation_with_code_payload": _Literal(TOOLS_DIR / "generation.py", "_explanation_with_code_payload"),
+    "_explanation_without_code_payload": _Literal(TOOLS_DIR / "generation.py", "_explanation_without_code_payload"),
     "pipeline_state_changes": state_responses.StateChangesPayload,
     "state_inspection_page_payload": state_responses.StateInspectionPagePayload,
     "_transform_index_payload": transforms._TransformIndexPayload,
@@ -180,11 +194,12 @@ _DATA_HELPER_PAYLOADS: dict[str, type | _ListPayload | _Literal | None] = {
     # each is called once per item inside a comprehension or splatted into one — and
     # unattributed until ``_nested_value_keys`` stopped declining containers (RED2-2 residue).
     "_serialize_source": _Literal(COMMON, "_serialize_source"),
-    "_serialize_edge": _Literal(COMMON, "_serialize_edge"),
+    "_serialize_edge": _Literal(COMPOSER / "state.py", "_serialize_composition_edge"),
+    "_serialize_composition_metadata": _Literal(COMPOSER / "state.py", "_serialize_composition_metadata"),
     "_serialize_output": _Literal(COMMON, "_serialize_output"),
     "_serialize_set_pipeline_node": common._SetPipelineNodePayload,
     "_serialize_node": common._SetPipelineNodePayload,
-    "_serialize_plugin_assistance_example": _Literal(TOOLS_DIR / "generation.py", "_serialize_plugin_assistance_example"),
+    "_serialize_plugin_assistance_example": generation._PluginAssistanceExamplePayload,
 }
 
 # A type attribution whose helper is not defined under ``web/composer``, and where its payload IS
@@ -294,9 +309,10 @@ _SPLAT_KEYS: dict[str, tuple[str, ...]] = {}
 # enclosing function -> tool name, where the ``_handle_`` / ``_execute_`` prefix rule does not apply.
 _FUNCTION_TOOL_OVERRIDES: dict[str, str] = {
     "_state_inspection_page_result": "get_pipeline_state",
+    "_get_plugin_assistance_admitted": "get_plugin_assistance",
     "_apply_guarded_node_option_patch": "patch_node_options",
     "_inspect_prompt_targets": "inspect_prompt_targets",
-    "build_set_pipeline_candidate": "set_pipeline",
+    "_build_set_pipeline_candidate": "set_pipeline",
     "_execute_upsert_queue_node": "upsert_node",
     "_execute_routing_only_upsert": "upsert_node",
     "_execute_delete_blob_locked": "delete_blob",
@@ -1695,6 +1711,98 @@ def test_typed_keys_recurse_through_nested_and_list_of_typed_dicts() -> None:
     ]
 
 
+class _MappedProbeLeaf(TypedDict):
+    label: str
+
+
+class _MappedProbeEntry(TypedDict):
+    name: str
+    nested: NotRequired[dict[str, _MappedProbeLeaf] | None]
+
+
+class _MappedProbePayload(TypedDict, total=False):
+    entries: Required[dict[str, _MappedProbeEntry]]
+    nullable_map: dict[str, _MappedProbeLeaf] | None
+    direct: _MappedProbeLeaf | None
+    sequence: list[_MappedProbeLeaf] | None
+    readonly_map: Mapping[str, _MappedProbeLeaf]
+    mutable_map: MutableMapping[str, _MappedProbeLeaf]
+    readonly_sequence: Sequence[_MappedProbeLeaf] | None
+    mutable_sequence: MutableSequence[_MappedProbeLeaf]
+
+
+class _NonTextMapProbeEntry(TypedDict):
+    entries: dict[int, _MappedProbeLeaf] | None
+
+
+class _NonTextMapProbePayload(TypedDict):
+    group: _NonTextMapProbeEntry
+
+
+class _NonTextMappingProbeEntry(TypedDict):
+    entries: Mapping[int, _MappedProbeLeaf]
+
+
+class _NonTextMappingProbePayload(TypedDict):
+    group: _NonTextMappingProbeEntry
+
+
+class _OpenContainerProbePayload(TypedDict):
+    scalars: dict[str, int]
+    scalar_mapping: Mapping[str, int]
+    json: JsonValue
+    options: CompositionJsonObject
+    unsupported_tuple: tuple[_MappedProbeLeaf, str]
+
+
+@pytest.mark.parametrize("walk", [_typed_keys, _payload_keys])
+def test_mapped_record_paths_include_dynamic_entries(walk: Callable[[type, str], list[str]]) -> None:
+    assert walk(_MappedProbePayload, "data.") == [
+        "data.entries",
+        "data.entries[].name",
+        "data.entries[].nested",
+        "data.entries[].nested[].label",
+        "data.nullable_map",
+        "data.nullable_map[].label",
+        "data.direct",
+        "data.direct.label",
+        "data.sequence",
+        "data.sequence[].label",
+        "data.readonly_map",
+        "data.readonly_map[].label",
+        "data.mutable_map",
+        "data.mutable_map[].label",
+        "data.readonly_sequence",
+        "data.readonly_sequence[].label",
+        "data.mutable_sequence",
+        "data.mutable_sequence[].label",
+    ]
+
+
+def test_mapped_payload_attribution_tracks_a_new_entry_child(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert "data.entries[].added" not in _payload_keys(_MappedProbePayload, "data.")
+    monkeypatch.setitem(_MappedProbeEntry.__annotations__, "added", str)
+    assert "data.entries[].added" in _payload_keys(_MappedProbePayload, "data.")
+
+
+@pytest.mark.parametrize("walk", [_typed_keys, _payload_keys])
+@pytest.mark.parametrize("payload", [_NonTextMapProbePayload, _NonTextMappingProbePayload])
+def test_record_maps_refuse_non_text_keys_with_the_field_path(walk: Callable[[type, str], list[str]], payload: type) -> None:
+    with pytest.raises(ValueError, match=r"data\.group\.entries.*\bstr\b.*\bint\b"):
+        walk(payload, "data.")
+
+
+@pytest.mark.parametrize("walk", [_typed_keys, _payload_keys])
+def test_open_containers_stay_leaves(walk: Callable[[type, str], list[str]]) -> None:
+    assert walk(_OpenContainerProbePayload, "data.") == [
+        "data.scalars",
+        "data.scalar_mapping",
+        "data.json",
+        "data.options",
+        "data.unsupported_tuple",
+    ]
+
+
 def test_walker_resolves_import_bound_str_constants() -> None:
     """The ``from m import NAME`` branch of ``_module_str_constants`` is load-bearing.
 
@@ -1973,11 +2081,33 @@ def _delta_sites() -> Iterator[ShippedKey]:
 
 def _guidance_sites() -> Iterator[ShippedKey]:
     site = f"{_display(COMPOSER / 'tool_result_envelope.py')}:ValidationGuidance"
+    code_entries = "validation_guidance.codes[]."
     for key in _typed_keys(env.ValidationGuidance, "validation_guidance."):
+        if key.startswith(code_entries):
+            key = "validation_guidance.codes.<code>." + key.removeprefix(code_entries)
         yield ShippedKey("guidance", SHARED, key, site)
-    # ``codes`` is keyed by the closed error_code; each value is the entry TypedDict.
-    for key in _typed_keys(env.ValidationCodeGuidance, "validation_guidance.codes.<code>."):
-        yield ShippedKey("guidance", SHARED, key, site)
+
+
+def test_guidance_sites_use_only_the_semantic_dynamic_code_paths() -> None:
+    assert [row.key for row in _guidance_sites()] == [
+        "validation_guidance.codes",
+        "validation_guidance.codes.<code>.explanation",
+        "validation_guidance.codes.<code>.suggested_fix",
+        "validation_guidance.explain_tool",
+    ]
+
+
+def test_transform_prohibition_teaching_enumerates_the_array_entry() -> None:
+    assert [
+        row.key
+        for row in _tool_data_sites(files=[TOOLS_DIR / "transforms.py"])
+        if row.tool == "list_transforms" and row.key.startswith("data.prohibited")
+    ] == [
+        "data.prohibited",
+        "data.prohibited[].name",
+        "data.prohibited[].reason",
+        "data.prohibited[].explanation",
+    ]
 
 
 def _echo_sites() -> Iterator[ShippedKey]:
@@ -2547,28 +2677,58 @@ def test_every_shipped_envelope_key_is_taught_or_fenced() -> None:
     )
 
 
-def _diagnostic_conditional_splat(tree: ast.Module) -> tuple[ast.Call, ast.IfExp]:
-    """Locate the real legacy-diagnostic producer, rather than inventing a parallel payload."""
+def _assert_full_source_entry_keys() -> None:
+    payload = _DATA_HELPER_PAYLOADS["_serialize_full_pipeline_state"]
+    assert payload is common._FullPipelineStatePayload
+    entry_prefix = "data.sources[]."
+    paths = _payload_keys(payload, "data.")
+    assert "data.sources" in paths
+    descendants = {path for path in paths if path.startswith((entry_prefix, "data.sources."))}
+    # Read the actual source producer independently so the scoped-source branch
+    # cannot hide a missing full-state row at the same result-construction site.
+    produced = set(_helper_return_keys(_Literal(COMMON, "_serialize_source"), prefix=entry_prefix, site="full-state source", depth=0))
+    assert produced and descendants == produced, (
+        f"full-state mapped source keys: missing {sorted(produced - descendants)}, extra {sorted(descendants - produced)}"
+    )
+
+
+def test_full_state_attribution_covers_every_mapped_source_child() -> None:
+    _assert_full_source_entry_keys()
+
+
+def test_full_state_attribution_rejects_an_untracked_mapped_source_child(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delitem(common._DiagnosticSourceStatePayload.__annotations__, "plugin")
+    with pytest.raises(AssertionError, match=r"missing \['data\.sources\[\]\.plugin'\]"):
+        _assert_full_source_entry_keys()
+
+
+def test_full_state_census_rejects_an_unhandled_mapped_source_child(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The other source attributions read their literals, so this canary only
+    # enters the live census via the full-state TypedDict's map value.
+    monkeypatch.setitem(common._DiagnosticSourceStatePayload.__annotations__, "unhandled_nested_probe", object)
+    with pytest.raises(AssertionError, match=r"tool-data get_pipeline_state data\.sources\[\]\.unhandled_nested_probe"):
+        test_every_shipped_envelope_key_is_taught_or_fenced()
+
+
+def _diagnostic_conditional_payload(tree: ast.Module) -> tuple[ast.Call, ast.IfExp]:
+    """Locate the real regex diagnostic's branch, not a synthetic conditional."""
     fn = _function(tree, "_execute_explain_validation_error")
     found: list[tuple[ast.Call, ast.IfExp]] = []
     for call in ast.walk(fn):
         if not isinstance(call, ast.Call) or _call_name(call) != "ToolResult":
             continue
         payload = _data_expr(call)
-        if isinstance(payload, ast.Dict):
-            found.extend(
-                (call, value)
-                for key, value in zip(payload.keys, payload.values, strict=True)
-                if key is None and isinstance(value, ast.IfExp)
-            )
-    assert len(found) == 1, "probe premise: one conditional splat in the real diagnostic result"
+        if isinstance(payload, ast.IfExp):
+            found.append((call, payload))
+    assert len(found) == 1, "probe premise: one conditional payload in the real diagnostic result"
     return found[0]
 
 
-def test_real_diagnostic_conditional_splat_is_censused_at_its_constructor() -> None:
+def test_real_diagnostic_conditional_payload_is_censused_at_its_constructor() -> None:
     path = TOOLS_DIR / "generation.py"
-    call, splat = _diagnostic_conditional_splat(_parse(path))
-    assert isinstance(splat.body, ast.Dict) and isinstance(splat.orelse, ast.Dict)
+    call, payload = _diagnostic_conditional_payload(_parse(path))
+    assert isinstance(payload.body, ast.Call) and _call_name(payload.body) == "_explanation_with_code_payload"
+    assert isinstance(payload.orelse, ast.Call) and _call_name(payload.orelse) == "_explanation_without_code_payload"
     rows = [row for row in _tool_data_sites([path]) if row.site == f"{_display(path)}:{call.lineno}"]
     assert [(row.tool, row.key) for row in rows] == [
         ("explain_validation_error", "data.error_text"),
@@ -2579,10 +2739,10 @@ def test_real_diagnostic_conditional_splat_is_censused_at_its_constructor() -> N
 
 
 @pytest.mark.parametrize("arm", ["body", "orelse"])
-@pytest.mark.parametrize("key", ["unexplained_diagnostic_splat_probe", "success"])
-def test_real_diagnostic_conditional_splat_rejects_planted_keys(monkeypatch: pytest.MonkeyPatch, arm: str, key: str) -> None:
+@pytest.mark.parametrize("key", ["unexplained_diagnostic_payload_probe", "success"])
+def test_real_diagnostic_conditional_payload_rejects_planted_keys(monkeypatch: pytest.MonkeyPatch, arm: str, key: str) -> None:
     """Skipping either actual branch must not hide an untaught key or nested envelope homonym."""
-    test_real_diagnostic_conditional_splat_is_censused_at_its_constructor()
+    test_real_diagnostic_conditional_payload_is_censused_at_its_constructor()
     gate = test_no_nested_key_is_a_homonym_of_an_envelope_key if key == "success" else test_every_shipped_envelope_key_is_taught_or_fenced
     gate()
     path = TOOLS_DIR / "generation.py"
@@ -2591,15 +2751,19 @@ def test_real_diagnostic_conditional_splat_rejects_planted_keys(monkeypatch: pyt
     def with_extra_key(parsed_path: Path) -> ast.Module:
         tree = original(parsed_path)
         if parsed_path == path:
-            _call, splat = _diagnostic_conditional_splat(tree)
-            payload = splat.body if arm == "body" else splat.orelse
-            assert isinstance(payload, ast.Dict), "probe premise: the actual conditional branch is a dict"
+            _call, conditional = _diagnostic_conditional_payload(tree)
+            branch = conditional.body if arm == "body" else conditional.orelse
+            assert isinstance(branch, ast.Call), "probe premise: both arms call actual payload producers"
+            helper = _function(tree, _call_name(branch))
+            returns = [node for node in ast.walk(helper) if isinstance(node, ast.Return)]
+            assert len(returns) == 1 and isinstance(returns[0].value, ast.Dict)
+            payload = returns[0].value
             payload.keys.append(ast.Constant(value=key))
             payload.values.append(ast.Constant(value=True))
         return tree
 
     monkeypatch.setattr(importlib.import_module(__name__), "_parse", with_extra_key)
-    call, _splat = _diagnostic_conditional_splat(original(path))
+    call, _conditional = _diagnostic_conditional_payload(original(path))
     assert any(row.key == f"data.{key}" and row.site == f"{_display(path)}:{call.lineno}" for row in _tool_data_sites([path]))
     with pytest.raises(AssertionError, match=rf"data\.{key}"):
         gate()
@@ -2708,6 +2872,51 @@ def test_validation_literal_keys_equal_the_registry() -> None:
     assert tuple(nested) == env.VALIDATION_KEYS
 
 
+def test_producer_and_selected_payload_types_have_the_registered_keys_and_presence() -> None:
+    def keys_and_optional_fields(record: type) -> tuple[tuple[str, ...], tuple[str, ...]]:
+        hints = typing.get_type_hints(record)
+        required, optional = resolve_payload_schema_key_sets(record)
+        assert set(hints) == required | optional
+        return tuple(hints), tuple(key for key in hints if key in optional)
+
+    keys = env.tool_result_keys(data=True)
+    assert keys_and_optional_fields(common.ToolResultPayload) == (keys, env.TOOL_RESULT_OPTIONAL_KEYS)
+    assert keys_and_optional_fields(discovery_response.AdmittedDiscoveryPayload) == (keys, ("validation", *env.TOOL_RESULT_OPTIONAL_KEYS))
+    assert keys_and_optional_fields(common.ToolValidationPayload) == (env.VALIDATION_KEYS, ())
+    assert keys_and_optional_fields(common._ValidationDeltaPayload) == (env.VALIDATION_DELTA_KEYS, ())
+    assert keys_and_optional_fields(pipeline_commit._PipelineContentHashExtension) == (env.TOOL_RESULT_POST_DISPATCH_KEYS, ())
+
+
+def test_plugin_assistance_producer_types_and_literals_keep_the_same_wire_keys() -> None:
+    path = TOOLS_DIR / "generation.py"
+    tree = _parse(path)
+    constants = _module_str_constants(tree, path)
+    site = _display(path)
+    root = generation._PluginAssistancePayload
+    example = generation._PluginAssistanceExamplePayload
+    root_required, root_optional = resolve_payload_schema_key_sets(root)
+    example_required, example_optional = resolve_payload_schema_key_sets(example)
+    selected_fields = _generation_responses.AssistanceResponse.model_fields
+    assert all(field.is_required() for field in selected_fields.values())
+    assert tuple(typing.get_type_hints(root)) == tuple(selected_fields)
+    assert root_required == set(selected_fields) and not root_optional
+    assert tuple(typing.get_type_hints(example)) == ("title", "before", "after")
+    assert example_required == {"title", "before", "after"} and not example_optional
+
+    example_producer = _function(tree, "_serialize_plugin_assistance_example")
+    example_literal = [node.value for node in ast.walk(example_producer) if isinstance(node, ast.Return)]
+    assert len(example_literal) == 1
+    assert tuple(_dict_literal_keys(example_literal[0], "", site, constants)) == tuple(typing.get_type_hints(example))
+
+    producer = _function(tree, "_get_plugin_assistance_admitted")
+    payloads = list(_assignments_to(producer, "payload"))
+    assert len(payloads) == 2
+    root_keys = tuple(f"data.{key}" for key in selected_fields)
+    flattened = tuple(_typed_keys(root, "data."))
+    assert {tuple(_dict_literal_keys(literal, "data.", site, constants)) for literal, _, _ in payloads} == {root_keys, flattened}
+    assert {row.key for row in _tool_data_sites(files=[path]) if row.tool == "get_plugin_assistance"} == set(flattened)
+
+
 def test_delta_and_echo_literal_keys_equal_the_registry() -> None:
     delta = [k.key.removeprefix("validation_delta.") for k in _delta_sites() if "[]" not in k.key]
     echo = [k.key.removeprefix("applied_component.") for k in _echo_sites()]
@@ -2729,6 +2938,19 @@ def test_implicit_declarative_envelope_covers_every_required_key() -> None:
     """D1 (ratified 2026-09-02): a required producer key that is not implicitly known fires the drift
     counter on every call of every declarative tool, which is what made the counter useless."""
     assert set(env.TOOL_RESULT_REQUIRED_KEYS) <= redaction._TOOL_RESULT_ENVELOPE_KEYS
+
+
+@pytest.mark.parametrize(
+    "carrier",
+    [
+        common.ToolResultPayload,
+        discovery_response.AdmittedDiscoveryPayload,
+        provider_discovery_response.ClosedProviderDiscoveryEnvelope,
+        provider_discovery_response._ClosedProviderDiscoveryPayload,
+    ],
+)
+def test_state_version_stays_integer_across_tool_result_framing(carrier: type) -> None:
+    assert typing.get_type_hints(carrier)["version"] is int
 
 
 @pytest.mark.parametrize("include_data", [False, True])
@@ -2800,7 +3022,7 @@ def test_review_blocked_census_rejects_an_untaught_payload_key(monkeypatch: pyte
             payloads = [
                 _data_expr(node)
                 for node in ast.walk(fn)
-                if isinstance(node, ast.Call) and _call_name(node) == "ToolResult" and isinstance(_data_expr(node), ast.Dict)
+                if isinstance(node, ast.Call) and _call_name(node) in {"ToolResult", "replace"} and isinstance(_data_expr(node), ast.Dict)
             ]
             assert len(payloads) == 1
             payload = payloads[0]

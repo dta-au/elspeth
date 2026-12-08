@@ -33,6 +33,7 @@ from elspeth.core.checkpoint import CheckpointManager
 from elspeth.core.dag import ExecutionGraph
 from elspeth.engine.orchestrator import checkpointing
 from elspeth.engine.orchestrator.checkpointing import CheckpointCoordinator
+from elspeth.engine.orchestrator.ports import BarrierScalarsSource
 
 RUN_ID = "run-fenced"
 
@@ -67,7 +68,7 @@ def _fire(coordinator: CheckpointCoordinator, path: str, token: CoordinationToke
     if path == "run_start":
         coordinator.checkpoint_run_start(coordination_token=token)
     elif path == "maybe":
-        coordinator.maybe_checkpoint(coordination_token=token, barrier_scalars=None)
+        coordinator.maybe_checkpoint(coordination_token=token, barrier_scalars_source=None)
     elif path == "interrupted":
         coordinator.checkpoint_interrupted_progress(_loop_ctx(), coordination_token=token)  # type: ignore[arg-type]
     elif path == "after_sink":
@@ -105,7 +106,7 @@ class TestCreatePathsForwardTheParameterToken:
             if path == "run_start":
                 coordinator.checkpoint_run_start()  # type: ignore[call-arg]
             elif path == "maybe":
-                coordinator.maybe_checkpoint(barrier_scalars=None)  # type: ignore[call-arg]
+                coordinator.maybe_checkpoint(barrier_scalars_source=None)  # type: ignore[call-arg]
             elif path == "interrupted":
                 coordinator.checkpoint_interrupted_progress(_loop_ctx())  # type: ignore[arg-type,call-arg]
             else:
@@ -128,8 +129,21 @@ class TestCreatePathsForwardTheParameterToken:
     def test_every_n_skip_still_forwards_nothing_and_writes_nothing(self) -> None:
         coordinator, manager = _make_coordinator(frequency=1000)
         assert manager is not None
-        coordinator.maybe_checkpoint(coordination_token=_token(), barrier_scalars=None)
+        coordinator.maybe_checkpoint(coordination_token=_token(), barrier_scalars_source=None)
         manager.create_checkpoint.assert_not_called()
+
+    def test_after_sink_reads_barrier_state_only_on_due_tokens(self) -> None:
+        coordinator, manager = _make_coordinator(frequency=2)
+        assert manager is not None
+        source = Mock(spec_set=BarrierScalarsSource)
+        source.get_barrier_scalars.return_value = BarrierScalars(aggregation={}, coalesce={})
+        after_sink = coordinator.make_checkpoint_after_sink_factory(source, coordination_token=_token())("sink")
+        token = Mock(spec_set=TokenInfo)
+        after_sink(token)
+        source.get_barrier_scalars.assert_not_called()
+        after_sink(token)
+        source.get_barrier_scalars.assert_called_once_with()
+        manager.create_checkpoint.assert_called_once()
 
 
 class TestDeleteForwardsTheParameterToken:

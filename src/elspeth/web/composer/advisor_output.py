@@ -5,18 +5,23 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass
-from typing import Final, Literal, TypedDict, get_args
+from typing import Final, Literal, TypedDict, TypeIs
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from elspeth.contracts.json_parser import parse_json_strict
-from elspeth.web.composer.advisor_checkpoint_telemetry import AdvisorCheckpointPhase
+from elspeth.contracts.literal_values import literal_values
+from elspeth.web.composer.advisor_checkpoint_telemetry import ADVISOR_CHECKPOINT_PHASE_VALUES, AdvisorCheckpointPhase
 from elspeth.web.validation import _PII_WARNING_PATTERNS
 
 AdvisorFindingCategory = Literal["request_not_met", "error_handling", "prompt_defect", "schema_mismatch", "other"]
 
-ADVISOR_FINDING_CATEGORIES: Final[frozenset[str]] = frozenset(get_args(AdvisorFindingCategory))
+ADVISOR_FINDING_CATEGORIES: Final[frozenset[str]] = frozenset(literal_values(AdvisorFindingCategory))
 ADVISOR_NOTE_MAX_CHARS: Final[int] = 600
+
+
+def is_advisor_finding_category(value: str) -> TypeIs[AdvisorFindingCategory]:
+    return value in ADVISOR_FINDING_CATEGORIES
 
 
 def _require_unicode_scalars(text: str) -> None:
@@ -161,7 +166,7 @@ class AdvisorResponseFormat(TypedDict):
 
 def advisor_response_format(*, phase: AdvisorCheckpointPhase) -> AdvisorResponseFormat:
     """Build the same strict provider schema for checkpoints and boot probes."""
-    if phase not in ("early", "end"):
+    if phase not in ADVISOR_CHECKPOINT_PHASE_VALUES:
         raise ValueError("Unknown owned advisor checkpoint phase")
     return {
         "type": "json_schema",

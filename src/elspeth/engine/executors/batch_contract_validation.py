@@ -144,19 +144,20 @@ def validate_batch_inputs(
         # the literal. Created names are not checked at a batch seam: its
         # output does not carry the buffered rows forward (the build's
         # TRANSFORM-only scope, elspeth-cfcd333f83).
-        spellings = declared_spellings.in_row(row_keys=frozenset(row.to_dict()), forwarded_keys=(), contract=row.contract)
-        if spellings:
-            raise HeaderSpelledDeclarationViolation(
-                component=f"{node_kind} transform '{transform.name}' (buffered row {idx})",
-                spellings=spellings,
-            )
+        if not declared_spellings.is_empty:
+            spellings = declared_spellings.in_row(row_keys=frozenset(row), forwarded_keys=(), contract=row.contract)
+            if spellings:
+                raise HeaderSpelledDeclarationViolation(
+                    component=f"{node_kind} transform '{transform.name}' (buffered row {idx})",
+                    spellings=spellings,
+                )
         # The row's effective fields (contract names ∩ payload keys) — the set
         # the per-row seam checks. After the spelling check above, every
         # required name is canonical, so a field present here is present under
         # the name the plugin reads and cannot raise KeyError inside it.
         missing = required - derive_effective_input_fields(row)
         if missing:
-            miss_kind = classify_declared_input_miss(missing=missing, proven=proven, payload_keys=frozenset(row.keys()))
+            miss_kind = classify_declared_input_miss(missing=missing, proven=proven, payload_keys=frozenset(row))
             if miss_kind == "absent":
                 raise DeclaredInputFieldAbsentViolation(
                     component=f"{node_kind} transform '{transform.name}' (buffered row {idx})",

@@ -1697,7 +1697,7 @@ def test_a_row_quarantined_for_another_field_that_also_carries_an_unsafe_integer
 
     The source quarantines row 2 for its ``id`` (not an int); the row also
     carries an integer outside ±(2**53-1). The quarantine router makes the
-    row hashable with ``sanitize_for_canonical`` before recording it — which
+    row hashable with ``storable_quarantine_row`` before recording it — which
     used to replace only NaN/Infinity, so the quarantine token's hash raised
     rfc8785's own text (the value) and the run ended with two tokens and no
     outcome. The sanitizer now asks the canonicalizer, so the row reaches its

@@ -15,11 +15,8 @@ description: >
 
 # Explore-and-pin
 
-Closing a producer / admitted / taught seam so it cannot silently reopen. Executed
-three times on the composer before this sheet existed (planner rejection feedback,
-the tool-result envelope, argument wire parity) and once as a sprint over the web
-subsystem's fail-open guards. The long-form record with per-run costs and traps is
-`docs/agents/explore-and-pin-methodology.md`; this sheet is the technique.
+Use this workflow to keep what a producer emits, what its consumer accepts,
+and what the documentation teaches in agreement.
 
 The output is never a cleaner file. The output is a seam that cannot drift again
 without a whole-tree test going red, and where possible a type that makes the

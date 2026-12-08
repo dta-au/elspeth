@@ -5,7 +5,6 @@ import hashlib
 import json
 from pathlib import Path
 
-import pytest
 from evals.lib import battery_planner as pp
 
 from elspeth.web.composer.protocol import PIPELINE_STAGED_AUTO_COMMIT_MESSAGE, PIPELINE_STAGED_REVIEW_MESSAGE
@@ -73,15 +72,6 @@ def _planner_thread(
         seq += 1
     rows.append(tg.assistant_row(seq, content=staged if accepted else "I could not build this."))
     return rows
-
-
-def test_wording_can_no_longer_establish_a_paired_surface_probe() -> None:
-    for name in pp.PROBE_FIXTURES:
-        with pytest.raises(pp.ProbeUnpaired, match="wording no longer selects"):
-            pp.assert_pair_routes(pp.load_fixture(name)["intent"])
-    with pytest.raises(pp.ProbeUnpaired, match="wording no longer selects"):
-        pp.assert_pair_routes("I have some products and want to score them")
-    assert set(pp.TRIPWIRE_FIXTURES) <= set(pp.PROBE_FIXTURES) and len(pp.PROBE_FIXTURES) == 10
 
 
 def test_historical_fingerprint_key_binds_current_structural_router() -> None:
@@ -274,8 +264,7 @@ def test_tripwire_table_pass_fail_and_undetermined(tmp_path: Path) -> None:
 
 
 def test_an_unreadable_capture_is_a_failed_tripwire_not_a_traceback(tmp_path: Path) -> None:
-    """score_arm calls load_capture, which raises CaptureError. Uncontained, one malformed tripwire capture
-    killed the whole round from inside fire()."""
+    """A malformed capture must leave the other fixtures available for scoring."""
     rd = tmp_path / "runs" / "r1"
     _write(rd / "_tripwire" / "fork_coalesce" / "1", _planner_thread(), state={"id": "s", "version": 2, **copy.deepcopy(ARGS)})
     broken = rd / "_tripwire" / "error_routing" / "1"

@@ -21,6 +21,7 @@ from elspeth.contracts.composer_interpretation import InterpretationSurfaceOrigi
 from elspeth.contracts.enums import is_llm_authored_creation_modality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.secrets import DeferredSecretValueValidation
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.secrets import collect_credential_field_violations
@@ -30,7 +31,7 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.schemas import PluginKind
 from elspeth.web.compartments import compartment_ingress_record, compartment_marking_header
 from elspeth.web.composer.invariants import InvariantError
-from elspeth.web.composer.state import CompositionState, SourceSpec
+from elspeth.web.composer.state import CompositionRestoreError, CompositionState, SourceSpec
 from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
 from elspeth.web.composer.tools.blobs import (
     _apply_inline_blob_marker,
@@ -91,6 +92,7 @@ from elspeth.web.sessions.inline_blob_preflight import (
 from elspeth.web.sessions.operation_receipts import operation_receipt_response_hash
 from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale, prompt_file_binding_paths
 from elspeth.web.sessions.protocol import (
+    CompositionStateNotFoundError,
     CompositionStateRecord,
     OperationReceiptResult,
     OperationReceiptSettlementConflictError,
@@ -195,12 +197,6 @@ async def _surface_reverted_interpretation_reviews(
     state_record: Any,
 ) -> None:
     """Repair review-card debt for a fresh or replayed revert result."""
-    # Historical minimal service-authored checkpoints can predate populated
-    # metadata and therefore cannot be promoted to CompositionState. They also
-    # predate structured interpretation requirements; preserve their existing
-    # revert compatibility instead of turning this additive repair into a 500.
-    if state_record.metadata_ is None:
-        return
     from elspeth.web.composer.interpretation_surfacing import (
         has_pending_interpretation_review_surfacing_debt,
         surface_pending_interpretation_reviews_for_state,
@@ -1253,11 +1249,9 @@ async def revert_state(
     # the target; the service repeats ownership validation in the write tx.
     async with compose_lock:
         try:
-            target_state = await service.get_state(body.state_id)
-        except ValueError:
+            await service.get_state(body.state_id, visible_session_id=session.id)
+        except CompositionStateNotFoundError:
             raise HTTPException(status_code=404, detail="State not found") from None
-        if target_state.session_id != session.id:
-            raise HTTPException(status_code=404, detail="State not found")
         expected_current = await service.get_current_state(session.id)
         if expected_current is None:
             raise AuditIntegrityError("State revert session unexpectedly has no current checkpoint")
@@ -1288,7 +1282,7 @@ async def revert_state(
                     response_hash_factory=lambda record: operation_receipt_response_hash(_state_response(record)),
                     session_operation_context=reserved.session_operation_context,
                 )
-            except ValueError:
+            except CompositionStateNotFoundError:
                 raise HTTPException(status_code=404, detail="State not found") from None
             except OperationReceiptSettlementConflictError:
                 failure = await service.fail_operation_receipt(
@@ -1845,9 +1839,11 @@ async def seed_state_for_e2e(
     )
     try:
         async with compose_lock:
+            # Client-supplied JSON: a composition that cannot be restored is the
+            # caller's malformed input (400), not stored-data corruption.
             try:
                 seeded_state = CompositionState.from_dict(body.state)
-            except (KeyError, TypeError, ValueError) as exc:
+            except CompositionRestoreError as exc:
                 raise HTTPException(status_code=400, detail="Invalid composition state JSON") from exc
             _reject_imported_plugin_policy(seeded_state, catalog, plugin_snapshot)
 
@@ -1957,6 +1953,7 @@ async def _require_yaml_export_preflight(
             state,
             settings=request.app.state.settings,
             secret_service=None,
+            deferred_secret_values=DeferredSecretValueValidation(),
             user_id=None,
             session_id=session_id,
             plugin_snapshot=plugin_snapshot,

@@ -1036,7 +1036,7 @@ def test_no_text_offers_routing_only_to_an_aggregation() -> None:
         paragraph = " ".join(raw.split())
         if "routing_only" in paragraph and "aggregation" in paragraph:
             assert "aggregation through `input`" in paragraph and "re-sent whole" in paragraph, paragraph
-    assert "keeps a transform's options" in _DUPLICATE_CONSUMER_REASON
+    assert "routing_only rewire preserves a transform's options" in _DUPLICATE_CONSUMER_REASON
     assert "upsert_node" not in _DUPLICATE_CONSUMER_REASON, "the facts name no call (form B)"
 
 

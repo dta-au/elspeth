@@ -479,7 +479,7 @@ async def test_manual_advisor_refusal_drains_earlier_mutation_and_model_audit_on
         and row.tool_calls[0].get("_kind") == "composer_diagnostic_evidence"
         and row.tool_calls[0]["tool_call_id"] == "advisor-2"
     ]
-    assert len(evidence) == 1 and evidence[0]["status"] == "success"
+    assert len(evidence) == 1 and evidence[0]["status"] == "failed"
     refusal = json.loads(evidence[0]["result"]["content"])
     assert refusal["error_type"] == "prompt_guard_blocked" and refusal["outbound_call_made"] is False
     assert len(attempts) == 1

@@ -290,11 +290,12 @@ def test_use_cases_are_illustrative_and_distinguish_extension_work() -> None:
 def test_get_started_has_runnable_cli_and_complete_composer_paths() -> None:
     html = _text(WEBSITE / "get-started.html")
 
-    assert 'uv pip install -e ".[dev]"' in html
-    assert 'uv pip install -e ".[webui,dev]"' in html
+    assert "uv sync --frozen\n" in html
+    assert "uv sync --frozen --extra webui" in html
     assert "examples/threshold_gate/settings.yaml" in html
     assert "data/submissions.csv" not in html
-    assert "npm install" in html and "npm run build" in html
+    assert "npm --prefix src/elspeth/web/frontend ci" in html
+    assert "npm --prefix src/elspeth/web/frontend run build" in html
     assert "ELSPETH_WEB__SECRET_KEY" in html
     assert "elspeth composer users add" in html and "--password" in html
     soup = _soup("get-started.html")

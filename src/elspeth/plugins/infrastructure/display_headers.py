@@ -24,11 +24,12 @@ from __future__ import annotations
 from collections import Counter
 from typing import TYPE_CHECKING, Any
 
-from elspeth.contracts.header_modes import HeaderMode, resolve_headers
+from elspeth.contracts.header_modes import HeaderMode, merge_original_header_contracts, resolve_headers
 from elspeth.contracts.plugin_protocols import DisplayHeaderHost
 
 if TYPE_CHECKING:
     from elspeth.contracts.contexts import SinkContext
+    from elspeth.contracts.schema_contract import SchemaContract
 
 
 def init_display_headers(
@@ -95,11 +96,18 @@ def get_effective_display_headers(sink: DisplayHeaderHost) -> dict[str, str] | N
 
     # ORIGINAL mode — use contract to resolve headers
     if sink._output_contract is not None:
-        return resolve_headers(
+        observed = resolve_headers(
             contract=sink._output_contract,
             mode=HeaderMode.ORIGINAL,
             custom_mapping=None,
         )
+        if sink._resolved_display_headers is not None:
+            # A rename transfers the original spelling to its new key. Never
+            # leave the obsolete source key in the reverse map used for CSV.
+            observed_spellings = set(observed.values())
+            fallback = {key: name for key, name in sink._resolved_display_headers.items() if name not in observed_spellings}
+            return fallback | observed
+        return observed
     # Fallback to lazily-resolved display headers from Landscape
     if sink._resolved_display_headers is not None:
         return sink._resolved_display_headers
@@ -131,40 +139,19 @@ def resolve_contract_from_context_if_needed(sink: DisplayHeaderHost, ctx: SinkCo
         sink: Sink instance with display header state.
         ctx: Plugin context with potential contract from orchestrator.
     """
-    if sink._headers_mode != HeaderMode.ORIGINAL:
-        return
-    if ctx.contract is None:
+    if ctx.contract is not None:
+        bind_original_header_contract(sink, ctx.contract)
+
+
+def bind_original_header_contract(sink: DisplayHeaderHost, incoming: SchemaContract) -> None:
+    """Preserve each original spelling before batch joins can discard disagreement."""
+    if sink._headers_mode != HeaderMode.ORIGINAL or sink._output_contract is incoming:
         return
     if sink._output_contract is None:
-        sink._output_contract = ctx.contract
+        sink._output_contract = incoming
         return
 
-    existing = sink._output_contract
-    incoming = ctx.contract
-
-    existing_original_by_normalized = {field.normalized_name: field.original_name for field in existing.fields}
-    conflicts: list[str] = []
-    for field in incoming.fields:
-        if field.normalized_name not in existing_original_by_normalized:
-            continue
-        existing_original = existing_original_by_normalized[field.normalized_name]
-        if existing_original != field.original_name:
-            conflicts.append(f"{field.normalized_name}: {existing_original!r} != {field.original_name!r}")
-
-    if conflicts:
-        raise ValueError(
-            "headers: original received incompatible contracts for the same sink. "
-            "The same normalized field maps to different original headers: "
-            f"{', '.join(conflicts)}. Split the sink output by source/contract or normalize headers explicitly."
-        )
-
-    # Several producers can share one sink, so the header contract is the J1
-    # description join (ADR-050): a field they type differently becomes
-    # ``object`` rather than ending the run. The original-header conflict
-    # above is still an error — two spellings cannot share one column.
-    incoming_names = {field.normalized_name for field in incoming.fields}
-    if not incoming_names.issubset(existing_original_by_normalized):
-        sink._output_contract = existing.merge_for_batch(incoming)
+    sink._output_contract = merge_original_header_contracts(sink._output_contract, incoming)
 
 
 def set_resume_field_resolution(sink: DisplayHeaderHost, resolution_mapping: dict[str, str]) -> None:

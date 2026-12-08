@@ -27,13 +27,30 @@ from elspeth.core.landscape.row_data import CallDataState
 from elspeth.engine.orchestrator.source_read_verification import canonical_source_read_response, source_read_verification_policy
 
 if TYPE_CHECKING:
+    from pydantic import JsonValue
+
     from elspeth.contracts import SourceProtocol
-    from elspeth.contracts.audit import Call
+    from elspeth.contracts.audit import Call, NodeState
     from elspeth.contracts.coordination import CoordinationToken
     from elspeth.core.landscape.factory import RecorderFactory
 
 
 _FINGERPRINTED_AUTH = re.compile(r"<fingerprint:[0-9a-f]{64}>\Z")
+
+
+def _retained_error_evidence(call: Call) -> dict[str, JsonValue] | None:
+    if call.error_json is None:
+        if call.status is CallStatus.ERROR:
+            raise AuditIntegrityError(f"Source error call {call.call_id} has no reconstructable error evidence")
+        return None
+    message = f"Source call {call.call_id} error evidence is malformed"
+    try:
+        parsed = canonical_json_loads(call.error_json)
+    except (ValueError, RecursionError) as exc:
+        raise AuditIntegrityError(message) from exc
+    if type(parsed) is not dict:
+        raise AuditIntegrityError(message)
+    return parsed
 
 
 def _verification_response(call_type: CallType, response: Mapping[str, Any] | None, *, chat_completion_request: bool = False) -> object:
@@ -178,8 +195,10 @@ class AuditedCallModeSession:
         if (
             type(metadata) is not dict
             or metadata_hash != operation.input_data_hash
-            or metadata.get("source_plugin") != "power_automate"
-            or metadata.get("source_read_verification_policy") != "power-automate-canonical-json-v1"
+            or "source_plugin" not in metadata
+            or metadata["source_plugin"] != "power_automate"
+            or "source_read_verification_policy" not in metadata
+            or metadata["source_read_verification_policy"] != "power-automate-canonical-json-v1"
         ):
             raise AuditIntegrityError("Canonical source read policy operation evidence differs")
 
@@ -229,10 +248,13 @@ class AuditedCallModeSession:
     def _is_source_read(request: Mapping[str, Any]) -> bool:
         body = request["json"] if "json" in request else None
         return (
-            request["method"] == "POST"
+            "method" in request
+            and request["method"] == "POST"
             and isinstance(body, Mapping)
-            and body.get("protocol") == "elspeth.power-automate.v1"
-            and body.get("operation") == "read"
+            and "protocol" in body
+            and body["protocol"] == "elspeth.power-automate.v1"
+            and "operation" in body
+            and body["operation"] == "read"
             and "hop_number" not in request
             and "redirect_from" not in request
         )
@@ -257,16 +279,16 @@ class AuditedCallModeSession:
             response = self._factory.execution.get_call_response_data(call.call_id)
             if call.status is CallStatus.SUCCESS and response.state is not CallDataState.AVAILABLE:
                 raise AuditIntegrityError(f"Source call {call.call_id} has no complete response archive")
-            if call.status is CallStatus.ERROR:
-                if response.state not in (CallDataState.AVAILABLE, CallDataState.NEVER_STORED):
-                    raise AuditIntegrityError(f"Source error call {call.call_id} has incomplete response archive")
-                if call.error_json is None:
-                    raise AuditIntegrityError(f"Source error call {call.call_id} lacks structured error evidence")
-                parsed_error = canonical_json_loads(call.error_json)
-                if type(parsed_error) is not dict:
-                    raise AuditIntegrityError(f"Source error call {call.call_id} lacks structured error evidence")
-                if call.call_type is CallType.LLM and (
+            if call.status is CallStatus.ERROR and response.state not in (CallDataState.AVAILABLE, CallDataState.NEVER_STORED):
+                raise AuditIntegrityError(f"Source error call {call.call_id} has incomplete response archive")
+            parsed_error = _retained_error_evidence(call)
+            if (
+                parsed_error is not None
+                and call.status is CallStatus.ERROR
+                and call.call_type is CallType.LLM
+                and (
                     "category" not in parsed_error
+                    or type(parsed_error["category"]) is not str
                     or parsed_error["category"]
                     not in {
                         "rate_limit",
@@ -278,8 +300,9 @@ class AuditedCallModeSession:
                         "unknown",
                         "response_processing",
                     }
-                ):
-                    raise AuditIntegrityError(f"Source LLM error call {call.call_id} lacks owned error category")
+                )
+            ):
+                raise AuditIntegrityError(f"Source LLM error call {call.call_id} lacks owned error category")
             required.add(call.call_id)
         return frozenset(required)
 
@@ -329,14 +352,7 @@ class AuditedCallModeSession:
             raise AuditIntegrityError(f"Source call {call.call_id} has no complete retained response")
         if call.status is CallStatus.ERROR and response.state not in (CallDataState.AVAILABLE, CallDataState.NEVER_STORED):
             raise AuditIntegrityError(f"Source error call {call.call_id} has incomplete retained response")
-        error_data: Mapping[str, Any] | None = None
-        if call.error_json is not None:
-            parsed = canonical_json_loads(call.error_json)
-            if type(parsed) is not dict:
-                raise AuditIntegrityError(f"Source call {call.call_id} error evidence is malformed")
-            error_data = parsed
-        if call.status is CallStatus.ERROR and error_data is None:
-            raise AuditIntegrityError(f"Source error call {call.call_id} has no reconstructable error evidence")
+        error_data = _retained_error_evidence(call)
         self._consumed.add(call.call_id)
         return ReplayCallEvidence(
             source_call_id=call.call_id,
@@ -444,6 +460,18 @@ class AuditedCallModeSession:
             source_token_id=None,
         )
 
+    def source_node_state(self, *, current_state_id: str) -> NodeState:
+        """Read a replay row's source state without consulting its calls."""
+        if self._mode is not RunMode.REPLAY:
+            raise AuditIntegrityError("Source row state lookup requires replay mode")
+        source_state_id = self._factory.execution.source_state_id_for_current_state(
+            source_run_id=self._source_run_id, current_state_id=current_state_id
+        )
+        state = self._factory.execution.get_node_state(source_state_id)
+        if state is None:
+            raise AuditIntegrityError("Matched source row state disappeared")
+        return state
+
     def archived_call_request(
         self,
         *,
@@ -500,6 +528,8 @@ class AuditedCallModeSession:
         if self._mode is not RunMode.VERIFY:
             raise AuditIntegrityError("Verification admission requested outside verify mode")
         if current_call_index is None:
+            request_hash = stable_hash(request_data)
+            admitted_ids = set(self._verify_admissions.values())
             candidates = [
                 candidate
                 for candidate in self._factory.execution.list_source_calls_for_current_parent(
@@ -508,9 +538,9 @@ class AuditedCallModeSession:
                     current_state_id=current_state_id,
                     current_operation_id=current_operation_id,
                 )
-                if candidate.request_hash == stable_hash(request_data)
+                if candidate.request_hash == request_hash
                 and candidate.call_id not in self._consumed
-                and candidate.call_id not in self._verify_admissions.values()
+                and candidate.call_id not in admitted_ids
             ]
             if len(candidates) != 1:
                 raise AuditIntegrityError("Verification source request is missing or ambiguous before live dispatch")
@@ -540,6 +570,7 @@ class AuditedCallModeSession:
         """Find one semantic source request without allocating a current call index."""
         if self._mode is not RunMode.VERIFY:
             raise AuditIntegrityError("Verification preflight requested outside verify mode")
+        request_hash = stable_hash(request_data)
         candidates = [
             call
             for call in self._factory.execution.list_source_calls_for_current_parent(
@@ -548,7 +579,7 @@ class AuditedCallModeSession:
                 current_state_id=current_state_id,
                 current_operation_id=current_operation_id,
             )
-            if call.request_hash == stable_hash(request_data) and call.call_id not in self._consumed
+            if call.request_hash == request_hash and call.call_id not in self._consumed
         ]
         if len(candidates) != 1:
             raise AuditIntegrityError("Verification source request is missing or ambiguous before nested transport")
@@ -556,7 +587,7 @@ class AuditedCallModeSession:
         archived = self._factory.execution.get_call_request_data(candidate.call_id)
         if archived.state is not CallDataState.AVAILABLE or archived.data is None:
             raise AuditIntegrityError("Verification source request payload is unavailable before nested transport")
-        if stable_hash(archived.data) != stable_hash(request_data):
+        if stable_hash(archived.data) != request_hash:
             raise AuditIntegrityError("Verification source request payload disagrees with current request")
         return candidate.call_id
 
@@ -569,6 +600,9 @@ class AuditedCallModeSession:
     ) -> ArchivedCallRequestEvidence:
         if self._mode is not RunMode.VERIFY:
             raise AuditIntegrityError("Managed-identity HTTP preflight requires verify mode")
+        url = request_data["url"] if "url" in request_data else None
+        if type(url) is not str or not url.strip():
+            raise AuditIntegrityError("Managed-identity HTTP preflight requires a URL")
         current = _mi_non_auth_request(request_data, before_dns=True)
         candidates: list[ArchivedCallRequestEvidence] = []
         for call in self._factory.execution.list_source_calls_for_current_parent(
@@ -587,9 +621,6 @@ class AuditedCallModeSession:
                 candidates.append(ArchivedCallRequestEvidence(source_call_id=call.call_id, request_data=archived.data))
         if len(candidates) != 1:
             raise AuditIntegrityError("Managed-identity source request is missing or ambiguous before token acquisition")
-        url = request_data["url"] if "url" in request_data else None
-        if type(url) is not str:
-            raise AuditIntegrityError("Managed-identity HTTP preflight requires a URL")
         self._mi_preflights[(current_state_id, current_operation_id, url)] = candidates[0].source_call_id
         return candidates[0]
 
@@ -664,6 +695,9 @@ class AuditedCallModeSession:
     ) -> ArchivedCallRequestEvidence:
         if self._mode is not RunMode.VERIFY:
             raise AuditIntegrityError("Operation HTTP managed-identity preflight requires verify mode")
+        url = request_data["url"] if "url" in request_data else None
+        if type(url) is not str or not url.strip():
+            raise AuditIntegrityError("Operation HTTP managed-identity preflight requires a URL")
         current = _mi_non_auth_request(request_data, before_dns=True)
         candidates: list[ArchivedCallRequestEvidence] = []
         for call in self._factory.execution.list_source_calls_for_current_parent(
@@ -682,9 +716,6 @@ class AuditedCallModeSession:
                 candidates.append(ArchivedCallRequestEvidence(source_call_id=call.call_id, request_data=archived.data))
         if len(candidates) != 1:
             raise AuditIntegrityError("Operation HTTP managed-identity request is missing or ambiguous before token acquisition")
-        url = request_data["url"] if "url" in request_data else None
-        if type(url) is not str or not url:
-            raise AuditIntegrityError("Operation HTTP managed-identity preflight requires a URL")
         self._operation_mi_preflights[(current_operation_id, url)] = candidates[0].source_call_id
         return candidates[0]
 
@@ -759,62 +790,57 @@ class AuditedCallModeSession:
             raise AuditIntegrityError(f"Source call {call.call_id} was already consumed")
         if call is None or call.call_id != admitted_source_call_id:
             raise AuditIntegrityError("Verification source call changed after pre-dispatch admission")
-        differences: dict[str, Any] = {}
+        differences: dict[str, str | dict[str, str]] = {}
         is_match: bool | None = None
-        if call is not None:
-            source_response = self._factory.execution.get_call_response_data(call.call_id)
-            if source_response.state is CallDataState.AVAILABLE:
-                recorded_response = source_response.data
-            elif source_response.state is CallDataState.NEVER_STORED and call.status is CallStatus.ERROR:
-                recorded_response = None
-            else:
-                recorded_response = None
-                differences["source_response"] = source_response.state.value
-            recorded_error = canonical_json_loads(call.error_json) if call.error_json is not None else None
-            if not differences:
-                if call.status is not live_status:
-                    differences["status"] = {"source": call.status.value, "current": live_status.value}
-                method = request_data["method"] if "method" in request_data else None
-                url = request_data["url"] if "url" in request_data else None
-                chat_completion_request = (
-                    call_type is CallType.HTTP
-                    and method == "POST"
-                    and type(url) is str
-                    and urlsplit(url).path.endswith("/chat/completions")
-                )
-                recorded_comparison = _verification_response(call_type, recorded_response, chat_completion_request=chat_completion_request)
-                live_comparison = _verification_response(call_type, live_response_data, chat_completion_request=chat_completion_request)
-                canonical_read = (
-                    call_type is CallType.HTTP
-                    and current_state_id is None
-                    and current_operation_id in self._source_read_scopes
-                    and self._is_source_read(request_data)
-                )
-                if canonical_read:
-                    assert current_operation_id is not None
-                    bound = self._source_read_scopes[current_operation_id]
-                    recorded_comparison = canonical_source_read_response(recorded_response, max_body_bytes=bound)
-                    try:
-                        live_comparison = canonical_source_read_response(live_response_data, max_body_bytes=bound)
-                    except AuditIntegrityError:
-                        differences["canonical_response"] = "invalid_evidence"
-                if "canonical_response" not in differences and stable_hash(recorded_comparison) != stable_hash(live_comparison):
-                    differences["response_hash"] = {
-                        "source": stable_hash(recorded_comparison),
-                        "current": stable_hash(live_comparison),
-                    }
-                if stable_hash(recorded_error) != stable_hash(live_error_data):
-                    differences["error_hash"] = {
-                        "source": stable_hash(recorded_error),
-                        "current": stable_hash(live_error_data),
-                    }
-                is_match = not differences
-            self._consumed.add(call.call_id)
+        source_response = self._factory.execution.get_call_response_data(call.call_id)
+        if source_response.state is CallDataState.AVAILABLE:
+            recorded_response = source_response.data
+        elif source_response.state is CallDataState.NEVER_STORED and call.status is CallStatus.ERROR:
+            recorded_response = None
+        else:
+            recorded_response = None
+            differences["source_response"] = source_response.state.value
+        recorded_error = _retained_error_evidence(call)
+        if not differences:
+            if call.status is not live_status:
+                differences["status"] = {"source": call.status.value, "current": live_status.value}
+            method = request_data["method"] if "method" in request_data else None
+            url = request_data["url"] if "url" in request_data else None
+            chat_completion_request = (
+                call_type is CallType.HTTP and method == "POST" and type(url) is str and urlsplit(url).path.endswith("/chat/completions")
+            )
+            recorded_comparison = _verification_response(call_type, recorded_response, chat_completion_request=chat_completion_request)
+            live_comparison = _verification_response(call_type, live_response_data, chat_completion_request=chat_completion_request)
+            canonical_read = (
+                call_type is CallType.HTTP
+                and current_state_id is None
+                and current_operation_id in self._source_read_scopes
+                and self._is_source_read(request_data)
+            )
+            if canonical_read:
+                assert current_operation_id is not None
+                bound = self._source_read_scopes[current_operation_id]
+                recorded_comparison = canonical_source_read_response(recorded_response, max_body_bytes=bound)
+                try:
+                    live_comparison = canonical_source_read_response(live_response_data, max_body_bytes=bound)
+                except AuditIntegrityError:
+                    differences["canonical_response"] = "invalid_evidence"
+            if "canonical_response" not in differences:
+                source_hash = stable_hash(recorded_comparison)
+                current_hash = stable_hash(live_comparison)
+                if source_hash != current_hash:
+                    differences["response_hash"] = {"source": source_hash, "current": current_hash}
+            source_error_hash = stable_hash(recorded_error)
+            current_error_hash = stable_hash(live_error_data)
+            if source_error_hash != current_error_hash:
+                differences["error_hash"] = {"source": source_error_hash, "current": current_error_hash}
+            is_match = not differences
+        self._consumed.add(call.call_id)
         self._factory.execution.record_verification_decision(
             current_run_id=self._current_run_id,
             current_call_id=current_call_id,
             source_run_id=self._source_run_id,
-            source_call_id=call.call_id if call is not None else None,
+            source_call_id=call.call_id,
             is_match=is_match,
             differences_json=canonical_json(differences),
             coordination_token=self._coordination_token,
@@ -823,18 +849,20 @@ class AuditedCallModeSession:
             self._failed_decisions.add(current_call_id)
         return VerificationDecision(
             current_call_id=current_call_id,
-            source_call_id=call.call_id if call is not None else None,
+            source_call_id=call.call_id,
             is_match=is_match,
-            differences=deep_thaw(differences),
+            differences=differences,
         )
 
     def assert_complete(self) -> None:
-        """Require every state call and runtime-preflight call to be consumed."""
+        """Require all audited calls and admissions to settle with successful verification decisions."""
         missing = self._required - self._consumed
-        if missing or self._verify_admissions:
+        pending_preflights = len(self._mi_preflights) + len(self._operation_mi_preflights)
+        if missing or self._verify_admissions or pending_preflights:
             raise AuditIntegrityError(
                 f"{self._mode.value} call verification incomplete: {len(missing)} unconsumed source calls, "
-                f"{len(self._failed_decisions)} failed decisions, {len(self._verify_admissions)} unsettled admissions"
+                f"{len(self._failed_decisions)} failed decisions, {len(self._verify_admissions)} unsettled admissions, "
+                f"{pending_preflights} unsettled managed-identity preflights"
             )
         if self._failed_decisions:
             raise VerificationMismatchError(

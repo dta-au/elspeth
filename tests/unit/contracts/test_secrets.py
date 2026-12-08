@@ -120,3 +120,10 @@ class TestSecretInventoryItem:
                 available=False,
                 reason="something_else",  # type: ignore[arg-type]
             )
+
+
+@pytest.mark.parametrize("scope", ["user", "server", "org"])
+@pytest.mark.parametrize("reason", ["fingerprint_resolver_not_configured", "env_var_not_set", "value_decryption_failed"])
+def test_inventory_accepts_each_scope_and_unavailability_reason(scope, reason) -> None:
+    item = SecretInventoryItem(name="KEY", scope=scope, available=False, reason=reason)
+    assert (item.scope, item.reason) == (scope, reason)

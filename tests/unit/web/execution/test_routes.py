@@ -23,6 +23,7 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from jsonschema import Draft202012Validator
 from starlette.requests import Request
 from starlette.routing import Route
 
@@ -55,11 +56,14 @@ from elspeth.web.execution.schemas import (
 )
 from elspeth.web.middleware.rate_limit import ComposerRateLimiter
 from elspeth.web.sessions.protocol import (
+    CompositionStateNotFoundError,
     CompositionStateRecord,
     RunAlreadyActiveError,
     RunDiagnosticsAuditAuthority,
     RunDiagnosticsAuthorityLostError,
+    RunNotFoundError,
     RunRecord,
+    SessionNotFoundError,
     SessionRecord,
     SessionServiceProtocol,
 )
@@ -182,7 +186,7 @@ def _composition_state_record(
         nodes=(),
         edges=(),
         outputs=(),
-        metadata_={"name": None, "description": None},
+        metadata_={"name": "Untitled Pipeline", "description": ""},
         is_valid=True,
         validation_errors=None,
         created_at=datetime.now(UTC),
@@ -645,7 +649,9 @@ class TestValidateEndpoint:
             spec=ExecutionService.validate_state,
         )
         app = _create_test_app(execution_service=svc)
-        app.state.session_service.get_state = AsyncMock(spec=SessionServiceProtocol.get_state, side_effect=ValueError("missing"))
+        app.state.session_service.get_state = AsyncMock(
+            spec=SessionServiceProtocol.get_state, side_effect=CompositionStateNotFoundError(state_id)
+        )
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             resp = await client.post(
@@ -655,6 +661,10 @@ class TestValidateEndpoint:
 
         assert resp.status_code == 404
         assert resp.json() == {"detail": "State not found"}
+        # The spec is an unbound protocol method, so compare the recorded await rather than binding against ``self``.
+        app.state.session_service.get_state.assert_awaited_once()
+        assert app.state.session_service.get_state.await_args.args == (state_id,)
+        assert app.state.session_service.get_state.await_args.kwargs == {"visible_session_id": session_id}
         svc.validate.assert_not_awaited()
         svc.validate_state.assert_not_awaited()
 
@@ -671,9 +681,17 @@ class TestValidateEndpoint:
             spec=ExecutionService.validate_state,
         )
         app = _create_test_app(execution_service=svc)
-        app.state.session_service.get_state = AsyncMock(
-            spec=SessionServiceProtocol.get_state, return_value=_composition_state_record(session_id=uuid4(), state_id=state_id)
-        )
+        foreign = _composition_state_record(session_id=uuid4(), state_id=state_id)
+
+        async def scoped_get_state(
+            requested: UUID, *, visible_session_id: UUID | None = None, required_work: object = None
+        ) -> CompositionStateRecord:
+            # The real reader treats a row outside the requested session scope as absent.
+            if requested != foreign.id or visible_session_id != foreign.session_id:
+                raise CompositionStateNotFoundError(requested)
+            return foreign
+
+        app.state.session_service.get_state = AsyncMock(spec=SessionServiceProtocol.get_state, side_effect=scoped_get_state)
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             resp = await client.post(
@@ -683,6 +701,10 @@ class TestValidateEndpoint:
 
         assert resp.status_code == 404
         assert resp.json() == {"detail": "State not found"}
+        # The spec is an unbound protocol method, so compare the recorded await rather than binding against ``self``.
+        app.state.session_service.get_state.assert_awaited_once()
+        assert app.state.session_service.get_state.await_args.args == (state_id,)
+        assert app.state.session_service.get_state.await_args.kwargs == {"visible_session_id": session_id}
         svc.validate.assert_not_awaited()
         svc.validate_state.assert_not_awaited()
 
@@ -714,8 +736,46 @@ class TestValidateEndpoint:
             assert body["is_valid"] is False
 
 
+def _assert_ack_matches_openapi(app: FastAPI, body: object) -> None:
+    document = app.openapi()
+    response = document["paths"]["/api/sessions/{session_id}/execute"]["post"]["responses"]["428"]
+    schema = response["content"]["application/json"]["schema"]
+    Draft202012Validator({**schema, "components": document["components"]}).validate(body)
+
+
 class TestExecuteEndpoint:
     """POST /api/sessions/{session_id}/execute"""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("terminal_status", ["failed", "cancelled"])
+    async def test_keyed_execute_finds_completed_holder_after_acquiring_fence(
+        self, execution_fixture: ExecutionTestCustody, terminal_status: Literal["failed", "cancelled"]
+    ) -> None:
+        app = _create_test_app(execution_fixture=execution_fixture)
+        session_id, state_id, key = app.state.execute_session_id, uuid4(), uuid4()
+        seen: list[UUID] = []
+
+        def read_run(run_id: UUID) -> RunRecord | None:
+            seen.append(run_id)
+            if len(seen) == 1:
+                return None
+            return _run_record(
+                run_id=run_id,
+                session_id=session_id,
+                state_id=state_id,
+                status=terminal_status,
+                error="execution failed" if terminal_status == "failed" else None,
+            )
+
+        app.state.session_service.find_run.side_effect = read_run
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.post(
+                f"/api/sessions/{session_id}/execute", params={"state_id": str(state_id)}, json={"execution_key": str(key)}
+            )
+        assert response.status_code == 202, response.text
+        assert len(seen) == 2 and seen[0] == seen[1]
+        assert response.json() == {"run_id": str(seen[0])}
+        app.state.execution_service.execute.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_execute_returns_202_with_run_id(self, execution_fixture: ExecutionTestCustody) -> None:
@@ -815,19 +875,35 @@ class TestExecuteEndpoint:
             ),
         )
         svc = _execution_service()
-        svc.execute = AsyncMock(spec=ExecutionService.execute, side_effect=ExecutionFanoutGuardRequired(guard))
+
+        async def guarded_execute(*args: Any, requested_run_id: UUID, fanout_ack_token: str | None, **kwargs: Any) -> UUID:
+            if fanout_ack_token != guard.ack_token:
+                raise ExecutionFanoutGuardRequired(guard)
+            return requested_run_id
+
+        svc.execute = AsyncMock(spec=ExecutionService.execute, side_effect=guarded_execute)
         app = _create_test_app(execution_service=svc, execution_fixture=execution_fixture)
+        app.state.session_service.find_run.return_value = None
+        key = str(uuid4())
+        path = f"/api/sessions/{app.state.execute_session_id}/execute?state_id={uuid4()}"
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-            resp = await client.post(f"/api/sessions/{app.state.execute_session_id}/execute")
+            resp = await client.post(path, json={"execution_key": key})
+            accepted = await client.post(path, json={"execution_key": key, "fanout_ack_token": guard.ack_token})
 
         assert resp.status_code == 428
         detail = resp.json()["detail"]
         assert detail["error_type"] == "execution_fanout_ack_required"
+        _assert_ack_matches_openapi(app, resp.json())
         assert detail["fanout_guard"]["ack_token"] == "ack-line-explode"
         assert detail["fanout_guard"]["risks"][0]["provider"] == "openrouter"
         assert detail["fanout_guard"]["risks"][0]["model"] == "openai/gpt-4o-mini"
         assert detail["fanout_guard"]["risks"][0]["estimated_provider_calls"] is None
+        assert accepted.status_code == 202
+        launches = svc.execute.await_args_list
+        assert len(launches) == 2
+        assert launches[0].kwargs["requested_run_id"] == launches[1].kwargs["requested_run_id"]
+        assert accepted.json() == {"run_id": str(launches[1].kwargs["requested_run_id"])}
 
     @pytest.mark.asyncio
     async def test_execute_forwards_secret_ack_token_to_service(self, execution_fixture: ExecutionTestCustody) -> None:
@@ -876,6 +952,7 @@ class TestExecuteEndpoint:
         assert resp.status_code == 428
         detail = resp.json()["detail"]
         assert detail["error_type"] == "execution_secret_approval_required"
+        _assert_ack_matches_openapi(app, resp.json())
         assert detail["secret_guard"]["ack_token"] == "secret-ack-token"
         assert detail["secret_guard"]["wirings"][0]["secret_name"] == "OPENROUTER_API_KEY"
         assert detail["secret_guard"]["wirings"][0]["plugin"] == "llm"
@@ -2773,6 +2850,29 @@ class TestRunStatusEndpoint:
     """GET /api/runs/{run_id}"""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("read", "absence"),
+        [
+            pytest.param("get_run", RunNotFoundError("private run lookup"), id="run-ownership-read"),
+            pytest.param("get_session", SessionNotFoundError(uuid4()), id="parent-session-read"),
+        ],
+    )
+    @pytest.mark.parametrize("internal_fault", [False, True], ids=["absent", "internal"])
+    async def test_ownership_reads_distinguish_absence_from_internal_fault(
+        self, read: str, absence: ValueError, internal_fault: bool
+    ) -> None:
+        app = _create_test_app()
+        session_service = app.state.session_service
+        storage_read = session_service.get_run if read == "get_run" else session_service.get_session
+        storage_read.side_effect = ValueError("private hydration failure") if internal_fault else absence
+        transport = ASGITransport(app=app, raise_app_exceptions=False)
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get(f"/api/runs/{uuid4()}")
+        assert response.status_code == (500 if internal_fault else 404)
+        if not internal_fault:
+            assert response.json() == {"detail": "Run not found"}
+
+    @pytest.mark.asyncio
     async def test_status_uses_same_run_snapshot_when_run_completes_between_reads(self) -> None:
         """A running first read must not pair stale accounting with a later terminal reread."""
         from elspeth.web.sessions.protocol import RunRecord
@@ -3046,16 +3146,18 @@ class TestRunStatusEndpoint:
         assert body["discard_summary"] is None
 
     @pytest.mark.asyncio
-    async def test_status_returns_404_when_run_disappears_after_ownership_check(self) -> None:
-        """TOCTOU: post-verification ValueError must collapse to 404."""
+    @pytest.mark.parametrize("internal_fault", [False, True], ids=["absent", "internal"])
+    async def test_status_snapshot_read_distinguishes_absence_from_internal_fault(self, internal_fault: bool) -> None:
         run_id = uuid4()
-        svc = _execution_service()
-        svc.get_status = AsyncMock(spec=ExecutionService.get_status, side_effect=ValueError("run disappeared"))
-        app = _create_test_app(execution_service=svc)
+        app = _create_test_app()
+        session_service = app.state.session_service
+        fault = ValueError("private hydration failure") if internal_fault else RunNotFoundError("run disappeared")
+        session_service.get_run.side_effect = [session_service.get_run.return_value, fault]
         transport = ASGITransport(app=app, raise_app_exceptions=False)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             resp = await client.get(f"/api/runs/{run_id}")
-            assert resp.status_code == 404
+        assert resp.status_code == (500 if internal_fault else 404)
+        if not internal_fault:
             assert resp.json() == {"detail": "Run not found"}
 
 
@@ -3124,8 +3226,9 @@ class TestCancelEndpoint:
         svc.cancel = AsyncMock(
             spec=ExecutionService.cancel,
         )
-        svc.get_status = AsyncMock(spec=ExecutionService.get_status, side_effect=ValueError("run disappeared"))
         app = _create_test_app(execution_service=svc)
+        session_service = app.state.session_service
+        session_service.get_run.side_effect = [session_service.get_run.return_value, RunNotFoundError("run disappeared")]
         transport = ASGITransport(app=app, raise_app_exceptions=False)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             resp = await client.post(f"/api/runs/{run_id}/cancel")
@@ -3300,9 +3403,9 @@ class TestResultsEndpoint:
     async def test_results_returns_404_when_run_disappears_after_ownership_check(self) -> None:
         """TOCTOU: post-verification status reread must preserve 404 contract."""
         run_id = uuid4()
-        svc = _execution_service()
-        svc.get_status = AsyncMock(spec=ExecutionService.get_status, side_effect=ValueError("run disappeared"))
-        app = _create_test_app(execution_service=svc)
+        app = _create_test_app()
+        session_service = app.state.session_service
+        session_service.get_run.side_effect = [session_service.get_run.return_value, RunNotFoundError("run disappeared")]
         transport = ASGITransport(app=app, raise_app_exceptions=False)
         async with AsyncClient(transport=transport, base_url="http://test") as client:
             resp = await client.get(f"/api/runs/{run_id}/results")

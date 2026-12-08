@@ -12,6 +12,7 @@ including gate route, merge mode, failure policy, plugin identity, and topology.
 from __future__ import annotations
 
 import copy
+import re
 from typing import Any
 
 import pytest
@@ -265,7 +266,7 @@ def test_failure_policy_route_vs_discard_is_detected() -> None:
     left = _error_routing_state()
     right = copy.deepcopy(left)
     right["nodes"][0]["on_error"] = "discard"
-    with pytest.raises(IsomorphismError):
+    with pytest.raises(IsomorphismError, match=r"graph\.nodes.*\.on_error:"):
         assert_isomorphic(left, right)
 
     # Restoring the only mutation must restore isomorphism. This negative
@@ -325,7 +326,7 @@ def test_source_validation_failure_route_vs_discard_is_detected() -> None:
     left = _error_routing_state()
     right = copy.deepcopy(left)
     right["sources"]["source"]["on_validation_failure"] = "discard"
-    with pytest.raises(IsomorphismError):
+    with pytest.raises(IsomorphismError, match=r"graph\.sources.*\.on_validation_failure:"):
         assert_isomorphic(left, right)
 
     right["sources"]["source"]["on_validation_failure"] = "rejected"
@@ -337,7 +338,7 @@ def test_sink_write_failure_route_vs_discard_is_detected() -> None:
     left["outputs"][0]["on_write_failure"] = "errors"
     right = copy.deepcopy(left)
     right["outputs"][0]["on_write_failure"] = "discard"
-    with pytest.raises(IsomorphismError):
+    with pytest.raises(IsomorphismError, match=r"graph\.outputs.*\.on_write_failure:"):
         assert_isomorphic(left, right)
 
     right["outputs"][0]["on_write_failure"] = "errors"
@@ -349,3 +350,33 @@ def test_identical_graph_is_isomorphic_to_itself() -> None:
     graph = canonical_graph(left)
     assert graph.fingerprint == canonical_graph(copy.deepcopy(left)).fingerprint
     assert_isomorphic(graph, graph)
+
+
+def test_multiple_unmatched_outputs_report_collection_difference() -> None:
+    left = _error_routing_state()
+    right = copy.deepcopy(left)
+    right["outputs"][0]["options"]["path"] = "a.json"
+    right["outputs"][1]["options"]["path"] = "b.json"
+    with pytest.raises(IsomorphismError, match=r"graph\.outputs: .*unmatched"):
+        assert_isomorphic(left, right)
+
+
+def test_single_unmatched_output_reports_all_differing_leaves() -> None:
+    left = _error_routing_state()
+    left["outputs"][0]["options"]["fields"] = ["a", "b"]
+    right = copy.deepcopy(left)
+    right["outputs"][0]["options"]["fields"].reverse()
+    with pytest.raises(IsomorphismError) as caught:
+        assert_isomorphic(left, right)
+
+    changed_positions = re.findall(r"graph\.outputs\[\d+\]\.options\.fields\[(\d+)\]:", str(caught.value))
+    assert set(changed_positions) == {"0", "1"}
+
+
+def test_nested_option_list_order_remains_semantic() -> None:
+    left = _error_routing_state()
+    left["nodes"][0]["options"]["fields"] = ["a", "b"]
+    right = copy.deepcopy(left)
+    right["nodes"][0]["options"]["fields"].reverse()
+    with pytest.raises(IsomorphismError, match=r"\.options\.fields\[0\]"):
+        assert_isomorphic(left, right)

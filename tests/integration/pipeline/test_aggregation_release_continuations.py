@@ -149,6 +149,10 @@ def _count_collector_flushes(monkeypatch: pytest.MonkeyPatch) -> list[list[Any]]
     calls: list[list[Any]] = []
 
     def process(self: BatchStats, rows: list[PipelineRow], ctx: PluginContext) -> TransformResult:
+        assert ctx.state_id is not None
+        assert ctx.operation_id is None
+        assert ctx.contract is None
+        assert ctx.token is None
         calls.append([row["item"] for row in rows])
         return _REAL_BATCH_STATS_PROCESS(self, rows, ctx)
 

@@ -22,6 +22,7 @@ from elspeth.core.landscape.schema import runs_table, token_outcomes_table
 from elspeth.engine._best_effort import best_effort
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from elspeth.engine.orchestrator.ceremony import RunCeremony
+from elspeth.engine.orchestrator.run_finalization import RunFinalization
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.testing import make_pipeline_row
@@ -171,6 +172,7 @@ def test_interrupted_summary_reads_durable_collector_failure_count() -> None:
                 setup.factory,
                 shutdown,
                 0.0,
+                finalization=RunFinalization(),
                 coordination_token=setup.coordination_token,
             )
 
@@ -211,7 +213,12 @@ def test_failed_summary_derivation_failure_preserves_failed_stamp_and_reports_un
 
         with patch("elspeth.engine.orchestrator.ceremony.derive_terminal_status_from_audit", side_effect=fail_after_stamp):
             ceremony.emit_failed_ceremony(
-                setup.run_id, setup.factory, 0.0, _live_failed_result(setup.run_id), coordination_token=setup.coordination_token
+                setup.run_id,
+                setup.factory,
+                0.0,
+                _live_failed_result(setup.run_id),
+                finalization=RunFinalization(),
+                coordination_token=setup.coordination_token,
             )
 
         # The FAILED stamp was durable before the summary derive ran.
@@ -251,7 +258,12 @@ def test_failed_summary_derivation_audit_corruption_escapes_after_failed_stamp()
             best_effort("Generic failure ceremony on run failure", run_id=setup.run_id),
         ):
             ceremony.emit_failed_ceremony(
-                setup.run_id, setup.factory, 0.0, _live_failed_result(setup.run_id), coordination_token=setup.coordination_token
+                setup.run_id,
+                setup.factory,
+                0.0,
+                _live_failed_result(setup.run_id),
+                finalization=RunFinalization(),
+                coordination_token=setup.coordination_token,
             )
 
         run = setup.factory.run_lifecycle.get_run(setup.run_id)
@@ -275,7 +287,9 @@ def test_failed_summary_without_live_result_reports_rows_processed_unknown_when_
             "elspeth.engine.orchestrator.ceremony.derive_terminal_status_from_audit",
             side_effect=RuntimeError("injected audit projection failure"),
         ):
-            ceremony.emit_failed_ceremony(setup.run_id, setup.factory, 0.0, coordination_token=setup.coordination_token)
+            ceremony.emit_failed_ceremony(
+                setup.run_id, setup.factory, 0.0, finalization=RunFinalization(), coordination_token=setup.coordination_token
+            )
 
         run = setup.factory.run_lifecycle.get_run(setup.run_id)
         assert run is not None

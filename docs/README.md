@@ -94,6 +94,8 @@ Tutorials and operator/developer how-to material.
 
 Lookup material for configuration, tools, and plugin-specific behavior.
 
+- Remote desktop API for 0.8.20, including authenticated workflows, telemetry and diagnostics. [Markdown](reference/remote-desktop-api/0.8.20/remote-desktop-api.md) · [PDF](reference/remote-desktop-api/0.8.20/remote-desktop-api.pdf) · [Plain text](reference/remote-desktop-api/0.8.20/remote-desktop-api.txt)
+- Recover a run after an interrupted execute request. [Remote desktop API changes for 0.8.21](reference/remote-desktop-api/0.8.21.md)
 - [Configuration Reference](reference/configuration.md)
 - [Environment Variables](reference/environment-variables.md)
 - [Composer Tools](reference/composer-tools.md)

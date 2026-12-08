@@ -40,7 +40,7 @@ def test_innermost_bound_scope_wins(branch: str, entry: str) -> None:
                     coalesce_name=CoalesceName("merge"),
                     consumed_tokens=(),
                     merged_token=merged,
-                    join_group_id="join-1",
+                    join_group_id="joined",
                     coalesce_node_id=NodeID("coalesce::merge"),
                     ctx=make_context(),
                 )
@@ -73,6 +73,7 @@ def test_innermost_bound_scope_wins(branch: str, entry: str) -> None:
                 processor._notify_coalesce_closer_of_loss(binding, inner, merged, "failed", captured)
         assert len(captured) == 1
         item = captured[0]
+        assert item.join_group_id == "joined"
         assert (item.coalesce_name, item.row_union_name, item.collector_name) == (None, None, CollectorName("outer_stitch"))
     finally:
         db.close()

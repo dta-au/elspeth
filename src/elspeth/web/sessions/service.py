@@ -47,6 +47,7 @@ from elspeth.contracts.composer_interpretation import (
     InterpretationSurfaceOrigin,
 )
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
+from elspeth.contracts.composer_state import CompositionSourcesColumn
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json, stable_hash
@@ -181,7 +182,7 @@ from elspeth.web.sessions.composer_operations import (
     ComposerOperationRecord,
     ComposerOperationRunning,
 )
-from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.converters import require_copyable_state, state_from_committed_record, state_from_record
 from elspeth.web.sessions.dead_site_supersession import supersede_dead_site_pending_interpretation_events
 from elspeth.web.sessions.fork_custody import (
     _fork_blob_plan_content,
@@ -234,7 +235,7 @@ from elspeth.web.sessions.models import (
     session_operation_receipts_table,
     sessions_table,
 )
-from elspeth.web.sessions.mutation_capabilities import _SessionComposerMutationTransaction
+from elspeth.web.sessions.mutation_capabilities import _SessionComposerMutationTransaction, ordinary_rejection_payloads_for_tool
 from elspeth.web.sessions.operation_receipts import (
     bind_operation_receipt,
     read_operation_receipt,
@@ -349,6 +350,7 @@ from elspeth.web.sessions.protocol import (
     CompositionProposalRecord,
     CompositionRejectionEventRecord,
     CompositionStateData,
+    CompositionStateNotFoundError,
     CompositionStateProvenance,
     CompositionStateRecord,
     CompositionValidationError,
@@ -378,6 +380,7 @@ from elspeth.web.sessions.protocol import (
     PromptReviewAnchorUnexpectedError,
     PromptReviewSnapshotMissingError,
     PromptReviewStaleError,
+    ProposalAcceptanceRefusal,
     ProposalEventRecord,
     ProposalLifecycleStatus,
     ProposalStateConflictError,
@@ -386,6 +389,7 @@ from elspeth.web.sessions.protocol import (
     RunDiagnosticsAuditDraft,
     RunDiagnosticsAuditMutationAuthority,
     RunEventRecord,
+    RunNotFoundError,
     RunRecord,
     RunStartPermitRecord,
     SessionArchiveDisposition,
@@ -412,6 +416,7 @@ from elspeth.web.sessions.protocol import (
     TransitionResponseSettlement,
     TrustModeAutoCommitRevokedError,
     decode_stored_composition_validation_errors,
+    ordinary_proposal_rejected_payload,
     serialize_composition_validation_errors,
 )
 from elspeth.web.sessions.protocol import (
@@ -422,7 +427,7 @@ from elspeth.web.sessions.skill_markdown_history import (
     RepositorySkillMarkdownHistoryAuthority,
     SkillMarkdownHistoryAuthority,
 )
-from elspeth.web.sessions.state_envelope import envelope_state_column, unwrap_state_column
+from elspeth.web.sessions.state_envelope import envelope_state_column, require_empty_source_column, unwrap_state_column
 from elspeth.web.sessions.telemetry import _SessionsTelemetry
 from elspeth.web.sessions.time_normalization import restore_utc
 from elspeth.web.sessions.transcript_reads import non_private_message_predicate, validate_transcript_private_custody
@@ -4861,17 +4866,19 @@ class SessionServiceImpl:
         proposal_id: UUID,
         actor: str,
         session_operation_context: SessionOperationContext,
+        refusal: ProposalAcceptanceRefusal | None = None,
     ) -> CompositionProposalRecord:
         """Reject a pending proposal, or return an exact prior rejection.
 
         Raise contract, in order: ``KeyError`` when no proposal row exists for
         ``proposal_id`` in this session, and ``ProposalStateConflictError``
-        when another decision or actor made it terminal. The exact prior
+        when another decision, actor or refusal made it terminal. The exact prior
         rejection must still have one well-formed, bound terminal event.
         """
         sid = str(session_id)
         pid = str(proposal_id)
         event_id = str(uuid.uuid4())
+        expected_payload = ordinary_proposal_rejected_payload(refusal)
 
         def _sync() -> CompositionProposalRecord:
             with (
@@ -4903,10 +4910,10 @@ class SessionServiceImpl:
                         or terminal_rows[0].event_type != "proposal.rejected"
                         or row.audit_event_id != terminal_rows[0].id
                         or row.committed_state_id is not None
-                        or terminal_rows[0].payload != {"status": "rejected"}
+                        or terminal_rows[0].payload not in ordinary_rejection_payloads_for_tool(row.tool_name)
                     ):
                         raise AuditIntegrityError("rejected proposal terminal binding mismatch")
-                    if terminal_rows[0].actor == actor:
+                    if terminal_rows[0].actor == actor and terminal_rows[0].payload == expected_payload:
                         return _proposal_record_from_row(row)
                 if row.status != "pending":
                     raise ProposalStateConflictError(f"Proposal {pid} must be pending to reject; got {row.status!r}")
@@ -4915,6 +4922,7 @@ class SessionServiceImpl:
                     proposal_id=pid,
                     event_id=event_id,
                     actor=actor,
+                    refusal=refusal,
                 )
                 updated_row = conn.execute(select(composition_proposals_table).where(composition_proposals_table.c.id == pid)).one()
                 return _proposal_record_from_row(updated_row)
@@ -5582,8 +5590,8 @@ class SessionServiceImpl:
                         raise InterpretationPlaceholderConsumedError(
                             "resolve_interpretation_event: reviewed content no longer matches the event's surfacing state"
                         )
-                final_sources: Mapping[str, Mapping[str, Any]] | None
-                final_nodes: list[Mapping[str, Any]]
+                final_sources: CompositionSourcesColumn | None
+                final_nodes: Sequence[Mapping[str, Any]] | None
                 approved_prompt_artifact_hash: str | None
                 if kind is InterpretationKind.VAGUE_TERM:
                     final_sources, final_nodes, approved_prompt_artifact_hash = _resolve_vague_term(
@@ -5897,21 +5905,23 @@ class SessionServiceImpl:
                 if snapshot.session_id != session_id or snapshot.node_id != event.affected_node_id or snapshot.anchor != stored.anchor:
                     raise AuditIntegrityError("prompt review snapshot escaped its event identity")
                 anchor_state = conn.execute(
-                    select(composition_states_table.c.nodes).where(
+                    select(composition_states_table.c.source, composition_states_table.c.nodes).where(
                         composition_states_table.c.id == event.composition_state_id,
                         composition_states_table.c.session_id == str(session_id),
                     )
                 ).one_or_none()
-                if anchor_state is None or not any(
-                    node["id"] == snapshot.node_id and node["plugin"] == "llm" for node in unwrap_state_column(anchor_state.nodes)
-                ):
+                if anchor_state is None:
+                    raise AuditIntegrityError("prompt review event has no matching LLM node")
+                require_empty_source_column(anchor_state.source)
+                if not any(node["id"] == snapshot.node_id and node["plugin"] == "llm" for node in unwrap_state_column(anchor_state.nodes)):
                     raise AuditIntegrityError("prompt review event has no matching LLM node")
                 current = conn.execute(
-                    select(composition_states_table.c.nodes)
+                    select(composition_states_table.c.source, composition_states_table.c.nodes)
                     .where(composition_states_table.c.session_id == str(session_id))
                     .order_by(composition_states_table.c.version.desc())
                     .limit(1)
                 ).one()
+                require_empty_source_column(current.source)
                 current_node = next((node for node in unwrap_state_column(current.nodes) if node["id"] == snapshot.node_id), None)
                 current_surface = (
                     {
@@ -7292,12 +7302,16 @@ class SessionServiceImpl:
 
         def _sync() -> CompositionStateRecord | None:
             with self._engine.begin() as conn:
-                row = conn.execute(
-                    select(composition_states_table)
-                    .where(composition_states_table.c.session_id == str(session_id))
-                    .order_by(desc(composition_states_table.c.version))
-                    .limit(1)
-                ).fetchone()
+                try:
+                    row = conn.execute(
+                        select(composition_states_table)
+                        .where(composition_states_table.c.session_id == str(session_id))
+                        .order_by(desc(composition_states_table.c.version))
+                        .limit(1)
+                    ).fetchone()
+                except (json.JSONDecodeError, RecursionError) as exc:
+                    # A stored column that no longer decodes is an integrity failure, never absence.
+                    raise AuditIntegrityError("Saved composition state row cannot be hydrated") from exc
                 return self._effective_state_record_on_connection(conn, row) if row is not None else None
 
         row = await run_required_sql_in_worker(required_work, _sync) if required_work is not None else await self._run_sync(_sync)
@@ -7373,13 +7387,12 @@ class SessionServiceImpl:
         Seam contract A: metadata_ maps DB column metadata_ back to the
         dataclass field. JSON columns are unwrapped from their _version envelope.
         """
-        row_mapping = row._mapping
         return CompositionStateRecord(
             id=UUID(row.id),
             session_id=UUID(row.session_id),
             version=row.version,
-            source=self._unwrap_envelope(row.source),
-            sources=self._unwrap_envelope(row_mapping["sources"] if "sources" in row_mapping else None),
+            source=row.source,
+            sources=self._unwrap_envelope(row.sources),
             nodes=self._unwrap_envelope(row.nodes),
             edges=self._unwrap_envelope(row.edges),
             outputs=self._unwrap_envelope(row.outputs),
@@ -7405,7 +7418,7 @@ class SessionServiceImpl:
 
         def read_state() -> CompositionState:
             if not rebuilt:
-                rebuilt.append(state_from_record(stored) if stored is not None else empty_recovery_state())
+                rebuilt.append(state_from_committed_record(stored) if stored is not None else empty_recovery_state())
             return rebuilt[0]
 
         fact = self._graph_review_for_base_on_connection(
@@ -7509,9 +7522,13 @@ class SessionServiceImpl:
             raise AuditIntegrityError("Graph pass is not an admitted CLEAN model review")
 
     def _effective_state_record_on_connection(self, conn: Connection, row: Any) -> CompositionStateRecord:
+        """Hydrate an owned row; an unreadable row is an integrity failure, never absence."""
         from elspeth.web.execution.completion_gates import project_committed_graph_review
 
-        stored = self._row_to_state_record(row)
+        try:
+            stored = self._row_to_state_record(row)
+        except (ValueError, TypeError, KeyError, RecursionError) as exc:
+            raise AuditIntegrityError("Saved composition state row cannot be hydrated") from exc
         review = self._graph_review_on_connection(conn, session_id=stored.session_id, stored=stored)
         return project_committed_graph_review(stored, review) if review is not None else stored
 
@@ -7598,6 +7615,7 @@ class SessionServiceImpl:
         *,
         session_operation_context: SessionOperationContext,
         execution_input: RunExecutionInput | None = None,
+        requested_run_id: UUID | None = None,
     ) -> RunRecord:
         """Create a new pending run, enforcing one active run per session (B6).
 
@@ -7615,7 +7633,7 @@ class SessionServiceImpl:
         only because its ``engine.begin()`` issues ``BEGIN IMMEDIATE``
         (elspeth-3d1d1fcb6c).
         """
-        run_id = uuid.uuid4()
+        run_id = requested_run_id if requested_run_id is not None else uuid.uuid4()
         now = self._now()
         return cast(
             "RunRecord",
@@ -8145,19 +8163,22 @@ class SessionServiceImpl:
 
         return cast("RunExecutionInput | None", await self._run_sync(_sync))
 
-    async def get_run(self, run_id: UUID) -> RunRecord:
-        """Fetch a run by ID. Raises ValueError if not found."""
+    async def find_run(self, run_id: UUID) -> RunRecord | None:
+        """Look up a durable run, including terminal attempts."""
 
         def _sync() -> Any:
             with self._engine.begin() as conn:
                 return conn.execute(select(runs_table).where(runs_table.c.id == str(run_id))).fetchone()
 
         row = await self._run_sync(_sync)
+        return self._row_to_run_record(row) if row is not None else None
 
-        if row is None:
-            raise ValueError(f"Run not found: {run_id}")
-
-        return self._row_to_run_record(row)
+    async def get_run(self, run_id: UUID) -> RunRecord:
+        """Fetch a run by ID. Raises RunNotFoundError if not found."""
+        run = await self.find_run(run_id)
+        if run is None:
+            raise RunNotFoundError(f"Run not found: {run_id}")
+        return run
 
     async def list_runs_for_session(self, session_id: UUID) -> list[RunRecord]:
         """List all runs for a session, newest first."""
@@ -8323,8 +8344,18 @@ class SessionServiceImpl:
 
         return self._row_to_run_record(row)
 
-    async def get_state(self, state_id: UUID, *, required_work: RequiredWorkTicket | None = None) -> CompositionStateRecord:
-        """Fetch a composition state by its primary key. Raises ValueError if not found."""
+    async def get_state(
+        self,
+        state_id: UUID,
+        *,
+        visible_session_id: UUID | None = None,
+        required_work: RequiredWorkTicket | None = None,
+    ) -> CompositionStateRecord:
+        """Read an effective checkpoint, filtering visibility before hydration.
+
+        Raises ``CompositionStateNotFoundError`` only when no row matches the id
+        and scope; an owned row that cannot be read raises ``AuditIntegrityError``.
+        """
 
         if required_work is not None:
             _validate_required_sql_ticket(
@@ -8334,15 +8365,21 @@ class SessionServiceImpl:
         def _sync() -> CompositionStateRecord | None:
             with self._engine.begin() as conn:
                 query = select(composition_states_table).where(composition_states_table.c.id == str(state_id))
+                if visible_session_id is not None:
+                    query = query.where(composition_states_table.c.session_id == str(visible_session_id))
                 if required_work is not None:
                     query = query.where(composition_states_table.c.session_id == required_work.key.session_id)
-                row = conn.execute(query).fetchone()
+                try:
+                    row = conn.execute(query).fetchone()
+                except (json.JSONDecodeError, RecursionError) as exc:
+                    # A stored column that no longer decodes is an integrity failure, never absence.
+                    raise AuditIntegrityError("Saved composition state row cannot be hydrated") from exc
                 return self._effective_state_record_on_connection(conn, row) if row is not None else None
 
         row = await run_required_sql_in_worker(required_work, _sync) if required_work is not None else await self._run_sync(_sync)
 
         if row is None:
-            raise ValueError(f"State not found: {state_id}")
+            raise CompositionStateNotFoundError(state_id)
 
         return row
 
@@ -8413,8 +8450,9 @@ class SessionServiceImpl:
                     select(composition_states_table).where(composition_states_table.c.id == target_state_id)
                 ).one_or_none()
                 if prior_row is None or prior_row.session_id != sid:
-                    raise ValueError("State not found")
+                    raise CompositionStateNotFoundError(state_id)
                 prior_record = self._effective_state_record_on_connection(conn, prior_row)
+                require_copyable_state(prior_record)
                 current_row = conn.execute(
                     select(composition_states_table)
                     .where(composition_states_table.c.session_id == sid)
@@ -8946,6 +8984,7 @@ class SessionServiceImpl:
                 if locked_source_row is None:
                     raise AuditIntegrityError("Fork source checkpoint is missing or cross-session")
                 locked_source_state = self._row_to_state_record(locked_source_row)
+                require_copyable_state(locked_source_state)
                 if source_state_record.review_projection is not None:
                     # The parent fork fence excludes concurrent COMPOSE writes.
                     # Match the immutable row captured by the effective read;
@@ -9097,6 +9136,9 @@ class SessionServiceImpl:
                 current_state_id = UUID(current_state_row.id) if current_state_row is not None else None
                 if current_state_id != command.expected_current_state_id:
                     raise AuditIntegrityError("Fork settlement staged current state changed")
+                staged_state = self._row_to_state_record(current_state_row) if current_state_row is not None else None
+                if staged_state is not None:
+                    require_copyable_state(staged_state)
                 edited_message = conn.execute(
                     select(chat_messages_table)
                     .where(
@@ -9114,19 +9156,31 @@ class SessionServiceImpl:
                 ):
                     raise AuditIntegrityError("Fork settlement edited message failed staged custody validation")
 
-                if command.rewritten_state is not None:
+                rewritten = command.rewritten_state
+                if rewritten is not None:
+                    if staged_state is None:
+                        raise AuditIntegrityError("Fork settlement has a rewrite without a staged state")
+                    require_copyable_state(
+                        replace(
+                            staged_state,
+                            sources=rewritten.sources,
+                            nodes=rewritten.nodes,
+                            edges=rewritten.edges,
+                            outputs=rewritten.outputs,
+                            metadata_=rewritten.metadata_,
+                        )
+                    )
                     settlement_state: Mapping[str, Any] = {
-                        "sources": deep_thaw(command.rewritten_state.sources),
-                        "nodes": deep_thaw(command.rewritten_state.nodes),
-                        "edges": deep_thaw(command.rewritten_state.edges),
-                        "outputs": deep_thaw(command.rewritten_state.outputs),
-                        "metadata": deep_thaw(command.rewritten_state.metadata_),
-                        "validation_errors": serialize_composition_validation_errors(command.rewritten_state.validation_errors),
-                        "composer_meta": deep_thaw(command.rewritten_state.composer_meta),
+                        "sources": deep_thaw(rewritten.sources),
+                        "nodes": deep_thaw(rewritten.nodes),
+                        "edges": deep_thaw(rewritten.edges),
+                        "outputs": deep_thaw(rewritten.outputs),
+                        "metadata": deep_thaw(rewritten.metadata_),
+                        "validation_errors": serialize_composition_validation_errors(rewritten.validation_errors),
+                        "composer_meta": deep_thaw(rewritten.composer_meta),
                     }
                 elif current_state_row is not None:
                     settlement_state = {
-                        "source": current_state_row.source,
                         "sources": current_state_row.sources,
                         "nodes": current_state_row.nodes,
                         "edges": current_state_row.edges,

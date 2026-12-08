@@ -101,6 +101,28 @@ describe("composer operation external admission", () => {
 describe("completed answer durable GET boundary", () => {
   const message = { id, operation_id: null, session_id: sid, role: "assistant", content: "done", raw_content: null, segments: [{ kind: "text", content: "done" }], tool_calls: null, created_at: "2026-10-06T00:00:00Z", composition_state_id: null, tool_call_id: null, parent_assistant_id: null, sequence_no: 1, rejection: null };
   const complete = { operation_id: id, kind: "compose_message", status: "completed", poll_after_ms: 1000, cancel_requested: false, deadline_at: "2026-10-06T00:00:00Z", deadline_remaining_ms: 0, result: { message, state: null, proposals: [] }, error: null };
+  it("admits a rejected invocation with public guidance and no applied version", () => {
+    const call = {
+      id: "inspect-1", type: "function", function: { name: "inspect_prompt_targets", arguments: "{}" },
+      outcome: "rejected", applied_state_version: null,
+      rejection: { error_code: "node_not_found", guidance: ["The node was not found.", "Choose a node in the current draft."] },
+    };
+    const withCall = (entry: unknown) => ({ ...complete, result: { ...complete.result, message: { ...message, tool_calls: [entry] } } });
+    expect(() => decodeComposerOperationSnapshot(withCall(call), sid, id)).not.toThrow();
+    expect(decodeComposerOperationSnapshot(withCall(call), sid, id).result?.message.tool_calls?.[0]).toEqual(call);
+    expect(() => decodeComposerOperationSnapshot(withCall({ ...call, applied_state_version: 2 }), sid, id)).toThrow();
+    expect(() => decodeComposerOperationSnapshot(withCall({ ...call, outcome: "failed" }), sid, id)).toThrow();
+    expect(() => decodeComposerOperationSnapshot(withCall({ ...call, rejection: { ...call.rejection, guidance: [42, "Repair it"] } }), sid, id)).toThrow();
+  });
+  it.each([[], ["one"], ["one", "two", "three"], new Array<string>(2)].map((guidance) => ({ guidance })))("refuses non-tuple rejection guidance $guidance", ({ guidance }) => {
+    const call = {
+      id: "inspect-1", type: "function", function: { name: "inspect_prompt_targets", arguments: "{}" },
+      outcome: "rejected", applied_state_version: null,
+      rejection: { error_code: "node_not_found", guidance },
+    };
+    const snapshot = { ...complete, result: { ...complete.result, message: { ...message, tool_calls: [call] } } };
+    expect(() => decodeComposerOperationSnapshot(snapshot, sid, id)).toThrow();
+  });
   it("admits exact final response and rejects extra answer/identity/status corruption", () => {
     expect(decodeComposerOperationSnapshot(complete, sid, id).result?.message.content).toBe("done");
     expect(() => decodeComposerOperationSnapshot({ ...complete, result: { ...complete.result, answer_delta: "secret" } }, sid, id)).toThrow();

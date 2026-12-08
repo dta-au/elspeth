@@ -37,7 +37,7 @@ from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.reproducibility import ReproducibilityGrade
 from elspeth.core.landscape.schema import nodes_table, rows_table, runs_table
-from elspeth.core.retention import PurgeManager, PurgeResult
+from elspeth.core.retention.purge import PurgeManager, PurgeResult
 from tests.fixtures.landscape import leader_token_for, make_factory, make_landscape_db
 
 # =============================================================================
@@ -342,7 +342,7 @@ class TestPurgeResultInvariantProperties:
             refs = _insert_rows_with_refs(db, run_id, num_rows)
 
             manager = PurgeManager(db, store)
-            result = manager.purge_payloads(refs)
+            result = manager._purge_payloads_body(refs)
 
             total_accounted = result.deleted_count + result.skipped_count + len(result.failed_refs)
             assert total_accounted == len(refs), (
@@ -363,7 +363,7 @@ class TestPurgeResultInvariantProperties:
             refs = _insert_rows_with_refs(db, run_id, num_rows)
 
             manager = PurgeManager(db, store)
-            result = manager.purge_payloads(refs)
+            result = manager._purge_payloads_body(refs)
 
             assert result.skipped_count == len(refs), (
                 f"Expected all {len(refs)} refs to be skipped (non-existent), got {result.skipped_count} skipped"
@@ -383,7 +383,7 @@ class TestPurgeResultInvariantProperties:
             refs = _insert_rows_with_refs(db, run_id, num_rows)
 
             manager = PurgeManager(db, store)
-            result = manager.purge_payloads(refs)
+            result = manager._purge_payloads_body(refs)
 
             assert result.deleted_count == len(refs), f"Expected all {len(refs)} refs to be deleted, got {result.deleted_count} deleted"
             assert result.skipped_count == 0

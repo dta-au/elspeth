@@ -9,13 +9,14 @@ paths in orchestrator/core.py.
 from __future__ import annotations
 
 import threading
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
 
 from elspeth.contracts import Determinism, PipelineRow, RunStatus, SourceRow
 from elspeth.contracts.enums import OutputMode
-from elspeth.contracts.errors import GracefulShutdownError, OrchestrationInvariantError
+from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError, OrchestrationInvariantError
 from elspeth.contracts.events import (
     PhaseCompleted,
     PhaseError,
@@ -25,6 +26,7 @@ from elspeth.contracts.events import (
     RunFinished,
     RunSummary,
 )
+from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.types import AggregationName
 from elspeth.core.config import AggregationSettings, SourceSettings, TriggerConfig
 from elspeth.core.dag import ExecutionGraph
@@ -396,6 +398,40 @@ class TestExecutionLoopPhaseEvents:
 
 class TestExecutionLoopRowProcessing:
     """Row-level processing and sink delivery."""
+
+    @pytest.mark.parametrize("close_error", [None, ValueError("close failed"), AuditIntegrityError("audit failed")])
+    def test_source_generator_closes_under_its_load_operation_on_processing_failure(
+        self, monkeypatch: pytest.MonkeyPatch, close_error: Exception | None
+    ) -> None:
+        original = ListSource.load
+        opened = []
+        closed = []
+
+        def track_source(source: ListSource, ctx: PluginContext) -> Iterator[SourceRow]:
+            opened.append((ctx.node_id, ctx.operation_id, ctx.state_id))
+            try:
+                yield from original(source, ctx)
+            finally:
+                closed.append((ctx.node_id, ctx.operation_id, ctx.state_id))
+                if close_error is not None:
+                    raise close_error
+
+        failure = OrchestrationInvariantError("transform failure")
+
+        def fail_transform(_transform: ShutdownAfterNTransform, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+            raise failure
+
+        monkeypatch.setattr(ListSource, "load", track_source)
+        monkeypatch.setattr(ShutdownAfterNTransform, "process", fail_transform)
+        expected = close_error if isinstance(close_error, AuditIntegrityError) else failure
+        with pytest.raises(type(expected)) as caught:
+            _run_pipeline_with_event_capture([{"value": 1}], transforms=[ShutdownAfterNTransform(threading.Event())])
+
+        assert caught.value is expected
+        assert len(opened) == 1
+        node, operation, state = opened[0]
+        assert node is not None and operation is not None and state is None
+        assert closed == opened
 
     def test_all_rows_reach_sink(self) -> None:
         """All source rows are processed and delivered to the sink."""

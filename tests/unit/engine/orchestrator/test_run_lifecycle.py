@@ -10,7 +10,9 @@ import pytest
 from elspeth.contracts.audit_export import AuditExportContentStoreResolver
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import RunMode
+from elspeth.engine.orchestrator.core import Orchestrator
 from elspeth.engine.orchestrator.run_lifecycle import ExecuteRun, InitializeDatabasePhase, RunLifecycleCoordinator
+from tests.fixtures.landscape import make_landscape_db
 
 
 def test_execute_export_phase_forwards_explicit_payload_and_content_stores() -> None:
@@ -84,19 +86,17 @@ def test_run_validates_export_resources_before_any_irreversible_work(omitted: st
     """elspeth-749e75a59b: export-enabled runs must fail fast on missing export
     resources BEFORE the run is bootstrapped, processed, finalized, its
     checkpoints deleted, or its leader seat released — not after."""
-    coordinator = object.__new__(RunLifecycleCoordinator)
-    coordinator._db = object()
-    coordinator._checkpoints = SimpleNamespace(reset_sequence=lambda: None)
     initialize_database_phase = Mock(spec=InitializeDatabasePhase, side_effect=_DatabasePhaseReached)
     execute_run = Mock(spec=ExecuteRun, side_effect=AssertionError("run body must never start"))
     resources = dict(_EXPORT_RESOURCES)
     resources[omitted] = None
 
     with (
+        make_landscape_db() as db,
         patch("elspeth.engine.orchestrator.run_lifecycle.prepare_for_run"),
         pytest.raises(ValueError, match=match),
     ):
-        coordinator.run(
+        Orchestrator(db)._run_lifecycle.run(
             SimpleNamespace(config={}),
             SimpleNamespace(),
             _export_enabled_settings(),
@@ -115,18 +115,16 @@ def test_run_validates_export_resources_before_any_irreversible_work(omitted: st
 def test_run_with_export_disabled_does_not_require_export_resources() -> None:
     """Control: export-disabled runs keep working without export resources
     (validation stays scoped to export-enabled runs)."""
-    coordinator = object.__new__(RunLifecycleCoordinator)
-    coordinator._db = object()
-    coordinator._checkpoints = SimpleNamespace(reset_sequence=lambda: None)
     initialize_database_phase = Mock(spec=InitializeDatabasePhase, side_effect=_DatabasePhaseReached)
     execute_run = Mock(spec=ExecuteRun, side_effect=AssertionError("run body must never start"))
     settings = SimpleNamespace(run_mode=RunMode.LIVE, replay_from=None, landscape=SimpleNamespace(export=SimpleNamespace(enabled=False)))
 
     with (
+        make_landscape_db() as db,
         patch("elspeth.engine.orchestrator.run_lifecycle.prepare_for_run"),
         pytest.raises(_DatabasePhaseReached),
     ):
-        coordinator.run(
+        Orchestrator(db)._run_lifecycle.run(
             SimpleNamespace(config={}),
             SimpleNamespace(),
             settings,

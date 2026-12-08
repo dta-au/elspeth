@@ -23,19 +23,27 @@ from typing import Any
 import pytest
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
-from elspeth.contracts.composer_planner_audit import ComposerPlannerAttemptLedTo, ComposerPlannerAttemptPhase
+from elspeth.contracts.composer_planner_audit import (
+    ComposerPlannerAttemptLedTo,
+    ComposerPlannerAttemptOutcome,
+    ComposerPlannerAttemptPhase,
+    ComposerPlannerCode,
+)
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.web.composer.audit import BufferingRecorder
-from elspeth.web.composer.pipeline_planner import PipelinePlannerError
+from elspeth.web.composer.audit import BufferingRecorder, planner_attempt_audit_envelope, planner_attempt_audit_summary
+from elspeth.web.composer.pipeline_planner import PipelinePlannerError, PlannerCustodyConfig, _PlannerAttemptTrail
 from elspeth.web.composer.tools._common import ToolContext
 from tests.unit.web.composer.test_pipeline_planner import (
     _budget,
+    _inline_pipeline,
     _invalid_pipeline,
     _pipeline,
     _plan,
     _response,
     _response_with_call_id,
     _ScriptedCompletion,
+    _session_context,
     _truncated_response,
 )
 
@@ -105,6 +113,114 @@ async def test_senior_model_reply_that_is_cut_off_leaves_the_original_exhaustion
     senior_attempt = recorder.planner_attempts[-1]
     assert senior_attempt.phase is ComposerPlannerAttemptPhase.HATCH
     assert senior_attempt.led_to is ComposerPlannerAttemptLedTo.TERMINAL
+
+
+@pytest.mark.asyncio
+async def test_senior_argument_error_records_the_terminal_decision_without_replacing_primary_exhaustion(
+    tmp_path: Path, tool_context: ToolContext, request: pytest.FixtureRequest
+) -> None:
+    from structlog.testing import capture_logs
+
+    engine, origin = await _session_context()
+    request.addfinalizer(engine.dispose)
+    primary_pipeline = _pipeline(tmp_path, session_id=origin.session_id)
+    primary_pipeline["outputs"][0]["sink_name"] = "not_rows"
+    senior_pipeline = _inline_pipeline(tmp_path)
+    senior_pipeline["source"]["inline_blob"]["filename"] = ""
+    completion = _ScriptedCompletion(
+        _response_with_call_id("rejected-primary", "emit_pipeline_proposal", {"pipeline": primary_pipeline}),
+        _response_with_call_id("bad-senior-argument", "emit_pipeline_proposal", {"pipeline": senior_pipeline}),
+    )
+    recorder = BufferingRecorder()
+
+    with capture_logs() as logs, pytest.raises(PipelinePlannerError, match="repair budget exhausted") as raised:
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            recorder=recorder,
+            repair_budget=0,
+            originating_message=origin,
+            custody_config=PlannerCustodyConfig(
+                data_dir=str(tmp_path),
+                session_engine=engine,
+                max_storage_per_session=1_000_000,
+                secret_service=None,
+                runtime_preflight=None,
+            ),
+            model_overrides=_SENIOR,
+        )
+
+    assert type(raised.value.code) is str and raised.value.code == "REPAIR_EXHAUSTED"
+    assert raised.value.detail_codes == ("source_on_success_dangling",)
+    assert [request["model"] == _SENIOR_MODEL for request in completion.requests] == [False, True]
+    primary, senior = recorder.planner_attempts
+    assert primary.planner_code is ComposerPlannerCode.REPAIR_EXHAUSTED
+    assert senior.phase is ComposerPlannerAttemptPhase.HATCH
+    assert senior.outcome is ComposerPlannerAttemptOutcome.ARG_ERROR
+    assert senior.led_to is ComposerPlannerAttemptLedTo.TERMINAL
+    assert senior.planner_code is None
+    assert senior.rejection_codes == ("semantic_rule",)
+    assert planner_attempt_audit_summary(senior) == (
+        '{"_kind": "planner_attempt_audit", "ordinal": 2, "planner_call_ordinal": 2, '
+        '"phase": "hatch", "outcome": "arg_error", "planner_code": null, "led_to": "terminal"}'
+    )
+
+    primary_log, senior_log = [entry for entry in logs if entry["event"] == "composer.planner_attempt"]
+    assert type(primary_log["planner_code"]) is str and primary_log["planner_code"] == "REPAIR_EXHAUSTED"
+    for projection in (planner_attempt_audit_envelope(senior)["attempt"], senior_log):
+        assert isinstance(projection, dict)
+        for key, expected in (("phase", "hatch"), ("outcome", "arg_error"), ("led_to", "terminal")):
+            assert type(projection[key]) is str and projection[key] == expected
+        assert projection["planner_code"] is None
+        assert projection["rejection_codes"] == ["semantic_rule"]
+        assert type(projection["rejection_codes"][0]) is str
+    (summary,) = [entry for entry in logs if entry["event"] == "composer.planner_summary"]
+    assert type(summary["final_outcome"]) is str and summary["final_outcome"] == "REPAIR_EXHAUSTED"
+    assert summary["total_attempts"] == 2
+    assert summary["phase_counts"] == {"candidate": 1, "hatch": 1}
+    assert summary["rejection_history"] == [
+        {"attempt": 1, "outcome": "candidate_rejected", "codes": ["source_on_success_dangling"]},
+        {"attempt": 2, "outcome": "arg_error", "codes": ["semantic_rule"]},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("phase", "outcome", "led_to", "planner_code", "invalid_type"),
+    [
+        ("hatc", "arg_error", "terminal", None, "ComposerPlannerAttemptPhase"),
+        ("hatch", "arg_erorr", "terminal", None, "ComposerPlannerAttemptOutcome"),
+        ("hatch", "arg_error", "terminl", None, "ComposerPlannerAttemptLedTo"),
+        ("hatch", "arg_error", "terminal", "REPAIR_EXHAUSETD", "ComposerPlannerCode"),
+    ],
+)
+def test_untyped_failed_attempt_admission_leaves_the_active_attempt_for_exception_finalization(
+    phase: Any, outcome: Any, led_to: Any, planner_code: Any, invalid_type: str
+) -> None:
+    recorder = BufferingRecorder()
+    trail = _PlannerAttemptTrail(session_id="session", operation_id=None, surface="freeform", recorder=recorder)
+    trail.begin_attempt(planner_call_ordinal=1, phase_hint=ComposerPlannerAttemptPhase.HATCH)
+    with pytest.raises(ValueError, match=f"is not a valid {invalid_type}"):
+        trail.finish_attempt(phase, outcome, led_to=led_to, planner_code=planner_code)
+    assert recorder.planner_attempts == ()
+
+    error = PipelinePlannerError("planner response was malformed", code=ComposerPlannerCode.MALFORMED_RESPONSE)
+    trail.finalize_active_exception(error)
+    trail.finalize_active_exception(error)
+    (attempt,) = recorder.planner_attempts
+    assert attempt.phase is ComposerPlannerAttemptPhase.HATCH
+    assert attempt.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
+    assert attempt.led_to is ComposerPlannerAttemptLedTo.TERMINAL
+    assert attempt.planner_code is ComposerPlannerCode.MALFORMED_RESPONSE
+    assert (attempt.ordinal, attempt.planner_call_ordinal) == (1, 1)
+    assert trail.attempts == 1
+    assert trail.phase_counts == {"hatch": 1}
+    with pytest.raises(AuditIntegrityError, match="without an active attempt"):
+        trail.finish_attempt(
+            ComposerPlannerAttemptPhase.HATCH,
+            ComposerPlannerAttemptOutcome.ARG_ERROR,
+            led_to=ComposerPlannerAttemptLedTo.TERMINAL,
+        )
 
 
 @pytest.mark.asyncio

@@ -20,6 +20,7 @@ from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.composer.audit import llm_call_audit_envelope
 from elspeth.web.composer.llm_response_parsing import build_llm_call_record
@@ -40,7 +41,9 @@ from elspeth.web.sessions.composer_operations import (
     ComposerOperationRunning,
     composer_operation_request_hash,
 )
+from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.engine import create_session_engine
+from elspeth.web.sessions.graph_recovery import read_editable_checkpoint
 from elspeth.web.sessions.locking import locked_session_transaction
 from elspeth.web.sessions.models import (
     chat_messages_table,
@@ -70,6 +73,7 @@ from elspeth.web.sessions.protocol import (
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.schemas import SendMessageRequest
 from elspeth.web.sessions.service import QuarantineCleanupError
+from elspeth.web.sessions.state_envelope import envelope_state_column
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.session_fences import seed_session_operation_fence
@@ -716,6 +720,74 @@ async def test_current_epoch_state_rejects_legacy_string_errors(service, engine)
         await service.get_current_state(session.id)
 
 
+_CURRENT_SOURCE = {"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard", "options": {}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_source", [False, True], ids=["empty-draft", "authored-singular-input"])
+async def test_current_state_writer_uses_only_plural_source_payload(service, engine, has_source):
+    session = await service.create_session("alice", "Pipeline", "local")
+    saved = await service.save_composition_state(
+        session.id,
+        CompositionStateData(source=_CURRENT_SOURCE if has_source else None, metadata_={"name": "Pipeline", "description": ""}),
+        provenance="session_seed",
+    )
+    table = composition_states_table
+    with engine.connect() as conn:
+        columns = conn.execute(select(table.c.source, table.c.sources).where(table.c.id == str(saved.id))).one()
+        recovery = read_editable_checkpoint(conn, session.id, saved.id)
+    expected_sources = {"source": _CURRENT_SOURCE} if has_source else {}
+    assert columns.source is None
+    assert columns.sources == ({"_version": 1, "data": expected_sources} if has_source else None)
+    assert state_from_record(saved).to_dict()["sources"] == expected_sources
+    assert recovery.to_dict() == state_from_record(saved).to_dict()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("source_column", "has_plural"),
+    [
+        pytest.param(envelope_state_column(_CURRENT_SOURCE), False, id="singular-only"),
+        pytest.param(envelope_state_column(_CURRENT_SOURCE), True, id="both-columns"),
+        pytest.param({"_version": 1, "data": None}, True, id="wrapped-null"),
+        pytest.param({}, True, id="raw-empty-object"),
+    ],
+)
+async def test_checkpoint_readers_refuse_non_null_singular_storage(service, engine, source_column, has_plural):
+    session = await service.create_session("alice", "Pipeline", "local")
+    saved = await service.save_composition_state(
+        session.id,
+        CompositionStateData(
+            sources={"primary": _CURRENT_SOURCE} if has_plural else None,
+            metadata_={"name": "Pipeline", "description": ""},
+        ),
+        provenance="session_seed",
+    )
+    table = composition_states_table
+    with engine.begin() as conn:
+        conn.execute(update(table).where(table.c.id == str(saved.id)).values(source=source_column))
+
+    match = "Saved composition state has a populated singular source column"
+    with pytest.raises(AuditIntegrityError, match=match):
+        await service.get_state(saved.id)
+    graph = await service.read_current_composition_graph(session.id)
+    assert graph.record is None
+    assert graph.hydration_error == "AuditIntegrityError"
+    assert graph.head.state_id == saved.id
+    assert graph.head.version == saved.version
+
+    with engine.connect() as conn:
+        with pytest.raises(AuditIntegrityError, match=match):
+            read_editable_checkpoint(conn, session.id, saved.id)
+        (columns,) = conn.execute(
+            select(table.c.id, table.c.version, table.c.source, table.c.sources).where(table.c.session_id == str(session.id))
+        ).all()
+    assert columns.id == str(saved.id)
+    assert columns.version == saved.version
+    assert columns.source == source_column
+    assert columns.sources == envelope_state_column(deep_thaw(saved.sources))
+
+
 class TestOneActiveRunEnforcement:
     """Tests for B6 -- one active run per session."""
 
@@ -864,13 +936,16 @@ class TestGetRun:
         created = await service.create_run(session.id, state.id)
         fetched = await service.get_run(created.id)
         assert isinstance(fetched, RunRecord)
+        assert await service.find_run(created.id) == fetched
         assert fetched.id == created.id
         assert fetched.status == "pending"
 
     @pytest.mark.asyncio
     async def test_get_run_not_found_raises(self, service) -> None:
+        run_id = uuid.uuid4()
+        assert await service.find_run(run_id) is None
         with pytest.raises(ValueError, match="not found"):
-            await service.get_run(uuid.uuid4())
+            await service.get_run(run_id)
 
 
 class TestGetActiveRun:

@@ -33,7 +33,7 @@ from elspeth.core.replay_payload_store import SourceBoundPayloadStore, collect_s
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.engine.orchestrator.cleanup import cleanup_plugins, plugin_node_scope
 from elspeth.engine.orchestrator.graph_wiring import assign_plugin_node_ids
-from elspeth.engine.orchestrator.run_modes import RuntimeRunMode, resolve_runtime_run_mode
+from elspeth.engine.orchestrator.run_mode_policy import AdmittedRun, RuntimeRunMode, require_runtime_run_mode
 from elspeth.engine.orchestrator.run_state import (
     AggNodeEntry,
     RunContext,
@@ -122,9 +122,11 @@ class RunContextFactory:
         rate_limit_registry: RateLimitRegistry | None,
         concurrency_config: RuntimeConcurrencyConfig | None,
         processor_factory: ProcessorFactory,
+        issued_runs: Mapping[int, AdmittedRun] | None = None,
         llm_call_governance: LLMCallGovernance | None = None,
         call_mode_session_factory: Callable[[RecorderFactory, RuntimeRunMode, str], CallModeSession] | None = None,
     ) -> None:
+        self._issued_runs = issued_runs if issued_runs is not None else {}
         self._ceremony = ceremony
         self._rate_limit_registry = rate_limit_registry
         self._concurrency_config = concurrency_config
@@ -143,6 +145,7 @@ class RunContextFactory:
         payload_store: PayloadStore,
         *,
         include_source_on_start: bool = True,
+        admitted_run: AdmittedRun | None = None,
         barrier_restore: BarrierJournalRestoreContext | None = None,
         shutdown_event: threading.Event | None = None,
         coordination_token: CoordinationToken | None = None,
@@ -163,6 +166,7 @@ class RunContextFactory:
             RunContext with ctx, processor, coalesce_executor, coalesce_node_map,
             and agg_transform_lookup.
         """
+        runtime_mode = require_runtime_run_mode(config, settings, admitted_run, self._issued_runs)
         source_id = artifacts.source_id
         sink_id_map = dict(artifacts.sink_id_map)
         transform_id_map = dict(artifacts.transform_id_map)
@@ -184,7 +188,6 @@ class RunContextFactory:
         )
 
         # Create context with the PluginAuditWriter
-        runtime_mode = resolve_runtime_run_mode(config, settings)
         call_mode_session: CallModeSession | None = None
         plugin_payload_store = payload_store
         if runtime_mode.mode is not RunMode.LIVE:
@@ -290,7 +293,7 @@ class RunContextFactory:
                 barrier_restore=barrier_restore,
                 coordination_token=coordination_token,
             )
-        except Exception as pending_exc:
+        except BaseException as pending_exc:
             cleanup_plugins(
                 config,
                 ctx,

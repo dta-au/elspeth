@@ -1,10 +1,10 @@
 # Retention/Purge Example
 
-Demonstrates the payload retention lifecycle: store large blobs during processing, then purge them after the retention period while preserving the audit trail.
+Demonstrates payload retention: store large blobs in a configured payload store during processing, then trace them through the audit trail. Payload purge is not available in this release. Payloads are retained.
 
 ## What This Shows
 
-A document classification pipeline with an explicit `payload_store` configuration. After a run completes, `elspeth purge` removes old payloads while the Landscape audit trail (hashes, metadata, lineage) remains intact.
+A document classification pipeline with an explicit `payload_store` configuration. After a run completes, the payloads stay in the store and the Landscape audit trail (hashes, metadata, lineage) records them.
 
 ```
 source ─(validated)─> passthrough ─(processed)─> [classification_gate] ─┬─ public.csv
@@ -26,29 +26,13 @@ elspeth run --settings examples/retention_purge/settings.yaml --execute
 ls examples/retention_purge/runs/payloads/
 ```
 
-### Step 3: Purge old payloads
+### Step 3: Payload purge
 
-```bash
-# Dry run — see what would be deleted
-elspeth purge --dry-run \
-  --database examples/retention_purge/runs/audit.db \
-  --payload-dir examples/retention_purge/runs/payloads \
-  --retention-days 7
+Payload purge is not available in this release. `elspeth purge` prints an
+error, exits non-zero and changes nothing, including with `--dry-run`. The
+payloads from step 1 are retained.
 
-# Execute purge after the configured retention period has elapsed
-elspeth purge --yes \
-  --database examples/retention_purge/runs/audit.db \
-  --payload-dir examples/retention_purge/runs/payloads \
-  --retention-days 7
-```
-
-The CLI requires a positive retention period. A freshly completed run is
-therefore ineligible for deletion; both commands report no expired payloads
-until the run is more than seven days old. The explicit flag matters when
-running from the repository root: `purge` only auto-loads a `settings.yaml` in
-the current directory and otherwise defaults to 90 days.
-
-### Step 4: Verify audit trail survives
+### Step 4: Verify the audit trail
 
 ```bash
 # interactive TUI (a row/token selector is optional in interactive mode)
@@ -79,33 +63,34 @@ as unavailable.
 payload_store:
   backend: filesystem                           # Storage backend
   base_path: examples/retention_purge/runs/payloads  # Where blobs are stored
-  retention_days: 7                             # Days before eligible for purge
+  retention_days: 7                             # Accepted; no effect in this release
 ```
 
-## What Gets Purged vs Preserved
+In this release `retention_days` has no effect: payload purge is not available,
+so payloads are retained. Plan payload storage accordingly.
 
-| Purged (blob content) | Preserved (audit trail) |
-|-----------------------|------------------------|
+## Payload Store vs Audit Trail
+
+Payload purge is not available in this release, so no blob content is deleted.
+The table shows the split between blob content in the payload store and the
+audit-trail records that reference it.
+
+| Payload store (blob content) | Audit trail |
+|------------------------------|-------------|
 | Row source data | Row metadata + hashes |
 | Operation input/output bodies | Operation records + content hashes |
 | External call request/response | Call records + timing + hashes |
 | Routing reason payloads | Routing events + decision metadata |
 
-**The key insight**: Hashes survive payload deletion. An auditor can still verify "this row was processed with this input and produced this output" — they just can't see the raw content after purge. This is by design for compliance scenarios where data retention policies require deletion but audit trail must persist.
+The audit trail holds a hash of every payload, so integrity can be checked from
+the audit trail alone.
 
 ## Purge CLI Options
 
-| Option | Default | Description |
-|--------|---------|-------------|
-| `--database` / `-d` | Auto-detect | Path to Landscape database |
-| `--payload-dir` / `-p` | Auto-detect | Path to payload storage |
-| `--retention-days` / `-r` | From config | Age threshold for deletion |
-| `--dry-run` | Off | Show what would be deleted |
-| `--yes` / `-y` | Off | Skip confirmation prompt |
+Payload purge is not available in this release. `elspeth purge` prints an
+error, exits non-zero and changes nothing, whatever options are given.
 
 ## Key Concepts
 
 - **Content-addressable storage**: Payloads stored by content hash (deduplication)
-- **Retention policy**: Only payloads from completed/failed runs older than `retention_days` are eligible
-- **Running pipelines are protected**: Active run payloads are never deleted
-- **Reproducibility impact**: Purging downgrades run from `REPLAY_REPRODUCIBLE` to `ATTRIBUTABLE_ONLY`
+- **Retention policy**: Payload purge is not available in this release, so `retention_days` has no effect and payloads are retained

@@ -8,6 +8,56 @@ The full history is in the repository's releases and commit history.
 
 ---
 
+## 0.8.21 (unreleased)
+
+### Upgrade notes
+
+- Composer reads saved graphs using the current snapshot format. Sources are stored in the plural `sources` object. The reserved `source` column must decode to null. The single-source authoring form still writes a named entry in `sources`.
+- Restore checks the snapshot's fields and their types, including the positive integer version, text metadata, and component records. An optional field whose writer omits `None` must be absent when it has no value. Required nullable fields still accept `null`. Partially configured graphs can still be saved and reopened when their fields have the current shapes.
+- Inspect affected saved drafts and proposal snapshots before upgrading. Reconstruct records that use the retired singular storage form or malformed fields from their original authoring inputs. This release does not migrate stored graphs or refresh their hashes.
+- A shared import with a non-text pipeline name returns HTTP 422 before creating the recipient's session.
+- Web settings that authorise secret wiring (`secret_wiring_allowlist`) to an option a plugin declares as written to output, or to a key inside one, are refused when the settings load. Remove or retarget such a rule before upgrading.
+- Textract replay refuses archives whose Textract calls were recorded before this release, because they carry no record of which in-flight call each follower joined. Re-run the original pipeline to produce a replayable archive.
+- Execution refuses an existing unreadable saved graph with HTTP 500 (`audit_integrity_error`) before starting a run. A missing state still returns HTTP 404, and policy refusals for readable graphs keep their existing status.
+- Sessions recorded before 0.8.21 that contain a refused Composer tool call stored in the old audit-envelope format no longer render their conversation. The Web Composer says the session or fork was recorded by an earlier release; choose Start a new session to continue. Keep the original store and use the release that recorded it to view that conversation. This release does not migrate those rows.
+- Flat and stored semantic proposals with an explicit null metadata description are refused. Reconstruct a pending proposal that carries one before accepting it.
+- MCP clients must inspect prompt targets again after a change, checkout or server restart before an exact substring edit.
+- `change_substring` accepts only inline prompt targets. A stored or replayed call with a file target is refused at argument admission.
+- Accepting a pending proposal whose tool is never staged for approval returns HTTP 422 (`proposal_tool_not_eligible`) and rejects the proposal; a repeat accept returns 409.
+- Replay and verify refuse a run in which any quarantined source row needed a value replaced before it could be stored.
+- Replay may refuse an older run whose stored validation diagnostic contains a raw NUL character.
+- A CSV source whose header cannot be encoded as UTF-8 is refused when the source starts, before any row is read. JSON and JSONL rows with such a key are quarantined individually.
+- Source schemas quarantine an otherwise valid row that contains text that is not valid UTF-8.
+- Accepting a Composer proposal, whether a single change or a whole pipeline, returns HTTP 422 (`proposal_required_controls_changed`) when the safety checks the deployment requires, or their availability, changed after the proposal was made, so that accepting it would commit required control steps the proposal did not show or a pipeline without the controls now required. Nothing is applied and the proposal is rejected; ask the Composer to propose the change again. Earlier releases committed the added steps for a single change and the uncovered pipeline for a whole-pipeline proposal. A single change staged before the session had a saved state is now refused as stale (HTTP 409 `proposal_base_state_changed`, the proposal stays pending) once a state exists, before it runs, instead of failing later at commit.
+- This release does not migrate or clean up records stored by earlier releases. These upgrade notes list the stored records it refuses.
+- Payload purge is not available in this release. `elspeth purge` prints an error, exits 1 and changes nothing, whatever options are given (including `--dry-run`); its earlier options are no longer listed. Remove or disable scheduled purge jobs. Stored payloads are kept: `payload_store.retention_days` and the web setting `payload_store_retention_days` are still accepted but have no effect, so plan payload storage accordingly. The audit-readiness Retention row and the Explain narrative state that payload purge is not available instead of showing a retention period. Library callers: `PurgeManager.purge_payloads` raises `PurgeUnavailableError`, and `elspeth.core.retention` no longer re-exports `PurgeManager` or `PurgeResult`.
+- A Dataverse write already recorded as UNKNOWN before upgrading stays UNKNOWN when its run is resumed. Start a new run of the affected pipeline to perform the write.
+- A sink that declares `FreshMemberReconcileCapability` must implement `reconcile_fresh_member_effect`. Preflight refuses a sink that does not, before the run starts.
+
+### Fixed
+
+- A quarantined source row holding a value the audit trail cannot store (invalid UTF-8 text, sets, non-text keys, unsupported objects, out-of-range numbers) no longer ends the run. The stored and sink copy holds null in place of that value, and the source quarantine record lists each replaced value's location, type and a bounded description.
+- Composer tool calls that complete with a refusal are recorded as failed operations, with their result kept and no revision change; MCP returns them with `isError`. Conversation history shows them as rejected, with guidance.
+- Accepting a proposal whose final pipeline write is refused rejects it as `validation_failed` (HTTP 422) instead of failing with a server error.
+- MCP prompt-target inspection returns a working revision, so exact substring edits can succeed after inspection.
+- `set_metadata` refuses an explicit null description on every path; omit it to keep the description, or pass an empty string to clear it.
+- `explain_validation_error` explains every validation code the Composer can emit, looked up by its exact name.
+- The Composer no longer advertises a file target for `change_substring` that it could never edit; such calls are refused at admission.
+- Accepting a stored proposal for a tool that is never staged for approval is refused and the proposal is rejected, instead of replaying the call.
+- The planner is no longer told that a pending proposal made before the session had any saved pipeline can still be accepted once one exists.
+- The refusal for a query-template file that would strand pending term reviews stays the same size however many reviews are pending.
+- When a row's first Dataverse write finds one existing record with the same alternate key and different values, the sink now updates that record instead of stopping the write as UNKNOWN. Rows sharing an alternate key in different batches of one run are written in order, and the last row's values remain. Rows sharing a key within one batch are still refused before any write.
+- YAML export and the Composer MCP server's preview no longer reject a pipeline whose database URL or Power Automate trigger URL is wired as a secret reference. Checks that need the secret's value run on the resolved value before the run starts.
+- The Composer can check a Power Automate source whose SAS trigger URL is wired as a secret reference.
+- Secret references nested inside a step's options are recognised when the Composer checks those options.
+- Runtime validation reports a step placed where its plugin cannot run as `runtime_plugin_placement_invalid`, naming the step, and reports construction failures caused by a step's configuration, a stored secret value or a deployment setting as `runtime_plugin_instantiation_failed`, instead of failing with a server error.
+- The validation summary counts skipped checks as skipped rather than passed.
+- The database sink's guidance states that web runs accept only PostgreSQL URLs; command-line runs also accept SQLite.
+
+### Dependencies
+
+- filelock moves to 4.3.3 in the application and gateway locks, for published advisories. A `filelock>=4.3.0` floor in the application's dependency constraints keeps earlier releases out of its lock.
+
 ## 0.8.20 - 2026-12-01
 
 The Web Composer's per-row input cost estimate on LLM nodes, added in

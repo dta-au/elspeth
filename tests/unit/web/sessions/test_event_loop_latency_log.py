@@ -20,6 +20,7 @@ from elspeth.web.coordination.repository import _SessionOperationAuthorityReposi
 from elspeth.web.sessions import composer_async_worker as worker_module
 from tests.unit.web.sessions.test_composer_async_worker import _file_app, _worker
 from tests.unit.web.sessions.test_composer_owner_unsettled import (
+    _CONTROL_LEASE_SECONDS,
     _STALL_SECONDS,
     _AwaitingComposer,
     _LoopStallingComposer,
@@ -162,11 +163,16 @@ async def test_the_worker_loop_logs_a_held_event_loop(tmp_path, monkeypatch) -> 
     assert lags[0][0] == "warning" and lags[0][1]["lag_seconds"] >= 1.4
 
 
+@pytest.mark.timing_sensitive
 @pytest.mark.asyncio
 async def test_an_awaited_delay_logs_no_failed_renewal(tmp_path, monkeypatch) -> None:
+    # The owner-unsettled control's lease and delay: a renewal would have to start about 8 s late
+    # to fail, and the delay still outlasts one whole lease.
     renewals = _RecordingLog()
     monkeypatch.setattr(lifecycle, "slog", renewals)
-    _record, terminal, _worker_log = await _stall_one_operation(tmp_path, monkeypatch, _AwaitingComposer)
+    _record, terminal, _worker_log = await _stall_one_operation(
+        tmp_path, monkeypatch, _AwaitingComposer, lease_seconds=_CONTROL_LEASE_SECONDS
+    )
     assert terminal is not None and terminal.status == "completed"
     assert [fields for _level, fields in renewals.named("session_operation.renewal_slow") if fields["outcome"] == "failed"] == []
 

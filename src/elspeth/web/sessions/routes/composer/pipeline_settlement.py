@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 
 import structlog
 
+from elspeth.contracts.composer_audit import ComposerToolStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.catalog.policy_view import PolicyCatalogView
@@ -485,16 +486,19 @@ async def _settle_pipeline_proposal_under_compose_lock(
                     ),
                     state=cancellation_state,
                 )
-                if exc.invocation is not None:
+                if exc.invocation is not None and exc.invocation.status is ComposerToolStatus.SUCCESS:
                     if exc.dispatch is None or len(bindings) != 1:
                         raise RuntimeError("pipeline failure dispatch did not persist exactly one rebound binding") from exc
                     persisted_dispatch = bindings[0]
+                elif exc.invocation is not None and (exc.dispatch is not None or bindings):
+                    raise AuditIntegrityError("Unsuccessful pipeline dispatch must not carry a settlement binding") from exc
             reason_by_code: dict[str, PipelineProposalRejectionReason] = {
                 "CANDIDATE_EXECUTOR_MISMATCH": "candidate_executor_mismatch",
                 "VALIDATION_FAILED": "validation_failed",
                 "ARGUMENT_ERROR": "validation_failed",
                 "NO_CHANGE": "no_change",
                 "BASE_CONFLICT": "base_conflict",
+                "REQUIRED_CONTROLS_CHANGED": "policy_changed",
             }
             if exc.code in reason_by_code:
                 reason = reason_by_code[exc.code]
@@ -524,6 +528,20 @@ async def _settle_pipeline_proposal_under_compose_lock(
             public_error = HTTPException(
                 status_code=504,
                 detail="Pipeline preparation timed out. Please retry this proposal.",
+            )
+        elif exc.code == "REQUIRED_CONTROLS_CHANGED":
+            public_error = HTTPException(
+                status_code=422,
+                detail={
+                    "detail": (
+                        "The safety checks this deployment requires, or their availability, changed after this "
+                        "proposal was made. Accepting it now would commit a pipeline without the steps it now "
+                        "needs, so nothing was applied. The proposal has been automatically rejected. "
+                        "Ask the composer to propose the change again."
+                    ),
+                    "error_type": "proposal_required_controls_changed",
+                    "tool_name": "set_pipeline",
+                },
             )
         elif exc.code in {"NO_CHANGE", "ARGUMENT_ERROR"}:
             diagnosis = (

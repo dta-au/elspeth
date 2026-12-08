@@ -38,6 +38,7 @@ from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipTo
 from elspeth.contracts.enums import AggregationMemberAction, CollectorGroupFailureReason
 from elspeth.contracts.errors import (
     AuditIntegrityError,
+    CoalesceFailureReason,
     ExecutionError,
     RunLeadershipLostError,
     RunMembershipLostError,
@@ -732,6 +733,7 @@ def test_f10_fenced_verb_inventory_has_retained_stale_refusal_coverage() -> None
         "complete_aggregation_failure",
         "complete_aggregation_result",
         "complete_batch",
+        "complete_coalesce_failure",
         "complete_collector_failure",
         "complete_node_state",
         "complete_operation",
@@ -940,6 +942,10 @@ def test_f10_fenced_verb_inventory_has_retained_stale_refusal_coverage() -> None
             "test_f10_aggregation_result_requires_current_leader",
         ),
         "complete_batch": ("tests/unit/core/landscape/test_execution_authority.py", "test_stale_leader_cannot_mutate_batch"),
+        "complete_coalesce_failure": (
+            "tests/unit/core/landscape/test_state_engine_forbidden_paths.py",
+            "test_f10_coalesce_failure_requires_current_leader",
+        ),
         "complete_collector_failure": (
             "tests/unit/core/landscape/test_state_engine_forbidden_paths.py",
             "test_f10_collector_failure_requires_current_leader",
@@ -1459,6 +1465,45 @@ def test_f10_aggregation_failure_requires_current_leader(harness: _Harness, stal
         failed_batch = execution.get_batch(batch.batch_id)
         assert failed_state is not None and failed_state.status is NodeStateStatus.FAILED
         assert failed_batch is not None and failed_batch.status is BatchStatus.FAILED
+
+
+@pytest.mark.parametrize("stale", [False, True], ids=["current-leader", "stale-leader"])
+def test_f10_coalesce_failure_requires_current_leader(harness: _Harness, stale: bool) -> None:
+    register_test_node(harness.factory.data_flow, RUN_ID, "coalesce-1", node_type=NodeType.COALESCE)
+    execution = harness.factory.execution
+    holds = []
+    for index, branch in enumerate(("a", "b")):
+        _, token_id, _ = _enqueue(harness, branch, index)
+        state = execution.begin_node_state(token_id, "coalesce-1", 1, {"value": index}, member_token=harness.coordination_token.membership)
+        holds.append((token_id, state.state_id, float(index)))
+    error = CoalesceFailureReason(
+        failure_reason="branch_lost:c",
+        expected_branches=("a", "b", "c"),
+        branches_arrived=("a", "b"),
+        merge_policy="union",
+        member_disposition="scope_group_failed",
+    )
+
+    def record_verdict(member_holds: list[tuple[str, str, float]]) -> None:
+        execution.complete_coalesce_failure(
+            coordination_token=harness.coordination_token, node_id="coalesce-1", member_holds=member_holds, error=error, context_after=None
+        )
+
+    if stale:
+        before = _depose_leader(harness)
+        with pytest.raises(RunLeadershipLostError) as raised:
+            record_verdict(holds)
+        assert raised.value.verb == "complete_coalesce_failure"
+        _assert_only_fence_refusal(harness, before, verb="complete_coalesce_failure")
+    else:
+        with pytest.raises(AuditIntegrityError, match="distinct member hold states"):
+            record_verdict([*holds, holds[0]])
+        record_verdict(holds)
+        for _, state_id, duration in holds:
+            failed = execution.get_node_state(state_id)
+            assert failed is not None and failed.status is NodeStateStatus.FAILED
+            assert failed.duration_ms == duration
+            assert json.loads(failed.error_json) == error.to_dict()
 
 
 @pytest.mark.parametrize("stale", [False, True], ids=["current-leader", "stale-leader"])

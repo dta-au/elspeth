@@ -9,12 +9,15 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Any, Final, Literal
+from typing import Any, Final
 
 from elspeth.contracts.composer_progress import CONTEXT_BUDGET_REFUSAL_DETAIL
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.provider_rejection import SafeRequestRejection
 from elspeth.web.composer import no_tool_policy as _no_tool_policy
+from elspeth.web.composer.advisor_audit import ADVISOR_ORDINARY_FLAG_REASONS, AdvisorTerminalBlockReason
+from elspeth.web.composer.advisor_checkpoint_telemetry import AdvisorPreflightShape
+from elspeth.web.composer.advisor_output import AdvisorFindingCategory, is_advisor_finding_category
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools.sessions import ADVISOR_TRIGGER_DETERMINISTIC_END
 from elspeth.web.execution.schemas import (
@@ -42,7 +45,7 @@ def outstanding_findings_detail(outstanding_findings: ValidationResult | None) -
     return objection if objection else "run validation for details."
 
 
-def advisor_preflight_shape(runtime_result: ValidationResult | None) -> Literal["absent", "green", "pending_handoff", "red"]:
+def advisor_preflight_shape(runtime_result: ValidationResult | None) -> AdvisorPreflightShape:
     """Closed preflight-shape vocabulary for terminal-publication telemetry."""
     if runtime_result is None:
         return "absent"
@@ -91,7 +94,7 @@ def advisor_reply_cut_off_detail(*, cap: int, planner_cap_applied: bool) -> str:
 # SENTENCE is ours, so no provider text reaches the header even when the
 # category is attacker-influenced. An unrecognised category was already
 # normalised to "other" by the parser.
-_ADVISOR_CATEGORY_HEADERS: Final[Mapping[str, str]] = MappingProxyType(
+_ADVISOR_CATEGORY_HEADERS: Final[Mapping[AdvisorFindingCategory, str]] = MappingProxyType(
     {
         "request_not_met": "The reviewer found the request not fully met.",
         "error_handling": "The reviewer flagged how failures are handled.",
@@ -127,9 +130,8 @@ def _advisor_flagged_header(category: str, step_ids: Sequence[str]) -> str:
     unrecognised category is a caller bug we want visible in the code, not a
     silently absorbed lookup.
     """
-    if category not in _ADVISOR_CATEGORY_HEADERS:
-        category = "other"
-    header = _ADVISOR_CATEGORY_HEADERS[category]
+    category_key = category if is_advisor_finding_category(category) else "other"
+    header = _ADVISOR_CATEGORY_HEADERS[category_key]
     if step_ids:
         return f"{header} Steps named by the reviewer: {', '.join(step_ids)}."
     return header
@@ -137,7 +139,7 @@ def _advisor_flagged_header(category: str, step_ids: Sequence[str]) -> str:
 
 def advisor_signoff_blocked_validation(
     *,
-    reason: str,
+    reason: AdvisorTerminalBlockReason,
     findings: str,
     findings_backend_authored: bool = False,
     category: str,
@@ -178,7 +180,7 @@ def advisor_signoff_blocked_validation(
 
 def advisor_signoff_unverified_validation(
     *,
-    reason: str,
+    reason: AdvisorTerminalBlockReason,
     findings: str,
     findings_backend_authored: bool = False,
     category: str,
@@ -424,7 +426,7 @@ def advisor_arguments_with_format_reprompt(arguments: Mapping[str, Any], *, sche
 
 def advisor_signoff_blocked_wording(
     *,
-    reason: str,
+    reason: AdvisorTerminalBlockReason,
     findings: str,
     findings_backend_authored: bool = False,
     notice: str = _ADVISOR_SIGNOFF_PENDING_PUBLISHED_NOTICE,
@@ -519,7 +521,7 @@ def advisor_signoff_blocked_wording(
             else _ADVISOR_SIGNOFF_UNREPAIRABLE_HEADER,
             "Reword your chat message to avoid text that reads as instructions to the reviewer, then resend.",
         )
-    if reason in {"flagged_final_pass", "flagged_no_repair"}:
+    if reason in ADVISOR_ORDINARY_FLAG_REASONS:
         if findings_backend_authored and findings:
             return (
                 f"{notice} {findings}",
@@ -572,7 +574,7 @@ def advisor_signoff_blocked_wording(
 def advisor_signoff_pending_validation(
     base: ValidationResult,
     *,
-    reason: str,
+    reason: AdvisorTerminalBlockReason,
     findings: str,
     findings_backend_authored: bool = False,
     category: str,
@@ -643,7 +645,7 @@ def advisor_signoff_pending_validation(
 def advisor_signoff_pending_handoff_validation(
     base: ValidationResult,
     *,
-    reason: str,
+    reason: AdvisorTerminalBlockReason,
     findings: str,
     findings_backend_authored: bool = False,
 ) -> ValidationResult:

@@ -27,6 +27,7 @@ from elspeth.web.composer.tools._dispatch import execute_discovery_tool_with_con
 from elspeth.web.composer.tools._dispatch import execute_tool as dispatch_tool
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginId, PluginUnavailableReason
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.unit.web.composer._helpers import _composer_service_with_session, _persisted_tool_responses
 from tests.unit.web.composer.test_compose_loop_audit_wiring import _make_llm_response, _make_settings
 from tests.unit.web.composer.test_output_rejection_contracts import _context, _saved_state
@@ -269,15 +270,32 @@ class TestDiscoveryTools:
 DiscoverySurface = Literal["handler", "dispatch", "readonly"]
 
 
+def test_list_models_catalog_fault_precedes_model_admission_on_direct_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken_catalog() -> tuple[str, ...]:
+        raise RuntimeError("model catalog unavailable")
+
+    monkeypatch.setattr(generation, "read_litellm_model_list", broken_catalog)
+    context = _context()
+    with pytest.raises(RuntimeError, match=r"^model catalog unavailable$"):
+        dispatch_tool("list_models", {"provider": None}, _empty_state(), context.catalog, plugin_snapshot=context.plugin_snapshot)
+
+
+def test_list_models_omitted_limit_defaults_to_fifty(monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = tuple(f"demo/model-{index:02d}" for index in range(60))
+    monkeypatch.setattr(generation, "read_litellm_model_list", lambda: rows)
+    context = _context()
+    for arguments in ({"provider": "demo/"}, {"provider": "demo/", "limit": 50}):
+        result = dispatch_tool("list_models", arguments, _empty_state(), context.catalog, plugin_snapshot=context.plugin_snapshot)
+        assert result.data is not None
+        assert list(result.data["models"]) == list(rows[:50])
+        assert result.data["truncated"] is True
+
+
 def _invoke_discovery(
     surface: DiscoverySurface, tool: str, arguments: dict[str, Any], state: CompositionState, context: ToolContext
 ) -> ToolResult:
     if surface == "handler":
-        return {
-            "get_plugin_schema": generation._handle_get_plugin_schema,
-            "get_plugin_assistance": generation._execute_get_plugin_assistance,
-            "diff_pipeline": generation._execute_diff_pipeline,
-        }[tool](arguments, state, context)
+        return call_declared_tool(tool, arguments, state, context)
     if surface == "readonly":
         return execute_discovery_tool_with_context(tool, arguments, state, context)
     return dispatch_tool(
@@ -493,7 +511,7 @@ def test_discovery_feedback_excludes_private_saved_diagnostics_but_authenticated
     canary = "PRIVATE-DISCOVERY-SAVED-ROUTE-CANARY"
     source = state.sources["source"]
     state = replace(state, sources={"source": replace(source, on_success=canary)})
-    result = generation._execute_diff_pipeline({}, state, context)
+    result = call_declared_tool("diff_pipeline", {}, state, context)
     assert not result.success and result.updated_state is state
     assert any(entry.component == "source" and canary in entry.message for entry in result.validation.warnings)
     raw = serialize_admitted_discovery_result(admit_discovery_result("diff_pipeline", result))
@@ -570,7 +588,7 @@ async def test_discovery_outer_fault_preserves_prior_success_and_completed_refus
     assert [inv.tool_call_id for inv in recorder.invocations] == ["discovery_prior", "discovery_refused", "discovery_fault"]
     assert [inv.status for inv in recorder.invocations] == [
         ComposerToolStatus.SUCCESS,
-        ComposerToolStatus.SUCCESS,
+        ComposerToolStatus.FAILED,
         ComposerToolStatus.PLUGIN_CRASH,
     ]
     assert [inv.version_after for inv in recorder.invocations] == [18, 18, None]

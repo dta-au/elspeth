@@ -18,8 +18,11 @@ from opentelemetry import metrics
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from sqlalchemy import Engine
 
+from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.plugin_assistance import PluginAssistanceExample
+from elspeth.contracts.plugin_protocols import SinkProtocol, SourceProtocol, TransformProtocol
 from elspeth.contracts.schema import FieldDefinition, get_aggregation_contract_options, get_raw_schema_config
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
@@ -40,6 +43,7 @@ from elspeth.web.blobs.protocol import BlobIntegrityError
 from elspeth.web.catalog.protocol import PluginKind
 from elspeth.web.composer._producer_resolver import ProducerEntry, ProducerResolver, is_source_producer_id, source_producer_id
 from elspeth.web.composer._validation_probe import prepare_validation_probe_options
+from elspeth.web.composer.error_codes import EXACT_VALIDATION_EXPLANATION_FACTS
 from elspeth.web.composer.redaction import _JsonInteger, _OmittableString
 from elspeth.web.composer.response_contracts import SelectedResponseContract
 from elspeth.web.composer.source_inspection import (
@@ -87,7 +91,6 @@ from elspeth.web.composer.tools._common import (
     _saved_graph_plugin_policy_failure,
     _saved_graph_rejection_result,
     _source_options_for_prevalidation,
-    _validate_mutation_arguments,
     diff_states,
 )
 from elspeth.web.composer.tools._generation_responses import (
@@ -98,6 +101,7 @@ from elspeth.web.composer.tools._generation_responses import (
     PREVIEW_PIPELINE_RESPONSE_CONTRACT,
 )
 from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_RESPONSE_CONTRACT
+from elspeth.web.composer.tools.binding import bind_arguments
 from elspeth.web.composer.tools.blobs import (
     BlobToolRecord,
     _locked_read_ready_blob,
@@ -309,11 +313,10 @@ class ListModelsArgumentsModel(BaseModel):
 
 
 def _handle_get_plugin_schema(
-    arguments: dict[str, Any],
+    validated: GetPluginSchemaArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    validated = _validate_mutation_arguments(GetPluginSchemaArgumentsModel, arguments, "get_plugin_schema arguments")
     plugin_type = validated.plugin_type
     name = validated.name
     policy_error = _plugin_selection_violation(context, plugin_type, name)
@@ -326,7 +329,7 @@ def _handle_get_plugin_schema(
 _GET_PLUGIN_SCHEMA_DECLARATION = ToolDeclaration(
     response_contract=PLUGIN_SCHEMA_RESPONSE_CONTRACT,
     name="get_plugin_schema",
-    handler=_handle_get_plugin_schema,
+    binding=bind_arguments(GetPluginSchemaArgumentsModel, _handle_get_plugin_schema, label="get_plugin_schema arguments"),
     kind=ToolKind.DISCOVERY,
     description=(
         "Get the full configuration schema for a plugin. Result `data` carries `name`, `plugin_type`, "
@@ -381,11 +384,10 @@ EXPRESSION_GRAMMAR_RESPONSE_CONTRACT = SelectedResponseContract(_admit_expressio
 
 
 def _handle_get_expression_grammar(
-    arguments: dict[str, Any],
+    _validated: EmptyToolArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    _validate_mutation_arguments(EmptyToolArgumentsModel, arguments, "get_expression_grammar arguments")
     del context  # unused; signature uniformity with the other handlers.
     # A closed one-key payload, not the bare reference string: ``ToolResult``
     # admits only mapping / sequence / model payloads (elspeth-e405ad7cd2,
@@ -397,7 +399,7 @@ def _handle_get_expression_grammar(
 _GET_EXPRESSION_GRAMMAR_DECLARATION = ToolDeclaration(
     response_contract=EXPRESSION_GRAMMAR_RESPONSE_CONTRACT,
     name="get_expression_grammar",
-    handler=_handle_get_expression_grammar,
+    binding=bind_arguments(EmptyToolArgumentsModel, _handle_get_expression_grammar, label="get_expression_grammar arguments"),
     kind=ToolKind.DISCOVERY,
     description="Get the gate expression syntax reference. The result carries the full reference text under `grammar`.",
     json_schema={"type": "object", "properties": {}, "required": [], "additionalProperties": False},
@@ -1178,7 +1180,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         "(set_pipeline) without the query's own template is accepted. If a review card for the term was already raised, "
         "the user can approve it. Only if a file is meant to be the prompt for every query on the node, bind it to the "
         "node's prompt_template with wire_blob_inline_ref; that replaces the whole node-level prompt and retires its term "
-        "reviews. A refusal from wire_blob_inline_ref lists its own repairs; follow those.",
+        "reviews.",
     ),
     (
         r"vague_term_unwired|Pending vague_term review is not wired for resolution",
@@ -2104,6 +2106,16 @@ def explain_validation_code(code: str) -> tuple[str, str] | None:
     return record[1], record[2]
 
 
+def _exact_validation_explanation(code: str) -> tuple[str, str] | None:
+    """Resolve exact closed codes, including facts only supplied on request."""
+    inline = explain_validation_code(code)
+    if inline is not None:
+        return inline
+    if code not in EXACT_VALIDATION_EXPLANATION_FACTS:
+        return None
+    return EXACT_VALIDATION_EXPLANATION_FACTS[code], "Use the original diagnostic for details specific to this occurrence."
+
+
 # Static usage line, never per-request data. Live planners called
 # explain_validation_error with junk ({"error_text": "ValidationError"})
 # because nothing said the exact code string is the lookup key. Kept
@@ -2118,12 +2130,9 @@ EXPLAIN_VALIDATION_ERROR_GUIDANCE: Final[str] = "To expand any code, call explai
 """Planner-surface pointer: there the catalogue text rides inline on each entry, so no container is named."""
 
 EXPLAIN_TOOL_GUIDANCE: Final[str] = (
-    "An entry whose error_code has no entry under 'validation_guidance.codes' — or that has no error_code "
-    "at all — can be expanded by calling explain_validation_error with the entry's error_code, or with its "
-    "full message when it has none."
+    "To expand an entry not listed under 'validation_guidance.codes', pass its exact error_code as error_text to explain_validation_error."
 )
-"""Freeform-envelope pointer (``validation_guidance.explain_tool``): names the container the codes live in,
-so the model knows which codes the call can still add something for (elspeth-e405ad7cd2)."""
+"""Freeform-envelope pointer for entries with facts supplied only on request."""
 
 
 def build_validation_guidance(codes: Iterable[str | None]) -> ValidationGuidance | None:
@@ -2150,34 +2159,34 @@ def build_validation_guidance(codes: Iterable[str | None]) -> ValidationGuidance
     collapses ``validation.errors[].message``. The provider sees the full
     text; persistence sees a placeholder.
 
-    ``explain_tool`` is advertised only while some code arrived WITHOUT inline
-    guidance, which is exactly when the call can still add something: for an
-    already-enriched code the tool returns byte-equivalent text and the turn
-    is wasted (elspeth-41b406c9fc). An unresolved code is still worth the
-    call on this surface — the tool also matches on the full validator
-    message, which this envelope carries and the code lookup cannot use.
+    Advertise ``explain_tool`` if and only if at least one entry has a code
+    resolvable only on request and no entry has a code that resolves neither
+    inline nor on request. Codeless entries neither add nor suppress the pointer.
 
     Returns ``None`` for an envelope with no error entries at all, so a
     success carries no key.
     """
     resolved: dict[str, ValidationCodeGuidance] = {}
     saw_entry = False
-    any_unresolved = False
+    any_on_request = False
+    any_unresolved_code = False
     for code in codes:
         saw_entry = True
         if code is None:
-            any_unresolved = True
             continue
         guidance = explain_validation_code(code)
         if guidance is None:
-            any_unresolved = True
+            if _exact_validation_explanation(code) is None:
+                any_unresolved_code = True
+            else:
+                any_on_request = True
             continue
         explanation, suggested_fix = guidance
         resolved[code] = ValidationCodeGuidance(explanation=explanation, suggested_fix=suggested_fix)
     if not saw_entry:
         return None
     payload = ValidationGuidance(codes=resolved)
-    if any_unresolved:
+    if any_on_request and not any_unresolved_code:
         payload["explain_tool"] = EXPLAIN_TOOL_GUIDANCE
     return payload
 
@@ -2226,12 +2235,32 @@ def explain_withheld_validation_code(code: str) -> tuple[str, str] | None:
     return _WITHHELD_VALIDATION_GUIDANCE
 
 
+class _ExplanationWithoutCodePayload(TypedDict):
+    error_text: str
+    explanation: str
+    suggested_fix: str
+
+
+class _ExplanationWithCodePayload(TypedDict):
+    error_text: str
+    error_code: str
+    explanation: str
+    suggested_fix: str
+
+
+def _explanation_without_code_payload(error_text: str, explanation: str, suggested_fix: str) -> _ExplanationWithoutCodePayload:
+    return {"error_text": error_text, "explanation": explanation, "suggested_fix": suggested_fix}
+
+
+def _explanation_with_code_payload(error_text: str, error_code: str, explanation: str, suggested_fix: str) -> _ExplanationWithCodePayload:
+    return {"error_text": error_text, "error_code": error_code, "explanation": explanation, "suggested_fix": suggested_fix}
+
+
 def _execute_explain_validation_error(
-    args: dict[str, Any],
+    validated: ExplainValidationErrorArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    validated = _validate_mutation_arguments(ExplainValidationErrorArgumentsModel, args, "explain_validation_error arguments")
     """Explain a validation error with human-readable diagnosis and fix."""
     validation = context.catalog.validate_composition_state(state).validation
     error_text = validated.error_text
@@ -2243,13 +2272,13 @@ def _execute_explain_validation_error(
             updated_state=state,
             validation=validation,
             affected_nodes=(),
-            data={
-                "error_text": error_text,
-                "explanation": "A union merge encountered more than one value for the same field and its runtime collision policy failed that merge group.",
-                "suggested_fix": "Inspect the contributing branches in run diagnostics and give independent results distinct field names. The collision policy is external runtime configuration; Composer cannot author it.",
-            },
+            data=_explanation_without_code_payload(
+                error_text,
+                "A union merge encountered more than one value for the same field and its runtime collision policy failed that merge group.",
+                "Inspect the contributing branches in run diagnostics and give independent results distinct field names. The collision policy is external runtime configuration; Composer cannot author it.",
+            ),
         )
-    exact = explain_validation_code(error_text)
+    exact = _exact_validation_explanation(error_text)
     if exact is not None:
         explanation, fix = exact
         return ToolResult(
@@ -2257,7 +2286,7 @@ def _execute_explain_validation_error(
             updated_state=state,
             validation=validation,
             affected_nodes=(),
-            data={"error_text": error_text, "error_code": error_text, "explanation": explanation, "suggested_fix": fix},
+            data=_explanation_with_code_payload(error_text, error_text, explanation, fix),
         )
     for record in _VALIDATION_ERROR_PATTERNS:
         pattern, explanation, fix = record
@@ -2270,17 +2299,17 @@ def _execute_explain_validation_error(
                 (code for code in codes if code.lower() in error_text.lower()),
                 codes[0] if len(codes) == 1 else None,
             )
+            suggested_fix = _augment_with_expected_hint(fix, error_text)
             return ToolResult(
                 success=True,
                 updated_state=state,
                 validation=validation,
                 affected_nodes=(),
-                data={
-                    "error_text": error_text,
-                    **({"error_code": matched_code} if matched_code is not None else {}),
-                    "explanation": explanation,
-                    "suggested_fix": _augment_with_expected_hint(fix, error_text),
-                },
+                data=(
+                    _explanation_with_code_payload(error_text, matched_code, explanation, suggested_fix)
+                    if matched_code is not None
+                    else _explanation_without_code_payload(error_text, explanation, suggested_fix)
+                ),
             )
     # Fuzzy route: live planners pass junk like "ValidationError" or
     # "node:X ValidationError validation_error" instead of the message or the
@@ -2299,40 +2328,38 @@ def _execute_explain_validation_error(
                 updated_state=state,
                 validation=validation,
                 affected_nodes=(),
-                data={
-                    "error_text": error_text,
-                    "error_code": code,
-                    "explanation": explanation,
-                    "suggested_fix": _augment_with_expected_hint(fix, error_text),
-                },
+                data=_explanation_with_code_payload(error_text, code, explanation, _augment_with_expected_hint(fix, error_text)),
             )
     # No match at all — teach usage instead of an unhelpful generic. The codes
     # are a public static catalogue, so listing them leaks nothing — but ONLY
     # inside ``suggested_fix``: a ``known_codes`` array here (117 entries)
     # exceeds RESPONSE_PROJECTION_MAX_CONTAINER_WIDTH (64) and collapses the
     # whole persisted audit row to a ``response_projection_limit`` stub
-    # (elspeth-3e28029d2f). The planner reads the same codes from the string.
+    # (elspeth-3e28029d2f). Keep listing the inline catalogue here. An exact-only
+    # request starts with the code from the original diagnostic.
     return ToolResult(
         success=True,
         updated_state=state,
         validation=validation,
         affected_nodes=(),
-        data={
-            "error_text": error_text,
-            "explanation": "The text does not match any known validation message or closed error_code.",
-            "suggested_fix": _augment_with_expected_hint(
+        data=_explanation_without_code_payload(
+            error_text,
+            "The text does not match any known validation message or closed error_code.",
+            _augment_with_expected_hint(
                 "Call explain_validation_error with the exact error_code string from the rejection "
                 "feedback's validation.errors[].error_code. Closed codes: " + ", ".join(_CLOSED_VALIDATION_ERROR_CODES) + ".",
                 error_text,
             ),
-        },
+        ),
     )
 
 
 _EXPLAIN_VALIDATION_ERROR_DECLARATION = ToolDeclaration(
     name="explain_validation_error",
     response_contract=EXPLAIN_VALIDATION_ERROR_RESPONSE_CONTRACT,
-    handler=_execute_explain_validation_error,
+    binding=bind_arguments(
+        ExplainValidationErrorArgumentsModel, _execute_explain_validation_error, label="explain_validation_error arguments"
+    ),
     kind=ToolKind.DISCOVERY,
     description="Get a human-readable explanation of a validation error "
     "with suggested fixes. Pass the entry's `message`, or its `error_code` when "
@@ -2353,9 +2380,24 @@ _EXPLAIN_VALIDATION_ERROR_DECLARATION = ToolDeclaration(
 )
 
 
-def _serialize_plugin_assistance_example(
-    example: Any,
-) -> dict[str, Any]:
+class _PluginAssistanceExamplePayload(TypedDict):
+    title: str
+    # Open plugin config; the selected response contract admits the JSON leaves.
+    before: dict[str, object] | None
+    after: dict[str, object] | None
+
+
+class _PluginAssistancePayload(TypedDict):
+    plugin_type: PluginKind
+    plugin_name: str
+    issue_code: str | None
+    summary: str | None
+    suggested_fixes: list[str]
+    examples: list[_PluginAssistanceExamplePayload]
+    composer_hints: list[str]
+
+
+def _serialize_plugin_assistance_example(example: PluginAssistanceExample) -> _PluginAssistanceExamplePayload:
     """Serialize a PluginAssistanceExample for LLM consumption.
 
     Mirrors the serialize-at-the-boundary pattern used by
@@ -2372,7 +2414,7 @@ def _serialize_plugin_assistance_example(
 
 
 def _execute_get_plugin_assistance(
-    args: dict[str, Any],
+    validated: GetPluginAssistanceArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
@@ -2401,7 +2443,14 @@ def _execute_get_plugin_assistance(
     arguments belong to the owned argument model; admitted catalog or
     manager inconsistencies propagate through their fault owners.
     """
-    validated = _validate_mutation_arguments(GetPluginAssistanceArgumentsModel, args, "get_plugin_assistance arguments")
+    return _get_plugin_assistance_admitted(validated, state, context)
+
+
+def _get_plugin_assistance_admitted(
+    validated: GetPluginAssistanceArgumentsModel,
+    state: CompositionState,
+    context: ToolContext,
+) -> ToolResult:
     plugin_type = validated.plugin_type
     plugin_name = validated.plugin_name
     issue_code = validated.issue_code
@@ -2412,8 +2461,9 @@ def _execute_get_plugin_assistance(
     context.catalog.get_schema(plugin_type, plugin_name)
 
     manager = get_shared_plugin_manager()
+    plugin_cls: type[SourceProtocol] | type[TransformProtocol] | type[SinkProtocol]
     if plugin_type == "source":
-        plugin_cls: Any = manager.get_source_by_name(plugin_name)
+        plugin_cls = manager.get_source_by_name(plugin_name)
     elif plugin_type == "transform":
         plugin_cls = manager.get_transform_by_name(plugin_name)
     else:
@@ -2424,7 +2474,7 @@ def _execute_get_plugin_assistance(
         assistance = context.catalog.project_agent_assistance(plugin_type, plugin_name, assistance)
 
     if assistance is None:
-        payload: dict[str, Any] = {
+        payload: _PluginAssistancePayload = {
             "plugin_type": plugin_type,
             "plugin_name": plugin_name,
             "issue_code": issue_code,
@@ -2450,7 +2500,7 @@ def _execute_get_plugin_assistance(
 _GET_PLUGIN_ASSISTANCE_DECLARATION = ToolDeclaration(
     name="get_plugin_assistance",
     response_contract=PLUGIN_ASSISTANCE_RESPONSE_CONTRACT,
-    handler=_execute_get_plugin_assistance,
+    binding=bind_arguments(GetPluginAssistanceArgumentsModel, _execute_get_plugin_assistance, label="get_plugin_assistance arguments"),
     kind=ToolKind.DISCOVERY,
     description=(
         "Retrieve plugin-owned guidance for a source, transform, or sink. "
@@ -2504,13 +2554,25 @@ class AuditInfoResponse:
     audit_export_summary: str
 
 
+class _AuditInfoPayload(TypedDict):
+    """Fixed dictionary emitted before selected response admission."""
+
+    enabled: Literal[True]
+    composer_modifiable: Literal[False]
+    summary: str
+    audit_export_summary: str
+
+
+_AUDIT_INFO_PAYLOAD_KEYS = frozenset[str]().union(*resolve_payload_schema_key_sets(_AuditInfoPayload))
+
+
 def _admit_audit_info(value: object) -> AuditInfoResponse:
     if type(value) is AuditInfoResponse:
         enabled = value.enabled
         modifiable = value.composer_modifiable
         summary = value.summary
         export = value.audit_export_summary
-    elif isinstance(value, Mapping) and value.keys() == {"enabled", "composer_modifiable", "summary", "audit_export_summary"}:
+    elif isinstance(value, Mapping) and value.keys() == _AUDIT_INFO_PAYLOAD_KEYS:
         enabled = value["enabled"]
         modifiable = value["composer_modifiable"]
         summary = value["summary"]
@@ -2535,11 +2597,10 @@ AUDIT_INFO_RESPONSE_CONTRACT = SelectedResponseContract(_admit_audit_info, _enco
 
 
 def _execute_get_audit_info(
-    args: dict[str, Any],
+    _validated: EmptyToolArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    _validate_mutation_arguments(EmptyToolArgumentsModel, args, "get_audit_info arguments")
     """Return constant facts about the Landscape audit trail.
 
     Audit is mandatory (`LandscapeSettings` rejects `enabled=false` at
@@ -2555,7 +2616,7 @@ def _execute_get_audit_info(
     does not need the URL itself.
     """
     del context  # unused; signature uniformity with the other handlers.
-    payload = {
+    payload: _AuditInfoPayload = {
         "enabled": True,
         "composer_modifiable": False,
         "summary": (
@@ -2585,7 +2646,7 @@ def _execute_get_audit_info(
 _GET_AUDIT_INFO_DECLARATION = ToolDeclaration(
     response_contract=AUDIT_INFO_RESPONSE_CONTRACT,
     name="get_audit_info",
-    handler=_execute_get_audit_info,
+    binding=bind_arguments(EmptyToolArgumentsModel, _execute_get_audit_info, label="get_audit_info arguments"),
     kind=ToolKind.DISCOVERY,
     description=(
         "Return facts about ELSPETH's Landscape audit trail. Call this BEFORE "
@@ -2605,8 +2666,25 @@ _GET_AUDIT_INFO_DECLARATION = ToolDeclaration(
 )
 
 
+class _ModelListPayload(TypedDict):
+    models: list[str]
+    count: int
+    truncated: bool
+
+
+class _ModelProvidersPayload(TypedDict):
+    providers: dict[str, int]
+    total_models: int
+    hint: str
+
+
+def _require_list_models_catalog(_state: CompositionState, _context: ToolContext) -> None:
+    """Surface catalog faults before admitting arguments, as on the raw path."""
+    read_litellm_model_list()
+
+
 def _execute_list_models(
-    args: dict[str, Any],
+    validated: ListModelsArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
@@ -2632,17 +2710,10 @@ def _execute_list_models(
     del context  # unused; signature uniformity with the other handlers.
     all_models: list[str] = list(read_litellm_model_list())
 
-    # ``args`` is LLM tool-call arguments (Tier 3). Both ``provider`` and
-    # ``limit`` are optional (json_schema ``required: []``). ``provider``
-    # absence is recorded honestly as ``None`` (membership form). ``limit``
-    # absence resolves to the documented default of 50 (the json_schema
-    # description states "default 50") — a meaning-preserving substitution, not
-    # fabrication. The scalar type checks use ``type() is`` so a bool ``limit``
-    # (``isinstance(True, int)`` is True) is correctly rejected at the boundary.
-    validated = _validate_mutation_arguments(ListModelsArgumentsModel, args, "list_models arguments")
     provider = validated.provider
     limit = validated.limit
 
+    data: _ModelListPayload | _ModelProvidersPayload
     if provider is not None and type(provider) is str:
         normalised = provider.rstrip("/")
         if normalised == OPENROUTER_LITELLM_PREFIX.rstrip("/"):
@@ -2660,7 +2731,7 @@ def _execute_list_models(
         else:
             filtered = [m for m in all_models if m.startswith(provider)]
         truncated = len(filtered) > limit
-        data: dict[str, Any] = {
+        data = {
             "models": filtered[:limit],
             "count": len(filtered),
             "truncated": truncated,
@@ -2705,7 +2776,9 @@ def _execute_list_models(
 _LIST_MODELS_DECLARATION = ToolDeclaration(
     name="list_models",
     response_contract=LIST_MODELS_RESPONSE_CONTRACT,
-    handler=_execute_list_models,
+    binding=bind_arguments(
+        ListModelsArgumentsModel, _execute_list_models, label="list_models arguments", precondition=_require_list_models_catalog
+    ),
     kind=ToolKind.DISCOVERY,
     description="List available LLM model identifiers. Without a provider "
     "filter, returns provider names and counts. With a provider filter, "
@@ -4723,11 +4796,10 @@ def _structural_preview_block(state: CompositionState, tolerant_result: Validati
 
 
 def _execute_preview_pipeline(
-    args: dict[str, Any],
+    _validated: EmptyToolArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    _validate_mutation_arguments(EmptyToolArgumentsModel, args, "preview_pipeline arguments")
     """Preview pipeline configuration — dry-run validation with source summary.
 
     Three checks, each on its own surface: the authoring check rides on the
@@ -4860,7 +4932,7 @@ def _execute_preview_pipeline(
 _PREVIEW_PIPELINE_DECLARATION = ToolDeclaration(
     name="preview_pipeline",
     response_contract=PREVIEW_PIPELINE_RESPONSE_CONTRACT,
-    handler=_execute_preview_pipeline,
+    binding=bind_arguments(EmptyToolArgumentsModel, _execute_preview_pipeline, label="preview_pipeline arguments"),
     kind=ToolKind.DISCOVERY,
     description="Preview the current pipeline without executing it. The "
     "envelope's `validation` is the authoring check and `runtime_preflight` "
@@ -4890,11 +4962,10 @@ _PREVIEW_PIPELINE_DECLARATION = ToolDeclaration(
 
 
 def _execute_diff_pipeline(
-    args: dict[str, Any],
+    _validated: EmptyToolArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    _validate_mutation_arguments(EmptyToolArgumentsModel, args, "diff_pipeline arguments")
     """Compute a diff/change summary against a baseline state.
 
     The baseline is passed explicitly by the MCP server or web composer
@@ -4946,7 +5017,7 @@ def _execute_diff_pipeline(
 _DIFF_PIPELINE_DECLARATION = ToolDeclaration(
     name="diff_pipeline",
     response_contract=DIFF_PIPELINE_RESPONSE_CONTRACT,
-    handler=_execute_diff_pipeline,
+    binding=bind_arguments(EmptyToolArgumentsModel, _execute_diff_pipeline, label="diff_pipeline arguments"),
     kind=ToolKind.DISCOVERY,
     description="Compare with the newest validated state other than the working state. `baseline_kind`: `last_validated` "
     "or `request_start` if none is used. In-request edits can compare with request start; planner: `request_start`. "

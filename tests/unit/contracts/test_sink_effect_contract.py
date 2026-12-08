@@ -25,6 +25,7 @@ from elspeth.contracts.sink_effects import (
     AuditExportSignedManifestInput,
     AuditExportSigningMode,
     AuditExportSnapshotChunkInput,
+    FreshMemberReconcileCapability,
     MemberSinkEffectCapability,
     RestagingSinkEffectCapability,
     RestrictedAuditExportSnapshotReader,
@@ -135,8 +136,10 @@ def _member(ordinal: int = 0) -> SinkEffectMember:
 def test_nominal_sink_effect_capabilities_are_public_contracts() -> None:
     assert contracts.MemberSinkEffectCapability is MemberSinkEffectCapability
     assert contracts.RestagingSinkEffectCapability is RestagingSinkEffectCapability
+    assert contracts.FreshMemberReconcileCapability is FreshMemberReconcileCapability
     assert "MemberSinkEffectCapability" in contracts.__all__
     assert "RestagingSinkEffectCapability" in contracts.__all__
+    assert "FreshMemberReconcileCapability" in contracts.__all__
 
 
 def _inspection(

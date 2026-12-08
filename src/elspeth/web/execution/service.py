@@ -79,7 +79,7 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_lifecycle_repository import is_valid_sha256_hex
 from elspeth.core.landscape.schema import calls_table, node_states_table, nodes_table, operations_table
 from elspeth.core.payload_store import FilesystemPayloadStore
-from elspeth.core.secrets import SecretResolutionError, collect_secret_ref_marker_sites
+from elspeth.core.secrets import SecretResolutionError, collect_secret_ref_marker_sites, refuse_deferred_secret_validation_in_run
 from elspeth.engine.orchestrator.core import Orchestrator
 from elspeth.engine.orchestrator.preflight import (
     SinkEffectCapabilityError,
@@ -136,6 +136,7 @@ from elspeth.web.execution._validation_materialization import (
     runtime_config_node_plugins,
     unsupported_llm_prompt_file_refs,
 )
+from elspeth.web.execution._validation_runtime import _settings_validation_failure_text
 from elspeth.web.execution.accounting import load_run_accounting_from_db
 from elspeth.web.execution.completion_gates import (
     CompletionGateFacts,
@@ -163,6 +164,7 @@ from elspeth.web.execution.errors import (
     ExecutionApprovalRequired,
     ExecutionReadinessError,
     MalformedBlobRefError,
+    NoCompositionStateError,
     PathAllowlistViolationError,
     PipelineValidationError,
     RunSessionIntegrityError,
@@ -207,6 +209,7 @@ from elspeth.web.execution.secret_guard import (
     annotate_pipeline_yaml_with_secret_guard,
     evaluate_execution_secret_guard,
 )
+from elspeth.web.execution.secret_sites import admit_frozen_secret_sites
 from elspeth.web.execution.settlement import select_recovery_settlement, stored_recovery_settlement
 from elspeth.web.execution.validation_memo import BlobReadLog, BlobReads, ValidationMemoKey, ValidationResultMemo
 from elspeth.web.execution_lease_cleanup import ExecutionAcquisitionObligation, ExecutionLeaseReleaseRegistry
@@ -219,7 +222,7 @@ from elspeth.web.plugin_policy.validation import validate_plugin_policy
 from elspeth.web.provider_config_policy import web_llm_retry_budget_policy_error
 from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.secrets.wiring_policy import runtime_secret_wiring_policy
-from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.prompt_file_review import (
     PromptFileReviewStale,
     PromptReviewSnapshot,
@@ -229,6 +232,7 @@ from elspeth.web.sessions.prompt_file_review import (
 )
 from elspeth.web.sessions.protocol import (
     SESSION_TERMINAL_RUN_STATUS_VALUES,
+    CompositionStateNotFoundError,
     IllegalRunTransitionError,
     RunAlreadyActiveError,
     RunRecord,
@@ -1565,7 +1569,7 @@ class ExecutionServiceImpl:
         catalog_sha = self._openrouter_catalog_sha256
         if catalog_sha is None:
             raise RuntimeError("ExecutionServiceImpl has no OpenRouter catalog snapshot")
-        state = state_from_record(self._call_async(self._session_service.get_state_in_session(state_id, session_id)))
+        state = state_from_committed_record(self._call_async(self._session_service.get_state_in_session(state_id, session_id)))
         executable_config = cast(dict[str, Any], deep_thaw(frozen.executable_config))
         # Durable execution replaces path sources with content-addressed retained
         # paths. Predict that exact path without creating a retained copy while
@@ -1584,13 +1588,14 @@ class ExecutionServiceImpl:
             with source_path.open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
             options["path"] = str(retained_root / f"{digest}{source_path.suffix}")
-        if self._secret_service is not None:
-            env_ref_names = {item.name for item in self._secret_service.list_refs(user_id)}
+        admitted_secret_sites = frozen.admitted_secret_sites
+        if self._secret_service is not None and admitted_secret_sites is not None and admitted_secret_sites.sites:
+            # Only the admitted positions; the frozen settings carry them.
             executable_config, _ = resolve_secret_refs(
                 executable_config,
                 self._secret_service,
                 user_id,
-                env_ref_names=env_ref_names,
+                sites=admitted_secret_sites,
             )
         # Before any blob is substituted: afterwards a literal and an attached
         # upload are both strings.
@@ -1659,7 +1664,28 @@ class ExecutionServiceImpl:
             admitted_records=records_by_id,
         )
         _bind_admitted_prompt_artifact_hashes(_runtime_config_plugin_nodes(executable_config), prompt_snapshots)
-        settings = load_settings_from_config_dict(operator_marked_config_dict(executable_config, self._settings), expand_env_vars=False)
+        # The config holds the values resolved at the admitted sites, and a
+        # pydantic error carries its input. Only the location, message and type
+        # of each error are rendered, inside the handler; the owned error is
+        # raised after it, so neither its cause nor its context holds the
+        # pydantic error.
+        settings_failure: str | None = None
+        try:
+            settings = load_settings_from_config_dict(operator_marked_config_dict(executable_config, self._settings), expand_env_vars=False)
+        except PydanticValidationError as exc:
+            settings_failure = _settings_validation_failure_text(exc)
+        if settings_failure is not None:
+            raise PipelineValidationError(
+                errors=(
+                    ValidationError(
+                        component_id=None,
+                        component_type=None,
+                        message=settings_failure,
+                        suggestion=None,
+                        error_code=None,
+                    ),
+                ),
+            )
         settings = apply_operator_pipeline_telemetry(settings, self._settings)
         effective_export = apply_operator_export_marking(settings.landscape.export, self._settings)
         settings = settings.model_copy(update={"landscape": settings.landscape.model_copy(update={"export": effective_export})})
@@ -1687,13 +1713,13 @@ class ExecutionServiceImpl:
         """Validate and compile a state for a human approval request."""
         if session_operation_context.fence.session_id != str(session_id):
             raise ValueError("approval binding context belongs to a different session")
+        # Check ownership before reading a saved state; an unreadable owned row
+        # is an integrity failure, not a missing one.
         try:
-            record = await self._session_service.get_state(state_id)
-        except ValueError as exc:
+            record = await self._session_service.get_state(state_id, visible_session_id=session_id)
+        except CompositionStateNotFoundError as exc:
             raise StateAccessError(str(state_id)) from exc
-        if record.session_id != session_id:
-            raise StateAccessError(str(state_id))
-        authored = state_from_record(record)
+        authored = state_from_committed_record(record)
         semantic_errors, _, semantic_contracts = validate_semantic_contracts(authored)
         if semantic_errors:
             raise SemanticContractViolationError(entries=semantic_errors, contracts=semantic_contracts)
@@ -1738,10 +1764,21 @@ class ExecutionServiceImpl:
         executable_config = load_bounded_pipeline_yaml(executable_yaml)
         if type(audit_config) is not dict or type(executable_config) is not dict:
             raise TypeError("YamlGenerator.generate_yaml() must produce a mapping for approval compilation")
+        # Admission is recomputed from the exact pair the executable document
+        # was generated from, authorization included; never from the document.
+        admitted_secret_sites = admit_frozen_secret_sites(
+            authored=materialized,
+            lowered=policy_result.executable_state,
+            operator_profile_references=policy_result.operator_profile_secret_references,
+            secret_service=self._secret_service,
+            user_id=user_id,
+            secret_wiring_policy=self._secret_wiring_policy,
+        )
         frozen = FrozenRunSettings(
             plugin_snapshot=snapshot,
             executable_config=cast(dict[str, Any], executable_config),
             audit_safe_config=cast(dict[str, Any], audit_config),
+            admitted_secret_sites=admitted_secret_sites,
             profiled_s3_audit_identities=policy_result.profiled_s3_audit_identities,
             profiled_textract_audit_identities=policy_result.profiled_textract_audit_identities,
         )
@@ -2529,6 +2566,7 @@ class ExecutionServiceImpl:
         auth_provider_type: str | None = None,
         fanout_ack_token: str | None = None,
         secret_ack_token: str | None = None,
+        requested_run_id: UUID | None = None,
     ) -> UUID:
         """Start a background pipeline run.
 
@@ -2550,6 +2588,7 @@ class ExecutionServiceImpl:
         Note: async because SessionService methods are async. The pipeline
         itself runs in a background thread — only setup is async.
         """
+        refuse_deferred_secret_validation_in_run()
         if type(session_operation_lease) is not SessionOperationLease:
             raise TypeError("session_operation_lease must be an exact SessionOperationLease")
         session_operation_context = session_operation_lease.context
@@ -2574,6 +2613,7 @@ class ExecutionServiceImpl:
                 auth_provider_type=auth_provider_type,
                 fanout_ack_token=fanout_ack_token,
                 secret_ack_token=secret_ack_token,
+                requested_run_id=requested_run_id,
             )
             loss_watcher = self._create_loss_watcher(
                 session_operation_lease,
@@ -2625,6 +2665,7 @@ class ExecutionServiceImpl:
         auth_provider_type: str | None = None,
         fanout_ack_token: str | None = None,
         secret_ack_token: str | None = None,
+        requested_run_id: UUID | None = None,
     ) -> _PreparedPipelineExecution:
         """Inner execute — runs under the per-session asyncio.Lock."""
         session_operation_context = session_operation_lease.context
@@ -2634,40 +2675,21 @@ class ExecutionServiceImpl:
         if active is not None:
             raise RunAlreadyActiveError(str(session_id))
 
-        # B4 fix: get_composition_state() doesn't exist on SessionService.
-        # Use get_state() for explicit state_id, get_current_state() for latest.
-        #
-        # IDOR contract: the two "state unreachable" branches below
-        # (state does not exist anywhere / state exists in another
-        # user's session) MUST be indistinguishable from the client's
-        # perspective.  They are folded into a single ``StateAccessError``
-        # whose route handler returns a fixed "State not found" literal.
-        # See ``protocol.StateAccessError`` for the full rationale; the
-        # ``send_message`` route in ``sessions/routes.py`` is the
-        # canonical precedent for this IDOR contract.  Do NOT
-        # re-introduce distinguishable messages here: the whole reason
-        # this branch exists as a discriminated check is to prevent
-        # the attacker's probe, and a distinguishable message reopens
-        # exactly the oracle the check was added to close.
-        state_record = None
         if state_id is not None:
+            # Filter visibility before effective hydration. Missing and foreign
+            # checkpoints must be indistinguishable, even if a foreign row is corrupt.
             try:
-                state_record = await self._session_service.get_state(state_id)
-            except ValueError as exc:
+                state_record = await self._session_service.get_state(state_id, visible_session_id=session_id)
+            except CompositionStateNotFoundError as exc:
                 raise StateAccessError(str(state_id)) from exc
-            # Verify state belongs to the requested session (IDOR prevention)
-            if state_record.session_id != session_id:
-                raise StateAccessError(str(state_id))
         else:
-            state_record = await self._session_service.get_current_state(session_id)
-            if state_record is None:
-                raise ValueError(f"No composition state exists for session {session_id}")
+            latest = await self._session_service.get_current_state(session_id)
+            if latest is None:
+                raise NoCompositionStateError(f"No composition state exists for session {session_id}")
+            state_record = latest
 
-        assert state_record is not None
-
-        # Bridge CompositionStateRecord → CompositionState for generate_yaml().
-        # The record stores raw dicts; generate_yaml() needs the typed domain object.
-        authored_state = state_from_record(state_record)
+        # An unreadable owned row is an integrity failure, not absence or policy refusal.
+        authored_state = state_from_committed_record(state_record)
         try:
             completion_gates = parse_completion_gates(state_record.composer_meta)
         except ValueError as exc:
@@ -3060,10 +3082,23 @@ class ExecutionServiceImpl:
                 raise ValueError("landscape.export.auth_events=deployment_snapshot is not permitted in Web execution")
             if effective_export.enabled:
                 effective_export.public_snapshot_config()
+        # Admission is recomputed from the exact pair the executable document
+        # was generated from, authorization included; never from the document.
+        # The envelope binds the allowlist that judges the sites here.
+        secret_wiring_policy = self._secret_wiring_policy
+        admitted_secret_sites = admit_frozen_secret_sites(
+            authored=composition_state,
+            lowered=policy_result.executable_state,
+            operator_profile_references=policy_result.operator_profile_secret_references,
+            secret_service=self._secret_service,
+            user_id=user_id,
+            secret_wiring_policy=secret_wiring_policy,
+        )
         frozen_run_settings = FrozenRunSettings(
             plugin_snapshot=plugin_snapshot,
             executable_config=cast(dict[str, Any], executable_config),
             audit_safe_config=cast(dict[str, Any], audit_safe_config),
+            admitted_secret_sites=admitted_secret_sites,
             profiled_s3_audit_identities=policy_result.profiled_s3_audit_identities,
             profiled_textract_audit_identities=policy_result.profiled_textract_audit_identities,
         )
@@ -3140,9 +3175,9 @@ class ExecutionServiceImpl:
             user_id=user_id,
             auth_provider_type=auth_provider_type,
             resolver=self._secret_service,
-            env_ref_names=secret_guard_env_ref_names,
             implementation_fingerprint=implementation,
             deployment_generation=implementation,
+            secret_wiring_hash=secret_wiring_policy.canonical_hash,
             retained_inputs=retained_inputs,
             blob_inputs=tuple(retained_blobs),
             openrouter_catalog_sha256=self._openrouter_catalog_sha256,
@@ -3151,9 +3186,6 @@ class ExecutionServiceImpl:
         )
         execution_input = build_run_execution_input(envelope, frozen_run_settings, implementation, implementation, retained_inputs)
 
-        # B9 fix: create_run() generates its own UUID internally and returns
-        # a RunRecord. Read the run_id back from the returned record so our
-        # _shutdown_events key matches the DB record.
         await run_sync_in_worker(session_operation_lease.guard_external_effect)
         run_record = await self._session_service.create_run(
             session_id=session_id,
@@ -3161,8 +3193,9 @@ class ExecutionServiceImpl:
             pipeline_yaml=pipeline_yaml,
             session_operation_context=session_operation_context,
             execution_input=execution_input,
+            requested_run_id=requested_run_id,
         )
-        run_id = run_record.id  # Use the DB-generated UUID as canonical
+        run_id = run_record.id
 
         # Register shutdown event immediately so cancel() always finds it.
         # Without this, cancel() firing between create_run() and registration
@@ -3365,6 +3398,7 @@ class ExecutionServiceImpl:
         from elspeth.web.coordination.contracts import RecoveryRequiredReason, StartPermitState
 
         obligation = self._execution_obligation(session_operation_lease)
+        refuse_deferred_secret_validation_in_run()
         if session_operation_lease.context.fence.session_id != str(run.session_id):
             raise AuditIntegrityError("Recovered execution lease belongs to another session")
         if run.cancel_requested_at is not None:
@@ -3683,6 +3717,7 @@ class ExecutionServiceImpl:
     ) -> RestoredExecutionEnvelope:
         from elspeth.web.execution.envelope import EnvelopeRecoveryReason
 
+        refuse_deferred_secret_validation_in_run()
         execution_input = await self._session_service.get_run_execution_input(run.id)
         if execution_input is None or ExecutionEnvelope(execution_input.envelope_json).digest != execution_input.canonical_input_digest:
             raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.INVALID_ENVELOPE)
@@ -3718,6 +3753,7 @@ class ExecutionServiceImpl:
             resolver=self._secret_service,
             implementation_fingerprint=implementation,
             deployment_generation=implementation,
+            secret_wiring_hash=self._secret_wiring_policy.canonical_hash,
             blob_verifier=verify_blob,
         )
 
@@ -3903,7 +3939,7 @@ class ExecutionServiceImpl:
                 ),
             )
 
-        composition_state = state_from_record(state_record)
+        composition_state = state_from_committed_record(state_record)
         return await self.validate_state(
             composition_state,
             session_operation_context=session_operation_context,
@@ -4036,18 +4072,16 @@ class ExecutionServiceImpl:
         user_id and auth_provider_type to prevent cross-provider access
         when user_id namespaces overlap between providers.
         """
-        # Tier-3 boundary: ``UUID(run_id)`` raises ValueError on a malformed
-        # run id, and ``get_run`` raises a bare ValueError when no run row
-        # matches. Both are legitimate external not-found cases — the caller
-        # maps them to an IDOR-safe 4004 close.
-        run = await self._session_service.get_run(UUID(run_id))
+        try:
+            parsed_run_id = UUID(run_id)
+        except ValueError:
+            return False
+        run = await self._session_service.get_run(parsed_run_id)
         # Tier-1 invariant: an existing run's ``session_id`` FK MUST resolve to
         # a sessions row. If it does not, that is referential corruption of our
         # own sessions DB, not hostile client input. ``get_session`` signals
-        # this as ``SessionNotFoundError`` (a ValueError subclass); we re-raise
-        # it as a non-ValueError integrity error so the ownership-check caller's
-        # broad ``except ValueError`` cannot silently collapse Tier-1 corruption
-        # into a benign "Run not found" response.
+        # this as ``SessionNotFoundError``; translate it to the ownership
+        # integrity error rather than an IDOR-safe run absence.
         try:
             session = await self._session_service.get_session(run.session_id)
         except SessionNotFoundError as exc:
@@ -4100,6 +4134,7 @@ class ExecutionServiceImpl:
         loading settings. Resolved values exist only in the worker thread's
         local memory — never persisted.
         """
+        refuse_deferred_secret_validation_in_run()
         landscape_db: LandscapeDB | None = None
         rate_limit_registry: Any | None = None
         telemetry_manager: Any | None = None
@@ -4349,19 +4384,19 @@ class ExecutionServiceImpl:
                         raise InlineBlobPromptSurfaceAdmissionError(file_inject_admission_message(file_inject_refusals))
 
                 runtime_secret_resolver = self._secret_service if restored_envelope is None else restored_envelope.secret_resolver
-                if runtime_secret_resolver is not None and user_id is not None:
+                # Only the positions frozen with this run are resolved. With no
+                # frozen settings (the trained-operator branch) no secret
+                # evidence was judged, so nothing resolves and every reference
+                # stays the literal text it is.
+                runtime_secret_sites = None if frozen_run_settings is None else frozen_run_settings.admitted_secret_sites
+                if runtime_secret_resolver is not None and user_id is not None and runtime_secret_sites is not None:
                     from elspeth.core.secrets import resolve_secret_refs
 
-                    env_ref_names = (
-                        {item.name for item in runtime_secret_resolver.list_refs(user_id)}
-                        if restored_envelope is None
-                        else set(restored_envelope.env_ref_names)
-                    )
                     resolved_dict, resolutions = resolve_secret_refs(
                         resolved_dict,
                         runtime_secret_resolver,
                         user_id,
-                        env_ref_names=env_ref_names,
+                        sites=runtime_secret_sites,
                     )
 
                     # Map ResolvedSecret.scope (web domain) to
@@ -4535,7 +4570,7 @@ class ExecutionServiceImpl:
                                 self._session_service.get_state_in_session(admitted_run.state_id, admitted_run.session_id)
                             )
                             prompt_snapshots = self._assert_state_prompt_file_approvals(
-                                state_from_record(admitted_state),
+                                state_from_committed_record(admitted_state),
                                 session_id=admitted_run.session_id,
                                 session_operation_context=session_operation_context,
                                 admitted_contents=admitted_by_blob,

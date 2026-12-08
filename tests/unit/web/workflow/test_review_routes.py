@@ -206,6 +206,59 @@ def test_missing_authorizing_request_id_refuses_before_audit_and_rolls_back(app:
         assert conn.execute(select(review_attestations_table)).all() == []
 
 
+def test_attesting_an_unreadable_checkpoint_is_an_integrity_failure_not_a_missing_state(app: Any) -> None:
+    """A review request's own checkpoint that cannot be restored stops the attestation instead of reading as absent."""
+    request_id = _request(app).json()["request_id"]
+    with app.app.state.phase3_engine.begin() as conn:
+        # Bypass the JSON encoder so the stored column no longer decodes.
+        conn.exec_driver_sql("UPDATE composition_states SET nodes = ? WHERE id = ?", ("{invalid-json", STATE))
+
+    with pytest.raises(AuditIntegrityError, match="Saved composition state row cannot be hydrated"):
+        _attest(app, request_id)
+    assert [name for name, _ in app.app.state.auth_audit_recorder.calls] == ["requested"]
+    with app.app.state.phase3_engine.connect() as conn:
+        assert conn.execute(select(review_attestations_table)).all() == []
+
+
+def test_attestation_reads_the_checkpoint_only_within_the_request_session(app: Any) -> None:
+    """A stored request naming a checkpoint outside its own session is refused without reading that checkpoint."""
+    other_session = "44444444-4444-4444-8444-444444444444"
+    other_state = "55555555-5555-4555-8555-555555555555"
+    request_id = _request(app).json()["request_id"]
+    now = datetime.now(UTC)
+    with app.app.state.phase3_engine.begin() as conn:
+        conn.execute(
+            insert(sessions_table).values(
+                id=other_session, user_id="carol", auth_provider_type="local", title="other", created_at=now, updated_at=now
+            )
+        )
+        conn.execute(
+            insert(composition_states_table).values(
+                id=other_state,
+                session_id=other_session,
+                version=1,
+                provenance="session_seed",
+                created_at=now,
+                sources=envelope_state_column({}),
+                nodes=envelope_state_column([]),
+                edges=envelope_state_column([]),
+                outputs=envelope_state_column([]),
+                metadata_=envelope_state_column({"name": "other", "description": ""}),
+            )
+        )
+        conn.execute(review_requests_table.update().where(review_requests_table.c.request_id == request_id).values(state_id=other_state))
+        # The other session's row no longer decodes: reading it at all would fail as integrity, not refuse as absent.
+        conn.exec_driver_sql("UPDATE composition_states SET nodes = ? WHERE id = ?", ("{invalid-json", other_state))
+
+    refused = _attest(app, request_id)
+
+    assert refused.status_code == 404, refused.text
+    assert refused.json()["detail"]["error_type"] == "state_not_in_session"
+    assert [name for name, _ in app.app.state.auth_audit_recorder.calls] == ["requested"]
+    with app.app.state.phase3_engine.connect() as conn:
+        assert conn.execute(select(review_attestations_table)).all() == []
+
+
 def test_attestation_requires_open_request_addressed_to_reviewer(app: Any) -> None:
     requested = _request(app)
     request_id = requested.json()["request_id"]

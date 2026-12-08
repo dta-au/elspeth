@@ -170,9 +170,7 @@ def _assert_active_inventory(workflows: dict[str, dict[str, Any]]) -> None:
     expected_pr_sources = {
         "ci.yaml",
         "codeql.yaml",
-        "composer-redaction-gate.yml",
         "enforce-allowlist-judge-gates.yaml",
-        "enforce-telemetry-backfill-trailer.yaml",
     }
     assert {filename for filename, workflow in workflows.items() if "pull_request" in _events(workflow)} == expected_pr_sources, (
         "active PR producer inventory differs from reviewed package"
@@ -180,8 +178,6 @@ def _assert_active_inventory(workflows: dict[str, dict[str, Any]]) -> None:
     required_contexts = {
         "CI Success": [("ci.yaml", "ci-success")],
         "CodeQL": [("codeql.yaml", None)],
-        "Check cohort-attribution trailers on PR commits": [("enforce-telemetry-backfill-trailer.yaml", "check")],
-        "redaction-gate": [("composer-redaction-gate.yml", "redaction-gate")],
     }
     measured: dict[str, list[tuple[str, str | None]]] = {name: [] for name in required_contexts}
     for filename, workflow in workflows.items():

@@ -67,6 +67,7 @@ from elspeth.web.composer.audit import (
     begin_dispatch_or_arg_error,
     build_canonicalization_sentinel,
     dispatch_with_audit,
+    finish_advisor_disposition,
     finish_arg_error,
     finish_cancelled,
     finish_plugin_crash,
@@ -166,7 +167,6 @@ from elspeth.web.composer.tools import (
     build_set_pipeline_candidate,
     execute_tool,
     finalize_tool_result,
-    is_approval_required_blob_store_only_mutation_tool,
     is_blob_store_only_mutation_tool,
     is_cacheable_discovery_tool,
     is_discovery_tool,
@@ -178,6 +178,7 @@ from elspeth.web.composer.tools._common import _candidate_rejection_result, _sav
 from elspeth.web.composer.tools._registry import resolve_tool_effects, response_contract_for
 from elspeth.web.composer.tools.blobs import admit_blob_mutation
 from elspeth.web.composer.tools.declarations import EffectDomain
+from elspeth.web.composer.tools.discovery import is_proposal_eligible_tool
 from elspeth.web.composer.tools.generation import MalformedSourceProofClaim, _admit_source_proof_claims
 from elspeth.web.composer.tools.sessions import ADVISOR_TRIGGER_CANNOT_COMPLETE, RequestAdvisorHintArgumentsModel
 from elspeth.web.composer.tools.wire_projection import _WIRE_TOOL_DEFS, decode_wire_arguments, encode_semantic_arguments
@@ -479,12 +480,15 @@ async def _approval_containment_refusal(
         if pending:
             others = f" ({len(pending) - 1} more are also pending)" if len(pending) > 1 else ""
             # Accept refuses a proposal whose recorded base is no longer the
-            # current state, so offering "accept" for one would be false.
+            # current state, including one staged before the session had any
+            # state once a state exists (blob-store-only proposals are already
+            # excluded above), so offering "accept" for one would be false.
             base = pending[0].base_state_id
+            base_moved = (base is None and current_state_id is not None) or (base is not None and str(base) != current_state_id)
             decision = (
                 "It can no longer be accepted because the saved pipeline changed after it was created: tell the user they "
                 "must reject it first, then ask again."
-                if base is not None and str(base) != current_state_id
+                if base_moved
                 else "Tell the user they must accept or reject the pending proposal first, then ask again."
             )
             return (
@@ -1869,13 +1873,7 @@ async def run_tool_batch(
             and turn_session_uuid is not None
             and turn_preferences is not None
             and turn_preferences.trust_mode == "explicit_approve"
-            and is_mutation_tool(tool_name)
-            # Additive blob creates (create_blob, report_composer_bug) stay
-            # immediate: create_blob allocates the blob id a later composition
-            # proposal may reference, and neither overwrites nor removes
-            # anything. Destructive blob-only writes such as
-            # update_blob/delete_blob still require approval.
-            and (not is_blob_store_only_mutation_tool(tool_name) or is_approval_required_blob_store_only_mutation_tool(tool_name))
+            and is_proposal_eligible_tool(tool_name)
         )
 
         # The freeform compose loop is a second authoring surface beside the
@@ -2619,7 +2617,7 @@ async def run_tool_batch(
                     ),
                 }
                 recorder.record(
-                    finish_success(
+                    finish_advisor_disposition(
                         audit,
                         result_payload=budget_payload,
                         version_after=state.version,
@@ -2661,7 +2659,7 @@ async def run_tool_batch(
                     "budget_remaining": budget - advisor_calls_used,
                 }
                 recorder.record(
-                    finish_success(
+                    finish_advisor_disposition(
                         audit,
                         result_payload=pre_call_timeout_payload,
                         version_after=state.version,
@@ -2685,7 +2683,7 @@ async def run_tool_batch(
                     "budget_remaining": budget - advisor_calls_used,
                 }
                 recorder.record(
-                    finish_success(
+                    finish_advisor_disposition(
                         audit,
                         result_payload=deadline_payload,
                         version_after=state.version,
@@ -2768,7 +2766,7 @@ async def run_tool_batch(
                         "budget_remaining": budget - advisor_calls_used,
                     }
                     recorder.record(
-                        finish_success(
+                        finish_advisor_disposition(
                             audit,
                             result_payload=timeout_payload,
                             version_after=state.version,
@@ -2794,7 +2792,7 @@ async def run_tool_batch(
                     "budget_remaining": budget - advisor_calls_used,
                 }
                 recorder.record(
-                    finish_success(
+                    finish_advisor_disposition(
                         audit,
                         result_payload=advisor_error_payload,
                         version_after=state.version,
@@ -2842,7 +2840,7 @@ async def run_tool_batch(
                         "budget_remaining": budget - advisor_calls_used,
                     }
                     recorder.record(
-                        finish_success(
+                        finish_advisor_disposition(
                             audit,
                             result_payload=advisor_error_payload,
                             version_after=state.version,
@@ -2867,7 +2865,7 @@ async def run_tool_batch(
                         "request_rejection": advisor_outcome.provider_failure.details.to_wire(),
                     }
                     recorder.record(
-                        finish_success(
+                        finish_advisor_disposition(
                             audit,
                             result_payload=request_rejection_payload,
                             version_after=state.version,
@@ -2977,7 +2975,7 @@ async def run_tool_batch(
                 "review_binding": review_binding,
             }
             recorder.record(
-                finish_success(
+                finish_advisor_disposition(
                     audit,
                     result_payload=success_payload,
                     version_after=state.version,
@@ -3250,10 +3248,11 @@ async def run_tool_batch(
         # Dispatch under the structural audit envelope. The helper
         # records exactly one ComposerToolInvocation before this
         # await returns or raises, on every path:
-        #   SUCCESS         → finish_success (with sentinel-canonical
-        #                     fallback if canonical_json raises)
+        #   SUCCESS / FAILED → finish_success, according to result.success
+        #                     (canonicalization faults record PLUGIN_CRASH)
         #   ARG_ERROR       → finish_arg_error (caller's except block
         #                     below builds the LLM message)
+        #   CANCELLED       → finish_cancelled, then re-raised
         #   PLUGIN_CRASH (narrow re-raise) → finish_plugin_crash, then
         #                     re-raised so the outer compose loop exits
         #   PLUGIN_CRASH (general) → finish_plugin_crash, then the
@@ -3646,12 +3645,8 @@ async def run_tool_batch(
             )
             break
 
-        # SUCCESS path — the helper already recorded
-        # ComposerToolStatus.SUCCESS via finish_success (with the
-        # sentinel-canonical fallback for non-finite floats /
-        # non-serializable result types). Update loop-local state
-        # from outcome.result and continue with the LLM-message
-        # append.
+        # The audited handler return already records SUCCESS or FAILED.
+        # Update loop-local state from the result before appending feedback.
         version_before_tool = state.version
         admitted_result = outcome.result if isinstance(outcome.result, AdmittedDiscoveryResult) else None
         result = admitted_result.result if admitted_result is not None else outcome.result
@@ -3712,11 +3707,9 @@ async def run_tool_batch(
                 str(arguments["plugin_type"]),
                 str(arguments["name"]),
             )
-        # §7.7 anchor tracking. ``finish_success`` records the audit
-        # invocation regardless of ``result.success`` — the dispatch
-        # itself ran without raising. But for anchor purposes we look
-        # at ToolResult.success: a set_pipeline that returned a
-        # validation-rejected state is the dominant anchor pattern
+        # §7.7 anchor tracking. A completed dispatch's audit status
+        # follows ToolResult.success. For anchor purposes, set_pipeline
+        # returning a validation rejection is the dominant pattern
         # observed in the Tier 1 RED, and indistinguishable from a
         # ToolArgumentError as far as the LLM's retry loop is concerned.
         #

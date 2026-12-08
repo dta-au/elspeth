@@ -23,7 +23,7 @@ prompt-patch can land on real node JSON.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -54,6 +54,7 @@ from elspeth.contracts.session_operation import SessionOperationContext, Session
 from elspeth.core.prompt_artifact import approved_prompt_artifact_hash
 from elspeth.web.composer.interpretation_surfacing import _auto_surface_prompt_template_reviews_for_state
 from elspeth.web.composer.state import (
+    CompositionRestoreError,
     CompositionState,
     NodeSpec,
     OutputSpec,
@@ -84,7 +85,7 @@ from elspeth.web.sessions.models import (
     session_operation_fences_table,
     sessions_table,
 )
-from elspeth.web.sessions.pending_interpretation import _SessionPendingInterpretationPlanner
+from elspeth.web.sessions.pending_interpretation import _resolve_invented_source, _SessionPendingInterpretationPlanner
 from elspeth.web.sessions.protocol import (
     CompositionStateData,
     CompositionStateProvenance,
@@ -99,6 +100,7 @@ from elspeth.web.sessions.service import (
     _interpretation_event_record_from_row,
     _patch_llm_transform_prompt,
 )
+from elspeth.web.sessions.state_envelope import envelope_state_column
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.prompt_review import reviewed_anchor_for, reviewed_anchor_kwargs
@@ -581,6 +583,7 @@ async def _seed_state_with_source(
     *,
     session_id: UUID,
     source: dict | None = None,
+    nodes: Sequence[Mapping[str, object]] | None = (),
 ) -> CompositionStateRecord:
     with service._engine.begin() as conn:
         _insert_session(conn, str(session_id))
@@ -590,7 +593,7 @@ async def _seed_state_with_source(
         session_id,
         CompositionStateData(
             source=source,
-            nodes=[],
+            nodes=nodes,
             metadata_={"name": "Phase 5b Test", "description": ""},
             is_valid=True,
         ),
@@ -2087,6 +2090,7 @@ async def test_resolve_invented_source_updates_authoring_metadata_without_mutati
         service,
         session_id=session_id,
         source=_llm_generated_source(content_hash=content_hash),
+        nodes=None,
     )
     assert state.sources is not None
     original_source = state.sources[SOURCE_COMPONENT_ID]
@@ -2114,6 +2118,7 @@ async def test_resolve_invented_source_updates_authoring_metadata_without_mutati
 
     assert resolved.kind is InterpretationKind.INVENTED_SOURCE
     assert resolved.accepted_value == event.llm_draft
+    assert new_state.nodes is state.nodes is None
     assert new_state.sources is not None
     new_source = new_state.sources[SOURCE_COMPONENT_ID]
     assert new_source is not None
@@ -2131,6 +2136,138 @@ async def test_resolve_invented_source_updates_authoring_metadata_without_mutati
     assert requirement["event_id"] == str(event.id)
     assert requirement["accepted_value"] == event.llm_draft
     assert requirement["accepted_artifact_hash"] == content_hash
+
+
+@pytest.mark.asyncio
+async def test_invented_source_splice_preserves_unchecked_stored_siblings(service: SessionServiceImpl) -> None:
+    session_id = uuid4()
+    with service._engine.begin() as conn:
+        _insert_session(conn, str(session_id))
+
+    affected_node_id = "source:primary"
+    user_term = "inline_source_url_list"
+    draft = "https://example.gov.au"
+    content_hash = stable_hash({"urls": [draft]})
+    written = await _save_composition_state(
+        service,
+        session_id,
+        CompositionStateData(
+            sources={
+                "z_sibling": _llm_generated_source(content_hash=stable_hash({"other": "source"})),
+                "primary": _llm_generated_source(content_hash=content_hash),
+                "legacy": 17,
+            },
+            nodes=[],
+            metadata_={"name": "Stored siblings", "description": ""},
+        ),
+        provenance="tool_call",
+    )
+    (restored,) = await service.get_state_versions(session_id)
+    assert restored == written
+    assert restored.sources is not None
+    assert list(restored.sources) == ["z_sibling", "primary", "legacy"]
+
+    event = await service.create_pending_interpretation_event(
+        session_id=session_id,
+        composition_state_id=restored.id,
+        affected_node_id=affected_node_id,
+        tool_call_id="call_source_review",
+        user_term=user_term,
+        kind=InterpretationKind.INVENTED_SOURCE,
+        llm_draft=draft,
+        model_identifier="anthropic/claude-opus-4-7",
+        model_version="2026-05-01",
+        provider="anthropic",
+        composer_skill_hash="a" * 64,
+    )
+    assert event.choice is InterpretationChoice.PENDING
+    patched_sources, nodes, prompt_hash = _resolve_invented_source(
+        restored,
+        event_id=str(event.id),
+        affected_node_id=affected_node_id,
+        user_term=user_term,
+        llm_draft=draft,
+        accepted_value=draft,
+    )
+
+    assert list(patched_sources) == list(restored.sources)
+    assert patched_sources["legacy"] == 17
+    assert patched_sources["legacy"] is restored.sources["legacy"]
+    assert patched_sources["z_sibling"] is restored.sources["z_sibling"]
+    assert patched_sources["primary"] is not restored.sources["primary"]
+    assert deep_thaw(restored.sources["primary"]) == _llm_generated_source(content_hash=content_hash)
+    patched_options = deep_thaw(patched_sources["primary"])["options"]
+    assert patched_options[SOURCE_AUTHORING_KEY]["review_event_id"] == str(event.id)
+    assert patched_options[INTERPRETATION_REQUIREMENTS_KEY][0]["accepted_artifact_hash"] == content_hash
+    assert nodes is restored.nodes
+    assert prompt_hash is None
+
+    with pytest.raises(CompositionRestoreError, match="source must be an object with text keys"):
+        state_from_record(replace(restored, sources=patched_sources))
+    async with _compose_operation(service, session_id) as context:
+        with pytest.raises(CompositionRestoreError, match="source must be an object with text keys"):
+            await service.resolve_interpretation_event(
+                session_id=session_id,
+                event_id=event.id,
+                choice=InterpretationChoice.ACCEPTED_AS_DRAFTED,
+                amended_value=None,
+                actor="user:alice",
+                session_operation_context=context,
+            )
+    assert await service.get_state_versions(session_id) == [restored]
+    assert await service.list_interpretation_events(session_id) == [event]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auto_resolve", [False, True], ids=["accepted", "opt-out"])
+async def test_invented_source_resolution_does_not_republish_malformed_nodes(service: SessionServiceImpl, auto_resolve: bool) -> None:
+    session_id = uuid4()
+    draft = "https://example.gov.au"
+    state = await _seed_state_with_source(
+        service,
+        session_id=session_id,
+        source=_llm_generated_source(content_hash=stable_hash({"urls": [draft]})),
+    )
+    with service._engine.begin() as conn:
+        conn.execute(
+            update(composition_states_table).where(composition_states_table.c.id == str(state.id)).values(nodes=envelope_state_column({}))
+        )
+        if auto_resolve:
+            conn.execute(update(sessions_table).where(sessions_table.c.id == str(session_id)).values(interpretation_review_disabled=True))
+    expected_versions = await service.get_state_versions(session_id)
+    event = None
+    async with _compose_operation(service, session_id) as context:
+        kwargs = {
+            "session_id": session_id,
+            "composition_state_id": state.id,
+            "affected_node_id": SOURCE_COMPONENT_ID,
+            "tool_call_id": "call_broken_sibling",
+            "user_term": "inline_source_url_list",
+            "kind": InterpretationKind.INVENTED_SOURCE,
+            "llm_draft": draft,
+            "model_identifier": "anthropic/claude-opus-4-7",
+            "model_version": "2026-05-01",
+            "provider": "anthropic",
+            "composer_skill_hash": "a" * 64,
+            "session_operation_context": context,
+        }
+        match = "Composition state nodes must be a list"
+        if auto_resolve:
+            with pytest.raises(ValueError, match=match):
+                await service.create_pending_interpretation_event(**kwargs)
+        else:
+            event = await service.create_pending_interpretation_event(**kwargs)
+            with pytest.raises(ValueError, match=match):
+                await service.resolve_interpretation_event(
+                    session_id=session_id,
+                    event_id=event.id,
+                    choice=InterpretationChoice.ACCEPTED_AS_DRAFTED,
+                    amended_value=None,
+                    actor="user:alice",
+                    session_operation_context=context,
+                )
+    assert await service.get_state_versions(session_id) == expected_versions
+    assert await service.list_interpretation_events(session_id) == ([] if event is None else [event])
 
 
 @pytest.mark.asyncio
@@ -4150,12 +4287,6 @@ async def test_resolve_round_trips_through_state_from_record_and_yaml(service) -
                 "prompt_template": "Rate how {{interpretation:cool}} this is.",
                 "model": "stub-model",
             },
-            "condition": None,
-            "routes": None,
-            "fork_to": None,
-            "branches": None,
-            "policy": None,
-            "merge": None,
         }
     ]
     with service._engine.begin() as conn:

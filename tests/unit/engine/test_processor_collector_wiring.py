@@ -365,7 +365,6 @@ class TestOpenerChildrenCarryTheCollectorCursor:
                 ),
                 node_id=opener_node,
                 child_items=child_items,
-                coalesce_node_id=None,
                 coalesce_name=None,
                 current_on_success_sink="default",
                 attempt_offset=0,

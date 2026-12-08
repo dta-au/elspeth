@@ -297,6 +297,7 @@ constraint-dependencies = [
     "oauthlib>=4,<5",
     "PyJWT>=2.15,<3",
     "virtualenv>=21.14.9",  # Security fixes for environment creation and discovery
+    "filelock>=4.3.0",  # Security fixes for published advisories
 ]
 
 [tool.uv.sources]
@@ -360,7 +361,7 @@ extend-immutable-calls = ["typer.Option", "typer.Argument"]
 [tool.ruff.lint.per-file-ignores]
 "tests/**/*.py" = ["T20"]  # Allow print in tests
 "scripts/**/*.py" = ["T20"]  # Allow print in CLI scripts
-".agents/skills/**/*.py" = ["T20"]  # Skill helper CLIs: print is the output channel the orchestrator parses
+".agents/skills/**/*.py" = ["T20"]  # Skill helper CLIs: print is their output channel
 ".claude/skills/**/*.py" = ["T20"]  # Symlinks into .agents/skills; kept so a resolved path is treated the same
 "evals/composer-parity/live_acceptance.py" = ["T20"]  # CLI oracle: print/stderr is the accept/reject output channel
 "evals/composer-battery/*.py" = ["T20"]  # CLI: print is the report/stderr output channel
@@ -485,12 +486,16 @@ disallow_incomplete_defs = false
 
 # === Pytest Configuration ===
 [tool.pytest.ini_options]
+# Strictness is set as ini options, not as addopts flags: pytest 9 applies the
+# --strict-* flags as ini overrides read before addopts is merged, so from
+# addopts they had no effect. `strict = true` is not used because it would also
+# turn on strict_xfail and strict_parametrization_ids.
+strict_markers = true
+strict_config = true
 testpaths = ["tests"]
 pythonpath = ["src", "elspeth-lints/src"]
 addopts = [
     "-ra",
-    "--strict-markers",
-    "--strict-config",
     "-m", "not slow and not stress and not performance and not testcontainer and not live_provider and not timing_sensitive",  # Remote-provider evidence is separately operator-gated
     # The default selection is the ordinary pre-merge gate (AGENTS.md), so it has to be
     # a run somebody can actually sit through. The marker expression above
@@ -513,6 +518,7 @@ markers = [
     "stress: marks tests as stress tests requiring ChaosLLM HTTP server (deselect with '-m \"not stress\"')",
     "composer_llm_eval: characterization/replay tests for the 2026-04-28 composer LLM evaluation scenarios",
     "chaosllm: Configure ChaosLLM server for the test (preset=None, **kwargs)",
+    "chaosweb: Configure ChaosWeb server for the test (preset=None, **kwargs)",
     "testcontainer: marks tests requiring Docker via testcontainers-python (deselect with '-m \"not testcontainer\"')",
     "timing_sensitive: tests that assert against a wall-clock deadline or spawn and kill real processes, fail when the host is busy while passing alone; run serially in their own CI job or locally with 'pytest tests/ -m timing_sensitive -n 0'",
     "fingerprint_baseline: Plan A baseline capture/verify across all elspeth-lints rules",
@@ -522,8 +528,11 @@ markers = [
     "live_dataverse: marks protected tests that cross a real Dataverse boundary",
     "terraform: marks tests that shell out to the terraform binary (deselect with '-m \"not terraform\"')",
 ]
-# Load .env file for integration tests (API keys)
-env_files = [".env"]
+# pytest-dotenv loads `.env` for integration tests (API keys) through its own
+# `env_files` default; tests/unit/cicd/test_pytest_strictness.py pins that
+# default by effect. The key is not set here: it belongs to the plugin, so
+# strict_config would refuse it in any run that disables the plugin
+# (`-p no:dotenv`).
 
 # === Coverage Configuration ===
 [tool.coverage.run]

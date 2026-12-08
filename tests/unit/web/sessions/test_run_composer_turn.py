@@ -34,6 +34,7 @@ from fastapi import FastAPI, HTTPException
 from structlog.testing import capture_logs
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
+from elspeth.contracts.composer_planner_audit import ComposerPlannerCode
 from elspeth.contracts.composer_progress import ComposerProgressEvent, ComposerProgressSink
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.async_workers import run_sync_in_worker
@@ -3101,7 +3102,7 @@ async def test_recompose_planner_failure_progress_uses_the_send_copy(tmp_path: P
     class _PlannerFailingComposer:
         async def compose(self, *args: Any, **kwargs: Any) -> ComposerResult:
             del args, kwargs
-            raise PipelinePlannerError("pricing is not configured", code="COST_UNAVAILABLE")
+            raise PipelinePlannerError("pricing is not configured", code=ComposerPlannerCode.COST_UNAVAILABLE)
 
     app.state.composer_service = _PlannerFailingComposer()
     session = await service.create_session("alice", "Planner", "local")

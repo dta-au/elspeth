@@ -185,7 +185,7 @@ def test_required_reason_refuses_already_redacted_cause(tmp_path: Path, payload_
         db.close()
 
 
-@pytest.mark.parametrize("corruption", [None, "message", "sink", "witness-id"])
+@pytest.mark.parametrize("corruption", [None, "message", "sink", "blank-sink", "witness-id"])
 def test_source_and_transform_causes_survive_cumulative_csv_rendering(tmp_path: Path, payload_store, monkeypatch, corruption) -> None:
     target = tmp_path / "failed_rows.csv"
     quarantine_reason = "Required case amount is unavailable."
@@ -214,6 +214,7 @@ def test_source_and_transform_causes_survive_cumulative_csv_rendering(tmp_path: 
                 changes = {
                     "message": {"pending_error_message": "Different cause."},
                     "sink": {"pending_sink_name": "foreign-sink"},
+                    "blank-sink": {"pending_sink_name": " "},
                     "witness-id": {"work_item_id": "f" * 64},
                 }
                 return (replace(items[0], **changes[corruption]),)
@@ -222,7 +223,8 @@ def test_source_and_transform_causes_survive_cumulative_csv_rendering(tmp_path: 
     monkeypatch.setattr(QueryRepository, "get_sink_error_handoffs", predecessor_evidence)
     try:
         if corruption is not None:
-            with pytest.raises(LandscapeRecordError, match=r"cause|membership"):
+            expected_error = "handoff disagrees" if corruption == "blank-sink" else r"cause|membership"
+            with pytest.raises(LandscapeRecordError, match=expected_error):
                 Orchestrator(db).run(config, graph=build_production_graph(config), payload_store=payload_store)
             assert predecessor_preimages
             assert target.read_bytes() == predecessor_preimages[0]

@@ -645,13 +645,13 @@ class WebSettings(BaseModel):
         default=_DEFAULT_PAYLOAD_STORE_RETENTION_DAYS,
         ge=1,
         description=(
-            "Payload retention in days surfaced by the audit-readiness "
-            "panel. Mirrors the core default sourced from "
+            "Payload retention in days. Accepted, but has no effect in "
+            "this release: payload purge is not available, so stored "
+            "payloads are kept, and the audit-readiness panel says so "
+            "rather than quoting this value. The default mirrors "
             "src/elspeth/core/config.py:PayloadStoreSettings.retention_days "
             "via _DEFAULT_PAYLOAD_STORE_RETENTION_DAYS (mechanical link, "
-            "not a hand-copied literal). The panel row is informational "
-            "only in Phase 2A — there is no user-stated requirement to "
-            "compare against yet."
+            "not a hand-copied literal)."
         ),
     )
 

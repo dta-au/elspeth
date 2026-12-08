@@ -1,0 +1,120 @@
+"""The CSV card describes the failure route each authoring path actually accepts."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from pathlib import Path
+
+import pytest
+
+from elspeth.plugins.infrastructure.config_base import PluginConfigError
+from elspeth.plugins.sources.csv_source import CSVSource
+from elspeth.web.composer.protocol import SchemaViolationCode, ToolArgumentError
+from elspeth.web.dependencies import create_catalog_service
+from tests.unit.web.composer.test_fork_repair_suggestion_size import _wire
+from tests.unit.web.composer.test_tools import (
+    _blob_operation,
+    _empty_state,
+    _session_engine_with_session,
+    _verbatim_blob_context,
+    execute_tool,
+)
+
+_HINT = (
+    "Raw CSV config and set_pipeline require on_validation_failure (a quarantine sink name or 'discard' for audited drops). "
+    "With set_source_from_blob, provide it for a new source or omit it to keep the existing source's route."
+)
+
+_CSV_OPTIONS = {"path": "rows.csv", "schema": {"mode": "observed"}}
+
+
+def _pipeline_arguments(route: str | None = None) -> dict[str, object]:
+    source: dict[str, object] = {"plugin": "csv", "on_success": "out", "options": _CSV_OPTIONS}
+    if route is not None:
+        source["on_validation_failure"] = route
+    return {
+        "source": source,
+        "nodes": [],
+        "edges": [],
+        "outputs": [
+            {
+                "sink_name": "out",
+                "plugin": "json",
+                "options": {"path": "out.json", "schema": {"mode": "observed"}},
+                "on_write_failure": "discard",
+            }
+        ],
+    }
+
+
+def test_list_sources_serves_the_csv_failure_route_hint() -> None:
+    result = execute_tool("list_sources", {}, _empty_state(), create_catalog_service(), validate_arguments=True)
+    assert result.success
+    [card] = [source for source in _wire("list_sources", result)["data"]["available"] if source["name"] == "csv"]
+    assert _HINT in card["composer_hints"]
+
+
+def test_raw_csv_config_requires_a_route_and_accepts_explicit_discard() -> None:
+    with pytest.raises(PluginConfigError, match="on_validation_failure"):
+        CSVSource(dict(_CSV_OPTIONS))
+    assert CSVSource({**_CSV_OPTIONS, "on_validation_failure": "discard"}).config["on_validation_failure"] == "discard"
+
+
+def test_set_pipeline_requires_a_route_even_when_replacing_an_existing_source() -> None:
+    catalog = create_catalog_service()
+    empty = _empty_state()
+    explicit = execute_tool("set_pipeline", _pipeline_arguments("discard"), empty, catalog, validate_arguments=True)
+    assert explicit.success, explicit.to_dict()
+    assert explicit.updated_state.sources["source"].on_validation_failure == "discard"
+    for state in (empty, explicit.updated_state):
+        with pytest.raises(ToolArgumentError) as refused:
+            execute_tool("set_pipeline", _pipeline_arguments(), state, catalog, validate_arguments=True, raise_schema_argument_errors=True)
+        assert [(v.loc, v.code) for v in refused.value.schema_violations] == [
+            (("source", "on_validation_failure"), SchemaViolationCode.MISSING)
+        ]
+
+
+def test_blob_binding_requires_a_new_route_but_preserves_an_existing_named_route(tmp_path: Path) -> None:
+    catalog = create_catalog_service()
+    empty = _empty_state()
+    seed = execute_tool("set_pipeline", _pipeline_arguments("out"), empty, catalog, validate_arguments=True)
+    assert seed.success, seed.to_dict()
+    assert seed.updated_state.sources["source"].on_validation_failure == "out"
+
+    engine, session_id = _session_engine_with_session()
+    try:
+        with _blob_operation(engine, session_id) as (authority, operation):
+            context = {
+                "data_dir": str(tmp_path),
+                "session_engine": engine,
+                "session_id": session_id,
+                "session_operation_authority": authority,
+                "session_operation_context": operation,
+                "validate_arguments": True,
+            }
+            content = "name\nAlice\n"
+            created = execute_tool(
+                "create_blob",
+                {"filename": "rows.csv", "mime_type": "text/csv", "content": content},
+                empty,
+                catalog,
+                **context,
+                **_verbatim_blob_context(engine, session_id, content),
+            )
+            assert created.success and isinstance(created.data, Mapping), created.to_dict()
+            arguments = {"blob_id": created.data["blob_id"], "on_success": "out", "options": {"schema": {"mode": "observed"}}}
+
+            refused = execute_tool("set_source_from_blob", arguments, empty, catalog, **context)
+            assert not refused.success
+            assert refused.updated_state is empty
+            assert refused.validation.errors[0].error_code == "failure_route_required"
+
+            preserved = execute_tool("set_source_from_blob", arguments, seed.updated_state, catalog, **context)
+            assert preserved.success, preserved.to_dict()
+            assert preserved.updated_state.sources["source"].on_validation_failure == "out"
+
+            explicit = execute_tool("set_source_from_blob", {**arguments, "on_validation_failure": "discard"}, empty, catalog, **context)
+            assert explicit.success, explicit.to_dict()
+            assert explicit.updated_state.sources["source"].on_validation_failure == "discard"
+    finally:
+        engine.dispose()

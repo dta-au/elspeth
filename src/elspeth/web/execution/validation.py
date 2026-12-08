@@ -25,6 +25,7 @@ only to be rejected pre-token at /execute.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -33,12 +34,14 @@ from uuid import UUID
 from elspeth.config_loading import load_settings_from_config_dict
 from elspeth.contracts.blobs import BlobRecord
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
+from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
-from elspeth.contracts.secrets import WebSecretResolver
+from elspeth.contracts.secrets import DeferredSecretValueValidation, WebSecretResolver
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.core.config import ElspethSettings, load_bounded_pipeline_yaml
 from elspeth.core.dag.graph import ExecutionGraph
 from elspeth.core.dag.models import EdgeContractError
+from elspeth.core.secrets import deferred_secret_value_validation
 from elspeth.engine.orchestrator.preflight import assemble_and_validate_pipeline_config
 from elspeth.plugins.infrastructure.runtime_factory import PluginBundle
 from elspeth.web.composer.state import (
@@ -472,6 +475,7 @@ def validate_pipeline(
     allow_pending_interpretation_placeholders: bool = False,
     session_id: str | None = None,
     mcp_root_authority: McpConfiguredRootAuthority | None = None,
+    deferred_secret_values: DeferredSecretValueValidation | None = None,
 ) -> ValidationResult:
     """Compatibility facade that captures patchable runtime dependencies per call."""
     dependencies = ValidationDependencies(
@@ -481,22 +485,26 @@ def validate_pipeline(
         build_graph=build_runtime_graph,
         validate_routes=assemble_and_validate_pipeline_config,
     )
-    return ValidationPipeline(dependencies, run_impl=_validate_pipeline_impl).run(
-        state,
-        settings,
-        yaml_generator,
-        plugin_snapshot=plugin_snapshot,
-        profile_registry=profile_registry,
-        catalog=catalog,
-        secret_service=secret_service,
-        secret_wiring_policy=secret_wiring_policy,
-        user_id=user_id,
-        blob_get_metadata=blob_get_metadata,
-        blob_get_content=blob_get_content,
-        allow_pending_interpretation_placeholders=allow_pending_interpretation_placeholders,
-        session_id=session_id,
-        mcp_root_authority=mcp_root_authority,
-    )
+    if deferred_secret_values is not None and secret_service is not None:
+        raise FrameworkBugError("Deferred secret validation cannot use a secret resolver")
+    scope = deferred_secret_value_validation(deferred_secret_values) if deferred_secret_values is not None else nullcontext()
+    with scope:
+        return ValidationPipeline(dependencies, run_impl=_validate_pipeline_impl).run(
+            state,
+            settings,
+            yaml_generator,
+            plugin_snapshot=plugin_snapshot,
+            profile_registry=profile_registry,
+            catalog=catalog,
+            secret_service=secret_service,
+            secret_wiring_policy=secret_wiring_policy,
+            user_id=user_id,
+            blob_get_metadata=blob_get_metadata,
+            blob_get_content=blob_get_content,
+            allow_pending_interpretation_placeholders=allow_pending_interpretation_placeholders,
+            session_id=session_id,
+            mcp_root_authority=mcp_root_authority,
+        )
 
 
 def _validate_pipeline_impl(

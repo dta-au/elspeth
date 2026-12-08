@@ -9,11 +9,11 @@ from hashlib import sha256
 from typing import Annotated, Any, Final, Literal, TypedDict, cast
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, StrictFloat, TypeAdapter
-from pydantic import ValidationError as PydanticValidationError
 
-from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+from elspeth.contracts.composer_state import EdgeType, NodeType
 from elspeth.contracts.enums import OutputMode
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.literal_values import literal_values
 from elspeth.core.config import RuntimeNodeName
 from elspeth.core.templates import MAX_JINJA_TEMPLATE_BYTES, template_size_refusal
 from elspeth.web.composer._producer_resolver import source_producer_id
@@ -23,7 +23,6 @@ from elspeth.web.composer.inventory_response_contracts import (
     PLUGIN_INVENTORY_RESPONSE_CONTRACT,
 )
 from elspeth.web.composer.plugin_policy_disclosure import ProhibitedPluginDisclosure
-from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.redaction import (
     ChangeSubstringArgumentsModel,
     InspectPromptTargetsArgumentsModel,
@@ -31,6 +30,7 @@ from elspeth.web.composer.redaction import (
     SpliceTransformArgumentsModel,
     _JsonInteger,
     _NodeTriggerModel,
+    _OmittableString,
     _PipelineName,
     _StrictTimeoutSeconds,
 )
@@ -38,9 +38,7 @@ from elspeth.web.composer.state import (
     CoalesceBranches,
     CompositionState,
     EdgeSpec,
-    EdgeType,
     NodeSpec,
-    NodeType,
     SourceSpec,
     ValidationEntry,
     _batch_aware_placement_error,
@@ -55,7 +53,10 @@ from elspeth.web.composer.tools._common import (
     _LLM_OPTIONS_OWNERSHIP_SCHEMA_NOTE,
     _STEP_DESCRIPTION_DESCRIPTION,
     EmptyToolArgumentsModel,
+    ExplicitNullFailureRoute,
     FailureRouteChoiceError,
+    FailureRouteIntent,
+    OmittedFailureRoute,
     ToolContext,
     ToolResult,
     _apply_merge_patch,
@@ -81,13 +82,14 @@ from elspeth.web.composer.tools._common import (
     _saved_graph_plugin_policy_failure,
     _saved_graph_rejection_result,
     _validate_aggregation_trigger,
-    _validate_mutation_arguments,
     _validate_transform_provider_config_path,
     _validate_transform_provider_config_policy,
     resolve_failure_route_choice,
     review_reconciliation_failure_message,
+    supplied_failure_route,
 )
 from elspeth.web.composer.tools._naming_disclosure import _disclose_node_name_constraints
+from elspeth.web.composer.tools.binding import bind_arguments
 from elspeth.web.composer.tools.blobs import (
     PROMPT_UNCHANGED_NODE_IDS_KEY,
     PROMPT_UNCHANGED_NOTE,
@@ -185,9 +187,8 @@ class _RemoveByIdArgumentsModel(BaseModel):
 class _SetMetadataPatchModel(BaseModel):
     # An omitted field is unchanged; read the supplied set with exclude_unset.
     # name refuses null and blank text: a set name is always a visible name.
-    # description admits null, which clears it to the empty default.
     name: _PipelineName = None
-    description: str | None = None
+    description: _OmittableString = None
 
     model_config = ConfigDict(extra="forbid")
 
@@ -244,18 +245,17 @@ def _transform_index_payload(context: ToolContext) -> _TransformIndexPayload:
 
 
 def _handle_list_transforms(
-    arguments: dict[str, Any],
+    _validated: EmptyToolArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    _validate_mutation_arguments(EmptyToolArgumentsModel, arguments, "list_transforms arguments")
     return _discovery_result(state, _transform_index_payload(context))
 
 
 _LIST_TRANSFORMS_DECLARATION = ToolDeclaration(
     name="list_transforms",
     response_contract=PLUGIN_INDEX_RESPONSE_CONTRACT,
-    handler=_handle_list_transforms,
+    binding=bind_arguments(EmptyToolArgumentsModel, _handle_list_transforms, label="list_transforms arguments"),
     kind=ToolKind.DISCOVERY,
     description=(
         "List available transform plugins as a selection index: each entry carries only `name`, "
@@ -275,11 +275,10 @@ _LIST_TRANSFORMS_DECLARATION = ToolDeclaration(
 
 
 def _handle_list_sinks(
-    arguments: dict[str, Any],
+    _validated: EmptyToolArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    _validate_mutation_arguments(EmptyToolArgumentsModel, arguments, "list_sinks arguments")
     return _discovery_result(
         state,
         {
@@ -292,7 +291,7 @@ def _handle_list_sinks(
 _LIST_SINKS_DECLARATION = ToolDeclaration(
     name="list_sinks",
     response_contract=PLUGIN_INVENTORY_RESPONSE_CONTRACT,
-    handler=_handle_list_sinks,
+    binding=bind_arguments(EmptyToolArgumentsModel, _handle_list_sinks, label="list_sinks arguments"),
     kind=ToolKind.DISCOVERY,
     description=(
         "List available sink plugins. Each entry carries its full `config_fields` "
@@ -315,7 +314,7 @@ _UPSERT_NODE_DECLARATION_JSON_SCHEMA: dict[str, Any] = {
         "id": {"type": "string", "description": "Unique node identifier."},
         "node_type": {
             "type": "string",
-            "enum": ["transform", "gate", "aggregation", "coalesce", "row_union", "queue", "collector"],
+            "enum": list(literal_values(NodeType)),
             "description": (
                 "Node kind. Choose transform for a per-row plugin, aggregation for a batch-aware plugin with optional triggers, "
                 "collector for a batch-aware plugin closing a declared EXPAND scope, gate for conditional routing or fan-out, "
@@ -481,19 +480,13 @@ _UPSERT_NODE_DECLARATION_JSON_SCHEMA: dict[str, Any] = {
 
 
 def _handle_upsert_node(
-    arguments: dict[str, Any],
+    validated: _UpsertNodeArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    # _execute_upsert_node validates arguments via _validate_mutation_arguments,
-    # which raises ToolArgumentError on Pydantic failure — a
-    # PydanticValidationError can never escape into this caller. Re-validation
-    # on the success branch is deterministic by the same model; we only need
-    # the validated.id to look up the post-mutation node for hint resolution.
-    result = _execute_upsert_node(arguments, state, context)
+    result = _execute_upsert_node(validated, state, context)
     if not result.success:
         return result
-    validated = _UpsertNodeArgumentsModel.model_validate(arguments)
     if validated.routing_only:
         # No configuration changed, so no catalogue configuration hints.
         return result
@@ -518,7 +511,7 @@ def _handle_upsert_node(
 
 _UPSERT_NODE_DECLARATION = ToolDeclaration(
     name="upsert_node",
-    handler=_handle_upsert_node,
+    binding=bind_arguments(_UpsertNodeArgumentsModel, _handle_upsert_node, label="upsert_node arguments"),
     kind=ToolKind.MUTATION,
     description=(
         "Add or update a pipeline node. "
@@ -560,16 +553,16 @@ _UPSERT_NODE_DECLARATION = ToolDeclaration(
 
 
 def _handle_upsert_edge(
-    arguments: dict[str, Any],
+    validated: _UpsertEdgeArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    return _execute_upsert_edge(arguments, state, context)
+    return _execute_upsert_edge(validated, state, context)
 
 
 _UPSERT_EDGE_DECLARATION = ToolDeclaration(
     name="upsert_edge",
-    handler=_handle_upsert_edge,
+    binding=bind_arguments(_UpsertEdgeArgumentsModel, _handle_upsert_edge, label="upsert_edge arguments"),
     kind=ToolKind.MUTATION,
     description=(
         "Add or update a connection between nodes. When the edge targets a sink, "
@@ -586,7 +579,7 @@ _UPSERT_EDGE_DECLARATION = ToolDeclaration(
             "to_node": {"type": "string", "description": "Destination node ID or sink name."},
             "edge_type": {
                 "type": "string",
-                "enum": ["on_success", "on_error", "route_true", "route_false", "fork"],
+                "enum": list(literal_values(EdgeType)),
                 "description": (
                     "Connection kind. Use on_success for a direct success relationship; on_error only from a transform or "
                     "aggregation to a sink; route_true or route_false for gate routes; fork for a gate fan-out relationship. "
@@ -613,16 +606,16 @@ _UPSERT_EDGE_DECLARATION = ToolDeclaration(
 
 
 def _handle_remove_node(
-    arguments: dict[str, Any],
+    validated: _RemoveByIdArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    return _execute_remove_node(arguments, state, context)
+    return _execute_remove_node(validated, state, context)
 
 
 _REMOVE_NODE_DECLARATION = ToolDeclaration(
     name="remove_node",
-    handler=_handle_remove_node,
+    binding=bind_arguments(_RemoveByIdArgumentsModel, _handle_remove_node, label="remove_node arguments"),
     kind=ToolKind.MUTATION,
     description="Remove a node and all its edges.",
     json_schema={
@@ -637,16 +630,16 @@ _REMOVE_NODE_DECLARATION = ToolDeclaration(
 
 
 def _handle_remove_edge(
-    arguments: dict[str, Any],
+    validated: _RemoveByIdArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    return _execute_remove_edge(arguments, state, context)
+    return _execute_remove_edge(validated, state, context)
 
 
 _REMOVE_EDGE_DECLARATION = ToolDeclaration(
     name="remove_edge",
-    handler=_handle_remove_edge,
+    binding=bind_arguments(_RemoveByIdArgumentsModel, _handle_remove_edge, label="remove_edge arguments"),
     kind=ToolKind.MUTATION,
     description="Remove an edge by ID.",
     json_schema={
@@ -661,21 +654,21 @@ _REMOVE_EDGE_DECLARATION = ToolDeclaration(
 
 
 def _handle_set_metadata(
-    arguments: dict[str, Any],
+    validated: _SetMetadataArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    return _execute_set_metadata(arguments, state, context)
+    return _execute_set_metadata(validated, state, context)
 
 
 _SET_METADATA_DECLARATION = ToolDeclaration(
     name="set_metadata",
-    handler=_handle_set_metadata,
+    binding=bind_arguments(_SetMetadataArgumentsModel, _handle_set_metadata, label="set_metadata arguments"),
     kind=ToolKind.MUTATION,
     description=(
-        "Update pipeline metadata (name and description only). Pass null or an empty string for description "
-        "to clear it; name cannot be cleared, only replaced. Result `changed_fields` lists the fields whose value changed. "
-        "When it is empty nothing changed, and `message` says so."
+        "Update pipeline metadata (name and description only). Omit description to leave it unchanged. "
+        "Pass an empty string to clear it. Name can only be replaced with a nonblank string. "
+        "Result `changed_fields` lists the fields whose values changed. When it is empty nothing changed, and `message` says so."
     ),
     json_schema={
         "type": "object",
@@ -686,7 +679,7 @@ _SET_METADATA_DECLARATION = ToolDeclaration(
                 "additionalProperties": False,
                 "properties": {
                     "name": {"type": "string", "description": "Pipeline name. Cannot be cleared; a pipeline always has a name."},
-                    "description": {"type": ["string", "null"]},
+                    "description": {"type": "string"},
                 },
             },
         },
@@ -758,12 +751,11 @@ def _execute_upsert_queue_node(
 
 
 def _execute_upsert_node(
-    args: dict[str, Any],
+    validated: _UpsertNodeArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
     """Add or update a pipeline node."""
-    validated = _validate_mutation_arguments(_UpsertNodeArgumentsModel, args, "upsert_node arguments")
     if validated.routing_only:
         return _execute_routing_only_upsert(validated, state)
     node_ref = f"node:{validated.id}"
@@ -804,11 +796,11 @@ def _execute_upsert_node(
     if node_type in ("transform", "aggregation"):
         try:
             on_error = resolve_failure_route_choice(
-                on_error,
-                supplied="on_error" in validated.model_fields_set,
+                supplied_failure_route(on_error)
+                if "on_error" in validated.model_fields_set
+                else OmittedFailureRoute(previous=prior_node.on_error if prior_node is not None else None),
                 field="on_error",
-                previous=prior_node.on_error if prior_node is not None else None,
-            )
+            ).value
         except FailureRouteChoiceError as exc:
             return _saved_graph_rejection_result(state, str(exc), error_code="failure_route_required", rejected_component=node_ref)
     elif node_type == "gate" and "on_error" not in validated.model_fields_set and prior_node is not None:
@@ -1247,7 +1239,10 @@ def _execute_routing_only_upsert(validated: _UpsertNodeArgumentsModel, state: Co
             error_code="routing_only_edit_invalid",
             rejected_component=node_ref,
         )
-    if "on_error" in supplied and validated.on_error is None:
+    failure_route = (
+        supplied_failure_route(validated.on_error) if "on_error" in supplied else OmittedFailureRoute(previous=existing.on_error)
+    )
+    if type(failure_route) is ExplicitNullFailureRoute:
         return _saved_graph_rejection_result(
             state,
             f"on_error: null is not a route. Give 'discard' or a sink name, or leave on_error out to keep '{existing.on_error}'.",
@@ -1256,12 +1251,7 @@ def _execute_routing_only_upsert(validated: _UpsertNodeArgumentsModel, state: Co
         )
     on_success = validated.on_success if "on_success" in supplied else existing.on_success
     try:
-        on_error = resolve_failure_route_choice(
-            validated.on_error,
-            supplied="on_error" in supplied,
-            field="on_error",
-            previous=existing.on_error,
-        )
+        on_error = resolve_failure_route_choice(failure_route, field="on_error").value
     except FailureRouteChoiceError as exc:
         return _saved_graph_rejection_result(state, str(exc), error_code="failure_route_required", rejected_component=node_ref)
     candidate = replace(existing, input=validated.input, on_success=on_success, on_error=on_error)
@@ -1590,12 +1580,11 @@ def _splice_topology_error(
 
 
 def _execute_splice_transform(
-    args: dict[str, Any],
+    validated: SpliceTransformArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
     """Atomically insert one transform on an existing direct linear path."""
-    validated = _validate_mutation_arguments(SpliceTransformArgumentsModel, args, "splice_transform arguments")
     predecessor_id = validated.predecessor_id
     successor_id = validated.successor_id
     node_args = validated.node
@@ -1643,7 +1632,11 @@ def _execute_splice_transform(
             plugin=node_args.plugin,
             input_name=existing.input,
             on_success=existing.on_success,
-            on_error=node_args.on_error if "on_error" in node_args.model_fields_set else existing.on_error,
+            failure_route=(
+                supplied_failure_route(node_args.on_error)
+                if "on_error" in node_args.model_fields_set
+                else OmittedFailureRoute(previous=existing.on_error)
+            ),
             options=node_args.options,
             existing_options=existing.options,
             description=node_args.description,
@@ -1747,7 +1740,7 @@ def _execute_splice_transform(
         plugin=node_args.plugin,
         input_name=predecessor_output,
         on_success=connection_name,
-        on_error=node_args.on_error,
+        failure_route=supplied_failure_route(node_args.on_error) if "on_error" in node_args.model_fields_set else OmittedFailureRoute(),
         options=node_args.options,
         description=node_args.description,
     )
@@ -1965,7 +1958,7 @@ def _splice_validation_rejection(
 
 
 def _execute_upsert_edge(
-    args: dict[str, Any],
+    validated: _UpsertEdgeArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
@@ -1976,7 +1969,6 @@ def _execute_upsert_edge(
     working pipeline.  Edges to non-output nodes are visual only.
     """
     del context  # unused; signature uniformity with the other handlers.
-    validated = _validate_mutation_arguments(_UpsertEdgeArgumentsModel, args, "upsert_edge arguments")
     from_node = validated.from_node
     to_node = validated.to_node
     edge_type = validated.edge_type
@@ -2074,13 +2066,12 @@ def _reconcile_graph_mutation_reviews(
 
 
 def _execute_remove_node(
-    args: dict[str, Any],
+    validated: _RemoveByIdArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
     """Remove a node and its edges."""
     del context  # unused; signature uniformity with the other handlers.
-    validated = _validate_mutation_arguments(_RemoveByIdArgumentsModel, args, "remove_node arguments")
     node_id = validated.id
 
     # Collect affected nodes before removal (edges that reference this node)
@@ -2103,13 +2094,12 @@ def _execute_remove_node(
 
 
 def _execute_remove_edge(
-    args: dict[str, Any],
+    validated: _RemoveByIdArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
     """Remove an edge."""
     del context  # unused; signature uniformity with the other handlers.
-    validated = _validate_mutation_arguments(_RemoveByIdArgumentsModel, args, "remove_edge arguments")
     edge_id = validated.id
 
     # Find the edge to get affected nodes
@@ -2131,22 +2121,20 @@ def _execute_remove_edge(
 
 
 def _execute_set_metadata(
-    args: dict[str, Any],
+    validated: _SetMetadataArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
     """Update pipeline metadata; the receipt names the fields whose value changed.
 
-    An omitted field is unchanged and a null description clears it to the
-    empty default. Every call writes a version, as before: an edit that
+    An omitted field is unchanged and an empty string clears the description.
+    Every admitted call writes a version, as before: an edit that
     changes nothing is still an edit, and the turn's required-control staging
     depends on it. A patch that changes nothing says so in the receipt
     instead of reading as a fresh change.
     """
     del context  # unused; signature uniformity with the other handlers.
-    validated = _validate_mutation_arguments(_SetMetadataArgumentsModel, args, "set_metadata arguments")
-    supplied = validated.patch.model_dump(exclude_unset=True)
-    patch = {field: "" if value is None else value for field, value in supplied.items()}
+    patch = validated.patch.model_dump(exclude_unset=True)
     current = {"name": state.metadata.name, "description": state.metadata.description}
     changed_fields = [field for field in ("name", "description") if field in patch and patch[field] != current[field]]
     new_state = state.with_metadata(patch)
@@ -2244,37 +2232,16 @@ def _queries_patch_omission_refusal(node_id: str, omitted: tuple[str, ...]) -> s
 
 
 def _execute_patch_node_options(
-    args: dict[str, Any],
+    validated: PatchNodeOptionsArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
     """Apply a merge-patch to a node's plugin options.
 
-    Tier-3 boundary: ``args`` is an LLM-supplied dict.  Validated via the
-    Pydantic redaction-bearing model :class:`PatchNodeOptionsArgumentsModel`
-    (the single source of truth for the argument schema — supersedes the
-    deleted ``_TOOL_REQUIRED_PATHS["patch_node_options"]`` entry in
-    ``service.py``, rev-3 N7 / rev-4 M1).
-
-    On :class:`pydantic.ValidationError` the handler re-raises as
-    :class:`ToolArgumentError` so the compose loop's ARG_ERROR routing at
-    ``service.py:2480`` receives the right exception class.
-
     Routing-key guard: :func:`_node_routing_option_patch_error` rejects
     routing-field keys in ``patch`` (on_error, on_success, input, routes,
-    fork_to).  This is a value-domain check that Pydantic cannot express;
-    it runs AFTER Pydantic validation — same discipline as
-    ``set_pipeline``'s blob_id/inline_blob mutual-exclusion check.
+    fork_to). This value-domain check runs after argument admission.
     """
-    try:
-        validated = PatchNodeOptionsArgumentsModel.model_validate(args)
-    except PydanticValidationError as exc:
-        raise ToolArgumentError(
-            argument="patch_node_options arguments",
-            expected="object conforming to PatchNodeOptionsArgumentsModel",
-            actual_type=type(exc).__name__,
-            category=ToolArgumentErrorCategory.MODEL_VALIDATION,
-        ) from exc
     node_id = validated.node_id
     return _apply_guarded_node_option_patch(node_id, validated.patch, state, context)
 
@@ -2555,6 +2522,10 @@ def _substring_refusal(state: CompositionState, message: str, code: str) -> Tool
     return _failure_result(state, message, error_code=code)
 
 
+def _invalid_change_substring_arguments(state: CompositionState) -> ToolResult:
+    return _substring_refusal(state, "Invalid exact-edit arguments; inspect the target and retry.", "invalid_arguments")
+
+
 def _utf8_bytes(value: str) -> bytes | None:
     try:
         return value.encode("utf-8", errors="strict")
@@ -2604,16 +2575,8 @@ def _apply_exact_substring_edits(text: str, edits: Sequence[Any]) -> tuple[str, 
     return current, total_replacements
 
 
-def _execute_change_substring(args: dict[str, object], state: CompositionState, context: ToolContext) -> ToolResult:
-    try:
-        validated = ChangeSubstringArgumentsModel.model_validate(args)
-    except PydanticValidationError:
-        return _substring_refusal(state, "Invalid exact-edit arguments; inspect the target and retry.", "invalid_arguments")
+def _execute_change_substring(validated: ChangeSubstringArgumentsModel, state: CompositionState, context: ToolContext) -> ToolResult:
     target = validated.target
-    if target.kind == "blob":
-        return _substring_refusal(
-            state, "File text editing is not supported yet; edit an inline prompt or use update_blob.", "blob_substring_not_supported"
-        )
     # Proposal acceptance already compares its captured base state ID with the
     # current DB record under the COMPOSE lease. Recheck the selected text hash
     # below as well; direct and preview calls receive the live state ID here.
@@ -2703,19 +2666,15 @@ def _execute_change_substring(args: dict[str, object], state: CompositionState, 
     return replace(result, data=metadata, applied_component=None)
 
 
-def _change_substring_effects(arguments: Mapping[str, Any]) -> ToolEffects:
-    target = arguments.get("target")
-    domains = (EffectDomain.GRAPH, EffectDomain.VALIDATION, EffectDomain.YAML, EffectDomain.INTERPRETATION)
-    if isinstance(target, Mapping) and target.get("kind") == "blob":
-        return ToolEffects(())
-    return ToolEffects(domains)
+def _substring_target_effects(_validated: ChangeSubstringArgumentsModel) -> ToolEffects:
+    return ToolEffects((EffectDomain.GRAPH, EffectDomain.VALIDATION, EffectDomain.YAML, EffectDomain.INTERPRETATION))
 
 
-def _inspect_prompt_targets(args: dict[str, object], state: CompositionState, context: ToolContext) -> ToolResult:
-    try:
-        validated = InspectPromptTargetsArgumentsModel.model_validate(args)
-    except PydanticValidationError:
-        return _substring_refusal(state, "Specify one node_id to inspect.", "invalid_arguments")
+def _invalid_prompt_target_arguments(state: CompositionState) -> ToolResult:
+    return _substring_refusal(state, "Specify one node_id to inspect.", "invalid_arguments")
+
+
+def _inspect_prompt_targets(validated: InspectPromptTargetsArgumentsModel, state: CompositionState, context: ToolContext) -> ToolResult:
     node_id = validated.node_id
     node = next((item for item in state.nodes if item.id == node_id), None)
     if node is None:
@@ -2766,7 +2725,12 @@ def _inspect_prompt_targets(args: dict[str, object], state: CompositionState, co
 
 _INSPECT_PROMPT_TARGETS_DECLARATION = ToolDeclaration(
     name="inspect_prompt_targets",
-    handler=_inspect_prompt_targets,
+    binding=bind_arguments(
+        InspectPromptTargetsArgumentsModel,
+        _inspect_prompt_targets,
+        label="inspect_prompt_targets arguments",
+        semantic_refusal=_invalid_prompt_target_arguments,
+    ),
     kind=ToolKind.DISCOVERY,
     response_contract=PROMPT_TARGETS_RESPONSE_CONTRACT,
     description="Inspect an LLM node's inline prompt text targets. Result `state_id` is the inspected composition revision; `targets` lists text targets. In each entry, `target` identifies the prompt option or text part, `length_chars` counts characters, `size_bytes` counts UTF-8 bytes, and `sha256` hashes those bytes. No prompt text or interpretation slot values are returned.",
@@ -2781,15 +2745,21 @@ _INSPECT_PROMPT_TARGETS_DECLARATION = ToolDeclaration(
 
 _CHANGE_SUBSTRING_DECLARATION = ToolDeclaration(
     name="change_substring",
-    handler=_execute_change_substring,
+    binding=bind_arguments(
+        ChangeSubstringArgumentsModel,
+        _execute_change_substring,
+        label="change_substring arguments",
+        effects=_substring_target_effects,
+        semantic_refusal=_invalid_change_substring_arguments,
+    ),
     kind=ToolKind.MUTATION,
-    description="Change exact text in one LLM prompt target. Inspect the target hash and state ID first. Each old substring must match once, counting overlapping starts; replace_all replaces left to right without rematching inserted text. File targets are declared but not supported yet. Prompt review reopens after a change; a term whose row is still resolved kept its definition. Result `target` identifies the edited text, `changed` reports whether it differs, `replacement_count` counts replacements, `length_chars` and `size_bytes` measure the result, and `sha256` hashes it. Inspect in a later tool batch to obtain the committed revision ID.",
+    description="Change exact text in one LLM prompt target. Inspect the target hash and state ID first. Each old substring must match once, counting overlapping starts; replace_all replaces left to right without rematching inserted text. Prompt review reopens after a change; a term whose row is still resolved kept its definition. Result `target` identifies the edited text, `changed` reports whether it differs, `replacement_count` counts replacements, `length_chars` and `size_bytes` measure the result, and `sha256` hashes it. Inspect in a later tool batch to obtain the committed revision ID.",
     json_schema={
         "type": "object",
         "properties": {
             "target": {
                 "type": "object",
-                "description": "One inline prompt text target, or a session file target (not supported yet).",
+                "description": "One inline prompt text target.",
                 "anyOf": [
                     {
                         "type": "object",
@@ -2809,12 +2779,6 @@ _CHANGE_SUBSTRING_DECLARATION = ToolDeclaration(
                             "part_index": {"type": "integer", "minimum": 0},
                         },
                         "required": ["kind", "node_id", "part_index"],
-                        "additionalProperties": False,
-                    },
-                    {
-                        "type": "object",
-                        "properties": {"kind": {"const": "blob"}, "blob_id": {"type": "string"}},
-                        "required": ["kind", "blob_id"],
                         "additionalProperties": False,
                     },
                 ],
@@ -2848,24 +2812,18 @@ _CHANGE_SUBSTRING_DECLARATION = ToolDeclaration(
         "required": ["target", "expected_sha256", "expected_state_id", "edits"],
         "additionalProperties": False,
     },
-    argument_effects=_change_substring_effects,
     augments_on_failure=True,
 )
 
 
 def _handle_patch_node_options(
-    arguments: dict[str, Any],
+    validated: PatchNodeOptionsArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    # _execute_patch_node_options validates arguments via the Pydantic model
-    # and re-raises as ToolArgumentError; PydanticValidationError cannot
-    # escape into this caller. Re-validation on the success branch is
-    # deterministic by the same model.
-    result = _execute_patch_node_options(arguments, state, context)
+    result = _execute_patch_node_options(validated, state, context)
     if not result.success:
         return result
-    validated = PatchNodeOptionsArgumentsModel.model_validate(arguments)
     node_id = validated.node_id
     node = next((n for n in result.updated_state.nodes if n.id == node_id), None)
     # Offensive programming: _execute_patch_node_options succeeded above, so
@@ -2887,7 +2845,7 @@ def _handle_patch_node_options(
 
 _PATCH_NODE_OPTIONS_DECLARATION = ToolDeclaration(
     name="patch_node_options",
-    handler=_handle_patch_node_options,
+    binding=bind_arguments(PatchNodeOptionsArgumentsModel, _handle_patch_node_options, label="patch_node_options arguments"),
     kind=ToolKind.MUTATION,
     description="Apply a shallow merge-patch to a node's options. Use this for option-only edits. "
     "Keys in the patch overwrite existing keys. "
@@ -2949,7 +2907,7 @@ def _prepare_transform_candidate(
     plugin: str | None,
     input_name: str,
     on_success: str | None,
-    on_error: str | None,
+    failure_route: FailureRouteIntent,
     options: Mapping[str, Any],
     existing_options: Mapping[str, Any] | None = None,
     trigger: Mapping[str, Any] | None = None,
@@ -2960,7 +2918,7 @@ def _prepare_transform_candidate(
     """Validate and prepare one transform candidate without mutating state."""
     node_ref = f"node:{node_id}"
     try:
-        on_error = resolve_failure_route_choice(on_error, supplied=True, field="on_error")
+        on_error = resolve_failure_route_choice(failure_route, field="on_error").value
     except FailureRouteChoiceError as exc:
         return _saved_graph_rejection_result(state, str(exc), error_code="failure_route_required", rejected_component=node_ref)
     if plugin is None:
@@ -3122,14 +3080,13 @@ def _prepare_transform_candidate(
 
 
 def _handle_splice_transform(
-    arguments: dict[str, Any],
+    validated: SpliceTransformArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    result = _execute_splice_transform(arguments, state, context)
+    result = _execute_splice_transform(validated, state, context)
     if not result.success:
         return result
-    validated = SpliceTransformArgumentsModel.model_validate(arguments)
     return _attach_post_call_hints(
         result,
         context.catalog,
@@ -3153,7 +3110,7 @@ def _splice_inserted_node_id_schema() -> dict[str, object]:
 
 _SPLICE_TRANSFORM_DECLARATION = ToolDeclaration(
     name="splice_transform",
-    handler=_handle_splice_transform,
+    binding=bind_arguments(SpliceTransformArgumentsModel, _handle_splice_transform, label="splice_transform arguments"),
     kind=ToolKind.MUTATION,
     description=(
         "Insert one transform between a predecessor and successor on an existing direct linear on_success path. "

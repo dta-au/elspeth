@@ -211,24 +211,20 @@ class TestCompositionStateRowUnion:
         assert restored == state
         assert restored.nodes[3].timeout_seconds == 2.5
 
-    def test_from_dict_normalizes_row_union_branch_list_to_identity_mapping(self) -> None:
-        node = NodeSpec.from_dict(
-            {
-                "id": "variant_union",
-                "node_type": "row_union",
-                "plugin": None,
-                "input": "control_branch",
-                "on_success": "union_out",
-                "on_error": None,
-                "options": {},
-                "branches": ["control_branch", "treatment_branch"],
-            }
-        )
-
-        assert node.branches == {
-            "control_branch": "control_branch",
-            "treatment_branch": "treatment_branch",
-        }
+    def test_from_dict_rejects_unwritten_row_union_branch_list(self) -> None:
+        with pytest.raises(ValueError, match="stored distinct row-union branches must be an object"):
+            NodeSpec.from_dict(
+                {
+                    "id": "variant_union",
+                    "node_type": "row_union",
+                    "plugin": None,
+                    "input": "control_branch",
+                    "on_success": "union_out",
+                    "on_error": None,
+                    "options": {},
+                    "branches": ["control_branch", "treatment_branch"],
+                }
+            )
 
     def test_direct_row_union_branch_list_normalizes_before_round_trip(self) -> None:
         row_union = self._row_union(
@@ -510,19 +506,21 @@ class TestCompositionStateRowUnion:
         error = next(error for error in result.errors if error.error_code == "row_union_name_invalid")
         assert error.component == f"node:{node_id}"
 
-    def test_malformed_row_union_branch_values_return_errors_without_sorting_type_error(self) -> None:
+    def test_malformed_stored_row_union_branch_values_are_refused_before_validate(self) -> None:
         payload = json.loads(json.dumps(self._state().to_dict()))
         row_union = next(node for node in payload["nodes"] if node["node_type"] == "row_union")
-        row_union["branches"] = {
-            "control_branch": 123,
-            "treatment_branch": "missing",
-        }
-        row_union["input"] = 123
+        row_union["branches"] = {"control_branch": 123, "treatment_branch": "missing"}
 
-        result = CompositionState.from_dict(payload).validate()
+        with pytest.raises(ValueError, match=r"node\.branches must have text values"):
+            CompositionState.from_dict(payload)
 
-        assert not result.is_valid
-        assert any(error.error_code == "row_union_branch_invalid" for error in result.errors)
+    def test_in_memory_row_union_reports_non_text_branch_values_during_validation(self) -> None:
+        branches: Any = {"control_branch": 123, "treatment_branch": "treatment_done"}
+        row_union = replace(self._row_union(), branches=branches)
+
+        result = self._state(row_union=row_union).validate()
+
+        assert any(error.error_code == "row_union_branch_invalid" for error in result.errors), result.errors
 
     def test_row_union_rejects_branch_aliases_from_multiple_fork_gates(self) -> None:
         # Single-branch gates: the pre-rule-2 overflow filler branches were

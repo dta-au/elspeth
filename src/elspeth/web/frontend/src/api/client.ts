@@ -1,4 +1,5 @@
 import { canonicalUuid, operationKind, validateComposerRecoveryBody, decodeComposerOperationAck, decodeComposerOperationSnapshot, decodeComposerOperationFailurePage } from "./composerOperationDecoder";
+import { keyedRunId } from "@/utils/executionKeys";
 import { authFetch, currentAuthGeneration, isCurrentAuthGeneration, responseOwnsCredential } from "./authSession";
 import { BLOB_LIST_MAX_FILES, BLOB_LIST_PAGE_SIZE, BlobListTruncatedError } from "./blobListing";
 // ============================================================================
@@ -321,6 +322,7 @@ function buildApiError(status: number, errorBody: unknown, statusText: string, s
     // responses.
     let detail = statusText;
     let errorType: string | undefined;
+    let earlierReleaseConversation: ApiError["earlier_release_conversation"];
     let currentState: string | undefined;
     let unavailableStateHead: ApiError["unavailable_state_head"];
     let storageQuota: ApiError["storage_quota"];
@@ -357,6 +359,12 @@ function buildApiError(status: number, errorBody: unknown, statusText: string, s
         [body, nestedDetail],
         ["error_type", "error_code", "refusal", "code", "kind"],
       );
+      if (status === 409 && ownField(nestedDetail, "code") === "session_conversation_earlier_release") {
+        const message = ownField(nestedDetail, "message");
+        if (typeof message === "string" && message.trim().length > 0) {
+          earlierReleaseConversation = message;
+        }
+      }
       currentState = firstStringField([body, nestedDetail], ["current_state"]);
       if (status === 409 && errorType === "composition_state_unavailable") {
         const stateId = firstStringField([body, nestedDetail], ["state_id"]);
@@ -541,6 +549,7 @@ function buildApiError(status: number, errorBody: unknown, statusText: string, s
       status: status,
       detail,
       error_type: errorType,
+      ...(earlierReleaseConversation === undefined ? {} : { earlier_release_conversation: earlierReleaseConversation }),
       current_state: currentState,
       unavailable_state_head: unavailableStateHead,
       storage_quota: storageQuota,
@@ -1429,7 +1438,13 @@ export async function executePipeline(
   fanoutAck?: ExecutionFanoutAck,
   secretAck?: ExecutionSecretAck,
   stateId?: string,
+  executionKey?: string,
 ): Promise<{ run_id: string }> {
+  const expectedRunId = executionKey === undefined ? null : keyedRunId(sessionId, executionKey);
+  if (executionKey !== undefined) {
+    if (!stateId) throw new Error("A keyed execution requires a reviewed state ID.");
+    if (expectedRunId === null) throw new Error("A keyed execution requires a valid session ID and execution key.");
+  }
   const params = new URLSearchParams();
   if (stateId) {
     params.set("state_id", stateId);
@@ -1439,10 +1454,11 @@ export async function executePipeline(
     method: "POST",
     headers: authHeaders("application/json"),
   };
-  if (fanoutAck || secretAck) {
+  if (fanoutAck || secretAck || executionKey) {
     // Both guards can fire on one run; an acknowledged re-send must carry
     // every token acquired so far, never just the most recent one.
     const body: Record<string, string> = {};
+    if (executionKey) body.execution_key = executionKey;
     if (fanoutAck) {
       body.fanout_ack_token = fanoutAck.token;
     }
@@ -1452,7 +1468,12 @@ export async function executePipeline(
     init.body = JSON.stringify(body);
   }
   const response = await authFetch(`/api/sessions/${sessionId}/execute${query}`, init);
-  return parseResponse<{ run_id: string }>(response);
+  const run = await parseResponse<{ run_id?: unknown } | null>(response);
+  const runId = canonicalUuid(run?.run_id);
+  if (expectedRunId !== null && runId !== expectedRunId) {
+    throw new Error("Execution confirmation identifies a different run.");
+  }
+  return { run_id: runId };
 }
 
 /** Get the status of a specific run. */

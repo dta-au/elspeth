@@ -94,6 +94,14 @@ def _wait_behind_item(
         event.remove(db.engine, "begin", capture_pid)
 
 
+# The issued lease must outlast the product's issue-to-commit guard on a loaded
+# host: its precommit reserve is min(1 s, 10% of the lease), so 10 s leaves a
+# 9 s tail. The expiry check below stays discriminating: a clock read before the
+# 1.2 s item-lock wait gives at most released_at + 8.8 s.
+_ISSUED_LEASE_SECONDS = 10
+
+
+@pytest.mark.timing_sensitive
 @pytest.mark.parametrize("verb", ["ready", "pending_sink", "heartbeat"])
 def test_issuance_uses_fresh_time_after_actual_item_lock(postgres_url: str, verb: str) -> None:
     with LandscapeDB.from_url(postgres_url) as db:
@@ -122,7 +130,9 @@ def test_issuance_uses_fresh_time_after_actual_item_lock(postgres_url: str, verb
                         pending_path="default_flow",
                     )
                 )
-            operation = partial(repo.claim_pending_sink, coordination_token=authority, lease_owner="leader", lease_seconds=2)
+            operation = partial(
+                repo.claim_pending_sink, coordination_token=authority, lease_owner="leader", lease_seconds=_ISSUED_LEASE_SECONDS
+            )
         elif verb == "heartbeat":
             claimed = repo.claim_ready(member_token=member, lease_owner="worker", lease_seconds=1)
             assert claimed is not None
@@ -131,10 +141,10 @@ def test_issuance_uses_fresh_time_after_actual_item_lock(postgres_url: str, verb
                 member_token=member,
                 work_item_id=item.work_item_id,
                 lease_owner="worker",
-                lease_seconds=2,
+                lease_seconds=_ISSUED_LEASE_SECONDS,
             )
         else:
-            operation = partial(repo.claim_ready, member_token=member, lease_owner="worker", lease_seconds=2)
+            operation = partial(repo.claim_ready, member_token=member, lease_owner="worker", lease_seconds=_ISSUED_LEASE_SECONDS)
         result, released_at = _wait_behind_item(db, item, operation)
         assert not isinstance(result, BaseException), repr(result)
         with db.engine.connect() as conn:
@@ -144,8 +154,8 @@ def test_issuance_uses_fresh_time_after_actual_item_lock(postgres_url: str, verb
                 .one()
             )
             expiry = persisted["lease_expires_at"]
-            assert expiry >= released_at + timedelta(seconds=1.9), "item wait consumed the newly issued lease"
-            assert expiry == persisted["updated_at"] + timedelta(seconds=2)
+            assert expiry >= released_at + timedelta(seconds=_ISSUED_LEASE_SECONDS - 0.1), "item wait consumed the newly issued lease"
+            assert expiry == persisted["updated_at"] + timedelta(seconds=_ISSUED_LEASE_SECONDS)
             if verb == "heartbeat":
                 assert claimed.lease_expires_at is not None and claimed.lease_expires_at < released_at
                 assert result == expiry

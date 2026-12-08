@@ -72,8 +72,8 @@ def prompt_bindings_for_blob(state: CompositionStateRecord | None, blob: BlobRec
         else:
             mixed = True
 
-    for source in (state.source, state.sources, state.outputs):
-        if references(source):
+    for components in (state.sources, state.outputs):
+        if references(components):
             mixed = True
     for raw_node in state.nodes or ():
         node_id = raw_node["id"]

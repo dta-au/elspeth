@@ -344,6 +344,21 @@ def test_authoring_serializer_fails_loudly_on_owned_requirement_contract_violati
         common_tools._serialize_authoring_options({})
 
 
+@pytest.mark.parametrize("malformed", [None, 7, {"unexpected": "row"}, "not an array"])
+def test_authoring_serializer_refuses_non_array_owned_requirements(
+    monkeypatch: pytest.MonkeyPatch,
+    malformed: object,
+) -> None:
+    monkeypatch.setattr(
+        common_tools,
+        "serialize_authoring_review_options",
+        lambda _options: {INTERPRETATION_REQUIREMENTS_KEY: malformed},
+    )
+
+    with pytest.raises(TypeError, match="Authoring interpretation requirements must be an array"):
+        common_tools._serialize_authoring_options({})
+
+
 _MALFORMED_PRESENT_VALUES: Final[tuple[Any, ...]] = (
     None,
     {},
@@ -1416,7 +1431,6 @@ def test_public_composition_mutations_reject_preexisting_output_review_metadata(
 
 
 def test_composition_gate_registry_covers_every_public_state_mutation() -> None:
-    from elspeth.web.composer.redaction import SetPipelineArgumentsModel
     from elspeth.web.composer.tools._registry import (
         _MUTATION_TOOL_NAMES,
         _REGISTERED_TOOLS,
@@ -1424,18 +1438,13 @@ def test_composition_gate_registry_covers_every_public_state_mutation() -> None:
         resolve_tool_effects,
     )
     from elspeth.web.composer.tools.declarations import EffectDomain
+    from tests.unit.web.composer.test_tool_path_parity import FIXTURES
 
-    pipeline_arguments = {
-        "source": {"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard"},
-        "nodes": [],
-        "edges": [],
-        "outputs": [],
-    }
-    SetPipelineArgumentsModel.model_validate(pipeline_arguments)
+    arguments_by_name = {fixture.tool_name: fixture.valid_arguments for fixture in FIXTURES}
     covered = frozenset(
         decl.name
         for decl in _REGISTERED_TOOLS
-        if EffectDomain.GRAPH in resolve_tool_effects(decl.name, pipeline_arguments if decl.name == "set_pipeline" else {}).domains
+        if EffectDomain.GRAPH in resolve_tool_effects(decl.name, arguments_by_name[decl.name]).domains
     )
 
     assert covered == (

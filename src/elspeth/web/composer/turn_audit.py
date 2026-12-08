@@ -69,12 +69,7 @@ def _serialize_response_via_walker(
             response_payload = result.to_dict()
         if outcome.call.function.name not in MANIFEST:
             return canonical_json(unknown_tool_response_redaction())
-        redacted = redact_tool_call_response(
-            tool_name=outcome.call.function.name,
-            response=response_payload,
-            telemetry=telemetry,
-        )
-        return canonical_json(redacted)
+        return canonical_json(redact_tool_call_response(outcome.call.function.name, response_payload, telemetry=telemetry))
     status = ComposerToolStatus.ARG_ERROR if failure_status is None else failure_status
     if status is not ComposerToolStatus.ARG_ERROR:
         return canonical_json(
@@ -192,7 +187,17 @@ def build_rejection_records(tool_outcomes: tuple[_ToolOutcome, ...]) -> tuple[Re
             )
         elif isinstance(outcome.response, ToolResult) and not outcome.response.success:
             errors = outcome.response.validation.errors
-            primary = next((entry for entry in errors if entry.error_code), errors[0] if errors else None)
+            # The refusal that failed the call leads ``errors`` as a
+            # ``rejected_mutation`` entry; the entries after it describe the
+            # unchanged draft. Record that refusal exactly as its producer
+            # stamped it, coded or not: a later coded entry is a standing-graph
+            # error, not why this call was refused. Only a failure with no
+            # leading refusal falls back to its first coded entry.
+            primary = (
+                errors[0]
+                if errors and errors[0].component == "rejected_mutation"
+                else next((entry for entry in errors if entry.error_code), errors[0] if errors else None)
+            )
             records.append(
                 RejectionRecord(
                     tool_call_id=outcome.call.id,
@@ -429,7 +434,12 @@ async def persist_turn_audit(
             raise AuditIntegrityError("Compose turn audit persistence requires exact session operation authority")
         if sessions_service is None:
             raise RuntimeError("sessions_service not wired")
-        from elspeth.web.composer.audit_storage import _validated_canonical_mapping_pair, private_failure_evidence
+        from elspeth.web.composer.audit_storage import (
+            _validate_refusal_result,
+            _validate_successful_result,
+            _validated_canonical_mapping_pair,
+            private_failure_evidence,
+        )
         from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence, diagnostic_evidence_identity
 
         authorings = {authoring.tool_call_id: authoring for authoring in private_authorings}
@@ -450,10 +460,17 @@ async def persist_turn_audit(
                 raise AuditIntegrityError("private tool checkpoint invocation names another tool")
             if invocation.private_authoring is not None and invocation.private_authoring != authoring:
                 raise AuditIntegrityError("private tool checkpoint receipt differs from its invocation")
-            if invocation.result_canonical is not None:
+            if invocation.status is ComposerToolStatus.FAILED:
+                _validate_refusal_result(invocation)
+                if outcome.error_category is not None or outcome.post_version != outcome.pre_version:
+                    raise AuditIntegrityError("Completed tool refusal has inconsistent turn outcome metadata")
+            elif invocation.result_canonical is not None:
                 if invocation.result_hash is None:
                     raise AuditIntegrityError("private tool checkpoint result has no binding")
-                _validated_canonical_mapping_pair(invocation.result_canonical, invocation.result_hash, label="private checkpoint result")
+                checkpoint_result = _validated_canonical_mapping_pair(
+                    invocation.result_canonical, invocation.result_hash, label="private checkpoint result"
+                )
+                _validate_successful_result(invocation.status, checkpoint_result)
             elif invocation.result_hash is not None:
                 raise AuditIntegrityError("private tool checkpoint absent result has a hash")
             private_tool_evidence.append(

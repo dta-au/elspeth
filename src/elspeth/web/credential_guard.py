@@ -34,6 +34,7 @@ from elspeth.web.credential_scan import CredentialScanSurface, scan_best_effort
 from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields
 
 if TYPE_CHECKING:
+    from elspeth.contracts.composer_state import CompositionJsonObject
     from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMProviderMetadata
     from elspeth.web.composer.state import CompositionState
 
@@ -362,7 +363,9 @@ def credential_material_tool_arguments_projection(
         if len(matches) != 1 or matches[0].node_type != "transform" or matches[0].plugin != "field_mapper":
             return projected
         serialized_nodes = credential_state.to_dict()["nodes"]
-        stored = next(node["options"] for node in serialized_nodes if node["id"] == node_id)
+        # ``to_dict`` writes options only through the JSON-object projection,
+        # which refuses anything that is not a text-keyed object.
+        stored: CompositionJsonObject = next(node["options"] for node in serialized_nodes if node["id"] == node_id)
         merged = dict(stored)
         for key, value in patch.items():
             if value is None:
@@ -379,19 +382,6 @@ def credential_material_tool_arguments_projection(
         return projected
     if tool_name in {"create_blob", "update_blob"} and "content" in projected:
         projected["content"] = _OUT_OF_SCOPE_DATA_PLANE_CONTENT
-        return projected
-    if (
-        tool_name == "change_substring"
-        and type(projected.get("target")) is dict
-        and projected["target"].get("kind") == "blob"
-        and type(projected.get("edits")) is list
-    ):
-        projected["edits"] = [
-            {key: (_OUT_OF_SCOPE_DATA_PLANE_CONTENT if key in {"old", "replacement"} else value) for key, value in edit.items()}
-            if type(edit) is dict
-            else edit
-            for edit in projected["edits"]
-        ]
         return projected
     if tool_name not in {"set_pipeline", "emit_pipeline_proposal"}:
         return projected

@@ -16,6 +16,7 @@ import yaml
 from pydantic import SecretBytes
 
 from elspeth.config_loading import load_settings_from_yaml_string
+from elspeth.contracts import SourceProtocol
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
 from elspeth.contracts.enums import RunMode
 from elspeth.core.config import ElspethSettings, load_bounded_pipeline_yaml, resolve_config
@@ -1073,12 +1074,12 @@ def test_runtime_factory_includes_sources_in_the_value_source_gate(
 
     settings = load_settings_from_yaml_string(_minimal_csv_pipeline_yaml(tmp_path))
     original = orchestrator_preflight.validate_value_source_compliance
-    observed_sources: list[dict[str, object]] = []
+    observed_sources: list[dict[str, SourceProtocol]] = []
 
     def record_value_source_inputs(
         transforms: Sequence[Any],
         *,
-        sources: Mapping[str, object] | None = None,
+        sources: Mapping[str, SourceProtocol] | None = None,
     ) -> None:
         assert sources is not None
         observed_sources.append(dict(sources))

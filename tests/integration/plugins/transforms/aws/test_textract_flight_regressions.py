@@ -1,0 +1,188 @@
+"""Textract retries and replay retain the producing HeadBucket flight."""
+
+import json
+import time
+
+import pytest
+import yaml
+from botocore.exceptions import ClientError
+from tests.integration.plugins.transforms.aws.test_textract_document_analysis_pipeline import (
+    _FakeS3SDK,
+    _FakeTextractSDK,
+    _settings_document,
+)
+
+from elspeth.cli_helpers import instantiate_plugins_from_config
+from elspeth.config_loading import load_settings
+from elspeth.core.dag import ExecutionGraph
+from elspeth.core.landscape import LandscapeDB
+from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.engine.orchestrator import Orchestrator
+from elspeth.engine.orchestrator.preflight import assemble_and_validate_pipeline_config
+from elspeth.plugins.transforms.aws.textract_document_analysis import AWSTextractDocumentAnalysis
+
+_real_monotonic = time.monotonic
+
+
+class _JumpingMonotonicClock:
+    """The Textract plugin's monotonic clock in a test: real time plus the jumps the test makes."""
+
+    def __init__(self) -> None:
+        self._offset = 0.0
+
+    def monotonic(self) -> float:
+        return _real_monotonic() + self._offset
+
+    def jump(self, seconds: float) -> None:
+        self._offset += seconds
+
+
+@pytest.mark.parametrize("stage", ["head", "start", "poll"])
+def test_real_retry_attempts_have_replayable_flight_bindings(tmp_path, monkeypatch, stage):
+    settings_path, _ = _settings_document(tmp_path)
+    document = yaml.safe_load(settings_path.read_text())
+    document["retry"] = {"max_attempts": 2, "initial_delay_seconds": 0.01, "max_delay_seconds": 0.1}
+    settings_path.write_text(yaml.safe_dump(document))
+    poll_timeout_seconds = document["transforms"][0]["options"]["poll_timeout_seconds"]
+    clock = _JumpingMonotonicClock()
+    if stage == "poll":
+        monkeypatch.setattr("elspeth.plugins.transforms.aws.textract_document_analysis.time", clock)
+    s3 = _FakeS3SDK()
+    textract = _FakeTextractSDK()
+    target, method = (
+        (s3, "head_bucket") if stage == "head" else (textract, "get_document_analysis" if stage == "poll" else "start_document_analysis")
+    )
+    original = (
+        s3.head_bucket if stage == "head" else textract.get_document_analysis if stage == "poll" else textract.start_document_analysis
+    )
+    attempts = []
+
+    def fail_once(**kwargs):
+        attempts.append(kwargs)
+        if (stage == "poll" and len(textract.start_requests) == 1) or (stage != "poll" and len(attempts) == 1):
+            if stage == "poll":
+                # The first attempt's throttled poll outlasts its whole poll deadline, so the
+                # plugin escalates to a row retry by the clock it reads, not by host load.
+                clock.jump(poll_timeout_seconds)
+            raise ClientError(
+                {"Error": {"Code": "ThrottlingException", "Message": "transient"}, "ResponseMetadata": {"HTTPStatusCode": 503}}, method
+            )
+        return original(**kwargs)
+
+    monkeypatch.setattr(target, method, fail_once)
+    monkeypatch.setattr("elspeth.plugins.transforms.aws.textract_document_analysis.build_textract_sdk_client", lambda **kwargs: textract)
+    monkeypatch.setattr("elspeth.plugins.transforms.aws.textract_document_analysis.build_s3_head_bucket_sdk_client", lambda **kwargs: s3)
+    settings = load_settings(settings_path)
+    bundle = instantiate_plugins_from_config(settings)
+    graph = ExecutionGraph.from_plugin_instances(
+        sources=bundle.sources,
+        source_settings_map=bundle.source_settings_map,
+        transforms=bundle.transforms,
+        sinks=bundle.sinks,
+        aggregations=bundle.aggregations,
+        gates=list(settings.gates),
+        coalesce_settings=list(settings.coalesce),
+        queues=settings.queues,
+    )
+    pipeline = assemble_and_validate_pipeline_config(
+        sources=bundle.sources,
+        transforms=bundle.transforms,
+        sinks=bundle.sinks,
+        aggregations=bundle.aggregations,
+        settings=settings,
+        graph=graph,
+        sink_effect_modes=bundle.sink_effect_modes,
+    )
+    db = LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}")
+    store = FilesystemPayloadStore(tmp_path / "payloads")
+    result = Orchestrator(db).run(pipeline, graph=graph, settings=settings, payload_store=store)
+    assert result.rows_succeeded == 1
+    assert len(attempts) >= 2 if stage == "poll" else len(attempts) == 2
+    read = RecorderFactory.read_only(db, payload_store=store)
+    row = read.query.get_rows(result.run_id)[0]
+    token = read.query.get_tokens(row.row_id)[0]
+    node_id = graph.get_transform_id_map()[0]
+    states = sorted((s for s in read.query.get_node_states_for_token(token.token_id) if s.node_id == node_id), key=lambda s: s.attempt)
+    assert [s.attempt for s in states] == [0, 1]
+    assert states[0].state_id != states[1].state_id
+    failed_reason = json.loads(states[0].error_json)
+    assert failed_reason.get("context", {}).get("flight_id") == states[0].state_id
+    success_flight = AWSTextractDocumentAnalysis._source_bucket_region_flight_id(states[1])
+    assert success_flight == states[1 if stage == "head" else 0].state_id
+    assert AWSTextractDocumentAnalysis._source_bucket_region_flight_id(states[0]) == states[0].state_id
+    document["run_mode"] = "replay"
+    document["replay_from"] = result.run_id
+    document["concurrency"] = {"max_workers": 1}
+    settings_path.write_text(yaml.safe_dump(document))
+    replay_settings = load_settings(settings_path)
+    replay_bundle = instantiate_plugins_from_config(replay_settings)
+    replay_graph = ExecutionGraph.from_plugin_instances(
+        sources=replay_bundle.sources,
+        source_settings_map=replay_bundle.source_settings_map,
+        transforms=replay_bundle.transforms,
+        sinks=replay_bundle.sinks,
+        aggregations=replay_bundle.aggregations,
+        gates=list(replay_settings.gates),
+        coalesce_settings=list(replay_settings.coalesce),
+        queues=replay_settings.queues,
+    )
+    replay_pipeline = assemble_and_validate_pipeline_config(
+        sources=replay_bundle.sources,
+        transforms=replay_bundle.transforms,
+        sinks=replay_bundle.sinks,
+        aggregations=replay_bundle.aggregations,
+        settings=replay_settings,
+        graph=replay_graph,
+        sink_effect_modes=replay_bundle.sink_effect_modes,
+    )
+    replay_result = Orchestrator(db).run(replay_pipeline, graph=replay_graph, settings=replay_settings, payload_store=store)
+    assert replay_result.rows_succeeded == 1
+
+
+def test_replay_of_replay_has_local_flight_identity(tmp_path, monkeypatch):
+    settings_path, _ = _settings_document(tmp_path)
+    textract, s3 = _FakeTextractSDK(), _FakeS3SDK()
+    monkeypatch.setattr("elspeth.plugins.transforms.aws.textract_document_analysis.build_textract_sdk_client", lambda **kwargs: textract)
+    monkeypatch.setattr("elspeth.plugins.transforms.aws.textract_document_analysis.build_s3_head_bucket_sdk_client", lambda **kwargs: s3)
+    db = LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}")
+    store = FilesystemPayloadStore(tmp_path / "payloads")
+    previous = None
+    for _generation in range(3):
+        document = yaml.safe_load(settings_path.read_text())
+        document["concurrency"] = {"max_workers": 1}
+        if previous is not None:
+            document["run_mode"] = "replay"
+            document["replay_from"] = previous
+        settings_path.write_text(yaml.safe_dump(document))
+        settings = load_settings(settings_path)
+        bundle = instantiate_plugins_from_config(settings)
+        graph = ExecutionGraph.from_plugin_instances(
+            sources=bundle.sources,
+            source_settings_map=bundle.source_settings_map,
+            transforms=bundle.transforms,
+            sinks=bundle.sinks,
+            aggregations=bundle.aggregations,
+            gates=list(settings.gates),
+            coalesce_settings=list(settings.coalesce),
+            queues=settings.queues,
+        )
+        pipeline = assemble_and_validate_pipeline_config(
+            sources=bundle.sources,
+            transforms=bundle.transforms,
+            sinks=bundle.sinks,
+            aggregations=bundle.aggregations,
+            settings=settings,
+            graph=graph,
+            sink_effect_modes=bundle.sink_effect_modes,
+        )
+        result = Orchestrator(db).run(pipeline, graph=graph, settings=settings, payload_store=store)
+        assert result.rows_succeeded == 1
+        previous = result.run_id
+        read = RecorderFactory.read_only(db, payload_store=store)
+        row = read.query.get_rows(result.run_id)[0]
+        token = read.query.get_tokens(row.row_id)[0]
+        node_id = graph.get_transform_id_map()[0]
+        state = next(s for s in read.query.get_node_states_for_token(token.token_id) if s.node_id == node_id)
+        reason = json.loads(state.success_reason_json)
+        assert reason["metadata"]["bucket_region_verification"].get("flight_id") == state.state_id

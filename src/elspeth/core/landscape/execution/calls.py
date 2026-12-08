@@ -1461,6 +1461,40 @@ class CallAuditRepository:
         candidates = self._ops.execute_fetchall(query.order_by(calls_table.c.call_index, calls_table.c.call_id))
         return [self._call_loader.load(row) for row in candidates]
 
+    def source_state_id_for_current_state(self, *, source_run_id: str, current_state_id: str) -> str:
+        """Match a row's source state without requiring an external call."""
+        current = self._ops.execute_fetchone(
+            select(
+                node_states_table.c.token_id,
+                node_states_table.c.run_id,
+                tokens_table.c.row_id,
+                node_states_table.c.node_id,
+                node_states_table.c.step_index,
+                node_states_table.c.attempt,
+                rows_table.c.source_node_id,
+                rows_table.c.source_row_index,
+                rows_table.c.run_id.label("row_run_id"),
+            )
+            .join(tokens_table, node_states_table.c.token_id == tokens_table.c.token_id)
+            .join(rows_table, tokens_table.c.row_id == rows_table.c.row_id)
+            .where(node_states_table.c.state_id == current_state_id)
+        )
+        if current is None or current.row_run_id != current.run_id:
+            raise AuditIntegrityError("current state is missing or cross-run for source state lookup")
+        lineage = self._token_lineage_hash(current.token_id, current.run_id, current.row_id)
+        index = self._source_parent_index(
+            source_run_id=source_run_id,
+            node_id=current.node_id,
+            step_index=current.step_index,
+            attempt=current.attempt,
+            source_node_id=current.source_node_id,
+            source_row_index=current.source_row_index,
+        )
+        matches = index[lineage] if lineage in index else ()
+        if len(matches) != 1:
+            raise AuditIntegrityError("source row state is missing or ambiguous for replay")
+        return matches[0]
+
     def find_call_for_current_parent(
         self,
         *,

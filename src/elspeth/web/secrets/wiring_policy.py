@@ -18,9 +18,9 @@ rather than by a separate sensitivity tier.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, Self
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 from elspeth.contracts.hashing import stable_hash
 from elspeth.web.validation import validate_secret_name
@@ -109,6 +109,29 @@ class SecretWiringRuleSettings(BaseModel):
         if not value.strip():
             raise ValueError("secret_wiring_allowlist rule fields must be non-empty")
         return value
+
+    @model_validator(mode="after")
+    def _refuse_emitted_option_destination(self) -> Self:
+        """Refuse a rule whose destination lies inside an option written to output.
+
+        Secret placement refuses such a site whatever the allowlist says, so a
+        rule for it can never authorize anything. Refusing it at settings load
+        tells the operator so, instead of leaving a rule that looks effective.
+        Only top-level option declarations are known without option values;
+        placement also refuses sites inside nested declarations.
+        """
+        from elspeth.web.secrets.ref_policy import emitted_option_names_for_secret_placement
+
+        declared = emitted_option_names_for_secret_placement(self.component_type, self.plugin)
+        for option_name in sorted(declared):
+            if self.option_key == option_name or self.option_key.startswith(f"{option_name}."):
+                raise ValueError(
+                    f"secret_wiring_allowlist rule (secret '{self.secret}', {self.component_type} plugin "
+                    f"'{self.plugin}', option_key '{self.option_key}') is inside option '{option_name}', whose value "
+                    f"is written to output "
+                    f"({declared[option_name]}). A secret cannot be wired there; remove this rule."
+                )
+        return self
 
 
 def runtime_secret_wiring_policy(

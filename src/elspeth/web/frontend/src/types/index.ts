@@ -106,6 +106,8 @@ export interface ToolCall {
    * tool name. Absent on live-streamed envelopes and historical rows the
    * projection could not classify; the UI then falls back to the
    * conservative "Looked up" ribbon.
+   * A completed refusal projects as "rejected". "failed" denotes an
+   * argument error or a crash.
    */
   outcome?: "applied" | "rejected" | "failed" | "cancelled" | "completed";
   /** Composition-state version this call created; only with outcome "applied". */
@@ -1211,6 +1213,8 @@ export interface ApiError {
   status: number;
   detail: string;
   error_type?: string;
+  /** Message from the typed 409 refusing an earlier-release conversation. */
+  earlier_release_conversation?: string;
   /** Scalar identity of an unreadable graph; never a replacement empty graph. */
   unavailable_state_head?: { state_id: string; version: number };
   /** The server's current approval state when another approver won the decision race. */

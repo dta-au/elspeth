@@ -24,7 +24,6 @@ from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.core.landscape.schema import node_states_table
 from elspeth.engine.executors import SinkExecutor
 from elspeth.testing import make_field, make_row
-from tests.fixtures.factories import make_context
 from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run, register_test_node
 
 
@@ -126,17 +125,12 @@ class TestTokenResumeOffsetReachesSinkNodeState:
             coordination_token=leader_coordination_token(factory, run_id),
         )
 
-        ctx = make_context(
-            coordination_token=leader_coordination_token(factory, run_id), landscape=factory.plugin_audit_writer(), run_id=run_id
-        )
-
         # ── Drive the token through the effect-only sink pre-phase ──
         executor._open_primary_states(
             tokens=[token],
             rows=[token.row_data.to_dict()],
             sink_node_id=sink_node_id,
             step_in_pipeline=1,
-            ctx=ctx,
         )
 
         # ── Read back the node_states row and assert the resume fields were written ──
@@ -206,16 +200,11 @@ class TestTokenResumeOffsetReachesSinkNodeState:
             coordination_token=leader_coordination_token(factory, run_id),
         )
 
-        ctx = make_context(
-            coordination_token=leader_coordination_token(factory, run_id), landscape=factory.plugin_audit_writer(), run_id=run_id
-        )
-
         executor._open_primary_states(
             tokens=[token],
             rows=[token.row_data.to_dict()],
             sink_node_id=sink_node_id,
             step_in_pipeline=1,
-            ctx=ctx,
         )
 
         with db.engine.connect() as conn:

@@ -24,6 +24,7 @@ helpers here resolve those names via their local module namespace.
 from __future__ import annotations
 
 import hmac
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -105,6 +106,7 @@ from elspeth.web.composer.tools._common import (
     _validate_mutation_arguments,
     review_reconciliation_failure_message,
 )
+from elspeth.web.composer.tools.binding import ReceivedToolArguments, bind_arguments
 from elspeth.web.composer.tools.declarations import (
     ToolDeclaration,
     ToolKind,
@@ -657,12 +659,26 @@ def _blob_inline_descriptors(records: Sequence[BlobToolRecord]) -> list[BlobInli
     return descriptors
 
 
+def _blob_session_precondition(state: CompositionState, context: ToolContext) -> ToolResult | None:
+    if context.session_engine is None or context.session_id is None:
+        return _failure_result(state, "Blob tools require session context.")
+    return None
+
+
+def _blob_storage_precondition(state: CompositionState, context: ToolContext) -> ToolResult | None:
+    session_refusal = _blob_session_precondition(state, context)
+    if session_refusal is not None:
+        return session_refusal
+    if context.data_dir is None:
+        return _failure_result(state, "Blob tools require data_dir for storage.")
+    return None
+
+
 def _handle_list_blobs(
-    arguments: dict[str, Any],
+    _validated: EmptyToolArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    _validate_mutation_arguments(EmptyToolArgumentsModel, arguments, "list_blobs arguments")
     session_engine = context.session_engine
     session_id = context.session_id
     if session_engine is None or session_id is None:
@@ -677,7 +693,7 @@ def _handle_list_blobs(
 
 _LIST_BLOBS_DECLARATION = ToolDeclaration(
     name="list_blobs",
-    handler=_handle_list_blobs,
+    binding=bind_arguments(EmptyToolArgumentsModel, _handle_list_blobs, label="list_blobs arguments"),
     kind=ToolKind.BLOB_DISCOVERY,
     response_contract=_BLOB_INVENTORY_RESPONSE,
     description=(
@@ -691,7 +707,7 @@ _LIST_BLOBS_DECLARATION = ToolDeclaration(
 
 
 def _handle_list_composer_blobs(
-    arguments: dict[str, Any],
+    _validated: EmptyToolArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
@@ -701,7 +717,6 @@ def _handle_list_composer_blobs(
     marker. Bytes, previews, storage paths, and free-text descriptions stay
     out of the response surface.
     """
-    _validate_mutation_arguments(EmptyToolArgumentsModel, arguments, "list_composer_blobs arguments")
     session_engine = context.session_engine
     session_id = context.session_id
     if session_engine is None or session_id is None:
@@ -720,7 +735,7 @@ def _handle_list_composer_blobs(
 
 _LIST_COMPOSER_BLOBS_DECLARATION = ToolDeclaration(
     name="list_composer_blobs",
-    handler=_handle_list_composer_blobs,
+    binding=bind_arguments(EmptyToolArgumentsModel, _handle_list_composer_blobs, label="list_composer_blobs arguments"),
     kind=ToolKind.BLOB_DISCOVERY,
     response_contract=_COMPOSER_BLOBS_RESPONSE,
     description=(
@@ -735,11 +750,10 @@ _LIST_COMPOSER_BLOBS_DECLARATION = ToolDeclaration(
 
 
 def _handle_get_blob_metadata(
-    arguments: dict[str, Any],
+    validated: BlobIdArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    validated = _validate_mutation_arguments(BlobIdArgumentsModel, arguments, "get_blob_metadata arguments")
     session_engine = context.session_engine
     session_id = context.session_id
     if session_engine is None or session_id is None:
@@ -766,7 +780,7 @@ def _handle_get_blob_metadata(
 
 _GET_BLOB_METADATA_DECLARATION = ToolDeclaration(
     name="get_blob_metadata",
-    handler=_handle_get_blob_metadata,
+    binding=bind_arguments(BlobIdArgumentsModel, _handle_get_blob_metadata, label="get_blob_metadata arguments"),
     kind=ToolKind.BLOB_DISCOVERY,
     response_contract=_BLOB_METADATA_RESPONSE,
     description="Get metadata for a specific blob (file) by ID: `id`, `filename`, `mime_type`, `size_bytes`, `content_hash`, and `status`.",
@@ -1411,14 +1425,12 @@ def _written_options_keeping_an_unchanged_prompt(
     return kept
 
 
-def _pending_terms_stranded_by_query_file(
+def _count_pending_terms_stranded_by_query_file(
     before: Mapping[str, JsonValue],
     after: Mapping[str, JsonValue],
-) -> tuple[tuple[str, str], ...]:
-    """Pending vague-term reviews a query-template file would leave unresolvable.
+) -> int:
+    """Count pending vague-term reviews a query-template file would leave unresolvable.
 
-    ``(requirement id, user term)`` for each pending vague-term row the
-    node-level prompt could resolve before the wire and cannot after it.
     ``vague_term_wiring_count`` is the one resolvability contract, the same one
     the node-authoring doors apply through ``composition_review_contract_error``:
     once a query has its own template, no pending term on the node is wired.
@@ -1427,38 +1439,35 @@ def _pending_terms_stranded_by_query_file(
     """
     requirements = after.get(INTERPRETATION_REQUIREMENTS_KEY)
     if not isinstance(requirements, (list, tuple)):
-        return ()
-    stranded: list[tuple[str, str]] = []
+        return 0
+    stranded = 0
     for row in requirements:
         if not isinstance(row, Mapping) or not _is_vague_term_requirement(row) or row["status"] != "pending":
             continue
         user_term = str(row["user_term"])
         if vague_term_wiring_count(before, user_term=user_term) == 1 and vague_term_wiring_count(after, user_term=user_term) != 1:
-            stranded.append((str(row["id"]), user_term))
-    return tuple(stranded)
+            stranded += 1
+    return stranded
 
 
-def _query_file_stranded_term_refusal(node_id: str, option_path: str, stranded: tuple[tuple[str, str], ...]) -> str:
-    """The repairable refusal for a query-template file that would strand pending term reviews.
+def _query_file_stranded_term_refusal(node_id: str, field_path: str, stranded_count: int, *, node_index: int) -> str:
+    """State the refused target and pending count, with an exact read for the review rows.
 
-    Ids, the field path and the query name are written in full: the planner
-    sends them back. The term is echoed as the other doors echo it
-    (``unwired_vague_term_error``), unshortened. The text carries the code
-    literal so that ``explain_validation_error`` given this message finds the
-    code's guidance.
+    Keep the full wire field path and node ID, but leave the review IDs and
+    terms in paged state inspection. Keep the code literal so that pasting
+    this message into ``explain_validation_error`` finds the code's guidance.
     """
-    terms = ", ".join(repr(user_term) for _requirement_id, user_term in stranded)
-    pending = ", ".join(f"requirement {requirement_id!r} (term {user_term!r})" for requirement_id, user_term in stranded)
+    review_path = f"/options/{INTERPRETATION_REQUIREMENTS_KEY}"
+    # That component spelling selects the authoring projection before node lookup.
+    if node_id == "set_pipeline_arguments":
+        inspection = {"field_path": f"/nodes/{node_index}{review_path}"}
+    else:
+        inspection = {"component": node_id, "field_path": review_path}
     return (
-        f"Binding a file to {option_path} would leave the pending review of {terms} unresolvable: that query would get "
-        f"its own prompt and stop using the node-level prompt of node {node_id!r}, where the term is reviewed "
-        "(vague_term_query_override). Nothing was changed. "
-        f"(a) Ask the user to approve every pending term review on node {node_id!r}: {pending}. Then call "
-        "wire_blob_inline_ref again with the same field_path; an accepted term stays in the node-level prompt for the "
-        "queries that still use it. "
-        "Only if the file is meant to be the prompt for EVERY query on this node: "
-        f"(b) bind it to node:{node_id}.options.prompt_template instead; that replaces the whole node-level prompt "
-        "and retires its term reviews."
+        f"Binding a file to field_path {field_path!r} is refused (vague_term_query_override). "
+        f"It would strand pending term reviews on node {node_id!r} (count {stranded_count}). Nothing was changed. "
+        "The user must approve the pending term reviews on this node before this wire can succeed. "
+        f"Review details are available from get_pipeline_state with arguments {json.dumps(inspection)}."
     )
 
 
@@ -1500,12 +1509,11 @@ def _structured_prompt_template_refusal(
 
 
 def _execute_wire_blob_inline_ref(
-    arguments: dict[str, Any],
+    validated: WireBlobInlineRefArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
     """Author a widened blob_ref inline-content marker into composition state."""
-    validated = _validate_mutation_arguments(WireBlobInlineRefArgumentsModel, arguments, "wire_blob_inline_ref arguments")
     session_engine = context.session_engine
     session_id = context.session_id
     if session_engine is None or session_id is None:
@@ -1686,14 +1694,15 @@ def _execute_wire_blob_inline_ref(
         # node-authoring doors refuse that beside a pending node-level term
         # review (vague_term_query_override); this door wrote it, leaving a
         # review nothing could resolve and every later node edit refused.
-        wired_before = next((item for item in state.nodes if item.id == node_id and item.plugin == "llm"), None)
-        if wired_before is not None:
+        target = next(((index, item) for index, item in enumerate(state.nodes) if item.id == node_id and item.plugin == "llm"), None)
+        if target is not None:
+            node_index, wired_before = target
             wired_after = next(item for item in reconciled.nodes if item.id == node_id)
-            stranded = _pending_terms_stranded_by_query_file(wired_before.options, wired_after.options)
-            if stranded:
+            stranded_count = _count_pending_terms_stranded_by_query_file(wired_before.options, wired_after.options)
+            if stranded_count:
                 return _failure_result(
                     state,
-                    _query_file_stranded_term_refusal(node_id, query_file[1], stranded),
+                    _query_file_stranded_term_refusal(node_id, ref.field_path, stranded_count, node_index=node_index),
                     error_code="vague_term_query_override",
                 )
     data: dict[str, JsonValue] = {"field_path": ref.field_path}
@@ -1706,7 +1715,7 @@ def _execute_wire_blob_inline_ref(
 
 _WIRE_BLOB_INLINE_REF_DECLARATION = ToolDeclaration(
     name="wire_blob_inline_ref",
-    handler=_execute_wire_blob_inline_ref,
+    binding=bind_arguments(WireBlobInlineRefArgumentsModel, _execute_wire_blob_inline_ref, label="wire_blob_inline_ref arguments"),
     kind=ToolKind.BLOB_MUTATION,
     description=(
         "Author a widened blob_ref inline_content marker at a canonical field_path. "
@@ -1716,9 +1725,8 @@ _WIRE_BLOB_INLINE_REF_DECLARATION = ToolDeclaration(
         "Only prompt_template, system_prompt, and individual query templates accept prompt files, never model or whole queries. "
         "Wiring a file onto prompt_template REPLACES the whole prompt, whatever was there: prompt_template_parts and every vague-term review of the old text (pending or accepted) are removed, and the file gets its own review card. "
         "Wiring a file onto system_prompt or one query template replaces only that text and removes no term review. "
-        "A query template is refused (vague_term_query_override) while the node-level prompt has a pending term review: "
-        "have the user approve that review first, then wire again. Bind the file to prompt_template instead only if it is "
-        "meant to be the prompt for every query: that replaces the whole node-level prompt and retires its term reviews. "
+        "A query template is refused (vague_term_query_override) if the wire would strand pending node-level term reviews. "
+        "The user must approve those reviews before the wire can succeed. "
         "Returns the `field_path` that was wired, plus `superseded_review_ids` when the file superseded reviews of the old prompt."
     ),
     json_schema={
@@ -2173,8 +2181,31 @@ def _blob_create_payload(prepared: _PreparedBlobCreate) -> BlobCreatePayload:
     }
 
 
+def _translate_create_blob_error(received: ReceivedToolArguments, exc: PydanticValidationError) -> ToolArgumentError:
+    # An unsupported string has the historical field-specific diagnostic.
+    # Non-string MIME values still use the general model-shape diagnostic.
+    arguments = received.value
+    raw_mime_type = arguments["mime_type"] if "mime_type" in arguments else None
+    if type(raw_mime_type) is str and any(
+        tuple(error["loc"]) == ("mime_type",) and error["type"] == "literal_error" for error in exc.errors(include_input=False)
+    ):
+        allowed = ", ".join(sorted(_ALLOWED_BLOB_MIME_TYPES))
+        return ToolArgumentError(
+            argument="mime_type",
+            expected=f"one of: {allowed}",
+            actual_type="str",
+            category=ToolArgumentErrorCategory.MODEL_VALIDATION,
+        )
+    return ToolArgumentError(
+        argument="create_blob arguments",
+        expected="object conforming to CreateBlobArgumentsModel",
+        actual_type=type(exc).__name__,
+        category=ToolArgumentErrorCategory.MODEL_VALIDATION,
+    )
+
+
 def _execute_create_blob(
-    arguments: dict[str, Any],
+    validated: CreateBlobArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
@@ -2184,54 +2215,12 @@ def _execute_create_blob(
     sanitize_filename() for path traversal defence, content_hash() for
     SHA-256, per-session subdirectory, and atomic quota enforcement.
 
-    Tier-3 boundary: ``arguments`` is an LLM-supplied dict.  Validated
-    via :class:`CreateBlobArgumentsModel` (the single source of truth for
-    the argument schema — supersedes the deleted
-    ``_TOOL_REQUIRED_PATHS["create_blob"]`` entry in ``service.py``,
-    rev-3 N7 / rev-4 M1).  On :class:`pydantic.ValidationError` we
-    re-raise as :class:`ToolArgumentError` so the compose loop's
-    ARG_ERROR routing at ``service.py:2480`` receives the right
-    exception class.
-
-    The validated fields are then passed to ``_prepare_blob_create``
-    which still performs the MIME-type allowlist check and
-    :func:`sanitize_filename` traversal-defence — those are semantic
-    Tier-3 checks (value-based) that Pydantic's type validation cannot
-    express.
+    The binding admits the argument model before preparation checks
+    the filename, MIME type and content for the storage operation.
     """
     session_engine = context.session_engine
     session_id = context.session_id
-    if session_engine is None or session_id is None:
-        return _failure_result(state, "Blob tools require session context.")
-    if context.data_dir is None:
-        return _failure_result(state, "Blob tools require data_dir for storage.")
-
-    try:
-        validated = CreateBlobArgumentsModel.model_validate(arguments)
-    except PydanticValidationError as exc:
-        # The shared AllowedMimeType contract is intentionally expressed in
-        # the redaction model as well as the wire schema. Preserve the
-        # historical semantic-error channel for an unsupported string: callers
-        # receive the safe field-specific allowlist diagnostic rather than a
-        # generic model-shape failure. Non-string values remain structural
-        # model errors.
-        raw_mime_type = arguments["mime_type"] if "mime_type" in arguments else None
-        if type(raw_mime_type) is str and any(
-            tuple(error["loc"]) == ("mime_type",) and error["type"] == "literal_error" for error in exc.errors(include_input=False)
-        ):
-            allowed = ", ".join(sorted(_ALLOWED_BLOB_MIME_TYPES))
-            raise ToolArgumentError(
-                argument="mime_type",
-                expected=f"one of: {allowed}",
-                actual_type="str",
-                category=ToolArgumentErrorCategory.MODEL_VALIDATION,
-            ) from exc
-        raise ToolArgumentError(
-            argument="create_blob arguments",
-            expected="object conforming to CreateBlobArgumentsModel",
-            actual_type=type(exc).__name__,
-            category=ToolArgumentErrorCategory.MODEL_VALIDATION,
-        ) from exc
+    assert session_engine is not None and session_id is not None and context.data_dir is not None
 
     # _prepare_blob_create still raises ToolArgumentError on semantic
     # Tier-3 violations (disallowed MIME type, un-sanitizable filename).
@@ -2271,7 +2260,13 @@ def _execute_create_blob(
 
 _CREATE_BLOB_DECLARATION = ToolDeclaration(
     name="create_blob",
-    handler=_execute_create_blob,
+    binding=bind_arguments(
+        CreateBlobArgumentsModel,
+        _execute_create_blob,
+        label="create_blob arguments",
+        precondition=_blob_storage_precondition,
+        translate=_translate_create_blob_error,
+    ),
     kind=ToolKind.BLOB_MUTATION,
     description=(
         "Create a new file (blob) from inline content. "
@@ -2453,7 +2448,7 @@ def admit_blob_mutation(tool_name: str, arguments: object, state: CompositionSta
 
 
 def _execute_update_blob(
-    arguments: dict[str, Any],
+    validated: UpdateBlobArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
@@ -2461,11 +2456,7 @@ def _execute_update_blob(
     from elspeth.web.blobs.replacement import BlobReplacementCoordinator
     from elspeth.web.coordination.repository import SessionDerivedCustodyError
 
-    if context.session_engine is None or context.session_id is None:
-        return _failure_result(state, "Blob tools require session context.")
-    if context.data_dir is None:
-        return _failure_result(state, "Blob tools require data_dir for storage.")
-    validated = _validated_blob_update(arguments)
+    assert context.session_engine is not None and context.session_id is not None and context.data_dir is not None
     blob_id = canonical_resource_uuid(validated.blob_id)
     if blob_id is None:
         return _failure_result(state, _BLOB_ID_UUID_ERROR)
@@ -2517,7 +2508,12 @@ def _execute_update_blob(
 
 _UPDATE_BLOB_DECLARATION = ToolDeclaration(
     name="update_blob",
-    handler=_execute_update_blob,
+    binding=bind_arguments(
+        UpdateBlobArgumentsModel,
+        _execute_update_blob,
+        label="update_blob arguments",
+        precondition=_blob_storage_precondition,
+    ),
     kind=ToolKind.BLOB_MUTATION,
     description=(
         "Update the content of an existing blob (file). Overwrites the file content while preserving metadata. "
@@ -2543,12 +2539,11 @@ _UPDATE_BLOB_DECLARATION = ToolDeclaration(
 
 
 def _execute_delete_blob(
-    arguments: dict[str, Any],
+    validated: BlobIdArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
     """Delete through the same custody ledger as the authenticated API."""
-    validated = _validate_mutation_arguments(BlobIdArgumentsModel, arguments, "delete_blob arguments")
     from elspeth.web.coordination.repository import SessionDerivedCustodyError
 
     if context.session_engine is None or context.session_id is None:
@@ -2594,7 +2589,7 @@ def _execute_delete_blob(
 
 _DELETE_BLOB_DECLARATION = ToolDeclaration(
     name="delete_blob",
-    handler=_execute_delete_blob,
+    binding=bind_arguments(BlobIdArgumentsModel, _execute_delete_blob, label="delete_blob arguments"),
     kind=ToolKind.BLOB_MUTATION,
     description="Delete a blob (file) and its storage. Returns the deleted `blob_id` and `deleted`: true.",
     json_schema={
@@ -2704,7 +2699,7 @@ _BLOB_CONTENT_PAGE_MAX_UTF8_BYTES = 4_096
 
 
 def _execute_get_blob_content(
-    arguments: dict[str, Any],
+    validated: GetBlobContentArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
@@ -2741,10 +2736,7 @@ def _execute_get_blob_content(
     """
     session_engine = context.session_engine
     session_id = context.session_id
-    if session_engine is None or session_id is None:
-        return _failure_result(state, "Blob tools require session context.")
-
-    validated = _validate_mutation_arguments(GetBlobContentArgumentsModel, arguments, "get_blob_content arguments")
+    assert session_engine is not None and session_id is not None
     blob_id = canonical_resource_uuid(validated.blob_id)
     if blob_id is None:
         return _failure_result(state, _BLOB_ID_UUID_ERROR)
@@ -2879,7 +2871,12 @@ def _execute_get_blob_content(
 
 _GET_BLOB_CONTENT_DECLARATION = ToolDeclaration(
     name="get_blob_content",
-    handler=_execute_get_blob_content,
+    binding=bind_arguments(
+        GetBlobContentArgumentsModel,
+        _execute_get_blob_content,
+        label="get_blob_content arguments",
+        precondition=_blob_session_precondition,
+    ),
     kind=ToolKind.BLOB_DISCOVERY,
     response_contract=_BLOB_CONTENT_RESPONSE,
     description=(
@@ -2915,13 +2912,11 @@ _GET_BLOB_CONTENT_DECLARATION = ToolDeclaration(
 )
 
 
-def _execute_read_attachment(arguments: dict[str, Any], state: CompositionState, context: ToolContext) -> ToolResult:
+def _execute_read_attachment(validated: ReadAttachmentArgumentsModel, state: CompositionState, context: ToolContext) -> ToolResult:
     """Read one complete attachment under the existing custody and integrity guards."""
     session_engine = context.session_engine
     session_id = context.session_id
-    if session_engine is None or session_id is None:
-        return _failure_result(state, "Blob tools require session context.")
-    validated = _validate_mutation_arguments(ReadAttachmentArgumentsModel, arguments, "read_attachment arguments")
+    assert session_engine is not None and session_id is not None
     blob_id = canonical_resource_uuid(validated.blob_id)
     if blob_id is None:
         return _failure_result(state, _BLOB_ID_UUID_ERROR)
@@ -2988,7 +2983,12 @@ def _execute_read_attachment(arguments: dict[str, Any], state: CompositionState,
 
 _READ_ATTACHMENT_DECLARATION = ToolDeclaration(
     name="read_attachment",
-    handler=_execute_read_attachment,
+    binding=bind_arguments(
+        ReadAttachmentArgumentsModel,
+        _execute_read_attachment,
+        label="read_attachment arguments",
+        precondition=_blob_session_precondition,
+    ),
     kind=ToolKind.BLOB_DISCOVERY,
     response_contract=READ_ATTACHMENT_RESPONSE_CONTRACT,
     description=(

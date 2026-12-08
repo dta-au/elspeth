@@ -17,13 +17,14 @@ version: 1
 # Supported command placeholders:
 #   {python}, {root}, {old_script}, {new_rule}
 rules:
+  # Obsoleted with the removal of a non-required workflow check.
   - old_script: scripts/cicd/assert_redaction_label.py
     new_rule: null
-    status: pending
+    status: deleted
     migration_issue: elspeth-313cd53771
   - old_script: scripts/cicd/check_redaction_direction.py
     new_rule: null
-    status: pending
+    status: deleted
     migration_issue: elspeth-313cd53771
   - old_script: scripts/cicd/check_release_required_checks.py
     new_rule: null

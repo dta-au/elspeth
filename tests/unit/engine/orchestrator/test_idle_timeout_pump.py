@@ -271,6 +271,42 @@ class TestErrorPropagation:
 
 
 class TestLifecycleInvariants:
+    @pytest.mark.parametrize("interval", [0, -1, float("nan"), float("inf"), threading.TIMEOUT_MAX * 2])
+    def test_interval_must_support_a_positive_timed_wait(self, interval: float) -> None:
+        with pytest.raises(ValueError, match="poll_interval"):
+            IdleTimeoutPump(flush=lambda: None, poll_interval=interval)
+
+    def test_failed_thread_start_can_be_cleaned_up(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def fail_start(thread: threading.Thread) -> None:
+            raise RuntimeError("thread unavailable")
+
+        monkeypatch.setattr(threading.Thread, "start", fail_start)
+        pump = IdleTimeoutPump(flush=lambda: None, poll_interval=_FAST)
+        with pytest.raises(RuntimeError, match="thread unavailable"):
+            pump.start()
+        with pytest.raises(OrchestrationInvariantError):
+            pump.fetch(lambda: pytest.fail("a failed pump must not fetch"))
+        pump.stop()
+
+    def test_interrupted_start_releases_worker(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        workers = []
+        start = threading.Thread.start
+
+        def interrupt_after_launch(worker: threading.Thread) -> None:
+            start(worker)
+            workers.append(worker)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(threading.Thread, "start", interrupt_after_launch)
+        pump = IdleTimeoutPump(flush=lambda: None, poll_interval=_FAST)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                pump.start()
+            assert len(workers) == 1
+            assert not workers[0].is_alive()
+        finally:
+            pump.stop()
+
     def test_stop_is_idempotent_and_joins_worker(self) -> None:
         pump = IdleTimeoutPump(flush=lambda: None, poll_interval=_FAST)
         pump.start()

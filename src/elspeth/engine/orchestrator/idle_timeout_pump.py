@@ -67,6 +67,8 @@ class IdleTimeoutPump:
     """
 
     def __init__(self, *, flush: Callable[[], None], poll_interval: float) -> None:
+        if not 0 < poll_interval <= threading.TIMEOUT_MAX:
+            raise ValueError("poll_interval must be positive and within the threading timeout limit")
         self._flush = flush
         self._poll_interval = poll_interval
         self._cond = threading.Condition()
@@ -86,14 +88,19 @@ class IdleTimeoutPump:
         if self._worker is not None:
             raise OrchestrationInvariantError("IdleTimeoutPump.start() called more than once.")
         self._worker = threading.Thread(target=self._run, name="idle-timeout-pump", daemon=True)
-        self._worker.start()
+        try:
+            self._worker.start()
+        except BaseException:
+            # Thread.start can be interrupted after launching the worker.
+            self.stop()
+            raise
 
     def stop(self) -> None:
         """Stop and join the worker. Idempotent; safe on a never-started pump."""
         with self._cond:
             self._stopped = True
             self._cond.notify_all()
-        if self._worker is not None:
+        if self._worker is not None and self._worker.is_alive():
             self._worker.join()
 
     def fetch(self, fn: Callable[[], _T]) -> _T:

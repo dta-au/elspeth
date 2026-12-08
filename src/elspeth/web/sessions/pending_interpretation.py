@@ -20,6 +20,7 @@ from elspeth.contracts.composer_interpretation import (
     InterpretationKind,
     InterpretationSource,
 )
+from elspeth.contracts.composer_state import CompositionSourcesColumn
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
@@ -219,7 +220,7 @@ def _find_interpretation_review_node(
 def _node_specs_from_state_record(state_record: CompositionStateRecord) -> tuple[Any, ...]:
     from elspeth.web.composer.state import NodeSpec
 
-    return tuple(NodeSpec.from_dict(dict(n)) for n in state_record.nodes or ())
+    return tuple(NodeSpec.from_dict(deep_thaw(node)) for node in state_record.nodes or ())
 
 
 def _find_node_spec_from_state_record(
@@ -1016,7 +1017,7 @@ def _resolve_vague_term(
     user_term: str,
     llm_draft: str,
     accepted_value: str,
-) -> tuple[Mapping[str, Mapping[str, Any]] | None, list[Mapping[str, Any]], str | None]:
+) -> tuple[CompositionSourcesColumn | None, list[Mapping[str, Any]], str | None]:
     live_node = _find_llm_transform_node(
         state_record,
         affected_node_id=affected_node_id,
@@ -1171,7 +1172,7 @@ def _resolve_prompt_template_review(
     accepted_value: str,
     surfacing_structure_hash: str | None,
     file_snapshot: PromptReviewSnapshot | None = None,
-) -> tuple[Mapping[str, Mapping[str, Any]] | None, list[Mapping[str, Any]], str | None]:
+) -> tuple[CompositionSourcesColumn | None, list[Mapping[str, Any]], str | None]:
     node = _find_llm_transform_node(
         state_record,
         affected_node_id=affected_node_id,
@@ -1310,14 +1311,14 @@ def _resolve_invented_source(
     user_term: str,
     llm_draft: str,
     accepted_value: str,
-) -> tuple[Mapping[str, Mapping[str, Any]], list[Mapping[str, Any]], None]:
+) -> tuple[CompositionSourcesColumn, Sequence[Mapping[str, Any]] | None, None]:
     source_name = source_name_from_component_id(affected_node_id)
     if source_name is None:
         raise InterpretationNodeMissingError(
             "resolve_interpretation_event: invented_source must target a source component "
             f"({SOURCE_COMPONENT_ID!r} or {SOURCE_COMPONENT_ID!r}:<name>)"
         )
-    sources_map = _require_mapping(
+    sources_map: CompositionSourcesColumn = _require_mapping(
         state_record.sources,
         message="resolve_interpretation_event: invented_source requires a persisted sources mapping",
     )
@@ -1364,11 +1365,11 @@ def _resolve_invented_source(
     patched_options[INTERPRETATION_REQUIREMENTS_KEY] = requirements
     patched_source = dict(source)
     patched_source["options"] = patched_options
-    # Splice only the reviewed source back into the sources map. Every sibling
-    # source carries its own independent review authority and is left untouched.
-    patched_sources = dict(sources_map)
+    # Splice only the reviewed source back into the sources map. Preserve the
+    # unchecked sibling entries as held by the record.
+    patched_sources: dict[object, object] = dict(sources_map.items())
     patched_sources[source_name] = patched_source
-    return patched_sources, list(state_record.nodes or ()), None
+    return patched_sources, state_record.nodes, None
 
 
 def _resolve_pipeline_decision_review(
@@ -1379,7 +1380,7 @@ def _resolve_pipeline_decision_review(
     user_term: str,
     llm_draft: str,
     accepted_value: str,
-) -> tuple[Mapping[str, Mapping[str, Any]] | None, list[Mapping[str, Any]], None]:
+) -> tuple[CompositionSourcesColumn | None, list[Mapping[str, Any]], None]:
     node = _find_interpretation_review_node(
         state_record,
         affected_node_id=affected_node_id,
@@ -1442,7 +1443,7 @@ def _resolve_model_choice_review(
     user_term: str,
     llm_draft: str,
     accepted_value: str,
-) -> tuple[Mapping[str, Mapping[str, Any]] | None, list[Mapping[str, Any]], None]:
+) -> tuple[CompositionSourcesColumn | None, list[Mapping[str, Any]], None]:
     """Resolve an ``llm_model_choice`` review on an LLM node.
 
     Parallel to :func:`_resolve_pipeline_decision_review`. The reviewed
@@ -1527,7 +1528,7 @@ def _resolve_source_data_contract(
     user_term: str,
     llm_draft: str,
     accepted_value: str,
-) -> tuple[Mapping[str, Mapping[str, Any]], list[Mapping[str, Any]], None]:
+) -> tuple[CompositionSourcesColumn, Sequence[Mapping[str, Any]] | None, None]:
     """Resolve a ``source_data_contract`` acknowledgement (elspeth-da68332faf).
 
     Mirrors :func:`_resolve_invented_source` structurally, with two deliberate
@@ -1556,7 +1557,7 @@ def _resolve_source_data_contract(
             "resolve_interpretation_event: source_data_contract must target a source component "
             f"({SOURCE_COMPONENT_ID!r} or {SOURCE_COMPONENT_ID!r}:<name>)"
         )
-    sources_map = _require_mapping(
+    sources_map: CompositionSourcesColumn = _require_mapping(
         state_record.sources,
         message="resolve_interpretation_event: source_data_contract requires a persisted sources mapping",
     )
@@ -1617,9 +1618,9 @@ def _resolve_source_data_contract(
     patched_source["options"] = patched_options
     # Splice only the acknowledged source back; sibling sources keep their own
     # independent review authority.
-    patched_sources = dict(sources_map)
+    patched_sources: dict[object, object] = dict(sources_map.items())
     patched_sources[source_name] = patched_source
-    return patched_sources, list(state_record.nodes or ()), None
+    return patched_sources, state_record.nodes, None
 
 
 def _pending_interpretation_validation_candidate_digest(
@@ -2131,6 +2132,7 @@ class _SessionPendingInterpretationPlanner:
             context="create_pending_interpretation_event",
         )
         resolved_hash: str | None
+        final_nodes: Sequence[Mapping[str, Any]] | None
         if kind is InterpretationKind.VAGUE_TERM:
             final_sources, final_nodes, resolved_hash = _resolve_vague_term(
                 live_state,

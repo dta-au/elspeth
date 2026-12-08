@@ -36,6 +36,7 @@ from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from elspeth.web.sessions.models import blobs_table, sessions_table
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.blobs.test_service import _seed_pending_blob
 from tests.unit.web.composer import test_set_source_from_blobs as plural_blob_tests
@@ -85,14 +86,7 @@ def _options() -> dict[str, Any]:
 
 def _invoke(surface: Surface, tool: str, args: dict[str, Any], state: CompositionState, context: ToolContext) -> ToolResult:
     if surface == "handler":
-        handler = {
-            "set_source": sources._execute_set_source,
-            "set_source_from_blob": sources._execute_set_source_from_blob,
-            "set_source_from_blobs": sources._execute_set_source_from_blobs,
-            "patch_source_options": sources._handle_patch_source_options,
-            "clear_source": sources._execute_clear_source,
-        }[tool]
-        return handler(args, state, context)
+        return call_declared_tool(tool, args, state, context)
     return execute_tool(
         tool,
         args,
@@ -103,6 +97,14 @@ def _invoke(surface: Surface, tool: str, args: dict[str, Any], state: Compositio
         session_id=context.session_id,
         session_engine=context.session_engine,
     )
+
+
+def test_inspect_source_refuses_missing_context_before_invalid_arguments() -> None:
+    state, context = _empty_state(), _context()
+    result = execute_tool("inspect_source", {}, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
+    assert not result.success and result.updated_state is state
+    rejection = result.validation.errors[0]
+    assert (rejection.error_code, rejection.message) == (None, "Blob tools require session context.")
 
 
 def _assert_refusal(result: ToolResult, state: CompositionState, code: str, subject: str | None, standing: ValidationSummary) -> None:

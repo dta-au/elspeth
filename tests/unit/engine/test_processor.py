@@ -112,6 +112,23 @@ def _make_source_row(data: dict[str, Any] | None = None) -> SourceRow:
     return make_source_row(data or {"value": 42}, contract=contract)
 
 
+def test_source_contract_checkpoint_reuses_serialization_and_preserves_field_order() -> None:
+    from elspeth.core.checkpoint.serialization import checkpoint_dumps
+
+    _, factory = _make_factory()
+    processor = _make_processor(factory)
+    forward = make_contract(fields={"alpha": int, "beta": str})
+    reverse = make_contract(fields={"beta": str, "alpha": int})
+    assert forward.version_hash() == reverse.version_hash()
+
+    first = processor._source_contract_json(forward)
+    assert first == checkpoint_dumps(forward.to_checkpoint_format())
+    assert processor._source_contract_json(forward) is first
+    second = processor._source_contract_json(reverse)
+    assert second == checkpoint_dumps(reverse.to_checkpoint_format())
+    assert first != second
+
+
 def test_aggregation_restore_plan_freezes_sequence_fields() -> None:
     from elspeth.contracts.barrier_scalars import AggregationNodeScalars
     from elspeth.engine.barrier_coordination import _AggregationRestorePlan

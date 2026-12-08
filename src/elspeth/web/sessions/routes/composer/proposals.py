@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable
-from dataclasses import replace
 from typing import Annotated
 from uuid import uuid4
 
@@ -14,10 +13,10 @@ from elspeth.web.compartments import compartment_ingress_record
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.protocol import ComposerRuntimePreflightError, ToolArgumentError
 from elspeth.web.composer.required_controls import (
-    merge_required_control_affected_components,
     wire_required_controls_state,
 )
 from elspeth.web.composer.tools import is_approval_required_blob_store_only_mutation_tool, is_blob_store_only_mutation_tool
+from elspeth.web.composer.tools.discovery import is_proposal_eligible_tool
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.required_work import (
     RequiredAuthorityKind,
@@ -36,7 +35,7 @@ from elspeth.web.sessions.pipeline_rejection_custody import (
     read_composition_rejection_authority,
     reject_pipeline_with_required_custody,
 )
-from elspeth.web.sessions.protocol import ProposalStateConflictError, StaleComposeStateError
+from elspeth.web.sessions.protocol import ProposalAcceptanceRefusal, ProposalStateConflictError, StaleComposeStateError
 
 from .._helpers import (
     UUID,
@@ -434,12 +433,48 @@ async def accept_composition_proposal(
                     detail="Only pending proposals can be accepted.",
                 )
 
+            if not is_proposal_eligible_tool(proposal.tool_name):
+                refusal_cancellations = _DeferredCancellationState()
+                try:
+                    await _await_with_deferred_cancellation(
+                        service.reject_composition_proposal(
+                            session_id=session.id,
+                            proposal_id=proposal.id,
+                            actor=f"system:proposal-ineligible:user:{user.user_id}",
+                            session_operation_context=lease.context,
+                            refusal=ProposalAcceptanceRefusal.TOOL_NOT_ELIGIBLE,
+                        ),
+                        state=refusal_cancellations,
+                    )
+                except ProposalStateConflictError as conflict:
+                    refusal_cancellations.raise_if_requested()
+                    raise HTTPException(status_code=409, detail="Only pending proposals can be accepted.") from conflict
+                durable_transition = True
+                refusal_cancellations.raise_if_requested()
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "detail": (
+                            "This tool cannot be accepted from a stored proposal, so nothing was applied. "
+                            "The proposal has been automatically rejected."
+                        ),
+                        "error_type": "proposal_tool_not_eligible",
+                        "tool_name": proposal.tool_name,
+                    },
+                )
+
             current_record = await service.get_current_state(session.id)
-            if (
-                proposal.base_state_id is not None
-                and (current_record is None or current_record.id != proposal.base_state_id)
-                and not (blob_effect_applied and current_record is not None)
-            ):
+            current_state_id = current_record.id if current_record is not None else None
+            # A graph change staged before the session had any state never saw
+            # the state that exists now; the service refuses it at commit, so
+            # refuse it here, before the stored call re-executes, where a later
+            # refusal would blame some other cause. Blob-store-only tools never
+            # touch the graph and keep their existing treatment.
+            graph_change_without_base = (
+                proposal.base_state_id is None and current_state_id is not None and not is_blob_store_only_mutation_tool(proposal.tool_name)
+            )
+            changed_base = proposal.base_state_id is not None and proposal.base_state_id != current_state_id
+            if (graph_change_without_base or changed_base) and not (blob_effect_applied and current_record is not None):
                 raise HTTPException(
                     status_code=409,
                     detail={
@@ -587,25 +622,39 @@ async def accept_composition_proposal(
                 )
                 cancellation_deferred = cancellation_deferred or was_cancelled
                 if finalized_state is not result.updated_state:
-                    finalized_validation, was_cancelled = await _await_with_deferred_cancellation(
-                        run_sync_in_worker(
-                            policy_catalog.validate_composition_state,
-                            finalized_state,
-                        ),
-                        state=legacy_cancellations,
+                    # What the user accepts is what commits. Wiring the
+                    # deployment's required controls into this change now
+                    # would add steps the proposal never showed (the required
+                    # controls, or their availability to this user, changed
+                    # after it was made; the base guard above rules out a
+                    # changed composition), so refuse it whole and commit
+                    # nothing. A new proposal shows the controls first.
+                    durable_transition = await _reject_legacy_proposal_refusal(
+                        service,
+                        session_id=session.id,
+                        proposal_id=proposal.id,
+                        actor=f"system:required-controls-changed:user:{user.user_id}",
+                        lease=lease,
+                        cancellations=legacy_cancellations,
                     )
-                    cancellation_deferred = cancellation_deferred or was_cancelled
-                    if not finalized_validation.validation.is_valid:
-                        raise AuditIntegrityError("Required-control proposal finalization produced an invalid composition")
-                    result = replace(
-                        result,
-                        updated_state=finalized_validation.authored_state,
-                        validation=finalized_validation.validation,
-                        affected_nodes=merge_required_control_affected_components(
-                            result.affected_nodes,
-                            result.updated_state,
-                            finalized_validation.authored_state,
-                        ),
+                    legacy_cancellations.raise_if_requested()
+                    if cancellation_deferred:
+                        raise asyncio.CancelledError
+                    raise HTTPException(
+                        status_code=422,
+                        detail={
+                            "detail": (
+                                "The safety checks this deployment requires, or their availability, changed after this "
+                                "proposal was made. Accepting it now would add steps it did not show, so nothing was applied. "
+                                + (
+                                    "The proposal has been automatically rejected. Ask the composer to propose the change again."
+                                    if durable_transition
+                                    else "The proposal is already terminal. Reload the proposals to see its recorded outcome."
+                                )
+                            ),
+                            "error_type": "proposal_required_controls_changed",
+                            "tool_name": proposal.tool_name,
+                        },
                     )
 
             if (
@@ -723,9 +772,13 @@ async def accept_composition_proposal(
                         },
                     )
                 if not is_approval_required_blob_store_only_mutation_tool(proposal.tool_name):
-                    raise HTTPException(
-                        status_code=409,
-                        detail="Accepted proposal did not change composition state.",
+                    # Every eligible blob-store-only tool is approval-required, and an
+                    # eligible graph tool whose replay left the content unchanged was
+                    # refused as no-change above. Reaching here means the tool changed
+                    # the composition without advancing its version; accepting would
+                    # record the proposal without the change it made.
+                    raise AuditIntegrityError(
+                        f"Accepted proposal tool {proposal.tool_name!r} changed the composition without advancing its version"
                     )
                 if current_record is None:
                     (accepted_state, _validation), was_cancelled = await _await_accept_state_data(

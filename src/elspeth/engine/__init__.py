@@ -5,32 +5,14 @@ This module provides the execution engine for ELSPETH pipelines:
 - PipelineConfig: Runtime pipeline wiring passed to the orchestrator
 - RunResult: Terminal run status and accounting returned by the orchestrator
 
-Example:
-    from elspeth.core.dag.graph import ExecutionGraph
-    from elspeth.core.landscape import LandscapeDB
-    from elspeth.core.payload_store import PayloadStore
-    from elspeth.engine import Orchestrator, PipelineConfig
+To run a complete YAML configuration from Python, the CLI bootstrap prepares
+the plugins, graph, payload store and audit catalog for the orchestrator.
 
-    db = LandscapeDB.from_url("sqlite:///audit.db")
-    payload_store = PayloadStore("./payloads")
+    from pathlib import Path
 
-    config = PipelineConfig(
-        sources={"primary": csv_source},
-        transforms=[transform1],
-        gates=[gate1],
-        sinks={"default": output_sink},
-    )
+    from elspeth.cli import bootstrap_and_run
 
-    graph = ExecutionGraph.from_plugin_instances(
-        sources={"primary": csv_source},
-        source_settings_map={"primary": csv_source_settings},
-        transforms=[transform1],
-        gates=[gate1],
-        sinks={"default": output_sink},
-    )
-
-    orchestrator = Orchestrator(db)
-    result = orchestrator.run(config, graph=graph, payload_store=payload_store)
+    result = bootstrap_and_run(Path("examples/threshold_gate/settings.yaml"))
 """
 
 from __future__ import annotations

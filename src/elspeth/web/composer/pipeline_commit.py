@@ -9,7 +9,7 @@ import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Any, cast
+from typing import Any, Literal, TypedDict, cast
 from uuid import UUID
 
 from pydantic import JsonValue
@@ -47,6 +47,7 @@ from elspeth.web.composer.pipeline_proposal import (
 )
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.redaction import semantic_redacted_pipeline_arguments_hash
+from elspeth.web.composer.required_controls import wire_required_controls_state
 from elspeth.web.composer.reviewed_source_authority import (
     resolve_owned_composition_source_authority,
 )
@@ -346,6 +347,13 @@ class RecoveredPipelineCommit:
     dispatch: PipelineDispatchAuditBinding
 
 
+class _PipelineContentHashExtension(TypedDict):
+    """Commit-only fields appended to the canonical dispatch result."""
+
+    pipeline_content_hash_schema: Literal["composer.pipeline-dispatch-result.v1"]
+    pipeline_content_hash: str
+
+
 def _bind_executor_content_hash(
     invocation: ComposerToolInvocation,
     *,
@@ -361,8 +369,11 @@ def _bind_executor_content_hash(
         raise AuditIntegrityError("successful pipeline dispatch result must be a mapping")
     if "pipeline_content_hash" in payload or "pipeline_content_hash_schema" in payload:
         raise AuditIntegrityError("pipeline dispatch result uses a reserved content binding field")
-    payload["pipeline_content_hash_schema"] = "composer.pipeline-dispatch-result.v1"
-    payload["pipeline_content_hash"] = executor_content_hash
+    extension: _PipelineContentHashExtension = {
+        "pipeline_content_hash_schema": "composer.pipeline-dispatch-result.v1",
+        "pipeline_content_hash": executor_content_hash,
+    }
+    payload.update(extension)
     result_canonical, result_hash = canonical_json_and_hash(payload)
     return replace(
         invocation,
@@ -546,6 +557,18 @@ async def prepare_pipeline_proposal_commit(
         if candidate_hash != recovery_executor_content_hash:
             raise PipelineCommitMismatchError(None, recovery_dispatch)
 
+    # What the user accepts is what commits. If the controls this deployment
+    # requires, or their availability to this user, changed after the proposal
+    # was made, wiring them now would change the graph the proposal showed;
+    # refuse it whole rather than commit an uncovered graph or add steps.
+    wired_state = await bounded(wire_required_controls_state, candidate.result.updated_state, plugin_snapshot, policy_catalog)
+    if wired_state is not candidate.result.updated_state:
+        raise PipelineCommitError(
+            "pipeline proposal does not show the controls the deployment now requires",
+            code="REQUIRED_CONTROLS_CHANGED",
+            dispatch=recovery_dispatch,
+        )
+
     if candidate_hash == composition_content_hash(current_state):
         raise PipelineCommitError("pipeline proposal does not change the current composition", code="NO_CHANGE", dispatch=recovery_dispatch)
 
@@ -626,10 +649,16 @@ async def prepare_pipeline_proposal_commit(
     invocation = captured[0]
     if invocation.tool_call_id != authority.row.tool_call_id or invocation.authority_arguments_hash != authority.row.tool_arguments_hash:
         raise AuditIntegrityError("pipeline commit dispatch audit does not bind exact proposal arguments")
+    if invocation.status is ComposerToolStatus.FAILED:
+        raise PipelineCommitError(
+            "pipeline proposal failed current executor validation",
+            code="VALIDATION_FAILED",
+            invocation=invocation,
+        )
     executor_hash = composition_content_hash(result.updated_state)
     invocation = _bind_executor_content_hash(invocation, executor_content_hash=executor_hash)
     binding = _dispatch_binding_for_own_invocation(invocation, audit=audit)
-    if not result.success or not result.validation.is_valid:
+    if not result.validation.is_valid:
         raise PipelineCommitError(
             "pipeline proposal failed current executor validation",
             code="VALIDATION_FAILED",

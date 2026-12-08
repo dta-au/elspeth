@@ -10,13 +10,15 @@ __all__ = ["TokenInfo", "TokenManager"]
 
 import copy
 from collections.abc import Sequence
+from functools import partial
+from itertools import islice
 from typing import TYPE_CHECKING, Any
 
 from elspeth.contracts import AggregationParentDisposition, CoalesceParentCompletion, SourceRow, TokenInfo
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import FrameKind, RoutingMode, TerminalOutcome, TerminalPath
-from elspeth.contracts.errors import ExecutionError, OrchestrationInvariantError, SourceQuarantineReason
+from elspeth.contracts.errors import ExecutionError, OrchestrationInvariantError, source_quarantine_reason
 from elspeth.contracts.identity import LineageFrame, innermost_own_frame, truncate_at_closer_frame
 from elspeth.contracts.results import RowResult
 from elspeth.contracts.scheduler import BarrierEmission, SourceIngestSpec, TokenWorkItem
@@ -29,15 +31,19 @@ from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.engine._error_hash import compute_error_hash
 
 if TYPE_CHECKING:
+    from elspeth.contracts.errors import QuarantineSubstitution
     from elspeth.core.landscape.execution_repository import ExecutionRepository
     from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 
 
-def quarantine_pipeline_row(row: object) -> PipelineRow:
-    """The audit row of a quarantined source row: the rejected data under an empty OBSERVED contract.
+_QUARANTINE_CONTRACT = SchemaContract(mode="OBSERVED", fields=(), locked=False)
+
+
+def quarantine_pipeline_row(row: object, header_contract: SchemaContract | None = None) -> PipelineRow:
+    """The rejected data with the original spellings of any keys normalized by its source.
 
     A quarantined row failed source validation, so it carries no contract and
-    may not even be a mapping. A mapping is normalised to a plain ``dict``
+    may not even be a dict. A dict subclass is normalised to a plain ``dict``
     (``PipelineRow`` requires exactly ``dict``); anything else is wrapped as
     ``{"_raw": row}``. The data is never validated or transformed. This exact
     object is what the quarantine sink writes live AND what the durable
@@ -49,7 +55,7 @@ def quarantine_pipeline_row(row: object) -> PipelineRow:
         row_data = dict(row) if type(row) is not dict else row
     else:
         row_data = {"_raw": row}
-    return PipelineRow(row_data, SchemaContract(mode="OBSERVED", fields=(), locked=False))
+    return PipelineRow(row_data, header_contract if header_contract is not None else _QUARANTINE_CONTRACT)
 
 
 def ingest_source_quarantine(
@@ -63,9 +69,11 @@ def ingest_source_quarantine(
     source_row_index: int,
     ingest_sequence: int,
     row: object,
+    header_contract: SchemaContract | None = None,
     validation_error_id: str | None,
     quarantine_sink: str,
     quarantine_error: str,
+    substitutions: tuple[QuarantineSubstitution, ...],
     quarantine_edge_id: str,
     terminal_step_index: int,
 ) -> RowResult:
@@ -80,7 +88,7 @@ def ingest_source_quarantine(
     QUARANTINED_AT_SOURCE)`` result, carrying the audited hash for the shared
     accumulator; the outcome itself is recorded after sink durability.
     """
-    pipeline_row = quarantine_pipeline_row(row)
+    pipeline_row = quarantine_pipeline_row(row, header_contract)
     token = TokenInfo(row_id=generate_id(), token_id=generate_id(), row_data=pipeline_row)
     error_hash = compute_error_hash(quarantine_error)
     source_state_id = generate_id()
@@ -88,7 +96,7 @@ def ingest_source_quarantine(
         source_state_id,
         quarantine_edge_id,
         RoutingMode.DIVERT,
-        SourceQuarantineReason(quarantine_error=quarantine_error),
+        source_quarantine_reason(quarantine_error, substitutions),
         run_id=coordination_token.run_id,
         owner="ingest_source_quarantine",
     )
@@ -98,6 +106,7 @@ def ingest_source_quarantine(
             source_node_id=str(source_node_id),
             row_index=row_index,
             data=pipeline_row.to_dict(),
+            source_contract_json=checkpoint_dumps(header_contract.to_checkpoint_format()) if header_contract is not None else None,
             source_row_index=source_row_index,
             ingest_sequence=ingest_sequence,
             row_id=token.row_id,
@@ -264,7 +273,7 @@ class TokenManager:
             TokenInfo with row and token IDs, row_data as PipelineRow
 
         Raises:
-            ValueError: If source_row has no contract
+            OrchestrationInvariantError: If source_row has no contract
 
         Note:
             Payload persistence is now handled by DataFlowRepository.create_row(),
@@ -418,7 +427,8 @@ class TokenManager:
         # Anchor (amendment 1 B): the first parent's OWN frame via the guarded
         # walk — never innermost_fork_frame, which would skip an unreleased
         # scope's EXPAND frame, exactly the shape the guard must reject.
-        own = innermost_own_frame(parents[0].lineage_path, is_release_group=lambda gid: self.is_release_group(run_id, gid))
+        is_release_group = partial(self.is_release_group, run_id)
+        own = innermost_own_frame(parents[0].lineage_path, is_release_group=is_release_group)
         if own is None or own[1].kind is not FrameKind.FORK:
             raise OrchestrationInvariantError(
                 f"coalesce_tokens: parent token {parents[0].token_id!r} has no innermost FORK frame to close "
@@ -430,7 +440,7 @@ class TokenManager:
                 parent.lineage_path,
                 kind=FrameKind.FORK,
                 group_id=shared_group_id,
-                is_release_group=lambda gid: self.is_release_group(run_id, gid),
+                is_release_group=is_release_group,
             )
             for parent in parents
         }
@@ -512,18 +522,19 @@ class TokenManager:
         # non-empty path, only release-group frames above); this method adds
         # only the cross-member consistency check, PER MEMBER after each
         # member's own truncation.
+        is_release_group = partial(self.is_release_group, run_id)
         base_path = truncate_at_closer_frame(
             members[0].lineage_path,
             kind=FrameKind.EXPAND,
             group_id=group_id,
-            is_release_group=lambda gid: self.is_release_group(run_id, gid),
+            is_release_group=is_release_group,
         )
-        for member in members[1:]:
+        for member in islice(members, 1, None):
             popped = truncate_at_closer_frame(
                 member.lineage_path,
                 kind=FrameKind.EXPAND,
                 group_id=group_id,
-                is_release_group=lambda gid: self.is_release_group(run_id, gid),
+                is_release_group=is_release_group,
             )
             if popped != base_path:
                 raise OrchestrationInvariantError(

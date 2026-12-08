@@ -41,7 +41,7 @@
 # exclude the key. Minting or rotating a signature runs ONLY in an
 # operator-controlled shell, never here. Agents stage a review bundle via the
 # elspeth-judge MCP server; an operator fires `elspeth-lints sign-bundle` /
-# `rekey` in a key-bearing shell (see docs/judge-signature-handoff.md). This
+# `rekey` in a key-bearing shell (see .agents/skills/judge-signature-workflow/SKILL.md). This
 # invariant is enforced as a standing regression guard by
 # tests/unit/elspeth_lints/test_meta_ci_never_signs.py. (Re-enabling C1 is out
 # of scope for this change.)

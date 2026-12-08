@@ -18,12 +18,15 @@ import asyncio
 import shutil
 import sqlite3
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from unittest.mock import patch
+from uuid import UUID, uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import func, select
 
 from tests.fixtures.identities import wire_test_pipeline_user_authority
 from tests.integration.web.conftest import _save_composition_state_with_compose_authority
@@ -476,7 +479,9 @@ async def test_execute_fails_closed_for_uncovered_llm_source(
     from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
     from elspeth.web.config import WebSettings
     from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+    from elspeth.web.sessions.models import composition_states_table, runs_table, session_operation_receipts_table
     from elspeth.web.sessions.protocol import CompositionStateData
+    from elspeth.web.sessions.state_envelope import envelope_state_column
 
     manager = PluginManager()
     manager.register_builtin_plugins()
@@ -659,48 +664,76 @@ async def test_execute_fails_closed_for_uncovered_llm_source(
             headers=auth_headers,
         )
 
-        malformed_created = await client.post(
+        invalid_plugin_created = await client.post(
             "/api/sessions",
             headers=auth_headers,
-            json={"title": "Malformed persisted source"},
+            json={"title": "Invalid authored source plugin identifier"},
         )
-        assert malformed_created.status_code == 201
-        malformed_session_id = malformed_created.json()["id"]
-        await _save_composition_state_with_compose_authority(
+        assert invalid_plugin_created.status_code == 201
+        invalid_plugin_session_id = invalid_plugin_created.json()["id"]
+        absent_response = await client.post(f"/api/sessions/{invalid_plugin_session_id}/execute", headers=auth_headers)
+        assert absent_response.status_code == 404
+        invalid_plugin_state = replace(
+            state,
+            sources={"source": replace(state.sources["source"], plugin="not a plugin id", options={})},
+            outputs=(
+                replace(
+                    state.outputs[0],
+                    options={
+                        **state.outputs[0].options,
+                        "path": str(work_dir / "outputs" / invalid_plugin_session_id / "result.jsonl"),
+                    },
+                ),
+            ),
+        ).to_dict()
+        plugin_record = await _save_composition_state_with_compose_authority(
             app.state.session_service,
-            UUID(malformed_session_id),
+            UUID(invalid_plugin_session_id),
             CompositionStateData(
-                sources={
-                    "source": {
-                        "plugin": [],
-                        "on_success": "primary",
-                        "options": {},
-                        "on_validation_failure": "discard",
-                    }
-                },
-                nodes=[],
-                edges=[],
-                outputs=[
-                    {
-                        "name": "primary",
-                        "plugin": "json",
-                        "options": {
-                            "path": str(work_dir / "outputs" / malformed_session_id / "result.jsonl"),
-                            "schema": {"mode": "observed"},
-                        },
-                        "on_write_failure": "discard",
-                    }
-                ],
-                metadata_={"name": "Malformed persisted source", "description": ""},
+                sources=invalid_plugin_state["sources"],
+                nodes=invalid_plugin_state["nodes"],
+                edges=invalid_plugin_state["edges"],
+                outputs=invalid_plugin_state["outputs"],
+                metadata_=invalid_plugin_state["metadata"],
                 is_valid=True,
                 validation_errors=None,
             ),
             provenance="session_seed",
         )
-        malformed_response = await client.post(
-            f"/api/sessions/{malformed_session_id}/execute",
+        invalid_plugin_response = await client.post(
+            f"/api/sessions/{invalid_plugin_session_id}/execute",
             headers=auth_headers,
         )
+
+        # A textual but invalid identifier above is a policy finding. Corrupt
+        # the same stored row to prove a non-text plugin is refused earlier.
+        plugin_canary = "STORED_PLUGIN_CANARY_DO_NOT_RENDER"
+        corrupt_sources = {"source": {**invalid_plugin_state["sources"]["source"], "plugin": [plugin_canary]}}
+        with app.state.session_engine.begin() as conn:
+            conn.execute(
+                composition_states_table.update()
+                .where(composition_states_table.c.id == str(plugin_record.id))
+                .values(sources=envelope_state_column(corrupt_sources))
+            )
+        with patch(
+            "elspeth.web.execution.service.validate_semantic_contracts",
+            side_effect=AssertionError("stored corruption reached executable-state policy"),
+        ) as semantic_validation:
+            corrupt_response = await client.post(
+                f"/api/sessions/{invalid_plugin_session_id}/execute",
+                params={"state_id": str(plugin_record.id)},
+                headers=auth_headers,
+                json={"execution_key": str(uuid4())},
+            )
+        semantic_validation.assert_not_called()
+        with app.state.session_engine.connect() as conn:
+            for table in (runs_table, session_operation_receipts_table):
+                assert (
+                    conn.execute(
+                        select(func.count()).select_from(table).where(table.c.session_id == invalid_plugin_session_id)
+                    ).scalar_one()
+                    == 0
+                )
 
     assert response.status_code == 422
     detail = response.json()["detail"]
@@ -718,8 +751,14 @@ async def test_execute_fails_closed_for_uncovered_llm_source(
     assert "credential-canary" not in str(base_url_detail)
     assert "PROMPT_CANARY" not in str(base_url_detail)
     assert "run_id" not in base_url_response.json()
-    assert malformed_response.status_code == 422
-    malformed_detail = malformed_response.json()["detail"]
-    assert malformed_detail["errors"][0]["error_code"] == "plugin_unavailable"
-    assert malformed_detail["errors"][0]["component_id"] == "source"
-    assert malformed_detail["errors"][0]["component_type"] == "source"
+    assert invalid_plugin_response.status_code == 422
+    invalid_plugin_detail = invalid_plugin_response.json()["detail"]
+    assert invalid_plugin_detail["errors"][0]["error_code"] == "plugin_unavailable"
+    assert invalid_plugin_detail["errors"][0]["component_id"] == "source"
+    assert invalid_plugin_detail["errors"][0]["component_type"] == "source"
+    assert "run_id" not in invalid_plugin_response.json()
+    assert corrupt_response.status_code == 500, corrupt_response.text
+    assert corrupt_response.json()["error_type"] == "audit_integrity_error"
+    assert "run_id" not in corrupt_response.json()
+    assert "source.plugin" not in corrupt_response.text
+    assert plugin_canary not in corrupt_response.text

@@ -16,8 +16,8 @@ aggregations into the transforms list is the canonical wiring step. Reorder
 with care.
 
 **Idempotency note.** The four validators are pure (no I/O, no mutation of
-their inputs). The orchestrator runs them again at run-init
-(``core.py:1746-1777`` and the resume site at ``:1940-1967``). Calling them
+their inputs). Fresh graph registration and resume initialization both
+repeat these checks. Calling them
 here in the composer/service surfaces failures earlier with a cleaner error
 surface; the second call at run-init either passes again or raises the same
 error.
@@ -38,6 +38,7 @@ from elspeth.contracts.sink_effect_http import HTTPSinkEffectCapability, SinkEff
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
     AuditExportFormat,
+    FreshMemberReconcileCapability,
     MemberSinkEffectCapability,
     ResolvedSinkEffectMode,
     RestagingSinkEffectCapability,
@@ -100,6 +101,14 @@ def _validate_instance_extension_capabilities(sink: object, sink_name: object) -
         raise SinkEffectCapabilityError(
             f"Sink {sink_name!r} nominally declares effect restaging but does not implement a callable restage_effect method"
         )
+    if isinstance(sink, FreshMemberReconcileCapability) and (
+        type(sink).reconcile_fresh_member_effect is FreshMemberReconcileCapability.reconcile_fresh_member_effect
+        or not callable(sink.reconcile_fresh_member_effect)
+    ):
+        raise SinkEffectCapabilityError(
+            f"Sink {sink_name!r} nominally declares fresh member reconciliation but does not implement "
+            "a callable reconcile_fresh_member_effect method"
+        )
 
 
 def _validate_type_extension_capabilities(sink_type: type[object], sink_name: object) -> None:
@@ -113,6 +122,13 @@ def _validate_type_extension_capabilities(sink_type: type[object], sink_name: ob
         )
     if issubclass(sink_type, RestagingSinkEffectCapability) and sink_type.restage_effect is RestagingSinkEffectCapability.restage_effect:
         raise SinkEffectCapabilityError(f"Sink {sink_name!r} nominally declares effect restaging but does not implement restage_effect")
+    if (
+        issubclass(sink_type, FreshMemberReconcileCapability)
+        and sink_type.reconcile_fresh_member_effect is FreshMemberReconcileCapability.reconcile_fresh_member_effect
+    ):
+        raise SinkEffectCapabilityError(
+            f"Sink {sink_name!r} nominally declares fresh member reconciliation but does not implement reconcile_fresh_member_effect"
+        )
 
 
 @final
@@ -154,7 +170,8 @@ class _SinkEffectCapabilityAdmission:
     tier=3,
     source=(
         "sink plugin instance's declared capability class attributes "
-        "(supported_effect_modes, supported_effect_input_kinds) — plugin code ELSPETH does not own the shape of"
+        "(supported_effect_modes, supported_effect_input_kinds), read before their shape is checked; "
+        "a malformed declaration is a plugin defect that raises"
     ),
     source_param="sink",
     suppresses=("R5",),
@@ -246,7 +263,8 @@ def validate_sink_effect_capability(
     tier=3,
     source=(
         "sink plugin class's declared capability class attributes "
-        "(supported_effect_modes, supported_effect_input_kinds) — plugin code ELSPETH does not own the shape of"
+        "(supported_effect_modes, supported_effect_input_kinds), read before their shape is checked; "
+        "a malformed declaration is a plugin defect that raises"
     ),
     source_param="sink_type",
     suppresses=("R5",),
@@ -263,6 +281,8 @@ def validate_sink_effect_type_capability(
     required_input_kind: SinkEffectInputKind,
 ) -> None:
     """Validate an adapter class without constructing it or reading secrets."""
+    if type(required_input_kind) is not SinkEffectInputKind:
+        raise SinkEffectCapabilityError("Sink effect required input kind must be an exact SinkEffectInputKind")
     if not issubclass(sink_type, SinkEffectContract):
         raise SinkEffectCapabilityError(
             f"Sink {sink_type.__name__!r} does not declare the required effect protocol "
@@ -319,7 +339,10 @@ def validate_sink_effect_type_capability(
 
 @trust_boundary(
     tier=3,
-    source="sink plugin class's declared supported_audit_export_formats attribute — plugin code ELSPETH does not own the shape of",
+    source=(
+        "sink plugin class's declared supported_audit_export_formats attribute, read before its shape is checked; "
+        "a malformed declaration is a plugin defect that raises"
+    ),
     source_param="sink_type",
     suppresses=("R5",),
     invariant=(
@@ -408,6 +431,13 @@ def _capability_fingerprint(sink: object) -> tuple[object, ...]:
     else:
         restaging_capable = False
         restaging_methods = ()
+    fresh_member_methods: tuple[object, ...]
+    if isinstance(sink, FreshMemberReconcileCapability):
+        fresh_member_capable = True
+        fresh_member_methods = (sink.reconcile_fresh_member_effect,)
+    else:
+        fresh_member_capable = False
+        fresh_member_methods = ()
     return (
         sink_type.effect_protocol_version,
         sink_type.supported_effect_modes,
@@ -415,6 +445,7 @@ def _capability_fingerprint(sink: object) -> tuple[object, ...]:
         sink_type.effect_mode_remediation,
         member_capable,
         restaging_capable,
+        fresh_member_capable,
         effect_sink._validate_sink_effect_capability_configuration,
         effect_sink.inspect_effect,
         effect_sink.prepare_effect,
@@ -422,6 +453,7 @@ def _capability_fingerprint(sink: object) -> tuple[object, ...]:
         effect_sink.reconcile_effect,
         *member_methods,
         *restaging_methods,
+        *fresh_member_methods,
     )
 
 
@@ -547,14 +579,10 @@ def _build_sink_effect_admission_authority() -> tuple[
             return False
         for binding, (sink_name, sink) in zip(record.bindings, sinks.items(), strict=True):
             http_factory = _http_factory_for_admission(sink_name, sink, runtime_bindings, run_mode)
-            if sink_name in configured_modes:
-                mode = configured_modes[sink_name]
-            else:
-                mode = ""
             if (
                 binding.name != sink_name
                 or binding.sink is not sink
-                or binding.mode != mode
+                or binding.mode != configured_modes[sink_name]
                 or binding.capability_fingerprint != _capability_fingerprint(sink)
                 or binding.http_factory is not http_factory
                 or binding.http_config_fingerprint != (http_factory.safe_config_fingerprint if http_factory is not None else None)
@@ -667,9 +695,8 @@ def assemble_and_validate_pipeline_config(
     """Fold aggregations into transforms, build :class:`PipelineConfig`, and
     run the four orchestrator route-target validators.
 
-    Mirrors the assembly logic in ``src/elspeth/web/execution/service.py`` and
-    the four-validator pre-init call site in
-    ``src/elspeth/engine/orchestrator/core.py``.
+    Fresh graph registration and resume initialization also validate the
+    assembled pipeline's route targets.
 
     Args:
         sources: Named source plugin instances (one or more) per ADR-025 §1.
@@ -742,7 +769,7 @@ def assemble_and_validate_pipeline_config(
 def validate_value_source_compliance(
     transforms: Sequence[WiredTransform],
     *,
-    sources: Mapping[str, object] | None = None,
+    sources: Mapping[str, SourceProtocol] | None = None,
 ) -> None:
     """Reject pipelines whose plugin configs violate VALUE_SOURCES declarations.
 
@@ -813,21 +840,7 @@ def _plugin_value_source_findings(
     config = find_value_source_config(plugin)
     if config is None:
         return ()
-    config_cls = type(config)
-    declarations: tuple[ValueSource, ...] = config_cls.VALUE_SOURCES  # type: ignore[attr-defined]
-    return tuple(
-        finding
-        for declaration in declarations
-        if (
-            finding := _check_value_source(
-                declaration,
-                config,
-                component_id,
-                component_type=component_type,
-            )
-        )
-        is not None
-    )
+    return check_config_value_sources(config, component_id=component_id, component_type=component_type)
 
 
 def check_config_value_sources(
@@ -999,11 +1012,13 @@ __all__ = [
     "SinkEffectRuntimeBinding",
     "UnknownCatalogIdError",
     "assemble_and_validate_pipeline_config",
+    "check_config_value_sources",
     "execution_sink_bindings_for_runtime",
     "execution_sink_modes_for_runtime",
     "execution_sinks_for_runtime",
     "require_sink_effect_admission",
     "sink_effect_modes_from_runtime_bindings",
+    "validate_audit_export_sink_type_capability",
     "validate_pipeline_sink_effect_capabilities",
     "validate_sink_effect_capability",
     "validate_sink_effect_type_capability",

@@ -11,7 +11,6 @@ from pydantic import ValidationError
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts import (
     BatchTransformRuntime,
-    ExecutionError,
     TokenInfo,
     TransformProtocol,
     TransformResult,
@@ -44,6 +43,7 @@ from elspeth.contracts.errors import (
     SchedulerLeaseLostError,
     ZeroEmissionSuccessContractViolation,
 )
+from elspeth.contracts.field_collision import can_overwrite_input_fields, detect_field_collisions
 from elspeth.contracts.field_spelling import DeclaredSpellings
 from elspeth.contracts.plugin_context import PluginContext, plugin_context_scope
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
@@ -53,6 +53,7 @@ from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution_repository import ExecutionRepository
+from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.admission import AdmissionPermit, WorkAdmissionRefused, admit_work
 from elspeth.engine.executors.declaration_dispatch import (
@@ -232,7 +233,7 @@ class TransformExecutor:
         # Adapter storage keyed by node_id — one SharedBatchAdapter per
         # row-pipelined batch transform, owned by the executor (not monkey-patched
         # onto the transform instance).
-        self._batch_adapters: dict[str, "SharedBatchAdapter"] = {}  # noqa: UP037 — forward ref, no __future__ annotations
+        self._batch_adapters: dict[str, SharedBatchAdapter] = {}
         # The field-name spelling rule's per-node surface, keyed by node_id and
         # computed on a node's first row: its declarations are a pure function
         # of the transform's config, fixed once construction finishes, so the
@@ -247,15 +248,10 @@ class TransformExecutor:
         # Both this executor and the processor's batch-flush cross-check share
         # the same instrument without needing constructor plumbing.
 
-    def _verify_ownership_before_terminal_audit(self, guard: NodeStateGuard) -> None:
+    def _verify_ownership_before_terminal_audit(self) -> None:
         """Fence terminal audit writes after a potentially long plugin call."""
-        if self._before_terminal_audit is None:
-            return
-        try:
+        if self._before_terminal_audit is not None:
             self._before_terminal_audit()
-        except (SchedulerLeaseLostError, RunWorkerEvictedError):
-            guard.abandon_open_state()
-            raise
 
     def _record_terminal_contract_failure(
         self,
@@ -432,8 +428,6 @@ class TransformExecutor:
         # would reach process() and write a second key beside the field it
         # names. Raised as a Tier-2 PluginContractViolation, so it routes via
         # on_error with one stable, value-free reason.
-        from elspeth.contracts.field_collision import can_overwrite_input_fields
-
         if node_id not in self._spelling_surfaces:
             self._spelling_surfaces[node_id] = _NodeSpellingSurface(
                 spellings=DeclaredSpellings.of(reads=transform.declared_read_fields, creates=transform.declared_created_fields),
@@ -469,14 +463,9 @@ class TransformExecutor:
         # dict (select_only field_mapper) consumes-and-replaces rather than
         # overwrites — arming on the declaration alone was a 100% row-loss
         # false positive (elspeth-6ea3619737). See can_overwrite_input_fields.
-        if transform.declared_output_fields and can_overwrite_input_fields(
-            passes_through_input=transform.passes_through_input,
-            forwards_input_fields=transform.forwards_input_fields,
-        ):
-            from elspeth.contracts.field_collision import detect_field_collisions
-
+        if transform.declared_output_fields and surface.forwards_input:
             collisions = detect_field_collisions(
-                set(input_dict.keys()),
+                set(input_dict),
                 transform.declared_output_fields,
             )
             if collisions is not None:
@@ -524,7 +513,7 @@ class TransformExecutor:
                 miss_kind = classify_declared_input_miss(
                     missing=missing_input,
                     proven=self._declared_input_proven[node_id],
-                    payload_keys=frozenset(token.row_data.keys()),
+                    payload_keys=frozenset(input_dict),
                 )
                 if miss_kind == "absent":
                     raise DeclaredInputFieldAbsentViolation(
@@ -834,7 +823,7 @@ class TransformExecutor:
         Error Routing:
         - TransformResult.error() is a LEGITIMATE processing failure
         - Routes to configured sink via transform.on_error
-        - RuntimeError if transform errors without on_error config
+        - OrchestrationInvariantError if transform errors without on_error config
         - A raised ``PluginContractViolation`` that is not registered Tier 1 —
           the preflight collision and input-schema checks, the output checks
           including the ADR-050 declared-type check, a plugin's own raise — is
@@ -867,7 +856,7 @@ class TransformExecutor:
 
         Raises:
             Exception: Re-raised from transform.process() after recording failure
-            RuntimeError: Transform returned error but has no on_error configured
+            OrchestrationInvariantError: Transform returned an error without on_error configured
         """
         permit = admit_work(ctx.shutdown_event)
         if permit is None:
@@ -940,6 +929,7 @@ class TransformExecutor:
             with plugin_context_scope(
                 ctx,
                 state_id=guard.state_id,
+                operation_id=None,
                 node_id=node_id,
                 contract=token.row_data.contract,
                 token=token,
@@ -958,42 +948,35 @@ class TransformExecutor:
                         state_id=guard.state_id,
                     )
                     duration_ms = (time.perf_counter() - start) * 1000
-                except (RunLeadershipLostError, RunMembershipLostError):
+                except (
+                    SchedulerLeaseLostError,
+                    RunWorkerEvictedError,
+                    RunLeadershipLostError,
+                    RunMembershipLostError,
+                    LeaseDeadlineExpiredError,
+                ):
                     raise
                 except contract_errors.TIER_1_ERRORS:
-                    self._verify_ownership_before_terminal_audit(guard)
+                    self._verify_ownership_before_terminal_audit()
                     raise  # Tier 1 errors must crash — never record as row FAILED
+                except PluginContractViolation:
+                    self._verify_ownership_before_terminal_audit()
+                    raise  # The guard records the violation's structured evidence.
                 except Exception as e:
                     duration_ms = (time.perf_counter() - start) * 1000
-                    self._verify_ownership_before_terminal_audit(guard)
-                    # Record failure
-                    error = ExecutionError(
-                        exception=str(e),
-                        exception_type=type(e).__name__,
-                    )
-                    guard.complete(
-                        NodeStateStatus.FAILED,
-                        duration_ms=duration_ms,
-                        error=error,
-                    )
-
-                    # For TimeoutError on batch transforms, evict the buffer entry
-                    # to prevent FIFO blocking on retry attempts.
-                    #
-                    # The eviction flow:
-                    # 1. First attempt times out at waiter.wait()
-                    # 2. We call evict_submission() to remove buffer entry
-                    # 3. Retry attempt gets new sequence number and can proceed
-                    # 4. Original worker may still complete, but result is discarded
-                    if isinstance(e, TimeoutError) and batch_runtime is not None:
-                        try:
+                    try:
+                        # The waiter has gone. Retire its local FIFO slot before a
+                        # heartbeat or audit write can refuse the old claim.
+                        if isinstance(e, TimeoutError) and batch_runtime is not None:
                             batch_runtime.evict_submission(token.token_id, guard.state_id)
-                        except Exception as evict_err:
-                            raise RuntimeError(f"Failed to evict timed-out submission for token {token.token_id}") from evict_err
-
+                    except Exception as evict_err:
+                        raise RuntimeError(f"Failed to evict timed-out submission for token {token.token_id}") from evict_err
+                    finally:
+                        self._verify_ownership_before_terminal_audit()
+                        guard.complete_failed_exception(e, duration_ms=duration_ms, phase=None)
                     raise
 
-                self._verify_ownership_before_terminal_audit(guard)
+                self._verify_ownership_before_terminal_audit()
 
                 # -- Post-processing (GUARDED by NodeStateGuard) --
                 # If any of the following steps raise before guard.complete() is
@@ -1054,7 +1037,7 @@ class TransformExecutor:
                         updated_token = token.with_updated_data(result.row)
                     else:
                         # Multi-row result: keep original row_data (engine will expand tokens later)
-                        updated_token = token.with_updated_data(token.row_data)
+                        updated_token = token
                 else:
                     # Transform returned error status (not exception)
                     # This is a LEGITIMATE processing failure, not a bug

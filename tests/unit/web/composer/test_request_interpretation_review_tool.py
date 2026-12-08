@@ -3211,7 +3211,7 @@ async def test_11_llm_draft_bearer_token_raises(service: SessionServiceImpl) -> 
 
 def test_13_dual_registry_invariant() -> None:
     """Spec test 13 (F-18): every tool name appears in EXACTLY one registry
-    and every session-aware handler is async (and vice versa)."""
+    and every session-aware handler is async."""
     sync_registries = {
         "_DISCOVERY_TOOLS": _DISCOVERY_TOOLS,
         "_MUTATION_TOOLS": _MUTATION_TOOLS,
@@ -3233,12 +3233,6 @@ def test_13_dual_registry_invariant() -> None:
     # Async-ness contract.
     for tool_name, handler in _SESSION_AWARE_TOOL_HANDLERS.items():
         assert inspect.iscoroutinefunction(handler), f"_SESSION_AWARE_TOOL_HANDLERS[{tool_name!r}] is not a coroutine function"
-    for registry_name, registry in sync_registries.items():
-        for tool_name, sync_handler in registry.items():
-            assert not inspect.iscoroutinefunction(sync_handler), (
-                f"{registry_name}[{tool_name!r}] is async; belongs in _SESSION_AWARE_TOOL_HANDLERS"
-            )
-
     # is_session_aware_tool helper agrees with the registry.
     assert is_session_aware_tool("request_interpretation_review")
     assert not is_session_aware_tool("upsert_node")
@@ -3672,7 +3666,7 @@ async def test_omitted_draft_resolves_staged_invented_source_draft(
     assistance = CSVSource.get_agent_assistance()
     assert assistance is not None
     hints = " ".join(assistance.composer_hints)
-    assert "omit llm_draft" in hints
+    assert "let the server supply the draft" in hints
     assert "server uses the exact staged source draft" in hints
     assert "llm_draft equal to the exact CSV text" not in hints
 

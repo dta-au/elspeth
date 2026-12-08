@@ -107,7 +107,7 @@ def verify_output_declaration_completeness(
         stamped.update(name for name, fc in contract_fields.items() if fc.source == "declared")
         undeclared = sorted(
             name
-            for name in emitted.to_dict()
+            for name in emitted
             if name not in effective_input_fields
             and name not in carried
             and (name not in contract_fields or contract_fields[name].source != "declared")

@@ -196,7 +196,7 @@ def test_contract_claims_boundary_dispatch_site() -> None:
 def test_boundary_check_raises_on_missing_declared_guaranteed_field() -> None:
     contract = SourceGuaranteedFieldsContract()
     inputs = BoundaryInputs(
-        plugin=_plugin(),
+        plugin=_plugin(node_id="n-1", declared_guaranteed_fields=frozenset({"account_id"})),
         node_id="n-1",
         run_id="run-1",
         row_id="row-1",
@@ -216,7 +216,7 @@ def test_boundary_check_raises_on_missing_declared_guaranteed_field() -> None:
 def test_boundary_check_raises_when_row_contract_missing() -> None:
     contract = SourceGuaranteedFieldsContract()
     inputs = BoundaryInputs(
-        plugin=_plugin(),
+        plugin=_plugin(node_id="n-1"),
         node_id="n-1",
         run_id="run-1",
         row_id="row-1",
@@ -233,7 +233,7 @@ def test_boundary_check_raises_when_row_contract_missing() -> None:
 def test_boundary_check_returns_none_when_guarantees_present() -> None:
     contract = SourceGuaranteedFieldsContract()
     inputs = BoundaryInputs(
-        plugin=_plugin(),
+        plugin=_plugin(node_id="n-1"),
         node_id="n-1",
         run_id="run-1",
         row_id="row-1",
@@ -246,11 +246,12 @@ def test_boundary_check_returns_none_when_guarantees_present() -> None:
     assert contract.boundary_check(inputs, BoundaryOutputs()) is None
 
 
-def test_boundary_check_preserves_orchestration_invariant_on_missing_node_id() -> None:
+@pytest.mark.parametrize(("plugin_node_id", "error"), [(None, "has no node_id set"), ("another-source", "node_id drift")])
+def test_boundary_check_requires_matching_node_identity(plugin_node_id: str | None, error: str) -> None:
     contract = SourceGuaranteedFieldsContract()
     inputs = BoundaryInputs(
-        plugin=_plugin(node_id=None),
-        node_id="",
+        plugin=_plugin(node_id=plugin_node_id),
+        node_id="n-1",
         run_id="run-1",
         row_id="row-1",
         token_id="token-1",
@@ -259,7 +260,7 @@ def test_boundary_check_preserves_orchestration_invariant_on_missing_node_id() -
         row_contract=_contract(("customer_id",)),
     )
 
-    with pytest.raises(OrchestrationInvariantError, match="has no node_id set"):
+    with pytest.raises(OrchestrationInvariantError, match=error):
         contract.boundary_check(inputs, BoundaryOutputs())
 
 

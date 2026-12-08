@@ -40,6 +40,7 @@ from elspeth.web.plugin_policy.availability import build_plugin_snapshot
 from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
+from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.models import (
     blobs_table,
     chat_messages_table,
@@ -756,7 +757,6 @@ async def test_explicit_incremental_named_blob_completion_proposes_and_accepts_e
     from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
     from elspeth.web.composer.tools import execute_tool
     from elspeth.web.execution.schemas import ValidationResult
-    from elspeth.web.sessions.converters import state_from_record
     from elspeth.web.sessions.protocol import CompositionStateData, CompositionValidationError
     from tests.unit.web._sync_asgi_client import SyncASGITestClient
     from tests.unit.web.composer.conftest import _make_settings
@@ -1093,7 +1093,7 @@ async def test_required_control_finalizer_failure_is_audited_without_publication
 
 
 @pytest.mark.parametrize("finalizer_fails", [False, True])
-def test_accept_incremental_proposal_wires_controls_before_state_publication(
+def test_accept_incremental_proposal_never_publishes_controls_it_did_not_show(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     finalizer_fails: bool,
@@ -1201,24 +1201,12 @@ def test_accept_incremental_proposal_wires_controls_before_state_publication(
         assert proposal.row.status == "pending"
         assert "private settlement finalizer detail" not in response.text
         return
-    assert response.status_code == 200, response.text
+    # The proposal showed only its output; wiring the required controls now
+    # would publish steps it never showed, so the accept is refused whole.
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["error_type"] == "proposal_required_controls_changed"
     persisted = asyncio.run(service.get_current_state(session_id))
     assert persisted is not None
-    persisted_state = CompositionState.from_dict(
-        {
-            "sources": persisted.sources,
-            "nodes": persisted.nodes,
-            "edges": persisted.edges,
-            "outputs": persisted.outputs,
-            "metadata": persisted.metadata_,
-            "version": persisted.version,
-        }
-    )
-    assert _node_plugins(persisted_state.to_dict()) == [
-        "aws_textract_document_analysis",
-        "aws_bedrock_prompt_shield",
-        "llm",
-        "aws_bedrock_content_safety",
-        "field_mapper",
-    ]
-    _assert_required_control_disclosures(persisted_state.to_dict())
+    assert persisted.id == initial_state_id
+    proposal = asyncio.run(service.get_authoritative_composition_proposal(session_id=session_id, proposal_id=proposal_id))
+    assert proposal.row.status == "rejected"

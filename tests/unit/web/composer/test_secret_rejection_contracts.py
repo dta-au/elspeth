@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
 import pytest
 
+from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.secrets import ResolvedSecret, SecretInventoryItem
 from elspeth.web.catalog.policy_view import PolicyCatalogView
@@ -21,15 +21,19 @@ from elspeth.web.composer.pipeline_planner import (
 )
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec, ValidationSummary
-from elspeth.web.composer.tools import _dispatch, secrets
+from elspeth.web.composer.tools import secrets
 from elspeth.web.composer.tools._common import ToolContext, ToolResult, normalize_tool_result_validation
 from elspeth.web.composer.tools._dispatch import execute_discovery_tool_with_context, execute_tool
+from elspeth.web.composer.tools.binding import BoundToolCall, ReceivedToolArguments, ToolArgumentBinding
+from elspeth.web.composer.tools.declarations import ToolEffects
 from elspeth.web.composer.tools.generation import explain_validation_code, validation_guidance_items
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy, SecretWiringRule
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.unit.web.composer.test_tools import _restricted_policy_pair
 from tests.unit.web.composer.test_wire_ref_review_reconciliation import _llm_state_with_model_review, _secret_wire
+from tests.unit.web.composer.tool_parity import ArgumentErrorFields
 
 
 class _ReferenceInventory:
@@ -135,16 +139,16 @@ def _assert_refusal(result: ToolResult, state: CompositionState, standing: Valid
 
 
 _DIRECT_CALLS = (
-    pytest.param(secrets._handle_list_secret_refs, {}, id="list"),
-    pytest.param(secrets._handle_validate_secret_ref, {"name": "ROUTE_REF"}, id="validate"),
-    pytest.param(secrets._execute_wire_secret_ref, _wire_arguments("node", "clean"), id="wire"),
+    pytest.param("list_secret_refs", {}, id="list"),
+    pytest.param("validate_secret_ref", {"name": "ROUTE_REF"}, id="validate"),
+    pytest.param("wire_secret_ref", _wire_arguments("node", "clean"), id="wire"),
 )
 
 
-@pytest.mark.parametrize("handler,arguments", _DIRECT_CALLS)
+@pytest.mark.parametrize("tool,arguments", _DIRECT_CALLS)
 @pytest.mark.parametrize("gap", ["service", "user", "both"])
 def test_direct_context_refusal_preserves_saved_findings(
-    handler: Callable[..., ToolResult],
+    tool: str,
     arguments: dict[str, Any],
     gap: str,
     context: ToolContext,
@@ -152,7 +156,7 @@ def test_direct_context_refusal_preserves_saved_findings(
     state = _state()
     inventory = _ReferenceInventory(armed=True)
     missing = replace(context, secret_service=None if gap != "user" else inventory, user_id=None if gap != "service" else "operator-one")
-    result = handler(arguments, state, missing)
+    result = call_declared_tool(tool, arguments, state, missing)
     assert inventory.calls == []
     assert result.validation.errors[0].message == "Secret tools require secret service context."
     _assert_refusal(result, state, state.validate(), "secret_context_unavailable", None)
@@ -202,39 +206,36 @@ def _assert_discovery_failure(tool: str, arguments: dict[str, Any], result: Tool
     assert ordinary["validation"]["errors"][0]["error_code"] == "secret_context_unavailable"
 
 
+def _unreachable_admission(
+    binding: ToolArgumentBinding,
+    tool_name: str,
+    received: ReceivedToolArguments,
+    state: CompositionState,
+    context: ToolContext,
+    *,
+    default_effects: ToolEffects,
+) -> BoundToolCall:
+    raise AssertionError("dispatcher context refusal entered binding")
+
+
 @pytest.mark.parametrize(
     "tool,arguments",
     [("list_secret_refs", {}), ("validate_secret_ref", {"name": "ROUTE_REF"}), ("wire_secret_ref", _wire_arguments("node", "clean"))],
 )
-def test_public_context_guard_never_enters_handler(
+def test_public_context_guard_never_enters_binding(
     tool: str, arguments: dict[str, Any], context: ToolContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def unreachable(arguments: dict[str, Any], state: CompositionState, context: ToolContext) -> ToolResult:
-        raise AssertionError("public context refusal entered handler")
-
-    monkeypatch.setattr(
-        _dispatch,
-        "_SECRET_DISCOVERY_TOOLS",
-        {**_dispatch._SECRET_DISCOVERY_TOOLS, **({tool: unreachable} if tool != "wire_secret_ref" else {})},
-    )
-    monkeypatch.setattr(
-        _dispatch,
-        "_SECRET_MUTATION_TOOLS",
-        {**_dispatch._SECRET_MUTATION_TOOLS, **({tool: unreachable} if tool == "wire_secret_ref" else {})},
-    )
+    monkeypatch.setattr(ToolArgumentBinding, "admit", _unreachable_admission)
     result = execute_tool(tool, arguments, _state(), context.catalog, plugin_snapshot=context.plugin_snapshot, validate_arguments=True)
     assert result.success is False
     assert result.validation.errors[0].error_code == "secret_context_unavailable"
 
 
 @pytest.mark.parametrize("tool,arguments", [("list_secret_refs", {}), ("validate_secret_ref", {"name": "ROUTE_REF"})])
-def test_readonly_context_guard_never_enters_handler(
+def test_readonly_context_guard_never_enters_binding(
     tool: str, arguments: dict[str, Any], context: ToolContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def unreachable(arguments: dict[str, Any], state: CompositionState, context: ToolContext) -> ToolResult:
-        raise AssertionError("read-only context refusal entered handler")
-
-    monkeypatch.setattr(_dispatch, "_SECRET_DISCOVERY_TOOLS", {**_dispatch._SECRET_DISCOVERY_TOOLS, tool: unreachable})
+    monkeypatch.setattr(ToolArgumentBinding, "admit", _unreachable_admission)
     result = execute_discovery_tool_with_context(tool, arguments, _state(), replace(context, secret_service=None))
     assert result.success is False
     assert result.validation.errors[0].error_code == "secret_context_unavailable"
@@ -254,14 +255,58 @@ def test_readonly_dispatch_context_refusal_is_not_metadata_success(
     _assert_discovery_failure(tool, arguments, result)
 
 
+@pytest.mark.parametrize("tool", ["validate_secret_ref", "wire_secret_ref"])
+@pytest.mark.parametrize("via_dispatch", [False, True], ids=["handler", "execute_tool"])
+def test_secret_context_refusal_precedes_model_admission(tool: str, via_dispatch: bool, context: ToolContext) -> None:
+    state = _state()
+    missing = replace(context, secret_service=None, user_id=None)
+    if via_dispatch:
+        result = execute_tool(tool, {}, state, missing.catalog, plugin_snapshot=missing.plugin_snapshot)
+    else:
+        result = call_declared_tool(tool, {}, state, missing)
+    assert not result.success
+    assert result.updated_state is state
+    error = result.validation.errors[0]
+    assert (error.error_code, error.message) == ("secret_context_unavailable", "Secret tools require secret service context.")
+
+
+@pytest.mark.parametrize(
+    ("tool", "expectation"),
+    [
+        ("validate_secret_ref", "object conforming to _ValidateSecretRefArgumentsModel"),
+        ("wire_secret_ref", "object conforming to _WireSecretRefArgumentsModel"),
+    ],
+)
+@pytest.mark.parametrize("via_dispatch", [False, True], ids=["handler", "execute_tool"])
+def test_secret_model_admission_preserves_argument_error_fields(
+    tool: str, expectation: str, via_dispatch: bool, context: ToolContext
+) -> None:
+    with pytest.raises(ToolArgumentError) as caught:
+        if via_dispatch:
+            execute_tool(
+                tool,
+                {},
+                _state(),
+                context.catalog,
+                plugin_snapshot=context.plugin_snapshot,
+                secret_service=context.secret_service,
+                user_id=context.user_id,
+            )
+        else:
+            call_declared_tool(tool, {}, _state(), context)
+    assert ArgumentErrorFields.from_error(caught.value) == ArgumentErrorFields(
+        f"{tool} arguments",
+        expectation,
+        "ValidationError",
+        ToolArgumentErrorCategory.MODEL_VALIDATION,
+    )
+
+
 def test_missing_context_does_not_reorder_argument_admission(context: ToolContext) -> None:
     state = _state()
     missing = replace(context, secret_service=None, user_id=None)
     with pytest.raises(ToolArgumentError):
-        secrets._handle_list_secret_refs({"extra": True}, state, missing)
-    for handler in (secrets._handle_validate_secret_ref, secrets._execute_wire_secret_ref):
-        result = handler({}, state, missing)
-        assert result.validation.errors[0].message == "Secret tools require secret service context."
+        call_declared_tool("list_secret_refs", {"extra": True}, state, missing)
     for tool in ("list_secret_refs", "validate_secret_ref", "wire_secret_ref"):
         with pytest.raises(ToolArgumentError):
             execute_tool(
@@ -363,7 +408,7 @@ def test_wire_refusal_code_subject_and_surviving_graph(
         )
         standing = active.catalog.validate_composition_state(state).validation
     else:
-        result = secrets._execute_wire_secret_ref(args, state, active)
+        result = call_declared_tool("wire_secret_ref", args, state, active)
         standing = state.validate()
     assert inventory.calls == [("has", "operator-one", "ROUTE_REF")]
     assert state.to_dict() == before
@@ -372,6 +417,37 @@ def test_wire_refusal_code_subject_and_surviving_graph(
         assert result.validation_guidance is not None
         text = result.validation_guidance["codes"][code]
         assert (text["explanation"], text["suggested_fix"]) == explain_validation_code(code)
+
+
+@pytest.mark.parametrize("key", ["auth.api_key", "[0]"])
+@pytest.mark.parametrize("dispatch", [False, True], ids=["direct", "public"])
+def test_wire_refuses_an_option_key_no_wiring_rule_can_name(key: str, dispatch: bool, context: ToolContext) -> None:
+    """Validation refuses a reference under such a key, so the tool never writes one, even under a rule naming it."""
+    state = _state()
+    inventory = _ReferenceInventory()
+    policy = _policy("transform", "passthrough", key)
+    args = _wire_arguments("node", "clean", key)
+    before = state.to_dict()
+    active = replace(context, secret_service=inventory, secret_wiring_policy=policy)
+    if dispatch:
+        result = execute_tool(
+            "wire_secret_ref",
+            args,
+            state,
+            active.catalog,
+            plugin_snapshot=active.plugin_snapshot,
+            secret_service=inventory,
+            secret_wiring_policy=policy,
+            user_id=active.user_id,
+            validate_arguments=True,
+        )
+        standing = active.catalog.validate_composition_state(state).validation
+    else:
+        result = call_declared_tool("wire_secret_ref", args, state, active)
+        standing = state.validate()
+    assert inventory.calls == []
+    assert state.to_dict() == before
+    _assert_refusal(result, state, standing, "secret_ref_unaddressable", None)
 
 
 @pytest.mark.parametrize(
@@ -390,8 +466,8 @@ def test_authorized_wiring_keeps_success_shape(
     if affected == "source:records":
         state = replace(state, sources={"records": state.sources["source"]})
     before = state.to_dict()
-    result = secrets._execute_wire_secret_ref(
-        _wire_arguments(target, target_id), state, replace(context, secret_wiring_policy=_policy(component, plugin))
+    result = call_declared_tool(
+        "wire_secret_ref", _wire_arguments(target, target_id), state, replace(context, secret_wiring_policy=_policy(component, plugin))
     )
     assert result.success is True
     assert result.updated_state.version == 8
@@ -431,7 +507,7 @@ def test_available_reference_does_not_authorize_a_near_match(mismatch: str, cont
         raise AssertionError("authorization refusal reached placement")
 
     monkeypatch.setattr(secrets, "_secret_ref_placement_error", unreachable_placement)
-    result = secrets._execute_wire_secret_ref(_wire_arguments("node", "clean"), state, replace(context, secret_wiring_policy=policy))
+    result = call_declared_tool("wire_secret_ref", _wire_arguments("node", "clean"), state, replace(context, secret_wiring_policy=policy))
     _assert_refusal(result, state, state.validate(), "unauthorized_secret_ref", "node:clean")
     assert "not authorized" in result.validation.errors[0].message
 
@@ -448,8 +524,8 @@ def test_destination_authorization_precedes_endpoint_policy(target: str, context
         raise AssertionError("authorization refusal reached endpoint policy")
 
     monkeypatch.setattr(secrets, "web_aws_s3_endpoint_url_policy_error", unreachable_endpoint)
-    result = secrets._execute_wire_secret_ref(
-        _wire_arguments(target, None if target == "source" else "main", "endpoint_url"), state, context
+    result = call_declared_tool(
+        "wire_secret_ref", _wire_arguments(target, None if target == "source" else "main", "endpoint_url"), state, context
     )
     _assert_refusal(result, state, state.validate(), "unauthorized_secret_ref", "source" if target == "source" else "output:main")
 
@@ -519,7 +595,7 @@ def test_real_review_drift_refuses_wire_as_whole_graph_operation(
         )
         standing = context.catalog.validate_composition_state(state).validation
     else:
-        result = secrets._execute_wire_secret_ref(args, state, wiring)
+        result = call_declared_tool("wire_secret_ref", args, state, wiring)
         standing = state.validate()
     assert len(observed) == 1
     assert "has no model" in result.validation.errors[0].message
@@ -567,7 +643,7 @@ def test_injected_canonical_boundary_refuses_changed_private_proposal(
         )
         standing = context.catalog.validate_composition_state(state).validation
     else:
-        result = secrets._execute_wire_secret_ref(args, state, wiring)
+        result = call_declared_tool("wire_secret_ref", args, state, wiring)
         standing = state.validate()
     assert len(observed) == 1
     assert state.to_dict() == before
@@ -635,7 +711,7 @@ def test_changed_owned_snapshot_recomputes_surviving_findings(context: ToolConte
     state = _state()
     full = create_catalog_service()
     restricted, snapshot = _restricted_policy_pair(full, PluginId("transform", "passthrough"))
-    raw = secrets._execute_wire_secret_ref(_wire_arguments("node", "clean"), state, context)
+    raw = call_declared_tool("wire_secret_ref", _wire_arguments("node", "clean"), state, context)
     first = normalize_tool_result_validation(raw, context.catalog)
     second = normalize_tool_result_validation(first, restricted)
     expected = restricted.validate_composition_state(state).validation

@@ -13,8 +13,10 @@ from pydantic_core import ErrorDetails
 from elspeth.contracts.blobs_inline import WidenedBlobRefShape, is_widened_blob_ref
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
+from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.llm_profiles import LLM_PROFILE_PRIVATE_FIELDS
-from elspeth.core.secrets import redact_secret_refs_for_validation
+from elspeth.core.secrets import parse_secret_ref_marker, redact_secret_refs_for_validation
+from elspeth.plugins.infrastructure.power_automate import PowerAutomateProtocolError, normalize_allowed_origin
 from elspeth.plugins.transforms.aws.guardrail_profiles import BedrockGuardrailPlugin, BedrockGuardrailProfileSettings
 from elspeth.plugins.transforms.aws.textract_regions import TEXTRACT_INVARIANT_PROBE_REGION
 from elspeth.web.plugin_policy.profiles import AWSTextractProfileSettings, AzureSearchProfileSettings, DetachedProfileLowering
@@ -409,6 +411,49 @@ def _stand_in_file_inject_contents(prepared: object) -> bool:
     return True
 
 
+_POWER_AUTOMATE_SAS_PROBE_SUFFIX: Final = "/elspeth-validation-probe?sig=validation-probe"
+"""Probe-only URL suffix: never validated as the user's URL, stored, or sent; runtime validates the resolved secret."""
+
+
+@trust_boundary(
+    tier=3,
+    source="the thawed, web-authored options of one power_automate node: untyped values ELSPETH does not own",
+    source_param="original",
+    suppresses=(),
+    invariant=(
+        "returns the probe-only SAS trigger URL only when auth is a sas_url mapping whose trigger_url_secret is a "
+        "wired secret-ref marker and allowed_origin is a str the owned origin parser accepts; otherwise None; "
+        "never raises on malformed input"
+    ),
+    non_raising=True,
+)
+def _power_automate_sas_probe_trigger_url(original: object) -> str | None:
+    """Return a probe-only SAS trigger URL built from the author's valid allowed origin, else ``None``.
+
+    ``original`` is the thawed tree before redaction, where the wired marker is
+    still visible. The URL stands in for the secret's unknown bytes so the
+    probe can construct the node; it never validates the user's trigger URL.
+    """
+    if type(original) is not dict or "auth" not in original or "allowed_origin" not in original:
+        return None
+    auth = original["auth"]
+    allowed_origin = original["allowed_origin"]
+    if (
+        type(auth) is not dict
+        or "method" not in auth
+        or auth["method"] != "sas_url"
+        or "trigger_url_secret" not in auth
+        or parse_secret_ref_marker(auth["trigger_url_secret"]) is None
+        or type(allowed_origin) is not str
+    ):
+        return None
+    try:
+        origin = normalize_allowed_origin(allowed_origin)
+    except PowerAutomateProtocolError:
+        return None
+    return f"{origin}{_POWER_AUTOMATE_SAS_PROBE_SUFFIX}"
+
+
 _ProbeStandIn = Callable[[object], bool]
 
 _PROBE_STAND_INS: Final[Mapping[str, tuple[tuple[str, _ProbeStandIn], ...]]] = MappingProxyType(
@@ -545,6 +590,9 @@ def prepare_validation_probe_options(options: Mapping[str, Any], *, plugin: str 
     before a run is created. A refusal that does not depend on the bytes (text
     under a narrow declared type, a bad option beside a marker) is now made at
     authoring, as it would be for the inline twin.
+
+    The Power Automate SAS stand-in is probe-only, built from the authored
+    origin and never validates the user's URL.
     """
     from elspeth.web.interpretation_state import strip_authoring_options
 
@@ -577,6 +625,12 @@ def prepare_validation_probe_options(options: Mapping[str, Any], *, plugin: str 
             ) from exc
         runtime_options = cast(dict[str, Any], deep_thaw(lowered.executable_options))
     prepared = redact_secret_refs_for_validation(runtime_options)
+    if plugin == "power_automate":
+        # The table's stand-ins see only the redacted copy; this one reads the
+        # wired marker in the authored tree before writing the redacted copy.
+        probe_trigger_url = _power_automate_sas_probe_trigger_url(runtime_options)
+        if probe_trigger_url is not None:
+            prepared["auth"]["trigger_url_secret"] = probe_trigger_url
     # Approval evidence is server-stamped after review and is retained by the
     # runtime config. It is not a private provider binding: its presence must
     # not disable the same contract probe that worked before approval.

@@ -52,7 +52,7 @@ from sqlalchemy import delete, insert, select
 
 from elspeth.contracts import RowResult, TokenInfo
 from elspeth.contracts.audit import TokenRef
-from elspeth.contracts.enums import FrameKind, TerminalOutcome, TerminalPath
+from elspeth.contracts.enums import FrameKind, NodeType, RoutingMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import (
     AuditIntegrityError,
     OrchestrationInvariantError,
@@ -68,6 +68,7 @@ from elspeth.contracts.results import FailureInfo
 from elspeth.contracts.scheduler import GroupLossSpec, SchedulerEventType, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.types import CollectorName, NodeID, RowUnionName
+from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
     run_coordination_events_table,
@@ -79,6 +80,7 @@ from elspeth.core.landscape.schema import (
 )
 from elspeth.engine.clock import MockClock
 from elspeth.engine.processor import SCHEDULER_MAINTENANCE_INTERVAL, DAGTraversalContext, RowProcessor
+from elspeth.engine.retry import RetryManager
 from elspeth.engine.scheduler_drain import ProcessorMode
 from elspeth.engine.spans import SpanFactory
 from elspeth.engine.work_items import WorkItem
@@ -93,6 +95,7 @@ from tests.fixtures.landscape import (
     member_token_for,
     register_test_node,
 )
+from tests.fixtures.plugins import PassTransform
 from tests.helpers.tree_gate import iter_gate_sources
 
 NODE_ID = "normalize"
@@ -213,6 +216,9 @@ class _RecordingScheduler:
     def list_blocked_barrier_items(self, *args: Any, **kwargs: Any) -> Any:
         return self._inner.list_blocked_barrier_items(*args, **kwargs)
 
+    def count_blocked_barrier_items(self, *, run_id: str) -> int:
+        return self._inner.count_blocked_barrier_items(run_id=run_id)
+
     def list_unadopted_group_losses(self, *args: Any, **kwargs: Any) -> Any:
         return self._inner.list_unadopted_group_losses(*args, **kwargs)
 
@@ -242,6 +248,8 @@ def _build(
     mode: ProcessorMode = ProcessorMode.LEADER,
     span_factory: SpanFactory | None = None,
     setup: RecorderSetup | None = None,
+    transform: PassTransform | None = None,
+    retry_manager: RetryManager | None = None,
 ) -> tuple[RowProcessor, _RecordingScheduler, RecorderSetup, MockClock]:
     """Real RowProcessor over a real scheduler DB behind the recording wrapper."""
     if setup is None:
@@ -253,6 +261,14 @@ def _build(
         register_test_node(setup.data_flow, setup.run_id, NODE_ID)
     if mode is ProcessorMode.FOLLOWER and lease_owner is not None:
         _register_worker(setup, lease_owner)
+    edge_map = {}
+    if transform is not None and transform.on_error is not None and transform.on_error != "discard":
+        destination = transform.on_error
+        register_test_node(setup.data_flow, setup.run_id, destination, node_type=NodeType.SINK)
+        edge = setup.data_flow.register_edge(
+            NODE_ID, destination, "__error_0__", RoutingMode.DIVERT, coordination_token=setup.coordination_token
+        )
+        edge_map[(NodeID(NODE_ID), edge.label)] = edge.edge_id
     clock = MockClock(start=1_750_000_000.0)
     spy = _RecordingScheduler(setup.factory.scheduler)
     processor = RowProcessor(
@@ -266,11 +282,13 @@ def _build(
             # A real step for NODE_ID so resolve_sink_step() (used by the
             # pending-sink reconstruction) resolves to max(steps) + 1.
             node_step_map={NodeID(setup.source_node_id): 0, NodeID(NODE_ID): 1},
-            node_to_plugin={},
-            node_to_next={},
+            node_to_plugin={NodeID(NODE_ID): transform} if transform is not None else {},
+            node_to_next={NodeID(NODE_ID): None} if transform is not None else {},
             coalesce_node_map={},
         ),
         scheduler=cast(TokenSchedulerRepository, spy),
+        edge_map=edge_map,
+        retry_manager=retry_manager,
         scheduler_lease_owner=lease_owner,
         scheduler_heartbeat_seconds=heartbeat_seconds,
         coordination_token=(
@@ -1090,6 +1108,8 @@ def test_handled_scheduler_lease_loss_marks_row_span_error() -> None:
 
 
 def _coordination_signal(kind: str, *, work_item_id: str, run_id: str) -> Exception:
+    if kind == "deadline":
+        return LeaseDeadlineExpiredError("item lease has insufficient completion reserve")
     if kind == "lease":
         return SchedulerLeaseLostError(work_item_id=work_item_id, lease_owner=LEADER_OWNER, run_id=run_id)
     if kind == "eviction":
@@ -1138,12 +1158,12 @@ def _stage_group_loss(processor: RowProcessor, token: TokenInfo) -> None:
 
 @pytest.mark.parametrize("link", ["cause", "context", "from-none"])
 @pytest.mark.parametrize("arrives", ["post-error-heartbeat", "inside-processing"])
-@pytest.mark.parametrize("kind", ["lease", "eviction", "membership", "leadership"])
+@pytest.mark.parametrize("kind", ["lease", "eviction", "membership", "leadership", "deadline"])
 def test_tier_1_processing_error_leaves_the_drain_as_itself_after_a_coordination_signal(kind: str, arrives: str, link: str) -> None:
     """A Tier-1 error raised while processing a claimed token leaves the drain as itself.
 
-    It does so when the claim's lease, the worker's membership or the run's
-    leadership is found lost while that error is propagating, whether the
+    It does so when a completion deadline expires or the claim's lease, the worker's
+    membership or the run's leadership is found lost during propagation, whether the
     post-error claim heartbeat or a check inside processing finds it. The
     error keeps its own cause, context and suppression flag, the coordination
     signal is noted on it, no mark_* disposition is written for the claim, the
@@ -1175,7 +1195,7 @@ def test_tier_1_processing_error_leaves_the_drain_as_itself_after_a_coordination
     with (
         patch.object(processor, "_process_single_token", new=fail_with_tier_1),
         patch.object(processor._scheduler_drain, "heartbeat_active_claim", new=post_error_heartbeat),
-        pytest.raises(AuditIntegrityError) as exc_info,
+        pytest.raises((AuditIntegrityError, type(signal))) as exc_info,
     ):
         processor._drain_scheduler_claims(ctx=_ctx(setup), pending_items={}, recover_pending_sinks=False)
 

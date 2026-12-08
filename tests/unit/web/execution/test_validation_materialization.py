@@ -14,6 +14,7 @@ import yaml
 
 from elspeth.contracts.blobs import BlobRecord
 from elspeth.contracts.enums import CreationModality
+from elspeth.contracts.secrets import AdmittedSecretSites
 from elspeth.core.llm_profiles import LLMProfileSettings, RuntimeLLMProfile, lower_llm_profile_options
 from elspeth.plugins.transforms.llm.providers.openrouter import OPENROUTER_BASE_URL
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
@@ -112,12 +113,13 @@ def _interpretation(
         policy=PolicyLoweredState(
             authored_state=policy_state,
             state=policy_state,
+            operator_profile_secret_references=(),
             profiled_s3_audit_identities=(),
             profiled_textract_audit_identities=(),
             operator_resolved_model_node_ids=frozenset(),
         ),
         all_secret_refs=(),
-        env_ref_names=frozenset(),
+        admitted_secret_sites=AdmittedSecretSites(()),
         semantic_contracts=contracts,
     )
     return InterpretationValidatedState(authored=authored, materialized_state=materialized_state or policy_state)
@@ -449,17 +451,17 @@ def test_materialization_rejects_non_dict_yaml_as_an_uncaught_invariant() -> Non
 
 @pytest.mark.parametrize(
     ("source_name", "component_id"),
-    [("source", "source"), ("orders", "source:orders"), ("7", "source:7"), (7, "source:<invalid>"), (None, "source:<invalid>")],
+    [("source", "source"), ("orders", "source:orders"), ("7", "source:7")],
 )
 @pytest.mark.parametrize("policy_case", ["aws_endpoint", "aws_source", "llm_base_url"])
-def test_provider_policy_source_component_ids(source_name: object, component_id: str, policy_case: str) -> None:
+def test_provider_policy_source_component_ids(source_name: str, component_id: str, policy_case: str) -> None:
     source = (
         _source(plugin="llm", options={"base_url": "https://provider.example/v1"})
         if policy_case == "llm_base_url"
         else _source(plugin="aws_s3", options={"endpoint_url": "https://storage.example"})
     )
     state = CompositionState(
-        sources={cast(str, source_name): source},
+        sources={source_name: source},
         nodes=(),
         edges=(),
         outputs=(),

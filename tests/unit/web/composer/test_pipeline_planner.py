@@ -28,6 +28,7 @@ import httpx
 import litellm
 import pytest
 import structlog
+from fastapi import HTTPException
 from litellm import ModelResponse, Usage
 from litellm.exceptions import APIError as LiteLLMAPIError
 from litellm.exceptions import BadGatewayError, RateLimitError, RateLimitType, ServiceUnavailableError
@@ -155,6 +156,7 @@ from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from elspeth.web.validation import _redact_sensitive_content
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.litellm_dispatch import Failure, Route, provider_failure
 from tests.helpers.prompt_guard_audit import (
     PROMPT_GUARD_AUDIT_SCHEMA_VERSION,
@@ -2671,7 +2673,6 @@ def test_admitted_state_projection_ignores_original_payload(
     component: str | None,
 ) -> None:
     from elspeth.web.composer.discovery_response import AdmittedDiscoveryResult
-    from elspeth.web.composer.tools.sessions import _execute_get_pipeline_state
     from elspeth.web.composer.tools.state_responses import PIPELINE_STATE_RESPONSE_CONTRACT
 
     state = _state_with_all_provider_disclosure_canaries(tmp_path)
@@ -2680,7 +2681,7 @@ def test_admitted_state_projection_ignores_original_payload(
     elif component == "output":
         component = state.outputs[0].name
     arguments = {} if component is None else {"component": component}
-    result = _execute_get_pipeline_state(arguments, state, tool_context)
+    result = call_declared_tool("get_pipeline_state", arguments, state, tool_context)
     assert result.success, [entry.error_code for entry in result.validation.errors]
     call = _ParsedToolCall(call_id="state", name="get_pipeline_state", raw_arguments=json.dumps(arguments), arguments=arguments)
     expected = _serialize_provider_discovery_result(
@@ -3332,11 +3333,18 @@ async def test_json_encoded_pipeline_string_is_rejected_with_a_located_type_viol
         _response(("emit_pipeline_proposal", {"pipeline": json.dumps(_pipeline(tmp_path))})),
         _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
     )
+    recorder = BufferingRecorder()
 
-    proposal = await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion)
+    proposal = await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
 
     assert proposal.proposal.repair_count == 1
-    feedback = json.loads(completion.requests[1]["messages"][-1]["content"])
+    feedback_content = completion.requests[1]["messages"][-1]["content"]
+    rejected, accepted = recorder.private_candidates
+    assert type(rejected.status) is str and rejected.status == "rejected"
+    assert rejected.result_canonical == feedback_content
+    assert type(accepted.status) is str and accepted.status == "accepted"
+    assert accepted.result_canonical is None
+    feedback = json.loads(feedback_content)
     assert feedback["validation"]["errors"] == [
         {
             "component": "pipeline",
@@ -4049,6 +4057,8 @@ async def test_progressive_coalesce_repairs_do_not_stop_on_repeated_withheld_cla
     assert all(item["outputs"][0]["options"]["path"] == "outputs/result.jsonl" for item in candidates)
     private_rejections = recorder.private_candidates[:2]
     assert [item.status for item in private_rejections] == ["rejected", "rejected"]
+    assert all(type(item.status) is str for item in private_rejections)
+    assert [item.result_canonical for item in private_rejections] == [canonical_json(result.to_dict()) for result in results[:2]]
     assert [
         next(
             entry["coalesce_union_type"]["field"]
@@ -4455,8 +4465,10 @@ async def test_invalid_candidate_gets_allowlisted_feedback_then_repairs(
 async def test_safe_candidate_argument_error_gets_closed_feedback_then_repairs_without_custody(
     tmp_path: Path,
     tool_context: ToolContext,
+    request: pytest.FixtureRequest,
 ) -> None:
     engine, origin = await _session_context()
+    request.addfinalizer(engine.dispose)
     raw_canary = "RAW_INVALID_FILENAME_CONTENT_CANARY"
     invalid = _inline_pipeline(tmp_path)
     invalid["source"]["inline_blob"]["filename"] = ""
@@ -4465,11 +4477,13 @@ async def test_safe_candidate_argument_error_gets_closed_feedback_then_repairs_w
         _response(("emit_pipeline_proposal", {"pipeline": invalid})),
         _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path, session_id=origin.session_id)})),
     )
+    recorder = BufferingRecorder()
 
     proposal = await _plan(
         tmp_path=tmp_path,
         tool_context=tool_context,
         completion=completion,
+        recorder=recorder,
         repair_budget=1,
         originating_message=origin,
         custody_config=PlannerCustodyConfig(
@@ -4482,7 +4496,13 @@ async def test_safe_candidate_argument_error_gets_closed_feedback_then_repairs_w
     )
 
     assert proposal.proposal.repair_count == 1
-    feedback = json.loads(completion.requests[1]["messages"][-1]["content"])
+    feedback_content = completion.requests[1]["messages"][-1]["content"]
+    rejected, accepted = recorder.private_candidates
+    assert type(rejected.status) is str and rejected.status == "arg_error"
+    assert rejected.result_canonical == feedback_content
+    assert type(accepted.status) is str and accepted.status == "accepted"
+    assert accepted.result_canonical is None
+    feedback = json.loads(feedback_content)
     assert set(feedback) == {"success", "validation"}
     assert set(feedback["validation"]) == {"is_valid", "errors"}
     assert feedback["validation"]["is_valid"] is False
@@ -6489,7 +6509,7 @@ async def test_route_lifecycle_rate_rejection_happens_before_provider_attempt(
 
     async def reject_rate() -> None:
         events.append("rate-rejected")
-        raise PipelinePlannerError("planner route rate rejected (429)", code="RATE_LIMITED")
+        raise HTTPException(status_code=429, detail="Rate limit exceeded")
 
     @asynccontextmanager
     async def scope() -> AsyncIterator[None]:
@@ -6506,13 +6526,14 @@ async def test_route_lifecycle_rate_rejection_happens_before_provider_attempt(
         progress=None,
     )
 
-    with pytest.raises(PipelinePlannerError, match="429"):
+    with pytest.raises(HTTPException) as rejected:
         await _plan(
             tmp_path=tmp_path,
             tool_context=tool_context,
             completion=completion,
             lifecycle=lifecycle,
         )
+    assert rejected.value.status_code == 429
     assert completion.requests == []
     assert events == ["rate-rejected", "settled:failed"]
 
@@ -6575,6 +6596,87 @@ async def test_multiturn_authoring_settles_with_deployed_deadline(
     assert sum(message["role"] == "tool" for message in completion.requests[2]["messages"]) == 2
 
 
+# A hang guard for the planner steps a deadline test exempts from its budget, not a
+# budget: a step that takes this long is stuck, not slow.
+_PREPARATION_HANG_CEILING_SECONDS = 30.0
+
+
+class _TargetTimer:
+    """Starts the target call's real-time timer when the test says the timed work begins.
+
+    The planner times its provider call with one asyncio.wait_for around the whole call,
+    which also covers provider admission, a database step in a worker thread. A test
+    that times only the provider holds that timer at the hang ceiling while the call is
+    admitted and calls `start()` on provider entry, which reschedules it to the planner's
+    own timeout from that instant.
+    """
+
+    def __init__(self) -> None:
+        self.timeout: float | None = None
+        self.started_with: float | None = None
+        self.starts = 0
+        self.scope: asyncio.Timeout | None = None
+
+    def start(self) -> None:
+        if self.scope is None or self.timeout is None:
+            raise AssertionError("the provider was entered outside a timed target call with a timeout")
+        self.started_with = self.timeout
+        self.starts += 1
+        self.scope.reschedule(asyncio.get_running_loop().time() + self.timeout)
+
+
+def _asyncio_charging_real_time_once(
+    armed: Callable[[], bool],
+    *,
+    ceiling_hits: list[str],
+    target_timer: _TargetTimer | None = None,
+) -> SimpleNamespace:
+    """An `asyncio` for pipeline_planner whose wait_for applies the planner's timeout only once `armed()`.
+
+    A deadline test that holds `_planner_deadline_time` still until its target call means
+    to keep the steps before it out of the budget. The planner's timers are
+    asyncio.wait_for, which counts real loop time, so each of those steps would still get
+    a fresh real-time cap of the whole budget, and a worker or loop stall longer than that
+    fired it. Before `armed()` they get a hang ceiling instead. The test must arm while the
+    target's wait_for argument is built, so the target's own timeout applies.
+
+    A hang ceiling that expires raises AssertionError, never the TimeoutError the planner
+    reads as its own budget, and is also recorded in `ceiling_hits`. With `target_timer`,
+    an armed call keeps the ceiling until `target_timer.start()` and then runs on the
+    planner's timeout; a call that never starts its timer fails at the ceiling.
+    """
+    real_wait_for = asyncio.wait_for
+
+    async def under_ceiling(aw: Awaitable[Any], what: str, timer: _TargetTimer | None = None) -> Any:
+        scope = asyncio.timeout(_PREPARATION_HANG_CEILING_SECONDS)
+        starts_before = timer.starts if timer is not None else 0
+        try:
+            async with scope:
+                if timer is not None:
+                    timer.scope = scope
+                return await aw
+        except TimeoutError:
+            # Only a start() during this call hands its timer to the planner; an earlier
+            # call's start says nothing about this one.
+            if scope.expired() and (timer is None or timer.starts == starts_before):
+                ceiling_hits.append(what)
+                raise AssertionError(f"hang ceiling hit: {what}") from None
+            raise
+        finally:
+            if timer is not None:
+                timer.scope = None
+
+    async def wait_for(aw: Awaitable[Any], timeout: float | None) -> Any:
+        if not armed():
+            return await under_ceiling(aw, "a step before the target call")
+        if target_timer is None:
+            return await real_wait_for(aw, timeout=timeout)
+        target_timer.timeout = timeout
+        return await under_ceiling(aw, "the target call's timer never started", target_timer)
+
+    return SimpleNamespace(**(vars(asyncio) | {"wait_for": wait_for}))
+
+
 @pytest.mark.asyncio
 async def test_absolute_deadline_audits_slow_provider_timeout_and_settles(
     tmp_path: Path,
@@ -6583,23 +6685,37 @@ async def test_absolute_deadline_audits_slow_provider_timeout_and_settles(
     loop = asyncio.get_running_loop()
     real_time = loop.time
     clock_origin = real_time()
-    provider_started_at: float | None = None
+    provider_call_built = False
+    provider_entered_at: float | None = None
     provider_cancelled = False
+    target_timer = _TargetTimer()
+    ceiling_hits: list[str] = []
 
     def deadline_clock() -> float:
-        # Run the real preflight without charging CI scheduling delays to this
-        # provider-timeout test. Once the provider enters, consume the original
-        # one-second budget using real elapsed time and asyncio's real timer.
-        # The sync-phase deadline tests separately cover preflight timeouts.
-        if provider_started_at is None:
+        # Run the real preflight and the provider admission without charging CI
+        # scheduling delays to this provider-timeout test. Once the provider is
+        # entered, consume the original one-second budget using real elapsed time and
+        # asyncio's real timer, both started at that instant. The sync-phase deadline
+        # tests separately cover preflight timeouts.
+        if provider_entered_at is None:
             return clock_origin
-        return clock_origin + real_time() - provider_started_at
+        return clock_origin + real_time() - provider_entered_at
+
+    original_complete = pipeline_planner._complete_planner_provider
+
+    def complete_and_arm(**kwargs: Any) -> Awaitable[Any]:
+        nonlocal provider_call_built
+        # Arm while the planner builds the provider call's wait_for argument, so that
+        # call is the target: its timer starts when the provider is entered.
+        provider_call_built = True
+        return original_complete(**kwargs)
 
     class SlowCompletion(_ScriptedCompletion):
         async def __call__(self, **kwargs: Any) -> _Response:
-            nonlocal provider_started_at, provider_cancelled
+            nonlocal provider_cancelled, provider_entered_at
+            provider_entered_at = real_time()
+            target_timer.start()
             self.requests.append(deepcopy(kwargs))
-            provider_started_at = real_time()
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
@@ -6612,6 +6728,12 @@ async def test_absolute_deadline_audits_slow_provider_timeout_and_settles(
     events: list[str] = []
     with (
         patch.object(pipeline_planner, "_planner_deadline_time", deadline_clock),
+        patch.object(pipeline_planner, "_complete_planner_provider", complete_and_arm),
+        patch.object(
+            pipeline_planner,
+            "asyncio",
+            _asyncio_charging_real_time_once(lambda: provider_call_built, ceiling_hits=ceiling_hits, target_timer=target_timer),
+        ),
         pytest.raises(PipelinePlannerError, match="wall-clock") as error,
     ):
         await _plan(
@@ -6622,6 +6744,10 @@ async def test_absolute_deadline_audits_slow_provider_timeout_and_settles(
             model_overrides={"timeout_seconds": 1.0},
             lifecycle=_lifecycle(events),
         )
+    # The wall-clock error came from the planner's one-second timer, started at provider
+    # entry, and not from a hang ceiling.
+    assert ceiling_hits == []
+    assert target_timer.started_with == pytest.approx(1.0)
     assert len(completion.requests) == 1
     assert provider_cancelled
     assert error.value.code == "TIMEOUT"
@@ -6655,6 +6781,7 @@ async def test_guard_deadline_preserves_operation_timeout_without_provider_attem
     target_attempt_started_at: float | None = None
     guard_started_at: float | None = None
     guard_cancelled = False
+    ceiling_hits: list[str] = []
 
     def deadline_clock() -> float:
         # Discovery must reach the request this test exercises. Charge real
@@ -6666,6 +6793,11 @@ async def test_guard_deadline_preserves_operation_timeout_without_provider_attem
         return clock_origin + real_time() - target_attempt_started_at
 
     monkeypatch.setattr(pipeline_planner, "_planner_deadline_time", deadline_clock)
+    monkeypatch.setattr(
+        pipeline_planner,
+        "asyncio",
+        _asyncio_charging_real_time_once(lambda: target_attempt_started_at is not None, ceiling_hits=ceiling_hits),
+    )
     catalog = create_catalog_service()
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
     policy = PolicyCatalogView.for_trained_operator(catalog, snapshot)
@@ -6766,6 +6898,7 @@ async def test_guard_deadline_preserves_operation_timeout_without_provider_attem
             row["tool_calls"][0]["check"] for row in rows if row["tool_calls"] and row["tool_calls"][0]["_kind"] == "prompt_guard_audit"
         ]
         expected_attempts = 2 if hatch else 0
+        assert ceiling_hits == []
         assert target_attempt_started_at is not None
         assert guard_started_at is not None
         assert guard_cancelled
@@ -10393,12 +10526,15 @@ async def test_malformed_tool_call_arguments_stay_fatal(
     with pytest.raises(PipelinePlannerError) as excinfo:
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
 
-    assert excinfo.value.code == "MALFORMED_RESPONSE"
+    assert type(excinfo.value.code) is str and excinfo.value.code == "MALFORMED_RESPONSE"
     assert len(completion.requests) == 1
+    (call,) = recorder.llm_calls
+    assert type(call.error_message) is str and call.error_message == "MALFORMED_RESPONSE"
     (attempt,) = recorder.planner_attempts
     assert attempt.phase is ComposerPlannerAttemptPhase.RESPONSE
     assert attempt.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
     assert attempt.led_to is ComposerPlannerAttemptLedTo.TERMINAL
+    assert attempt.planner_code is ComposerPlannerCode.MALFORMED_RESPONSE
     assert excinfo.value.planner_attempts == (attempt,)  # type: ignore[attr-defined]
 
 
@@ -10427,7 +10563,7 @@ async def test_cancellation_after_response_closes_the_active_semantic_attempt(
     assert attempt.led_to is ComposerPlannerAttemptLedTo.TERMINAL
     assert caught.value.planner_attempts == (attempt,)  # type: ignore[attr-defined]
     (candidate,) = recorder.private_candidates
-    assert candidate.status == "candidate_evaluation_started"
+    assert type(candidate.status) is str and candidate.status == "candidate_evaluation_started"
     assert candidate.result_canonical is None
     assert "pipeline" in json.loads(candidate.arguments_canonical)
 

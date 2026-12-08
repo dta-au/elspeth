@@ -1085,7 +1085,14 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # c26a3149... -> 863c15c9..., measured by the production harness. Putting those
 # three values back reproduces the previous manifest byte for byte. Captured
 # from this file's parity failure (previous pin 92ac778a...).
-EXPECTED_CASE_REGISTRY_SHA256 = "ec0dd128406df5e9cbfc3b8ed87bce91ec2e56c64acfcc496f24ea96a19266cc"
+# CSV composer failure-route guidance: its source hash moves in fifteen audit
+# material strings and in the reopen-resume full-history projection. The
+# production harness reproduced the old pin with the old source hash and the
+# new pin with the new source hash.
+# CSV interpretation-review guidance: the same fifteen strings and the
+# reopen-resume projection move again with the new source hash. Captured
+# from this file's parity failure (previous pin ee38d6a7...).
+EXPECTED_CASE_REGISTRY_SHA256 = "c6db9acab30a6b15deca5343b7e7aa214a35581c8a0eef75802aba603e88921d"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

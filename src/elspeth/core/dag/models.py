@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from elspeth.contracts.data import CompatibilityResult
 from elspeth.contracts.enums import NodeType
-from elspeth.contracts.field_spelling import NO_SOURCE_RENAMES, SourceFieldRenames
+from elspeth.contracts.field_spelling import NO_SOURCE_RENAMES, SourceFieldRenames, freshly_created_fields
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.types import NODE_ID_MAX_LENGTH, CoalesceName, NodeID
@@ -386,6 +386,32 @@ class NodeInfo:
     # validate_spelled_row_lookups_reachable, which refuses a lookup no row
     # arriving at the node can resolve (a field created fresh upstream).
     header_spelled_lookups: Mapping[str, str] = field(default_factory=dict)
+
+    def forwarded_original_headers(self, incoming: Mapping[str, str]) -> dict[str, str]:
+        """Project recorded display names only where this transform's declarations establish their identity."""
+        carried_out = None if self.output_schema_config is None else self.output_schema_config.closed_field_names()
+        known = (
+            {
+                key: name
+                for key, name in incoming.items()
+                if key not in self.removed_input_fields and (carried_out is None or key in carried_out)
+            }
+            if self.forwards_input_fields or self.passes_through_input
+            else {}
+        )
+        fresh = freshly_created_fields(
+            declared_output_fields=self.declared_output_fields,
+            renamed_input_fields=self.renamed_input_fields,
+            passes_through_input=self.passes_through_input,
+            forwards_input_fields=self.forwards_input_fields,
+        )
+        known.update((key, key) for key in fresh)
+        for old, new in self.renamed_input_fields.items():
+            if old in incoming:
+                known[new] = incoming[old]
+            elif old in incoming.values():
+                known[new] = old
+        return known
 
     def __post_init__(self) -> None:
         freeze_fields(self, "renamed_input_fields", "header_spelled_lookups")

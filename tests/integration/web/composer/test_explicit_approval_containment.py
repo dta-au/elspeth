@@ -38,6 +38,7 @@ from tests.integration.web.composer.test_freeform_proposal_prevalidation import 
     _inline_pipeline_args,
     _persisted_tool_content,
     _ScriptedLLM,
+    _stored_pipeline_state,
     _tool_turn,
     _valid_pipeline_args,
 )
@@ -182,7 +183,11 @@ async def test_batch_with_two_staged_edits_is_refused_before_effects_then_one_co
     assert _tool_feedback(early_llm, 1, "call_state")["success"] is True
     # One audited outcome per attempted call, in order, none of them advancing the version.
     assert [inv.tool_call_id for inv in refused_result.tool_invocations] == ["call_first", "call_state", "call_second"]
-    assert all(inv.status is ComposerToolStatus.SUCCESS for inv in refused_result.tool_invocations)
+    assert [inv.status for inv in refused_result.tool_invocations] == [
+        ComposerToolStatus.FAILED,
+        ComposerToolStatus.SUCCESS,
+        ComposerToolStatus.FAILED,
+    ]
     assert all(inv.version_before == inv.version_after == state.version for inv in refused_result.tool_invocations)
     assert sorted(_persisted_tool_call_ids(harness)) == ["call_first", "call_second", "call_state"]
 
@@ -296,14 +301,7 @@ async def test_single_staged_edit_records_one_proposal_with_truthful_feedback(tm
 
 def _complete_state(tmp_path: Path) -> CompositionState:
     arguments = _valid_pipeline_args(tmp_path)
-    return CompositionState.from_dict(
-        {
-            **arguments,
-            "version": 7,
-            "metadata": {"description": "", **arguments["metadata"]},
-            "outputs": [{"name": output["sink_name"], **output} for output in arguments["outputs"]],
-        }
-    )
+    return _stored_pipeline_state(arguments, sources={"source": arguments["source"]}, version=7)
 
 
 def _composer_validation(harness: _Harness, state: CompositionState) -> ValidationSummary:
@@ -404,15 +402,8 @@ def _linear_state(tmp_path: Path, *, standing_error: bool) -> CompositionState:
                 "options": {"schema": {"mode": "observed"}},
             }
         )
-    return CompositionState.from_dict(
-        {
-            **arguments,
-            "nodes": nodes,
-            "version": 7,
-            "metadata": {"description": "", **arguments["metadata"]},
-            "outputs": [{"name": output["sink_name"], **output} for output in arguments["outputs"]],
-        }
-    )
+    arguments["nodes"] = nodes
+    return _stored_pipeline_state(arguments, sources={"source": arguments["source"]}, version=7)
 
 
 @pytest.mark.asyncio
@@ -638,6 +629,57 @@ async def test_stale_pending_proposal_is_named_as_reject_only(tmp_path: Path) ->
         )
     message = _assert_refused(_tool_feedback(llm, 1, "call_blocked"), error_code="approval_proposal_pending", version=state.version)
     assert str(stale.id) in message
+    assert "can no longer be accepted" in message
+    assert "must reject it" in message
+    assert "accept or reject" not in message
+
+
+@pytest.mark.asyncio
+async def test_baseless_pending_proposal_is_reject_only_once_a_state_exists(tmp_path: Path) -> None:
+    """A graph proposal staged before the session had a state cannot be accepted once one exists.
+
+    The accept route refuses it (the stored call never saw the state that now
+    exists), so the refusal must not offer accepting it.
+    """
+    harness = _harness(tmp_path)
+    state = _incremental_base_state(tmp_path)
+    baseless = await harness.sessions.create_composition_proposal(
+        session_id=UUID(harness.session_id),
+        tool_call_id="call_baseless_leftover",
+        tool_name="set_metadata",
+        summary="Proposal staged before any saved state.",
+        rationale="Its base is no state at all.",
+        affects=("metadata",),
+        arguments_json={"patch": {"name": "baseless"}},
+        arguments_redacted_json={"patch": {"name": "baseless"}},
+        base_state_id=None,
+        actor="test",
+    )
+    seed = CompositionStateData(
+        sources={},
+        nodes=[],
+        edges=[],
+        outputs=[],
+        metadata_={"name": "Untitled Pipeline", "description": ""},
+        is_valid=False,
+    )
+    current = await harness.sessions.save_composition_state(UUID(harness.session_id), seed, provenance="session_seed")
+    llm = _ScriptedLLM(
+        _tool_turn("call_blocked", "set_metadata", {"patch": {"name": "blocked"}}),
+        _fake_llm_response(content="An old proposal is in the way."),
+    )
+    with patch.object(harness.service._provider_gateway, "_call_llm", new=llm):
+        await harness.service.compose(
+            "Rename it.",
+            [],
+            state,
+            session_id=harness.session_id,
+            current_state_id=str(current.id),
+            user_id=_USER,
+            user_message_id=harness.user_message_id,
+        )
+    message = _assert_refused(_tool_feedback(llm, 1, "call_blocked"), error_code="approval_proposal_pending", version=state.version)
+    assert str(baseless.id) in message
     assert "can no longer be accepted" in message
     assert "must reject it" in message
     assert "accept or reject" not in message

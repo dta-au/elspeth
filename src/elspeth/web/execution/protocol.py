@@ -12,6 +12,7 @@ from uuid import UUID
 from elspeth.contracts.aws_s3 import S3ProfiledAuditIdentities
 from elspeth.contracts.aws_textract import TextractProfiledAuditIdentities
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.secrets import AdmittedSecretSites
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer.state import CompositionState
@@ -34,6 +35,11 @@ class FrozenRunSettings:
     plugin_snapshot: PluginAvailabilitySnapshot
     executable_config: Mapping[str, Any]
     audit_safe_config: Mapping[str, Any]
+    # The only document positions this run may resolve secrets at, recomputed
+    # from the state pair that generated ``executable_config``. ``None``: no
+    # secret evidence was judged, so nothing resolves. Required, never
+    # defaulted, so no construction site can omit it silently.
+    admitted_secret_sites: AdmittedSecretSites | None
     profiled_s3_audit_identities: S3ProfiledAuditIdentities = ()
     profiled_textract_audit_identities: TextractProfiledAuditIdentities = ()
 
@@ -151,6 +157,7 @@ class ExecutionService(Protocol):
         auth_provider_type: str | None = None,
         fanout_ack_token: str | None = None,
         secret_ack_token: str | None = None,
+        requested_run_id: UUID | None = None,
     ) -> UUID:
         """Start a background pipeline run.
 

@@ -15,17 +15,20 @@ seat.
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from unittest.mock import patch
 
 import pytest
-from sqlalchemy import select, update
+from sqlalchemy import event, select, update
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from elspeth.contracts import RunStatus
 from elspeth.contracts.checkpoint import CheckpointDraft, ResumeRefusalCause
-from elspeth.contracts.enums import TerminalPath
+from elspeth.contracts.enums import RunMode, TerminalPath
 from elspeth.contracts.errors import AbandonRefusedError
 from elspeth.contracts.hashing import CANONICAL_VERSION
-from elspeth.core.checkpoint import CheckpointManager
+from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.checkpoint.recovery import NonResumableRunError
+from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.schema import (
     RunSourceLifecycleState,
@@ -34,6 +37,7 @@ from elspeth.core.landscape.schema import (
     runs_table,
     token_outcomes_table,
 )
+from elspeth.engine.orchestrator import abandon as abandon_module
 from elspeth.engine.orchestrator.abandon import abandon_leaderless_run, inspect_leaderless_run
 from tests.fixtures.landscape import (
     RecorderSetup,
@@ -119,7 +123,11 @@ class TestInspectLeaderlessRun:
     def test_dead_seat_loading_source_is_admissible_and_not_resumable(self) -> None:
         setup, token_ids = _leaderless_run()
 
-        preflight = inspect_leaderless_run(setup.db, setup.run_id)
+        with patch.object(
+            abandon_module, "check_source_lifecycle_resumable", wraps=abandon_module.check_source_lifecycle_resumable
+        ) as lifecycle:
+            preflight = inspect_leaderless_run(setup.db, setup.run_id)
+        lifecycle.assert_called_once_with(setup.db, setup.run_id)
 
         assert preflight.admissible
         assert preflight.refusal is None
@@ -185,6 +193,62 @@ class TestInspectLeaderlessRun:
 
 
 class TestAbandonLeaderlessRun:
+    @pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
+    @pytest.mark.parametrize("terminal", [RunStatus.FAILED, RunStatus.INTERRUPTED])
+    def test_exhausted_nonlive_run_refuses_resume_and_closes_tokens(self, mode: RunMode, terminal: RunStatus) -> None:
+        setup, token_ids = _leaderless_run(lifecycle_state=RunSourceLifecycleState.EXHAUSTED, expire_seat=False)
+        setup.factory.run_lifecycle.begin_run(config={}, canonical_version=CANONICAL_VERSION, run_id="source-run")
+        with setup.db.write_connection() as conn:
+            conn.execute(
+                update(runs_table).where(runs_table.c.run_id == setup.run_id).values(run_mode=mode.value, replay_from_run_id="source-run")
+            )
+
+        setup.factory.run_lifecycle.complete_run(terminal, coordination_token=setup.coordination_token)
+        assert _abandoned_token_ids(setup) == sorted(token_ids)
+        for verdict in (
+            RecoveryManager(setup.db, CheckpointManager(setup.db)).can_resume(setup.run_id, ExecutionGraph()),
+            inspect_leaderless_run(setup.db, setup.run_id).resume_check,
+        ):
+            assert not verdict.can_resume
+            assert verdict.cause is not None and verdict.cause.value == "non_live_run"
+            assert verdict.reason is not None and mode.value in verdict.reason
+
+    @pytest.mark.parametrize(
+        "error", [SQLAlchemyError("seat release unavailable"), OperationalError("release", None, RuntimeError("busy"))]
+    )
+    def test_seat_release_error_surfaces_after_interruption(self, error: SQLAlchemyError) -> None:
+        setup, _ = _leaderless_run()
+        with (
+            patch.object(RunCoordinationRepository, "release_seat", autospec=True, side_effect=error),
+            pytest.raises(SQLAlchemyError) as raised,
+        ):
+            abandon_leaderless_run(setup.db, setup.run_id)
+
+        assert raised.value is error
+        assert _run_status(setup) is RunStatus.INTERRUPTED
+        seat = setup.factory.run_coordination.seat_holder(run_id=setup.run_id)
+        assert seat is not None and seat.leader_epoch == 2
+        assert _worker_statuses(setup)[seat.leader_worker_id] == "active"
+
+    def test_count_read_failure_reports_interruption_and_releases_seat(self, caplog: pytest.LogCaptureFixture) -> None:
+        setup, _ = _leaderless_run()
+
+        # Only the count query after the durable stamp has this shape.
+        def refuse_count(conn, cursor, statement, parameters, context, executemany):
+            if statement.startswith("SELECT count(*)") and "FROM token_outcomes " in statement and "token_outcomes.path =" in statement:
+                raise SQLAlchemyError("count unavailable")
+
+        event.listen(setup.db.engine, "before_cursor_execute", refuse_count)
+        try:
+            outcome = abandon_leaderless_run(setup.db, setup.run_id)
+        finally:
+            event.remove(setup.db.engine, "before_cursor_execute", refuse_count)
+        assert outcome.run_status is RunStatus.INTERRUPTED
+        assert outcome.abandoned_tokens is None
+        assert "abandoned token count" in caplog.text
+        assert setup.run_id in caplog.text
+        assert setup.factory.run_coordination.seat_holder(run_id=setup.run_id) is None
+
     def test_different_canonical_version_can_be_abandoned(self) -> None:
         setup, token_ids = _leaderless_run()
         with setup.db.engine.begin() as conn:

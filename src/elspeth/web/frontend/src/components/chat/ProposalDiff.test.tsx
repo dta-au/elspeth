@@ -76,6 +76,11 @@ describe("buildProposalDiff", () => {
     expect(JSON.stringify(diff?.entries)).not.toContain("<text length");
     expect(diff?.entries[0].afterSummary).toContain("1 exact edit");
   });
+  it("uses the generic proposal view for unrecognized substring targets", () => {
+    const edits = [{ old: "<inline-blob:1-bytes>", replacement: "<inline-blob:1-bytes>" }];
+    expect(buildProposalDiff("change_substring", { target: { kind: "blob", blob_id: "old-file" }, edits }, makeState())).toBeNull();
+    expect(buildProposalDiff("change_substring", { target: { kind: "unknown", node_id: "classifier" }, edits }, makeState())).toBeNull();
+  });
   it.each([
     ["set_pipeline", { source: { plugin: "csv" }, nodes: [], edges: [], outputs: [] }, "pipeline"],
     ["set_source", { plugin: "csv" }, "component"],

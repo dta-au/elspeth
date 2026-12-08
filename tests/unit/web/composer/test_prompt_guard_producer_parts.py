@@ -28,6 +28,7 @@ from elspeth.web.execution.schemas import RunDiagnosticsResponse
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.prompt_guard_config import PromptGuardSettings
 from tests.fixtures import prompt_guard_invocation
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.unit.web.composer.test_prompt_guard_wiring import _guarded_service
 
 invocation = prompt_guard_invocation.invocation
@@ -112,7 +113,6 @@ async def test_patched_large_scalar_survives_storage_and_short_followup_without_
     from elspeth.web.composer import provider_gateway
     from elspeth.web.composer.provider_quota import ProviderInvocationFamily
     from elspeth.web.composer.tools._common import ToolContext
-    from elspeth.web.composer.tools.transforms import _execute_patch_node_options
     from elspeth.web.sessions.protocol import CompositionStateData
     from elspeth.web.sessions.routes._helpers import _state_from_record
     from tests.unit.web.composer._helpers import _make_settings
@@ -139,7 +139,8 @@ async def test_patched_large_scalar_survives_storage_and_short_followup_without_
         )
     )
     expression = "'" + "x" * 25_000 + "境界😀'"
-    result = _execute_patch_node_options(
+    result = call_declared_tool(
+        "patch_node_options",
         {"node_id": "label", "patch": {"operations": [{"target": "label", "expression": expression}]}},
         original,
         ToolContext(catalog=policy, plugin_snapshot=snapshot, data_dir=str(tmp_path)),

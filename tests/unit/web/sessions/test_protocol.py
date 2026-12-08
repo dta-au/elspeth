@@ -428,7 +428,7 @@ class TestCompositionStateRecord:
             id=uuid4(),
             session_id=uuid4(),
             version=1,
-            source={"type": "csv"},
+            sources={"primary": {"type": "csv"}},
             nodes=[{"id": "n1"}],
             edges=None,
             outputs=None,
@@ -438,8 +438,9 @@ class TestCompositionStateRecord:
             created_at=datetime.now(UTC),
             derived_from_state_id=None,
         )
+        assert record.sources is not None
         with pytest.raises(TypeError):
-            record.source["new"] = "value"  # type: ignore[index]
+            cast(Any, record.sources["primary"])["new"] = "value"
 
 
 class TestRunRecord:

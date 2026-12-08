@@ -39,7 +39,7 @@ class _ProcessorSchedulerSpy:
         self.unquiesced = 0
         self.active = 0
         self.peer_owners: tuple[str, ...] = ()
-        self.blocked_rows: list[object] = []
+        self.blocked = 0
 
     def count_unresolved_work(self, *, run_id: str) -> int:
         self.calls.append(("count_unresolved_work", {"run_id": run_id}))
@@ -62,9 +62,9 @@ class _ProcessorSchedulerSpy:
         )
         return self.peer_owners
 
-    def list_blocked_barrier_items(self, *, run_id: str) -> list[object]:
-        self.calls.append(("list_blocked_barrier_items", {"run_id": run_id}))
-        return self.blocked_rows
+    def count_blocked_barrier_items(self, *, run_id: str) -> int:
+        self.calls.append(("count_blocked_barrier_items", {"run_id": run_id}))
+        return self.blocked
 
 
 class _FixedClock:
@@ -86,6 +86,7 @@ def _processor(spy: _ProcessorSchedulerSpy) -> RowProcessor:
     [
         pytest.param(RowProcessor.has_unresolved_scheduler_work, "unresolved", "count_unresolved_work", id="RM-01"),
         pytest.param(RowProcessor.has_scheduled_work, "active", "count_active_work", id="RM-03"),
+        pytest.param(RowProcessor.has_blocked_barrier_work, "blocked", "count_blocked_barrier_items", id="RM-12"),
     ],
 )
 @pytest.mark.parametrize(("selector_result", "expected"), [(0, False), (3, True)])
@@ -96,7 +97,7 @@ def test_boolean_processor_consumers_use_the_exact_count(
     selector_result: int,
     expected: bool,
 ) -> None:
-    """RM-01/RM-03: zero is false and every positive count is true."""
+    """Zero is false and every positive count is true."""
     spy = _ProcessorSchedulerSpy()
     vars(spy)[selector_field] = selector_result
 
@@ -123,15 +124,6 @@ def test_rm06_processor_preserves_peer_owner_order_and_selector_arguments() -> N
             {"run_id": RUN_ID, "caller_owner": "leader-owner"},
         )
     ]
-
-
-@pytest.mark.parametrize(("rows", "expected"), [([], False), ([object()], True)])
-def test_rm12_processor_barrier_decision_uses_exact_listing_emptiness(rows: list[object], expected: bool) -> None:
-    spy = _ProcessorSchedulerSpy()
-    spy.blocked_rows = rows
-
-    assert _processor(spy).has_blocked_barrier_work() is expected
-    assert spy.calls == [("list_blocked_barrier_items", {"run_id": RUN_ID})]
 
 
 class _MaintenanceProcessor:
@@ -264,6 +256,7 @@ def test_rm13_barrier_intake_adopts_the_exact_pending_listing_in_order() -> None
     coordinator._collector_executor = None
     coordinator._collector_node_ids = {}
     coordinator._collector_restore_sweep_owed = False
+    coordinator._coalesce_restore_sweep_owed = False
     coordinator._aggregation_fire_owed = set()
     coordinator._failed_group_notes = {}
     context = SimpleNamespace(shutdown_event=None)

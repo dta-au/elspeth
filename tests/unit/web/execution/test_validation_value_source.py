@@ -83,6 +83,10 @@ class TestWalkerL2Direct:
         wired = _FakeWiredTransform(plugin=_PluginWithoutValueSources(), settings=SimpleNamespace(name="settings_obj"))
         validate_value_source_compliance(cast(Any, [wired]))
 
+    def test_registered_config_can_omit_value_source_declarations(self) -> None:
+        _plugin, wired = _build_wired_with_config(config_class=SimpleNamespace, config_kwargs={}, settings_name="optional")
+        validate_value_source_compliance([wired])
+
     def test_catalog_membership_pass(self) -> None:
         _plugin, wired = _build_wired_with_config(
             config_class=_FakeOpenRouterConfig,

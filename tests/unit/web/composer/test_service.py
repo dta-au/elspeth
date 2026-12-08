@@ -82,6 +82,7 @@ from elspeth.web.composer.state import (
 from elspeth.web.composer.tools import ToolResult
 from elspeth.web.composer.tools import _registry as tool_registry
 from elspeth.web.composer.tools import execute_tool as _strict_execute_tool
+from elspeth.web.composer.tools.binding import BoundToolCall
 from elspeth.web.composer.turn_effects import AdvisorPublicationReview, TurnEvidence
 from elspeth.web.composer.withheld_replies import COMPOSER_WITHHELD_REPLY_KIND
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
@@ -957,7 +958,7 @@ async def test_guard_refusal_retains_committed_effect_integrity(
                 advisor_invocation = next(
                     invocation for invocation in observed_recorders[0].invocations if invocation.tool_name == "request_advisor_hint"
                 )
-                assert advisor_invocation.status is ComposerToolStatus.SUCCESS
+                assert advisor_invocation.status is ComposerToolStatus.FAILED
                 assert advisor_invocation.result_canonical is not None
                 refusal_payload = json.loads(advisor_invocation.result_canonical)
                 assert refusal_payload["success"] is False and refusal_payload["outbound_call_made"] is False
@@ -1101,14 +1102,8 @@ def test_effect_resolution_and_summaries_never_write_seeded_blob_storage(tmp_pat
     with engine.connect() as conn:
         rows_before = conn.execute(select(blobs_table)).all()
     files_before = {path.relative_to(tmp_path): path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
-    declarations = dict(tool_registry._DECLARATIONS_BY_NAME)
-    spies = []
-    for name in ("create_blob", "update_blob", "delete_blob", "set_pipeline"):
-        declaration = declarations[name]
-        spy = create_autospec(declaration.handler, side_effect=AssertionError("effect resolution invoked mutation handler"))
-        spies.append(spy)
-        declarations[name] = replace(declaration, handler=spy, json_schema=deep_thaw(declaration.json_schema))
-    monkeypatch.setattr(tool_registry, "_DECLARATIONS_BY_NAME", declarations)
+    run = create_autospec(BoundToolCall.run, side_effect=AssertionError("effect resolution invoked mutation handler"))
+    monkeypatch.setattr(BoundToolCall, "run", run)
     for name, arguments in (
         ("create_blob", {"filename": "SECRET_SENTINEL_RAW", "content": "SECRET_SENTINEL_RAW"}),
         ("update_blob", {"blob_id": blob_id, "content": "SECRET_SENTINEL_RAW"}),
@@ -1119,8 +1114,7 @@ def test_effect_resolution_and_summaries_never_write_seeded_blob_storage(tmp_pat
         assert tool_registry.resolve_tool_effects(name, owned).domains
         summary = build_tool_proposal_summary(tool_name=name, arguments=owned, redacted_arguments={"blob_id": "safe-file"})
         assert "SECRET_SENTINEL_RAW" not in repr(summary)
-    for spy in spies:
-        spy.assert_not_called()
+    run.assert_not_called()
     with engine.connect() as conn:
         assert conn.execute(select(blobs_table)).all() == rows_before
     assert {path.relative_to(tmp_path): path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == files_before
@@ -4770,17 +4764,19 @@ class TestDiscoveryCache:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("change_state", [False, True])
-    async def test_failed_cacheable_discovery_preserves_rejection_on_each_call(self, change_state: bool) -> None:
-        """A failed schema lookup must execute twice and retain its rejection code."""
+    @pytest.mark.parametrize(("tool_name", "name_key"), [("get_plugin_schema", "name"), ("get_plugin_assistance", "plugin_name")])
+    async def test_failed_cacheable_discovery_preserves_rejection_on_each_call(
+        self, change_state: bool, tool_name: str, name_key: str
+    ) -> None:
+        """A refused lookup must execute twice and retain its rejection code."""
         from elspeth.web.composer import tool_batch as tool_batch_module
         from elspeth.web.composer.discovery_cache import cached_discovery_payload
 
         catalog = _mock_catalog()
         service, session_id = _composer_service_with_session(catalog, _make_settings())
-        arguments = {"plugin_type": "source", "name": "missing_plugin"}
+        arguments = {"plugin_type": "source", name_key: "missing_plugin"}
         responses = [
-            _make_llm_response(tool_calls=[{"id": call_id, "name": "get_plugin_schema", "arguments": arguments}])
-            for call_id in ("c1", "c2")
+            _make_llm_response(tool_calls=[{"id": call_id, "name": tool_name, "arguments": arguments}]) for call_id in ("c1", "c2")
         ]
         if change_state:
             responses.insert(
@@ -4838,8 +4834,25 @@ class TestDiscoveryCache:
             assert all(entry.get("error_code") != "no_source_configured" for entry in second_payload["validation"]["errors"])
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("tool_name", ["list_sources", "get_expression_grammar", "get_audit_info"])
-    async def test_cache_hit_rebuilds_result_envelope_from_current_state(self, tool_name: str) -> None:
+    @pytest.mark.parametrize(
+        ("tool_name", "arguments"),
+        [
+            pytest.param("list_sources", {}, id="list_sources"),
+            pytest.param("get_expression_grammar", {}, id="get_expression_grammar"),
+            pytest.param("get_audit_info", {}, id="get_audit_info"),
+            pytest.param(
+                "get_plugin_assistance",
+                {"plugin_type": "transform", "plugin_name": "web_scrape", "issue_code": "web_scrape.content.compact_text"},
+                id="assistance_with_examples",
+            ),
+            pytest.param(
+                "get_plugin_assistance",
+                {"plugin_type": "transform", "plugin_name": "web_scrape", "issue_code": "unpublished.issue"},
+                id="assistance_absent",
+            ),
+        ],
+    )
+    async def test_cache_hit_rebuilds_result_envelope_from_current_state(self, tool_name: str, arguments: dict[str, str]) -> None:
         """Cacheable discovery data is reused, but validation/version stay current."""
         from elspeth.web.composer import tool_batch as tool_batch_module
 
@@ -4849,7 +4862,7 @@ class TestDiscoveryCache:
         state = _empty_state()
 
         disc1 = _make_llm_response(
-            tool_calls=[{"id": "c1", "name": tool_name, "arguments": {}}],
+            tool_calls=[{"id": "c1", "name": tool_name, "arguments": arguments}],
         )
         mutate = _make_llm_response(
             tool_calls=[
@@ -4869,7 +4882,7 @@ class TestDiscoveryCache:
             ],
         )
         disc2 = _make_llm_response(
-            tool_calls=[{"id": "c3", "name": tool_name, "arguments": {}}],
+            tool_calls=[{"id": "c3", "name": tool_name, "arguments": arguments}],
         )
         text = _make_llm_response(content="Done.")
 
@@ -4890,6 +4903,13 @@ class TestDiscoveryCache:
         first_payload = json.loads(first_message["content"])
         assert first_payload["version"] == 1
         assert cached_payload["data"] == first_payload["data"]
+        if tool_name == "get_plugin_assistance":
+            data = cached_payload["data"]
+            assert data["issue_code"] == arguments["issue_code"]
+            if arguments["issue_code"] == "unpublished.issue":
+                assert data["summary"] is None and data["examples"] == []
+            else:
+                assert data["summary"] and len(data["examples"]) == 2
         assert cached_payload["version"] == 2
         expected_validation = ToolResult(
             success=True,

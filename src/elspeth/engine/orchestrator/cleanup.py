@@ -44,7 +44,7 @@ _MAX_DIAGNOSTIC_SOURCE_BYTES = 1024 * 1024
 
 
 @lru_cache(maxsize=16)
-def _trusted_source_codes(path: Path, fingerprint: tuple[int, int, int, int, int]) -> frozenset[CodeType]:
+def _trusted_source_codes(path: Path, _fingerprint: tuple[int, int, int, int, int]) -> frozenset[CodeType]:
     """Compile bounded trusted source without executing it; cache by file identity.
 
     The caller admits paths inside the installed package before this read.

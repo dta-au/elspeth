@@ -1,0 +1,203 @@
+"""Runtime validation and YAML export return typed input refusals."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import pytest
+import yaml
+from pydantic import SecretBytes
+
+from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.sessions.protocol import CompositionStateData
+from tests.fixtures.identities import wire_test_pipeline_user_authority
+from tests.integration.web.conftest import (
+    _TEST_AUTHED_USER_ID,
+    _lifespan_test_client,
+    _save_composition_state_with_compose_authority,
+)
+from tests.unit.web._sync_asgi_client import SyncASGITestClient
+
+_LEDGER = {"table": "_elspeth_effects", "schema_version": 1, "permissions": ["select", "insert"]}
+_SCHEMA = {"mode": "fixed", "fields": ["text: str"]}
+
+
+@pytest.fixture
+def browser(tmp_path: Path) -> Iterator[SyncASGITestClient]:
+    from elspeth.web.app import create_app
+    from elspeth.web.auth.middleware import get_current_user
+    from elspeth.web.auth.models import UserIdentity
+    from elspeth.web.config import WebSettings
+
+    settings = WebSettings(
+        data_dir=tmp_path,
+        landscape_url=f"sqlite:///{tmp_path}/runs/audit.db",
+        payload_store_path=tmp_path / "payloads",
+        composer_max_composition_turns=15,
+        composer_context_max_prompt_tokens=200_000,
+        composer_max_discovery_turns=10,
+        composer_timeout_seconds=85.0,
+        composer_planner_max_request_bytes=1_000_000,
+        composer_rate_limit_per_minute=10,
+        shareable_link_signing_key=SecretBytes(b"\x00" * 32),
+        plugin_allowlist=("sink:database", "transform:field_mapper"),
+        composer_boot_probe_enabled=False,
+        secret_wiring_allowlist=({"secret": "DB_URL", "component_type": "sink", "plugin": "database", "option_key": "url"},),
+    )
+    app = create_app(settings=settings)
+    wire_test_pipeline_user_authority(
+        app, identity_id=_TEST_AUTHED_USER_ID, provider=settings.auth_provider, engine=app.state.session_engine
+    )
+    identity = UserIdentity(user_id=_TEST_AUTHED_USER_ID, username=_TEST_AUTHED_USER_ID)
+
+    async def current_user() -> UserIdentity:
+        return identity
+
+    app.dependency_overrides[get_current_user] = current_user
+    with (
+        _lifespan_test_client(app) as raising,
+        SyncASGITestClient(raising.app, raise_server_exceptions=False, transport_app=raising._app) as view,
+    ):
+        yield view
+
+
+def _seed(client: Any, options: dict[str, Any], *, misplaced_aggregation: bool = False) -> tuple[UUID, UUID]:
+    service = client.app.state.session_service
+    settings = client.app.state.settings
+
+    async def save() -> tuple[UUID, UUID]:
+        record = await service.create_session(user_id=_TEST_AUTHED_USER_ID, title="validation", auth_provider_type=settings.auth_provider)
+        blobs = settings.data_dir / "blobs" / str(record.id)
+        blobs.mkdir(parents=True, exist_ok=True)
+        source_path = blobs / "input.csv"
+        source_path.write_text("text\nhello\n", encoding="utf-8")
+        nodes: tuple[NodeSpec, ...] = ()
+        if misplaced_aggregation:
+            nodes = (
+                NodeSpec(
+                    id="summary_step",
+                    node_type="aggregation",
+                    plugin="field_mapper",
+                    input="summary_in",
+                    on_success="out",
+                    on_error="discard",
+                    options={"schema": {"mode": "observed"}},
+                    condition=None,
+                    routes=None,
+                    fork_to=None,
+                    branches=None,
+                    policy=None,
+                    merge=None,
+                ),
+            )
+        state = CompositionState(
+            source=SourceSpec(
+                plugin="csv",
+                on_success="summary_in" if misplaced_aggregation else "out",
+                options={"path": str(source_path), "schema": _SCHEMA},
+                on_validation_failure="discard",
+            ),
+            nodes=nodes,
+            edges=(),
+            outputs=(OutputSpec(name="out", plugin="database", options=options, on_write_failure="discard"),),
+            metadata=PipelineMetadata(),
+            version=1,
+        ).to_dict()
+        saved = await _save_composition_state_with_compose_authority(
+            service,
+            record.id,
+            CompositionStateData(
+                sources=state["sources"],
+                nodes=state["nodes"],
+                edges=state["edges"],
+                outputs=state["outputs"],
+                metadata_=state["metadata"],
+                is_valid=True,
+                validation_errors=None,
+            ),
+            provenance="session_seed",
+        )
+        return record.id, saved.id
+
+    return asyncio.run(save())
+
+
+@pytest.mark.parametrize(
+    ("options", "valid"),
+    [
+        ({"url": "postgresql://app@db.example.invalid:5432/elspeth", "table": "records", "schema": _SCHEMA}, False),
+        ({"url": "foo://u@h/db", "table": "records", "schema": _SCHEMA, "effect_ledger": _LEDGER}, False),
+        (
+            {"url": "postgresql://app@db.example.invalid:5432/elspeth", "table": "records", "schema": _SCHEMA, "effect_ledger": _LEDGER},
+            True,
+        ),
+    ],
+)
+def test_validate_and_export_refuse_input_without_server_error(browser: SyncASGITestClient, options: dict[str, Any], valid: bool) -> None:
+    session_id, state_id = _seed(browser, options)
+    validation = browser.post(f"/api/sessions/{session_id}/validate", params={"state_id": str(state_id)})
+    assert validation.status_code == 200
+    payload = validation.json()
+    assert payload["is_valid"] is valid
+    if not valid:
+        assert any(error["error_code"] == "runtime_plugin_instantiation_failed" for error in payload["errors"])
+    export = browser.get(f"/api/sessions/{session_id}/state/yaml")
+    assert export.status_code == (200 if valid else 409)
+
+
+def test_validate_misplaced_aggregation_returns_attributed_refusal(browser: SyncASGITestClient) -> None:
+    session_id, state_id = _seed(
+        browser,
+        {"url": "postgresql://app@db.example.invalid:5432/elspeth", "table": "records", "schema": _SCHEMA, "effect_ledger": _LEDGER},
+        misplaced_aggregation=True,
+    )
+
+    validation = browser.post(f"/api/sessions/{session_id}/validate", params={"state_id": str(state_id)})
+
+    assert validation.status_code == 200
+    payload = validation.json()
+    assert payload["is_valid"] is False
+    assert any(
+        error["error_code"] == "runtime_plugin_placement_invalid"
+        and error["component_id"] == "summary_step"
+        and error["component_type"] == "aggregation"
+        for error in payload["errors"]
+    )
+
+
+def test_export_with_wired_database_url_keeps_the_secret_reference(browser: SyncASGITestClient) -> None:
+    session_id, _state_id = _seed(
+        browser,
+        {"url": {"secret_ref": "DB_URL"}, "table": "records", "schema": _SCHEMA, "effect_ledger": _LEDGER},
+    )
+    export = browser.get(f"/api/sessions/{session_id}/state/yaml")
+    assert export.status_code == 200
+    exported_yaml = export.json()["yaml"]
+    document = yaml.safe_load(exported_yaml)
+    assert document["sinks"]["out"]["options"]["url"] == {"secret_ref": "DB_URL"}
+    assert "elspeth-preflight-secret-placeholder" not in export.text
+
+
+def test_malformed_literal_url_does_not_echo_dummy_password(browser: SyncASGITestClient, caplog: pytest.LogCaptureFixture) -> None:
+    marker = "DUMMYPASSWORDMARKER"
+    session_id, state_id = _seed(
+        browser,
+        {
+            "url": f"not-a-url?postgresql://u:{marker}@h/db?x",  # secret-scan: allow-this-line
+            "table": "records",
+            "schema": _SCHEMA,
+            "effect_ledger": _LEDGER,
+        },
+    )
+    validation = browser.post(f"/api/sessions/{session_id}/validate", params={"state_id": str(state_id)})
+    export = browser.get(f"/api/sessions/{session_id}/state/yaml")
+    assert validation.status_code != 500
+    assert export.status_code != 500
+    assert marker not in validation.text
+    assert marker not in export.text
+    assert marker not in repr(validation.json())
+    assert marker not in caplog.text

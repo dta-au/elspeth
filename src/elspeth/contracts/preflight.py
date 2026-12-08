@@ -4,9 +4,26 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypedDict
 
 from elspeth.contracts.freeze import freeze_fields, require_int
+
+
+class DependencyGateFields(TypedDict):
+    run_id: str
+    settings_hash: str
+    duration_ms: int
+    indexed_at: str
+
+
+class CollectionGateFields(TypedDict):
+    reachable: bool
+    count: int | None
+
+
+class PreflightContext(TypedDict):
+    dependency_runs: dict[str, DependencyGateFields]
+    collections: dict[str, CollectionGateFields]
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,7 +96,10 @@ class PreflightResult:
 
 
 __all__ = [
+    "CollectionGateFields",
     "CommencementGateResult",
+    "DependencyGateFields",
     "DependencyRunResult",
+    "PreflightContext",
     "PreflightResult",
 ]

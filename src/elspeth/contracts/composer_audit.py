@@ -35,7 +35,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Protocol, TypedDict
+from typing import Any, Literal, Protocol, TypedDict
 
 
 class PipelineDispatchAuditPayload(TypedDict):
@@ -48,13 +48,32 @@ class PipelineDispatchAuditPayload(TypedDict):
     result_hash: str
 
 
+CanonicalValidationCode = Literal[
+    "invalid",
+    "invalid_choice",
+    "invalid_type",
+    "invalid_value",
+    "missing",
+    "out_of_bounds",
+    "unexpected",
+    "truncated",
+]
+
+
+class CanonicalValidationDiagnostic(TypedDict):
+    """Value-free diagnostic projected from a rejected Composer argument."""
+
+    loc: list[str]
+    msg: str
+    type: CanonicalValidationCode
+
+
 class ComposerToolStatus(StrEnum):
     """Outcome of a single composer tool dispatch.
 
-    SUCCESS    — handler completed (the underlying tool may have returned
-                 ``success=False`` semantically; that is still a successful
-                 dispatch — the audit record carries the full result payload
-                 so an auditor can read the semantic outcome).
+    SUCCESS    — the operation completed successfully.
+    FAILED     — the operation completed with a refusal. The result and
+                 its hash are retained, and the revision did not advance.
     ARG_ERROR  — Tier-3 boundary failure. Either ``ToolArgumentError`` was
                  raised by a handler, or pre-dispatch validation rejected
                  the LLM-supplied arguments (JSON decode failure, non-dict
@@ -70,6 +89,7 @@ class ComposerToolStatus(StrEnum):
     """
 
     SUCCESS = "success"
+    FAILED = "failed"
     ARG_ERROR = "arg_error"
     CANCELLED = "cancelled"
     PLUGIN_CRASH = "plugin_crash"
@@ -275,8 +295,9 @@ class ComposerToolInvocation:
     reference; these records have no container to reach through, so
     no freeze guard is defined. ``__post_init__`` exists for the
     status/category cross-field check (an argument rejection must say which
-    closed category rejected it, and no other status may carry one) and for
-    the exact-``bool``-or-``None`` type check on the two wire facts.
+    closed category rejected it, and no other status may carry one), the
+    result binding and unchanged revision required of a completed refusal,
+    and the exact-``bool``-or-``None`` type check on the two wire facts.
     """
 
     tool_call_id: str
@@ -319,6 +340,11 @@ class ComposerToolInvocation:
             raise TypeError(f"ComposerToolInvocation.wire_conformant must be bool or None, got {type(self.wire_conformant).__name__}")
         if self.status is ComposerToolStatus.ARG_ERROR and self.error_category is None:
             raise ValueError("ComposerToolInvocation with status ARG_ERROR requires an error_category")
+        if self.status is ComposerToolStatus.FAILED:
+            if self.result_canonical is None or self.result_hash is None:
+                raise ValueError("Failed composer tool invocation requires a result binding")
+            if self.version_after != self.version_before:
+                raise ValueError("Failed composer tool invocation must preserve the revision")
         if self.status is not ComposerToolStatus.ARG_ERROR and self.error_category is not None:
             raise ValueError(f"ComposerToolInvocation with status {self.status.value} must not carry an error_category")
 

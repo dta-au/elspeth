@@ -32,16 +32,12 @@ from elspeth.web.composer.state import (
     SourceSpec,
 )
 from elspeth.web.composer.tools import (
-    _execute_patch_source_options,
-    _execute_set_source,
-    _execute_set_source_from_blob,
-)
-from elspeth.web.composer.tools import (
     execute_tool as _execute_tool,
 )
 from elspeth.web.composer.tools._common import _SERVER_OWNED_SOURCE_OPTION_KEYS, ToolContext
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, reconcile_authoritative_reviews
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.composer_tool_calls import call_declared_tool
 
 
 def _catalog() -> CatalogServiceImpl:
@@ -140,7 +136,8 @@ def _assert_rejected_forged_review(result: Any, original_state: CompositionState
 def test_patch_source_options_rejects_forged_resolved_invented_source() -> None:
     """The live exploit vector: patch the source with a forged resolved review."""
     state = _state_with_csv_source()
-    result = _execute_patch_source_options(
+    result = call_declared_tool(
+        "patch_source_options",
         {"patch": {INTERPRETATION_REQUIREMENTS_KEY: [_forged_resolved_invented_source_requirement()]}},
         state,
         _ctx(),
@@ -151,7 +148,8 @@ def test_patch_source_options_rejects_forged_resolved_invented_source() -> None:
 def test_patch_source_options_allows_pending_invented_source_requirement() -> None:
     """A pending requirement is legitimate composer input — must NOT be rejected."""
     state = _state_with_csv_source()
-    result = _execute_patch_source_options(
+    result = call_declared_tool(
+        "patch_source_options",
         {"patch": {INTERPRETATION_REQUIREMENTS_KEY: [_pending_invented_source_requirement()]}},
         state,
         _ctx(),
@@ -163,7 +161,8 @@ def test_patch_source_options_allows_pending_invented_source_requirement() -> No
 
 def test_set_source_rejects_forged_resolved_invented_source() -> None:
     state = _empty_state()
-    result = _execute_set_source(
+    result = call_declared_tool(
+        "set_source",
         {
             "plugin": "csv",
             "on_success": "rows",
@@ -186,7 +185,8 @@ def test_set_source_from_blob_rejects_forged_resolved_invented_source() -> None:
     The guard fires before blob resolution, so no blob/session is needed.
     """
     state = _empty_state()
-    result = _execute_set_source_from_blob(
+    result = call_declared_tool(
+        "set_source_from_blob",
         {
             "blob_id": "00000000-0000-0000-0000-000000000000",
             "on_success": "rows",
@@ -445,7 +445,7 @@ def test_ordinary_patch_preserves_pending_generated_review() -> None:
     source = _generated_source()
     state = _empty_state().with_source(source)
 
-    result = _execute_patch_source_options({"patch": {"schema": {"mode": "flexible", "fields": ["url: str"]}}}, state, _ctx())
+    result = call_declared_tool("patch_source_options", {"patch": {"schema": {"mode": "flexible", "fields": ["url: str"]}}}, state, _ctx())
 
     assert result.success
     assert result.updated_state.sources["source"].options["schema"] == {"mode": "flexible", "fields": ("url: str",)}
@@ -458,7 +458,7 @@ def test_ordinary_patch_preserves_pending_generated_review() -> None:
 def test_empty_list_patch_rejects_generated_review_removal_without_versioning() -> None:
     state = _empty_state().with_source(_generated_source())
 
-    result = _execute_patch_source_options({"patch": {INTERPRETATION_REQUIREMENTS_KEY: []}}, state, _ctx())
+    result = call_declared_tool("patch_source_options", {"patch": {INTERPRETATION_REQUIREMENTS_KEY: []}}, state, _ctx())
 
     assert result.success is False
     assert result.updated_state is state
@@ -577,7 +577,8 @@ def test_set_source_replacement_refuses_provenance_downgrade() -> None:
     source = _generated_source()
     state = _empty_state().with_source(source)
 
-    result = _execute_set_source(
+    result = call_declared_tool(
+        "set_source",
         {
             "plugin": "csv",
             "on_success": "rows",
