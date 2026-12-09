@@ -73,65 +73,29 @@ elspeth run --settings examples/<name>/settings.yaml --execute
 ### Canonical scripts: worktree cleanup, branch safety, full-suite gate, examples gate
 
 Four scripts under `scripts/` are the canonical way to do the tasks agents
-otherwise improvise by hand. Their headers explain the safety rules and the
-reasons behind them. All four are
-**dry-run by default** and print the exact commands they would run; nothing
-changes without `--execute`. Prefer them over retyping the underlying git and
-pytest incantations, and fix the script when a rule is wrong rather than
-working around it.
+otherwise improvise by hand. All four are **dry-run by default**, print the
+exact commands they would run and change nothing without `--execute`. Each
+script's header documents its flags, classifications, exit codes and the
+reasons behind its safety rules: read it before the first use. Prefer them over
+retyping the underlying git and pytest incantations, and fix the script when a
+rule is wrong rather than working around it.
 
-- `scripts/worktree-cleanup.sh [--execute] [--base REF] [--path GLOB] [--delete-branches] [--discard-ignored] [--superseded FILE] [--link-venv]`
-  classifies every registered worktree as MAIN, MISSING, LOCKED, IN-USE,
-  DIRTY, UNKNOWN, UNMERGED, SUPERSEDED, IGNORED or REMOVABLE; drops MISSING
-  registrations and removes only clean worktrees whose HEAD is an ancestor
-  of `--base` (default: the configured `elspeth.integrationBranch` when set,
-  else the main checkout's branch), plus SUPERSEDED ones. Never forces a present
-  tree, never a branch with unlanded commits, never a tree whose `git status`
-  failed (UNKNOWN); gitignored content beyond caches (lane notes, a local
-  `.elspeth/`, `data/`) holds a tree as IGNORED until `--discard-ignored`.
-  IN-USE comes from `/proc/<pid>/cwd`, not a pgrep pattern; the dry run
-  writes nothing (measured: a worktree's index inode is unchanged across it).
-  Note `--no-optional-locks` only silences `git status`; `git diff` still
-  rewrites the stat cache, so none of these scripts diff a working tree they
-  do not own. `--superseded FILE` reads a verdict file (one
-  `branch<TAB>verified-by<TAB>evidence` line per branch, written only after
-  semantic verification that the integration branch does the same or
-  better) and classifies those UNMERGED trees as SUPERSEDED, so they are
-  removed (and, with `--delete-branches`, their branches deleted); every
-  other protection still applies first. `--link-venv` is a repair-only mode:
-  it creates the missing `.venv` symlink that makes subprocess tests fail as
-  ordinary assertion errors and removes nothing (it refuses
-  `--delete-branches`, `--discard-ignored` and `--superseded`). Exit 0 on
-  success, 1 if an action failed, 2 on a usage error.
-- `scripts/branch-safety-check.sh [--intent commit|rebase|merge|push] [--base REF] [--fetch]`
-  is a read-only pre-flight that prints one `[PASS|WARN|FAIL]` line per check
-  with the instrument that produced it: unfinished merge/rebase, protected
-  branch, staged artefact paths and user-home paths, the secret scanner,
-  whether HEAD is already published, ahead/behind against a **named two-dot**
-  base range, rerere, the HMAC key in the environment, and that
-  `elspeth.__file__` resolves inside this tree. Exit 1 on any FAIL, 2 on a
-  usage error or outside a git tree. `--fetch` is its only write.
-- `scripts/full-suite-gate.sh [--execute [--detach]] [--stages ruff,mypy,contracts,lints,pytest,timing,testcontainer] [--workers N] [--lock PATH] [--cores LIST] [--root DIR] [--log-dir DIR]`
-  runs the release gate as CI runs it: one log per stage, every exit code
-  written to `summary.txt`, the tree state hashed before and after
-  (`frozen=NO` means the run is not evidence), provenance proved with both
-  `-o pythonpath` and an exported `PYTHONPATH`, workers capped when sibling
-  suites are on the box. The default stages are only `ruff,pytest`; name the
-  others with `--stages`. Each run gets its own directory under `--log-dir`
-  (default `$ELSPETH_GATE_LOG_DIR` or `~/.pt/gates`, never `/tmp`), which also
-  holds its `TMPDIR` and basetemp. Opt-in `--lock` and `--cores` take a
-  runner's lock and core range. From an agent shell run it with `--execute` as
-  a background task; add `--detach` only when the run must outlive the
-  session, then wait on the printed `.done` path. The suite is never piped through `tail`.
-- `scripts/examples-gate.sh [--execute] [--root DIR] [--only IDS] [--tmp-root DIR] [--log-dir DIR]`
-  runs every offline shipped example the way its documentation says and checks
-  its documented result, each in a fresh copy of an exported tree and, with
-  `--execute`, inside a bubblewrap (`bwrap`) private network the gate
-  self-tests first; it refuses to run without one. Case copies
-  go under `--tmp-root` (default `${XDG_CACHE_HOME:-$HOME/.cache}/elspeth-examples-gate`;
-  never `/tmp`, never inside the checkout). `summary.txt` records one PASS, FAIL,
-  NOTRUN or SKIP line per case, and a tree that changed during the run makes the
-  run fail (`frozen=NO`).
+- `scripts/worktree-cleanup.sh` removes only clean worktrees whose HEAD has
+  landed (plus verified SUPERSEDED ones) and never forces a present tree.
+  `--link-venv` only repairs a missing `.venv` symlink and removes nothing.
+- `scripts/branch-safety-check.sh` is the read-only pre-flight before a commit,
+  rebase, merge or push; ahead/behind uses a **named two-dot** base range.
+  Exit 1 on any FAIL.
+- `scripts/full-suite-gate.sh` runs the release gate as CI runs it. The default
+  stages are only `ruff,pytest`; name the rest with `--stages`. Logs go under
+  `~/.pt/gates` by default, never `/tmp`. From an agent shell run it with
+  `--execute` as a background task (`--detach` only when it must outlive the
+  session). Read its `summary.txt`; `frozen=NO` means the run is not evidence.
+  The suite is never piped through `tail`.
+- `scripts/examples-gate.sh` runs every offline example against its documented
+  result inside a bubblewrap (`bwrap`) private network and refuses to run
+  without one. `summary.txt` records one PASS, FAIL, NOTRUN or SKIP line per
+  case.
 
 ## Gotchas
 
@@ -464,14 +428,19 @@ fix (see elspeth-63cf3803e6), never a reason to route around the provider.
 
 ## Operator signature verification (tier-model allowlist signing)
 
-CI does not run the signed trust-tier check or the historical blanket ratchet.
-Its green result covers the checks that actually run, not operator signature
-clearance. Fix tier-model defects as you find them and do not add drift; compare
-keyless finding sets before and after a change. The operator verifies and signs
-the reviewed package in a trusted context after churn has settled. Keep the
-operator-held key out of CI and agent environments.
-
-The `trust_tier.tier_model` lint allowlist seals each judge-gated suppression with an operator-held HMAC signature. Acquiring, repairing, or rotating those signatures runs across a two-actor seam: an agent **stages** a worklist key-free via the `elspeth-judge` MCP server (`mcp__elspeth-judge__*`: `stage_scan` / `stage_status` / `stage_annotate` / `verify_signatures` / `stage_preview` / `stage_rekey`), and the **operator** fires it with the key via the `elspeth-lints` CLI (`sign-bundle` / `rekey`). **Staging asserts; firing verifies** — the operator step re-derives every binding from the live tree and aborts before any write on staleness. An agent must NEVER hold `ELSPETH_JUDGE_METADATA_HMAC_KEY` (the [O1] custody rule) and signing never runs in CI. Do not hand-edit a `judge_metadata_signature` or resurrect the old per-release signing runbooks — stage a bundle and have the operator fire it. Stage a worklist only when the maintainer asks for one, then once, on the final tree; until then record tier-model signature churn in each HANDOFF as an operator obligation and stage nothing. An xfailed signature test is not a defect to fix; leave it as it is. All judging — including the final signature verdict — runs with read-only judge tool access (`--judge-tools readonly`) on whichever `--judge-transport` the operator selects: the judge explores the tree before ruling, and its rationale is secret-scrubbed before persist. The full workflow lives in the [judge-signature workflow](.agents/skills/judge-signature-workflow/SKILL.md).
+CI does not run the signed trust-tier check or the historical blanket ratchet;
+its green covers only the checks that run, not operator signature clearance.
+Fix tier-model defects as you find them, do not add drift, and compare keyless
+finding sets before and after a change. An agent must NEVER hold
+`ELSPETH_JUDGE_METADATA_HMAC_KEY` (the [O1] custody rule), signing never runs
+in CI, and nobody hand-edits a `judge_metadata_signature`: agents stage
+key-free through the `elspeth-judge` MCP server and the operator signs with
+`elspeth-lints sign-bundle` / `rekey`. Stage a worklist only when the
+maintainer asks for one, then once, on the final tree; until then record
+tier-model signature churn in each HANDOFF as an operator obligation and stage
+nothing. An xfailed signature test is not a defect to fix; leave it as it is.
+The full workflow is the
+[judge-signature workflow](.agents/skills/judge-signature-workflow/SKILL.md).
 
 ## Shared issue tracking
 
