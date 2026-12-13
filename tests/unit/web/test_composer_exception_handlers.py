@@ -128,9 +128,10 @@ def test_create_app_wires_existing_session_service_into_composer(tmp_path: Path)
 async def test_audit_integrity_error_handler_returns_degraded_body_without_failed_turn(tmp_path: Path) -> None:
     app = create_app(_settings(tmp_path))
     handler = app.exception_handlers[AuditIntegrityError]
+    canary = "sample hatch integrity detail 719"
 
     with capture_logs() as logs:
-        response = await handler(_audit_request("req-no-ft-1"), AuditIntegrityError("outside compose loop"))
+        response = await handler(_audit_request("req-no-ft-1"), AuditIntegrityError(canary))
 
     assert isinstance(response, JSONResponse)
     assert response.status_code == 500
@@ -141,12 +142,13 @@ async def test_audit_integrity_error_handler_returns_degraded_body_without_faile
     assert body["diagnostic"] == "no_failed_turn_metadata"
     assert body["reason"] == "originated outside compose-loop annotation scope"
     assert "failed_turn" not in body
+    assert canary not in response.body.decode()
     events = [log for log in logs if log["event"] == "http_audit_integrity_error"]
     assert len(events) == 1
     event = events[0]
     assert event["request_id"] == "req-no-ft-1"
     assert event["exc_class"] == "AuditIntegrityError"
-    assert event["message"] == "outside compose loop"
+    assert event["message"] == canary
     assert event["failed_turn_present"] is False
 
 

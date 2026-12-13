@@ -8220,30 +8220,74 @@ async def test_escape_hatch_model_call_propagates_integrity_error(
 
 
 @pytest.mark.asyncio
+async def test_escape_hatch_model_call_propagates_group_with_integrity_error(
+    tmp_path: Path,
+    tool_context: ToolContext,
+) -> None:
+    failure = ExceptionGroup(
+        "advisor call outcomes",
+        [
+            ServiceUnavailableError(message="controlled outage", llm_provider="test-provider", model="openrouter/advisor-under-test"),
+            AuditIntegrityError("advisor model call integrity failure"),
+        ],
+    )
+    completion = _ScriptedCompletion(
+        _response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})),
+        failure,
+    )
+
+    with pytest.raises(ExceptionGroup) as caught:
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            repair_budget=0,
+            model_overrides={
+                "escape_hatch_model": "openrouter/advisor-under-test",
+                "escape_hatch_provider": "openrouter",
+            },
+        )
+
+    assert caught.value is failure
+    assert completion.requests[1]["model"] == "openrouter/advisor-under-test"
+
+
+@pytest.mark.asyncio
 async def test_escape_hatch_request_rejects_corrupt_discovery_result(
     tmp_path: Path,
     tool_context: ToolContext,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from elspeth.web.composer.hint_projection import CorruptDiscoveryResultError
+    from elspeth.web.composer import hint_projection
 
     build_result = pipeline_planner.build_tool_result_message
+    project_messages = hint_projection.project_request_messages
     stored_content = '{"_redaction_status": ["sample stored result"]}'
+    call_id = "advisor-discovery"
+    row_index: int | None = None
 
     def corrupt_advisor_result(
         tool_call_id: str, content: str, content_parts: tuple[PromptGuardContentPart, ...], origin: ToolResultOrigin
     ) -> dict[str, Any]:
-        if tool_call_id == "advisor-discovery":
+        if tool_call_id == call_id:
             content = stored_content
         return build_result(tool_call_id, content, content_parts, origin)
 
+    def observe_projection(messages: list[dict[str, Any]], offered: frozenset[str]) -> list[dict[str, Any]]:
+        nonlocal row_index
+        for index, message in enumerate(messages):
+            if message.get("tool_call_id") == call_id:
+                row_index = index
+        return project_messages(messages, offered)
+
     monkeypatch.setattr(pipeline_planner, "build_tool_result_message", corrupt_advisor_result)
+    monkeypatch.setattr(hint_projection, "project_request_messages", observe_projection)
     completion = _ScriptedCompletion(
         _response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})),
-        _response_with_call_id("advisor-discovery", "list_sources", {}),
+        _response_with_call_id(call_id, "list_sources", {}),
     )
 
-    with pytest.raises(CorruptDiscoveryResultError, match=r"list_sources.*advisor-discovery.*outcome") as caught:
+    with pytest.raises(hint_projection.CorruptDiscoveryResultError, match=r"list_sources.*outcome") as caught:
         await _plan(
             tmp_path=tmp_path,
             tool_context=tool_context,
@@ -8256,6 +8300,9 @@ async def test_escape_hatch_request_rejects_corrupt_discovery_result(
         )
 
     assert isinstance(caught.value, AuditIntegrityError)
+    assert row_index is not None
+    assert f"request messages[{row_index}]" in str(caught.value)
+    assert call_id not in str(caught.value)
     assert "sample stored result" not in str(caught.value)
     assert len(completion.requests) == 2
     assert completion.requests[1]["model"] == "openrouter/advisor-under-test"
@@ -8306,13 +8353,29 @@ async def test_escape_hatch_transcript_rejects_corrupt_discovery_event(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("grouped", [False, True], ids=["plain", "grouped"])
 async def test_escape_hatch_provider_failure_preserves_original_exhaustion(
     tmp_path: Path,
     tool_context: ToolContext,
+    grouped: bool,
 ) -> None:
+    first_failure = ServiceUnavailableError(
+        message="controlled outage", llm_provider="test-provider", model="openrouter/advisor-under-test"
+    )
+    failure = (
+        ExceptionGroup(
+            "advisor provider failures",
+            [
+                first_failure,
+                ServiceUnavailableError(message="second outage", llm_provider="test-provider", model="openrouter/advisor-under-test"),
+            ],
+        )
+        if grouped
+        else first_failure
+    )
     completion = _ScriptedCompletion(
         _response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})),
-        ServiceUnavailableError(message="controlled outage", llm_provider="test-provider", model="openrouter/advisor-under-test"),
+        failure,
     )
 
     with pytest.raises(PipelinePlannerError, match="planner repair budget exhausted") as caught:
@@ -8333,11 +8396,16 @@ async def test_escape_hatch_provider_failure_preserves_original_exhaustion(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("grouped", [False, True], ids=["plain", "grouped"])
 async def test_escape_hatch_finalizer_propagates_integrity_error(
     tmp_path: Path,
     tool_context: ToolContext,
+    grouped: bool,
 ) -> None:
-    failure = AuditIntegrityError("advisor finalizer integrity failure")
+    integrity_error = AuditIntegrityError("advisor finalizer integrity failure")
+    failure = (
+        ExceptionGroup("advisor finalizer outcomes", [ValueError("candidate rejected"), integrity_error]) if grouped else integrity_error
+    )
 
     def finalizer(_before: CompositionState, _candidate: CompositionState) -> None:
         raise failure
@@ -8347,7 +8415,7 @@ async def test_escape_hatch_finalizer_propagates_integrity_error(
         _response_with_call_id("hatch-proposal", "emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)}),
     )
 
-    with pytest.raises(AuditIntegrityError) as caught:
+    with pytest.raises(type(failure)) as caught:
         await _plan(
             tmp_path=tmp_path,
             tool_context=tool_context,

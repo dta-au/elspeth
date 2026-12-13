@@ -240,6 +240,7 @@ from elspeth.web.credential_guard import (
 )
 from elspeth.web.interpretation_state import server_staged_review_preservation_error
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from elspeth.web.required_work import required_failure_leaves
 from elspeth.web.resource_identity import canonical_resource_uuid
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy
 from elspeth.web.sessions.protocol import SessionOperationAuthority, SessionServiceProtocol
@@ -807,6 +808,10 @@ def _planner_error(
 ) -> PipelinePlannerError:
     """Build an owned failure while keeping its outward code an exact string."""
     return PipelinePlannerError(message, code=code, detail_codes=detail_codes, provider_size_reason=provider_size_reason)
+
+
+def _carries_integrity_failure(exc: BaseException) -> bool:
+    return isinstance(exc, AuditIntegrityError) or any(isinstance(leaf, AuditIntegrityError) for leaf in required_failure_leaves(exc))
 
 
 class PlannerDeclined(PipelinePlannerError):
@@ -4671,10 +4676,10 @@ async def _plan_pipeline_inner(
             # A dedicated-service refusal terminates this physical invocation;
             # it is not the hatch's ordinary failure-to-propose fallback.
             raise
-        except AuditIntegrityError:
-            # Integrity errors are turn-fatal and take precedence over the hatch refusal.
-            raise
         except Exception as exc:
+            # Integrity errors are turn-fatal and take precedence over the hatch refusal.
+            if _carries_integrity_failure(exc):
+                raise
             if is_hatch_turn:
                 trail.finalize_active_exception(exc)
                 assert hatch_error is not None
@@ -5142,10 +5147,10 @@ async def _plan_pipeline_inner(
                     )
                 )
                 continue
-            except AuditIntegrityError:
-                # Integrity errors are turn-fatal and take precedence over the hatch refusal.
-                raise
             except Exception as exc:
+                # Integrity errors are turn-fatal and take precedence over the hatch refusal.
+                if _carries_integrity_failure(exc):
+                    raise
                 if is_hatch_turn:
                     trail.finalize_active_exception(exc)
                     assert hatch_error is not None

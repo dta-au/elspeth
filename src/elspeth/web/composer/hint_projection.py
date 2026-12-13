@@ -98,17 +98,20 @@ class _ProjectableToolMessage:
     record: str
 
 
-def _admit_tool_message(value: object) -> _ProjectableToolMessage | None:
+def _record_tool_name(tool_name: object) -> str:
+    if type(tool_name) is str and tool_name in _composer_tool_names():
+        return repr(tool_name)
+    return "<unregistered tool>"
+
+
+def _admit_tool_message(value: object, index: int) -> _ProjectableToolMessage | None:
     if not isinstance(value, dict) or value.get("role") != "tool":
         return None
     if TOOL_RESULT_ORIGIN_KEY not in value:
         return None
     origin = value[TOOL_RESULT_ORIGIN_KEY]
-    tool_name = origin.tool_name if type(origin) is ToolResultOrigin and type(origin.tool_name) is str else "<unknown>"
-    record = f"result for tool {tool_name!r}"
-    tool_call_id = value["tool_call_id"] if "tool_call_id" in value else None
-    if type(tool_call_id) is str:
-        record += f" (tool_call_id={tool_call_id!r})"
+    tool_name = origin.tool_name if type(origin) is ToolResultOrigin else None
+    record = f"request messages[{index}] result for tool {_record_tool_name(tool_name)}"
     if type(origin) is not ToolResultOrigin or type(origin.tool_name) is not str or type(origin.variant) is not ToolResultVariant:
         raise CorruptDiscoveryResultError(f"{record} has an invalid origin record")
     content = value.get("content")
@@ -280,8 +283,8 @@ def _project_result(
 def project_request_messages[T](messages: list[T], offered: frozenset[str]) -> list[T]:
     """Project only server-attributed tool results in a provider request copy."""
     projected_messages = deepcopy(messages)
-    for message in projected_messages:
-        owned = _admit_tool_message(message)
+    for index, message in enumerate(projected_messages):
+        owned = _admit_tool_message(message, index)
         if owned is None:
             continue
         if owned.origin.variant is ToolResultVariant.SUBSTITUTION:
@@ -306,7 +309,7 @@ def project_wire_result(
 ) -> dict[str, JsonValue]:
     """Project an immediate result using the dispatched name and owned outcome."""
     copied = deepcopy(result)
-    record = f"MCP result for tool {tool_name!r}"
+    record = f"MCP result for tool {_record_tool_name(tool_name)}"
     projected, _ = _project_result(copied, tool_name, variant, offered, record)
     if type(projected) is not dict:
         raise CorruptDiscoveryResultError(f"{record} requires a JSON object")
@@ -323,7 +326,7 @@ def project_hatch_transcript(transcript: AdvisorVisibleTranscript, offered: froz
         if event.get("role") != "tool" or type(event.get("tool_name")) is not str:
             continue
         tool_name = event["tool_name"]
-        record = f"hatch events[{index}] result for tool {tool_name!r}"
+        record = f"hatch events[{index}] result for tool {_record_tool_name(tool_name)}"
         try:
             variant = ToolResultVariant(event["result_variant"])
         except (KeyError, ValueError):

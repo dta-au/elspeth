@@ -21,7 +21,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
 import litellm
@@ -37,6 +37,7 @@ from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
+from elspeth.web.composer import hint_projection
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, diagnostic_evidence_identity
 from elspeth.web.composer.pipeline_planner import _PROSE_NUDGE_BUDGET
 from elspeth.web.composer.progress import ComposerProgressRegistry
@@ -55,6 +56,7 @@ from elspeth.web.sessions.models import (
     composition_proposals_table,
     composition_states_table,
 )
+from elspeth.web.sessions.protocol import CompositionStateData
 from elspeth.web.sessions.routes import create_session_router
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
@@ -1023,6 +1025,95 @@ def test_send_message_freeform_planner_failure_is_translated(
         )
 
 
+def test_hatch_integrity_failure_is_publicly_static_and_session_can_continue_and_revert(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    canary = "sample hatch integrity detail 719"
+    fail_completion = _malformed_completion()
+    continue_completion = _conversational_completion()
+    following_turn = False
+
+    async def completion(**kwargs: Any) -> _Response:
+        if not following_turn:
+            return await fail_completion(**kwargs)
+        if "response_format" in kwargs:
+            return _Response(
+                choices=[
+                    _Choice(
+                        message=_Message(
+                            content=json.dumps(
+                                {
+                                    "verdict": "CLEAN",
+                                    "category": "other",
+                                    "steps": [],
+                                    "findings": "",
+                                    "note": None,
+                                    "publication_verdict": "ADMIT",
+                                }
+                            )
+                        )
+                    )
+                ],
+                usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost": 0.01},
+            )
+        return await continue_completion(**kwargs)
+
+    hatch_projection = Mock(spec=hint_projection.project_hatch_transcript, side_effect=AuditIntegrityError(canary))
+    client, _engine, sessions = _build_app(tmp_path, monkeypatch, completion)
+    session = client.post("/api/sessions", json={"title": "Planner integrity recovery"})
+    assert session.status_code == 201, session.text
+    session_id = session.json()["id"]
+
+    async def seed_versions() -> tuple[str, str]:
+        version_ids = []
+        for name in ("Earlier checkpoint", "Current checkpoint"):
+            record = await sessions.save_composition_state(
+                UUID(session_id),
+                CompositionStateData(metadata_={"name": name, "description": ""}),
+                provenance="session_seed",
+            )
+            version_ids.append(str(record.id))
+        earlier_id, current_id = version_ids
+        return earlier_id, current_id
+
+    earlier_id, current_id = asyncio.run(seed_versions())
+    session_path = f"/api/sessions/{session_id}"
+    with monkeypatch.context() as hatch_patch:
+        hatch_patch.setattr(hint_projection, "project_hatch_transcript", hatch_projection)
+        failed = settle_sync(
+            client,
+            client.app,
+            path=f"{session_path}/messages",
+            body={"content": _EMPTY_INTENT, "operation_id": str(uuid4()), "state_id": current_id},
+        )
+
+    hatch_projection.assert_called_once()
+    status, body = failed.error()
+    assert failed.final.json()["status"] == "failed"
+    assert status == 500
+    assert body["error_type"] == "audit_integrity_error"
+    assert body["detail"] == "ELSPETH stopped before replying because it could not verify this session's audit trail."
+    assert canary not in failed.final.text
+
+    following_turn = True
+    following = settle_sync(
+        client,
+        client.app,
+        path=f"{session_path}/messages",
+        body={"content": "What is in this pipeline?", "operation_id": str(uuid4()), "state_id": current_id},
+    )
+    assert following.final.json()["status"] == "completed", following.final.text
+    assert following.result()["message"]["content"] == "No pipeline changes were requested."
+
+    reverted = client.post(f"{session_path}/state/revert", json={"operation_id": str(uuid4()), "state_id": earlier_id})
+    assert reverted.status_code == 200, reverted.text
+    restored = reverted.json()
+    assert restored["version"] == 3
+    assert restored["derived_from_state_id"] == earlier_id
+    assert restored["metadata"]["name"] == "Earlier checkpoint"
+
+
 _CONTEXT_BUDGET_DETAIL = "This conversation is too large for the composer to continue. Start a new session, or shorten your request."
 
 
@@ -1791,7 +1882,6 @@ def test_freeform_auto_commit_surfaces_interpretation_reviews(
         token_usage_ledger_table,
     )
     from elspeth.web.sessions.pending_interpretation import _interpretation_hash_domain_v2
-    from elspeth.web.sessions.protocol import CompositionStateData
 
     # This test scripts only the physical planner SDK boundary. No provider
     # bootstrap, credential discovery, socket connect, or row execution is

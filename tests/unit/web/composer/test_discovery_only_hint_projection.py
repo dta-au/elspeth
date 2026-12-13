@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -108,6 +109,22 @@ def test_present_malformed_origin_fails_closed(record: object) -> None:
     row[TOOL_RESULT_ORIGIN_KEY] = record
     with pytest.raises(CorruptDiscoveryResultError, match="invalid origin record"):
         project_request_messages([row], frozenset())
+
+
+def test_invalid_origin_names_the_request_row_and_unregistered_tool() -> None:
+    tool_name = "sample_unknown_tool"
+    call_id = "sample-provider-call-687"
+    row = _message(tool_name, _completed(success=False), cast(ToolResultVariant, "invalid"))
+    row["tool_call_id"] = call_id
+
+    with pytest.raises(CorruptDiscoveryResultError, match="invalid origin record") as caught:
+        project_request_messages([{"role": "user", "content": "request"}, row], frozenset())
+
+    message = str(caught.value)
+    assert "request messages[1]" in message
+    assert "<unregistered tool>" in message
+    assert tool_name not in message
+    assert call_id not in message
 
 
 def test_hatch_event_uses_the_server_result_origin() -> None:
