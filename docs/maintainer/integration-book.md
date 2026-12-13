@@ -890,6 +890,11 @@ Never use the question dialog tool.
   branch-safety, a private-text check of the added lines) in place of the
   landing gates and without a booked runway window, then tells the ATC the
   merge sha.
+- **Proof depth follows risk.** [Lead 2026-12-14] A read-only report tool is
+  proved by its controls (a known positive and a known negative) and by
+  mutants on its verdict logic. It does not get repeated review rounds
+  chasing edge cases nobody has met; an unmet case is recorded as a known
+  limit. A gate that blocks work or changes state keeps the full depth.
 
 **From lane to integrator**
 
