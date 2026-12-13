@@ -181,6 +181,10 @@ class BarrierIntakePort(RunIdentityPort, Protocol):
         """Return whether durable BLOCKED barrier holds remain."""
         ...
 
+    def owes_escalation(self) -> bool:
+        """Return whether a group failure has not yet reached its enclosing closer."""
+        ...
+
     def count_unquiesced_scheduler_work(self) -> int:
         """Count scheduler work that could still deposit barrier arrivals."""
         ...

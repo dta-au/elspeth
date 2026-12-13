@@ -315,7 +315,7 @@ def run_resume_processing_loop(
         # CRITICAL: Flush remaining barriers only at true end-of-source.
         # ADR-030 §D steps 2-3 (slice 3): journal-quiescence gate, then the
         # intake -> trigger evaluation -> flush loop until no BLOCKED barrier
-        # holds remain (same helper as _post_source_iteration_work).
+        # holds or owed escalations remain (same helper as _post_source_iteration_work).
         run_end_of_input_barrier_flush(
             config=config,
             processor=processor,

@@ -89,6 +89,9 @@ class _NonConvergingProcessor:
         # never observe convergence, so it always runs the full bound.
         return True
 
+    def owes_escalation(self) -> bool:
+        return False
+
     def get_aggregation_buffer_count(self, node_id: Any) -> int:
         return 0
 

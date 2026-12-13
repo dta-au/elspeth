@@ -5273,6 +5273,10 @@ class RowProcessor:
         """Whether any durable BLOCKED barrier holds remain (§D step-3 loop condition)."""
         return self._scheduler.count_blocked_barrier_items(run_id=self._run_id) > 0
 
+    def owes_escalation(self) -> bool:
+        """Whether a group failure has not yet reached its enclosing closer (§D step-3 loop condition)."""
+        return self._barrier_intake.owes_escalation()
+
     def count_unquiesced_scheduler_work(self) -> int:
         """§D step-2 journal quiescence: READY + LEASED (non-pending-sink) rows."""
         return self._scheduler.count_unquiesced_work(run_id=self._run_id)
