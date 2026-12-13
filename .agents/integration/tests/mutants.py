@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""Mutants of scheduler.py and branch-drift.sh: each must turn its named control case red.
+  mutants.py --scheduler PATH --drift PATH --work DIR [--only MUTANT]
+  mutants.py --list
+A mutant whose anchor is not found exactly once counts as NOT killed (BAD-MUTANT), and so does a kill where the tool
+crashed (KILLED-BY-CRASH): only a wrong answer is a kill. A crash is read from the harness's "tool crashed:" line,
+which the harness takes from the WHOLE output of every run in the case (a Python traceback, a compile error or the
+tool's crash-handler line), never from the printed tail; a harness error is a crash too. Exit 0 only when every
+mutant run is killed."""
+
+import argparse
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CRASH = ("tool crashed:", "harness error")  # printed by the control harnesses; see the module docstring
+
+# (name, control case in scheduler_controls.py, anchor in scheduler.py, replacement)
+MUT = [
+    (
+        "M01 pair() merges raw tips (line pollution)",
+        "K14-conflict-with-line-and-line-to-be",
+        'verdict, conf = g.pair(ltb or line, per[x]["tip"], per[y]["tip"])',
+        'c_, conf, _t = g.merge(per[x]["tip"], per[y]["tip"]); verdict = "clean" if c_ else "conflict"',
+    ),
+    ("M02 no unknown carry-over", "K32-unknown-carry-over-never-cleared", 'cur[k] = dict(v, state="unknown")', "pass"),
+    ("M03 acks ignored", "K30-ack-hides-then-expires", 'st = "acked" if acks[k]["until_t"] > now else "open (ack expired)"', 'st = "open"'),
+    (
+        "M04 cell count not checked",
+        "K04-damaged-s2-row-exit3-names-line",
+        "    if len(cells) != len(head):\n        msg =",
+        "    if False:\n        msg =",
+    ),
+    (
+        "M05 foreign status accepted",
+        "K08-foreign-status-exit3",
+        'if check_owner and (own is None or own.replace(" ", "-") != lane):',
+        "if False:",
+    ),
+    ("M06 moved inputs ignored", "K34-inputs-moving-during-run-exit3", "moved = snapshot(a) != before", "moved = False"),
+    (
+        "M07 edges never order a pair",
+        "K02-ordered-conflict-is-info-not-alert",
+        'is_ord = frozenset((per[x]["wp"], per[y]["wp"])) in ordered or',
+        "is_ord = False and",
+    ),
+    ("M08 stale threshold 178 min", "K23-status-stale-negative-179min", "STALE_MIN = 180", "STALE_MIN = 178"),
+    (
+        "M09 transitions on every run",
+        "K31-transitions-only-on-change-and-cleared",
+        'elif ((p["sig"], p["state"], p["severity"]) != (c["sig"], c["state"], c["severity"]) and p["state"] != "unknown") or (',
+        'elif (p["state"] != "unknown") or (',
+    ),
+    ("M10 shared object store written", "K35-shared-object-store-untouched-and-check-writes-nothing", "GIT_OBJECT_DIRECTORY=odb,", ""),
+    (
+        "M11 landing in flight not a violation",
+        "K17-edge-violated-by-landing-in-flight",
+        'if ltb and per[b].get("landed_ltb"):',
+        "if False:",
+    ),
+    (
+        "M12 pair instrument broken: runtime control must stop every run",
+        "K01-clean-fixture-exit0",
+        '        if not (cx and cy):\n            return "unmeasurable"',
+        '        if False:\n            return "unmeasurable"',
+    ),
+    (
+        "M13 ownership judged on an unreadable register",
+        "K04-damaged-s2-row-exit3-names-line",
+        'check_owner="register" not in failed',
+        "check_owner=True",
+    ),
+    ("M14 stale signature carries the clock", "K37-no-churn-on-the-clock", "sig=f\"stale since {r['updated']}\",", "sig=None,"),
+    (
+        "M15 drift keyed by a hash of its text",
+        "K38-drift-key-stable-across-register-edits",
+        'k = f"DRIFT-{s}:{nm.group(1) if nm else',
+        'k = f"DRIFT-{s}:{hashlib.sha1(x.encode()).hexdigest()[:10] if True else',
+    ),
+    (
+        "M16 a gone package is never landed",
+        "K39-edge-satisfied-by-landed-package-whose-branch-is-gone",
+        'return "landed" if wpstate.get(wp) == "LANDED" else "absent"',
+        'return "absent"',
+    ),
+    ("M17 own drift measure ignores section 3", "K40-no-false-disagree-on-section3-row", "for r in s2 + s3:", "for r in s2:"),
+    (
+        "M18 a tip move on a flying row alerts",
+        "K41-tip-move-on-flying-row-is-info",
+        'severity="info" if moving else "alert"',
+        'severity="alert"',
+    ),
+    ("M19 broad pins fire inputs with inputs", "K45-pins-broad-inputs-on-both-not-soft", 'p["kind"] == "soft" and xi and yi', "xi and yi"),
+    (
+        "M20 running judged by the wall clock",
+        "K48-windows-statistics-labels-and-running-by-now",
+        "now.timestamp() - os.path.getmtime(f)",
+        "dt.datetime.now().timestamp() - os.path.getmtime(f)",
+    ),
+    ("M21 hold signature carries the hours", "K37-no-churn-on-the-clock", 'sig=f"band {band}",', "sig=None,"),
+    ("M22 holding-row line conflict alerts", "K42-holding-row-line-conflict-is-info", 'holding = r["sub"] == "1c"', "holding = False"),
+    (
+        "M24 unknown hold package accepted",
+        "K50-hold-with-unknown-package-exit3",
+        'bad = [k for k in ([] if r["wp"] == "-" else [r["wp"]]) + blocks if k not in wpkeys]',
+        "bad = []",
+    ),
+    (
+        "M25 a re-put resets the ageing clock",
+        "K25-hold-ageing-and-band-change",
+        'age = (now - h["asked"]).total_seconds()',
+        'age = (now - (dt.datetime.fromisoformat(h["last_put_at"]) if h["last_put_at"] != "-" else h["asked"])).total_seconds()',
+    ),
+    (
+        "M28 capacity kind refused",
+        "K54-capacity-edge-violated-when-after-lands-first",
+        '("file", "behaviour", "capacity")',
+        '("file", "behaviour")',
+    ),
+    (
+        "M29 capacity edges dropped from ordering and violations",
+        "K55-capacity-edge-orders-a-conflict-info",
+        "        for e in edges:\n            ordered.add(",
+        '        for e in [x for x in edges if x["kind"] != "capacity"]:\n            ordered.add(',
+    ),
+    (
+        "M30 stood-down parsed as a time",
+        "K57-stood-down-suppresses-stale-and-eta-and-records-info",
+        'if r["eta_ready"] in ("unknown", "stood-down")',
+        'if r["eta_ready"] in ("unknown",)',
+    ),
+    (
+        "M31 no STOOD-DOWN record",
+        "K57-stood-down-suppresses-stale-and-eta-and-records-info",
+        '                if r["eta_ready"] == "stood-down":\n                    alert(',
+        "                if False:\n                    alert(",
+    ),
+    (
+        "M32 STOOD-DOWN signature churns on every refresh",
+        "K59-stood-down-transitions-only-at-start-and-end",
+        'sig="stood-down",',
+        'sig=r["updated"],',
+    ),
+    (
+        "M33 stale on every ETA kind",
+        "K60-timed-eta-row-is-never-stale",
+        'if r["eta_ready"] == "unknown" and age > STALE_MIN and not landed:',
+        "if age > STALE_MIN and not landed:",
+    ),
+    (
+        "M34 stood-down skips the tip check",
+        "K58-stood-down-still-checks-the-tip",
+        'if not heads[b].startswith(r["tip"]):',
+        'if not heads[b].startswith(r["tip"]) and r["eta_ready"] != "stood-down":',
+    ),
+    (
+        "M35 eta_ready '-' accepted as no ETA",
+        "K61-status-eta-dash-is-refused-not-a-silent-no-eta",
+        'else parse_time(r["eta_ready"], w + " eta_ready", P, allow_unknown=False)',
+        'else parse_time(r["eta_ready"], w + " eta_ready", P)',
+    ),
+    (
+        "M26 orphan rows ignored",
+        "K51-orphan-row-after-table-exit3",
+        '            if sect in ("1", "2", "3"):\n                P.append(("register", f"{where}: a table row outside a table',
+        '            if False:\n                P.append(("register", f"{where}: a table row outside a table',
+    ),
+    (
+        "M27 an unnumbered heading does not end the section",
+        "K53-table-under-other-heading-not-read-as-register",
+        'sect = m.group(1) if m else ("Register" if re.match(r"^## Register\\b", ln) else "other:" + ln[3:].strip())',
+        'sect = m.group(1) if m else ("Register" if re.match(r"^## Register\\b", ln) else sect)',
+    ),
+    (
+        "M23 status scope back to every active branch: missing row not raised",
+        "K43-status-missing-row",
+        "for b in sorted(set(brs) - rowed):",
+        "for b in []:",
+    ),
+    (
+        "M36 landed = bare ancestry again",
+        "K62-zero-commit-branch-at-the-line-is-not-landed",
+        'return g.is_anc(tip, ref) and (tip not in chain or word == "LANDED")',
+        "return g.is_anc(tip, ref)",
+    ),
+    (
+        "M37 the LANDED record is ignored",
+        "K70-fast-forward-landing-counts-only-when-recorded",
+        'return g.is_anc(tip, ref) and (tip not in chain or word == "LANDED")',
+        "return g.is_anc(tip, ref) and tip not in chain",
+    ),
+    (
+        "M38 the record alone is enough (no ancestry)",
+        "K72-a-landed-record-never-overrides-git-when-the-tip-is-not-on-the-line",
+        'return g.is_anc(tip, ref) and (tip not in chain or word == "LANDED")',
+        'return (g.is_anc(tip, ref) and tip not in chain) or word == "LANDED"',
+    ),
+    (
+        "M39 the line's first-parent chain is empty",
+        "K62-zero-commit-branch-at-the-line-is-not-landed",
+        'line_fp = set(g.out("rev-list", "--first-parent", line).split())',
+        "line_fp = set()",
+    ),
+    (
+        "M40 the landing's first-parent chain is empty",
+        "K66-zero-commit-branch-at-the-landing-in-flight-is-not-landing",
+        'ltb_fp = set(g.out("rev-list", "--first-parent", ltb).split()) if ltb else set()',
+        "ltb_fp = set()",
+    ),
+    (
+        "M41 the STATUS loop uses bare ancestry",
+        "K64-zero-commit-branch-stale-status-is-not-suppressed",
+        'landed = landed_on(g, heads[b], line, line_fp, s2by.get(b, {}).get("word"))',
+        "landed = g.is_anc(heads[b], line)",
+    ),
+    (
+        "M42 WT-LOCKED uses bare ancestry",
+        "K67-locked-worktree-on-a-zero-commit-branch-is-not-wt-locked",
+        'and landed_on(g, heads[cur["branch"]], line, line_fp, s2by.get(cur["branch"], {}).get("word"))\n',
+        'and g.is_anc(heads[cur["branch"]], line)\n',
+    ),
+    (
+        "M43 WT-LOCKED ignores the record",
+        "K29-wt-locked-on-landed-branch",
+        'and landed_on(g, heads[cur["branch"]], line, line_fp, s2by.get(cur["branch"], {}).get("word"))\n',
+        'and landed_on(g, heads[cur["branch"]], line, line_fp)\n',
+    ),
+    (
+        "M44 the per-branch measure ignores the record",
+        "K70-fast-forward-landing-counts-only-when-recorded",
+        '"landed": landed_on(g, tip, line, line_fp, s2by.get(b, {}).get("word")),',
+        '"landed": landed_on(g, tip, line, line_fp),',
+    ),
+    (
+        "M45 the landing-in-flight measure uses bare ancestry",
+        "K66-zero-commit-branch-at-the-landing-in-flight-is-not-landing",
+        'm["landed_ltb"] = landed_on(g, tip, ltb, ltb_fp)',
+        'm["landed_ltb"] = g.is_anc(tip, ltb)',
+    ),
+    (
+        "M46 worktree alerts do not depend on the register",
+        "K71-wt-locked-resting-on-the-record-carries-over-when-the-register-is-unreadable",
+        '"worktrees": {"git", "register"},',
+        '"worktrees": {"git"},',
+    ),
+    (
+        "M47 a passed ETA never raises ETA-PASSED",
+        "K24-eta-passed",
+        'if r["eta_t"] and r["eta_t"] < now and st != "APPROACH" and not landed:',
+        'if r["eta_t"] and False and st != "APPROACH" and not landed:',
+    ),
+    (
+        "M48 a --landing-wt that is no worktree is accepted",
+        "K83-landing-wt-plain-directory-exit2",
+        "if a.landing_wt is not None and not worktree_top(a.landing_wt):",
+        "if False:",
+    ),
+    (
+        "M49 a directory inside a checkout passes as the landing worktree",
+        "K84-landing-wt-directory-inside-a-checkout-exit2",
+        "return os.path.realpath(top.stdout.strip()) == os.path.realpath(path)",
+        "return True",
+    ),
+    (
+        "M50 a drift exit 0 or 1 with no report is read as no drift",
+        "K85-drift-empty-script-exit0-no-report-is-exit3",
+        "if not os.path.isfile(out):",
+        "if False:",
+    ),
+    (
+        "M51 a drift report with no section header is read as no drift",
+        "K87-drift-report-without-a-section-header-is-exit3",
+        "elif not sections:",
+        "elif False:",
+    ),
+    (
+        "M52 an empty flag value is read as the default",
+        "K88-empty-flag-value-exit2",
+        "if isinstance(v, str) and not v.strip():",
+        "if False:",
+    ),
+    (
+        "M53 the external booking kind is refused",
+        "K90-booking-kinds-in-the-header-are-accepted-and-others-exit3",
+        'if r["kind"] not in ("landing", "run", "evidence", "external"):',
+        'if r["kind"] not in ("landing", "run", "evidence"):',
+    ),
+    (
+        "M54 a full run writes no stub at its start",
+        "K91-a-run-that-crashes-leaves-the-stub-not-the-last-report",
+        "if not a.check and os.path.isdir(sched):",
+        "if False:",
+    ),
+]
+
+# (name, control case in drift_controls.py, anchor in branch-drift.sh, replacement). landed_on()'s "recorded LANDED"
+# clause has no mutant: both call sites only see rows whose state is not LANDED, so removing it changes no output.
+DRIFT_MUT = [
+    (
+        "DM1 the delete-candidate site uses bare ancestry",
+        "D22-backup-at-a-line-commit-is-not-a-delete-candidate",
+        'if st in ("SUPERSEDED", "BACKUP") and landed:',
+        'if st in ("SUPERSEDED", "BACKUP"):',
+    ),
+    (
+        "DM2 other states' drift uses bare ancestry",
+        "D05-orphan-row-on-the-line-chain-is-information-not-drift",
+        "        if not landed:\n            I.append(",
+        "        if st in ACTIVE and sha in firstparent:\n            I.append(",
+    ),
+    (
+        "DM3 landed_on() drops the first-parent clause",
+        "D00d-superseded-branch-on-the-line-chain-is-not-a-delete-candidate",
+        'return is_anc(sha) and (sha not in firstparent or word == "LANDED")',
+        "return is_anc(sha)",
+    ),
+    (
+        "DM4 landed_on() never sees a merge",
+        "D21-orphan-row-merged-into-the-line-is-drift",
+        'return is_anc(sha) and (sha not in firstparent or word == "LANDED")',
+        'return is_anc(sha) and word == "LANDED"',
+    ),
+    (
+        "DM5 a flag with no value or an empty value is not refused",
+        "D23-flag-with-no-value-or-an-empty-value-exit2",
+        'if [ -z "$2" ]; then',
+        "if false; then",
+    ),
+]
+
+
+def run_one(name, case, anchor, repl, src, suffix, harness, tool_flag, other, work):
+    """Mutate one copy of the tool, run its one control case, and report KILLED / SURVIVED / BAD-MUTANT."""
+    tag = name.split()[0]
+    n = src.count(anchor)
+    if n != 1:
+        return f"BAD-MUTANT {name}: pattern found {n} times", False
+    mp = os.path.join(work, f"mut-{tag}{suffix}")
+    with open(mp, "w") as f:
+        f.write(src.replace(anchor, repl))
+    cmd = [sys.executable, "-I", os.path.join(HERE, harness), tool_flag, mp, *other]
+    r = subprocess.run([*cmd, "--work", os.path.join(work, f"w-{tag}"), "--only", case], capture_output=True, text=True)
+    out = r.stdout + r.stderr
+    if r.returncode == 0 or f"FAIL {case}" not in r.stdout:
+        return f"SURVIVED {name} -> {case}", False
+    crash = [c for c in CRASH if c in out]
+    if crash:
+        return f"KILLED-BY-CRASH {name} -> {case}: {crash} (a crash is not a wrong answer)", False
+    return f"KILLED {name} -> {case}", True
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--scheduler")
+    ap.add_argument("--drift")
+    ap.add_argument("--work")
+    ap.add_argument("--only", default=None)
+    ap.add_argument("--tool", choices=("scheduler", "drift"), default=None, help="only this tool's mutants")
+    ap.add_argument("--list", action="store_true")
+    a = ap.parse_args()
+    chosen = {"scheduler": MUT, "drift": DRIFT_MUT}.get(a.tool, MUT + DRIFT_MUT)
+    if a.list:
+        for m in chosen:
+            print(m[0].split()[0])
+        return 0
+    if not (a.scheduler and a.drift and a.work):
+        ap.error("--scheduler, --drift and --work are required unless --list")
+    work = os.path.abspath(a.work)
+    os.makedirs(work, exist_ok=True)
+    with open(a.scheduler) as f:
+        sched_src = f.read()
+    with open(a.drift) as f:
+        drift_src = f.read()
+    plan = [(m, sched_src, ".py", "scheduler_controls.py", "--scheduler", ["--drift", a.drift]) for m in MUT if m in chosen]
+    plan += [(m, drift_src, ".sh", "drift_controls.py", "--drift", []) for m in DRIFT_MUT if m in chosen]
+    red = total = 0
+    for (name, case, anchor, repl), src, suffix, harness, flag, other in plan:
+        if a.only and a.only != name.split()[0]:
+            continue
+        total += 1
+        line, killed = run_one(name, case, anchor, repl, src, suffix, harness, flag, other, work)
+        red += killed
+        print(line)
+    print(f"{red}/{total} mutants killed")
+    return 0 if total and red == total else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
