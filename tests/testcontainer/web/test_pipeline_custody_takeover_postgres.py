@@ -1,7 +1,8 @@
 """Verify custody after a session operation lease passes to another owner.
 
 An UPDATE of the operation fence and the owner's instance lease simulates
-expiry after the real reservation has returned. The successor then acquires
+expiry after the real reservation has returned, or during verification's read
+of the settled file. The successor then acquires
 an ARCHIVE lease through the same lifecycle as the blob DELETE route.
 """
 
@@ -24,7 +25,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer import pipeline_custody
-from elspeth.web.coordination.contracts import SessionOperationFenceLost
+from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.repository import PostgresSessionOperationRepository
 from elspeth.web.sessions.engine import create_session_engine
@@ -133,7 +134,7 @@ async def test_pipeline_custody_verification(
         def persist_then_check(**kwargs: Any) -> BlobRecord:
             record = real_persist(**kwargs)
             assert type(record) is BlobRecord
-            asyncio.run_coroutine_threadsafe(after_reservation(record), loop).result()
+            asyncio.run_coroutine_threadsafe(after_reservation(record), loop).result(timeout=60)
             return record
 
         monkeypatch.setattr(pipeline_custody, "_persist_blob_content", persist_then_check)
@@ -191,4 +192,138 @@ async def test_pipeline_custody_verification(
                 authority.release(context)
         finally:
             if successor_engine is not None:
+                successor_engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_finalizer", [pytest.param(False, id="async"), pytest.param(True, id="sync")])
+async def test_pipeline_custody_takeover_during_the_read(
+    deployment: tuple[Engine, Engine, SessionServiceImpl, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    sync_finalizer: bool,
+) -> None:
+    """A successor takes the session after verification read the file and before its fence proof.
+
+    The file keeps exactly the authorized bytes, so only a fence proof taken
+    after the read can see the takeover. The hook arms when persistence
+    returns; after that only verification reads the file, from its worker
+    thread, and the takeover runs on the event loop while that thread waits.
+    """
+    session_engine, blob_engine, sessions, shared = deployment
+    authority = sessions.session_operation_authority
+    owner = sessions.session_operation_owner_instance_id
+    custody_fixtures._register_instance(session_engine, owner)
+    identity = f"custody-{uuid4()}"
+    with session_engine.begin() as conn:
+        ensure_test_identity(conn, identity_id=identity)
+    session = await sessions.create_session(identity, "Inline custody", "local")
+    context = authority.acquire(
+        session_id=session.id,
+        operation_kind=SessionOperationKind.COMPOSE,
+        owner_instance_id=owner,
+        lease_seconds=120,
+    )
+    message = await sessions.add_message(
+        session.id,
+        "user",
+        "Create the inline source.",
+        writer_principal="route_user_message",
+        session_operation_context=context,
+    )
+    session_id = str(session.id)
+    prepared = _prepared(shared, session_id=session_id, created_from_message_id=str(message.id))
+    custody = pipeline_custody.prepare_pipeline_custody(_arguments(), prepared, session_id=session_id, max_storage_per_session=_CEILING)
+    loop = asyncio.get_running_loop()
+    armed: list[Path] = []
+    fired: list[Path] = []
+    successor_engines: list[Engine] = []
+    successor_leases: list[SessionOperationLease] = []
+
+    async def take_over() -> None:
+        successor_owner = f"custody-successor-{uuid4()}"
+        custody_fixtures._register_instance(session_engine, successor_owner)
+        expired = datetime(2000, 1, 1, tzinfo=UTC)
+        with session_engine.begin() as conn:
+            conn.execute(
+                update(session_operation_fences_table)
+                .where(session_operation_fences_table.c.session_id == session_id)
+                .values(lease_expires_at=expired)
+            )
+            conn.execute(update(web_instances_table).where(web_instances_table.c.instance_id == owner).values(lease_expires_at=expired))
+        successor_engine = create_session_engine(session_engine.url.render_as_string(hide_password=False))
+        successor_engines.append(successor_engine)
+        successor_leases.append(
+            await SessionOperationLease.acquire(
+                PostgresSessionOperationRepository(successor_engine),
+                session_id=session.id,
+                operation_kind=SessionOperationKind.ARCHIVE,
+                owner_instance_id=successor_owner,
+                lease_seconds=120,
+            )
+        )
+
+    real_read = Path.read_bytes
+
+    def read_then_take_over(self: Path) -> bytes:
+        content = real_read(self)
+        if armed and not fired and self == armed[0]:
+            fired.append(self)
+            asyncio.run_coroutine_threadsafe(take_over(), loop).result(timeout=60)
+        return content
+
+    if sync_finalizer:
+        real_persist = pipeline_custody._persist_blob_content
+
+        def persist_then_arm(**kwargs: Any) -> BlobRecord:
+            record = real_persist(**kwargs)
+            assert type(record) is BlobRecord
+            armed.append(Path(record.storage_path))
+            return record
+
+        monkeypatch.setattr(pipeline_custody, "_persist_blob_content", persist_then_arm)
+    else:
+        real_reserve = BlobServiceImpl.reserve_inline_custody
+
+        async def reserve_then_arm(
+            self: BlobServiceImpl, request: InlineCustodyRequest, *, session_operation_context: SessionOperationContext
+        ) -> BlobRecord:
+            record = await real_reserve(self, request, session_operation_context=session_operation_context)
+            armed.append(Path(record.storage_path))
+            return record
+
+        monkeypatch.setattr(BlobServiceImpl, "reserve_inline_custody", reserve_then_arm)
+    monkeypatch.setattr(Path, "read_bytes", read_then_take_over)
+
+    try:
+        with pytest.raises(SessionOperationFenceLost) as raised:
+            if sync_finalizer:
+                await asyncio.to_thread(
+                    pipeline_custody.finalize_pipeline_custody_sync,
+                    custody,
+                    engine=blob_engine,
+                    data_dir=shared,
+                    max_storage_per_session=_CEILING,
+                    session_operation_context=context,
+                    session_operation_authority=authority,
+                )
+            else:
+                await pipeline_custody.finalize_pipeline_custody(
+                    custody,
+                    engine=blob_engine,
+                    data_dir=shared,
+                    max_storage_per_session=_CEILING,
+                    session_operation_context=context,
+                    session_operation_authority=authority,
+                )
+        assert len(fired) == 1
+        assert [lease.fence.operation_epoch for lease in successor_leases] == [context.fence.operation_epoch + 1]
+        assert raised.value.reason is FenceLossReason.STALE_EPOCH
+        _assert_custody_fence_loss(raised.value)
+        assert real_read(fired[0]) == custody.request.content
+    finally:
+        try:
+            for lease in successor_leases:
+                await lease.close()
+        finally:
+            for successor_engine in successor_engines:
                 successor_engine.dispose()
