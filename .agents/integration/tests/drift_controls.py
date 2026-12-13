@@ -368,9 +368,12 @@ def _(fx):
 
 @case("D11a-columns-found-by-header-name")
 def _(fx):
+    recorded, actual = fx.sha("fly"), fx.sha("hold")
+
     def edit(t):
         t = t.replace("| Branch | sha | State |", "| Branch | Kind | sha | State |", 1)
         t = t.replace("|---|---|---|---|---|---|---|", "|---|---|---|---|---|---|---|---|", 1)
+        t = t.replace(f"| hold, fix/a-2 | {actual},", f"| hold, fix/a-2 | {recorded},", 1)
         out, sect = [], None
         for line in t.splitlines():
             if line.startswith("## "):
@@ -384,8 +387,8 @@ def _(fx):
 
     fx.mkreg(edit)
     rc = fx.run()
-    pairs = re.search(r"\b([1-9][0-9]*) branch/sha pairs compared", fx.report())
-    return rc == 0 and pairs is not None, f"rc={rc} pairs={pairs and pairs.group(1)}"
+    expected = f"`hold` recorded {recorded}, now {actual} (HOLDING)"
+    return rc == 1 and fx.has("C", expected), f"rc={rc} C={fx.sec('C')}"
 
 
 @case("D11b-no-sha-column-exit3")

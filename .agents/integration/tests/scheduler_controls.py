@@ -618,13 +618,17 @@ def _(c):
 
 @case("K38-drift-key-stable-across-register-edits")
 def _(c):
-    git(c.repo, "branch", "fix/unnamed", LINE0)
-    c.run()
-    k = [x for x in c.open_keys() if x.startswith("DRIFT-A:")]
-    n1 = len(c.trans)
-    c.reg_kw = {"extra_s2": "| fix/old2 | - | DELETED earlier | WP-ALPHA | A | - | - |\n" * 3}  # lines shift
-    c.run()
-    return k == ["DRIFT-A:fix/unnamed"] and len(c.trans) == n1, f"keys={k} transitions {n1} -> {len(c.trans)}"
+    key = "DRIFT-B:fix/missing"
+    c.reg_text = branch_register(c.tips).replace("| fix/old | - | - | DELETED earlier |", "| fix/missing | - | - | ORPHAN |")
+    rc1 = c.run()
+    keys, transitions = c.open_keys(), c.trans
+    before = c.alerts.get(key, {}).get("detail", "")
+    c.reg_text = c.reg_text.replace("| integration/test |", "| fix/old2 | - | DELETED earlier | - | A | - | - |\n| integration/test |", 1)
+    rc2 = c.run()
+    after = c.alerts.get(key, {}).get("detail", "")
+    moved = before.startswith("line ") and after.startswith("line ") and before != after
+    ok = rc1 == rc2 == 1 and keys == c.open_keys() == [key] and moved and c.trans == transitions
+    return ok, f"rc={rc1},{rc2} keys={keys},{c.open_keys()} detail={before!r} -> {after!r} transitions={len(transitions)},{len(c.trans)}"
 
 
 def _land_beta_drop_alpha(c, alpha_state):
