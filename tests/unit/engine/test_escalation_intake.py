@@ -286,6 +286,30 @@ def test_outermost_fail_verdict_discards_note(nested_intake_harness):
     assert [loss for loss in h.group_losses() if loss.reason == "group_failed"] == []
 
 
+def test_parked_outermost_failure_owes_no_enclosing_loss(nested_intake_harness):
+    h = nested_intake_harness(nesting=False)
+    h.fail_group_and_settle_all_members()
+
+    assert h.coordinator._barrier_intake.count_parked_group_failures() == 0
+
+
+def test_parked_failure_owes_nothing_once_enclosing_loss_is_recorded(nested_intake_harness):
+    h = nested_intake_harness()
+    h.fail_inner_group_and_settle_all_members()
+    h.coordinator.run_barrier_intake(h.ctx)
+    assert any(loss.reason == "group_failed" and loss.group_id == h.outer_group_id for loss in h.group_losses())
+    h.reark_inner_failure()
+
+    assert h.coordinator._barrier_intake.count_parked_group_failures() == 0
+
+
+def test_parked_failure_owes_an_enclosing_loss_while_its_roster_is_open(nested_intake_harness):
+    h = nested_intake_harness()
+    h.fail_inner_group_leaving_one_member_live()
+
+    assert h.coordinator._barrier_intake.count_parked_group_failures() == 1
+
+
 def test_best_effort_enclosing_closer_still_receives_the_loss(nested_intake_harness):
     """Settlement propagation is policy-independent (§6.4): the loss is
     staged and notified; the enclosing best_effort closer absorbs it (its

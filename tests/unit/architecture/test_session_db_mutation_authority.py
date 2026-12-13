@@ -6089,18 +6089,14 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         None,
         # A shared canonical-version resume check was added above.
     ),
-    # Re-pinned by P4-D6 step 5: the connection is forwarded only to a
-    # same-module private callee that executes on it, which the forwarding
-    # proof now inspects; same acquisition, same fingerprint, no escape.
-    # Fingerprint re-pinned by #187: the fork-member grouping inside this
-    # connection's block became one pass over the query result instead of a
-    # rescan per group. Same acquisition, same reads, same non-session domain.
+    # The Landscape connection and its same-module helper only execute SELECTs.
+    # The mode-specific settlement check runs after the connection closes.
     WriterIdentity(
         "src/elspeth/core/checkpoint/recovery.py",
         "check_group_satisfiability_resumable",
         "<non-session-write-connection>",
         "write_connection",
-        "84ae91f9ab3fd929",
+        "64de0ff264c86fb6",
         1,
         None,
     ),
@@ -6237,7 +6233,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "GroupLossRepository.list_group_losses",
         "<non-session-write-connection>",
         "write_connection",
-        "b1352aa1e42a3d57",
+        "1035402be3b32955",
         1,
         None,
     ),

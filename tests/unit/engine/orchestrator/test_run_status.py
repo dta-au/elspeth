@@ -334,7 +334,12 @@ class TestAssertBoundGroupsSettledFromAudit:
     _DB = object()
     _GRAPH = object()
     _VIEW = GroupBindingView(
-        fork_branch_closers={}, fork_branch_rosters={}, scope_opener_closers={}, coalesce_closer_nodes={}, collector_closer_nodes={}
+        fork_branch_closers={},
+        fork_branch_rosters={},
+        scope_opener_closers={},
+        coalesce_closer_nodes={},
+        collector_closer_nodes={},
+        require_all_collectors=frozenset(),
     )
 
     def _wire(self, monkeypatch: pytest.MonkeyPatch, gate: GroupSatisfiabilityResumeGate) -> list[tuple[object, str, object]]:

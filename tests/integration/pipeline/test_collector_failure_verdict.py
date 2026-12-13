@@ -50,6 +50,7 @@ from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.batch_stats import BatchStats
 from elspeth.plugins.transforms.json_explode import JSONExplode
 from elspeth.web.execution.accounting import load_run_accounting_from_db
+from tests.helpers.group_loss_facts import group_loss_facts
 from tests.integration.pipeline.test_barrier_hold_payload import build_pipeline, resume_pipeline, run_pipeline, terminal_counts
 
 _COLLECTOR_PIPELINE = """
@@ -365,6 +366,10 @@ def test_a_recorded_collector_verdict_is_completed_on_resume_without_the_plugin(
     assert resumed.collector_groups_failed == 1
     assert load_run_accounting_from_db(env["db"], landscape_run_id=resumed.run_id).collector_groups_failed == 1
     assert terminal_counts(env["db"]) == terminal_counts(control_env["db"])
+    with env["db"].connection() as resumed_conn, control_env["db"].connection() as control_conn:
+        resumed_losses = group_loss_facts(resumed_conn)
+        control_losses = group_loss_facts(control_conn)
+    assert resumed_losses == control_losses
     assert _journal_statuses(env) == _journal_statuses(control_env)
     assert not env["output_path"].exists()
 
@@ -425,6 +430,10 @@ def test_the_shipped_overflow_failure_survives_two_crashed_resumes(tmp_path: Pat
     assert resumed.status is RunStatus.FAILED
     assert resumed.collector_groups_failed == 1
     assert terminal_counts(env["db"]) == terminal_counts(control_env["db"])
+    with env["db"].connection() as resumed_conn, control_env["db"].connection() as control_conn:
+        resumed_losses = group_loss_facts(resumed_conn)
+        control_losses = group_loss_facts(control_conn)
+    assert resumed_losses == control_losses
     assert _journal_statuses(env) == _journal_statuses(control_env)
 
 
@@ -562,4 +571,8 @@ def test_a_recorded_lost_members_verdict_is_completed_once_on_resume(tmp_path: P
     assert calls == []
     assert resumed.status is control.status
     assert terminal_counts(env["db"]) == terminal_counts(control_env["db"])
+    with env["db"].connection() as resumed_conn, control_env["db"].connection() as control_conn:
+        resumed_losses = group_loss_facts(resumed_conn)
+        control_losses = group_loss_facts(control_conn)
+    assert resumed_losses == control_losses
     assert _journal_statuses(env) == _journal_statuses(control_env)

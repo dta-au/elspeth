@@ -20,36 +20,48 @@ from __future__ import annotations
 import json
 import threading
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy import delete, select, update
 
+import elspeth.engine.orchestrator.resume as resume_module
 from elspeth.config_loading import load_settings_from_yaml_string
+from elspeth.contracts import PipelineRow
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.coordination import CoordinationToken
-from elspeth.contracts.errors import OrchestrationInvariantError
+from elspeth.contracts.enums import FrameKind, RunStatus
+from elspeth.contracts.errors import GracefulShutdownError, OrchestrationInvariantError
+from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose, SinkEffectInputKind
 from elspeth.core.checkpoint import CheckpointManager
-from elspeth.core.checkpoint.recovery import RecoveryManager
+from elspeth.core.checkpoint.recovery import RecoveryManager, group_binding_view_from_graph
 from elspeth.core.config import CheckpointSettings
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
+from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.group_settlement import FailedGroup, GroupSettlementReads
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
+    collector_group_failures_table,
     group_losses_table,
+    group_records_table,
     node_states_table,
+    run_sources_table,
     runs_table,
     token_lineage_frames_table,
     token_work_items_table,
 )
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.coalesce_executor import CoalesceExecutor, CoalesceOutcome
+from elspeth.engine.executors.collector import CollectorExecutor, CollectorOutcome
 from elspeth.engine.orchestrator import Orchestrator
 from elspeth.engine.orchestrator.preflight import (
     assemble_and_validate_pipeline_config,
@@ -59,7 +71,9 @@ from elspeth.engine.orchestrator.preflight import (
     validate_pipeline_sink_effect_capabilities,
 )
 from elspeth.engine.orchestrator.run_status import assert_bound_groups_settled_from_audit
+from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.infrastructure.runtime_factory import instantiate_plugins_from_config
+from elspeth.plugins.transforms.json_explode import JSONExplode
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from tests.fixtures.passthrough_batch_plugins import passthrough_batch_plugins
 from tests.helpers.postgres_target import postgres_test_target
@@ -73,6 +87,7 @@ from tests.integration.pipeline.test_stop_probe_sweep import (
     _StopAtRead,
     _undecided_tokens,
     _writes,
+    _wrote_only_control_rows,
     sweep_stops,
     tally,
 )
@@ -715,23 +730,92 @@ def test_a_stop_that_leaves_nothing_to_do_is_not_interrupted(
     assert result.classes["refused-member-cannot-settle"] == _REFUSED_STOPS.get(shape, 0)
 
 
-def _loss_epochs(env: dict[str, Any], closer_name: str | None = None) -> list[int | None]:
-    query = select(group_losses_table.c.adopted_epoch)
-    if closer_name is not None:
-        query = query.where(group_losses_table.c.closer_name == closer_name)
+def _adopted_inner_losses(env: dict[str, Any]) -> set[str]:
     with env["db"].connection() as conn:
-        return [epoch for (epoch,) in conn.execute(query).all()]
+        return set(
+            conn.execute(
+                select(group_losses_table.c.member_key).where(
+                    group_losses_table.c.closer_name == "merge_inner", group_losses_table.c.adopted_epoch.is_not(None)
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+
+def _resume_with_stop_requested(env: dict[str, Any]) -> None:
+    with env["db"].connection() as conn:
+        run_id = conn.execute(select(runs_table.c.run_id)).scalar_one()
+    recovery = RecoveryManager(env["db"], env["checkpoints"])
+    stop = threading.Event()
+    stop.set()
+    # The generic preflight admission check would answer the stop before the
+    # processing loop. This pipeline has no preflight hooks.
+    assert not any(transform.requires_runtime_preflight for transform in env["config"].transforms)
+    with patch.object(resume_module, "run_transform_runtime_preflights", autospec=True), pytest.raises(GracefulShutdownError):
+        env["orchestrator"].resume(
+            resume_point=recovery.get_resume_point(run_id, env["graph"]),
+            config=env["config"],
+            graph=env["graph"],
+            settings=env["settings"],
+            payload_store=env["payload_store"],
+            shutdown_event=stop,
+        )
+    assert _status(env) == RunStatus.INTERRUPTED
+
+
+def _matches_before_escalation_adoption(before: tuple[Any, ...], control: tuple[Any, ...]) -> bool:
+    """Match the control except for status and adoption of the stopped run's escalations."""
+    _, *before_facts, before_losses = before
+    _, *control_facts, control_losses = control
+    if before_facts != control_facts or len(before_losses) != len(control_losses):
+        return False
+
+    # The shared loss reader sorts by identity and reason before adoption.
+    for before_loss, control_loss in zip(before_losses, control_losses, strict=True):
+        *before_identity, before_reason, before_adopted = before_loss
+        *control_identity, control_reason, control_adopted = control_loss
+        if (before_identity, before_reason) != (control_identity, control_reason):
+            return False
+        if before_reason != "group_failed" and before_adopted != control_adopted:
+            return False
+    return True
+
+
+def test_matching_stopped_losses_allows_pending_adoption_only_for_group_failures() -> None:
+    opener_key = ("docs", 0, (False, 0), (), "")
+    group_key = ("fork", False, opener_key)
+    branch_a_key = ("docs", 0, (True, 1), (("fork", "branch_a"),), "")
+    branch_b_key = ("docs", 0, (True, 1), (("fork", "branch_b"),), "")
+    group_failed_identity = ("merge", group_key, "branch_a", branch_a_key)
+    filtered_identity = ("merge", group_key, "branch_b", branch_b_key)
+
+    pending_group_failure = (*group_failed_identity, "group_failed", False)
+    adopted_group_failure = (*group_failed_identity, "group_failed", True)
+    adopted_filter_loss = (*filtered_identity, "dropped_by_filter", True)
+    control = (str(RunStatus.FAILED), (), (), (), (adopted_group_failure, adopted_filter_loss))
+    stopped_facts = (str(RunStatus.INTERRUPTED), (), (), ())
+
+    before = (*stopped_facts, (pending_group_failure, adopted_filter_loss))
+    assert _matches_before_escalation_adoption(before, control)
+
+    pending_filter_loss = (*filtered_identity, "dropped_by_filter", False)
+    before_with_pending_filter_loss = (*stopped_facts, (pending_group_failure, pending_filter_loss))
+    assert not _matches_before_escalation_adoption(before_with_pending_filter_loss, control)
+
+    relabelled_group_failure = (*group_failed_identity, "dropped_by_filter", False)
+    before_with_changed_reason = (*stopped_facts, (relabelled_group_failure, adopted_filter_loss))
+    assert not _matches_before_escalation_adoption(before_with_changed_reason, control)
 
 
 def test_a_stop_owing_only_a_parked_group_failure_is_interrupted_and_resumes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_property: Callable[[str, object], None]
 ) -> None:
-    """Both outer branches are lost, so once the inner group fails nothing is owed but outer_a's loss.
+    """Interrupted stops converge to the uninterrupted record once the source is exhausted.
 
-    A stop that finds that failure parked in memory, its loss not yet written, records an interruption
-    instead of finishing the run into the end-of-run check, and the resume writes the loss and ends as
-    the uninterrupted run does. A stop that finds the loss written but not yet told to merge_outer is
-    interrupted as well, because that loss is still owed to its closer.
+    A stop may leave a parked verdict whose enclosing loss is still unwritten.
+    A second stop at resume entry must preserve that work. An interruption can
+    also have the control's final outcomes while an escalation awaits adoption.
     """
     shape = "both-outer-branches-lost"
     monkeypatch.setattr(ValueTransform, "process", _lose(_SHAPES[shape][1], ValueTransform.process))
@@ -740,48 +824,62 @@ def test_a_stop_owing_only_a_parked_group_failure_is_interrupted_and_resumes(
     counting = _StopAtRead()
     _run(control_env, counting)
     control = _signature(control_env, control_root)
+    control_env["db"].close()
     statuses: Counter[str] = Counter()
     parked_only: list[int] = []
-    finished_but_owed: list[int] = []
-    different: list[tuple[int, str]] = []
+    interrupted_owing_a_loss: list[int] = []
     for stop_at in range(1, counting.reads):
         root = tmp_path / f"stop-{stop_at}"
         env = _build(root, shape)
         try:
-            _run(env, _StopAtRead(stop_at))
-        except Exception as exc:
-            raised = type(exc).__name__
-        else:
-            raised = "none"
-        status = _status(env)
-        statuses[status] += 1
-        parked = status == "interrupted" and not _escalated_losses(env) and len(_loss_epochs(env, "merge_inner")) == 2
-        if status == "interrupted" and not parked and _signature(env, root)[1:] == control[1:]:
-            finished_but_owed.append(stop_at)
-            if None not in _loss_epochs(env):
-                different.append((stop_at, f"interrupted after {raised} with every loss told to its closer"))
-        if not parked:
+            with suppress(GracefulShutdownError):
+                _run(env, _StopAtRead(stop_at))
+            status = _status(env)
+            statuses[status] += 1
+            if status != RunStatus.INTERRUPTED:
+                continue
+            before = _signature(env, root)
+            escalated = _escalated_losses(env)
+            parked = not escalated and _adopted_inner_losses(env) == {"inner_a1", "inner_a2"}
+            if parked:
+                parked_only.append(stop_at)
+            elif _matches_before_escalation_adoption(before, control):
+                assert None in escalated, f"stop {stop_at} interrupted with every escalation adopted"
+                interrupted_owing_a_loss.append(stop_at)
+        finally:
             env["db"].close()
-            continue
-        parked_only.append(stop_at)
-        env["db"].close()
+
+        if parked:
+            stopped_resume = _build(root, shape, purpose=SinkEffectExecutionPurpose.RESUME)
+            try:
+                _resume_with_stop_requested(stopped_resume)
+                assert _escalated_losses(stopped_resume) == []
+            finally:
+                stopped_resume["db"].close()
+
         fresh = _build(root, shape, purpose=SinkEffectExecutionPurpose.RESUME)
         try:
             refused = _resume(fresh)
+            if refused is ResumeRefusalCause.SOURCE_NOT_EXHAUSTED:
+                assert not parked, f"stop {stop_at} parked a failure with a source still unread"
+                assert _undecided_tokens(fresh) == [], f"stop {stop_at} left an undecided token"
+                assert _wrote_only_control_rows(before, control), f"stop {stop_at} wrote a different sink row"
+                continue
+            assert refused is None, f"stop {stop_at} refused resume: {refused}"
             seen = _signature(fresh, root)
+            assert seen == control, f"stop {stop_at} resumed to a different record"
         finally:
             fresh["db"].close()
-        if refused is not None or seen != control:
-            different.append((stop_at, f"after {raised}: refused {refused}; saw {seen}; control {control}"))
 
-    summary = f"parked-failure stops [{shape}]: reads={counting.reads - 1} statuses={dict(sorted(statuses.items()))} parked_only={parked_only} finished_but_owed={len(finished_but_owed)}"
+    summary = (
+        f"parked-failure stops [{shape}]: reads={counting.reads - 1} statuses={dict(sorted(statuses.items()))} "
+        f"parked_only={parked_only} interrupted_owing_a_loss={len(interrupted_owing_a_loss)}"
+    )
     print(summary)
-    for line in different:
-        print(line)
     record_property("tally", summary)
     assert statuses["failed"] == 0
-    assert parked_only
-    assert different == []
+    assert len(parked_only) == 2
+    assert len(interrupted_owing_a_loss) == 13
 
 
 @pytest.mark.parametrize("shape", [*_OPEN_ENCLOSING_GROUP, *_SETTLED_AT_ONCE])
@@ -965,6 +1063,122 @@ def _cut_at_last_read(tmp_path: Path, shape: str, *, docs: list[dict[str, Any]] 
     return env
 
 
+def _failed_groups(env: dict[str, Any], run_id: str) -> tuple[FailedGroup, ...]:
+    factory = RecorderFactory(env["db"])
+    return GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler).failed_groups(
+        run_id=run_id, bindings=group_binding_view_from_graph(env["graph"]), restore=factory.barrier_restore
+    )
+
+
+def test_resume_after_empty_collector_verdict_preserves_filter_loss(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An empty verdict can commit before the opener records its filter disposition or enclosing loss."""
+    shape = "collector-in-coalesce-settled-at-once"
+
+    def emit_empty(self: JSONExplode, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+        return TransformResult.success_empty(success_reason={"action": "transformed"})
+
+    monkeypatch.setattr(JSONExplode, "passes_through_input", True)
+    monkeypatch.setattr(JSONExplode, "can_drop_rows", True)
+    monkeypatch.setattr(JSONExplode, "process", emit_empty)
+    docs = [dict(_DOCS[0], items=[])]
+    control_root = tmp_path / "control"
+    control = _build(control_root, shape, docs=docs)
+    try:
+        _run(control, threading.Event())
+        expected = _record(control, control_root, shape)
+        with control["db"].connection() as conn:
+            control_loss_reason = conn.execute(
+                select(group_losses_table.c.reason).where(
+                    group_losses_table.c.closer_name == "merge_outer", group_losses_table.c.member_key == "outer_a"
+                )
+            ).scalar_one()
+        assert control_loss_reason == "dropped_by_filter"
+    finally:
+        control["db"].close()
+
+    notify_empty_group = CollectorExecutor.notify_empty_group
+
+    def crash_after_verdict(self: CollectorExecutor, collector_name: str, group_id: str, ctx: PluginContext) -> CollectorOutcome:
+        notify_empty_group(self, collector_name, group_id, ctx)
+        raise _ProcessFault("empty collector verdict committed before opener disposition")
+
+    crash_root = tmp_path / "crash"
+    env = _build(crash_root, shape, docs=docs)
+    try:
+        with monkeypatch.context() as fault_patch:
+            fault_patch.setattr(CollectorExecutor, "notify_empty_group", crash_after_verdict)
+            with pytest.raises(_ProcessFault, match="empty collector verdict committed"):
+                _run(env, threading.Event())
+        with env["db"].connection() as conn:
+            verdict = conn.execute(select(collector_group_failures_table)).one()
+        assert verdict.failure_reason == "empty_expansion"
+        factory = RecorderFactory(env["db"])
+        record = factory.barrier_restore.get_group_record(run_id=verdict.run_id, group_id=verdict.group_id)
+        assert record is not None and record.member_count == 0
+        assert factory.execution.any_member_token_for_group(run_id=verdict.run_id, group_id=verdict.group_id) is None
+        assert _failed_groups(env, verdict.run_id) == ()
+        opener_path = factory.data_flow.load_lineage_paths(verdict.run_id, [record.opener_token_id])[record.opener_token_id]
+        (enclosing,) = [frame for frame in opener_path if frame.kind is FrameKind.FORK and frame.member_key == "outer_a"]
+    finally:
+        env["db"].close()
+
+    fresh = _build(crash_root, shape, purpose=SinkEffectExecutionPurpose.RESUME)
+    try:
+        assert _resume(fresh) is None
+        losses = RecorderFactory(fresh["db"]).scheduler.list_group_losses(
+            run_id=verdict.run_id, closer_names=frozenset({"merge_outer"}), group_id=enclosing.group_id
+        )
+        (loss,) = [loss for loss in losses if loss.member_key == "outer_a"]
+        assert loss.reason == control_loss_reason
+        assert loss.token_id == record.opener_token_id
+        assert loss.adopted_epoch is not None
+        assert _status(fresh) == RunStatus.COMPLETED_WITH_FAILURES
+        assert _record(fresh, crash_root, shape) == expected
+    finally:
+        fresh["db"].close()
+
+
+def test_failed_groups_finds_only_failures_that_still_owe_an_enclosing_loss(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shape = _HELD_NOTHING
+    monkeypatch.setattr(ValueTransform, "process", _lose(_SHAPES[shape][1], ValueTransform.process))
+    env = _cut_at_last_read(tmp_path, shape)
+    try:
+        escalated = _escalated_losses(env)
+        assert escalated and None not in escalated
+        with env["db"].connection() as conn:
+            run_id = conn.execute(select(runs_table.c.run_id)).scalar_one()
+
+        assert _failed_groups(env, run_id) == ()
+        with env["db"].engine.begin() as conn:
+            conn.execute(
+                delete(group_losses_table).where(group_losses_table.c.run_id == run_id, group_losses_table.c.reason == "group_failed")
+            )
+        assert _failed_groups(env, run_id) != ()
+    finally:
+        env["db"].close()
+
+
+def test_resume_skips_processing_when_every_enclosing_loss_is_already_adopted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shape = _HELD_NOTHING
+    monkeypatch.setattr(ValueTransform, "process", _lose(_SHAPES[shape][1], ValueTransform.process))
+    env = _cut_at_last_read(tmp_path, shape)
+    try:
+        escalated = _escalated_losses(env)
+        assert escalated and None not in escalated
+    finally:
+        env["db"].close()
+
+    fresh = _build(tmp_path / "cut", shape, purpose=SinkEffectExecutionPurpose.RESUME)
+    try:
+        coordinator = fresh["orchestrator"]._resume_coordinator
+        with patch.object(coordinator, "process_resumed_rows", wraps=coordinator.process_resumed_rows) as process_resumed_rows:
+            assert _resume(fresh) is None
+        process_resumed_rows.assert_not_called()
+        assert _status(fresh) == RunStatus.COMPLETED_WITH_FAILURES
+    finally:
+        fresh["db"].close()
+
+
 def _entry_check(env: dict[str, Any]) -> Any:
     """The resume check on the run once it is recorded as failed."""
     with env["db"].engine.begin() as conn:
@@ -1030,6 +1244,93 @@ def test_a_collector_that_merges_what_it_has_does_not_fail_when_every_member_is_
 
     assert check.cause is ResumeRefusalCause.GROUP_UNSATISFIABLE
     assert "member 'outer_a' at closer 'merge_outer'" in check.reason
+
+
+@pytest.mark.parametrize(
+    ("items", "adopted"),
+    [
+        pytest.param([1], 0, id="before-first-adoption"),
+        pytest.param([1, 2], 2, id="after-final-adoption"),
+    ],
+)
+def test_resumes_all_lost_collector_before_its_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, items: list[int], adopted: int
+) -> None:
+    """Cut around the fenced adoption write while the enclosing member still needs a loss."""
+    shape = "collector-in-coalesce-losing-all"
+    docs = [{**_DOCS[0], "items": items}]
+    monkeypatch.setattr(ValueTransform, "process", _lose(_SHAPES[shape][1], ValueTransform.process))
+    control_root = tmp_path / "control"
+    control = _build(control_root, shape, docs=docs)
+    try:
+        _run(control, threading.Event())
+        expected = _record(control, control_root, shape)
+        assert expected[2] == ("collector_missing_members",)
+        assert len(_escalated_losses(control)) == 1
+    finally:
+        control["db"].close()
+
+    adopt = TokenSchedulerRepository.adopt_group_losses
+
+    def cut_at_adoption(scheduler: TokenSchedulerRepository, *, loss_ids: Sequence[str], coordination_token: CoordinationToken) -> int:
+        losses = scheduler.list_group_losses(run_id=coordination_token.run_id, closer_names=frozenset({"stitch"}))
+        adopting_stitch = any(loss.loss_id in loss_ids for loss in losses)
+        if adopting_stitch and adopted == 0:
+            raise _ProcessFault("collector adoption cut")
+        marked = adopt(scheduler, loss_ids=loss_ids, coordination_token=coordination_token)
+        if adopting_stitch and sum(loss.adopted_epoch is not None for loss in losses) + marked == adopted:
+            raise _ProcessFault("collector adoption cut")
+        return marked
+
+    env = _build(tmp_path, shape, docs=docs)
+    try:
+        with monkeypatch.context() as fault_patch:
+            fault_patch.setattr(TokenSchedulerRepository, "adopt_group_losses", cut_at_adoption)
+            with pytest.raises(_ProcessFault, match="collector adoption cut"):
+                _run(env, threading.Event())
+        assert _status(env) == "failed"
+        assert _escalated_losses(env) == []
+        with env["db"].connection() as conn:
+            run_id = conn.execute(select(runs_table.c.run_id)).scalar_one()
+            assert conn.execute(select(run_sources_table.c.lifecycle_state)).scalars().all() == ["exhausted"]
+            losses = conn.execute(
+                select(group_losses_table.c.group_id, group_losses_table.c.member_key, group_losses_table.c.adopted_epoch).where(
+                    group_losses_table.c.closer_name == "stitch"
+                )
+            ).all()
+            (group_id,) = {loss.group_id for loss in losses}
+            declared = conn.execute(
+                select(group_records_table.c.member_count).where(group_records_table.c.group_id == group_id)
+            ).scalar_one()
+            minted = set(
+                conn.execute(
+                    select(token_lineage_frames_table.c.member_key).where(token_lineage_frames_table.c.group_id == group_id)
+                ).scalars()
+            )
+            assert declared == len(minted) == len(losses) == len(items)
+            assert {loss.member_key for loss in losses} == minted
+            assert sum(loss.adopted_epoch is not None for loss in losses) == adopted
+            assert (
+                conn.execute(
+                    select(collector_group_failures_table.c.group_id).where(collector_group_failures_table.c.group_id == group_id)
+                ).first()
+                is None
+            )
+        restore = RecorderFactory(env["db"]).barrier_restore
+        collector_node = group_binding_view_from_graph(env["graph"]).collector_closer_nodes["stitch"]
+        assert not restore.has_completed_group_for_node(run_id=run_id, node_id=collector_node, group_id=group_id)
+        with pytest.raises(OrchestrationInvariantError, match="member 'outer_a' at closer 'merge_outer'"):
+            assert_bound_groups_settled_from_audit(env["db"], run_id, env["graph"])
+    finally:
+        env["db"].close()
+
+    fresh = _build(tmp_path, shape, purpose=SinkEffectExecutionPurpose.RESUME, docs=docs)
+    try:
+        assert _resume(fresh) is None
+        assert _record(fresh, tmp_path, shape) == expected
+        assert _undecided_tokens(fresh) == []
+    finally:
+        fresh["db"].close()
 
 
 @pytest.mark.parametrize(

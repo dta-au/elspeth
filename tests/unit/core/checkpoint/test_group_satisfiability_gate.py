@@ -11,22 +11,38 @@ refuse (ADR-020 batch posture, made structural).
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import replace
 
 import pytest
 from sqlalchemy import insert, update
 
+from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.checkpoint import ResumeRefusalCause
-from elspeth.contracts.enums import FrameKind
+from elspeth.contracts.enums import CollectorGroupFailureReason, FrameKind, NodeType, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.identity import LineageFrame
+from elspeth.contracts.types import CoalesceName, NodeID
 from elspeth.core.checkpoint.recovery import (
     GroupBindingView,
     GroupSatisfiabilityMode,
     check_group_satisfiability_resumable,
 )
+from elspeth.core.dag.group_bindings import CloserKind, GroupBinding, GroupBindingRegistry
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.execution_repository import ExecutionRepository
+from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.group_settlement import GroupSettlementReads
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
-from elspeth.core.landscape.schema import group_records_table, token_lineage_frames_table, token_work_items_table, tokens_table
+from elspeth.core.landscape.schema import (
+    collector_group_failures_table,
+    group_records_table,
+    nodes_table,
+    token_lineage_frames_table,
+    token_work_items_table,
+    tokens_table,
+)
+from elspeth.engine.barrier_coordination import BarrierIntakeCoordinator
 from tests.fixtures.group_lineage import (
     COALESCE_NODE_ID,
     EXPAND_GROUP,
@@ -34,6 +50,8 @@ from tests.fixtures.group_lineage import (
     NOW,
     OPENER_NODE_ID,
     RUN_ID,
+    SOURCE_NODE_ID,
+    ensure_fork_group_record,
     make_landscape_db,
     payload_json,
     seed_expand_group,
@@ -42,12 +60,17 @@ from tests.fixtures.group_lineage import (
     seed_run,
     terminalize,
 )
-from tests.fixtures.landscape import leader_member_token, make_factory
+from tests.fixtures.landscape import leader_member_token, leader_token_for, make_factory
+from tests.unit.engine.test_processor import _make_processor
 
-# These cases pin the three-limb check every mode shares; the strict mode adds
-# nothing to it. What the entry mode accepts beyond it is pinned in
-# tests/integration/pipeline/test_nested_loss_stop_and_crash.py.
-_STRICT = GroupSatisfiabilityMode.TERMINAL
+# These fixtures exercise the ordinary settlement checks in both modes.
+_both_modes = pytest.mark.parametrize(
+    "mode",
+    [
+        pytest.param(GroupSatisfiabilityMode.ENTRY, id="entry"),
+        pytest.param(GroupSatisfiabilityMode.TERMINAL, id="terminal"),
+    ],
+)
 
 _FORK_BINDINGS = GroupBindingView(
     fork_branch_closers={"path_a": "merger", "path_b": "merger"},
@@ -58,9 +81,15 @@ _FORK_BINDINGS = GroupBindingView(
     scope_opener_closers={},
     coalesce_closer_nodes={"merger": COALESCE_NODE_ID},
     collector_closer_nodes={},
+    require_all_collectors=frozenset(),
 )
 _UNBOUND = GroupBindingView(
-    fork_branch_closers={}, fork_branch_rosters={}, scope_opener_closers={}, coalesce_closer_nodes={}, collector_closer_nodes={}
+    fork_branch_closers={},
+    fork_branch_rosters={},
+    scope_opener_closers={},
+    coalesce_closer_nodes={},
+    collector_closer_nodes={},
+    require_all_collectors=frozenset(),
 )
 _SCOPE_BINDINGS = GroupBindingView(
     fork_branch_closers={},
@@ -68,7 +97,17 @@ _SCOPE_BINDINGS = GroupBindingView(
     scope_opener_closers={OPENER_NODE_ID: "page_stitcher"},
     coalesce_closer_nodes={},
     collector_closer_nodes={},
+    require_all_collectors=frozenset(),
 )
+_COLLECTOR_NAME = "page_stitcher"
+_COLLECTOR_NODE = "collector::page_stitcher"
+_NESTED_COLLECTOR = replace(
+    _FORK_BINDINGS,
+    scope_opener_closers=_SCOPE_BINDINGS.scope_opener_closers,
+    collector_closer_nodes={_COLLECTOR_NAME: _COLLECTOR_NODE},
+    require_all_collectors=frozenset({_COLLECTOR_NAME}),
+)
+_ENCLOSING_MEMBER = LineageFrame(kind=FrameKind.FORK, group_id=FORK_GROUP, member_key="path_a")
 
 
 def _enqueue_journal_row(db: LandscapeDB, *, token_id: str, node_id: str) -> None:
@@ -97,23 +136,24 @@ def _seed_arrival(db: LandscapeDB, *, token_id: str) -> None:
         )
 
 
+@_both_modes
 class TestForkGroups:
-    def test_both_members_live_is_satisfiable(self) -> None:
+    def test_both_members_live_is_satisfiable(self, mode: GroupSatisfiabilityMode) -> None:
         db = make_landscape_db()
         seed_run(db)
         seed_fork_member(db, token_id="tok-a", member_key="path_a")
         seed_fork_member(db, token_id="tok-b", member_key="path_b")
-        gate = check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=_STRICT)
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=mode)
         assert gate.check.can_resume
         assert gate.unsatisfiable_members == ()
 
-    def test_terminal_member_without_loss_or_arrival_refuses_naming_the_member(self) -> None:
+    def test_terminal_member_without_loss_or_arrival_refuses_naming_the_member(self, mode: GroupSatisfiabilityMode) -> None:
         db = make_landscape_db()
         seed_run(db)
         seed_fork_member(db, token_id="tok-a", member_key="path_a")
         seed_fork_member(db, token_id="tok-b", member_key="path_b")
         terminalize(db, "tok-b")
-        gate = check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=_STRICT)
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=mode)
         assert not gate.check.can_resume
         assert len(gate.unsatisfiable_members) == 1
         member = gate.unsatisfiable_members[0]
@@ -127,7 +167,7 @@ class TestForkGroups:
         for needle in ("merger", FORK_GROUP, "path_b", "group_losses"):
             assert needle in gate.check.reason
 
-    def test_group_losses_row_settles_the_member_adopted_or_not(self) -> None:
+    def test_group_losses_row_settles_the_member_adopted_or_not(self, mode: GroupSatisfiabilityMode) -> None:
         for adopted_epoch in (None, 7):
             db = make_landscape_db()
             seed_run(db)
@@ -135,10 +175,10 @@ class TestForkGroups:
             seed_fork_member(db, token_id="tok-b", member_key="path_b")
             terminalize(db, "tok-b")
             seed_loss(db, member_key="path_b", token_id="tok-b", adopted_epoch=adopted_epoch)
-            gate = check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=_STRICT)
+            gate = check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=mode)
             assert gate.check.can_resume, f"adopted_epoch={adopted_epoch} must not filter the loss read"
 
-    def test_arrived_terminal_member_is_settled(self) -> None:
+    def test_arrived_terminal_member_is_settled(self, mode: GroupSatisfiabilityMode) -> None:
         """A consumed member of a closed group: terminal, no loss, journal row at the closer."""
         db = make_landscape_db()
         seed_run(db)
@@ -148,29 +188,29 @@ class TestForkGroups:
         _seed_arrival(db, token_id="tok-b")
         terminalize(db, "tok-a")
         terminalize(db, "tok-b")
-        gate = check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=_STRICT)
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=mode)
         assert gate.check.can_resume
 
-    def test_unbound_fork_group_never_refuses(self) -> None:
+    def test_unbound_fork_group_never_refuses(self, mode: GroupSatisfiabilityMode) -> None:
         db = make_landscape_db()
         seed_run(db)
         seed_fork_member(db, token_id="tok-a", member_key="path_a")
         terminalize(db, "tok-a")
-        gate = check_group_satisfiability_resumable(db, RUN_ID, _UNBOUND, mode=_STRICT)
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _UNBOUND, mode=mode)
         assert gate.check.can_resume
 
-    def test_declared_roster_member_never_minted_refuses(self) -> None:
+    def test_declared_roster_member_never_minted_refuses(self, mode: GroupSatisfiabilityMode) -> None:
         """Fail-closed: a declared branch with no frames rows can never settle either."""
         db = make_landscape_db()
         seed_run(db)
         seed_fork_member(db, token_id="tok-a", member_key="path_a")
         terminalize(db, "tok-a")
         _seed_arrival(db, token_id="tok-a")
-        gate = check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=_STRICT)
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=mode)
         assert not gate.check.can_resume
         assert [m.member_key for m in gate.unsatisfiable_members] == ["path_b"]
 
-    def test_mixed_binding_within_one_group_is_integrity_error(self) -> None:
+    def test_mixed_binding_within_one_group_is_integrity_error(self, mode: GroupSatisfiabilityMode) -> None:
         """Ruling 23 whole-roster: one group half-bound is corrupt config/audit state."""
         db = make_landscape_db()
         seed_run(db)
@@ -182,33 +222,35 @@ class TestForkGroups:
             scope_opener_closers={},
             coalesce_closer_nodes={"merger": COALESCE_NODE_ID},
             collector_closer_nodes={},
+            require_all_collectors=frozenset(),
         )
         with pytest.raises(AuditIntegrityError, match="whole-roster"):
-            check_group_satisfiability_resumable(db, RUN_ID, half_bound, mode=_STRICT)
+            check_group_satisfiability_resumable(db, RUN_ID, half_bound, mode=mode)
 
 
+@_both_modes
 class TestExpandGroups:
-    def test_bound_expand_member_terminal_unsettled_refuses(self) -> None:
+    def test_bound_expand_member_terminal_unsettled_refuses(self, mode: GroupSatisfiabilityMode) -> None:
         db = make_landscape_db()
         seed_run(db)
         members = seed_expand_group(db, member_count=2)
         terminalize(db, members[0])
-        gate = check_group_satisfiability_resumable(db, RUN_ID, _SCOPE_BINDINGS, mode=_STRICT)
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _SCOPE_BINDINGS, mode=mode)
         assert not gate.check.can_resume
         member = gate.unsatisfiable_members[0]
         assert member.kind is FrameKind.EXPAND
         assert member.closer_name == "page_stitcher"
         assert member.member_key == members[0]
 
-    def test_unbound_expand_group_is_inert(self) -> None:
+    def test_unbound_expand_group_is_inert(self, mode: GroupSatisfiabilityMode) -> None:
         db = make_landscape_db()
         seed_run(db)
         members = seed_expand_group(db, member_count=2)
         terminalize(db, members[0])
-        gate = check_group_satisfiability_resumable(db, RUN_ID, _UNBOUND, mode=_STRICT)
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _UNBOUND, mode=mode)
         assert gate.check.can_resume
 
-    def test_arrived_collector_member_is_settled_via_collector_name(self) -> None:
+    def test_arrived_collector_member_is_settled_via_collector_name(self, mode: GroupSatisfiabilityMode) -> None:
         """A flushed collector member: terminal, no loss, journal row whose
         collector_name (NOT bare barrier_key — WS4 formats collector
         barrier_key as 'collector:<name>:<group-id>') names the closer.
@@ -228,10 +270,10 @@ class TestExpandGroups:
                 .values(collector_name="page_stitcher", barrier_key=None, barrier_blocked_at=NOW)
             )
         terminalize(db, members[0])
-        gate = check_group_satisfiability_resumable(db, RUN_ID, _SCOPE_BINDINGS, mode=_STRICT)
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _SCOPE_BINDINGS, mode=mode)
         assert gate.check.can_resume, f"collector_name disjunct missing: {gate.check.reason}"
 
-    def test_arrived_collector_member_settles_via_compound_barrier_key_alone(self) -> None:
+    def test_arrived_collector_member_settles_via_compound_barrier_key_alone(self, mode: GroupSatisfiabilityMode) -> None:
         """The compound-key disjunct in its own right: a row whose cursor
         column is somehow unset but whose barrier_key carries the WS4
         compound address still counts as arrived — the gate calls
@@ -251,10 +293,10 @@ class TestExpandGroups:
                 )
             )
         terminalize(db, members[0])
-        gate = check_group_satisfiability_resumable(db, RUN_ID, _SCOPE_BINDINGS, mode=_STRICT)
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _SCOPE_BINDINGS, mode=mode)
         assert gate.check.can_resume, f"compound barrier_key disjunct missing: {gate.check.reason}"
 
-    def test_bound_but_never_held_member_is_unsatisfiable(self) -> None:
+    def test_bound_but_never_held_member_is_unsatisfiable(self, mode: GroupSatisfiabilityMode) -> None:
         """elspeth-76e936568e — the hole the gate had. A member that died
         INSIDE the region before reaching its collector: its only journal
         row sits at the in-region node, stamped with the collector's full
@@ -285,7 +327,7 @@ class TestExpandGroups:
                 )
             )
         terminalize(db, members[0])
-        gate = check_group_satisfiability_resumable(db, RUN_ID, _SCOPE_BINDINGS, mode=_STRICT)
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _SCOPE_BINDINGS, mode=mode)
         assert not gate.check.can_resume
         assert len(gate.unsatisfiable_members) == 1
         member = gate.unsatisfiable_members[0]
@@ -296,25 +338,357 @@ class TestExpandGroups:
             FrameKind.EXPAND,
         )
 
-    def test_empty_expand_group_is_vacuously_satisfiable(self) -> None:
+    def test_empty_expand_group_is_vacuously_satisfiable(self, mode: GroupSatisfiabilityMode) -> None:
         db = make_landscape_db()
         seed_run(db)
         seed_expand_group(db, member_count=0)
-        gate = check_group_satisfiability_resumable(db, RUN_ID, _SCOPE_BINDINGS, mode=_STRICT)
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _SCOPE_BINDINGS, mode=mode)
         assert gate.check.can_resume
 
-    def test_member_count_mismatch_is_integrity_error(self) -> None:
+    def test_member_count_mismatch_is_integrity_error(self, mode: GroupSatisfiabilityMode) -> None:
         db = make_landscape_db()
         seed_run(db)
         seed_expand_group(db, member_count=2)
         with db.engine.begin() as conn:
             conn.execute(update(group_records_table).where(group_records_table.c.group_id == EXPAND_GROUP).values(member_count=3))
         with pytest.raises(AuditIntegrityError, match="member_count"):
-            check_group_satisfiability_resumable(db, RUN_ID, _SCOPE_BINDINGS, mode=_STRICT)
+            check_group_satisfiability_resumable(db, RUN_ID, _SCOPE_BINDINGS, mode=mode)
 
 
+@pytest.fixture
+def nested_collector() -> tuple[LandscapeDB, list[str]]:
+    return _seed_nested_collector(member_count=2)
+
+
+@pytest.fixture
+def empty_nested_collector() -> LandscapeDB:
+    db, _ = _seed_nested_collector(member_count=0, terminal_opener=False)
+    return db
+
+
+def _seed_nested_collector(*, member_count: int, terminal_opener: bool = True) -> tuple[LandscapeDB, list[str]]:
+    """A bound collector inside path_a, with no enclosing loss or collector node completion."""
+    db = make_landscape_db()
+    seed_run(db)
+    members = seed_expand_group(db, member_count=member_count)
+    seed_fork_member(db, token_id="tok-b", member_key="path_b")
+    with db.engine.begin() as conn:
+        conn.execute(insert(tokens_table).values(token_id="tok-root", row_id="row-1", run_id=RUN_ID, created_at=NOW))
+        conn.execute(
+            insert(nodes_table).values(
+                run_id=RUN_ID,
+                node_id=_COLLECTOR_NODE,
+                plugin_name="test",
+                node_type=NodeType.COLLECTOR.value,
+                plugin_version="1.0",
+                determinism="deterministic",
+                config_hash="0" * 64,
+                config_json="{}",
+                registered_at=NOW,
+            )
+        )
+        conn.execute(
+            update(token_lineage_frames_table)
+            .where(token_lineage_frames_table.c.run_id == RUN_ID, token_lineage_frames_table.c.group_id == EXPAND_GROUP)
+            .values(depth=1)
+        )
+        conn.execute(
+            insert(token_lineage_frames_table),
+            [
+                {
+                    "token_id": token_id,
+                    "run_id": RUN_ID,
+                    "depth": 0,
+                    "kind": FrameKind.FORK.value,
+                    "group_id": FORK_GROUP,
+                    "member_key": "path_a",
+                }
+                for token_id in ["tok-opener", *members]
+            ],
+        )
+    ensure_fork_group_record(make_factory(db), run_id=RUN_ID, group_id=FORK_GROUP, opener_token_id="tok-root")
+    for token_id in ["tok-root", *members]:
+        terminalize(db, token_id)
+    if terminal_opener:
+        terminalize(db, "tok-opener")
+    return db, members
+
+
+def _lose_collector_members(db: LandscapeDB, members: list[str]) -> None:
+    for member in members:
+        seed_loss(db, member_key=member, token_id=member, adopted_epoch=None, closer_name=_COLLECTOR_NAME, group_id=EXPAND_GROUP)
+
+
+def _record_collector_failure(db: LandscapeDB, reason: CollectorGroupFailureReason) -> None:
+    with db.engine.begin() as conn:
+        conn.execute(
+            insert(collector_group_failures_table).values(
+                run_id=RUN_ID,
+                group_id=EXPAND_GROUP,
+                collector_node_id=_COLLECTOR_NODE,
+                failure_reason=reason.value,
+                recorded_at=NOW,
+            )
+        )
+
+
+def _nested_collector_intake(factory: RecorderFactory) -> BarrierIntakeCoordinator:
+    registry = GroupBindingRegistry(
+        bindings=(
+            GroupBinding(
+                kind=FrameKind.FORK,
+                opener_node_id=NodeID("gate::fork"),
+                opener_name="fork",
+                closer_node_id=NodeID(COALESCE_NODE_ID),
+                closer_name="merger",
+                closer_kind=CloserKind.COALESCE,
+                policy="require_all",
+                member_roster=("path_a", "path_b"),
+            ),
+            GroupBinding(
+                kind=FrameKind.EXPAND,
+                opener_node_id=NodeID(OPENER_NODE_ID),
+                opener_name="exploder",
+                closer_node_id=NodeID(_COLLECTOR_NODE),
+                closer_name=_COLLECTOR_NAME,
+                closer_kind=CloserKind.COLLECTOR,
+                policy="require_all",
+                member_roster=(),
+            ),
+        )
+    )
+    return _make_processor(
+        factory,
+        run_id=RUN_ID,
+        source_node_id=SOURCE_NODE_ID,
+        coalesce_node_ids={CoalesceName("merger"): NodeID(COALESCE_NODE_ID)},
+        group_bindings=registry,
+    )._barrier_intake
+
+
+@pytest.fixture
+def recorded_collector_failure(nested_collector: tuple[LandscapeDB, list[str]]) -> LandscapeDB:
+    """Both minted collector members are lost, the failure is recorded, and path_a has no loss."""
+    db, members = nested_collector
+    _lose_collector_members(db, members)
+    _record_collector_failure(db, CollectorGroupFailureReason.COLLECTOR_MISSING_MEMBERS)
+    return db
+
+
+class TestNestedCollectorRecovery:
+    @_both_modes
+    def test_unwritten_require_all_verdict_with_every_member_lost(
+        self, nested_collector: tuple[LandscapeDB, list[str]], mode: GroupSatisfiabilityMode
+    ) -> None:
+        """The all-lost verdict read admits ENTRY when the collector has no verdict or completed node state."""
+        db, members = nested_collector
+        _lose_collector_members(db, members)
+        factory = make_factory(db)
+        record = factory.barrier_restore.get_group_record(run_id=RUN_ID, group_id=EXPAND_GROUP)
+        assert record is not None
+        reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
+        assert reads.all_lost_collector_owes_verdict(
+            closer_name=_COLLECTOR_NAME, record=record, bindings=_NESTED_COLLECTOR, restore=factory.barrier_restore
+        )
+
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _NESTED_COLLECTOR, mode=mode)
+
+        assert gate.check.can_resume is (mode is GroupSatisfiabilityMode.ENTRY)
+        expected = [] if mode is GroupSatisfiabilityMode.ENTRY else [(FORK_GROUP, "path_a")]
+        assert [(member.group_id, member.member_key) for member in gate.unsatisfiable_members] == expected
+
+    def test_unwritten_verdict_with_an_unsettled_collector_member(self, nested_collector: tuple[LandscapeDB, list[str]]) -> None:
+        db, members = nested_collector
+        _lose_collector_members(db, members[:1])
+
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _NESTED_COLLECTOR, mode=GroupSatisfiabilityMode.ENTRY)
+
+        assert gate.check.cause is ResumeRefusalCause.GROUP_UNSATISFIABLE
+        assert [(member.group_id, member.member_key) for member in gate.unsatisfiable_members] == [
+            (FORK_GROUP, "path_a"),
+            (EXPAND_GROUP, members[1]),
+        ]
+        assert gate.check.reason is not None
+        assert f"group {EXPAND_GROUP!r} member {members[1]!r}" in gate.check.reason
+
+    def test_best_effort_without_a_verdict_refuses(self, nested_collector: tuple[LandscapeDB, list[str]]) -> None:
+        db, members = nested_collector
+        _lose_collector_members(db, members)
+        bindings = replace(_NESTED_COLLECTOR, require_all_collectors=frozenset())
+
+        gate = check_group_satisfiability_resumable(db, RUN_ID, bindings, mode=GroupSatisfiabilityMode.ENTRY)
+
+        assert gate.check.cause is ResumeRefusalCause.GROUP_UNSATISFIABLE
+        assert [(member.group_id, member.member_key) for member in gate.unsatisfiable_members] == [(FORK_GROUP, "path_a")]
+
+    def test_recorded_collector_failure_admits_entry(self, nested_collector: tuple[LandscapeDB, list[str]]) -> None:
+        """``_failure_on_record`` admits the member before the unwritten-verdict check."""
+        db, members = nested_collector
+        _lose_collector_members(db, members)
+        with db.engine.begin() as conn:
+            conn.execute(
+                insert(collector_group_failures_table).values(
+                    run_id=RUN_ID,
+                    group_id=EXPAND_GROUP,
+                    collector_node_id=_COLLECTOR_NODE,
+                    failure_reason=CollectorGroupFailureReason.COLLECTOR_MISSING_MEMBERS.value,
+                    recorded_at=NOW,
+                )
+            )
+
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _NESTED_COLLECTOR, mode=GroupSatisfiabilityMode.ENTRY)
+
+        assert gate.check.can_resume
+        assert gate.unsatisfiable_members == ()
+
+    def test_recorded_collector_failure_owes_no_new_verdict(self, recorded_collector_failure: LandscapeDB) -> None:
+        """The C3 store has an all-lost roster and a stored verdict, through the verdict read alone."""
+        factory = make_factory(recorded_collector_failure)
+        record = factory.barrier_restore.get_group_record(run_id=RUN_ID, group_id=EXPAND_GROUP)
+        assert record is not None
+        reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
+
+        assert not reads.all_lost_collector_owes_verdict(
+            closer_name=_COLLECTOR_NAME, record=record, bindings=_NESTED_COLLECTOR, restore=factory.barrier_restore
+        )
+
+    def test_missing_collector_members_still_owe_enclosing_loss(
+        self, recorded_collector_failure: LandscapeDB, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A recorded two-member failure with both members lost is still an escalation candidate."""
+        factory = make_factory(recorded_collector_failure)
+        reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
+
+        (failed,) = reads.failed_groups(run_id=RUN_ID, bindings=_NESTED_COLLECTOR, restore=factory.barrier_restore)
+
+        assert (failed.closer_name, failed.group_id, failed.enclosing_closer_name, failed.enclosing) == (
+            _COLLECTOR_NAME,
+            EXPAND_GROUP,
+            "merger",
+            _ENCLOSING_MEMBER,
+        )
+
+        def reject_arbitrary_member(self: ExecutionRepository, *, run_id: str, group_id: str) -> str | None:
+            pytest.fail(f"Restore should resolve the opener of {group_id!r} in {run_id!r} directly")
+
+        intake = _nested_collector_intake(factory)
+        monkeypatch.setattr(ExecutionRepository, "any_member_token_for_group", reject_arbitrary_member)
+        intake._repark_restored_group_failures()
+        intake._stage_pending_escalations()
+
+        (loss,) = factory.scheduler.list_group_losses(run_id=RUN_ID, closer_names=frozenset({"merger"}), group_id=FORK_GROUP)
+        assert (loss.member_key, loss.token_id, loss.reason) == ("path_a", "tok-opener", "group_failed")
+
+    @pytest.mark.parametrize(("declared", "minted"), [(2, 0), (0, 1)], ids=["missing-frames", "unexpected-frame"])
+    def test_empty_expansion_verdict_checks_member_count_first(self, declared: int, minted: int) -> None:
+        """The opener carries path_a without a loss, so both readers reach the corrupt roster."""
+        db, _ = _seed_nested_collector(member_count=minted)
+        _record_collector_failure(db, CollectorGroupFailureReason.EMPTY_EXPANSION)
+        with db.engine.begin() as conn:
+            conn.execute(update(group_records_table).where(group_records_table.c.group_id == EXPAND_GROUP).values(member_count=declared))
+        diagnostic = (
+            rf"Expand group {EXPAND_GROUP!r} in run {RUN_ID!r}: group_records\.member_count={declared} "
+            rf"but {minted} distinct member frames exist"
+        )
+        factory = make_factory(db)
+        reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
+
+        with pytest.raises(AuditIntegrityError, match=diagnostic):
+            reads.failed_groups(run_id=RUN_ID, bindings=_NESTED_COLLECTOR, restore=factory.barrier_restore)
+        with pytest.raises(AuditIntegrityError, match=diagnostic):
+            reads.member_recoverable(run_id=RUN_ID, bindings=_NESTED_COLLECTOR, restore=factory.barrier_restore, member=_ENCLOSING_MEMBER)
+
+    @pytest.mark.parametrize(
+        ("reason", "declared"),
+        [(CollectorGroupFailureReason.EMPTY_EXPANSION, 2), (CollectorGroupFailureReason.COLLECTOR_MISSING_MEMBERS, 0)],
+        ids=["empty-reason-with-members", "missing-members-reason-with-empty-roster"],
+    )
+    def test_collector_failure_reason_must_agree_with_declared_count(self, reason: CollectorGroupFailureReason, declared: int) -> None:
+        """Declared and minted counts agree, all minted members are lost, and path_a has no loss."""
+        db, members = _seed_nested_collector(member_count=declared)
+        _lose_collector_members(db, members)
+        _record_collector_failure(db, reason)
+        diagnostic = (
+            rf"Collector group {EXPAND_GROUP!r} in run {RUN_ID!r}: failure reason {reason.value!r} "
+            rf"disagrees with group_records\.member_count={declared}"
+        )
+        factory = make_factory(db)
+        reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
+
+        with pytest.raises(AuditIntegrityError, match=diagnostic):
+            reads.failed_groups(run_id=RUN_ID, bindings=_NESTED_COLLECTOR, restore=factory.barrier_restore)
+        with pytest.raises(AuditIntegrityError, match=diagnostic):
+            reads.member_recoverable(run_id=RUN_ID, bindings=_NESTED_COLLECTOR, restore=factory.barrier_restore, member=_ENCLOSING_MEMBER)
+
+    def test_empty_expansion_verdict_stages_no_enclosing_loss(self, empty_nested_collector: LandscapeDB) -> None:
+        """A valid empty verdict precedes the live opener's outcome and its enclosing path_a loss."""
+        db = empty_nested_collector
+        _record_collector_failure(db, CollectorGroupFailureReason.EMPTY_EXPANSION)
+        factory = make_factory(db)
+        reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
+        intake = _nested_collector_intake(factory)
+
+        candidates = reads.failed_groups(run_id=RUN_ID, bindings=_NESTED_COLLECTOR, restore=factory.barrier_restore)
+        intake._repark_restored_group_failures()
+        intake._stage_pending_escalations()
+
+        assert not factory.barrier_restore.has_group_member_loss(
+            run_id=RUN_ID, closer_name="merger", group_id=FORK_GROUP, member_key="path_a"
+        )
+        assert candidates == ()
+
+    def test_terminal_empty_expansion_opener_without_enclosing_loss_refuses_entry(self, empty_nested_collector: LandscapeDB) -> None:
+        """The valid empty verdict and the opener's terminal filter outcome precede the path_a loss."""
+        db = empty_nested_collector
+        _record_collector_failure(db, CollectorGroupFailureReason.EMPTY_EXPANSION)
+        factory = make_factory(db)
+        factory.data_flow.record_token_outcome_leader(
+            coordination_token=leader_token_for(db, RUN_ID),
+            ref=TokenRef(token_id="tok-opener", run_id=RUN_ID),
+            outcome=TerminalOutcome.SUCCESS,
+            path=TerminalPath.FILTER_DROPPED,
+        )
+        reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
+
+        recoverable = reads.member_recoverable(
+            run_id=RUN_ID, bindings=_NESTED_COLLECTOR, restore=factory.barrier_restore, member=_ENCLOSING_MEMBER
+        )
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _NESTED_COLLECTOR, mode=GroupSatisfiabilityMode.ENTRY)
+        candidates = reads.failed_groups(run_id=RUN_ID, bindings=_NESTED_COLLECTOR, restore=factory.barrier_restore)
+
+        assert not recoverable
+        assert not gate.check.can_resume
+        assert gate.check.cause is ResumeRefusalCause.GROUP_UNSATISFIABLE
+        assert [(member.group_id, member.member_key) for member in gate.unsatisfiable_members] == [(FORK_GROUP, "path_a")]
+        assert candidates == ()
+
+    def test_corrupt_collector_member_count_fails_closed(self, nested_collector: tuple[LandscapeDB, list[str]]) -> None:
+        db, members = nested_collector
+        _lose_collector_members(db, members)
+        with db.engine.begin() as conn:
+            conn.execute(update(group_records_table).where(group_records_table.c.group_id == EXPAND_GROUP).values(member_count=3))
+        diagnostic = rf"Expand group {EXPAND_GROUP!r} in run {RUN_ID!r}: group_records\.member_count=3 but 2 distinct member frames exist"
+        factory = make_factory(db)
+        reads = GroupSettlementReads(
+            execution=factory.execution, data_flow=factory.data_flow, scheduler=TokenSchedulerRepository(db.engine)
+        )
+
+        # Exercise the entry read itself, since the gate's initial roster scan
+        # also detects the mismatch and would mask a regression in this path.
+        with pytest.raises(AuditIntegrityError, match=diagnostic):
+            reads.member_recoverable(
+                run_id=RUN_ID,
+                bindings=_NESTED_COLLECTOR,
+                restore=factory.barrier_restore,
+                member=LineageFrame(kind=FrameKind.FORK, group_id=FORK_GROUP, member_key="path_a"),
+            )
+        with pytest.raises(AuditIntegrityError, match=diagnostic):
+            check_group_satisfiability_resumable(db, RUN_ID, _NESTED_COLLECTOR, mode=GroupSatisfiabilityMode.ENTRY)
+
+
+@_both_modes
 class TestForkGroupMembership:
-    def test_each_bound_group_is_judged_on_its_own_members_only(self) -> None:
+    def test_each_bound_group_is_judged_on_its_own_members_only(self, mode: GroupSatisfiabilityMode) -> None:
         """Two bound groups share branch names; a terminal member of one never taints the other."""
         db = make_landscape_db()
         seed_run(db)
@@ -323,10 +697,10 @@ class TestForkGroupMembership:
         seed_fork_member(db, token_id="tok-1b", member_key="path_b", group_id="fork-1")
         seed_fork_member(db, token_id="tok-2b", member_key="path_b", group_id="fork-2")
         terminalize(db, "tok-2b")
-        gate = check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=_STRICT)
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=mode)
         assert [(member.group_id, member.member_key) for member in gate.unsatisfiable_members] == [("fork-2", "path_b")]
 
-    def test_whole_roster_closure_is_judged_per_group(self) -> None:
+    def test_whole_roster_closure_is_judged_per_group(self, mode: GroupSatisfiabilityMode) -> None:
         """An unbound member in one group is an integrity error even when another group is clean."""
         db = make_landscape_db()
         seed_run(db)
@@ -335,11 +709,12 @@ class TestForkGroupMembership:
         seed_fork_member(db, token_id="tok-2a", member_key="path_a", group_id="fork-2")
         seed_fork_member(db, token_id="tok-2x", member_key="unbound_branch", group_id="fork-2")
         with pytest.raises(AuditIntegrityError, match=r"'fork-2'.*unbound_branch"):
-            check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=_STRICT)
+            check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=mode)
 
 
+@_both_modes
 class TestForkGroupScale:
-    def test_member_grouping_is_linear_in_the_number_of_groups(self) -> None:
+    def test_member_grouping_is_linear_in_the_number_of_groups(self, mode: GroupSatisfiabilityMode) -> None:
         """Reject #187's quadratic pair rescan using actual group-key comparisons.
 
         Keep the real SQL query and 32k frames, but measure the Python grouping
@@ -416,7 +791,7 @@ class TestForkGroupScale:
             assert original_text_factory is str
             driver.text_factory = decode_group_key
             try:
-                gate = check_group_satisfiability_resumable(db, RUN_ID, _UNBOUND, mode=_STRICT)
+                gate = check_group_satisfiability_resumable(db, RUN_ID, _UNBOUND, mode=mode)
             finally:
                 driver.text_factory = original_text_factory
 

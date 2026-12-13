@@ -38,7 +38,7 @@ from elspeth.core.checkpoint.serialization import checkpoint_loads
 from elspeth.core.dag.group_bindings import CloserKind
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.group_settlement import GroupBindingView, GroupSettlementReads
+from elspeth.core.landscape.group_settlement import GroupBindingView, GroupSettlementReads, assert_expand_member_count
 from elspeth.core.landscape.model_loaders import RunLoader
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.scheduler import BarrierJournalRepository, SchedulerEventStore, SchedulerReadModel
@@ -462,10 +462,11 @@ def check_group_satisfiability_resumable(
     inert provenance and never refuse.
 
     In ``ENTRY`` mode a member that fails those three checks is still
-    accepted when a bound group it encloses has durably failed and its loss
-    has not been written yet (:meth:`GroupSettlementReads.member_recoverable`):
-    the resumed run's first intake pass parks that failure and stages the
-    member's loss. ``TERMINAL`` mode never accepts on that ground.
+    accepted when restore can stage the loss owed by an enclosed bound
+    group (:meth:`GroupSettlementReads.member_recoverable`). This includes a
+    nonempty ``require_all`` collector roster whose every member loss is
+    recorded and whose failure verdict is still due. ``TERMINAL`` mode never
+    accepts on that ground.
     """
     unsatisfiable: list[UnsatisfiableGroupMember] = []
     with db.engine.connect() as conn:
@@ -543,12 +544,7 @@ def check_group_satisfiability_resumable(
                         .distinct()
                     )
                 }
-                if len(minted) != int(row.member_count):
-                    raise AuditIntegrityError(
-                        f"Expand group {group_id!r} in run {run_id!r}: group_records.member_count="
-                        f"{int(row.member_count)} but {len(minted)} distinct member frames exist. "
-                        "Roster cross-check failed (spec §5)."
-                    )
+                assert_expand_member_count(run_id=run_id, group_id=group_id, declared=int(row.member_count), minted=len(minted))
                 for member_key in sorted(minted):
                     if not _group_member_is_settled_or_live(
                         conn, run_id=run_id, closer_name=closer_name, group_id=group_id, member_key=member_key
@@ -618,6 +614,7 @@ def group_binding_view_from_bindings(bindings: Iterable[GroupBinding]) -> GroupB
     scope_opener_closers: dict[str, str] = {}
     coalesce_closer_nodes: dict[str, str] = {}
     collector_closer_nodes: dict[str, str] = {}
+    require_all_collectors: set[str] = set()
     for binding in bindings:
         if binding.kind is FrameKind.FORK:
             roster = tuple(binding.member_roster)
@@ -630,12 +627,15 @@ def group_binding_view_from_bindings(bindings: Iterable[GroupBinding]) -> GroupB
             coalesce_closer_nodes[binding.closer_name] = str(binding.closer_node_id)
         elif binding.closer_kind is CloserKind.COLLECTOR:
             collector_closer_nodes[binding.closer_name] = str(binding.closer_node_id)
+            if binding.policy == "require_all":
+                require_all_collectors.add(binding.closer_name)
     return GroupBindingView(
         fork_branch_closers=fork_branch_closers,
         fork_branch_rosters=fork_branch_rosters,
         scope_opener_closers=scope_opener_closers,
         coalesce_closer_nodes=coalesce_closer_nodes,
         collector_closer_nodes=collector_closer_nodes,
+        require_all_collectors=frozenset(require_all_collectors),
     )
 
 

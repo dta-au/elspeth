@@ -59,6 +59,7 @@ from elspeth.plugins.infrastructure.runtime_factory import instantiate_plugins_f
 from elspeth.plugins.transforms.llm.model_catalog import read_openrouter_catalog_snapshot_id
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from tests.fixtures.passthrough_batch_plugins import passthrough_batch_plugins
+from tests.helpers.group_loss_facts import group_loss_facts
 
 _TIMEOUT_SECONDS = 30
 
@@ -461,6 +462,10 @@ def test_branch_arriving_after_its_group_failed_is_decided_the_same_after_a_resu
     assert "scope_group_failed" in control_reasons
     assert _failure_reasons(env) == control_reasons
     assert resumed == control
+    with env["db"].connection() as resumed_conn, control_env["db"].connection() as control_conn:
+        resumed_losses = group_loss_facts(resumed_conn)
+        control_losses = group_loss_facts(control_conn)
+    assert resumed_losses == control_losses
 
 
 def test_stop_inside_the_last_claim_that_loses_a_branch_stamps_the_derived_status(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

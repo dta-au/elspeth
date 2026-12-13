@@ -16,8 +16,8 @@ same order every time at one worker. Each such run must be one of:
 Anything else is a silent difference.
 
 A second question is asked at each stop: did the run end interrupted with
-nothing left to do? A stop that finds every row decided and every sink row
-written has prevented nothing.
+nothing left to do? This requires the control's outcomes, verdicts, sink rows,
+and loss facts, including adoption.
 
 Every run here has one worker.
 """
@@ -52,6 +52,7 @@ from elspeth.engine.admission import WorkPrevented
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.llm.model_catalog import read_openrouter_catalog_snapshot_id
 from elspeth.plugins.transforms.value_transform import ValueTransform
+from tests.helpers.group_loss_facts import group_loss_facts
 from tests.integration.pipeline.test_barrier_hold_payload import _COLLECTOR_ARM, build_pipeline
 from tests.integration.pipeline.test_stop_after_all_work import _PIPELINE, _ROWS
 from tests.integration.pipeline.test_terminal_coalesce_in_unbound_fork import _build as build_fork_pipeline
@@ -117,7 +118,7 @@ def _status(env: dict[str, Any]) -> str:
 
 
 def _signature(env: dict[str, Any], root: Path) -> tuple[Any, ...]:
-    """What a reader of the finished run sees: status, terminal outcomes, group verdicts, sink rows."""
+    """Compare run status, terminal outcomes, group verdicts, sink rows and group losses."""
     with env["db"].connection() as conn:
         outcomes = sorted(
             Counter(
@@ -128,12 +129,13 @@ def _signature(env: dict[str, Any], root: Path) -> tuple[Any, ...]:
             ).items()
         )
         verdicts = sorted(str(reason) for (reason,) in conn.execute(select(collector_group_failures_table.c.failure_reason)).all())
+        losses = group_loss_facts(conn)
     sinks = {
         path.name: sorted(path.read_text().splitlines())
         for path in sorted(root.glob("*.jsonl"))
         if path.name not in {"docs.jsonl", "input.jsonl"}
     }
-    return _status(env), tuple(outcomes), tuple(verdicts), tuple(sorted(sinks.items()))
+    return _status(env), tuple(outcomes), tuple(verdicts), tuple(sorted(sinks.items())), losses
 
 
 def _cancellation_reasons(env: dict[str, Any]) -> Counter[str]:

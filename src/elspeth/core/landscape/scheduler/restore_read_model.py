@@ -996,14 +996,14 @@ class BarrierRestoreReadModel:
             )
         return nodes[0] if nodes else None
 
-    def collector_group_failure_node(self, *, run_id: str, group_id: str) -> str | None:
-        """The collector node of one group's recorded failure, or ``None`` when it has none."""
-        query = select(collector_group_failures_table.c.collector_node_id).where(
+    def collector_group_failure_node(self, *, run_id: str, group_id: str) -> tuple[str, str] | None:
+        """The collector node and reason of one group's recorded failure, if present."""
+        query = select(collector_group_failures_table.c.collector_node_id, collector_group_failures_table.c.failure_reason).where(
             collector_group_failures_table.c.run_id == run_id,
             collector_group_failures_table.c.group_id == group_id,
         )
         row = self._ops.execute_fetchone(query)
-        return None if row is None else str(row.collector_node_id)
+        return None if row is None else (str(row.collector_node_id), str(row.failure_reason))
 
     def collector_group_failures(self, *, run_id: str) -> tuple[tuple[str, str], ...]:
         """``(group_id, collector_node_id)`` for every recorded collector group failure in one run."""

@@ -610,15 +610,21 @@ class BarrierIntakeCoordinator:
         writes it before the verdict is ever staged). Counting those would
         record an interruption for a stop that prevented nothing.
         """
+        if self._group_failure_repark_owed:
+            self._repark_restored_group_failures()
         owed = 0
         for closer_name, group_id in self._failed_group_notes:
             if self._binding_for_closer_name(closer_name) is None:
                 continue
-            enclosing = self._enclosing_bound_frame(group_id)
+            enclosing = self._settlement.enclosing_frame(
+                run_id=self._run_id,
+                opener_token_id=self._settlement.opener_token_id(run_id=self._run_id, group_id=group_id),
+                closer_for_frame=self._registered_closer_for_frame,
+            )
             if enclosing is None:
                 continue
-            frame, binding = enclosing
-            lost = self._settlement.lost_members(run_id=self._run_id, closer_name=binding.closer_name, group_id=frame.group_id)
+            frame, enclosing_closer = enclosing
+            lost = self._settlement.lost_members(run_id=self._run_id, closer_name=enclosing_closer, group_id=frame.group_id)
             if frame.member_key not in lost:
                 owed += 1
         return owed
@@ -1537,20 +1543,22 @@ class BarrierIntakeCoordinator:
     def _repark_restored_group_failures(self) -> None:
         """Park again every failed group whose enclosing member a restore finds without its loss.
 
-        Runs once, at the top of the first intake pass after a restore. The
-        candidates are read from the audit record by the same reads the
-        resume entry gate used to accept those members, so the gate and this
-        restore cannot disagree; ``_finish_intake_pass`` then stages each one
-        through the usual roster, opener and natural-key checks. A verdict the
+        Runs once, at first intake or at the owed-work count if shutdown
+        comes first. The candidates are read from the audit record.
+        ``_finish_intake_pass`` then stages each one through the usual roster,
+        opener and natural-key checks. A verdict the
         coalesce restore sweep parks as well lands on the same key. The
         reason is not used by staging.
         """
         self._group_failure_repark_owed = False
+        bindings = group_binding_view_from_bindings(self._group_bindings.bindings)
+        if not bindings.fork_branch_closers or not (bindings.coalesce_closer_nodes or bindings.collector_closer_nodes):
+            return
         if not isinstance(self._barrier_restore_reads, BarrierRestoreReadModel):
             raise OrchestrationInvariantError("Re-parking restored group failures requires the barrier restore read model")
         failed = self._settlement.failed_groups(
             run_id=self._run_id,
-            bindings=group_binding_view_from_bindings(self._group_bindings.bindings),
+            bindings=bindings,
             restore=self._barrier_restore_reads,
         )
         for group in failed:
@@ -1624,7 +1632,7 @@ class BarrierIntakeCoordinator:
         self.note_group_failed(closer_name=closer_name, group_id=group_id, reason=reason)
 
     def _binding_for_closer_name(self, closer_name: str) -> GroupBinding | None:
-        """The FAILED group's own binding (spec §7 rule 1: a closer closes at
+        """The binding for a closer (spec §7 rule 1: a closer closes at
         most one group, so ``closer_name`` resolves at most one binding).
         ``None`` means this build's registry carries no binding for the
         closer at all — a bare legacy processor wired only through
@@ -1648,31 +1656,10 @@ class BarrierIntakeCoordinator:
             run_id=self._run_id, closer_name=closer_name, group_id=group_id, kind=binding.kind, fork_roster=binding.member_roster
         )
 
-    def _enclosing_bound_frame(self, group_id: str) -> tuple[LineageFrame, GroupBinding] | None:
-        """The ENCLOSING bound frame for a failed group (spec §6.3 item 3):
-        read any member token's durable lineage frames, drop the failed
-        group's own frame, walk the remainder innermost-first to the first
-        BOUND frame. `None` means outermost — today's behaviour verbatim
-        (ruling 19)."""
-        witness_token_id = self._execution.any_member_token_for_group(run_id=self._run_id, group_id=group_id)
-        if witness_token_id is None:
-            raise AuditIntegrityError(
-                f"Escalation for group {group_id!r} (run {self._run_id!r}) found no token_lineage_frames "
-                "witness — the ledger references a group the audit trail never minted."
-            )
-        full_path = self._data_flow.load_lineage_paths(self._run_id, [witness_token_id])[witness_token_id]
-        own_frame_indexes = [i for i, frame in enumerate(full_path) if frame.group_id == group_id]
-        if not own_frame_indexes:
-            raise AuditIntegrityError(
-                f"Escalation for group {group_id!r} (run {self._run_id!r}): witness token {witness_token_id!r} was "
-                f"selected BY membership of that group, yet its loaded lineage path carries no frame for it "
-                f"({full_path!r}) — token_lineage_frames disagrees with itself."
-            )
-        for frame in reversed(full_path[: own_frame_indexes[0]]):
-            binding = self._group_bindings.binding_for(frame)
-            if binding is not None:
-                return frame, binding
-        return None
+    def _registered_closer_for_frame(self, frame: LineageFrame) -> str | None:
+        """The intake registry resolves fork branches and registered expand groups."""
+        binding = self._group_bindings.binding_for(frame)
+        return None if binding is None else binding.closer_name
 
     def _escalated_member_token_id(self, *, failed_group_id: str, enclosing: LineageFrame) -> str:
         """The ONE token identity an escalated loss is recorded against
@@ -1737,11 +1724,18 @@ class BarrierIntakeCoordinator:
                 continue
             if not self._group_roster_settled(closer_name=closer_name, group_id=group_id, binding=failed_binding):
                 continue
-            enclosing = self._enclosing_bound_frame(group_id)
+            enclosing = self._settlement.enclosing_frame(
+                run_id=self._run_id,
+                opener_token_id=self._settlement.opener_token_id(run_id=self._run_id, group_id=group_id),
+                closer_for_frame=self._registered_closer_for_frame,
+            )
             if enclosing is None:
                 del self._failed_group_notes[(closer_name, group_id)]
                 continue  # outermost: declared terminal handling already ran (ruling 19)
-            frame, binding = enclosing
+            frame, enclosing_closer = enclosing
+            binding = self._binding_for_closer_name(enclosing_closer)
+            if binding is None:
+                raise OrchestrationInvariantError(f"Enclosing closer {enclosing_closer!r} has no group binding.")
             spec = GroupLossSpec(
                 closer_name=binding.closer_name,
                 group_id=frame.group_id,
