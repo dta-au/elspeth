@@ -21,7 +21,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer._state_json import thaw_composition_column
 from elspeth.web.composer.state import CompositionRestoreError, CompositionState
 from elspeth.web.composer.yaml_generator import LoweredPipelineDocument, generate_pipeline_dict
-from elspeth.web.interpretation_state import refuse_unregistered_stored_decision_reviews
+from elspeth.web.interpretation_state import refuse_unregistered_stored_decision_pipeline, refuse_unregistered_stored_decision_reviews
 from elspeth.web.sessions.protocol import CompositionStateRecord
 
 
@@ -128,6 +128,16 @@ def require_copyable_state(record: CompositionStateRecord) -> None:
     except CompositionRestoreError as exc:
         raise AuditIntegrityError("Saved composition state cannot be copied") from exc
     refuse_unregistered_stored_decision_reviews(state)
+
+
+def refuse_unregistered_stored_decision_record(record: CompositionStateRecord) -> None:
+    """Refuse a stored composition state record whose raw nodes or sources hold an unregistered decision review.
+
+    Reads the record's stored component JSON without restoring the whole
+    state, so a reader that does not otherwise hydrate the record (a fork
+    point, a revert target, an attested checkpoint) observes the review.
+    """
+    refuse_unregistered_stored_decision_pipeline({"nodes": record.nodes, "sources": record.sources})
 
 
 def pipeline_dict_from_record(record: CompositionStateRecord) -> LoweredPipelineDocument:

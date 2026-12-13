@@ -1986,7 +1986,12 @@ async def test_reverting_to_an_earlier_release_checkpoint_answers_the_earlier_re
     # An older checkpoint is the state an earlier release wrote; the head is
     # clean. Copying the checkpoint forward would carry the unregistered
     # decision review into a new head, so the revert is refused as an earlier
-    # release's session and the clean head stays.
+    # release's session and the clean head stays. The refusal comes before an
+    # operation is reserved, so a repeat of the same operation id answers the
+    # same 409 and no operation row exists.
+    from sqlalchemy import func, select
+
+    from elspeth.web.sessions.models import session_operation_receipts_table
     from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL, earlier_release_state_dict
 
     app, service = _make_app(tmp_path)
@@ -2013,19 +2018,24 @@ async def test_reverting_to_an_earlier_release_checkpoint_answers_the_earlier_re
         provenance="session_seed",
     )
 
+    revert = {"operation_id": str(uuid.uuid4()), "state_id": str(target.id)}
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.post(
-            f"/api/sessions/{session.id}/state/revert",
-            json={"operation_id": str(uuid.uuid4()), "state_id": str(target.id)},
-        )
+        first = await client.post(f"/api/sessions/{session.id}/state/revert", json=revert)
+        repeat = await client.post(f"/api/sessions/{session.id}/state/revert", json=revert)
 
-    assert response.status_code == 409, response.text
-    body = response.json()
-    assert type(body["detail"].pop("request_id")) is str
-    assert body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
+    assert first.status_code == 409, first.text
+    first_body = first.json()
+    assert type(first_body["detail"].pop("request_id")) is str
+    assert first_body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
+    assert repeat.status_code == 409, repeat.text
+    repeat_body = repeat.json()
+    assert type(repeat_body["detail"].pop("request_id")) is str
+    assert repeat_body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
     current = await service.get_current_state(session.id)
     assert current is not None and current.id == head.id
     assert [record.id for record in await service.get_state_versions(session.id)] == [target.id, head.id]
+    with app.state.session_engine.connect() as conn:
+        assert conn.execute(select(func.count()).select_from(session_operation_receipts_table)).scalar_one() == 0
 
 
 @pytest.mark.asyncio

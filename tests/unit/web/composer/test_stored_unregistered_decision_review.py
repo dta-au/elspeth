@@ -174,17 +174,13 @@ def _surfacing() -> InterpretationSurfacing:
     )
 
 
-@pytest.mark.parametrize("cohort", ["committed-head", "accepted-head"])
-def test_review_cohort_preparation_refuses_a_stored_earlier_release_review(cohort: str) -> None:
+def test_accepted_head_cohort_preparation_refuses_a_stored_earlier_release_review() -> None:
     # The accepted-head cohort skips sites it cannot surface; this one is
-    # refused instead, never skipped.
-    surfacing = _surfacing()
-    prepare = {
-        "committed-head": surfacing.prepare_pending_interpretation_reviews,
-        "accepted-head": surfacing.prepare_surfaceable_pending_interpretation_reviews,
-    }[cohort]
+    # refused instead, never skipped. (The committed-head cohort is prepared
+    # for a planner candidate or for a replayed head its caller has already
+    # checked; the replay refusal is pinned at the accept route.)
     with pytest.raises(UnregisteredStoredDecisionReviewError) as raised:
-        prepare(_stored_state())
+        _surfacing().prepare_surfaceable_pending_interpretation_reviews(_stored_state())
     _assert_refused(raised, EARLIER_RELEASE_NODE_ID)
 
 

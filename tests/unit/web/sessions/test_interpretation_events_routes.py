@@ -35,6 +35,7 @@ from elspeth.contracts.composer_interpretation import (
     InterpretationSource,
 )
 from elspeth.contracts.enums import CreationModality
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.canonical import stable_hash
 from elspeth.web.app import create_app
@@ -1747,3 +1748,54 @@ async def test_a_new_head_while_an_earlier_release_event_is_pending_is_refused_n
     (event,) = await service.list_interpretation_events(session_id, status="all")
     assert event.choice is InterpretationChoice.PENDING
     assert _state_ids(test_client, session_id) == [str(seeded["state"].id)]
+
+
+@pytest.mark.asyncio
+async def test_resolving_a_pending_event_without_a_term_fails_closed_as_corrupt(test_client: TestClient) -> None:
+    # The schema requires a pending event's term. A row without one is
+    # corrupt stored data, so the resolve fails closed instead of skipping the
+    # earlier-release check and resolving it.
+    seeded = await _seed_earlier_release_review(test_client)
+    session_id = seeded["session_id"]
+    states_before = _state_ids(test_client, session_id)
+    raw = test_client.app.state.phase3_engine.raw_connection()
+    try:
+        cursor = raw.cursor()
+        try:
+            cursor.execute("PRAGMA ignore_check_constraints=ON")
+            cursor.execute("UPDATE interpretation_events SET user_term = NULL WHERE id = ?", (str(seeded["event_id"]),))
+            raw.commit()
+            cursor.execute("PRAGMA ignore_check_constraints=OFF")
+            raw.commit()
+        finally:
+            cursor.close()
+    finally:
+        raw.close()
+
+    service: SessionServiceImpl = test_client.app.state.session_service
+
+    # The route's event listing already refuses the row when it builds the
+    # owned record; the resolve itself must refuse it too, not skip it.
+    with pytest.raises(ValueError, match="violates row shape"):
+        await _post(
+            test_client,
+            f"/api/sessions/{session_id}/interpretations/{seeded['event_id']}/resolve",
+            json={"choice": "accepted_as_drafted"},
+        )
+    with pytest.raises(AuditIntegrityError, match="violates the row-shape contract"):
+        await service.resolve_interpretation_event(
+            session_id=session_id,
+            event_id=seeded["event_id"],
+            choice=InterpretationChoice.ACCEPTED_AS_DRAFTED,
+            amended_value=None,
+            actor="user:alice",
+            runtime_model_identifier="anthropic/claude-sonnet-4-7",
+            runtime_model_version="2026-05-02",
+        )
+
+    with test_client.app.state.phase3_engine.connect() as conn:
+        (choice,) = conn.execute(
+            select(interpretation_events_table.c.choice).where(interpretation_events_table.c.id == str(seeded["event_id"]))
+        ).one()
+    assert choice == InterpretationChoice.PENDING.value
+    assert _state_ids(test_client, session_id) == states_before

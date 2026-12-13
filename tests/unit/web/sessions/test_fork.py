@@ -1227,6 +1227,130 @@ class TestForkEndpoint:
         assert len(await service.list_sessions("alice", "local")) == 1
 
     @pytest.mark.asyncio
+    async def test_fork_from_an_earlier_release_checkpoint_answers_and_repeats_the_earlier_release_409(self, tmp_path) -> None:
+        """The fork point's checkpoint holds a decision review an earlier release wrote, with a term this release does not register.
+
+        The fork is refused as an earlier release's session before an operation
+        is reserved, so the first request and a repeat of the same operation id
+        both answer the earlier-release 409; no child session and no operation
+        row exist.
+        """
+        from elspeth.web.middleware.request_id import RequestIdMiddleware
+        from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL, earlier_release_state_dict
+        from tests.unit.web.sessions.test_routes import _install_earlier_release_handler
+
+        app, service, _blob_service = _make_fork_app(tmp_path)
+        app.add_middleware(RequestIdMiddleware)
+        _install_earlier_release_handler(app, tmp_path)
+        session = await service.create_session("alice", "Earlier release", "local")
+        data = earlier_release_state_dict()
+        saved = await service.save_composition_state(
+            session.id,
+            CompositionStateData(
+                sources=data["sources"],
+                nodes=data["nodes"],
+                edges=data["edges"],
+                outputs=data["outputs"],
+                metadata_=data["metadata"],
+                is_valid=False,
+            ),
+            provenance="session_seed",
+        )
+        message = await service.add_message(
+            session.id, "user", "Continue the draft", composition_state_id=saved.id, writer_principal="route_user_message"
+        )
+        body = {"operation_id": str(uuid.uuid4()), "from_message_id": str(message.id), "new_message_content": "Continue differently"}
+        client = TestClient(app)
+        first = client.post(f"/api/sessions/{session.id}/fork", json=body)
+        repeat = client.post(f"/api/sessions/{session.id}/fork", json=body)
+
+        assert first.status_code == 409, first.text
+        first_detail = first.json()["detail"]
+        assert type(first_detail.pop("request_id")) is str
+        assert first_detail == EARLIER_RELEASE_PUBLIC_DETAIL
+        assert repeat.status_code == 409, repeat.text
+        repeat_detail = repeat.json()["detail"]
+        assert type(repeat_detail.pop("request_id")) is str
+        assert repeat_detail == EARLIER_RELEASE_PUBLIC_DETAIL
+        assert len(await service.list_sessions("alice", "local")) == 1
+        with service._engine.connect() as conn:
+            assert conn.execute(select(func.count()).select_from(session_operation_receipts_table)).scalar_one() == 0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("damage", ["unreadable_envelope", "cross_session_checkpoint"])
+    async def test_fork_from_a_damaged_checkpoint_answers_and_repeats_the_audit_integrity_500(self, tmp_path, damage: str) -> None:
+        """The fork point's checkpoint is unreadable, or belongs to another session.
+
+        The fork route reads the checkpoint before an operation is reserved, so
+        the damaged row fails closed with the audit-integrity 500 on the first
+        request and on a repeat of the same operation id; no child session and
+        no operation row exist.
+        """
+        from contextlib import ExitStack
+
+        from elspeth.web.app import create_app
+        from elspeth.web.middleware.request_id import RequestIdMiddleware
+        from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
+
+        app, service, _blob_service = _make_fork_app(tmp_path)
+        app.add_middleware(RequestIdMiddleware)
+        handler_settings = app.state.settings.model_copy(
+            update={"data_dir": tmp_path / "handler-owner", "composer_boot_probe_enabled": False}
+        )
+        handler_app = create_app(handler_settings, process_watchdog_factory=OwnedTestProcessWatchdog)
+        with ExitStack() as cleanup:
+            cleanup.callback(handler_app.state.readiness_probe_runner.close)
+            cleanup.callback(handler_app.state._session_engine_finalizer)
+            cleanup.callback(handler_app.state._auth_audit_finalizer)
+            app.add_exception_handler(AuditIntegrityError, handler_app.exception_handlers[AuditIntegrityError])
+        session = await service.create_session("alice", "Damaged", "local")
+        if damage == "unreadable_envelope":
+            saved = await service.save_composition_state(
+                session.id, CompositionStateData(metadata_={"name": "Draft", "description": ""}), provenance="session_seed"
+            )
+            message = await service.add_message(
+                session.id, "user", "Continue the draft", composition_state_id=saved.id, writer_principal="route_user_message"
+            )
+            with service._engine.begin() as conn:
+                conn.execute(
+                    update(composition_states_table)
+                    .where(composition_states_table.c.id == str(saved.id))
+                    .values(edges={"_version": True, "data": []})
+                )
+        else:
+            other = await service.create_session("alice", "Other", "local")
+            foreign = await service.save_composition_state(
+                other.id, CompositionStateData(metadata_={"name": "Foreign", "description": ""}), provenance="session_seed"
+            )
+            message = await service.add_message(session.id, "user", "Continue the draft", writer_principal="route_user_message")
+            raw = service._engine.raw_connection()
+            try:
+                cursor = raw.cursor()
+                try:
+                    cursor.execute("PRAGMA foreign_keys=OFF")
+                    cursor.execute("UPDATE chat_messages SET composition_state_id = ? WHERE id = ?", (str(foreign.id), str(message.id)))
+                    raw.commit()
+                    cursor.execute("PRAGMA foreign_keys=ON")
+                    raw.commit()
+                finally:
+                    cursor.close()
+            finally:
+                raw.close()
+        body = {"operation_id": str(uuid.uuid4()), "from_message_id": str(message.id), "new_message_content": "Continue differently"}
+        client = TestClient(app, raise_server_exceptions=False)
+        first = client.post(f"/api/sessions/{session.id}/fork", json=body)
+        repeat = client.post(f"/api/sessions/{session.id}/fork", json=body)
+
+        assert first.status_code == 500, first.text
+        assert first.json()["error_type"] == "audit_integrity_error"
+        assert repeat.status_code == 500, repeat.text
+        assert repeat.json()["error_type"] == "audit_integrity_error"
+        expected_sessions = 1 if damage == "unreadable_envelope" else 2
+        assert len(await service.list_sessions("alice", "local")) == expected_sessions
+        with service._engine.connect() as conn:
+            assert conn.execute(select(func.count()).select_from(session_operation_receipts_table)).scalar_one() == 0
+
+    @pytest.mark.asyncio
     async def test_partial_copy_stale_worker_takeover_completes_without_stale_cleanup(self, tmp_path) -> None:
         """A worker fenced after one copy joins the takeover winner without compensating it."""
 

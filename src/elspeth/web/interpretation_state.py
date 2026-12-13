@@ -405,6 +405,12 @@ class InterpretationReviewCapacityError(ValueError):
         self.kind = kind
 
 
+# The one public answer for a session an earlier release recorded: the 409
+# detail code and message every route uses, whichever stored data refused it.
+EARLIER_RELEASE_SESSION_CODE: Final = "session_conversation_earlier_release"
+EARLIER_RELEASE_SESSION_MESSAGE: Final = "This session was recorded by an earlier release. Start a new session to continue in this release."
+
+
 class UnregisteredStoredDecisionReviewError(Exception):
     """A STORED pipeline-decision review names a user term this release does not register.
 
@@ -426,8 +432,8 @@ class UnregisteredStoredDecisionReviewError(Exception):
     failure answers 500.
     """
 
-    code: ClassVar[str] = "session_conversation_earlier_release"
-    public_message: ClassVar[str] = "This session was recorded by an earlier release. Start a new session to continue in this release."
+    code: ClassVar[str] = EARLIER_RELEASE_SESSION_CODE
+    public_message: ClassVar[str] = EARLIER_RELEASE_SESSION_MESSAGE
 
     def __init__(self, *, component_id: str | None, user_term: str) -> None:
         super().__init__(
@@ -504,16 +510,12 @@ def refuse_unregistered_stored_decision_reviews(state: CompositionState) -> None
     carried forward by this release. Call it where a STORED state is loaded or
     read as the previous state, never on a state built from a planner proposal.
     """
-    refuse_unregistered_stored_decision_review_refs(
-        (
-            *(
-                ref
-                for source_name, source in state.sources.items()
-                for ref in stored_decision_review_refs(source.options, component_id=source_component_id(source_name))
-            ),
-            *(ref for node in state.nodes for ref in stored_decision_review_refs(node.options, component_id=node.id)),
+    for source_name, source in state.sources.items():
+        refuse_unregistered_stored_decision_review_refs(
+            stored_decision_review_refs(source.options, component_id=source_component_id(source_name))
         )
-    )
+    for node in state.nodes:
+        refuse_unregistered_stored_decision_review_refs(stored_decision_review_refs(node.options, component_id=node.id))
 
 
 @observation_boundary(
@@ -533,26 +535,24 @@ def _stored_pipeline_decision_review_refs(pipeline: object) -> tuple[StoredDecis
     """Parse raw stored pipeline JSON into owned references to its pipeline_decision reviews."""
     if not isinstance(pipeline, Mapping):
         return ()
+    components: list[tuple[str | None, object]] = []
     nodes = pipeline["nodes"] if "nodes" in pipeline else None
+    if isinstance(nodes, (list, tuple)):
+        for node in nodes:
+            node_id = node["id"] if isinstance(node, Mapping) and "id" in node and isinstance(node["id"], str) else None
+            components.append((node_id, node))
+    if "source" in pipeline:
+        components.append((SOURCE_COMPONENT_ID, pipeline["source"]))
     sources = pipeline["sources"] if "sources" in pipeline else None
-    components: list[tuple[str | None, object]] = [
-        *(
-            (node["id"] if isinstance(node, Mapping) and "id" in node and isinstance(node["id"], str) else None, node)
-            for node in (nodes if isinstance(nodes, (list, tuple)) else ())
-        ),
-        *(((SOURCE_COMPONENT_ID, pipeline["source"]),) if "source" in pipeline else ()),
-        *(
-            (source_component_id(name), spec)
-            for name, spec in (sources.items() if isinstance(sources, Mapping) else ())
-            if isinstance(name, str)
-        ),
-    ]
-    return tuple(
-        ref
-        for component_id, component in components
-        if isinstance(component, Mapping) and "options" in component
-        for ref in stored_decision_review_refs(component["options"], component_id=component_id)
-    )
+    if isinstance(sources, Mapping):
+        for name, spec in sources.items():
+            if isinstance(name, str):
+                components.append((source_component_id(name), spec))
+    refs: list[StoredDecisionReviewRef] = []
+    for component_id, component in components:
+        if isinstance(component, Mapping) and "options" in component:
+            refs.extend(stored_decision_review_refs(component["options"], component_id=component_id))
+    return tuple(refs)
 
 
 def refuse_unregistered_stored_decision_pipeline(pipeline: object) -> None:

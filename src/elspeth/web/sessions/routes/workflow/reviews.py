@@ -33,6 +33,7 @@ from elspeth.web.coordination.review_authority import (
     SessionNotOwnedByRequester,
     StateNotInSession,
 )
+from elspeth.web.sessions.converters import refuse_unregistered_stored_decision_record
 from elspeth.web.sessions.protocol import CompositionStateNotFoundError, CompositionStateRecord, SessionServiceProtocol
 from elspeth.web.sessions.routes._helpers import _verify_session_ownership
 from elspeth.web.validation import reject_credential_material
@@ -269,6 +270,10 @@ def create_reviews_router() -> APIRouter:
             state = await service.get_state(UUID(pointer.state_id), visible_session_id=UUID(pointer.session_id))
         except CompositionStateNotFoundError as exc:
             raise _refused(StateNotInSession("State not found")) from exc
+        # An attestation is a durable record over this checkpoint. One holding
+        # a decision review this release does not register is an earlier
+        # release's session, refused before anything is attested.
+        refuse_unregistered_stored_decision_record(state)
         digest = review_payload_digest(state)
         recorder = _recorder(request)
         provider = _settings(request).auth_provider

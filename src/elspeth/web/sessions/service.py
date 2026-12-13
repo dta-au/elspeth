@@ -183,7 +183,12 @@ from elspeth.web.sessions.composer_operations import (
     ComposerOperationRecord,
     ComposerOperationRunning,
 )
-from elspeth.web.sessions.converters import require_copyable_state, state_from_committed_record, state_from_record
+from elspeth.web.sessions.converters import (
+    refuse_unregistered_stored_decision_record,
+    require_copyable_state,
+    state_from_committed_record,
+    state_from_record,
+)
 from elspeth.web.sessions.dead_site_supersession import supersede_dead_site_pending_interpretation_events
 from elspeth.web.sessions.fork_custody import (
     _fork_blob_plan_content,
@@ -5464,11 +5469,15 @@ class SessionServiceImpl:
                 kind = InterpretationKind(event_row.kind)
                 # A stored decision review whose term this release does not
                 # register cannot be resolved: refuse the session, typed,
-                # before any other check reads the event.
-                if type(event_row.user_term) is str:
-                    refuse_unregistered_stored_decision_review(
-                        kind=kind, user_term=event_row.user_term, component_id=event_row.affected_node_id
+                # before any other check reads the event. A pending event
+                # without a text term is corrupt stored data and fails closed.
+                if type(event_row.user_term) is not str:
+                    raise AuditIntegrityError(
+                        f"resolve_interpretation_event: pending event {eid!r} violates the row-shape contract: it has no user term"
                     )
+                refuse_unregistered_stored_decision_review(
+                    kind=kind, user_term=event_row.user_term, component_id=event_row.affected_node_id
+                )
                 if choice is InterpretationChoice.AMENDED and kind in {
                     InterpretationKind.INVENTED_SOURCE,
                     InterpretationKind.LLM_PROMPT_TEMPLATE,
@@ -5540,7 +5549,7 @@ class SessionServiceImpl:
                 # refuses the session the same way. The raw components are
                 # read, so a malformed sibling this resolve leaves untouched
                 # stays its own reader's concern.
-                refuse_unregistered_stored_decision_pipeline({"nodes": state_record.nodes, "sources": state_record.sources})
+                refuse_unregistered_stored_decision_record(state_record)
                 surfacing_state_record: CompositionStateRecord | None = None
                 if event_row.composition_state_id is not None:
                     surfacing_state_row = conn.execute(
@@ -7084,6 +7093,24 @@ class SessionServiceImpl:
                     raise AuditIntegrityError("Recovery admission head differs from the bound base verified under this COMPOSE lease")
                 if type(version) is not int or version < (1 if head is not None else 0):
                     raise AuditIntegrityError("Recovery admission has invalid head version")
+                # A pending decision event is stored data the turn would surface
+                # and settle. One whose term this release does not register
+                # refuses the session here, before any provider call, even when
+                # the head no longer holds the review row.
+                for event in conn.execute(
+                    select(interpretation_events_table.c.affected_node_id, interpretation_events_table.c.user_term)
+                    .where(
+                        interpretation_events_table.c.session_id == sid,
+                        interpretation_events_table.c.choice == InterpretationChoice.PENDING.value,
+                        interpretation_events_table.c.kind == InterpretationKind.PIPELINE_DECISION.value,
+                    )
+                    .order_by(interpretation_events_table.c.created_at, interpretation_events_table.c.id)
+                ):
+                    if type(event.user_term) is not str:
+                        raise AuditIntegrityError("Recovery admission found a pending decision event without a user term")
+                    refuse_unregistered_stored_decision_review(
+                        kind=InterpretationKind.PIPELINE_DECISION, user_term=event.user_term, component_id=event.affected_node_id
+                    )
                 parks = []
                 for row in conn.execute(
                     select(composition_graph_parks_table.c.id, composition_graph_parks_table.c.state_id, composition_states_table.c.version)
@@ -7113,6 +7140,14 @@ class SessionServiceImpl:
                                 composition_states_table.c.session_id == sid,
                             )
                         ).one()
+                        # The turn seeds from this head. A readable stored
+                        # decision review whose term this release does not
+                        # register refuses the session (earlier release) here,
+                        # before damaged data elsewhere in the head can route the
+                        # turn to recovery and before any provider call.
+                        refuse_unregistered_stored_decision_pipeline(
+                            {"nodes": self._unwrap_envelope(row.nodes), "sources": self._unwrap_envelope(row.sources)}
+                        )
                         record = self._row_to_state_record(row)
                         if not qualify_editable_checkpoint(state_from_record(record)).eligible:
                             raise ValueError("Stored graph cannot be reconstructed as an editable draft")
@@ -7142,13 +7177,7 @@ class SessionServiceImpl:
                     effective_completion_gates=effective_gates,
                 )
 
-        admission = cast(GraphRecoveryAdmission, await self._run_sync(_sync))
-        # The turn seeds from this head. A stored decision review whose term
-        # this release does not register refuses the session (earlier release)
-        # here, before the turn writes its user row or calls any provider.
-        if admission.record is not None:
-            refuse_unregistered_stored_decision_pipeline({"nodes": admission.record.nodes, "sources": admission.record.sources})
-        return admission
+        return cast(GraphRecoveryAdmission, await self._run_sync(_sync))
 
     async def prepare_graph_recovery(
         self,

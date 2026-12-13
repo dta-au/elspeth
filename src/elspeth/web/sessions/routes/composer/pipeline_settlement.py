@@ -28,6 +28,7 @@ from elspeth.web.composer.pipeline_commit import (
 from elspeth.web.composer.protocol import PipelineCommitIntent
 from elspeth.web.composer.state import ValidationSummary
 from elspeth.web.execution.completion_gates import completion_gates_meta_from_facts
+from elspeth.web.interpretation_state import refuse_unregistered_stored_decision_reviews
 from elspeth.web.required_work import (
     RequiredAuthorityKind,
     RequiredWorkAuthority,
@@ -356,7 +357,12 @@ async def _settle_pipeline_proposal_under_compose_lock(
         )
         validation_ticket = proposal_work.reserve(RequiredWorkSource.PREPARATION_VALIDATION_PRODUCER)
         try:
-            prepared_interpretations = services.interpretation_surfacing.prepare_pending_interpretation_reviews(_state_from_record(state))
+            committed_state = _state_from_record(state)
+            # The replayed head is stored data: a decision review in it whose
+            # term this release does not register refuses the session as
+            # recorded by an earlier release before its cohort is prepared.
+            refuse_unregistered_stored_decision_reviews(committed_state)
+            prepared_interpretations = services.interpretation_surfacing.prepare_pending_interpretation_reviews(committed_state)
         except BaseException as exc:
             validation_ticket.complete_owned(exc)
             raise

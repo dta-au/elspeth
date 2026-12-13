@@ -874,11 +874,9 @@ class InterpretationSurfacing:
     def prepare_pending_interpretation_reviews(self, state: CompositionState) -> tuple[PreparedInterpretationEventDraft, ...]:
         """Freeze the planner candidate's review cohort before its atomic write.
 
-        A committed head replayed here is stored data: a decision review in it
-        whose term this release does not register refuses the session as
-        recorded by an earlier release, before the unsurfaceable-site check.
+        The state is a planner candidate or, on replay, a committed head the
+        caller has already checked as stored data.
         """
-        refuse_unregistered_stored_decision_reviews(state)
         if unsurfaceable_pending_interpretation_review_sites(state):
             raise InvariantError("pipeline candidate has an unsurfaceable pending interpretation site")
         return prepare_pending_interpretation_event_drafts_for_state(

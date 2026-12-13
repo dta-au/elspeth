@@ -351,3 +351,35 @@ def test_cancel_only_requester_and_missing_request_returns_404(app: Any) -> None
     assert cancelled.status_code == 200 and cancelled.json()["open"] is False
     assert app.post(f"/api/reviews/{request_id}/cancel").json()["detail"]["error_type"] == "review_request_already_closed"
     assert _attest(app, "missing").status_code == 404
+
+
+def test_attesting_an_earlier_release_checkpoint_answers_the_earlier_release_409(app: Any, tmp_path: Any) -> None:
+    """The requested checkpoint holds a decision review an earlier release wrote, with a term this release does not register.
+
+    An attestation is a durable record over that checkpoint, so it is refused
+    with the earlier-release 409 before any attestation row or audit record.
+    """
+    from elspeth.web.middleware.request_id import RequestIdMiddleware
+    from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL, earlier_release_state_dict
+    from tests.unit.web.sessions.test_routes import _install_earlier_release_handler
+
+    app.app.add_middleware(RequestIdMiddleware)
+    _install_earlier_release_handler(app.app, tmp_path)
+    data = earlier_release_state_dict()
+    with app.app.state.phase3_engine.begin() as conn:
+        conn.execute(
+            composition_states_table.update()
+            .where(composition_states_table.c.id == STATE)
+            .values(sources=envelope_state_column(data["sources"]), nodes=envelope_state_column(data["nodes"]))
+        )
+    request_id = _request(app).json()["request_id"]
+
+    refused = _attest(app, request_id)
+
+    assert refused.status_code == 409, refused.text
+    detail = refused.json()["detail"]
+    assert type(detail.pop("request_id")) is str
+    assert detail == EARLIER_RELEASE_PUBLIC_DETAIL
+    assert [name for name, _ in app.app.state.auth_audit_recorder.calls] == ["requested"]
+    with app.app.state.phase3_engine.connect() as conn:
+        assert conn.execute(select(review_attestations_table)).all() == []

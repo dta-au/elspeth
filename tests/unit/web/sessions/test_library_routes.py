@@ -245,6 +245,53 @@ def test_publish_without_compartment_returns_named_refusal(
     assert events == []
 
 
+def test_publishing_an_earlier_release_head_answers_the_earlier_release_409_before_any_library_write(
+    library_client: tuple[SyncASGITestClient, _Actor, list[str]], tmp_path: Path
+) -> None:
+    """The head holds a decision review an earlier release wrote, with a term this release does not register.
+
+    The public payload drops review rows, so the entry would lose the review.
+    Publishing is refused as an earlier release's session before the payload
+    is built, stored or recorded.
+    """
+    from elspeth.web.middleware.request_id import RequestIdMiddleware
+    from elspeth.web.sessions.protocol import CompositionStateData
+    from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL, earlier_release_state_dict
+    from tests.integration.web.conftest import _save_composition_state_with_compose_authority
+    from tests.unit.web.sessions.test_routes import _install_earlier_release_handler
+
+    client, _actor, events = library_client
+    client.app.add_middleware(RequestIdMiddleware)
+    _install_earlier_release_handler(client.app, tmp_path)
+    session_id = _seed_session_with_state(client, user_id="alice")
+    data = earlier_release_state_dict()
+    asyncio.run(
+        _save_composition_state_with_compose_authority(
+            client.app.state.session_service,
+            session_id,
+            CompositionStateData(
+                sources=data["sources"],
+                nodes=data["nodes"],
+                edges=data["edges"],
+                outputs=data["outputs"],
+                metadata_=data["metadata"],
+                is_valid=False,
+            ),
+            provenance="session_seed",
+        )
+    )
+
+    refused = client.post(f"/api/sessions/{session_id}/library/publish", json={"title": "earlier release"})
+
+    assert refused.status_code == 409, refused.text
+    detail = refused.json()["detail"]
+    assert type(detail.pop("request_id")) is str
+    assert detail == EARLIER_RELEASE_PUBLIC_DETAIL
+    assert events == []
+    with client.app.state.session_engine.connect() as conn:
+        assert conn.execute(select(func.count()).select_from(library_entries_table)).scalar_one() == 0
+
+
 @pytest.mark.parametrize(
     "document",
     [

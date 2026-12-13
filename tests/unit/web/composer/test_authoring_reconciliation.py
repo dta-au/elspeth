@@ -1261,6 +1261,37 @@ def test_unknown_pipeline_decision_user_term_fails_closed() -> None:
     assert (replaced.value.component_id, replaced.value.user_term) == ("model", "unknown-decision")
 
 
+@pytest.mark.parametrize("status", ["pending", "resolved"])
+def test_a_set_pipeline_decision_term_the_planner_proposes_over_a_clean_head_keeps_its_admission_refusal(status: str) -> None:
+    # The stored head holds no decision review. A term the planner proposes
+    # in a whole-pipeline replacement is a model mistake: the tool refuses it
+    # as invalid requirements, never as an earlier release's session, and the
+    # message never echoes the term.
+    previous = _state(nodes=(_node(plugin="passthrough", options={"schema": {"mode": "observed"}}),))
+    resolved = {"status": "resolved", "accepted_value": "approved", "accepted_artifact_hash": "b" * 64} if status == "resolved" else {}
+    planner_row = _requirement(
+        requirement_id="planner-decision",
+        kind=InterpretationKind.PIPELINE_DECISION,
+        user_term="unknown-decision",
+        **resolved,
+    )
+    proposed = _state(
+        nodes=(
+            _node(
+                plugin="passthrough",
+                options={"schema": {"mode": "observed"}, INTERPRETATION_REQUIREMENTS_KEY: [planner_row]},
+            ),
+        )
+    )
+
+    result = call_declared_tool("set_pipeline", deep_thaw(_exact_arguments(proposed).data), previous, _trained_context())
+
+    assert not result.success
+    assert result.updated_state is previous
+    assert result.validation.errors[0].error_code == "interpretation_requirements_invalid"
+    assert "unknown-decision" not in result.validation.errors[0].message
+
+
 def _reconciler_stale_hash_state() -> CompositionState:
     """A committed llm node whose resolved model-choice hash no longer matches.
 

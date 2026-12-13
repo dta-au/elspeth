@@ -2443,6 +2443,145 @@ async def test_turn_on_an_earlier_release_review_is_refused_before_any_provider_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["malformed_sibling_node", "malformed_completion_gates"])
+async def test_turn_on_an_earlier_release_review_in_a_malformed_head_is_refused_before_recovery(tmp_path: Path, damage: str) -> None:
+    """The head holds an earlier release's decision review and, elsewhere, data this release cannot read.
+
+    The unreadable part would route the turn to graph recovery, which calls the
+    provider. The readable review is observed first, so the session is refused
+    as an earlier release's before the user row is written and before either
+    the ordinary or the recovery provider call.
+    """
+    from unittest.mock import AsyncMock
+
+    from sqlalchemy import update
+
+    from elspeth.web.composer.protocol import ComposerService
+    from elspeth.web.sessions.models import composition_states_table
+    from elspeth.web.sessions.state_envelope import envelope_state_column
+
+    app, service = _make_app(tmp_path)
+    composer = _make_composer_mock()
+    composer.compose_recovery = AsyncMock(
+        spec=ComposerService.compose_recovery, side_effect=AssertionError("the recovery provider call was reached")
+    )
+    app.state.composer_service = composer
+    session = await service.create_session("alice", "Earlier release", "local")
+    data = earlier_release_state_dict()
+    with fenced_operation_context(app.state.session_engine, str(session.id)) as context:
+        head = await service.save_composition_state(
+            session.id,
+            CompositionStateData(
+                sources=data["sources"],
+                nodes=data["nodes"],
+                edges=data["edges"],
+                outputs=data["outputs"],
+                metadata_=data["metadata"],
+                is_valid=False,
+            ),
+            provenance="session_seed",
+            session_operation_context=context,
+        )
+    damaged = (
+        {"nodes": envelope_state_column([*data["nodes"], {"id": "damaged", "options": "not a mapping"}])}
+        if damage == "malformed_sibling_node"
+        else {"composer_meta": envelope_state_column({"completion_gates": {"schema_version": 999}})}
+    )
+    with app.state.session_engine.begin() as conn:
+        conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(head.id)).values(**damaged))
+    async with _running_job(app, service, session.id, kind="compose_message", content="Fix the graph.") as job:
+        with pytest.raises(UnregisteredStoredDecisionReviewError) as raised:
+            await _run(app, job)
+        assert (await _row(job)).status == "running"
+
+    composer.compose.assert_not_awaited()
+    composer.compose_recovery.assert_not_awaited()
+    assert (raised.value.component_id, raised.value.user_term) == (EARLIER_RELEASE_NODE_ID, EARLIER_RELEASE_USER_TERM)
+    assert [message for message in await service.get_messages(session.id, limit=None) if message.role == "user"] == []
+
+
+@pytest.mark.asyncio
+async def test_turn_with_a_pending_earlier_release_event_over_a_head_without_the_row_is_refused_before_any_provider_call(
+    tmp_path: Path,
+) -> None:
+    """A pending decision event an earlier release surfaced names a term this release does not register; the head lacks the row.
+
+    The turn would surface and settle that pending event, so the session is
+    refused as an earlier release's before the user row is written and before
+    the provider is called.
+    """
+    from datetime import UTC, datetime
+    from uuid import uuid4
+
+    from sqlalchemy import insert
+
+    from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind, InterpretationSource
+    from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
+    from elspeth.web.sessions.models import interpretation_events_table
+    from tests.helpers.earlier_release_reviews import earlier_release_row
+
+    app, service = _make_app(tmp_path)
+    composer = _make_composer_mock()
+    app.state.composer_service = composer
+    session = await service.create_session("alice", "Earlier release", "local")
+    data = earlier_release_state_dict()
+    for node in data["nodes"]:
+        rows = node["options"].get(INTERPRETATION_REQUIREMENTS_KEY, [])
+        node["options"][INTERPRETATION_REQUIREMENTS_KEY] = [row for row in rows if row["kind"] != "pipeline_decision"]
+    with fenced_operation_context(app.state.session_engine, str(session.id)) as context:
+        head = await service.save_composition_state(
+            session.id,
+            CompositionStateData(
+                sources=data["sources"],
+                nodes=data["nodes"],
+                edges=data["edges"],
+                outputs=data["outputs"],
+                metadata_=data["metadata"],
+                is_valid=False,
+            ),
+            provenance="session_seed",
+            session_operation_context=context,
+        )
+    with app.state.session_engine.begin() as conn:
+        conn.execute(
+            insert(interpretation_events_table).values(
+                id=str(uuid4()),
+                session_id=str(session.id),
+                composition_state_id=str(head.id),
+                affected_node_id=EARLIER_RELEASE_NODE_ID,
+                tool_call_id=f"call_{EARLIER_RELEASE_USER_TERM}",
+                user_term=EARLIER_RELEASE_USER_TERM,
+                kind=InterpretationKind.PIPELINE_DECISION.value,
+                llm_draft=earlier_release_row()["draft"],
+                accepted_value=None,
+                choice=InterpretationChoice.PENDING.value,
+                created_at=datetime.now(UTC),
+                resolved_at=None,
+                actor="composer-llm",
+                model_identifier="anthropic/claude-opus-4-7",
+                model_version="2026-05-01",
+                provider="anthropic",
+                composer_skill_hash="a" * 64,
+                arguments_hash=None,
+                hash_domain_version=None,
+                interpretation_source=InterpretationSource.USER_APPROVED.value,
+                surface_origin="composer_llm",
+                runtime_model_identifier_at_resolve=None,
+                runtime_model_version_at_resolve=None,
+                approved_prompt_artifact_hash=None,
+            )
+        )
+    async with _running_job(app, service, session.id, kind="compose_message", content="Carry on.") as job:
+        with pytest.raises(UnregisteredStoredDecisionReviewError) as raised:
+            await _run(app, job)
+        assert (await _row(job)).status == "running"
+
+    composer.compose.assert_not_awaited()
+    assert (raised.value.component_id, raised.value.user_term) == (EARLIER_RELEASE_NODE_ID, EARLIER_RELEASE_USER_TERM)
+    assert [message for message in await service.get_messages(session.id, limit=None) if message.role == "user"] == []
+
+
+@pytest.mark.asyncio
 async def test_turn_refuses_a_head_that_moved_under_its_own_lease(tmp_path: Path) -> None:
     """E7: the start composite proved head == bound base; a different head under the same lease is Tier 1.
 

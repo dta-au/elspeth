@@ -36,7 +36,7 @@ from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_c
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
 from elspeth.web.paths import locate_in_session_folder, session_folder_path
 from elspeth.web.session_operation_handlers import record_session_operation_fence_loss
-from elspeth.web.sessions.converters import composition_payload_from_columns
+from elspeth.web.sessions.converters import composition_payload_from_columns, refuse_unregistered_stored_decision_record
 from elspeth.web.sessions.fork_custody import _free_text_embeds_parent_blob, _value_references_parent_blob
 from elspeth.web.sessions.operation_receipts import operation_receipt_response_hash
 from elspeth.web.sessions.prompt_file_review import prompt_file_binding_paths
@@ -973,6 +973,15 @@ def register_session_routes(router: APIRouter) -> None:
             raise HTTPException(status_code=404, detail=f"Message {body.from_message_id} not found")
         if fork_target.role != "user":
             raise HTTPException(status_code=422, detail=str(InvalidForkTargetError(str(fork_target.id), fork_target.role)))
+        # A fork-point checkpoint holding a decision review this release does
+        # not register is an earlier release's session. Refuse it before any
+        # operation is reserved: the checkpoint is immutable, so a repeat of
+        # the same operation id re-reads it and answers the same 409. An
+        # unreadable or foreign checkpoint fails closed here the same way.
+        # The copy check under the parent write lock stays.
+        if fork_target.composition_state_id is not None:
+            fork_point = await service.get_state_in_session(fork_target.composition_state_id, session_id)
+            refuse_unregistered_stored_decision_record(fork_point)
 
         async def _replay(result: object) -> ForkSessionResponse:
             if type(result) is not SessionForkReceiptResult:
