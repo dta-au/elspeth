@@ -79,7 +79,7 @@ def test_seeded_private_paths_turn_it_red(tmp_path):
     with open(tmp_path / doc, "a") as f:
         f.write("".join(f"\nplaceholder: {p}\n" for p in placeholders))
     kinds = sorted(k for _p, _n, k in scan(str(tmp_path), paths))
-    expected = sorted(seeds)
-    if "runtime $HOME" in seeds and RUNTIME_HOME.startswith("/" + "home" + "/"):
-        expected.append("home path")  # the runtime $HOME seed also matches the general home pattern
-    assert kinds == sorted(expected), f"seeded {sorted(seeds)}, found {kinds}"
+    # each seed must be found by its own kind; a seed may also match another pattern (a runtime $HOME under /home)
+    expected = sorted(k for seed in seeds.values() for k, rx in PATTERNS.items() if rx.search(seed))
+    assert set(seeds) <= set(kinds), f"seeded {sorted(seeds)}, found {kinds}"
+    assert kinds == expected, f"seeded {sorted(seeds)}, expected {expected}, found {kinds}"

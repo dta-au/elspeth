@@ -91,11 +91,11 @@ class Fx:
 
 | Branch | sha | State | WP | Owner | Next actions | Slot |
 |---|---|---|---|---|---|---|
-| fly | {s("fly")} | FLYING | WP-X | A | x | 1 |
-| appr | {s("appr")} | APPROACH | WP-X | A | x | 2 |
-| hold, fix/a-2 | {s("hold")}, {s("fix/a-2")} | HOLDING | WP-Y | B | x | 3 |
-| sup | {s("sup")} (old base) | superseded | WP-Y | B | delete | — |
-| gone | 1234567890 | DELETED earlier | WP-Y | — | — | — |
+| fly | {s("fly")} | FLYING | WP-ONE | builder-1 | x | 1 |
+| appr | {s("appr")} | APPROACH | WP-ONE | builder-1 | x | 2 |
+| hold, fix/a-2 | {s("hold")}, {s("fix/a-2")} | HOLDING | WP-TWO | builder-2 | x | 3 |
+| sup | {s("sup")} (old base) | superseded | WP-TWO | builder-2 | delete | — |
+| gone | 1234567890 | DELETED earlier | WP-TWO | — | — | — |
 | {LINE} | {s(LINE)} | PROTECTED (the line) | — | lead-x | — | — |
 | release/1.0, main | {s("release/1.0")}, {s("main")} | PROTECTED | — | lead-x | — | — |
 | rel/0.8.21 | 1234567890 | DELETED | — | — | — | — |
@@ -212,7 +212,7 @@ def _(fx):
 
 @case("D03-row-whose-branch-is-missing-in-B")
 def _(fx):
-    fx.mkreg(lambda t: t.replace("| gone |", "| ghost | 1234567890 | HOLDING | WP-Z | C | x | 9 |\n| gone |", 1))
+    fx.mkreg(lambda t: t.replace("| gone |", "| ghost | 1234567890 | HOLDING | WP-THREE | builder-3 | x | 9 |\n| gone |", 1))
     rc = fx.run()
     return rc == 1 and fx.has("B", "`ghost`") and not fx.has("B", "`gone`"), f"rc={rc} B={fx.sec('B')}"
 
@@ -352,9 +352,7 @@ def _(fx):
     fx.g("checkout", "-q", "-b", "notlanded", LINE)
     fx.c("nl")
     fx.g("checkout", "-q", "main")
-    rows = (
-        f"| keeper | {fx.sha('keeper')} | DELETED | WP-Y | — | — | — |\n| notlanded | {fx.sha('notlanded')} | LANDED | WP-Y | — | — | — |\n"
-    )
+    rows = f"| keeper | {fx.sha('keeper')} | DELETED | WP-TWO | — | — | — |\n| notlanded | {fx.sha('notlanded')} | LANDED | WP-TWO | — | — | — |\n"
     fx.mkreg(lambda t: t.replace("| gone |", rows + "| gone |", 1))
     rc = fx.run()
     ok = rc == 1 and fx.has("F", "`keeper` is marked DELETED") and fx.has("F", "`notlanded` is marked LANDED")
@@ -367,7 +365,7 @@ def _(fx):
     fx.g("checkout", "-q", LINE)
     fx.g("merge", "-q", "--no-ff", "-m", "land appr", "appr")
     fx.g("checkout", "-q", "main")
-    row = f"| atline | {fx.sha('atline')} | HOLDING | WP-Y | B | x | 4 |\n"
+    row = f"| atline | {fx.sha('atline')} | HOLDING | WP-TWO | builder-2 | x | 4 |\n"
     fx.mkreg(lambda t: t.replace("| gone |", row + "| gone |", 1))
     rc = fx.run()
     ok = (
@@ -451,7 +449,7 @@ def _merge_into_line(fx, branch):
 def _(fx):
     _merge_into_line(fx, "sup2")
     _merge_into_line(fx, "bak2")
-    rows = f"| sup2 | {fx.sha('sup2')} | SUPERSEDED | WP-Y | B | delete | — |\n| bak2 | {fx.sha('bak2')} | BACKUP | WP-Y | B | keep | — |\n"
+    rows = f"| sup2 | {fx.sha('sup2')} | SUPERSEDED | WP-TWO | builder-2 | delete | — |\n| bak2 | {fx.sha('bak2')} | BACKUP | WP-TWO | builder-2 | keep | — |\n"
     fx.mkreg(lambda t: t.replace("| gone |", rows + "| gone |", 1))
     rc = fx.run()
     ok = rc == 0 and fx.has("I", "`sup2` (SUPERSEDED) is landed: a delete candidate") and fx.has("I", "`bak2` (BACKUP) is landed")
@@ -470,7 +468,7 @@ def _(fx):
 @case("D22-backup-at-a-line-commit-is-not-a-delete-candidate")
 def _(fx):
     fx.g("branch", "bak", LINE)  # a restore point taken at the line's tip: on its first-parent chain
-    fx.mkreg(lambda t: t.replace("| gone |", f"| bak | {fx.sha('bak')} | BACKUP | WP-Y | B | keep | — |\n| gone |", 1))
+    fx.mkreg(lambda t: t.replace("| gone |", f"| bak | {fx.sha('bak')} | BACKUP | WP-TWO | builder-2 | keep | — |\n| gone |", 1))
     rc = fx.run()
     return rc == 0 and not fx.has("I", "`bak`"), f"rc={rc} I={fx.sec('I')}"
 
