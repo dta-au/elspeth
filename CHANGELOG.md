@@ -53,6 +53,7 @@ The full history is in the repository's releases and commit history.
 - Runtime validation reports a step placed where its plugin cannot run as `runtime_plugin_placement_invalid`, naming the step, and reports construction failures caused by a step's configuration, a stored secret value or a deployment setting as `runtime_plugin_instantiation_failed`, instead of failing with a server error.
 - The validation summary counts skipped checks as skipped rather than passed.
 - The database sink's guidance states that web runs accept only PostgreSQL URLs; command-line runs also accept SQLite.
+- A row whose inner coalesce lost every branch inside a require_all coalesce now fails only that row, and its enclosing group records the lost branch. When that row was released at the end of input, the run ended in an internal invariant error; it now completes with failures.
 
 ### Dependencies
 
