@@ -2443,7 +2443,7 @@ async def test_turn_on_an_earlier_release_review_is_refused_before_any_provider_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("damage", ["malformed_sibling_node", "malformed_completion_gates"])
+@pytest.mark.parametrize("damage", ["malformed_sibling_node", "malformed_completion_gates", "unreadable_nodes_column"])
 async def test_turn_on_an_earlier_release_review_in_a_malformed_head_is_refused_before_recovery(tmp_path: Path, damage: str) -> None:
     """The head holds an earlier release's decision review and, elsewhere, graph content this release cannot read.
 
@@ -2451,14 +2451,19 @@ async def test_turn_on_an_earlier_release_review_in_a_malformed_head_is_refused_
     ordinary or the recovery provider call. Which refusal answers (the
     earlier-release refusal or the integrity failure) is not settled by this
     test, so either is accepted.
+
+    In the unreadable-nodes-column case the review sits on the source, so the
+    sources column is the only place it can be read.
     """
     from unittest.mock import AsyncMock
 
     from sqlalchemy import update
 
     from elspeth.web.composer.protocol import ComposerService
+    from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
     from elspeth.web.sessions.models import composition_states_table
     from elspeth.web.sessions.state_envelope import envelope_state_column
+    from tests.helpers.earlier_release_reviews import earlier_release_row
 
     app, service = _make_app(tmp_path)
     composer = _make_composer_mock()
@@ -2467,6 +2472,8 @@ async def test_turn_on_an_earlier_release_review_in_a_malformed_head_is_refused_
     app.state.composer_service = composer
     session = await service.create_session("alice", "Earlier release", "local")
     data = earlier_release_state_dict()
+    if damage == "unreadable_nodes_column":
+        data["sources"]["source"]["options"][INTERPRETATION_REQUIREMENTS_KEY] = [earlier_release_row()]
     with fenced_operation_context(app.state.session_engine, str(session.id)) as context:
         head = await service.save_composition_state(
             session.id,
@@ -2484,6 +2491,7 @@ async def test_turn_on_an_earlier_release_review_in_a_malformed_head_is_refused_
     damaged = {
         "malformed_sibling_node": {"nodes": envelope_state_column([*data["nodes"], {"id": "damaged", "options": "not a mapping"}])},
         "malformed_completion_gates": {"composer_meta": envelope_state_column({"completion_gates": {"schema_version": 999}})},
+        "unreadable_nodes_column": {"nodes": {"_version": True, "data": []}},
     }
     async with _running_job(app, service, session.id, kind="compose_message", content="Fix the graph.") as job:
         # Bind the scalar head before injecting damage the fixture's initial
