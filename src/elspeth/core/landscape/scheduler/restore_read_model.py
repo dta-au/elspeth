@@ -1080,7 +1080,7 @@ class BarrierRestoreReadModel:
         enclosing_fork_closers: Mapping[str, str] | None,
         check_group_lineage: Callable[[str], None],
     ) -> Iterator[tuple[str, str]]:
-        """Yield failure keys in bounded pages, pruning only dense delivered groups."""
+        """Yield failure keys in bounded pages, pruning only delivered groups with consistent lineage."""
         failures = collector_group_failures_table
         coalesce_candidates = (
             select(group_losses_table.c.closer_name, group_losses_table.c.group_id)
@@ -1126,9 +1126,9 @@ class BarrierRestoreReadModel:
                     .exists()
                 )
                 delivered = and_(~claims_empty, delivered)
-            non_dense = self._has_non_dense_group_member(run_id=run_id, group_id=candidates.c.group_id)
+            invalid_lineage = self._has_invalid_group_member_lineage(run_id=run_id, group_id=candidates.c.group_id)
             # CASE gates the member scan on delivery, before the page limit.
-            query = query.where(case((delivered, non_dense), else_=True)).add_columns(delivered.label("delivered"))
+            query = query.where(case((delivered, invalid_lineage), else_=True)).add_columns(delivered.label("delivered"))
         if coalesce_closer_nodes and fork_branch_closers:
             query = query.where(
                 ~self._has_released_coalesce_candidate(
@@ -1166,21 +1166,61 @@ class BarrierRestoreReadModel:
             page = self._ops.execute_fetchall(query.where(key > (page[-1].closer_name, page[-1].group_id)))
 
     @staticmethod
-    def _has_non_dense_group_member(*, run_id: str, group_id: str | ColumnElement[str]) -> ColumnElement[bool]:
-        """Apply the path loader's depth invariant to tokens carrying any frame of the group."""
+    def _has_invalid_group_member_lineage(*, run_id: str, group_id: str | ColumnElement[str]) -> ColumnElement[bool]:
+        """Mirror the group settlement check for candidates the page can prune."""
         member = token_lineage_frames_table.alias("group_member")
         path = token_lineage_frames_table.alias("member_path")
+        record = group_records_table.alias("member_group")
+        opener = token_lineage_frames_table.alias("member_opener_path")
+        carrier_path = (path.c.token_id == member.c.token_id, path.c.run_id == member.c.run_id)
+        opener_path = (opener.c.token_id == record.c.opener_token_id, opener.c.run_id == record.c.run_id)
         # The (token_id, run_id, depth) primary key makes depths unique per
         # path, so the extrema and row count establish density. Match all
         # frames of each token, including frames belonging to other groups.
         non_dense_path = (
             select(func.count())
-            .where(path.c.token_id == member.c.token_id, path.c.run_id == member.c.run_id)
+            .where(*carrier_path)
             .having(or_(func.min(path.c.depth) != 0, func.max(path.c.depth) != func.count() - 1))
             .correlate(member)
             .exists()
         )
-        return select(1).where(member.c.run_id == run_id, member.c.group_id == group_id, non_dense_path).correlate_except(member).exists()
+        opener_last_depth = select(func.max(opener.c.depth)).where(*opener_path).correlate(record).scalar_subquery()
+        opener_negative_depth = select(1).where(*opener_path, opener.c.depth < 0).correlate(record).exists()
+        matching_opener_frame = (
+            select(1)
+            .where(
+                *opener_path,
+                opener.c.depth == path.c.depth,
+                opener.c.kind == path.c.kind,
+                opener.c.group_id == path.c.group_id,
+                opener.c.member_key == path.c.member_key,
+            )
+            .correlate(record, path)
+            .exists()
+        )
+        crossed_prefix = (
+            select(1).where(*carrier_path, path.c.depth < member.c.depth, ~matching_opener_frame).correlate(member, record).exists()
+        )
+        # Each occurrence must sit immediately after the opener's full path.
+        # Two occurrences on one token have distinct depths, so one must fail.
+        # The dense carrier prefix proves every opener depth exists within those bounds.
+        return (
+            select(1)
+            .select_from(member.outerjoin(record, and_(record.c.run_id == member.c.run_id, record.c.group_id == member.c.group_id)))
+            .where(
+                member.c.run_id == run_id,
+                member.c.group_id == group_id,
+                or_(
+                    non_dense_path,
+                    record.c.group_id.is_(None),
+                    opener_negative_depth,
+                    member.c.depth != func.coalesce(opener_last_depth + 1, 0),
+                    crossed_prefix,
+                ),
+            )
+            .correlate_except(member, record)
+            .exists()
+        )
 
     def _has_released_coalesce_candidate(
         self,

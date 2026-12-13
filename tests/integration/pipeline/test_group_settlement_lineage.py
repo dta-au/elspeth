@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sqlite3
 from contextlib import closing
 from itertools import count
@@ -26,6 +27,8 @@ from elspeth.plugins.transforms.value_transform import ValueTransform
 from tests.integration.pipeline import test_follower_escalation_window_resume as window
 
 pytestmark = pytest.mark.parametrize("later_forks_first", [False, True], ids=["mint-order", "later-forks-first"])
+
+type _LineageFrameRow = tuple[int, str, str, str]
 
 
 @pytest.fixture(autouse=True)
@@ -120,6 +123,66 @@ def _fresh_record(root: Path) -> tuple[object, ...]:
         control.db.close()
 
 
+def _seed_member_prefix(
+    db_file: Path, run_id: str, *, closer: str, variant: str
+) -> tuple[str, str, list[_LineageFrameRow], list[_LineageFrameRow]]:
+    """Change only a carrier's prefix, leaving a dense path and its own member frame."""
+    with closing(sqlite3.connect(db_file)) as conn, conn:
+        [(group_id,)] = conn.execute(
+            "SELECT DISTINCT group_id FROM token_lineage_frames WHERE run_id=? AND kind='fork' AND member_key IN (?,?)",
+            (run_id, *sorted(window._ROSTERS[closer])),
+        ).fetchall()
+        witness_key, witness = conn.execute(
+            "SELECT member_key, token_id FROM token_lineage_frames WHERE run_id=? AND group_id=? ORDER BY member_key, token_id LIMIT 1",
+            (run_id, group_id),
+        ).fetchone()
+        token_id = witness
+        if variant != "witness-outermost":
+            (other_member,) = window._ROSTERS[closer] - {witness_key}
+            # Use the direct member token, even when descendants also carry this branch.
+            [(token_id,)] = conn.execute(
+                """
+                SELECT f.token_id FROM token_lineage_frames AS f
+                WHERE f.run_id=? AND f.group_id=? AND f.member_key=?
+                  AND NOT EXISTS (
+                    SELECT 1 FROM token_lineage_frames AS d
+                    WHERE d.run_id=f.run_id AND d.token_id=f.token_id AND d.depth>f.depth)
+                """,
+                (run_id, group_id, other_member),
+            ).fetchall()
+            assert token_id != witness
+        params = (run_id, token_id)
+        path_sql = "SELECT depth, group_id, kind, member_key FROM token_lineage_frames WHERE run_id=? AND token_id=? ORDER BY depth"
+        before = conn.execute(path_sql, params).fetchall()
+        [(own_depth, _, kind, member_key)] = [frame for frame in before if frame[1] == group_id]
+        assert own_depth > 0
+        if variant == "witness-outermost":
+            removed = conn.execute("DELETE FROM token_lineage_frames WHERE run_id=? AND token_id=? AND depth<?", (*params, own_depth))
+            assert removed.rowcount == own_depth
+            for depth, *_ in before[own_depth:]:
+                moved = conn.execute(
+                    "UPDATE token_lineage_frames SET depth=? WHERE run_id=? AND token_id=? AND depth=?",
+                    (depth - own_depth, *params, depth),
+                )
+                assert moved.rowcount == 1
+            own_depth = 0
+        else:
+            assert variant in {"crossed-depth0", "crossed-adjacent"}
+            depth = 0 if variant == "crossed-depth0" else own_depth - 1
+            old_key = before[depth][3]
+            (roster,) = [roster for roster in window._ROSTERS.values() if old_key in roster]
+            (new_key,) = roster - {old_key}
+            changed = conn.execute(
+                "UPDATE token_lineage_frames SET member_key=? WHERE run_id=? AND token_id=? AND depth=?", (new_key, *params, depth)
+            )
+            assert changed.rowcount == 1
+        after = conn.execute(path_sql, params).fetchall()
+        assert [depth for depth, _, _, _ in after] == list(range(len(after)))
+        assert after[own_depth] == (own_depth, group_id, kind, member_key)
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+        return str(group_id), str(token_id), before, after
+
+
 def _resume_from_window(
     root: Path, monkeypatch: pytest.MonkeyPatch, *, losses: frozenset[str], target: str, later_forks_first: bool
 ) -> None:
@@ -170,7 +233,52 @@ def test_resume_settlement_verifies_member_lineage(
     _resume_from_window(tmp_path / "run", monkeypatch, losses=losses, target=target, later_forks_first=later_forks_first)
 
 
-@pytest.mark.parametrize("target", ["clean", "witness", "other-member"])
+@pytest.mark.parametrize(
+    ("closer", "variant"),
+    [
+        pytest.param("merge_inner", "clean", id="inner-clean"),
+        pytest.param("merge_inner", "crossed-depth0", id="inner-crossed-depth0"),
+        pytest.param("merge_inner", "witness-outermost", id="inner-witness-outermost"),
+        pytest.param("merge_deep_x", "clean", id="deep-clean"),
+        pytest.param("merge_deep_x", "crossed-depth0", id="deep-crossed-depth0"),
+        pytest.param("merge_deep_x", "crossed-adjacent", id="deep-crossed-adjacent"),
+        pytest.param("merge_deep_x", "witness-outermost", id="deep-witness-outermost"),
+    ],
+)
+def test_resume_settlement_verifies_member_prefix(closer: str, variant: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    all_lost = closer == "merge_deep_x"
+    losses = window._ALL_LOST if all_lost else window._PARTIAL_LOST
+    monkeypatch.setattr(ValueTransform, "process", window._lose(losses, ValueTransform.process))
+    root = tmp_path / "run"
+    run = window._build(root, SinkEffectExecutionPurpose.FRESH)
+    try:
+        assert window._interrupt_in_follower_window(run, monkeypatch, losses)
+        run_id = window._assert_cut(run, all_lost=all_lost)
+    finally:
+        run.db.close()
+
+    resumed = window._build(root, SinkEffectExecutionPurpose.RESUME)
+    try:
+        if variant == "clean":
+            assert window._resume(resumed, run_id) == (True, None)
+        else:
+            _, token_id, before, after = _seed_member_prefix(root / "audit.db", run_id, closer=closer, variant=variant)
+            before_prefixes = {group_id: before[:index] for index, (_, group_id, _, _) in enumerate(before)}
+            affected_groups = {group_id for index, (_, group_id, _, _) in enumerate(after) if after[:index] != before_prefixes[group_id]}
+            assert affected_groups
+            with pytest.raises(AuditIntegrityError, match="lineage prefix disagrees with opener") as failure:
+                window._resume(resumed, run_id)
+            message = str(failure.value)
+            assert repr(token_id) in message
+            named_group = re.match(r"Group '([^']+)' in run ", message)
+            assert named_group is not None, message
+            assert named_group[1] in affected_groups, (message, affected_groups)
+            assert any(f"Group {group!r}" in message for group in affected_groups)
+    finally:
+        resumed.db.close()
+
+
+@pytest.mark.parametrize("target", ["clean", "witness", "other-member", "crossed-depth0"])
 def test_delivered_parent_loss_checks_candidate_lineage(
     target: str, later_forks_first: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -193,7 +301,14 @@ def test_delivered_parent_loss_checks_candidate_lineage(
     finally:
         run.db.close()
 
-    token_id = _seed_member_depth(run.root / "audit.db", run_id, target, later_forks_first=later_forks_first)
+    db_file = run.root / "audit.db"
+    if target == "crossed-depth0":
+        seeded_group, token_id, _, _ = _seed_member_prefix(db_file, run_id, closer="merge_deep_x", variant=target)
+        assert seeded_group == group_id
+        reason = "lineage prefix disagrees with opener"
+    else:
+        token_id = _seed_member_depth(db_file, run_id, target, later_forks_first=later_forks_first)
+        reason = "non-dense depths"
     resumed = window._build(run.root, SinkEffectExecutionPurpose.RESUME)
     try:
         factory = RecorderFactory(resumed.db)
@@ -204,7 +319,7 @@ def test_delivered_parent_loss_checks_candidate_lineage(
             candidates = reads.failed_groups(run_id=run_id, bindings=bindings, restore=factory.barrier_restore)
             assert [candidate.closer_name for candidate in candidates] == ["merge_inner"]
         else:
-            with pytest.raises(AuditIntegrityError, match="non-dense depths") as failure:
+            with pytest.raises(AuditIntegrityError, match=reason) as failure:
                 reads.failed_groups(run_id=run_id, bindings=bindings, restore=factory.barrier_restore)
             assert repr(group_id) in str(failure.value)
             assert repr(token_id) in str(failure.value)

@@ -940,10 +940,20 @@ def _nested_fork_intake(factory: RecorderFactory) -> BarrierIntakeCoordinator:
 
 
 class TestStoredForkFailure:
-    @pytest.mark.parametrize("path", ["staging", "repark", "count"])
-    def test_group_opener_must_agree_with_its_member_witness(self, path: str) -> None:
+    @pytest.fixture
+    def failed_inner_fork(self) -> tuple[LandscapeDB, str]:
         db = make_landscape_db()
         seed_run(db)
+        _seed_two_level_forks(db, row_id="row-1", open_inner=True)
+        inner = "row-1-merge_inner"
+        for arm in ("inner_a1", "inner_a2"):
+            terminalize(db, f"row-1-{arm}")
+            seed_loss(db, member_key=arm, token_id=f"row-1-{arm}", adopted_epoch=1, closer_name="merge_inner", group_id=inner)
+        return db, inner
+
+    @pytest.mark.parametrize("path", ["staging", "repark", "count"])
+    def test_group_opener_must_agree_with_its_member_witness(self, failed_inner_fork: tuple[LandscapeDB, str], path: str) -> None:
+        db, inner = failed_inner_fork
         with db.engine.begin() as conn:
             conn.execute(
                 insert(rows_table).values(
@@ -957,15 +967,48 @@ class TestStoredForkFailure:
                     created_at=NOW,
                 )
             )
-        _seed_two_level_forks(db, row_id="row-1", open_inner=True)
         _seed_two_level_forks(db, row_id="row-2", open_inner=False)
-        inner = "row-1-merge_inner"
-        for arm in ("inner_a1", "inner_a2"):
-            terminalize(db, f"row-1-{arm}")
-            seed_loss(db, member_key=arm, token_id=f"row-1-{arm}", adopted_epoch=1, closer_name="merge_inner", group_id=inner)
         with db.engine.begin() as conn:
             conn.execute(update(group_records_table).where(group_records_table.c.group_id == inner).values(opener_token_id="row-2-outer_a"))
 
+        self._assert_escalation_refused(
+            db,
+            inner=inner,
+            path=path,
+            diagnostic=rf"Group {inner!r}.*token 'row-1-inner_a1' lineage prefix disagrees with opener 'row-2-outer_a'",
+        )
+
+    @pytest.mark.parametrize("path", ["staging", "repark", "count"])
+    def test_enclosing_frame_must_resolve_to_its_failed_group_opener(self, failed_inner_fork: tuple[LandscapeDB, str], path: str) -> None:
+        db, inner = failed_inner_fork
+        factory = make_factory(db)
+        opener = "row-1-outer_a"
+        successor = "row-1-inner-successor"
+        (enclosing,) = factory.data_flow.load_lineage_paths(RUN_ID, [opener])[opener]
+
+        # Simulate a successor minted from the inner members despite the stored failure.
+        # Its parent links supersede the opener at the same enclosing frame.
+        factory.data_flow.create_token(
+            "row-1", coordination_token=leader_token_for(db, RUN_ID), token_id=successor, lineage_path=(enclosing,)
+        )
+        with db.engine.begin() as conn:
+            conn.execute(
+                insert(token_parents_table),
+                [
+                    {"token_id": successor, "parent_token_id": parent, "run_id": RUN_ID, "ordinal": ordinal}
+                    for ordinal, parent in enumerate(("row-1-inner_a1", "row-1-inner_a2"))
+                ],
+            )
+
+        self._assert_escalation_refused(
+            db,
+            inner=inner,
+            path=path,
+            diagnostic=rf"failed group {inner!r}.*enclosing frame .* is {successor!r}, but the failed group's opener is {opener!r}",
+        )
+
+    @staticmethod
+    def _assert_escalation_refused(db: LandscapeDB, *, inner: str, path: str, diagnostic: str) -> None:
         intake = _nested_fork_intake(make_factory(db))
         if path != "repark":
             intake.note_group_failed(closer_name="merge_inner", group_id=inner, reason="all_members_lost")
@@ -974,7 +1017,7 @@ class TestStoredForkFailure:
             "repark": intake._repark_restored_group_failures,
             "count": intake.count_parked_group_failures,
         }[path]
-        with pytest.raises(AuditIntegrityError, match=r"enclosing frame.*opener"):
+        with pytest.raises(AuditIntegrityError, match=diagnostic):
             check()
         with db.engine.connect() as conn:
             assert conn.execute(select(group_losses_table.c.loss_id).where(group_losses_table.c.closer_name == "merge_outer")).all() == []

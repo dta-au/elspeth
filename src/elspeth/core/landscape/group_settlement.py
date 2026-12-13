@@ -288,7 +288,9 @@ class GroupSettlementReads:
                 continue
             if not closed_without_release:
                 continue
-            enclosing = self.enclosing_frame(run_id=run_id, group_id=group_id, closer_for_frame=closer_for_frame)
+            enclosing = self.enclosing_frame(
+                run_id=run_id, group_id=group_id, closer_for_frame=closer_for_frame, opener_token_id=record.opener_token_id
+            )
             if enclosing is None or enclosing[0].kind is not FrameKind.FORK:
                 continue
             frame, enclosing_closer = enclosing
@@ -358,6 +360,7 @@ class GroupSettlementReads:
                 run_id=run_id,
                 group_id=record.group_id,
                 closer_for_frame=partial(self._frame_closer, run_id=run_id, bindings=bindings, restore=restore),
+                opener_token_id=record.opener_token_id,
             )
             if enclosing is None or enclosing[0] != member:
                 continue
@@ -457,10 +460,15 @@ class GroupSettlementReads:
         return bool(self.lost_members(run_id=run_id, closer_name=closer_name, group_id=group_id, kind=FrameKind.FORK))
 
     def enclosing_frame(
-        self, *, run_id: str, group_id: str, closer_for_frame: Callable[[LineageFrame], str | None]
+        self,
+        *,
+        run_id: str,
+        group_id: str,
+        closer_for_frame: Callable[[LineageFrame], str | None],
+        opener_token_id: str | None = None,
     ) -> tuple[LineageFrame, str] | None:
-        """Verify every member's lineage, then derive the enclosing bound frame from a witness."""
-        self._check_group_lineage(run_id=run_id, group_id=group_id)
+        """Verify every carrier against the opener, then resolve the enclosing frame from a witness."""
+        self._check_group_lineage(run_id=run_id, group_id=group_id, opener_token_id=opener_token_id)
         witness = self._execution.any_member_token_for_group(run_id=run_id, group_id=group_id)
         if witness is None:
             raise AuditIntegrityError(f"Escalation for group {group_id!r} in run {run_id!r} found no minted lineage witness.")
@@ -476,16 +484,56 @@ class GroupSettlementReads:
                 return frame, closer_name
         return None
 
-    def _check_group_lineage(self, *, run_id: str, group_id: str) -> None:
+    def _check_group_lineage(self, *, run_id: str, group_id: str, opener_token_id: str | None = None) -> None:
+        """Check every carrier's dense path and its prefix against the durable opener path."""
         checked = self._checked_group_lineage
         key = (run_id, group_id)
         if checked is not None and key in checked:
             return
+        if opener_token_id is None:
+            record = self._execution.get_group_record(run_id=run_id, group_id=group_id)
+            if record is not None:
+                opener_token_id = record.opener_token_id
+        # Read the opener separately so the carrier batch contains exactly the carrier paths.
+        opener_path: tuple[LineageFrame, ...] = ()
+        if opener_token_id is not None:
+            try:
+                opener_path = self._data_flow.load_lineage_paths(run_id, [opener_token_id])[opener_token_id]
+            except AuditIntegrityError as error:
+                # A group with no carriers has no prefix to check.
+                if self._data_flow.group_lineage_token_ids(run_id=run_id, group_id=group_id):
+                    raise AuditIntegrityError(f"Cannot verify member lineage of group {group_id!r} in run {run_id!r}: {error}") from error
+                return
         members = self._data_flow.group_lineage_token_ids(run_id=run_id, group_id=group_id)
+        if not members:
+            return
+        if opener_token_id is None:
+            raise AuditIntegrityError(
+                f"Cannot verify member lineage of group {group_id!r} in run {run_id!r}: "
+                f"token {members[0]!r} carries the group, but it has no group_records row."
+            )
+        if opener_token_id in members:
+            raise AuditIntegrityError(
+                f"Group {group_id!r} in run {run_id!r}: opener token {opener_token_id!r} carries its own group's lineage frame."
+            )
         try:
-            self._data_flow.load_lineage_paths(run_id, members)
+            paths = self._data_flow.load_lineage_paths(run_id, members)
         except AuditIntegrityError as error:
             raise AuditIntegrityError(f"Cannot verify member lineage of group {group_id!r} in run {run_id!r}: {error}") from error
+        for token_id in members:
+            path = paths[token_id]
+            depths = [depth for depth, frame in enumerate(path) if frame.group_id == group_id]
+            if len(depths) != 1:
+                raise AuditIntegrityError(
+                    f"Group {group_id!r} in run {run_id!r}: token {token_id!r} must carry exactly one group lineage frame; "
+                    f"found depths {depths}."
+                )
+            # The loader has established dense depths, so tuple indices are durable depths.
+            if path[: depths[0]] != opener_path:
+                raise AuditIntegrityError(
+                    f"Group {group_id!r} in run {run_id!r}: token {token_id!r} lineage prefix disagrees with opener "
+                    f"{opener_token_id!r} at group depth {depths[0]}."
+                )
         if checked is not None:
             checked.add(key)
 

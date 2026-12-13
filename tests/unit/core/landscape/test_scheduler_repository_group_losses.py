@@ -762,7 +762,7 @@ def test_group_scan_steps_are_flat_as_branch_grows(tmp_path: Path, monkeypatch: 
     reference_steps: list[int] = []
     # Isolate the delivery witness probe. The in-page member scan has its own growth pin.
     if site == "delivered-witness":
-        monkeypatch.setattr(BarrierRestoreReadModel, "_has_non_dense_group_member", staticmethod(lambda **_kwargs: false()))
+        monkeypatch.setattr(BarrierRestoreReadModel, "_has_invalid_group_member_lineage", staticmethod(lambda **_kwargs: false()))
     statement_fragment = "AS failure_witness" if site == "delivered-witness" else "token_lineage_frames"
     for member_count in (1, 16):
         path = tmp_path / f"branch-{member_count}.db"
@@ -815,53 +815,65 @@ def test_delivered_group_member_check_work_scales_with_members(tmp_path: Path) -
 
 
 @pytest.mark.parametrize(
-    ("token_id", "depth", "change", "expected_refusal"),
+    ("token_id", "edits", "expected_error"),
     [
-        pytest.param("z-left", 1, {}, False, id="clean"),
-        pytest.param("z-left", 1, {"depth": 2}, True, id="non-witness-gap"),
-        pytest.param("a-desc-00", 2, {"depth": 3}, True, id="witness-gap"),
-        pytest.param("z-left", 1, {"kind": FrameKind.EXPAND.value}, False, id="wrong-kind"),
-        pytest.param("z-left", 0, {"member_key": "unbound"}, False, id="missing-binding"),
-        pytest.param("z-left", 0, {"member_key": "outer-right"}, False, id="contradicting-member"),
+        pytest.param("z-left", (), None, id="clean"),
+        pytest.param("z-left", ((1, {"depth": 2}),), "non-dense depths", id="non-witness-gap"),
+        pytest.param("a-desc-00", ((2, {"depth": 3}),), "non-dense depths", id="witness-gap"),
+        pytest.param("z-left", ((1, {"kind": FrameKind.EXPAND.value}),), None, id="wrong-kind"),
+        pytest.param("z-left", ((0, {"member_key": "unbound"}),), "lineage prefix disagrees with opener", id="missing-binding"),
+        pytest.param("z-left", ((0, {"member_key": "outer-right"}),), "lineage prefix disagrees with opener", id="crossed-non-witness"),
+        pytest.param("a-desc-00", ((0, {"member_key": "outer-right"}),), "lineage prefix disagrees with opener", id="crossed-witness"),
+        pytest.param("z-left", ((0, {"kind": FrameKind.EXPAND.value}),), "lineage prefix disagrees with opener", id="crossed-prefix-kind"),
+        pytest.param("z-left", ((0, {"group_id": "expansion"}),), "lineage prefix disagrees with opener", id="crossed-prefix-group"),
+        pytest.param(
+            "a-desc-00",
+            ((0, None), (1, {"depth": 0}), (2, {"depth": 1})),
+            "lineage prefix disagrees with opener",
+            id="witness-outermost",
+        ),
+        pytest.param("a-desc-00", ((2, {"group_id": "inner-group"}),), "exactly one group lineage frame", id="repeated-group"),
+        pytest.param("opener", ((0, {"depth": -1}),), "non-dense depths", id="negative-opener-depth"),
+        pytest.param("opener", ((0, {"depth": 1}),), "non-dense depths", id="opener-gap"),
     ],
 )
 def test_group_member_density_sql_agrees_with_python(
-    db: LandscapeDB, token_id: str, depth: int, change: dict[str, object], expected_refusal: bool
+    db: LandscapeDB, token_id: str, edits: tuple[tuple[int, dict[str, object] | None], ...], expected_error: str | None
 ) -> None:
     _seed_group_scans(db, 16, released=False)
     group_id = "inner-group"
     frames = token_lineage_frames_table
     factory = RecorderFactory(db)
     assert factory.execution.any_member_token_for_group(run_id=RUN_ID, group_id=group_id) == "a-desc-00"
-    if change:
+    if edits:
         with db.engine.begin() as conn:
-            result = conn.execute(
-                frames.update().where(frames.c.run_id == RUN_ID, frames.c.token_id == token_id, frames.c.depth == depth).values(change)
-            )
-            assert result.rowcount == 1
-    assert token_id in factory.data_flow.group_lineage_token_ids(run_id=RUN_ID, group_id=group_id)
+            for depth, change in edits:
+                at_depth = (frames.c.run_id == RUN_ID, frames.c.token_id == token_id, frames.c.depth == depth)
+                edit = frames.delete().where(*at_depth) if change is None else frames.update().where(*at_depth).values(change)
+                assert conn.execute(edit).rowcount == 1
 
     with db.connection() as conn:
         sql_refuses = conn.execute(
-            select(BarrierRestoreReadModel._has_non_dense_group_member(run_id=RUN_ID, group_id=group_id))
+            select(BarrierRestoreReadModel._has_invalid_group_member_lineage(run_id=RUN_ID, group_id=group_id))
         ).scalar_one()
     reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
     try:
         reads._check_group_lineage(run_id=RUN_ID, group_id=group_id)
     except AuditIntegrityError as error:
-        assert "non-dense depths" in str(error) and repr(group_id) in str(error) and repr(token_id) in str(error)
+        assert expected_error is not None and expected_error in str(error)
+        assert repr(group_id) in str(error) and repr(token_id) in str(error)
         python_refuses = True
     else:
         python_refuses = False
 
-    # Kind, closer bindings and member-key agreement have independent readers.
+    # The kind of a group's own frame and its closer binding have independent readers.
     # M4 (only check min(depth)) incorrectly admits both zero-based gap fixtures.
-    assert sql_refuses == python_refuses == expected_refusal
+    assert sql_refuses == python_refuses == (expected_error is not None)
 
 
 def test_delivered_group_density_disagreement_refuses(db: LandscapeDB, monkeypatch: pytest.MonkeyPatch) -> None:
     _seed_group_scans(db, 1, released=False)
-    monkeypatch.setattr(BarrierRestoreReadModel, "_has_non_dense_group_member", staticmethod(lambda **_kwargs: ~false()))
+    monkeypatch.setattr(BarrierRestoreReadModel, "_has_invalid_group_member_lineage", staticmethod(lambda **_kwargs: ~false()))
     with pytest.raises(AuditIntegrityError, match=r"SQL and Python member lineage checks disagree.*inner-group"):
         _group_scan_candidates(RecorderFactory(db), delivery=True)
 
