@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from types import MappingProxyType
-from typing import Annotated, Any, Final, Literal, NotRequired, TypedDict, cast
+from typing import Annotated, Any, Final, Literal, cast
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictInt, field_validator
@@ -208,11 +208,11 @@ from elspeth.web.validation import (
     reject_credential_shaped_content,
 )
 
-ADVISOR_TRIGGER_PROACTIVE_SECURITY: Final[str] = "proactive_security_safety"
+ADVISOR_TRIGGER_PROACTIVE_SECURITY: Final = "proactive_security_safety"
 
-ADVISOR_TRIGGER_PROACTIVE_RED_LISTED: Final[str] = "proactive_red_listed_plugin"
+ADVISOR_TRIGGER_PROACTIVE_RED_LISTED: Final = "proactive_red_listed_plugin"
 
-ADVISOR_TRIGGER_CANNOT_COMPLETE: Final[str] = "cannot_complete"
+ADVISOR_TRIGGER_CANNOT_COMPLETE: Final = "cannot_complete"
 
 ADVISOR_TRIGGER_VALUES: Final[tuple[str, ...]] = (
     ADVISOR_TRIGGER_PROACTIVE_SECURITY,
@@ -224,9 +224,9 @@ ADVISOR_TRIGGER_VALUES: Final[tuple[str, ...]] = (
 # (early/end). Deliberately NOT in ADVISOR_TRIGGER_VALUES: those are the
 # LLM-selectable set validated against Tier-3 input; these are produced by the
 # trusted compose loop itself and bypass the Tier-3 trigger allowlist.
-ADVISOR_TRIGGER_DETERMINISTIC_EARLY: Final[str] = "deterministic_early_checkpoint"
+ADVISOR_TRIGGER_DETERMINISTIC_EARLY: Final = "deterministic_early_checkpoint"
 
-ADVISOR_TRIGGER_DETERMINISTIC_END: Final[str] = "deterministic_end_checkpoint"
+ADVISOR_TRIGGER_DETERMINISTIC_END: Final = "deterministic_end_checkpoint"
 
 # How many defective components one full-replacement rejection lists. A
 # reporting cap only — every component that fails still fails, and the
@@ -240,14 +240,6 @@ ADVISOR_TRIGGER_DETERMINISTIC_END: Final[str] = "deterministic_end_checkpoint"
 _MAX_REPORTED_COMPONENT_REJECTIONS: Final[int] = 8
 
 
-class _AdvisorHintRequest(TypedDict):
-    trigger: Literal["proactive_security_safety", "proactive_red_listed_plugin", "cannot_complete"]
-    problem_summary: str
-    recent_errors: list[str]
-    attempted_actions: list[str]
-    schema_excerpt: NotRequired[str]
-
-
 class RequestAdvisorHintArgumentsModel(BaseModel):
     """Public advisor input; backend checkpoint fields are not authorable."""
 
@@ -258,18 +250,6 @@ class RequestAdvisorHintArgumentsModel(BaseModel):
     schema_excerpt: _OmittableString = Field(default=None, max_length=8000)
 
     model_config = ConfigDict(extra="forbid")
-
-    def to_internal_request(self) -> _AdvisorHintRequest:
-        """Project typed public fields into the shared checkpoint formatter."""
-        request: _AdvisorHintRequest = {
-            "trigger": self.trigger,
-            "problem_summary": self.problem_summary,
-            "recent_errors": self.recent_errors,
-            "attempted_actions": self.attempted_actions,
-        }
-        if self.schema_excerpt is not None:
-            request["schema_excerpt"] = self.schema_excerpt
-        return request
 
 
 class GetPipelineStateArgumentsModel(BaseModel):

@@ -10,6 +10,7 @@ from elspeth.web.composer.advisor_context import build_advisor_user_message
 from elspeth.web.composer.advisor_transcript import AdvisorVisibleTranscript
 from elspeth.web.composer.turn_effects import AdvisorPublicationReview
 from tests.helpers.advisor_review import parse_advisor_publication_review
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 
 
 def _message(*, reference: bool, events: list[dict[str, str]] | None = None) -> str:
@@ -36,14 +37,12 @@ def _message(*, reference: bool, events: list[dict[str, str]] | None = None) -> 
         candidate_event_id="reply-event" if reference else None,
     )
     return build_advisor_user_message(
-        {
-            "trigger": "end_checkpoint",
-            "problem_summary": "Review the reply.",
-            "recent_errors": [],
-            "attempted_actions": [],
-            "schema_excerpt": '{"different_summary": true}',
-            "publication_review": review,
-        }
+        advisor_request(
+            trigger="deterministic_end_checkpoint",
+            problem_summary="Review the reply.",
+            schema_excerpt='{"different_summary": true}',
+            publication_review=review,
+        )
     )
 
 

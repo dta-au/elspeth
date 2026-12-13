@@ -205,6 +205,7 @@ def test_owned_state_draft_hash_binds_every_private_source_identity() -> None:
     first = _proposal(owned_composition_state_authority(_state(blob_ids=(_BLOB_A,))))
     second = _proposal(owned_composition_state_authority(_state(blob_ids=(_BLOB_B,))))
 
+    assert first.draft_hash == "31a511570c04b5da821db712ed080df6152ebffbed2d5af73e276ce81fbaa24b"
     assert first.draft_hash != second.draft_hash
 
 
@@ -291,6 +292,24 @@ def test_owned_state_authority_names_a_field_the_state_model_does_not_define(
 ) -> None:
     payload = _authority_payload()
     mutate(payload)
+
+    with pytest.raises(AuditIntegrityError, match="carries a field the composer state model does not define"):
+        restore_owned_composition_state_authority(payload, version=1)
+
+
+def test_owned_state_authority_reports_a_malformed_section_before_an_undeclared_field() -> None:
+    """Every section's container shape is checked before any record's field names."""
+    payload = _authority_payload()
+    payload["sources"]["source_1"]["undeclared"] = "x"
+    payload["outputs"].append("not a record")
+
+    with pytest.raises(AuditIntegrityError, match="owned composition-state authority sections are malformed"):
+        restore_owned_composition_state_authority(payload, version=1)
+
+
+def test_owned_state_authority_names_a_non_text_record_key_as_an_undeclared_field() -> None:
+    payload = _authority_payload()
+    payload["nodes"][0][1] = "x"
 
     with pytest.raises(AuditIntegrityError, match="carries a field the composer state model does not define"):
         restore_owned_composition_state_authority(payload, version=1)

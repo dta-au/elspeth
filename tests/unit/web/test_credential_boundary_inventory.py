@@ -58,7 +58,10 @@ _FREE_TEXT_DISPOSITIONS = {
     "src/elspeth/web/blobs/prompt_text_routes.py:SavePromptFileRequest.node_id": "structural_identifier",
     "src/elspeth/web/composer/boot_probe.py:ComposerProbeRequest.model": "server_configuration_probe",
     "src/elspeth/web/composer/pipeline_planner.py:PlannerPriorUserRequest.content": "provider_boundary_guard",
-    "src/elspeth/web/composer/tools/sessions.py:_AdvisorHintRequest.problem_summary": "provider_boundary_guard",
+    "src/elspeth/web/composer/advisor_context.py:AdvisorContextRequest.attempted_actions": "provider_boundary_guard",
+    "src/elspeth/web/composer/advisor_context.py:AdvisorContextRequest.problem_summary": "provider_boundary_guard",
+    "src/elspeth/web/composer/advisor_context.py:AdvisorContextRequest.recent_errors": "provider_boundary_guard",
+    "src/elspeth/web/composer/advisor_context.py:AdvisorContextRequest.schema_excerpt": "provider_boundary_guard",
     "src/elspeth/web/execution/schemas.py:ExecuteRequest.fanout_ack_token": "execution_acknowledgement",
     "src/elspeth/web/execution/schemas.py:ExecuteRequest.secret_ack_token": "execution_acknowledgement",
     "src/elspeth/web/preferences/models.py:UpdateComposerPreferencesRequest.tutorial_run_id": "structural_identifier",
@@ -68,6 +71,7 @@ _FREE_TEXT_DISPOSITIONS = {
     "src/elspeth/web/secrets/schemas.py:CreateSecretRequest.value": "managed_secret_channel",
     "src/elspeth/web/sessions/routes/composer/state.py:ImportStateYamlRequest.yaml": "parsed_state_guard",
     "src/elspeth/web/sessions/routes/composer/state.py:InlineBlobBindingRequest.blob_id": "structural_identifier",
+    "src/elspeth/web/sessions/routes/composer/state.py:SourceBlobRowsBindingRequest.blob_ids": "structural_identifier",
     "src/elspeth/web/sessions/routes/composer/state.py:SinkPathBindingRequest.relative_path": "field_guard",
     "src/elspeth/web/sessions/prompt_file_approval.py:PromptFileApprovalRequest.actor_user_id": "structural_identifier",
     "src/elspeth/web/sessions/prompt_file_approval.py:PromptFileApprovalRequest.content_sha256": "structural_identifier",
@@ -95,18 +99,22 @@ _FREE_TEXT_DISPOSITIONS = {
 }
 
 
-def _is_direct_text_annotation(annotation: ast.expr) -> bool:
+# A collection of text carries free text just as a single string does.
+_TEXT_COLLECTIONS = frozenset({"tuple", "list", "set", "frozenset", "Sequence", "Collection", "Iterable"})
+
+
+def _is_text_annotation(annotation: ast.expr) -> bool:
     if isinstance(annotation, ast.Name):
         return annotation.id == "str"
     if isinstance(annotation, ast.BinOp) and isinstance(annotation.op, ast.BitOr):
-        return _is_direct_text_annotation(annotation.left) or _is_direct_text_annotation(annotation.right)
-    if (
-        isinstance(annotation, ast.Subscript)
-        and isinstance(annotation.value, ast.Name)
-        and annotation.value.id in {"Annotated", "Optional"}
-    ):
-        inner = annotation.slice.elts[0] if isinstance(annotation.slice, ast.Tuple) else annotation.slice
-        return _is_direct_text_annotation(inner)
+        return _is_text_annotation(annotation.left) or _is_text_annotation(annotation.right)
+    if isinstance(annotation, ast.Subscript) and isinstance(annotation.value, ast.Name):
+        if annotation.value.id in {"Annotated", "Optional"}:
+            inner = annotation.slice.elts[0] if isinstance(annotation.slice, ast.Tuple) else annotation.slice
+            return _is_text_annotation(inner)
+        if annotation.value.id in _TEXT_COLLECTIONS:
+            elements = annotation.slice.elts if isinstance(annotation.slice, ast.Tuple) else [annotation.slice]
+            return any(_is_text_annotation(element) for element in elements if not isinstance(element, ast.Constant))
     return False
 
 
@@ -118,7 +126,7 @@ def _free_text_request_fields(source: str, *, path: str) -> set[str]:
         if not (node.name.endswith(("Request", "Body")) or node.name in _EXPLICIT_REQUEST_BASES):
             continue
         for item in node.body:
-            if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name) and _is_direct_text_annotation(item.annotation):
+            if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name) and _is_text_annotation(item.annotation):
                 found.add(f"{path}:{node.name}.{item.target.id}")
     return found
 
@@ -129,14 +137,22 @@ class ExampleRequest(BaseModel):
     note: str
     memo: str | None
     count: int
+    notes: tuple[str, ...]
+    labels: list[str] | None
+    remarks: Optional[Sequence[Annotated[str, Field(max_length=10)]]]
+    counts: tuple[int, ...]
+    references: list[UUID] | None
 
 class ExampleResponse(BaseModel):
     note: str
 """
 
     assert _free_text_request_fields(source, path="example.py") == {
+        "example.py:ExampleRequest.labels",
         "example.py:ExampleRequest.memo",
         "example.py:ExampleRequest.note",
+        "example.py:ExampleRequest.notes",
+        "example.py:ExampleRequest.remarks",
     }
 
 
