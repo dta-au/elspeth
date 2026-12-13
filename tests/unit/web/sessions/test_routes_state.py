@@ -21,7 +21,7 @@ import yaml
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import insert, select, update
+from sqlalchemy import insert, null, select, update
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.blobs import BlobServiceProtocol
@@ -31,7 +31,7 @@ from elspeth.contracts.session_operation import SessionOperationContext, Session
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer.progress import ComposerProgressRegistry
-from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.state import CompositionRestoreError, CompositionState, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.yaml_generator import PUBLIC_EXPORT_REBIND_GUIDANCE, PUBLIC_EXPORT_REDACTION_HEADER
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.repository import SessionOperationConflictError
@@ -40,7 +40,14 @@ from elspeth.web.middleware.rate_limit import ComposerRateLimiter
 from elspeth.web.plugin_policy.models import PluginId
 from elspeth.web.provider_config_policy import AWS_S3_ENDPOINT_URL_POLICY_ERROR
 from elspeth.web.sessions.engine import create_session_engine
-from elspeth.web.sessions.models import blobs_table, chat_messages_table, composition_states_table, interpretation_events_table
+from elspeth.web.sessions.models import (
+    blobs_table,
+    chat_messages_table,
+    composer_completion_events_table,
+    composition_states_table,
+    interpretation_events_table,
+    session_operation_receipts_table,
+)
 from elspeth.web.sessions.protocol import CompositionStateData, CompositionStateRecord
 from elspeth.web.sessions.routes import create_session_router
 from elspeth.web.sessions.schema import initialize_session_schema
@@ -56,6 +63,7 @@ from tests.unit.web.sessions.test_routes import (
     ValidationResult,
     _compose_session_operation_context,
     _install_restricted_plugin_policy,
+    _install_stored_review_handlers,
     _make_app,
     _ready_blob_record,
     _save_test_composition_state,
@@ -220,7 +228,9 @@ class TestRevertEndpoint:
         assert session_fence.released_at is not None
 
     @pytest.mark.asyncio
-    async def test_revert_creates_new_version(self, tmp_path) -> None:
+    @pytest.mark.parametrize("head_damage", ["none", "null_metadata"])
+    async def test_revert_creates_new_version(self, tmp_path, head_damage: str) -> None:
+        """For a NULL head, pins current behaviour: unhandled corruption on the version being replaced."""
         app, service = _make_app(tmp_path)
         client = TestClient(app)
 
@@ -236,7 +246,7 @@ class TestRevertEndpoint:
             ),
             provenance="session_seed",
         )
-        await _save_test_composition_state(
+        v2 = await _save_test_composition_state(
             service,
             session.id,
             CompositionStateData(
@@ -246,6 +256,9 @@ class TestRevertEndpoint:
             ),
             provenance="session_seed",
         )
+        if head_damage == "null_metadata":
+            with service._engine.begin() as conn:
+                conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(v2.id)).values(metadata_=null()))
 
         # Revert to v1
         operation_id = str(uuid.uuid4())
@@ -269,6 +282,16 @@ class TestRevertEndpoint:
         assert replay.json() == body
         versions = await service.get_state_versions(session.id)
         assert [state.version for state in versions] == [1, 2, 3]
+        if head_damage == "null_metadata":
+            assert versions[1].metadata_ is None
+            assert versions[2].metadata_ == v1.metadata_
+            with service._engine.connect() as conn:
+                receipt = conn.execute(select(session_operation_receipts_table)).one()
+            assert (receipt.operation_id, receipt.status, receipt.result_state_id) == (
+                operation_id,
+                "completed",
+                str(versions[2].id),
+            )
         messages = await service.get_messages(session.id, limit=None)
         assert [message.content for message in messages] == ["Pipeline reverted to version 1."]
 
@@ -3105,6 +3128,32 @@ sinks:
         body = resp.json()
         assert "yaml" in body
         assert "csv" in body["yaml"]
+
+    @pytest.mark.asyncio
+    async def test_yaml_export_on_a_null_metadata_head(self, tmp_path: Path) -> None:
+        """Pins current behaviour: unhandled restore error before YAML export records completion."""
+        app, service = _make_app(tmp_path)
+        _install_stored_review_handlers(app, tmp_path)
+        session = await service.create_session("alice", "Pipeline", "local")
+        head = await _save_test_composition_state(
+            service, session.id, CompositionStateData(metadata_={"name": "Draft", "description": ""}), provenance="session_seed"
+        )
+        with service._engine.begin() as conn:
+            conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(head.id)).values(metadata_=null()))
+        history = await service.get_state_versions(session.id)
+
+        url = f"/api/sessions/{session.id}/state/yaml"
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            with pytest.raises(CompositionRestoreError):
+                await client.get(url)
+        async with AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test") as client:
+            response = await client.get(url)
+
+        assert (response.status_code, response.text) == (500, "Internal Server Error")
+        assert await service.get_state_versions(session.id) == history
+        assert await service.get_messages(session.id, limit=None) == []
+        with service._engine.connect() as conn:
+            assert conn.execute(select(composer_completion_events_table)).first() is None
 
     @pytest.mark.asyncio
     async def test_yaml_response_omits_source_blob_identity_sidecar(self, tmp_path) -> None:

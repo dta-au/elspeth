@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import func, insert, select, update
+from sqlalchemy import func, insert, null, select, update
 
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.payload_store import FilesystemPayloadStore
@@ -20,7 +20,13 @@ from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.coordination.identity_authority import RepositoryIdentityAuthority
 from elspeth.web.coordination.library_authority import RepositoryLibraryAuthority
-from elspeth.web.sessions.models import identities_table, identity_roles_table, library_entries_table, sessions_table
+from elspeth.web.sessions.models import (
+    composition_states_table,
+    identities_table,
+    identity_roles_table,
+    library_entries_table,
+    sessions_table,
+)
 from elspeth.web.sessions.protocol import SessionNotFoundError, SessionRecord
 from elspeth.web.sessions.routes.workflow.library import create_library_router
 from tests.fixtures.identities import ensure_test_identity
@@ -290,6 +296,36 @@ def test_publishing_an_earlier_release_head_answers_the_earlier_release_409_befo
     assert events == []
     with client.app.state.session_engine.connect() as conn:
         assert conn.execute(select(func.count()).select_from(library_entries_table)).scalar_one() == 0
+
+
+def test_publishing_a_null_metadata_head_stops_before_any_library_write(
+    library_client: tuple[SyncASGITestClient, _Actor, list[str]], tmp_path: Path
+) -> None:
+    """Pins current behaviour: unhandled restore error before building a library payload."""
+    from elspeth.web.composer.state import CompositionRestoreError
+    from tests.unit.web.sessions.test_routes import _install_stored_review_handlers
+
+    client, _actor, events = library_client
+    _install_stored_review_handlers(client.app, tmp_path)
+    session_id = _seed_session_with_state(client, user_id="alice")
+    engine = client.app.state.session_engine
+    with engine.begin() as conn:
+        conn.execute(
+            update(composition_states_table).where(composition_states_table.c.session_id == str(session_id)).values(metadata_=null())
+        )
+        history = conn.execute(select(composition_states_table)).all()
+
+    url = f"/api/sessions/{session_id}/library/publish"
+    with pytest.raises(CompositionRestoreError):
+        client.post(url, json={"title": "Draft"})
+    http_client = SyncASGITestClient(client.app, raise_server_exceptions=False)
+    refused = http_client.post(url, json={"title": "Draft"})
+
+    assert (refused.status_code, refused.text) == (500, "Internal Server Error")
+    assert events == []
+    with engine.connect() as conn:
+        assert conn.execute(select(library_entries_table)).first() is None
+        assert conn.execute(select(composition_states_table)).all() == history
 
 
 @pytest.mark.parametrize(

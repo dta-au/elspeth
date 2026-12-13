@@ -124,8 +124,9 @@ def test_owner_save_records_its_binding_inside_metadata_transaction(tmp_path) ->
     )
 
 
-@pytest.mark.parametrize("damage", ["malformed_source", "null_metadata"])
+@pytest.mark.parametrize("damage", ["malformed_source", "null_metadata", "null_metadata_unchanged"])
 def test_prompt_save_refuses_to_publish_an_unreadable_checkpoint(tmp_path: Path, damage: str) -> None:
+    """For a byte-identical save, pins current behaviour: unhandled NULL metadata on the no-op path."""
     client, service, blob_service, session_id, blob, _second, _events = _live_prompt_setup(tmp_path, production_handlers=True)
     before_bytes = client.get(f"/api/sessions/{session_id}/blobs/{blob['id']}/content").content
     head = asyncio.run(service.get_current_state(UUID(session_id)))
@@ -134,9 +135,14 @@ def test_prompt_save_refuses_to_publish_an_unreadable_checkpoint(tmp_path: Path,
     with blob_service._engine.begin() as conn:
         conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(head.id)).values(**damaged))
     before = _save_side_effects(service, blob_service, session_id, blob["id"])
-    response = _save(client, session_id, blob["id"], "after\n", blob["content_hash"])
-    assert response.status_code == 500, response.text
-    assert response.json()["error_type"] == "audit_integrity_error"
+    if damage == "null_metadata_unchanged":
+        response = _save(client, session_id, blob["id"], before_bytes.decode("utf-8"), blob["content_hash"])
+        assert response.status_code == 200, response.text
+        assert response.json() == {"changed": False, "content_sha256": blob["content_hash"]}
+    else:
+        response = _save(client, session_id, blob["id"], "after\n", blob["content_hash"])
+        assert response.status_code == 500, response.text
+        assert response.json()["error_type"] == "audit_integrity_error"
     assert _save_side_effects(service, blob_service, session_id, blob["id"]) == before
     assert client.get(f"/api/sessions/{session_id}/blobs/{blob['id']}/content").content == before_bytes
 

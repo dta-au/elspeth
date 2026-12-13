@@ -1955,20 +1955,67 @@ async def test_accepting_a_pipeline_proposal_refuses_a_damaged_head(
 
 
 @pytest.mark.asyncio
-async def test_accepting_a_tool_proposal_over_an_earlier_release_head_answers_the_earlier_release_409(tmp_path: Path) -> None:
-    # The head is the state an earlier release wrote, holding a decision review
-    # whose term this release does not register. The stored tool call
-    # re-executes over it and is refused as an earlier release's session; the
-    # proposal stays pending and the head is not replaced.
-    from sqlalchemy import select
+async def test_replaying_a_canonical_pipeline_proposal_with_null_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pins current behaviour: unhandled restore error verifying the committed result's hash."""
+    from sqlalchemy import null, select, update
 
-    from elspeth.web.sessions.models import proposal_events_table, session_operation_receipts_table
+    from elspeth.web.composer.state import CompositionRestoreError
+    from elspeth.web.sessions.models import composition_proposals_table, composition_states_table, proposal_events_table
+
+    app, service, _pipeline, session_id, proposal, url = await _create_canonical_pipeline_route_proposal(
+        tmp_path, monkeypatch, tool_call_id="null-metadata-replay"
+    )
+    app.state.composer_service = _make_composer_mock()
+    _install_stored_review_handlers(app, tmp_path / "stored-review")
+    assert proposal.pipeline_metadata is not None
+    body = {"draft_hash": proposal.pipeline_metadata.draft_hash}
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        accepted = await client.post(url, json=body)
+        assert accepted.status_code == 200, accepted.text
+        assert accepted.json()["status"] == "committed"
+        committed_state_id = accepted.json()["committed_state_id"]
+        with service._engine.begin() as conn:
+            conn.execute(
+                update(composition_states_table).where(composition_states_table.c.id == committed_state_id).values(metadata_=null())
+            )
+            events = conn.execute(select(proposal_events_table)).all()
+        versions = await service.get_state_versions(session_id)
+        messages = await service.get_messages(session_id, limit=None)
+
+        with pytest.raises(CompositionRestoreError):
+            await client.post(url, json=body)
+    async with AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test") as client:
+        refused = await client.post(url, json=body)
+
+    assert (refused.status_code, refused.text) == (500, "Internal Server Error")
+    assert await service.get_state_versions(session_id) == versions
+    assert await service.get_messages(session_id, limit=None) == messages
+    with service._engine.connect() as conn:
+        assert conn.execute(select(proposal_events_table)).all() == events
+        saved_proposal = conn.execute(select(composition_proposals_table).where(composition_proposals_table.c.id == str(proposal.id))).one()
+        assert (saved_proposal.status, saved_proposal.committed_state_id) == ("committed", committed_state_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["earlier_release", "null_metadata"])
+async def test_accepting_a_tool_proposal_on_a_damaged_head(tmp_path: Path, damage: str) -> None:
+    """For NULL metadata, pins current behaviour: unhandled restore error before tool replay."""
+    from sqlalchemy import null, select, update
+
+    from elspeth.web.composer.state import CompositionRestoreError
+    from elspeth.web.sessions.models import composition_states_table, proposal_events_table, session_operation_receipts_table
     from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL, earlier_release_state_dict
 
     app, service = _make_app(tmp_path)
     _install_stored_review_handlers(app, tmp_path)
     session = await service.create_session("alice", "Earlier release", "local")
     data = earlier_release_state_dict()
+    if damage == "null_metadata":
+        for node in data["nodes"]:
+            node["options"].pop("interpretation_requirements")
     async with _compose_session_operation_context(service, session.id) as context:
         head = await service.save_composition_state(
             session.id,
@@ -1998,17 +2045,28 @@ async def test_accepting_a_tool_proposal_over_an_earlier_release_head_answers_th
         actor="composer-web:user:alice",
     )
 
+    if damage == "null_metadata":
+        with service._engine.begin() as conn:
+            conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(head.id)).values(metadata_=null()))
     history = await service.get_state_versions(session.id)
     messages = await service.get_messages(session.id, limit=None)
     with service._engine.connect() as conn:
         events = conn.execute(select(proposal_events_table)).all()
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        response = await client.post(f"/api/sessions/{session.id}/proposals/{proposal.id}/accept", json={})
+    url = f"/api/sessions/{session.id}/proposals/{proposal.id}/accept"
+    if damage == "null_metadata":
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            with pytest.raises(CompositionRestoreError):
+                await client.post(url, json={})
+    async with AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test") as client:
+        response = await client.post(url, json={})
 
-    assert response.status_code == 409, response.text
-    body = response.json()
-    assert type(body["detail"].pop("request_id")) is str
-    assert body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
+    if damage == "null_metadata":
+        assert (response.status_code, response.text) == (500, "Internal Server Error")
+    else:
+        assert response.status_code == 409, response.text
+        body = response.json()
+        assert type(body["detail"].pop("request_id")) is str
+        assert body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
     assert (await service.list_composition_proposals(session.id))[0].status == "pending"
     current = await service.get_current_state(session.id)
     assert current is not None and current.id == head.id

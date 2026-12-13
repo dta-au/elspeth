@@ -54,7 +54,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.app import create_app
 from elspeth.web.composer.interpretation_surfacing import surface_pending_interpretation_reviews_for_state
-from elspeth.web.composer.state import CompositionState, PipelineMetadata
+from elspeth.web.composer.state import CompositionRestoreError, CompositionState, PipelineMetadata
 from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
 from elspeth.web.composer.tools.sessions import _handle_request_interpretation_review
 from elspeth.web.config import WebSettings
@@ -69,6 +69,7 @@ from elspeth.web.sessions.inline_blob_preflight import InlinePreflightState, inl
 from elspeth.web.sessions.models import (
     approvals_table,
     blobs_table,
+    composer_completion_events_table,
     composition_states_table,
     interpretation_events_table,
     runs_table,
@@ -1005,6 +1006,47 @@ async def test_audit_readiness_answers_the_earlier_release_409_and_a_clean_sessi
     assert type(body["detail"].pop("request_id")) is str
     assert body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
     assert clean.status_code == 200, clean.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "entry"),
+    [("GET", "audit-readiness"), ("GET", "audit-readiness/explain"), ("POST", "mark-ready-for-review")],
+    ids=["audit-readiness", "audit-readiness-explain", "mark-ready-for-review"],
+)
+async def test_review_readiness_entry_points_on_a_null_metadata_head(tmp_path: Path, method: str, entry: str) -> None:
+    """Pins current behaviour: unhandled restore error before readiness or share evidence is produced."""
+    app = _fork_app(tmp_path)
+    service = app.state.session_service
+    engine = app.state.session_engine
+    async with LifespanManager(app), AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        login = await client.post("/api/auth/login", json={"username": "forkuser", "password": "testpass123"})
+        assert login.status_code == 200, login.text
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        session = await service.create_session("forkuser", "Review readiness", "local")
+        context = _app_acquire(app, session.id)
+        try:
+            head = await _save_state(
+                service, {"session_id": str(session.id), "operation": context}, _two_step_state(tmp_path, label_prompt=PLAIN_LABEL_PROMPT)
+            )
+        finally:
+            service.session_operation_authority.release(context)
+        with engine.begin() as conn:
+            conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(head.id)).values(metadata_=null()))
+        history = await service.get_state_versions(session.id)
+        messages = await service.get_messages(session.id, limit=None)
+        url = f"/api/sessions/{session.id}/{entry}"
+        with pytest.raises(CompositionRestoreError):
+            await client.request(method, url, headers=headers)
+        async with AsyncClient(transport=ASGITransport(app=app, raise_app_exceptions=False), base_url="http://test") as http_client:
+            refused = await http_client.request(method, url, headers=headers)
+
+        assert (refused.status_code, refused.text) == (500, "Internal Server Error")
+        assert await service.get_state_versions(session.id) == history
+        assert await service.get_messages(session.id, limit=None) == messages
+        with engine.connect() as conn:
+            for table in (composer_completion_events_table, session_operation_receipts_table):
+                assert conn.execute(select(table).where(table.c.session_id == str(session.id))).first() is None
 
 
 @pytest.mark.asyncio

@@ -27,7 +27,7 @@ from uuid import UUID, uuid4
 import pytest
 from fastapi.testclient import TestClient
 from httpx import ASGITransport, AsyncClient, Response
-from sqlalchemy import insert, select
+from sqlalchemy import insert, null, select, update
 
 from elspeth.contracts.composer_interpretation import (
     InterpretationChoice,
@@ -40,7 +40,7 @@ from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.canonical import stable_hash
 from elspeth.web.app import create_app
 from elspeth.web.composer.source_demand import SOURCE_DATA_CONTRACT_USER_TERM, build_source_data_contract_draft
-from elspeth.web.composer.state import CompositionState, NodeSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.state import CompositionRestoreError, CompositionState, NodeSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
 from elspeth.web.config import WebSettings
 from elspeth.web.interpretation_state import (
@@ -1715,6 +1715,36 @@ async def test_resolving_another_review_on_an_earlier_release_head_answers_the_e
     assert type(body["detail"].pop("request_id")) is str
     assert body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
     assert _state_ids(test_client, session_id) == states_before
+
+
+@pytest.mark.asyncio
+async def test_resolving_an_ordinary_review_on_a_null_metadata_head(test_client: TestClient, tmp_path: Path) -> None:
+    """Pins current behaviour: unhandled restore error while validating the patched graph."""
+    from tests.unit.web.sessions.test_routes import _install_stored_review_handlers
+
+    _install_stored_review_handlers(test_client.app, tmp_path)
+    seeded = await _seed_session_with_pending_event(test_client)
+    session_id = seeded["session_id"]
+    with test_client.app.state.phase3_engine.begin() as conn:
+        conn.execute(
+            update(composition_states_table).where(composition_states_table.c.id == str(seeded["state"].id)).values(metadata_=null())
+        )
+    states_before = _state_ids(test_client, session_id)
+    service: SessionServiceImpl = test_client.app.state.session_service
+    messages_before = await service.get_messages(session_id, limit=None)
+    events_before = await service.list_interpretation_events(session_id, status="all")
+    url = f"/api/sessions/{session_id}/interpretations/{seeded['event'].id}/resolve"
+    resolution = {"choice": "accepted_as_drafted"}
+
+    with pytest.raises(CompositionRestoreError):
+        await _post(test_client, url, json=resolution)
+    async with AsyncClient(transport=ASGITransport(app=test_client.app, raise_app_exceptions=False), base_url="http://test") as client:
+        response = await client.post(url, json=resolution, cookies=test_client.cookies)
+
+    assert (response.status_code, response.text) == (500, "Internal Server Error")
+    assert _state_ids(test_client, session_id) == states_before
+    assert await service.get_messages(session_id, limit=None) == messages_before
+    assert await service.list_interpretation_events(session_id, status="all") == events_before
 
 
 @pytest.mark.asyncio

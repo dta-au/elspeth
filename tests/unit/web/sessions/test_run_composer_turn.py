@@ -2453,6 +2453,7 @@ async def test_turn_on_an_earlier_release_review_is_refused_before_any_provider_
         "undecodable_edges",
         "damaged_sources_without_review",
         "null_metadata",
+        "null_metadata_without_review",
     ],
 )
 async def test_turn_on_an_earlier_release_review_in_a_malformed_head_is_refused_before_recovery(tmp_path: Path, damage: str) -> None:
@@ -2463,9 +2464,9 @@ async def test_turn_on_an_earlier_release_review_in_a_malformed_head_is_refused_
     as an earlier release's before the user row is written and before either
     the ordinary or the recovery provider call.
 
-    Without an earlier-release review, the damaged sources envelope leads to
-    recovery after the user row is written. The test stops the recovery call
-    at entry, before it can settle the turn.
+    Without an earlier-release review, both damaged sources and NULL metadata
+    lead to graph recovery after the user row is written. The recovery call
+    is stopped at entry in this test, before it can settle the turn.
     """
     from unittest.mock import AsyncMock
 
@@ -2485,7 +2486,7 @@ async def test_turn_on_an_earlier_release_review_in_a_malformed_head_is_refused_
     app.state.composer_service = composer
     session = await service.create_session("alice", "Earlier release", "local")
     data = earlier_release_state_dict()
-    without_review = damage == "damaged_sources_without_review"
+    without_review = damage in {"damaged_sources_without_review", "null_metadata_without_review"}
     if damage == "damaged_nodes_envelope":
         data["sources"]["source"]["options"][INTERPRETATION_REQUIREMENTS_KEY] = [earlier_release_row()]
     elif without_review:
@@ -2513,6 +2514,7 @@ async def test_turn_on_an_earlier_release_review_in_a_malformed_head_is_refused_
         "damaged_nodes_envelope": {"nodes": invalid_envelope},
         "damaged_sources_without_review": {"sources": invalid_envelope},
         "null_metadata": {"metadata_": null()},
+        "null_metadata_without_review": {"metadata_": null()},
     }
     async with _running_job(app, service, session.id, kind="compose_message", content="Fix the graph.") as job:
         # Bind the scalar head before injecting damage the fixture's initial
@@ -2524,7 +2526,7 @@ async def test_turn_on_an_earlier_release_review_in_a_malformed_head_is_refused_
                 conn.execute(
                     update(composition_states_table).where(composition_states_table.c.id == str(head.id)).values(**damaged[damage])
                 )
-        history_before = await service.get_state_versions(session.id) if damage == "null_metadata" else None
+        history_before = await service.get_state_versions(session.id) if damage.startswith("null_metadata") else None
         if without_review:
             with pytest.raises(AssertionError) as reached:
                 await _run(app, job)
