@@ -23,6 +23,17 @@ ENV = dict(
     GIT_CONFIG_NOSYSTEM="1",
 )
 CASES = []
+# Signs that branch-drift crashed rather than answered: a Python traceback, a compile error, or its own crash
+# handler's line. Searched in the WHOLE output of every run in a case (the printed tail is for people only).
+TOOL_CRASH = ("Traceback (most recent call last)", "SyntaxError", "tool error")
+CRASHED = []  # TOOL_CRASH markers seen in the current case's runs; main() resets it per case
+
+
+def saw(out, expect_crash=False):
+    """Record the crash markers in one run's whole output, unless the case drives the tool into its crash handler on
+    purpose (it must then check the crash it expects)."""
+    if not expect_crash:
+        CRASHED.extend(m for m in TOOL_CRASH if m in out and m not in CRASHED)
 
 
 def case(name):
@@ -121,7 +132,7 @@ By name: landed1, landed2, and the last one is rel/9.9.
             text = new
         write(self.reg, text)
 
-    def run(self, omit=(), over=None, cwd=None, env=None, tool=None):
+    def run(self, omit=(), over=None, cwd=None, env=None, tool=None, expect_crash=False):
         flags = {"--repo": self.repo, "--register": self.reg, "--line": LINE, **(over or {})}
         cmd = ["bash", tool or self.tool]
         for k, v in flags.items():
@@ -129,6 +140,7 @@ By name: landed1, landed2, and the last one is rel/9.9.
                 cmd += [k, v]
         r = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd or self.dir, env=dict(ENV, **(env or {})))
         self.out, self.err = r.stdout, r.stderr
+        saw(r.stdout + r.stderr, expect_crash)
         return r.returncode
 
     def report(self):
@@ -296,7 +308,7 @@ def _(fx):
 def _(fx):
     fx.mkreg()
     write(os.path.join(os.path.dirname(fx.reg), "BRANCH-DRIFT.md"), "stale\n")
-    rc = fx.run(over={"--line": "nosuchref"})
+    rc = fx.run(over={"--line": "nosuchref"}, expect_crash=True)
     rep = fx.report()
     return rc == 3 and "tool failed" in rep and "stale" not in rep.splitlines(), f"rc={rc} {rep[-200:]!r}"
 
@@ -306,7 +318,7 @@ def _(fx):
     notrepo = os.path.join(fx.dir, "notrepo")
     os.makedirs(notrepo)
     fx.mkreg()
-    rc = fx.run(over={"--repo": notrepo}, env={"GIT_CEILING_DIRECTORIES": fx.dir})
+    rc = fx.run(over={"--repo": notrepo}, env={"GIT_CEILING_DIRECTORIES": fx.dir}, expect_crash=True)
     return rc == 3 and "tool failed" in fx.report(), f"rc={rc} {fx.report()[-200:]!r}"
 
 
@@ -484,6 +496,7 @@ def _(fx):
         for form, tail in (("no value", [flag]), ("empty value", [flag, ""])):
             r = subprocess.run(["bash", fx.tool, *rest, *tail], capture_output=True, text=True, cwd=fx.dir, env=ENV)
             fx.out, fx.err = r.stdout, r.stderr
+            saw(r.stdout + r.stderr)
             ok, why = one_line(fx, r.returncode, flag, "needs a non-empty value")
             if not ok:
                 bad.append(f"{flag} {form}: {why}")
@@ -510,6 +523,7 @@ def main():
         if a.only and a.only != name:
             continue
         fx = None
+        CRASHED.clear()
         try:
             fx = Fx(work, name, tool)
             ok, why = fn(fx)
@@ -517,6 +531,8 @@ def main():
             ok, why = False, f"harness error {e!r}"
         results.append((name, ok))
         print(f"{'PASS' if ok else 'FAIL'} {name}: {why}")
+        if not ok and CRASHED:
+            print(f"   tool crashed: {CRASHED} in the whole output of this case's runs")
         if not ok and fx is not None:
             print("   output:", (fx.out + fx.err)[-600:].replace("\n", "\n   "))
     fails = [n for n, ok in results if not ok]

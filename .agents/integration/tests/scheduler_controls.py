@@ -14,6 +14,10 @@ import subprocess
 import sys
 
 NOW = "2026-12-14T12:00:00+11:00"
+# Signs that the scheduler crashed rather than answered: a Python traceback, a compile error, or its own crash
+# handler's line. Searched in the WHOLE output of every run in a case (the printed tail is for people only).
+TOOL_CRASH = ("Traceback (most recent call last)", "SyntaxError", "tool error")
+CRASHED = []  # TOOL_CRASH markers seen in the current case's runs (every Case it builds); main() resets it per case
 A = None  # the parsed arguments; set by main()
 W = None  # the work directory; set by main()
 BASE = LINE0 = None  # the shared fixture repo and its line commit; set by build_base()
@@ -188,8 +192,10 @@ class Case:
             write(os.path.join(self.lane, "scheduler", f"STATUS-{ln}.tsv"), t)
         write(os.path.join(self.lane, "scheduler", "pins.tsv"), self.pins)
 
-    def run(self, now=NOW, check=False, scheduler=None, omit=(), over=None, cwd=None, env=None):
-        """omit: flags left off the command line; over: flag values replaced; cwd/env: the scheduler's process."""
+    def run(self, now=NOW, check=False, scheduler=None, omit=(), over=None, cwd=None, env=None, expect_crash=False):
+        """omit: flags left off the command line; over: flag values replaced; cwd/env: the scheduler's process.
+        expect_crash: the case drives the scheduler into its crash handler on purpose, so this run's crash markers
+        are not recorded (the case must check the crash it expects)."""
         self.materialise()
         flags = {
             "--repo": self.repo,
@@ -210,6 +216,8 @@ class Case:
         r = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, env=dict(ENV, **(env or {})))
         self.out = r.stdout + r.stderr
         self.err = r.stderr
+        if not expect_crash:
+            CRASHED.extend(m for m in TOOL_CRASH if m in self.out and m not in CRASHED)
         self.alerts = {}
         ap_ = os.path.join(self.lane, "scheduler", "ALERTS.tsv")
         if os.path.isfile(ap_):
@@ -1176,6 +1184,7 @@ def main():
         if A.only and A.only != name:
             continue
         c = None
+        CRASHED.clear()
         try:
             c = Case(name)
             ok, why = fn(c)
@@ -1183,6 +1192,8 @@ def main():
             ok, why = False, f"harness error {e!r}"
         results.append((name, ok))
         print(f"{'PASS' if ok else 'FAIL'} {name}: {why}")
+        if not ok and CRASHED:
+            print(f"   tool crashed: {CRASHED} in the whole output of this case's runs")
         if not ok and c is not None:
             print("   output:", c.__dict__.get("out", "")[-600:].replace("\n", "\n   "))
     fails = [n for n, ok in results if not ok]

@@ -2,9 +2,11 @@
 """Mutants of scheduler.py and branch-drift.sh: each must turn its named control case red.
   mutants.py --scheduler PATH --drift PATH --work DIR [--only MUTANT]
   mutants.py --list
-A mutant whose anchor is not found exactly once counts as NOT killed (BAD-MUTANT), and so does a kill whose control
-output shows the tool crashed (KILLED-BY-CRASH): only a wrong answer is a kill. Exit 0 only when every mutant run is
-killed."""
+A mutant whose anchor is not found exactly once counts as NOT killed (BAD-MUTANT), and so does a kill where the tool
+crashed (KILLED-BY-CRASH): only a wrong answer is a kill. A crash is read from the harness's "tool crashed:" line,
+which the harness takes from the WHOLE output of every run in the case (a Python traceback, a compile error or the
+tool's crash-handler line), never from the printed tail; a harness error is a crash too. Exit 0 only when every
+mutant run is killed."""
 
 import argparse
 import os
@@ -12,7 +14,7 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-CRASH = ("Traceback (most recent call last)", "SyntaxError", "tool error", "harness error", "tool failed before comparing")
+CRASH = ("tool crashed:", "harness error")  # printed by the control harnesses; see the module docstring
 
 # (name, control case in scheduler_controls.py, anchor in scheduler.py, replacement)
 MUT = [

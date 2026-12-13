@@ -110,7 +110,12 @@ mutant that stops running fails the test. The harnesses also run on their own; f
 scheduler.py --drift branch-drift.sh --work <empty dir> [--only CASE]`. Every
 harness lists its names with `--list`, and `tests/mutants.py` takes
 `--tool scheduler|drift`. A mutant whose anchor is not found exactly once, or whose
-kill is a crash, counts as surviving.
+kill is a crash, counts as surviving. A crash is read from the whole output of every
+run in the control case (a Python traceback, a compile error, or the tool's
+crash-handler line), not from the tail the harness prints; a run that drives the tool
+into its crash handler on purpose is marked so and checks that crash itself.
+`test_scheduler.py` and `test_branch_drift.py` each plant a long-message crash to
+prove the detector still sees one.
 
 Lint is the repository's ruff configuration; `print` is allowed here (T20), since it
 is how these CLIs report.
