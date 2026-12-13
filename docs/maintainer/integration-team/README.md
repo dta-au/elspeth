@@ -13,7 +13,7 @@ One file per role:
 | `lead-integrator.md` | Lead integrator: integration and strategic lead |
 | `atc.md` | ATC: flow and traffic (registers, landing order, runway windows, alerts) |
 | `architect.md` | Architect: policy and technical specialist |
-| `coordination-and-support.md` | Coordination and support: records and executive support |
+| `policy-and-coordination.md` | Policy and Coordination: records, policy upkeep and executive support |
 | `tooling-specialist.md` | Integration tooling specialist: keeps the integration tooling fit for purpose |
 | `lane-worker.md` | Lane worker: builds one package at a time for the lead (not a leadership role) |
 
@@ -38,7 +38,7 @@ P=docs/maintainer/integration-team
 claude -n "Integration Lead" --remote-control "Integration Lead" --append-system-prompt-file "$P/lead-integrator.md"
 claude -n "ATC"              --remote-control "ATC"              --append-system-prompt-file "$P/atc.md"
 claude -n "Architect"        --remote-control "Architect"        --append-system-prompt-file "$P/architect.md"
-claude -n "Coordination"     --remote-control "Coordination"     --append-system-prompt-file "$P/coordination-and-support.md"
+claude -n "Policy and Coordination" --remote-control "Policy and Coordination" --append-system-prompt-file "$P/policy-and-coordination.md"
 
 # Optional: the integration tooling specialist
 claude -n "Tooling"          --remote-control "Tooling"          --append-system-prompt-file "$P/tooling-specialist.md"

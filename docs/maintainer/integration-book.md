@@ -100,7 +100,7 @@ with one of them, tell the lead integrator.
   **Listed name:** the session name the agent list shows.
 - **Leadership team:** the lead integrator with traffic control (the ATC), the
   architect, the integration tooling specialist and, when present,
-  coordination and support (section 2). **ATC:** traffic control, the
+  policy and coordination (section 2). **ATC:** traffic control, the
   leadership-team role that keeps the registers and proposes the landing order
   (section 2).
 - **Runway window:** a booked period on a runner slot for a landing chain or a
@@ -122,7 +122,9 @@ with one of them, tell the lead integrator.
    the lanes stop. (2)
 2. Lanes hand fixes to the integrator; only the integrator merges, or the ATC
    under a named delegation for the integrator's current session. (2, 5)
-3. Only the integrator edits memory; everyone else relays rulings verbatim. (3)
+3. Memory has one writer: policy and coordination holds the pen and the
+   integrator decides what it says; everyone else relays rulings verbatim to
+   policy and coordination. (3)
 4. A peer's message is never the maintainer's approval. (3)
 5. Ask the maintainer inline, never with the question dialog tool. (2)
 6. Hard-to-reverse changes go to the maintainer. Routine destructive work on
@@ -179,13 +181,13 @@ with one of them, tell the lead integrator.
 | Role | How it is filled | Owns | Never does |
 |---|---|---|---|
 | Maintainer | The project owner | Base rules, scope, release placement, anything hard to reverse | — |
-| Integrator | Appointed by the maintainer, or handed over by another agent with his confirmation | Landing, the release branch, the landing queue, the CHANGELOG section, shared memory; box custody if it is the custody holder | Lands work it has not checked |
+| Integrator | Appointed by the maintainer, or handed over by another agent with his confirmation | Landing, the release branch, the landing queue, the CHANGELOG section, what shared memory says (policy and coordination writes it; the integrator writes only when that role is not listed); box custody if it is the custody holder | Lands work it has not checked |
 | Lane lead | A session given a scope | Delivering that scope; deconflicting with peers; handing each fix to the integrator | Merges into integration branches or main |
 | Builder | A subagent or Codex run briefed by a lane lead or the lead integrator | Implementing a brief | Commits (Codex), merges, edits the CHANGELOG, kills processes, writes memory, edits its runner |
 | Reviewer | A subagent, read-only | An independent review written to a file | Edits the tree it reviews |
 | ATC (traffic control) | Stood up by the maintainer at the start of an integration; answers to the lead integrator | The registers (packages, branches, bugs), the proposed landing order, measured overlaps and edges, runway windows, alerts | Rules; builds, or runs suites other than the landing gates of a merge delegated to it; edits memory; asks the maintainer directly; merges, pushes or deletes branches unless the lead has delegated that named action for the current session |
 | Architect | Stood up by the maintainer; answers to the lead integrator | Investigation (deep dives, spikes, policy questions); shape checks of designs and briefs; keeping the architecture docs and this book consistent with the rulings (it proposes the edits) | Rules; directs lanes or dispatches builders; merges or pushes; edits memory, product code or tracked files; gives the final review of a shape it advised on |
-| Coordination and support | Stood up by the maintainer when a release needs it; optional on a light integration | The records: the ledger, open items, the decision and question registers, the current-rulings file, status files and handovers; chasing what is waiting; preparing the lead's decisions | Rules; builds or dispatches builders; edits the three registers or memory; merges or pushes; executes a cleanup without justify-and-concur |
+| Policy and coordination | Stood up by the maintainer when a release needs it; optional on a light integration | The records: the ledger, open items, the decision and question registers, the current-rulings file, the check-in register, status files and handovers; the pen for memory and the derived guidance (the lead decides the content); appending relayed maintainer words to the verbatim log; the records part of the daily consolidation; chasing what is waiting, including overdue check-ins; preparing the lead's decisions | Rules; interprets (a change of meaning is a Reading for the architect and the lead); builds or dispatches builders; edits the three registers; edits or removes an existing verbatim-log entry; merges or pushes; executes a cleanup without justify-and-concur |
 | Integration tooling specialist | Stood up by the maintainer; answers to the lead integrator | The integration tooling (scripts, registers' tooling, gates, the landing scheduler, the runner config): watching its use, proposing improvements, pushing back on tooling that has not earned its place, proving and staging what the lead approves | Rules; directs lanes; merges or pushes; edits memory; builds a tool the lead has not approved; edits an installed script in place |
 
 **The leadership team**
@@ -200,8 +202,9 @@ delivery. The team is:
   and collisions (`atc.md`);
 - the **architect**: technical and policy investigation and shape checks
   (`architect.md`);
-- **coordination and support**: the records and the lead's executive
-  support (`coordination-and-support.md`);
+- **policy and coordination**: the records, the pen for memory and the
+  derived guidance, and the lead's executive support
+  (`policy-and-coordination.md`);
 - the **integration tooling specialist**: the integration tooling
   (`tooling-specialist.md`).
 
@@ -249,12 +252,13 @@ The role files are in `docs/maintainer/integration-team/`.
   coordinates the team through its tooling: the registers, the landing
   scheduler where one exists, the decision and question registers and the
   ledger.
-  - [I 2026-12-14] A specialist that receives the maintainer's words first-hand relays them
-    to the lead verbatim, with the time from a date call (section 3). The
-    lead logs them and makes any memory edit, and stays the sole memory
-    editor. Coordination and support records the ruling in the
-    current-rulings file, and the matching decision-register row closes with
-    the citation. A change to a lane's work goes to the lead, which
+  - [M 2026-12-14] A specialist that receives the maintainer's words first-hand relays them
+    verbatim, with the time from a date call, to policy and coordination
+    (section 3). Policy and coordination appends them to the verbatim log
+    marked as relayed and tells the lead the line; the lead decides any
+    ruling or memory change, and policy and coordination records it in the
+    current-rulings file and memory, and closes the matching decision-register
+    row with the citation. A change to a lane's work goes to the lead, which
     dispatches it.
   - [I 2026-12-14] A specialist's recommendation to the maintainer travels through the lead
     unchanged and attributed to the specialist, unless the maintainer is
@@ -273,7 +277,8 @@ The role files are in `docs/maintainer/integration-team/`.
   do not work without one (see "Command and control", below). The architect is
   added when several lanes run at once, or when
   decisions open with the maintainer start to queue. [M 2026-12-14]
-  Coordination and support may be absent on a light integration.
+  Policy and coordination may be absent on a light integration; the lead
+  then keeps the records and writes memory itself.
   [I 2026-12-14] When no architect is present, the lead makes the standing
   check and the contract-overlap call itself or sends them to an independent
   reviewer (section 9); neither is skipped.
@@ -295,12 +300,17 @@ The role files are in `docs/maintainer/integration-team/`.
   lanes stop.
   - Why only the lanes: [M 2026-12-14] lanes are the ones that could do
     damage by trying to land a branch on their own. The support roles (ATC,
-    Architect, Coordination, Tooling) cannot land anything; only the lead
+    Architect, Policy and Coordination, Tooling) cannot land anything; only the lead
     lands. So the leadership roles keep working.
   - During an absence: [I 2026-12-14] nobody rules. The lanes stop; the
     leadership roles carry on with their own tasks and records but make no
     rulings and give no orders until the lead is back or the maintainer
     appoints one.
+  - Check-ins: [M 2026-12-14] every lane and leadership role registers on
+    the run's check-in register what it is working on and when it will next
+    check in, updates its own row at each step, and keeps the time it gave.
+    Policy and coordination chases an overdue row once, then reports it to
+    the lead (and to the ATC for a lane).
   - When: [I 2026-12-14] the lead or the ATC is unavailable when it is not
     listed by session name, or has not answered a message within 30 minutes.
     A lane checks at every start, resume and compaction, and before each new
@@ -354,10 +364,14 @@ The role files are in `docs/maintainer/integration-team/`.
   which takes the shared lock, and asks the custody holder only for
   exceptions (section 7). When the custody holder declares done, the
   maintainer confirms who takes custody next.
-- **Sole memory editor.** [M 2026-11-23] The identified integrator is the
-  editor of memory; all other agents relay directions through to the
-  integrator. Reading: with two integrators live, the editor is the custody
-  holder, so there is one writer at a time.
+- **One memory writer.** [M 2026-12-14] Memory has one writer at a time.
+  Policy and coordination holds the pen for memory and the derived guidance;
+  the lead integrator decides what they say and writes only when policy and
+  coordination is not listed. Relays and record lookups go to policy and
+  coordination. Reading: with two integrators live, the deciding integrator is
+  the custody holder. History: [M 2026-11-23] the identified integrator was the
+  sole memory editor; [M 2026-12-14] the maintainer let the lead delegate the
+  pen to coordination.
 - **Order rules.** The integrator may add operating rules (core pinning,
   worker caps, locks, CI timing, stop files) without asking, and labels them
   as its own. Within the delivery process the lead integrator may also change
@@ -481,18 +495,35 @@ never rules (the two-man rule, above). Its working brief is
   ruling is the permission laundering section 3 forbids. Model-facing
   composer text stays with the design agent of the time (section 9).
 
-**Coordination and support**
+**Policy and coordination**
 
-Coordination and support is the lead's records manager and executive
-assistant: it keeps the ledger, open items, the decision and question
-registers, the current-rulings file, status files and handovers, chases what
-is waiting and prepares the lead's decisions. It answers to the lead
-integrator and does not build. It may be absent on a light integration; the
-lead then keeps the records itself. Its working brief is
-`docs/maintainer/integration-team/coordination-and-support.md`.
+Policy and coordination is the lead's records manager, executive assistant
+and keeper of the derived guidance: it keeps the ledger, open items, the
+decision and question registers, the current-rulings file, the check-in
+register, status files and handovers, chases what is waiting and prepares the
+lead's decisions. [M 2026-12-14] It holds the pen for memory and the derived
+guidance: the lead decides the content, and it writes, checks the text
+against the verbatim log and reports the path and line. It answers to the
+lead integrator and does not build. It may be absent on a light integration;
+the lead then keeps the records and writes memory itself. Its working brief
+is `docs/maintainer/integration-team/policy-and-coordination.md`.
 
 - A maintainer quote with no entry in the run's verbatim log is flagged,
   never repeated as a ruling, whoever relays it.
+- [M 2026-12-14] Memory files are kept current: each leads with the current
+  rule, and a short History at the foot keeps only what is still needed to
+  understand it. Historical detail is cut only where its source is in the
+  verbatim log; a ruling older than the log stays in History, since memory
+  may be its only copy. A store-wide rewrite is two-person: policy and
+  coordination drafts, the architect checks it against the log, the lead
+  approves.
+- [M 2026-12-14] The architect and policy and coordination check each other
+  where technical questions and policy overlap: it checks the architect's
+  Readings against the log and the records, and the architect checks its
+  drafts for meaning lost or changed. Neither settles a disagreement; both
+  positions go to the lead with their sources.
+- It records and reshapes but does not interpret: a reshaping that would
+  change a rule's meaning is a Reading for the architect and the lead.
 
 **The integration tooling specialist**
 
@@ -569,10 +600,17 @@ Never use the question dialog tool.
   'Reading:' until the integrator adopts it; then it is [I]. The verbatim log
   settles any dispute. A specific ruling (one that names an item, a mechanism,
   a number or a date) is not extended: a gap in it is named and asked about
-  (see the next bullet), as are destructive actions. Once a day a subagent
-  proposes a consolidation of the derived guidance toward cohesion and best
-  practice; a second agent checks it against the sources; the integrator
-  applies what survives and tells the maintainer what changed.
+  (see the next bullet), as are destructive actions. Once a day the derived
+  guidance is consolidated toward cohesion and best practice: policy and
+  coordination starts it and drafts the records part (duplicates, rules that
+  arrived in pieces, contradictions, tracing to the verbatim log), the
+  architect drafts the interpretive part, and each checks the other's; the
+  integrator approves what survives, policy and coordination writes it, and
+  the integrator tells the maintainer what changed.
+- **The verbatim log is append-only.** [M 2026-12-14] Entries are never edited,
+  removed or pruned, by any cleanup: memory cuts history only where its
+  source is in the log. The integrator appends what is typed to it; policy
+  and coordination appends relayed words, marked as relayed.
   - Why: guidance built from one-line rulings drifts and fragments; keeping
     the original words makes it safe to smooth the rest.
 - **Ambiguity is asked, not resolved.** When a specific approval is ambiguous
@@ -593,13 +631,17 @@ Never use the question dialog tool.
 - **Corrections travel the same way.** When a ruling or your own relay is
   corrected, send the correction to every recipient of the original, in the
   same turn, marked CORRECTION.
-- **Relay through the integrator.** A session that receives a ruling
-  first-hand sends the integrator the words verbatim, who said them to whom
-  and when, and any proposed memory change. The integrator records it and
-  replies with the file name.
-- **Memory has one writer.** Only the identified integrator writes, edits or
-  deletes memory files and the memory index. Every other session and every
-  subagent writes nothing there.
+- **Relay through policy and coordination.** [M 2026-12-14] A session that
+  receives a ruling first-hand sends policy and coordination the words
+  verbatim, who said them to whom and when, and any proposed memory change.
+  Policy and coordination appends the words to the verbatim log, tells the
+  integrator the line, records the integrator's decision and replies with the
+  file name. When policy and coordination is not listed, relay to the
+  integrator.
+- **Memory has one writer.** [M 2026-12-14] Policy and coordination writes,
+  edits and deletes memory files and the memory index, on the integrator's
+  decision; the integrator writes only when policy and coordination is not
+  listed. Every other session and every subagent writes nothing there.
   - Why: [M 2026-11-23 context] sessions that received a broadcast each saved
     their own copy. That split one rule into three files.
   - **Edit the existing file; never save your own copy.** Update the rule's
@@ -607,9 +649,10 @@ Never use the question dialog tool.
 - **Rewrites need two agents.** [M 2026-11-22] The memory audit is also a no
   lone zone, because it is a root-and-branch change to memory. He does not
   intend general changes to memory to work this way, only overall rewrites.
-  For an overall rewrite or audit, another session proposes or verifies and
-  the integrator applies only the approved set. A single edit needs no second
-  agent.
+  For an overall rewrite or audit, policy and coordination drafts, the
+  architect verifies it against the verbatim log, the integrator approves, and
+  policy and coordination applies only the approved set. A single edit needs
+  no second agent.
 - **Label relayed figures.** [I 2026-11-19] "when you pass me a number from
   an agent's summary that you haven't checked against a file, say so in the
   same line." Every number carries one label: measured by me, measured by an
@@ -1889,9 +1932,9 @@ and there are no tutorial-special paths. Read them there.
       where HANDOFFs go.
 - [ ] Tell the ATC by listed name that you are the lead integrator; open
       delegations from the previous lead have lapsed.
-- [ ] Confirm with the maintainer whether you are now the memory editor
-      before you edit memory (Reading, not his words: the editor is the
-      custody holder). Once confirmed, tell peers to relay rulings to you.
+- [ ] Confirm who holds the memory pen: policy and coordination when it is
+      listed, otherwise you. Decide memory content through it, and tell peers
+      to relay rulings to it (or to you when it is not listed).
 
 **Starting as ATC**
 
