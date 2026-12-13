@@ -1,8 +1,10 @@
 """Tracked text under .agents/integration and docs/maintainer names no private path.
 
 It flags a user-home path, the runtime $HOME and a concrete lane or worktree folder. The placeholder forms
-(.claude/lanes/<run>/, .claude/worktrees/<name>) pass. The scope is `git ls-files`, so a file is checked once it is
-tracked or staged. The patterns are assembled at runtime so this file does not match itself.
+(.claude/lanes/<run>/, .claude/worktrees/<name>) pass. The file list is `git ls-files` (tracked and staged paths),
+but what it reads is each path's working-tree copy, not the staged or committed content: a private path that is
+staged and then removed from the working copy is not seen. The patterns are assembled at runtime so this file does
+not match itself.
 
 Run with: python -m pytest .agents/integration/tests -n 0"""
 
