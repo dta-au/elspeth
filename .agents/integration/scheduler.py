@@ -13,6 +13,8 @@ FLAGS
   --landing-wt PATH  the worktree holding a landing merge in flight (the line-to-be). No default: absent, the report
                      says "landing worktree: not given" and nothing is measured against a line-to-be. Given but not a
                      directory, or not the top of a git worktree whose HEAD resolves: exit 2.
+                     LANDING-BASE-STALE alerts when HEAD diverges from the line with a shared merge base. Unrelated
+                     histories make the measurement incomplete (exit 3).
   --runs-glob GLOB   the landing runs' results.txt files. No default: absent, the report says the windows are not
                      measured. Given, the report states how many files matched.
   --tmp DIR          private scratch space (default ~/.pt/scheduler), created if absent. Each run works in its own
@@ -36,29 +38,31 @@ INPUTS (all fail-closed: a row that cannot be fully read is exit 3, naming the f
                              WP-* keys) and a State column.
   <lane>/scheduler/{edges,holds,bookings,acks}.tsv     written by the register keeper; exact headers (see HEADERS);
                              "-" = none/unknown.
-                             Edge kinds are file, behaviour, and capacity. A capacity edge orders packages built by the
-                             same owner. The first lands or frees the owner before the second starts.
+                             Edge kinds are file, behaviour, and capacity. A capacity edge participates in cycle checks
+                             and makes conflicts between its packages informational. It raises EDGE-VIOLATED when the
+                             later package is landed or landing before its predecessor, unless both are in the same landing in flight.
                              Booking kinds: landing, run, evidence, external. Any other kind is exit 3. Only a landing
                              booking whose label is a branch counts as that branch's window; every booking is listed
                              in the report.
   <lane>/scheduler/STATUS-<lane>.tsv                   lane-written; one per lane; a lane may declare only branches
-                             whose §2 Owner is that lane ("Lane A" -> STATUS-Lane-A.tsv).
+                             whose §2 Owner is that lane ("Lane A" -> STATUS-Lane-A.tsv). One row per branch.
                              Update the row on a new tip, a new ETA, or a stand-down or resume. No periodic refresh.
                              eta_ready must be an ISO-8601 time with a UTC offset, "unknown", or "stood-down".
                              Use "stood-down" when the lane pauses work on the branch.
                              Only "unknown" ETAs on unlanded branches are subject to STATUS-STALE.
   <lane>/scheduler/pins.tsv  pin classes; kinds: soft | broad | hard | info.
   --drift                    run on a private copy of BRANCH-REGISTER.md; its sections fold in as DRIFT-*. An exit 0 or
-                             1 with no BRANCH-DRIFT.md, or one with no "## X. " section header, is a failed drift
-                             (exit 3), never "no drift".
+                             1 requires BRANCH-DRIFT.md with section headers P, A-F, M and I. A missing report or
+                             section makes the measurement incomplete (exit 3).
 OUTPUTS (<lane>/scheduler/): REPORT.md, ALERTS.tsv (current), TRANSITIONS.txt (append-only, created on the first
   transition; only new / changed / cleared), last-run.json. With --check: nothing (see the flag).
   A full run first replaces REPORT.md and last-run.json with a stub ("run <id> started at <time>: no result yet ...";
   last-run.json "exit": null), as soon as --lane is read; its normal end overwrites both. A run that stops early (a
   crash, or a usage refusal after --lane) leaves the stub, never the previous run's result. ALERTS.tsv is not touched
   at the start: the next run reads it as the transition baseline.
-EXIT: 0 no open alert. 1 at least one open (unacked, severity "alert") alert. 3 incomplete: any input unreadable, a
-  git or tool failure, a failed runtime control, or inputs that moved during the run (after one retry). 2 usage.
+EXIT: 0 no open alert. 1 at least one open (unacked, severity "alert") alert. 3 incomplete: any input unreadable
+  (including an invalid sha cell or an indented register table row), a git or tool failure, a failed runtime control,
+  or inputs that moved during the run (after one retry). 2 usage.
   On an incomplete measurement (exit 3 with a full report) every alert whose input could not be read carries over as
   "unknown" and never transitions to cleared. After a tool crash (exit 3 from the crash handler) ALERTS.tsv is left
   as it was and REPORT.md is the stub.
@@ -237,13 +241,13 @@ def synthetic_controls(g):
 
 
 # ------------------------------------------------------------------------------------------------ parsers
-def md_tables(path, P, label):
+def md_tables(path, P, scope):
     """Yield (section, subsection, line_no, header, cells) for every markdown table row.
-    A table is a header line immediately followed by a separator line; it ends at the first line not starting with
-    "|". Any other "|" line is yielded with header None (an ORPHAN row): the parsers report it as exit 3, so a row
-    appended after a table's closing blank line can never be silently ignored. Every "## " / "### " heading starts a
-    new section; one that is not numbered (or "## Register") gets an "other:" name, so its tables are never read as
-    another section's rows."""
+    A table is a header line immediately followed by a separator line and ends at the first non-table line.
+    Indented rows are reported and skipped in the caller's scope. A "|" line outside a table is yielded with header
+    None (an ORPHAN row): the parsers report it as exit 3, so a row appended after a table's closing blank line can
+    never be silently ignored. Every "## " / "### " heading starts a new section; one that is not numbered (or
+    "## Register") gets an "other:" name, so its tables are never read as another section's rows."""
     rows = []
     sect = sub = None
     head = None
@@ -266,7 +270,10 @@ def md_tables(path, P, label):
             head = None
             continue
         if not ln.startswith("|"):
-            head = None  # any non-table line ends the table
+            if sect in scope and ln.lstrip().startswith("|"):
+                P.append(("register", f"{os.path.basename(path)}:{i}: indented table row"))
+            else:
+                head = None  # any non-table line ends the table
             continue
         if head is None:
             nxt = lines[idx + 1] if idx + 1 < len(lines) else ""
@@ -304,10 +311,11 @@ def parse_branch_register(path, P):
         P.append(("register", f"{path}: missing"))
         return s1, s2, s3
     seen = set()
-    for sect, sub, i, head, cells in md_tables(path, P, "BR"):
+    scope = {"1", "2", "3"}
+    for sect, sub, i, head, cells in md_tables(path, P, scope):
         where = f"BRANCH-REGISTER.md:{i} (§{sub or sect})"
         if head is None:
-            if sect in ("1", "2", "3"):
+            if sect in scope:
                 P.append(("register", f"{where}: a table row outside a table (no header and separator line directly above it)"))
             continue
         if sect == "1" and sub in ("1a", "1b", "1c"):
@@ -340,6 +348,9 @@ def parse_branch_register(path, P):
                 P.append(("register", f"{where}: not a branch name: {bad}"))
                 continue
             shas = re.findall(r"\b[0-9a-f]{7,40}\b", sh)
+            if not shas and sh not in ("—", "-", ""):
+                P.append(("register", f"{where}: invalid sha cell {sh[:40]!r}"))
+                continue
             if shas and len(shas) != len(names):
                 P.append(("register", f"{where}: {len(names)} branches but {len(shas)} shas"))
                 continue
@@ -356,6 +367,9 @@ def parse_branch_register(path, P):
                 P.append(("register", f"{where}: not a branch name: {names}"))
                 continue
             shas = re.findall(r"\b[0-9a-f]{7,40}\b", sh)
+            if not shas and sh not in ("—", "-", ""):
+                P.append(("register", f"{where}: invalid sha cell {sh[:40]!r}"))
+                continue
             if shas and len(shas) != len(names):
                 P.append(("register", f"{where}: {len(names)} branches but {len(shas)} shas"))
                 continue
@@ -375,7 +389,7 @@ def parse_wp_register(path, P):
         P.append(("register", f"{path}: missing"))
         return keys, states, 0
     n = 0
-    for sect, _sub, i, head, cells in md_tables(path, P, "WP"):
+    for sect, _sub, i, head, cells in md_tables(path, P, {"Register"}):
         if sect != "Register":
             continue
         if head is None:
@@ -491,15 +505,20 @@ def parse_statuses(sched, s2, P, check_owner=True):
     for r in s2:
         owner.setdefault(r["branch"], r["owner"])
     out = {}
+    seen = {}
     for path in sorted(glob.glob(os.path.join(sched, "STATUS-*.tsv"))):
         lane = os.path.basename(path)[len("STATUS-") : -len(".tsv")]
         rows = parse_tsv(path, HEADERS["STATUS"], P, "status")
         good = []
         for r in rows:
             w = f"{r['_file']}:{r['_line']}"
-            if not NAME.match(r["branch"]) or not HEX.match(r["tip"]):
+            branch = r["branch"]
+            if not NAME.match(branch) or not HEX.match(r["tip"]):
                 P.append(("status", f"{w}: branch or tip malformed"))
                 continue
+            first = seen.setdefault(branch, w)
+            if first != w:
+                P.append(("status", f"{w}: duplicate STATUS row for {branch}, first seen at {first}"))
             if r["eta_kind"] not in ("estimate", "measured"):
                 P.append(("status", f"{w}: eta_kind must be estimate|measured"))
                 continue
@@ -511,11 +530,12 @@ def parse_statuses(sched, s2, P, check_owner=True):
             u = parse_time(r["updated"], w + " updated", P, allow_unknown=False)
             if "BAD" in (e, u):
                 continue
-            own = owner.get(r["branch"])
+            own = owner.get(branch)
             if check_owner and (own is None or own.replace(" ", "-") != lane):
                 P.append(("status", f"{w}: FOREIGN-STATUS: {r['branch']} is owned by {own or 'no lane (no §2 row)'}, not {lane}"))
                 continue
-            good.append(dict(r, eta_t=e, updated_t=u, lane=lane))
+            if first == w:
+                good.append(dict(r, eta_t=e, updated_t=u, lane=lane))
         out[lane] = good
     return out
 
@@ -565,7 +585,7 @@ def hits(files, pats):
 # ------------------------------------------------------------------------------------------------ drift fold
 def run_drift(drift, repo, line, tmp, reg):
     """(exit code, {section letter: entries}, fault). fault names why an exit 0 or 1 cannot be trusted: no
-    BRANCH-DRIFT.md, or one with no "## X. " section header. An empty result is then a failed drift, not "no drift"."""
+    BRANCH-DRIFT.md, or missing section headers."""
     d = tempfile.mkdtemp(dir=tmp, prefix="drift-")
     shutil.copyfile(reg, os.path.join(d, "BRANCH-REGISTER.md"))
     r = subprocess.run(
@@ -587,10 +607,15 @@ def run_drift(drift, repo, line, tmp, reg):
                 sections[cur].append(ln[2:])
     fault = None
     if r.returncode in (0, 1):
+        missing = [s for s in "PABCDEFMI" if s not in sections]
         if not os.path.isfile(out):
             fault = f"branch-drift.sh exit {r.returncode} but wrote no BRANCH-DRIFT.md"
-        elif not sections:
-            fault = f'branch-drift.sh exit {r.returncode} but its BRANCH-DRIFT.md has no "## X. " section header'
+        elif missing:
+            prefix = f"branch-drift.sh exit {r.returncode} but its BRANCH-DRIFT.md"
+            if sections:
+                fault = f"{prefix} is missing sections: {', '.join(missing)}"
+            else:
+                fault = f'{prefix} has no "## X. " section header'
     return r.returncode, sections, fault
 
 
@@ -663,8 +688,18 @@ def measure(a, now):
     ltb = None
     if a.landing_wt and os.path.isdir(a.landing_wt):
         h = subprocess.run(["git", "-C", a.landing_wt, "rev-parse", "HEAD"], capture_output=True, text=True)
-        if h.returncode == 0 and h.stdout.strip() != line and g.is_anc(line, h.stdout.strip()):
-            ltb = h.stdout.strip()
+        landing = h.stdout.strip()
+        if h.returncode == 0 and landing != line:
+            if g.is_anc(line, landing):
+                ltb = landing
+            elif not g.is_anc(landing, line):
+                info["landing_diverged"] = True
+                tips = f"landing HEAD {landing[:10]} and line tip {line[:10]}"
+                if g.run("merge-base", line, landing, ok=(0, 1)).returncode == 0:
+                    alert("LANDING-BASE-STALE", "landing", f"{tips}: the landing was prepared on an older line tip")
+                else:
+                    P.append(("git", f"{tips} have no merge base"))
+                    failed.add("git")
     info["line_to_be"] = ltb
     line_fp = set(g.out("rev-list", "--first-parent", line).split())  # once per run: landed_on's chain for the line
     ltb_fp = set(g.out("rev-list", "--first-parent", ltb).split()) if ltb else set()
@@ -930,13 +965,15 @@ def measure(a, now):
     for f in run_files:
         try:
             t = read_text(f, errors="replace")
-        except OSError:
+            running = not os.path.exists(os.path.join(os.path.dirname(f), "chain.exit")) and (now.timestamp() - os.path.getmtime(f)) < 5400
+        except OSError as exc:
+            P.append(("runs", f"{f}: cannot read run results: {exc.strerror}"))
+            failed.add("runs")
             continue
         st_ = re.search(r"start=(\d\d:\d\d:\d\d)", t)
         en = re.findall(r"end=(\d\d:\d\d:\d\d)", t)
         ex = re.search(r"final exit=(\d+)", t)
         mem = re.search(r"stack: (\d+) member", t)
-        running = not os.path.exists(os.path.join(os.path.dirname(f), "chain.exit")) and (now.timestamp() - os.path.getmtime(f)) < 5400
         d = None
         if st_ and en:
             # bare clock times from one host's clock: only their difference is used, so any one zone serves
@@ -1253,11 +1290,13 @@ def main():
 
 
 def report(a, sched, now, run_id, code, P, cur, info, trans):
+    ltb = info.get("line_to_be")
+    landing_label = ltb[:10] if ltb else ("none" if info.get("landing_diverged") else "none (no landing merge in flight)")
     L = [
         "# SCHEDULER REPORT (generated; do not edit)",
         "",
         f"- run {run_id} at {now.isoformat(timespec='seconds')}; exit {code}",
-        f"- line {str(info.get('line'))[:10]}; line-to-be {str(info.get('line_to_be'))[:10] if info.get('line_to_be') else 'none (no landing merge in flight)'}",
+        f"- line {str(info.get('line'))[:10]}; line-to-be {landing_label}",
     ]
     if a.landing_wt is None:
         L.append("- landing worktree: not given (--landing-wt absent; nothing measured against a line-to-be)")
@@ -1331,7 +1370,9 @@ def report(a, sched, now, run_id, code, P, cur, info, trans):
         "",
         "## Legend",
         "",
-        "- A `capacity` edge orders packages built by the same owner. The first lands or frees the owner before the second starts.",
+        "- A `capacity` edge participates in cycle checks and makes conflicts between its packages informational. "
+        "It raises `EDGE-VIOLATED` when the later package is landed or landing before its predecessor, unless both are in the same landing in flight.",
+        "- `LANDING-BASE-STALE` means the landing HEAD and the line tip diverged from a shared base.",
         "- `STOOD-DOWN` is informational. Tip checks and `APPROACH` window checks still apply while the lane is stood down.",
         f"- `STATUS-STALE` applies only to `unknown` ETAs on unlanded branches after {STALE_MIN} minutes.",
         "- landed = merged onto the line through a merge (not on its first-parent chain), or recorded LANDED in §2; bare ancestry is not a landing.",

@@ -99,7 +99,11 @@ def main():
         # ends it, but "rel/9.9" is not satisfied by "rel/9.9.1" nor "fix/a" by "fix/a-2".
         return re.search(r"(?<![A-Za-z0-9._/-])" + re.escape(n) + r"(?![A-Za-z0-9_/-])(?![.,][A-Za-z0-9_/-])", text) is not None
     def is_anc(sha):
-        return subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", sha, tip]).returncode == 0
+        r = subprocess.run(["git", "-C", repo, "merge-base", "--is-ancestor", sha, tip], capture_output=True, text=True)
+        if r.returncode not in (0, 1):
+            P.append(f"git could not check ancestry of {sha} against {tip} (exit {r.returncode}): {r.stderr.strip()}")
+            return None
+        return r.returncode == 0
     def landed_on(sha, word):
         # The same rule as the scheduler's landed_on(): landed = an ancestor of the line that is off its first-parent
         # chain (merged in through a merge) or recorded LANDED. Bare ancestry is not a landing: a branch on the chain
@@ -110,7 +114,12 @@ def main():
     for i, l in enumerate(lines, 1):
         m = re.match(r"^## (\d+)\.", l)
         if m: sect = int(m.group(1)); head = None; continue
-        if sect not in (2, 3) or not l.startswith("|") or SEP.match(l): continue
+        if sect not in (2, 3): continue
+        if not l.startswith("|"):
+            if l.lstrip().startswith("|"):
+                P.append(f"line {i} (§{sect}): indented table row")
+            continue
+        if SEP.match(l): continue
         cells = [c.strip() for c in l.strip().strip("|").split("|")]
         if head is None:
             head = cells; seen_table.add(sect)
@@ -124,7 +133,11 @@ def main():
         names = [n.strip() for n in cells[bi].split(",")]
         bad = [n for n in names if not NAME.match(n)]
         if bad: P.append(f"line {i} (§{sect}): not a branch name: {', '.join(repr(b) for b in bad)}"); continue
-        shas = HEX.findall(cells[si])
+        sh = cells[si]
+        shas = HEX.findall(sh)
+        if not shas and sh not in ("—", "-", ""):
+            P.append(f"line {i} (§{sect}): invalid sha cell {sh[:40]!r}")
+            continue
         if shas and len(shas) != len(names):
             P.append(f"line {i} (§{sect}): {len(names)} branches but {len(shas)} shas: {cells[bi][:60]}"); continue
         state = cells[ti]; word = (state.split() or [""])[0].strip("*:(").upper()
@@ -142,7 +155,7 @@ def main():
                 continue
             if word in ABSENT_OK:
                 F.append(f"line {i}: `{n}` is marked {word} but the branch exists @ {local[n][:10]}"); continue
-            if word == "LANDED" and not is_anc(local[n]):
+            if word == "LANDED" and is_anc(local[n]) is False:
                 F.append(f"line {i}: `{n}` is marked LANDED but is not an ancestor of {line}")
             if s is None: nosha += 1; continue
             compared += 1
@@ -154,9 +167,10 @@ def main():
             A.append(f"`{n}` @ {sha[:10]}" + (f" (worktree {', '.join(wt_branch[n])})" if n in wt_branch else ""))
             if n in wt_branch: E.append(f"`{n}`: worktree {', '.join(wt_branch[n])}")
             continue
-        if PROTECTED.match(n) or not is_anc(sha): continue
+        if PROTECTED.match(n) or is_anc(sha) is not True: continue
         st = rowstate.get(n, (None, None))[1]
         landed = landed_on(sha, st)
+        if landed is None: continue
         if st is None or st in LANDED_OK:   # prose-only (§4's landed list) or a state where landed is expected
             if st in ("SUPERSEDED", "BACKUP") and landed: I.append(f"`{n}` ({st}) is landed: a delete candidate")
             continue
