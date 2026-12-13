@@ -300,10 +300,12 @@ def main():
     ap.add_argument("--drift")
     ap.add_argument("--work")
     ap.add_argument("--only", default=None)
+    ap.add_argument("--tool", choices=("scheduler", "drift"), default=None, help="only this tool's mutants")
     ap.add_argument("--list", action="store_true")
     a = ap.parse_args()
+    chosen = {"scheduler": MUT, "drift": DRIFT_MUT}.get(a.tool, MUT + DRIFT_MUT)
     if a.list:
-        for m in MUT + DRIFT_MUT:
+        for m in chosen:
             print(m[0].split()[0])
         return 0
     if not (a.scheduler and a.drift and a.work):
@@ -314,8 +316,8 @@ def main():
         sched_src = f.read()
     with open(a.drift) as f:
         drift_src = f.read()
-    plan = [(m, sched_src, ".py", "scheduler_controls.py", "--scheduler", ["--drift", a.drift]) for m in MUT]
-    plan += [(m, drift_src, ".sh", "drift_controls.py", "--drift", []) for m in DRIFT_MUT]
+    plan = [(m, sched_src, ".py", "scheduler_controls.py", "--scheduler", ["--drift", a.drift]) for m in MUT if m in chosen]
+    plan += [(m, drift_src, ".sh", "drift_controls.py", "--drift", []) for m in DRIFT_MUT if m in chosen]
     red = total = 0
     for (name, case, anchor, repl), src, suffix, harness, flag, other in plan:
         if a.only and a.only != name.split()[0]:

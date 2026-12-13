@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Controls for scheduler.py (phase 1). Builds a fixture repo + lane under --work (never the real repo or lane), runs
-the scheduler once per case and checks exit code, alert keys and transitions.
-  scheduler-controls.py --scheduler PATH --drift PATH --work DIR [--only CASE]
-Exit 0 only when every case passes. Each alert has a positive case (it fires) and a negative case (it does not)."""
+"""Controls for scheduler.py. Builds a fixture repo and lane under --work (never the real repo or lane), runs the
+scheduler once per case and checks exit code, alert keys and transitions.
+  scheduler_controls.py --scheduler PATH --drift PATH --work DIR [--only CASE]
+  scheduler_controls.py --list
+--work must be a new or empty directory. Exit 0 only when every case run passes. Each alert has a positive case (it
+fires) and a negative case (it does not)."""
 
 import argparse
 import json
@@ -12,17 +14,10 @@ import subprocess
 import sys
 
 NOW = "2026-12-14T12:00:00+11:00"
-T = "\t"
-ap = argparse.ArgumentParser()
-ap.add_argument("--scheduler", required=True)
-ap.add_argument("--drift", required=True)
-ap.add_argument("--work", required=True)
-ap.add_argument("--only", default=None)
-A = ap.parse_args()
-W = os.path.abspath(A.work)
-assert "/.pt/" in W, "--work must be under ~/.pt"
-shutil.rmtree(W, ignore_errors=True)
-os.makedirs(W)
+A = None  # the parsed arguments; set by main()
+W = None  # the work directory; set by main()
+BASE = LINE0 = None  # the shared fixture repo and its line commit; set by build_base()
+TIPS = {}
 ENV = dict(
     os.environ,
     LC_ALL="C",
@@ -72,29 +67,31 @@ def commit_on(repo, branch, files, msg, new_from=None):
 
 
 # ---------------------------------------------------------------- base fixture repo
-BASE = os.path.join(W, "base-repo")
-os.makedirs(BASE)
-git(BASE, "init", "-q", "-b", "integration/test")
-base_files = {
-    "src/elspeth/a.py": ten(),
-    "src/elspeth/web/composer/x.py": ten(),
-    "f.txt": ten(),
-    "g.txt": ten(),
-    "src/elspeth/web/composer/y.py": ten(),
-    "src/elspeth/b.py": ten(),
-    "src/elspeth/web/frontend/package-lock.json": "{}\n",
-    "config/cicd/soft-mapping-census.yaml": ten(),
-}
-for p, c in base_files.items():
-    write(os.path.join(BASE, p), c)
-git(BASE, "add", "-A")
-git(BASE, "commit", "-q", "-m", "base")
-LINE0 = git(BASE, "rev-parse", "HEAD")
-TIPS = {}
-TIPS["fix/alpha"] = commit_on(BASE, "fix/alpha", {"src/elspeth/a.py": ten("ALPHA", 1)}, "alpha", new_from=LINE0)
-TIPS["fix/beta"] = commit_on(BASE, "fix/beta", {"src/elspeth/a.py": ten("BETA", 1)}, "beta", new_from=LINE0)
-TIPS["fix/gamma"] = commit_on(BASE, "fix/gamma", {"f.txt": ten("GAMMA", 3)}, "gamma", new_from=LINE0)
-git(BASE, "checkout", "-q", "--detach", LINE0)
+def build_base():
+    """The fixture repo every case copies: the line (integration/test) and three branches cut from it."""
+    global BASE, LINE0
+    BASE = os.path.join(W, "base-repo")
+    os.makedirs(BASE)
+    git(BASE, "init", "-q", "-b", "integration/test")
+    base_files = {
+        "src/elspeth/a.py": ten(),
+        "src/elspeth/web/composer/x.py": ten(),
+        "f.txt": ten(),
+        "g.txt": ten(),
+        "src/elspeth/web/composer/y.py": ten(),
+        "src/elspeth/b.py": ten(),
+        "src/elspeth/web/frontend/package-lock.json": "{}\n",
+        "config/cicd/soft-mapping-census.yaml": ten(),
+    }
+    for p, c in base_files.items():
+        write(os.path.join(BASE, p), c)
+    git(BASE, "add", "-A")
+    git(BASE, "commit", "-q", "-m", "base")
+    LINE0 = git(BASE, "rev-parse", "HEAD")
+    TIPS["fix/alpha"] = commit_on(BASE, "fix/alpha", {"src/elspeth/a.py": ten("ALPHA", 1)}, "alpha", new_from=LINE0)
+    TIPS["fix/beta"] = commit_on(BASE, "fix/beta", {"src/elspeth/a.py": ten("BETA", 1)}, "beta", new_from=LINE0)
+    TIPS["fix/gamma"] = commit_on(BASE, "fix/gamma", {"f.txt": ten("GAMMA", 3)}, "gamma", new_from=LINE0)
+    git(BASE, "checkout", "-q", "--detach", LINE0)
 
 
 def short(s):
@@ -227,22 +224,12 @@ class Case:
         return sorted(k for k, v in self.alerts.items() if v["severity"] == "alert" and v["state"].startswith("open"))
 
 
-RESULTS = []
+CASES = []  # (name, fn) in definition order; main() runs them
 
 
 def case(name):
     def deco(fn):
-        if A.only and A.only != name:
-            return fn
-        c = Case(name)
-        try:
-            ok, why = fn(c)
-        except Exception as e:
-            ok, why = False, f"harness error {e!r}"
-        RESULTS.append((name, ok, why))
-        print(f"{'PASS' if ok else 'FAIL'} {name}: {why}")
-        if not ok:
-            print("   output:", c.__dict__.get("out", "")[-600:].replace("\n", "\n   "))
+        CASES.append((name, fn))
         return fn
 
     return deco
@@ -1095,6 +1082,44 @@ def _(c):
     return rc == 0 and os.path.exists(marker), f"rc={rc} beside-ran={os.path.exists(marker)}"
 
 
-fails = [n for n, ok, _ in RESULTS if not ok]
-print(f"\n{len(RESULTS) - len(fails)}/{len(RESULTS)} PASS" + (f"; FAIL: {', '.join(fails)}" if fails else ""))
-sys.exit(1 if fails or not RESULTS else 0)
+def main():
+    global A, W
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--scheduler")
+    ap.add_argument("--drift")
+    ap.add_argument("--work")
+    ap.add_argument("--only", default=None)
+    ap.add_argument("--list", action="store_true")
+    A = ap.parse_args()
+    if A.list:
+        for name, _fn in CASES:
+            print(name)
+        return 0
+    if not (A.scheduler and A.drift and A.work):
+        ap.error("--scheduler, --drift and --work are required unless --list")
+    W = os.path.abspath(A.work)
+    if os.path.exists(W) and (not os.path.isdir(W) or os.listdir(W)):
+        ap.error(f"--work {W} must be a new or empty directory")  # never delete what is already there
+    os.makedirs(W, exist_ok=True)
+    build_base()
+    results = []
+    for name, fn in CASES:
+        if A.only and A.only != name:
+            continue
+        c = None
+        try:
+            c = Case(name)
+            ok, why = fn(c)
+        except Exception as e:
+            ok, why = False, f"harness error {e!r}"
+        results.append((name, ok))
+        print(f"{'PASS' if ok else 'FAIL'} {name}: {why}")
+        if not ok and c is not None:
+            print("   output:", c.__dict__.get("out", "")[-600:].replace("\n", "\n   "))
+    fails = [n for n, ok in results if not ok]
+    print(f"\n{len(results) - len(fails)}/{len(results)} PASS" + (f"; FAIL: {', '.join(fails)}" if fails else ""))
+    return 1 if fails or not results else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
