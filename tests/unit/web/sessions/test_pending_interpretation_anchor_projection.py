@@ -47,7 +47,7 @@ import pytest
 import structlog
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select, update
+from sqlalchemy import null, select, update
 
 from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind, InterpretationSurfaceOrigin
 from elspeth.contracts.errors import AuditIntegrityError
@@ -67,6 +67,7 @@ from elspeth.web.sessions.composer_operations import ComposerOperationRunning
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.inline_blob_preflight import InlinePreflightState, inline_blob_refs
 from elspeth.web.sessions.models import (
+    approvals_table,
     blobs_table,
     composition_states_table,
     interpretation_events_table,
@@ -639,9 +640,12 @@ async def _app_commit_graph_review(app: Any, sid: UUID, state: CompositionStateR
     _engine, repository, authority, service, _sid = store
     owner = service.session_operation_owner_instance_id
     request = SendMessageRequest(operation_id=str(uuid4()), content="Explain", state_id=state.id)
-    record, _ = admit(authority, sid, request, actor="forkuser")
+    session = await service.get_session(sid)
+    record, _ = admit(authority, sid, request, actor=session.user_id, provider=session.auth_provider_type)
     (claim,) = authority.claim_next(limit=1)
-    context = repository.start_composer_async_operation(claim, owner_instance_id=owner, lease_seconds=30, auth_provider_type="local")
+    context = repository.start_composer_async_operation(
+        claim, owner_instance_id=owner, lease_seconds=30, auth_provider_type=session.auth_provider_type
+    )
     running = ComposerOperationRunning(claim=claim, session_operation_context=context)
     await service.add_message_with_transcript(
         sid,
@@ -663,8 +667,8 @@ async def _app_commit_graph_review(app: Any, sid: UUID, state: CompositionStateR
 @pytest.mark.parametrize("reviewed", [False, True], ids=["unreviewed", "reviewed"])
 @pytest.mark.parametrize(
     "problem",
-    ["nontext", "missing", "hydration", "undecodable"],
-    ids=["nontext-plugin", "missing-plugin", "row-hydration", "undecodable-column"],
+    ["nontext", "missing", "hydration", "undecodable", "null_metadata"],
+    ids=["nontext-plugin", "missing-plugin", "row-hydration", "undecodable-column", "null_metadata"],
 )
 async def test_execute_corrupt_checkpoint_is_an_integrity_failure(tmp_path: Path, reviewed: bool, problem: str) -> None:
     """An owned unreadable graph fails closed even when effective reads restore it before execution."""
@@ -726,6 +730,11 @@ async def test_execute_corrupt_checkpoint_is_an_integrity_failure(tmp_path: Path
             with engine.begin() as conn:
                 # Bypass the JSON encoder: the stored column no longer decodes when the row is fetched.
                 conn.exec_driver_sql("UPDATE composition_states SET nodes = ? WHERE id = ?", ("{" + canary, str(saved.id)))
+        elif problem == "null_metadata":
+            with engine.begin() as conn:
+                conn.execute(
+                    update(composition_states_table).where(composition_states_table.c.id == str(saved.id)).values(metadata_=null())
+                )
         elif problem != "hydration":
             sources = graph.to_dict()["sources"]
             if problem == "nontext":
@@ -771,8 +780,11 @@ async def test_execute_corrupt_checkpoint_is_an_integrity_failure(tmp_path: Path
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reviewed", [False, True], ids=["unreviewed", "reviewed"])
-@pytest.mark.parametrize("entry", ["validate", "validate-latest", "revert", "approvals"])
-@pytest.mark.parametrize("problem", ["restore", "undecodable"])
+@pytest.mark.parametrize(
+    ("problem", "entry"),
+    [(problem, entry) for problem in ("restore", "undecodable") for entry in ("validate", "validate-latest", "revert", "approvals")]
+    + [("null_metadata", entry) for entry in ("validate", "validate-latest", "approvals")],
+)
 async def test_saved_state_entry_points_separate_absent_from_unreadable_checkpoints(
     tmp_path: Path, reviewed: bool, entry: str, problem: str
 ) -> None:
@@ -843,6 +855,10 @@ async def test_saved_state_entry_points_separate_absent_from_unreadable_checkpoi
             if problem == "undecodable":
                 # Bypass the JSON encoder: the stored column no longer decodes when the row is fetched.
                 conn.exec_driver_sql("UPDATE composition_states SET nodes = ? WHERE id = ?", ("{" + canary, str(target.id)))
+            elif problem == "null_metadata":
+                conn.execute(
+                    update(composition_states_table).where(composition_states_table.c.id == str(target.id)).values(metadata_=null())
+                )
             else:
                 sources = graph.to_dict()["sources"]
                 sources["source"]["plugin"] = [canary]
@@ -852,6 +868,10 @@ async def test_saved_state_entry_points_separate_absent_from_unreadable_checkpoi
                     .values(sources=envelope_state_column(sources))
                 )
 
+        if problem == "null_metadata":
+            history = await service.get_state_versions(owner_sid)
+            messages = await service.get_messages(owner_sid, limit=None)
+            events = await service.list_interpretation_events(owner_sid, status="all")
         latest = entry == "validate-latest"
         missing = await call(viewer_sid, viewer_headers, uuid4())
         foreign = await call(viewer_sid, viewer_headers, target.id)
@@ -870,6 +890,121 @@ async def test_saved_state_entry_points_separate_absent_from_unreadable_checkpoi
         assert owned.json()["error_type"] == "audit_integrity_error"
         assert canary not in owned.text
         assert "source.plugin" not in owned.text
+        if problem == "null_metadata":
+            assert await service.get_state_versions(owner_sid) == history
+            assert await service.get_messages(owner_sid, limit=None) == messages
+            assert await service.list_interpretation_events(owner_sid, status="all") == events
+            with engine.connect() as conn:
+                for table in (approvals_table, runs_table, session_operation_receipts_table):
+                    assert conn.execute(select(table).where(table.c.session_id == str(owner_sid))).first() is None
+
+
+@pytest.mark.asyncio
+async def test_approval_binding_refuses_an_earlier_release_review(tmp_path: Path) -> None:
+    """The saved state is the one an earlier release wrote: a decision review whose term this release does not register.
+
+    Compiling it for approval refuses the session as an earlier release's
+    before any semantic check, and no run is created.
+    """
+    from elspeth.web.interpretation_state import UnregisteredStoredDecisionReviewError
+    from elspeth.web.sessions.protocol import CompositionStateData
+    from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_NODE_ID, EARLIER_RELEASE_USER_TERM, earlier_release_state_dict
+
+    app = _fork_app(tmp_path)
+    service = app.state.session_service
+    async with LifespanManager(app):
+        execution = app.state.execution_service
+        owner = await service.create_session("forkuser", "Owner", "local")
+        data = earlier_release_state_dict()
+        context = _app_acquire(app, owner.id)
+        try:
+            saved = await service.save_composition_state(
+                owner.id,
+                CompositionStateData(
+                    sources=data["sources"],
+                    nodes=data["nodes"],
+                    edges=data["edges"],
+                    outputs=data["outputs"],
+                    metadata_=data["metadata"],
+                    is_valid=False,
+                ),
+                provenance="session_seed",
+                session_operation_context=context,
+            )
+        finally:
+            service.session_operation_authority.release(context)
+
+        read_lease = await SessionOperationLease.acquire(
+            service.session_operation_authority,
+            session_id=owner.id,
+            operation_kind=SessionOperationKind.BLOB_READ,
+            owner_instance_id=service.session_operation_owner_instance_id,
+            lease_seconds=30,
+        )
+        try:
+            with pytest.raises(UnregisteredStoredDecisionReviewError) as raised:
+                await execution.compile_approval_binding(
+                    owner.id, saved.id, user_id="forkuser", session_operation_context=read_lease.context
+                )
+        finally:
+            await read_lease.close()
+        assert (raised.value.component_id, raised.value.user_term) == (EARLIER_RELEASE_NODE_ID, EARLIER_RELEASE_USER_TERM)
+        with app.state.session_engine.connect() as conn:
+            assert conn.execute(select(runs_table)).first() is None
+
+
+@pytest.mark.asyncio
+async def test_audit_readiness_answers_the_earlier_release_409_and_a_clean_session_still_reads(tmp_path: Path) -> None:
+    """The head is the state an earlier release wrote: a decision review whose term this release does not register.
+
+    The readiness read refuses it with the earlier-release conversation 409
+    through the production handler; a session whose head holds no such review
+    still reads its snapshot.
+    """
+    from elspeth.web.sessions.protocol import CompositionStateData
+    from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL, earlier_release_state_dict
+
+    app = _fork_app(tmp_path)
+    service = app.state.session_service
+    async with LifespanManager(app), AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        login = await client.post("/api/auth/login", json={"username": "forkuser", "password": "testpass123"})
+        assert login.status_code == 200, login.text
+        headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+        data = earlier_release_state_dict()
+        clean_nodes = [
+            {**node, "options": {k: v for k, v in node["options"].items() if k != "interpretation_requirements"}} for node in data["nodes"]
+        ]
+        session_ids = {}
+        for label, nodes in (("earlier", data["nodes"]), ("clean", clean_nodes)):
+            created = await client.post("/api/sessions", headers=headers, json={"title": label})
+            assert created.status_code == 201, created.text
+            session_ids[label] = UUID(created.json()["id"])
+            context = _app_acquire(app, session_ids[label])
+            try:
+                await service.save_composition_state(
+                    session_ids[label],
+                    CompositionStateData(
+                        sources=data["sources"],
+                        nodes=nodes,
+                        edges=data["edges"],
+                        outputs=data["outputs"],
+                        metadata_=data["metadata"],
+                        is_valid=False,
+                    ),
+                    provenance="session_seed",
+                    session_operation_context=context,
+                )
+            finally:
+                service.session_operation_authority.release(context)
+
+        refused = await client.get(f"/api/sessions/{session_ids['earlier']}/audit-readiness", headers=headers)
+        clean = await client.get(f"/api/sessions/{session_ids['clean']}/audit-readiness", headers=headers)
+
+    assert refused.status_code == 409, refused.text
+    body = refused.json()
+    assert type(body["detail"].pop("request_id")) is str
+    assert body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
+    assert clean.status_code == 200, clean.text
 
 
 @pytest.mark.asyncio

@@ -17,6 +17,7 @@ schema as a full stack.
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
@@ -34,18 +35,25 @@ from elspeth.contracts.composer_interpretation import (
     InterpretationSource,
 )
 from elspeth.contracts.enums import CreationModality
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.canonical import stable_hash
+from elspeth.web.app import create_app
 from elspeth.web.composer.source_demand import SOURCE_DATA_CONTRACT_USER_TERM, build_source_data_contract_draft
 from elspeth.web.composer.state import CompositionState, NodeSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
+from elspeth.web.config import WebSettings
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     SOURCE_AUTHORING_KEY,
     SOURCE_COMPONENT_ID,
+    UnregisteredStoredDecisionReviewError,
     prompt_review_draft_from_options,
 )
+from elspeth.web.middleware.request_id import RequestIdMiddleware
 from elspeth.web.sessions.models import (
+    composition_states_table,
+    interpretation_events_table,
     prompt_file_approvals_table,
     prompt_review_snapshots_table,
     session_operation_fences_table,
@@ -56,6 +64,14 @@ from elspeth.web.sessions.protocol import (
     CompositionStateRecord,
 )
 from elspeth.web.sessions.service import SessionServiceImpl
+from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
+from tests.helpers.earlier_release_reviews import (
+    EARLIER_RELEASE_NODE_ID,
+    EARLIER_RELEASE_PUBLIC_DETAIL,
+    EARLIER_RELEASE_USER_TERM,
+    earlier_release_row,
+    earlier_release_state_dict,
+)
 from tests.unit.web.conftest import _make_session as _make_session_row
 
 
@@ -1518,3 +1534,268 @@ async def test_20_idor_opt_out_summary_on_other_users_session_returns_404(
 
     response = await _get(test_client, f"/api/sessions/{session_id}/interpretations/opt_out_summary")
     assert response.status_code == 404, response.text
+
+
+# --------------------------------------------------------------------------- #
+# A stored decision review whose term this release does not register
+# --------------------------------------------------------------------------- #
+
+
+async def _seed_earlier_release_review(test_client: TestClient, *, keep_row_in_head: bool = True) -> dict[str, Any]:
+    """Store the state an earlier release wrote, and the pending event surfaced for its row.
+
+    ``keep_row_in_head=False`` stores the head without the row, so only the
+    pending event still names the unregistered term.
+    """
+    sid = uuid4()
+    service: SessionServiceImpl = test_client.app.state.session_service
+    with test_client.app.state.phase3_engine.begin() as conn:
+        _make_session(conn, session_id=str(sid), user_id="alice")
+    data = earlier_release_state_dict()
+    if not keep_row_in_head:
+        del data["nodes"][0]["options"][INTERPRETATION_REQUIREMENTS_KEY]
+    state = await _save_composition_state(
+        service,
+        sid,
+        CompositionStateData(
+            sources=data["sources"],
+            nodes=data["nodes"],
+            edges=data["edges"],
+            outputs=data["outputs"],
+            metadata_=data["metadata"],
+            is_valid=False,
+        ),
+        provenance="tool_call",
+    )
+    event_id = _insert_pending_event(
+        test_client,
+        session_id=sid,
+        state_id=state.id,
+        node_id=EARLIER_RELEASE_NODE_ID,
+        user_term=EARLIER_RELEASE_USER_TERM,
+        kind=InterpretationKind.PIPELINE_DECISION,
+        draft=earlier_release_row()["draft"],
+    )
+    return {"session_id": sid, "state": state, "event_id": event_id}
+
+
+def _insert_pending_event(
+    test_client: TestClient,
+    *,
+    session_id: UUID,
+    state_id: UUID,
+    node_id: str,
+    user_term: str,
+    kind: InterpretationKind,
+    draft: str,
+) -> UUID:
+    event_id = uuid4()
+    with test_client.app.state.phase3_engine.begin() as conn:
+        conn.execute(
+            insert(interpretation_events_table).values(
+                id=str(event_id),
+                session_id=str(session_id),
+                composition_state_id=str(state_id),
+                affected_node_id=node_id,
+                tool_call_id=f"call_{user_term}",
+                user_term=user_term,
+                kind=kind.value,
+                llm_draft=draft,
+                accepted_value=None,
+                choice=InterpretationChoice.PENDING.value,
+                created_at=datetime.now(UTC),
+                resolved_at=None,
+                actor="composer-llm",
+                model_identifier="anthropic/claude-opus-4-7",
+                model_version="2026-05-01",
+                provider="anthropic",
+                composer_skill_hash="a" * 64,
+                arguments_hash=None,
+                hash_domain_version=None,
+                interpretation_source=InterpretationSource.USER_APPROVED.value,
+                surface_origin="composer_llm",
+                runtime_model_identifier_at_resolve=None,
+                runtime_model_version_at_resolve=None,
+                approved_prompt_artifact_hash=None,
+            )
+        )
+    return event_id
+
+
+def _install_production_refusal_handler(test_client: TestClient, tmp_path: Path) -> None:
+    """Answer the typed refusal with the handler ``create_app`` registers, behind its request-id middleware."""
+    settings: WebSettings = test_client.app.state.settings
+    production = create_app(
+        settings.model_copy(update={"data_dir": tmp_path / "handler-owner", "composer_boot_probe_enabled": False}),
+        process_watchdog_factory=OwnedTestProcessWatchdog,
+    )
+    with ExitStack() as cleanup:
+        cleanup.callback(production.state.readiness_probe_runner.close)
+        cleanup.callback(production.state._session_engine_finalizer)
+        cleanup.callback(production.state._auth_audit_finalizer)
+        handler = production.exception_handlers[UnregisteredStoredDecisionReviewError]
+    test_client.app.add_exception_handler(UnregisteredStoredDecisionReviewError, handler)
+    test_client.app.add_middleware(RequestIdMiddleware)
+
+
+def _state_ids(test_client: TestClient, session_id: UUID) -> list[str]:
+    with test_client.app.state.phase3_engine.connect() as conn:
+        return [
+            row.id
+            for row in conn.execute(select(composition_states_table.c.id).where(composition_states_table.c.session_id == str(session_id)))
+        ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "resolution",
+    [
+        pytest.param({"choice": "accepted_as_drafted"}, id="accept"),
+        # An amendment of a decision review is otherwise refused as an
+        # unsupported choice; the earlier-release refusal comes first.
+        pytest.param({"choice": "amended", "amended_value": "Keep the shield."}, id="amend"),
+    ],
+)
+async def test_resolving_an_earlier_release_review_answers_the_earlier_release_409(
+    test_client: TestClient, tmp_path: Path, resolution: dict[str, str]
+) -> None:
+    # The row and event are the shape an earlier release wrote; this release
+    # cannot resolve them, so the session is refused as an earlier release's.
+    _install_production_refusal_handler(test_client, tmp_path)
+    seeded = await _seed_earlier_release_review(test_client)
+    session_id = seeded["session_id"]
+    states_before = _state_ids(test_client, session_id)
+
+    response = await _post(
+        test_client,
+        f"/api/sessions/{session_id}/interpretations/{seeded['event_id']}/resolve",
+        json=resolution,
+    )
+
+    assert response.status_code == 409, response.text
+    body = response.json()
+    request_id = body["detail"].pop("request_id")
+    assert type(request_id) is str and request_id
+    assert body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
+    service: SessionServiceImpl = test_client.app.state.session_service
+    (event,) = await service.list_interpretation_events(session_id, status="all")
+    assert event.choice is InterpretationChoice.PENDING
+    assert _state_ids(test_client, session_id) == states_before
+
+
+@pytest.mark.asyncio
+async def test_resolving_another_review_on_an_earlier_release_head_answers_the_earlier_release_409(
+    test_client: TestClient, tmp_path: Path
+) -> None:
+    # The card resolved here is an ordinary vague-term review; the head it
+    # would patch and carry forward still holds the stored row an earlier
+    # release wrote, so the resolve refuses the session the same way.
+    _install_production_refusal_handler(test_client, tmp_path)
+    seeded = await _seed_earlier_release_review(test_client)
+    session_id = seeded["session_id"]
+    vague_event_id = _insert_pending_event(
+        test_client,
+        session_id=session_id,
+        state_id=seeded["state"].id,
+        node_id="assess",
+        user_term="cool",
+        kind=InterpretationKind.VAGUE_TERM,
+        draft="Innovative and creative",
+    )
+    states_before = _state_ids(test_client, session_id)
+
+    response = await _post(
+        test_client,
+        f"/api/sessions/{session_id}/interpretations/{vague_event_id}/resolve",
+        json={"choice": "accepted_as_drafted"},
+    )
+
+    assert response.status_code == 409, response.text
+    body = response.json()
+    assert type(body["detail"].pop("request_id")) is str
+    assert body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
+    assert _state_ids(test_client, session_id) == states_before
+
+
+@pytest.mark.asyncio
+async def test_a_new_head_while_an_earlier_release_event_is_pending_is_refused_not_retired(test_client: TestClient) -> None:
+    # The head is stored without the row, so only the dead-site sweep, which
+    # reads the pending event, can meet the unregistered term. It refuses
+    # instead of retiring the event as a dead site.
+    seeded = await _seed_earlier_release_review(test_client, keep_row_in_head=False)
+    session_id = seeded["session_id"]
+    service: SessionServiceImpl = test_client.app.state.session_service
+    data = earlier_release_state_dict()
+    data["nodes"] = [node for node in data["nodes"] if node["id"] != EARLIER_RELEASE_NODE_ID]
+    data["nodes"][0]["input"] = "rows"
+
+    with pytest.raises(UnregisteredStoredDecisionReviewError) as raised:
+        await _save_composition_state(
+            service,
+            session_id,
+            CompositionStateData(
+                sources=data["sources"],
+                nodes=data["nodes"],
+                edges=data["edges"],
+                outputs=data["outputs"],
+                metadata_=data["metadata"],
+                is_valid=False,
+            ),
+            provenance="tool_call",
+        )
+
+    assert (raised.value.component_id, raised.value.user_term) == (EARLIER_RELEASE_NODE_ID, EARLIER_RELEASE_USER_TERM)
+    (event,) = await service.list_interpretation_events(session_id, status="all")
+    assert event.choice is InterpretationChoice.PENDING
+    assert _state_ids(test_client, session_id) == [str(seeded["state"].id)]
+
+
+@pytest.mark.asyncio
+async def test_resolving_a_pending_event_without_a_term_fails_closed_as_corrupt(test_client: TestClient) -> None:
+    # The schema requires a pending event's term. A row without one is
+    # corrupt stored data, so the resolve fails closed instead of skipping the
+    # earlier-release check and resolving it.
+    seeded = await _seed_earlier_release_review(test_client)
+    session_id = seeded["session_id"]
+    states_before = _state_ids(test_client, session_id)
+    raw = test_client.app.state.phase3_engine.raw_connection()
+    try:
+        cursor = raw.cursor()
+        try:
+            cursor.execute("PRAGMA ignore_check_constraints=ON")
+            cursor.execute("UPDATE interpretation_events SET user_term = NULL WHERE id = ?", (str(seeded["event_id"]),))
+            raw.commit()
+            cursor.execute("PRAGMA ignore_check_constraints=OFF")
+            raw.commit()
+        finally:
+            cursor.close()
+    finally:
+        raw.close()
+
+    service: SessionServiceImpl = test_client.app.state.session_service
+
+    # The route's event listing already refuses the row when it builds the
+    # owned record; the resolve itself must refuse it too, not skip it.
+    with pytest.raises(ValueError, match="violates row shape"):
+        await _post(
+            test_client,
+            f"/api/sessions/{session_id}/interpretations/{seeded['event_id']}/resolve",
+            json={"choice": "accepted_as_drafted"},
+        )
+    with pytest.raises(AuditIntegrityError, match="violates the row-shape contract"):
+        await service.resolve_interpretation_event(
+            session_id=session_id,
+            event_id=seeded["event_id"],
+            choice=InterpretationChoice.ACCEPTED_AS_DRAFTED,
+            amended_value=None,
+            actor="user:alice",
+            runtime_model_identifier="anthropic/claude-sonnet-4-7",
+            runtime_model_version="2026-05-02",
+        )
+
+    with test_client.app.state.phase3_engine.connect() as conn:
+        (choice,) = conn.execute(
+            select(interpretation_events_table.c.choice).where(interpretation_events_table.c.id == str(seeded["event_id"]))
+        ).one()
+    assert choice == InterpretationChoice.PENDING.value
+    assert _state_ids(test_client, session_id) == states_before

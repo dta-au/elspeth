@@ -67,6 +67,7 @@ from elspeth.web.interpretation_state import (
     InterpretationReviewIntegrityError,
     InterpretationReviewSite,
     parse_interpretation_requirements,
+    refuse_unregistered_stored_decision_reviews,
 )
 from elspeth.web.paths import (
     MAX_SESSION_RELATIVE_PATH_CHARS,
@@ -83,6 +84,7 @@ from elspeth.web.paths import (
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields
+from elspeth.web.sessions.converters import require_readable_stored_state
 from elspeth.web.sessions.inline_blob_preflight import (
     InlinePreflightState,
     inline_blob_refs,
@@ -203,6 +205,10 @@ async def _surface_reverted_interpretation_reviews(
     )
 
     state = _state_from_record(state_record)
+    # A replayed revert's result is stored data. One holding a decision review
+    # this release does not register is an earlier release's session, refused
+    # before any debt is computed or any card is written from it.
+    refuse_unregistered_stored_decision_reviews(state)
     if not await has_pending_interpretation_review_surfacing_debt(
         state,
         sessions_service=service,
@@ -1249,9 +1255,14 @@ async def revert_state(
     # the target; the service repeats ownership validation in the write tx.
     async with compose_lock:
         try:
-            await service.get_state(body.state_id, visible_session_id=session.id)
+            revert_target = await service.get_state(body.state_id, visible_session_id=session.id)
         except CompositionStateNotFoundError:
             raise HTTPException(status_code=404, detail="State not found") from None
+        # Check both the checkpoint to copy and the pending events before
+        # reserving a receipt. The copy check and sweep still run in the write
+        # transaction.
+        require_readable_stored_state(revert_target)
+        await service.refuse_unregistered_pending_decision_events(session.id)
         expected_current = await service.get_current_state(session.id)
         if expected_current is None:
             raise AuditIntegrityError("State revert session unexpectedly has no current checkpoint")
@@ -2082,6 +2093,10 @@ async def get_state_yaml(
         if state_record is None:
             raise HTTPException(status_code=404, detail="No composition state exists")
         state = _state_from_record(state_record)
+        # Public YAML drops review rows. A head holding a decision review this
+        # release does not register is an earlier release's session; refuse it
+        # before either export branch builds the document or writes the event.
+        refuse_unregistered_stored_decision_reviews(state)
         policy_catalog, plugin_snapshot = _request_plugin_policy_context(request, user)
         # Historical states must remain exportable in their authored, public form
         # even when a component is no longer enabled.  Do not instantiate or lower

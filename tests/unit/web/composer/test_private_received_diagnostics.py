@@ -795,7 +795,7 @@ async def test_owned_physical_receipt_reaches_private_sql_read_without_reaccount
                 ),
                 lifecycle=_lifecycle(),
                 recorder=recorder,
-                candidate_finalizer=lambda value: value,
+                candidate_finalizer=lambda _before, _candidate: None,
                 provider_service=service,
                 provider_owner=owner,
             )

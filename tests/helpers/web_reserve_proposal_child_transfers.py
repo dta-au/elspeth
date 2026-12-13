@@ -232,7 +232,7 @@ WRAPPER = "settle_pipeline_proposal_under_compose_lock"
 INTERNAL = "_settle_pipeline_proposal_under_compose_lock"
 GRAMMARS = {
     WRAPPER: "7c7465be32aeab7821c08a1a511541f23bb394aa39cd756b2f2215cda3cde599",
-    INTERNAL: "36b44416bf74169e908a1adaac73185bdbad9a400fb409b67adb9e9cb76c2ed3",
+    INTERNAL: "58dc2a0b15cf1d5c0829b9763bc883f7c4f8b7a910c6616f008df39d7945da60",
 }
 PRODUCER_GRAMMARS = {
     "begin_proposal_child": "12e18ac0cd24c08443b2170d4961359f3dfc0933dfe4f15661d1592a3f6b0534",

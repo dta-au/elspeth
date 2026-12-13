@@ -13,6 +13,7 @@ from sqlalchemy.exc import OperationalError
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
@@ -27,6 +28,7 @@ from elspeth.web.composer.pipeline_commit import PipelineCommitError
 from elspeth.web.composer.pipeline_planner import PipelinePlanResult
 from elspeth.web.composer.planning_application import PlanningApplication
 from elspeth.web.composer.schema_disclosure import SchemaDisclosureTracker
+from elspeth.web.composer.state import MissingRequiredControl
 from elspeth.web.required_work import (
     RequiredAuthorityKind,
     RequiredWorkAuthority,
@@ -473,7 +475,13 @@ async def test_actual_canonical_failure_rejects_under_registered_child_and_keeps
     engine, repository, _authority, _service, sid = operation_store
     expected, running = await prepared_rejection(operation_store)
     app = mounted_app(operation_store, tmp_path)
-    body = PipelineCommitError("actual controlled validation failure", code=code)
+    # The required-control refusal carries the controls it names; no other code does.
+    missing = (
+        (MissingRequiredControl(PluginCapability.PROMPT_SHIELD, ControlRole.INPUT, "aws_bedrock_prompt_shield", 1),)
+        if code == "REQUIRED_CONTROLS_CHANGED"
+        else ()
+    )
+    body = PipelineCommitError("actual controlled validation failure", code=code, missing_controls=missing)
 
     async def fail_candidate(**kwargs):
         raise body
@@ -508,6 +516,17 @@ async def test_actual_canonical_failure_rejects_under_registered_child_and_keeps
             assert payload["error_type"] == public_error_types[code]
             assert payload["tool_name"] == "set_pipeline"
             assert "automatically rejected" in payload["detail"]
+            if code == "REQUIRED_CONTROLS_CHANGED":
+                assert payload["missing_controls"] == [
+                    {
+                        "control_capability": "prompt_shield",
+                        "control_role": "input",
+                        "control_plugin": "aws_bedrock_prompt_shield",
+                        "uncovered_llm_steps": 1,
+                    }
+                ]
+            else:
+                assert "missing_controls" not in payload
         assert len(bound) == 1
         bound[0].assert_completed()
         receipts = bound[0].failure_receipts()

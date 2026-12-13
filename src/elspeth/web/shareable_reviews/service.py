@@ -118,6 +118,7 @@ from elspeth.web.composer.yaml_generator import (
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.repository import SessionDerivedCustodyError
 from elspeth.web.execution.completion_gates import CompletionGateFacts, parse_completion_gates
+from elspeth.web.interpretation_state import refuse_unregistered_stored_decision_reviews
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.models import composer_completion_events_table
 from elspeth.web.sessions.protocol import SessionOperationAuthority
@@ -800,6 +801,10 @@ class ShareableReviewService:
                 detail="No composition state exists for this session",
             )
         composition_state = state_from_record(state_record)
+        # The mark attests the stored head; a head holding a decision review
+        # this release does not register is an earlier release's session and
+        # is refused before validation or any write.
+        refuse_unregistered_stored_decision_reviews(composition_state)
         # session_id scopes the sink path allowlist (blobs/<session_id>/) and
         # inline-blob metadata lookups; omitting it fails closed to outputs-only
         # and rejects states that /validate and /execute accept. Persisted

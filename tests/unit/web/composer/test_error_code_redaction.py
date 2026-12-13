@@ -115,6 +115,8 @@ _REVIEWED_FORWARDERS: frozenset[tuple[str, str, str]] = frozenset(
         ("composer/tools/state_inspection.py", "_summarized_validation", "entry.error_code"),
         # The imported ``ADVISOR_SIGNOFF_BLOCKED_CODE`` (pinned below).
         ("composer/advisor_policy.py", "_advisor_signoff_fully_blocking_validation", "_ADVISOR_SIGNOFF_BLOCKED_CODE"),
+        # The required-control refusal's imported ``REQUIRED_CONTROL_COVERAGE_CODE`` (pinned below).
+        ("composer/required_controls.py", "tool_result", "REQUIRED_CONTROL_COVERAGE_CODE"),
         # Planner / discovery feedback that projects an already-produced code,
         # a closed ``ToolArgumentError.code`` or a closed category value.
         ("composer/pipeline_planner.py", "_compile_candidate_feedback", "code"),
@@ -142,6 +144,8 @@ _REVIEWED_FORWARDERS: frozenset[tuple[str, str, str]] = frozenset(
         # state.validate() entries, whose producers this census already scans.
         ("composer/composition_completion.py", "_source_proof_unavailable_validation", "diagnostic['code']"),
         ("composer/composition_completion.py", "_source_proof_unavailable_validation", "error.error_code"),
+        # The per-tool accept 422 re-emits each validation entry's own code, censused at its producer.
+        ("sessions/routes/composer/proposals.py", "accept_composition_proposal", "entry.error_code"),
         # Conversation diagnostics forward only the leading persisted code
         # after registry membership and public catalogue lookup succeed.
         ("sessions/routes/_helpers.py", "_message_response", "projected.rejection.error_code"),
@@ -448,6 +452,11 @@ class TestRegistryCensus:
 
     def test_imported_advisor_signoff_code_is_registered(self) -> None:
         assert ADVISOR_SIGNOFF_BLOCKED_CODE in REGISTERED_ERROR_CODES
+
+    def test_imported_required_control_coverage_code_is_registered(self) -> None:
+        from elspeth.web.composer.error_codes import REQUIRED_CONTROL_COVERAGE_CODE
+
+        assert REQUIRED_CONTROL_COVERAGE_CODE in REGISTERED_ERROR_CODES
 
     def test_every_category_is_registered(self) -> None:
         assert {category.value for category in ToolArgumentErrorCategory} <= REGISTERED_ERROR_CODES

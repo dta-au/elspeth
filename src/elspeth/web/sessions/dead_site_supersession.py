@@ -79,7 +79,14 @@ def supersede_dead_site_pending_interpretation_events(
     blocks on it (elspeth-d73139155a). ``SUPERSEDED`` records the retirement
     honestly; ``ABANDONED`` is adjudicated wrong for supersession — the
     session continues (elspeth-dbc39dd367).
+
+    A pending pipeline_decision review whose user term this release does not
+    register is neither retired nor kept: no derivation can judge its site,
+    and retiring it would settle a review the user never decided. Meeting one
+    raises :class:`UnregisteredStoredDecisionReviewError`, which rolls back the
+    head advance in the same transaction.
     """
+    from elspeth.web.interpretation_state import refuse_unregistered_stored_decision_review
     from elspeth.web.sessions.pending_interpretation import _reviewed_content_identity
 
     pending_rows = connection.execute(
@@ -118,7 +125,9 @@ def supersede_dead_site_pending_interpretation_events(
                 "supersede_dead_site_pending_interpretation_events: pending user_approved row "
                 f"{pending_row.id!r} violates the row-shape contract"
             )
-        extinguished_reason = _extinguished_site_error(InterpretationKind(kind_value), affected_node_id, user_term)
+        kind = InterpretationKind(kind_value)
+        refuse_unregistered_stored_decision_review(kind=kind, user_term=user_term, component_id=affected_node_id)
+        extinguished_reason = _extinguished_site_error(kind, affected_node_id, user_term)
         if extinguished_reason is None:
             continue
         retired.append(

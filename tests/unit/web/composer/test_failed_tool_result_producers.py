@@ -257,29 +257,6 @@ def _check_refusal_keeps_own_validation(found: _Found) -> bool:
     )
 
 
-def _check_success_only(found: _Found) -> bool:
-    """The function returns a failed result unchanged before it reaches the replace."""
-    call = found.node
-    assert isinstance(call, ast.Call) and found.function_node is not None
-    if _keyword(call, "success") is not None:
-        return False
-    for node in ast.walk(found.function_node):
-        if (
-            isinstance(node, ast.If)
-            and node.lineno < call.lineno
-            and any(isinstance(statement, ast.Return) for statement in node.body)
-            and any(
-                isinstance(part, ast.UnaryOp)
-                and isinstance(part.op, ast.Not)
-                and isinstance(part.operand, ast.Attribute)
-                and part.operand.attr == "success"
-                for part in ast.walk(node.test)
-            )
-        ):
-            return True
-    return False
-
-
 def _check_to_tool_result_replaces_data_only(found: _Found) -> bool:
     replaces = [node for node in ast.walk(found.node) if isinstance(node, ast.Call) and _callee(node) == "replace"]
     return bool(replaces) and all({keyword.arg for keyword in node.keywords} == {"data"} for node in replaces)
@@ -332,7 +309,6 @@ _CHECKS: dict[str, Callable[[_Found], bool]] = {
     "leads with a coded refusal": _check_literal_leading_coded_entry,
     "keeps the leading refusal": _check_replace_keeps_leading_refusal,
     "a refusal keeps its own validation": _check_refusal_keeps_own_validation,
-    "changes successes only": _check_success_only,
     "replaces data only": _check_to_tool_result_replaces_data_only,
     "unreachable: planner argument rejection": _check_planner_argument_rejection,
     "unreachable: only successes are cached": _check_success_only_cache,
@@ -346,7 +322,6 @@ _EXPECTED: dict[_Site, str] = {
         "web/composer/pipeline_planner.py", "_plan_pipeline_inner.execute_one_discovery", "construct"
     ): "unreachable: planner argument rejection",
     _Site("web/composer/tool_batch.py", "_unapplied_admission", "replace"): "a refusal keeps its own validation",
-    _Site("web/composer/tool_batch.py", "_finalize_completed_incremental_mutation", "replace"): "changes successes only",
     _Site("web/composer/tools/_common.py", "_build_rejection_result", "construct"): "rejection builder",
     _Site("web/composer/tools/_common.py", "_merged_component_rejection_result", "replace"): "keeps the leading refusal",
     _Site("web/composer/tools/_common.py", "normalize_tool_result_validation", "replace"): "keeps the leading refusal",
@@ -367,6 +342,19 @@ def test_each_classified_producer_has_the_property_it_claims() -> None:
         if item.site in _EXPECTED and not _CHECKS[_EXPECTED[item.site]](item)
     ]
     assert failures == []
+
+
+def test_checks_and_pinned_classes_match() -> None:
+    """Each check names the class of at least one pinned producer, and each pinned class has a check.
+
+    A check whose last producer is gone is dead code. A class without a check
+    would make the property test above fail with a KeyError instead of naming
+    the class. Both fail here, naming what does not match.
+    """
+    used = set(_EXPECTED.values())
+    unused_checks = set(_CHECKS) - used
+    unchecked_classes = used - set(_CHECKS)
+    assert (unused_checks, unchecked_classes) == (set(), set())
 
 
 def test_enumerator_finds_failed_results_and_ignores_the_rest() -> None:

@@ -144,7 +144,17 @@ ENVELOPE_MAX_PROMPT_TOKENS_TRIVIAL_PROMPT = 50_000
 # headroom: the composer skill's two refusal rows for
 # runtime_plugin_instantiation_failed and runtime_plugin_placement_invalid
 # (+1,237 B of text, +1,239 B once JSON-escaped). The turn count is unchanged.
-ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 302_112
+# Rebaselined 2026-12-07, on a separate line from the two above, by the
+# measured growth of the largest turn (+364 B, 300,229 → 300,593; both turns
+# grow by the same amount): the required-control teaching (a
+# required_control_coverage refusal lists missing_controls, and
+# deployment-required controls are added in the first candidate), less the
+# removed auto-wired-control wording in the skill, the authoring aids and one
+# tool description.
+# Rebaselined 2026-12-07 where the two lines merge, by the measured largest
+# turn of the merged tree (302,174; both turns carry every addition above
+# once, so the growths add), keeping the 302 B headroom.
+ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 302_476
 
 # Keep the existing two-payload allowance for catalog discovery followed by a
 # concrete clarification. The scenario has two legitimate provider transitions;

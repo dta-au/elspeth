@@ -1,5 +1,7 @@
 import pytest
 
+from elspeth.web.composer.error_codes import REQUIRED_CONTROL_MODE_FACT as _MODE_FACT
+
 
 def test_profile_unavailable_finding_enumerates_available_aliases() -> None:
     """When operator profiles EXIST and the options simply failed to select
@@ -506,17 +508,19 @@ def test_unprovable_input_without_dominating_control_does_not_claim_wiring_is_co
     assert "fields: 'all'" in finding.suggestion
 
 
-def test_error_route_coverage_message_routes_retention_to_the_operator() -> None:
-    """Retaining failed rows is real, but it is not an authoring change.
+def test_error_route_coverage_message_states_the_mode_is_an_operator_setting() -> None:
+    """Retaining failed rows is blocked by the mode, which the composer cannot change.
 
     ``on_error: <quarantine sink>`` builds and runs — only the *required*
-    control mode rejects it. Without naming the operator-side escape hatch the
-    author reads the requirement as a bug and re-attempts quarantine shapes.
+    control mode rejects it. The message states that fact so the author does
+    not read the requirement as a bug, and does not steer anyone towards a
+    particular mode or runtime.
     """
     message = _coverage_message("output_error_route_not_post_dominated", uncovered_stream="quarantine")
 
-    assert "operator decision" in message
-    assert "'recommend'" in message
+    assert message.endswith(_MODE_FACT)
+    assert "'recommend'" not in message
+    assert "CLI/batch" not in message
     assert "content hash" in message
 
 
@@ -573,7 +577,8 @@ def test_error_route_coverage_suggestion_names_the_on_error_repair() -> None:
 
     assert "on_error" in suggestion
     assert "'discard'" in suggestion
-    assert "'recommend'" in suggestion
+    assert suggestion.endswith(_MODE_FACT)
+    assert "'recommend'" not in suggestion
     # The error-route advice must never send the author upstream — that is
     # the input-domination repair, and the graph rejects a control on an
     # error branch.
@@ -592,7 +597,8 @@ def test_input_domination_coverage_suggestion_interposes_the_shield_upstream() -
 
     assert "upstream" in suggestion
     assert "Interpose" in suggestion
-    assert "'recommend'" in suggestion
+    assert suggestion.endswith(_MODE_FACT)
+    assert "'recommend'" not in suggestion
     assert "on_error" not in suggestion
     assert "'discard'" not in suggestion
 
@@ -602,7 +608,8 @@ def test_generic_output_coverage_suggestion_wires_the_control_before_sinks() -> 
 
     assert "every path" in suggestion
     assert "before any sink" in suggestion
-    assert "'recommend'" in suggestion
+    assert suggestion.endswith(_MODE_FACT)
+    assert "'recommend'" not in suggestion
     assert "on_error" not in suggestion
 
 
@@ -648,7 +655,8 @@ def test_scope_mismatch_suggestion_repairs_the_control_scope_not_the_wiring() ->
     assert "fields" in finding.suggestion
     assert "untrusted_prompt" in finding.suggestion
     assert "benign_label" in finding.suggestion
-    assert "'recommend'" in finding.suggestion
+    assert finding.suggestion.endswith(_MODE_FACT)
+    assert "'recommend'" not in finding.suggestion
 
 
 def _search_policy_context(*, secret_wiring_allowlist: tuple[str, ...] = ()) -> tuple[object, object, object]:

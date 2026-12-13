@@ -159,13 +159,13 @@ class TestRevertEndpoint:
         target = await _save_test_composition_state(
             service,
             session.id,
-            CompositionStateData(is_valid=True),
+            CompositionStateData(metadata_={"name": "Pipeline", "description": ""}, is_valid=True),
             provenance="session_seed",
         )
         await _save_test_composition_state(
             service,
             session.id,
-            CompositionStateData(is_valid=True),
+            CompositionStateData(metadata_={"name": "Pipeline", "description": ""}, is_valid=True),
             provenance="session_seed",
         )
         operation_id = str(uuid.uuid4())
@@ -296,7 +296,7 @@ class TestRevertEndpoint:
         versions = await service.get_state_versions(session.id)
         messages = await service.get_messages(session.id, limit=None)
 
-        with pytest.raises(AuditIntegrityError, match="Saved composition state cannot be copied"):
+        with pytest.raises(AuditIntegrityError, match="Saved composition state cannot be restored"):
             client.post(
                 f"/api/sessions/{session.id}/state/revert",
                 json={"operation_id": str(uuid.uuid4()), "state_id": str(prior.id)},
@@ -1172,6 +1172,50 @@ transforms:
         repaired = client.post(f"/api/sessions/{session.id}/state/revert", json=body)
         assert repaired.status_code == 200 and repaired.json()["id"] == str(record.id)
         assert len(await service.list_interpretation_events(session.id, composition_state_id=record.id)) == 2
+
+    @pytest.mark.asyncio
+    async def test_repairing_an_earlier_release_revert_result_refuses_before_any_surfacing(self, tmp_path: Path) -> None:
+        # The replay repair reads the revert's stored result and writes review
+        # cards from it. A result an earlier release stored holds a decision
+        # review this release does not register: the repair refuses it as an
+        # earlier release's session before it computes any debt, takes any
+        # writer authority or writes any event.
+        from elspeth.web.composer import interpretation_surfacing
+        from elspeth.web.interpretation_state import UnregisteredStoredDecisionReviewError
+        from elspeth.web.sessions.routes.composer import state as state_routes
+        from tests.helpers.earlier_release_reviews import earlier_release_state_dict
+
+        _app, service = _make_app(tmp_path)
+        session = await service.create_session("alice", "Earlier release revert", "local")
+        data = earlier_release_state_dict()
+        stored = await _save_test_composition_state(
+            service,
+            session.id,
+            CompositionStateData(
+                sources=data["sources"],
+                nodes=data["nodes"],
+                edges=data["edges"],
+                outputs=data["outputs"],
+                metadata_=data["metadata"],
+                is_valid=False,
+            ),
+            provenance="session_seed",
+        )
+        before = await self._snapshot(service, session.id)
+        authority = service.session_operation_authority
+        with (
+            patch.object(authority, "acquire", wraps=authority.acquire) as acquisition,
+            patch.object(
+                interpretation_surfacing,
+                "has_pending_interpretation_review_surfacing_debt",
+                wraps=interpretation_surfacing.has_pending_interpretation_review_surfacing_debt,
+            ) as query,
+            pytest.raises(UnregisteredStoredDecisionReviewError),
+        ):
+            await state_routes._surface_reverted_interpretation_reviews(service, session_id=session.id, state_record=stored)
+        query.assert_not_called()
+        acquisition.assert_not_called()
+        assert await self._snapshot(service, session.id) == before
 
 
 class TestYamlEndpoint:

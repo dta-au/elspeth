@@ -320,7 +320,7 @@ table.tbl{border-collapse:collapse;width:100%;font-size:16px}
     <li><code>Composer preferences → Reset tutorial</code> brings it back any time.</li>
   </ul>
   <div class="quote" style="font-size:19px">Scrape these three synthetic project-brief pages and, for each page, have an LLM write a short summary of the page. Remove the raw HTML and write the rows to a JSON file named project_brief_summaries.json.<span class="cite">the frozen tutorial prompt</span></div>
-  <aside class="notes"><p>Two ways to use it. (A) Pre-work: ask participants to complete it before the session (~10 min, needs the live LLM and network); then Segment 2 can be shorter and you can reference "the assumption callout you saw". (B) Live opener: run it yourself on a reset account instead of the shell demo — it hits web scrape, LLM, auto-wired controls, run, and the audit story in one pass. Do not do both; do not promise participants a re-run — a completed tutorial flow is not re-enterable within the same tutorial session.</p></aside>
+  <aside class="notes"><p>Two ways to use it. (A) Pre-work: ask participants to complete it before the session (~10 min, needs the live LLM and network); then Segment 2 can be shorter and you can reference "the assumption callout you saw". (B) Live opener: run it yourself on a reset account instead of the shell demo — it hits web scrape, LLM, planner-authored required controls, run, and the audit story in one pass. Do not do both; do not promise participants a re-run — a completed tutorial flow is not re-enterable within the same tutorial session.</p></aside>
 </section>
 
 <!-- ═══════════════════════════ SEGMENT 3 — First pipeline (11–24) ══════ -->
@@ -521,20 +521,20 @@ Keep the same routing.</pre>
 
 <section class="slide" data-seg="5">
   <div class="kicker"><span class="seg">Segment 5 · Adding an LLM</span><span class="mode hands">Hands-on</span></div>
-  <h2>The controls you did not ask for</h2>
+  <h2>The controls the deployment requires</h2>
   <div class="pipe" style="justify-content:center;margin:14px 0 22px">
     <div class="node src"><small>Source</small>transactions</div><span class="arrow">→</span>
-    <div class="node tr ghost"><small>Transform · auto-wired</small>prompt shield</div><span class="arrow">→</span>
+    <div class="node tr ghost"><small>Transform · required</small>prompt shield</div><span class="arrow">→</span>
     <div class="node tr"><small>Transform</small>classify (LLM)</div><span class="arrow">→</span>
-    <div class="node tr ghost"><small>Transform · auto-wired</small>content safety</div><span class="arrow">→</span>
+    <div class="node tr ghost"><small>Transform · required</small>content safety</div><span class="arrow">→</span>
     <div class="node gt"><small>Gate</small>amount_threshold</div>
   </div>
   <ul>
     <li>Look at the graph: a <strong>prompt shield</strong> before the LLM and a <strong>content safety</strong> check after it — nodes you did not author</li>
-    <li>The deployment requires them on every path that carries LLM input or output. ELSPETH wired them and staged a decision card saying so</li>
+    <li>The deployment requires them on every path that carries LLM input or output. The planner added them to its proposal; an edit that opens a gap in that coverage is refused</li>
   </ul>
   <div class="quote" style="font-size:19px">Anything fetched from outside is untrusted, and text on a page can be written to steer a model.<span class="cite">tutorial shield note</span></div>
-  <aside class="notes"><p>On a deployment where the controls are "required", an LLM node without them is rejected, not warned about; the Composer auto-wires the deployment's chosen implementation and discloses it. If your deployment has no shield authorised, use the tutorial's caveat instead: "Running an LLM over fetched content without a shield is always a high-risk decision, not a default." Either way this is the slide where "the LLM is not the authority" becomes visible on screen.</p></aside>
+  <aside class="notes"><p>On a deployment where the controls are "required", an edit that introduces an uncovered LLM path is rejected. The planner proposes the deployment's chosen implementation. If your deployment has no shield authorised, use the tutorial's caveat instead: "Running an LLM over fetched content without a shield is always a high-risk decision, not a default." Either way this is the slide where "the LLM is not the authority" becomes visible on screen.</p></aside>
 </section>
 
 <section class="slide" data-seg="5">

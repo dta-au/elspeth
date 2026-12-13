@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import threading
+from collections import Counter
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -16,22 +17,30 @@ from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.composer.test_planner_authoring_aids import _empty_state, _guardrail_profile_view
 from tests.unit.web.composer.test_queue_scope_admission import QUEUE, SCOPE, complete_queue, private_snapshot, scope_message
-from tests.unit.web.composer.test_required_control_autowire import _bare_llm_candidate
+from tests.unit.web.composer.test_required_control_autowire import _bare_llm_candidate, _with_authored_controls
 from tests.unit.web.sessions.routes.composer.test_proposal_accept_preflight_failure import _set_pipeline_arguments
 from tests.unit.web.sessions.test_blob_proposal_accept import _save_composition_state
-from tests.unit.web.sessions.test_routes import _compose_session_operation_context, _create_test_composition_proposal, _make_app
+from tests.unit.web.sessions.test_routes import (
+    _async_return,
+    _compose_session_operation_context,
+    _create_test_composition_proposal,
+    _make_app,
+)
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
-from elspeth.contracts.plugin_capabilities import ControlMode
+from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
 from elspeth.web.async_workers import run_sync_in_worker
-from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.coordination.lifecycle import SessionOperationLease
+from elspeth.web.execution._validation_authoring import lower_plugin_policy
+from elspeth.web.execution._validation_model import PhaseFailure
+from elspeth.web.execution.schemas import ValidationResult
+from elspeth.web.plugin_policy.coverage import control_coverage_findings
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.models import composition_states_table
-from elspeth.web.sessions.protocol import CompositionStateData
+from elspeth.web.sessions.protocol import CompositionStateData, ProposalStateConflictError, StaleComposeStateError
 from elspeth.web.sessions.routes.composer import proposals as routes
 
 # Bounds each wait in the legacy-refusal cancellation test. Its first case in a
@@ -267,10 +276,88 @@ def _install_required_control_policy(app: Any, tmp_path: Path) -> tuple[Any, Plu
     return view, snapshot
 
 
-async def _seed_uncovered_graph(service: Any, session_id: UUID, tmp_path: Path, view: Any, snapshot: Any) -> tuple[Any, Any]:
-    """Persist a valid graph that predates the required controls; return (state record, user message)."""
+def _guarded_llm_candidate(*, llm_error_route: str = "discard", with_output: bool = True) -> dict[str, Any]:
+    """The bare LLM graph with both required controls authored around its LLM step.
+
+    Without its output the graph is incomplete (no sink), so it saves as invalid.
+    """
+    arguments = _with_authored_controls(_bare_llm_candidate(), llm_id="assess_ticket")
+    next(node for node in arguments["nodes"] if node["id"] == "assess_ticket")["on_error"] = llm_error_route
+    if not with_output:
+        arguments["outputs"] = []
+    return arguments
+
+
+def _run_blocker(view: Any, record: Any) -> tuple[str, set[str]] | None:
+    """The plugin-policy check that stops a run of this state, with its error codes; None when the phase passes."""
+    lowered = lower_plugin_policy(
+        state_from_record(record), plugin_snapshot=view.snapshot, profile_registry=view._profiles, catalog=view._full
+    )
+    if type(lowered) is not PhaseFailure:
+        return None
+    return lowered.failed_check.name, {error.error_code for error in lowered.errors}
+
+
+def _coverage_pushback(view: Any, record: Any) -> set[tuple[str, str]]:
+    """The required-control gaps the composer is told about next, as (capability, role) pairs.
+
+    Validation reports one ``required_control_coverage`` finding, and one entry, per coverage
+    finding, attributed by component: the count per component must match the authority's.
+    Those reports carry no typed capability, so the pairs come from the authority's findings.
+    """
+    state = state_from_record(record)
+    result = view.validate_composition_state(state)
+    reported = [f for f in result.policy_findings if f.error_code == "required_control_coverage"]
+    gaps = [
+        finding
+        for capability in (PluginCapability.PROMPT_SHIELD, PluginCapability.CONTENT_SAFETY)
+        for finding in control_coverage_findings(state, capability)
+    ]
+    assert Counter((f.component_type, f.component_id) for f in reported) == Counter((g.component_type, g.component_id) for g in gaps)
+    entries = [e for e in (*result.validation.errors, *result.validation.warnings) if e.error_code == "required_control_coverage"]
+    assert len(entries) == len(reported)
+    return {(gap.capability.value, gap.role.value) for gap in gaps}
+
+
+def _added_llm_step_splice() -> dict[str, Any]:
+    """Insert a second LLM step after the first, reading the first step's answer.
+
+    The prompt shield scans only the ticket fields and the content-safety
+    check only the first answer, so the new step has neither control.
+    """
+    return {
+        "predecessor_id": "assess_ticket",
+        "successor_id": "screen_response",
+        "node": {
+            "id": "tighten_assessment",
+            "plugin": "llm",
+            "options": {
+                "profile": "sonnet",
+                "system_prompt": "You tighten assessments. Reply with the tightened assessment only.",
+                "prompt_template": "Tighten this assessment: {{ row.assessment }}",
+                "required_input_fields": ["assessment"],
+                "response_field": "tight_assessment",
+                "schema": {"mode": "observed"},
+            },
+            "on_error": "discard",
+        },
+    }
+
+
+def _new_gap_upsert(base_state_id: UUID) -> tuple[str, dict[str, Any], UUID]:
+    """A routing edit that sends the LLM step's error rows straight to the sink, past content safety."""
+    return (
+        "upsert_node",
+        {"routing_only": True, "id": "assess_ticket", "node_type": "transform", "input": "shielded_rows", "on_error": "assessed"},
+        base_state_id,
+    )
+
+
+async def _seed_graph(
+    service: Any, session_id: UUID, tmp_path: Path, view: Any, snapshot: Any, arguments: dict[str, Any]
+) -> tuple[Any, Any]:
+    """Persist the graph the real builder makes from ``arguments``; return (state record, user message)."""
     (tmp_path / "outputs").mkdir(exist_ok=True)
-    arguments = _bare_llm_candidate()
     message = await service.add_message(
         session_id, "user", arguments["source"]["inline_blob"]["content"], writer_principal="route_user_message"
     )
@@ -292,7 +379,7 @@ async def _seed_uncovered_graph(service: Any, session_id: UUID, tmp_path: Path, 
             validate_arguments=True,
         )
     assert built.success, built.validation.errors
-    assert [node.id for node in built.updated_state.nodes] == ["assess_ticket"]
+    assert built.validation.is_valid is (arguments["outputs"] != []), built.validation.errors
     data = built.updated_state.to_dict()
     record = await _save_composition_state(
         service,
@@ -305,48 +392,89 @@ async def _seed_uncovered_graph(service: Any, session_id: UUID, tmp_path: Path, 
     return record, message
 
 
-@pytest.mark.parametrize("patch", [{}, {"name": "Assess tickets"}], ids=["empty-patch", "same-value"])
-def test_legacy_accept_refuses_required_controls_before_the_no_change_check(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, patch: dict[str, Any]
-) -> None:
-    # A change that is content-identical before wiring but would gain the
-    # required controls on accept is answered as a required-controls change:
-    # that check runs first, and committing the wired graph would add steps the
-    # proposal never showed.
+def _proposal_status(service: Any, session_id: UUID, proposal_id: UUID) -> str:
+    return asyncio.run(service.get_authoritative_composition_proposal(session_id=session_id, proposal_id=proposal_id)).row.status
+
+
+_ACCEPTED_CASES = ("unrelated", "unrelated-incomplete-graph", "closes-gap")
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["new-gap", "new-gap-incomplete-graph", "added-llm-step", "unrelated", "unrelated-incomplete-graph", "closes-gap"],
+)
+def test_per_tool_proposal_accept_checks_new_required_control_gaps(tmp_path: Path, case: str) -> None:
+    # The stored call runs and succeeds, and the route finds
+    # the edit leaves an LLM step without a required control it had before,
+    # whether or not the graph is complete yet; a step the edit adds without
+    # its controls is such a step. A gap the current graph already has is not
+    # the edit's doing: an unrelated edit to that graph, complete or not, is
+    # accepted exactly as proposed (no control step is added), and the gap
+    # stays in front of the composer and blocks the run.
     app, service = _make_app(tmp_path)
     view, snapshot = _install_required_control_policy(app, tmp_path)
     client = TestClient(app)
     session_id = UUID(client.post("/api/sessions", json={"title": "Required controls"}).json()["id"])
-    before, _ = asyncio.run(_seed_uncovered_graph(service, session_id, tmp_path, view, snapshot))
-    current = state_from_record(before)
-    proposal = _proposal(service, session_id, "set_metadata", {"patch": patch}, before.id)
-    dispatch_results = []
-    real_dispatch = routes.execute_tool
+    seed = {
+        "new-gap": _guarded_llm_candidate(),
+        "new-gap-incomplete-graph": _guarded_llm_candidate(with_output=False),
+        "added-llm-step": _guarded_llm_candidate(),
+        "unrelated": _bare_llm_candidate(),
+        "unrelated-incomplete-graph": {**_bare_llm_candidate(), "outputs": []},
+        "closes-gap": _guarded_llm_candidate(llm_error_route="assessed"),
+    }[case]
+    before, _ = asyncio.run(_seed_graph(service, session_id, tmp_path, view, snapshot, seed))
+    before_state = state_from_record(before)
+    if case in ("unrelated", "unrelated-incomplete-graph"):
+        tool_name, arguments, base_state_id = "set_metadata", {"patch": {"name": "Revised assessment"}}, before.id
+    elif case == "added-llm-step":
+        tool_name, arguments, base_state_id = "splice_transform", _added_llm_step_splice(), before.id
+    else:
+        tool_name, arguments, base_state_id = _new_gap_upsert(before.id)
+        if case == "closes-gap":
+            arguments = {**arguments, "on_error": "discard"}
+    proposal = _proposal(service, session_id, tool_name, arguments, base_state_id)
+    endpoint = f"/api/sessions/{session_id}/proposals/{proposal.id}/accept"
 
-    def observe_dispatch(*args: Any, **kwargs: Any) -> Any:
-        result = real_dispatch(*args, **kwargs)
-        dispatch_results.append(result)
-        return result
+    response = client.post(endpoint)
 
-    monkeypatch.setattr(routes, "execute_tool", observe_dispatch)
-    response = client.post(f"/api/sessions/{session_id}/proposals/{proposal.id}/accept")
-
-    (dispatched,) = dispatch_results
-    assert dispatched.success
-    assert dispatched.updated_state.version == current.version + 1
-    assert composition_content_hash(dispatched.updated_state) == composition_content_hash(current)
+    after = asyncio.run(service.get_current_state(session_id))
+    assert after is not None
+    after_state = state_from_record(after)
+    assert {node.id for node in after_state.nodes} == {node.id for node in before_state.nodes}
+    events = [event for event in asyncio.run(service.list_proposal_events(session_id)) if event.proposal_id == proposal.id]
+    if case in _ACCEPTED_CASES:
+        assert response.status_code == 200, response.text
+        assert after.id != before.id
+        assert [event.event_type for event in events] == ["proposal.created", "proposal.accepted"]
+        if case == "closes-gap":
+            assert _coverage_pushback(view, after) == set()
+            assert _run_blocker(view, after) is None
+            return
+        # The card exactly: the title changes and nothing else does.
+        assert after_state.metadata.name == "Revised assessment"
+        assert (after_state.nodes, after_state.outputs) == (before_state.nodes, before_state.outputs)
+        assert _coverage_pushback(view, after) == {("prompt_shield", "input"), ("content_safety", "output")}
+        assert _run_blocker(view, after) == ("required_control_coverage", {"required_control_coverage"})
+        return
     assert response.status_code == 422, response.text
     detail = response.json()["detail"]
     assert detail["error_type"] == "proposal_required_controls_changed"
-    assert detail["tool_name"] == "set_metadata"
-    assert "automatically rejected" in detail["detail"]
-    after = asyncio.run(service.get_current_state(session_id))
-    assert after is not None and after.id == before.id
+    assert detail["tool_name"] == tool_name
+    from tests.unit.web.composer.test_required_control_autowire import CONTENT_SAFETY_ENTRY, PROMPT_SHIELD_ENTRY
+
+    # The new step reads the first answer, which no prompt shield scans; the upsert
+    # reroutes the step's errors past its output control.
+    expected = [CONTENT_SAFETY_ENTRY, PROMPT_SHIELD_ENTRY] if case == "added-llm-step" else [CONTENT_SAFETY_ENTRY]
+    assert detail["missing_controls"] == expected
+    assert after.id == before.id
     with service._engine.connect() as conn:
         assert conn.execute(select(func.count()).select_from(composition_states_table)).scalar_one() == 1
-    events = [event for event in asyncio.run(service.list_proposal_events(session_id)) if event.proposal_id == proposal.id]
+    assert _proposal_status(service, session_id, proposal.id) == "rejected"
     assert [event.event_type for event in events] == ["proposal.created", "proposal.rejected"]
     assert events[-1].actor == "system:required-controls-changed:user:alice"
+    assert dict(events[-1].payload) == {"status": "rejected"}
+    assert client.post(endpoint).status_code == 409
 
 
 @pytest.mark.parametrize("staged_on", ["current-state", "before-any-state"], ids=["current-base", "stale-base"])
@@ -361,7 +489,7 @@ def test_ineligible_tool_is_refused_before_the_base_check_and_dispatch(
     view, snapshot = _install_required_control_policy(app, tmp_path)
     client = TestClient(app)
     session_id = UUID(client.post("/api/sessions", json={"title": "Eligibility order"}).json()["id"])
-    before, _ = asyncio.run(_seed_uncovered_graph(service, session_id, tmp_path, view, snapshot))
+    before, _ = asyncio.run(_seed_graph(service, session_id, tmp_path, view, snapshot, _bare_llm_candidate()))
     proposal = _proposal(service, session_id, "list_sources", {}, before.id if staged_on == "current-state" else None)
     dispatched: list[str] = []
     real_dispatch = routes.execute_tool
@@ -468,11 +596,11 @@ async def _refusal_route(tmp_path: Path, refusal: str) -> tuple[Any, Any, UUID, 
     app, service = _make_app(tmp_path)
     session = await service.create_session("alice", "Refusal custody", "local")
     base_state_id = None
+    tool_name = "set_metadata"
     if refusal == "required-controls-changed":
         view, snapshot = _install_required_control_policy(app, tmp_path)
-        base, message = await _seed_uncovered_graph(service, session.id, tmp_path, view, snapshot)
-        base_state_id = base.id
-        arguments = {"patch": {"name": "Assess every ticket"}}
+        base, message = await _seed_graph(service, session.id, tmp_path, view, snapshot, _guarded_llm_candidate())
+        tool_name, arguments, base_state_id = _new_gap_upsert(base.id)
     else:
         message = await service.add_message(session.id, "user", "Change the pipeline title", writer_principal="route_user_message")
         arguments = {"patch": {"name": " "}} if refusal == "argument" else {"patch": {}}
@@ -480,7 +608,7 @@ async def _refusal_route(tmp_path: Path, refusal: str) -> tuple[Any, Any, UUID, 
         service,
         session_id=session.id,
         tool_call_id="refusal-call",
-        tool_name="set_metadata",
+        tool_name=tool_name,
         summary="Legacy refusal",
         rationale="Requested by the operator",
         affects=("graph",),
@@ -693,3 +821,125 @@ async def test_refusal_does_not_hide_named_rejection_faults(
     assert caught.value is original
     assert (await service.get_authoritative_composition_proposal(session_id=session_id, proposal_id=proposal.id)).row.status == "pending"
     assert [event.event_type for event in await service.list_proposal_events(session_id)] == ["proposal.created"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["pending-conflict", "stale-base", "internal-precondition"])
+async def test_per_tool_proposal_accept_maps_only_the_conflicts_it_owns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    # The commit catch names the conflicts the commit path owns. Everything
+    # else escapes the route unchanged: an internal precondition is a server
+    # fault. Nothing commits in any case.
+    app, service = _make_app(tmp_path)
+    session_id = (await service.create_session("alice", "Commit conflicts", "local")).id
+    saved = await _save_composition_state(
+        service,
+        session_id,
+        CompositionStateData(metadata_={"name": "Before", "description": ""}, is_valid=True),
+        provenance="session_seed",
+    )
+    arguments = {"patch": {"name": "After"}}
+    proposal = await _create_test_composition_proposal(
+        service,
+        session_id=session_id,
+        tool_call_id="call_set_metadata",
+        tool_name="set_metadata",
+        summary="Rename the pipeline",
+        rationale="Operator requested change",
+        affects=("graph",),
+        arguments_json=arguments,
+        arguments_redacted_json={},
+        base_state_id=saved.id,
+        actor="composer-web:user:alice",
+        composer_model_identifier="test-model",
+        composer_model_version="test-model-v1",
+        composer_provider="test",
+        composer_skill_hash=stable_hash("test-skill"),
+        tool_arguments_hash=stable_hash(arguments),
+    )
+    monkeypatch.setattr(
+        "elspeth.web.sessions.routes._helpers._runtime_preflight_for_state",
+        _async_return(
+            ValidationResult(
+                is_valid=True,
+                checks=[],
+                errors=[],
+                readiness={"authoring_valid": True, "execution_ready": True, "completion_ready": True, "blockers": []},
+            )
+        ),
+    )
+    original = {
+        "pending-conflict": ProposalStateConflictError(f"Proposal {proposal.id} must be pending to commit"),
+        "stale-base": StaleComposeStateError("ordinary proposal acceptance: proposal base no longer matches the current state"),
+        "internal-precondition": ValueError("review cards require the new state they bind to"),
+    }[case]
+    attempts: list[bool] = []
+
+    async def fail_accept(**kwargs: Any) -> Any:
+        attempts.append(True)
+        raise original
+
+    monkeypatch.setattr(service, "accept_composition_proposal", fail_accept)
+    endpoint = f"/api/sessions/{session_id}/proposals/{proposal.id}/accept"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        if case == "internal-precondition":
+            with pytest.raises(type(original)) as caught:
+                await client.post(endpoint)
+            assert caught.value is original
+        else:
+            response = await client.post(endpoint)
+            assert response.status_code == 409, response.text
+            assert response.json() == {"detail": str(original)}
+    assert attempts == [True]
+    authority = await service.get_authoritative_composition_proposal(session_id=session_id, proposal_id=proposal.id)
+    assert authority.row.status == "pending"
+    current = await service.get_current_state(session_id)
+    assert current is not None and current.id == saved.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["pending-conflict", "internal-precondition"])
+async def test_per_tool_proposal_reject_maps_only_the_conflicts_it_owns(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    # A lost race on reject is a 409 that names it; a fault the reject path does
+    # not own escapes instead of being shown as a conflict.
+    app, service = _make_app(tmp_path)
+    session_id = (await service.create_session("alice", "Reject conflicts", "local")).id
+    arguments = {"patch": {"name": "After"}}
+    proposal = await _create_test_composition_proposal(
+        service,
+        session_id=session_id,
+        tool_call_id="call_set_metadata",
+        tool_name="set_metadata",
+        summary="Rename the pipeline",
+        rationale="Operator requested change",
+        affects=("graph",),
+        arguments_json=arguments,
+        arguments_redacted_json={},
+        base_state_id=None,
+        actor="composer-web:user:alice",
+        composer_model_identifier="test-model",
+        composer_model_version="test-model-v1",
+        composer_provider="test",
+        composer_skill_hash=stable_hash("test-skill"),
+        tool_arguments_hash=stable_hash(arguments),
+    )
+    original = {
+        "pending-conflict": ProposalStateConflictError(f"Proposal {proposal.id} must be pending to reject; got 'committed'"),
+        "internal-precondition": ValueError("unexpected rejection failure"),
+    }[case]
+
+    async def fail_reject(**kwargs: Any) -> Any:
+        raise original
+
+    monkeypatch.setattr(service, "reject_composition_proposal", fail_reject)
+    endpoint = f"/api/sessions/{session_id}/proposals/{proposal.id}/reject"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        if case == "internal-precondition":
+            with pytest.raises(ValueError) as caught:
+                await client.post(endpoint, json={"reason": "not wanted"})
+            assert caught.value is original
+        else:
+            response = await client.post(endpoint, json={"reason": "not wanted"})
+            assert response.status_code == 409, response.text
+            assert response.json() == {"detail": str(original)}
+    authority = await service.get_authoritative_composition_proposal(session_id=session_id, proposal_id=proposal.id)
+    assert authority.row.status == "pending"

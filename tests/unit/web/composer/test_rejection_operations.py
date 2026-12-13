@@ -132,23 +132,6 @@ def test_codeless_state_finding_is_distinct_from_codeless_candidate_refusal() ->
         pipeline_planner._allowlisted_candidate_feedback(result)
 
 
-def test_withheld_generic_guidance_does_not_infer_impossibility_from_classifiers() -> None:
-    result = _candidate_rejection_result(
-        _empty_state(), "PRIVATE-VALIDATOR-CANARY", error_code="plugin_options_invalid", rejected_component="node:shield"
-    )
-    feedback = pipeline_planner._allowlisted_candidate_feedback(
-        result,
-        repeated_fingerprint=True,
-        finalizer_owned=pipeline_planner._FinalizerOwnedRefs(config=frozenset({"node:shield"})),
-    )
-    entry = feedback["validation"]["errors"][0]
-    assert entry["component"] == "pipeline"
-    assert "detail" not in entry
-    assert "PRIVATE-VALIDATOR-CANARY" not in str(feedback)
-    assert "matching classifiers alone do not prove the cause is unchanged or that repair is impossible" in entry["suggested_fix"]
-    assert "cannot succeed" not in entry["suggested_fix"]
-
-
 @pytest.mark.parametrize("code", ["source_path_policy_invalid", "sink_path_policy_invalid", "provider_config_path_policy_invalid"])
 def test_planner_path_policy_projection_has_no_raw_detail_exception(code: str) -> None:
     result = _candidate_rejection_result(_empty_state(), "PRIVATE-PATH-PROJECTION-CANARY", error_code=code, rejected_component="source")

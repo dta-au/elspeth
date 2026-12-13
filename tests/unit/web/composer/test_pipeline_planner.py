@@ -67,9 +67,6 @@ from elspeth.web.composer.capability_skill import load_pipeline_capability_core
 from elspeth.web.composer.context_budget import ContextBudgetPolicy
 from elspeth.web.composer.context_budget_history import ContextBudgetHistory
 from elspeth.web.composer.pipeline_planner import (
-    _FINALIZER_OWNS_NOTHING,
-    _REPEAT_NOTICE,
-    _REPEAT_NOTICE_WITHHELD,
     PLANNER_DISCOVERY_TOOL_NAMES,
     PipelinePlannerError,
     PlannerBudgetPolicy,
@@ -82,10 +79,8 @@ from elspeth.web.composer.pipeline_planner import (
     PlannerRequestLifecycle,
     _allowlisted_candidate_feedback,
     _candidate_shape_hash,
-    _derive_finalizer_owned_refs,
     _entry_component_ref,
     _feedback_error_codes,
-    _FinalizerOwnedRefs,
     _parse_response_tool_calls,
     _ParsedToolCall,
     _project_planner_plugin_contract,
@@ -106,16 +101,12 @@ from elspeth.web.composer.state import (
     NodeSpec,
     OutputSpec,
     PipelineMetadata,
-    RowUnionBranchSchemaDetail,
-    RowUnionFieldSchemaDetail,
-    RowUnionSchemaDetail,
-    SchemaContractDetail,
     SourceSpec,
     ValidationEntry,
     ValidationSummary,
 )
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
-from elspeth.web.composer.tools.generation import explain_validation_code, explain_withheld_validation_code
+from elspeth.web.composer.tools.generation import explain_validation_code
 from elspeth.web.composer.tools.schema_contract import canonical_set_pipeline_schema
 from elspeth.web.composer.tools.sessions import build_set_pipeline_candidate, canonicalize_authored_node_review_requirements
 from elspeth.web.composer.visible_tool_event import visible_response_gap
@@ -1113,7 +1104,7 @@ async def _plan(
                     custody_config=custody,
                     lifecycle=lifecycle or _lifecycle(),
                     recorder=recorder or BufferingRecorder(),
-                    candidate_finalizer=candidate_finalizer or (lambda candidate: candidate),
+                    candidate_finalizer=candidate_finalizer or (lambda _before, _candidate: None),
                     provider_service=provider_service,
                     provider_owner=owner,
                 )
@@ -3549,149 +3540,13 @@ def test_coalesce_feedback_rejects_missing_internal_reachability_fact(monkeypatc
         _allowlisted_candidate_feedback(_feedback_result(summary))
 
 
-def test_derive_finalizer_owned_refs_splits_config_from_routing_ownership(tmp_path: Path) -> None:
-    """Ownership is diff-derived per change kind (elspeth-5904b1683a).
-
-    Routing-only rewires (the auto-wire splice pattern) must NOT claim the
-    component's configuration — that is exactly the candidate-global
-    over-withholding that made repair blind — while introduced
-    components and non-routing content changes must.
-    """
-    candidate = _pipeline(tmp_path)
-    candidate["nodes"] = [
-        {
-            "id": "clean_rows",
-            "node_type": "transform",
-            "plugin": "field_mapper",
-            "input": "rows",
-            "on_success": "cleaned",
-            "on_error": "discard",
-            "options": {"schema": {"mode": "observed"}, "mapping": {"name": "name"}},
-        }
-    ]
-
-    finalized = deepcopy(candidate)
-    # Auto-wire shape: retarget routing only, insert a control node.
-    finalized["source"]["on_success"] = "ctrl_in"
-    finalized["nodes"].insert(
-        0,
-        {
-            "id": "ctrl",
-            "node_type": "transform",
-            "plugin": "field_mapper",
-            "input": "ctrl_in",
-            "on_success": "rows",
-            "on_error": "discard",
-            "options": {"schema": {"mode": "observed"}, "mapping": {"name": "name"}},
-        },
-    )
-    # Binder shape: replace the output's options wholesale.
-    finalized["outputs"][0]["options"] = {**finalized["outputs"][0]["options"], "path": "reviewed/private.jsonl"}
-
-    owned = _derive_finalizer_owned_refs(candidate, finalized)
-    assert owned.config == frozenset({"node:ctrl", "output:rows"})
-    assert owned.routing == frozenset({"source"})
-    # Identity is the no-op contract: nothing owned.
-    assert _derive_finalizer_owned_refs(candidate, candidate) == _FINALIZER_OWNS_NOTHING
-    # An equal-content copy (non-identity) owns nothing either.
-    assert _derive_finalizer_owned_refs(candidate, deepcopy(candidate)) == _FINALIZER_OWNS_NOTHING
-
-
-def test_allowlisted_candidate_feedback_scopes_withholding_per_entry() -> None:
-    """Entry-scoped custody (elspeth-5904b1683a): the disagreement projection.
-
-    One rejection carrying a finalizer-owned entry, a model-authored entry,
-    and a routing-owned entry must withhold each according to its OWN
-    ownership: masking everything (the regressed candidate-global predicate)
-    left the model blind to its own repairable mistake; masking nothing leaks
-    reviewed private values.
-    """
-    summary = ValidationSummary(
-        is_valid=False,
-        errors=(
-            ValidationEntry(
-                component="output:rows",
-                message="Output 'rows': option path REVIEWED-PRIVATE-PATH-CANARY is invalid",
-                severity="error",
-                error_code="plugin_options_invalid",
-            ),
-            ValidationEntry(
-                component="node:clean_rows",
-                message="Node 'clean_rows': unknown option bogus_toggle",
-                severity="error",
-                error_code="plugin_options_invalid",
-            ),
-            ValidationEntry(
-                component="source",
-                message="Source on_success 'PRIVATE-ROUTING-CANARY' is neither a sink nor a known connection",
-                severity="error",
-                error_code="source_on_success_dangling",
-            ),
-        ),
-    )
-    owned = _FinalizerOwnedRefs(config=frozenset({"output:rows"}), routing=frozenset({"source"}))
-
-    feedback = _allowlisted_candidate_feedback(
-        _feedback_result(summary),
-        repeated_fingerprint=True,
-        finalizer_owned=owned,
-    )
-
-    withheld_entry, model_entry, routing_entry = feedback["validation"]["errors"]
-    # Finalizer-owned output: masked, stripped, honestly blind.
-    assert withheld_entry["component"] == "pipeline"
-    assert "detail" not in withheld_entry
-    assert withheld_entry["explanation"] == explain_withheld_validation_code("plugin_options_invalid")[0]
-    # Model-authored node: true component id, validator detail, ordinary guidance.
-    assert model_entry["component"] == "node:clean_rows"
-    assert model_entry["detail"] == "Node 'clean_rows': unknown option bogus_toggle"
-    assert model_entry["explanation"] == explain_validation_code("plugin_options_invalid")[0]
-    # Routing-owned source: true component id kept, but the connectivity
-    # projection — the only one that quotes routing values — is suppressed.
-    assert routing_entry["component"] == "source"
-    assert "connectivity" not in routing_entry
-    # The repeat notice is the honest withheld variant, and no private value
-    # crosses the boundary.
-    assert feedback["repeat_notice"] == _REPEAT_NOTICE_WITHHELD
-    serialized = canonical_json(feedback)
-    assert "REVIEWED-PRIVATE-PATH-CANARY" not in serialized
-
-    assert "PRIVATE-ROUTING-CANARY" not in serialized
-
-    # The same rejection with no finalizer ownership discloses everything.
-    open_feedback = _allowlisted_candidate_feedback(
-        _feedback_result(summary, _dangling_destination_state()),
-        repeated_fingerprint=True,
-    )
-    assert [entry["component"] for entry in open_feedback["validation"]["errors"]] == [
-        "output:rows",
-        "node:clean_rows",
-        "source",
-    ]
-    assert open_feedback["repeat_notice"] == _REPEAT_NOTICE
-
-
-@pytest.mark.parametrize("reason", list(PluginUnavailableReason))
-def test_withheld_availability_guidance_keeps_the_closed_diagnosis(reason: PluginUnavailableReason) -> None:
-    ordinary = explain_validation_code(reason.value)
-    withheld = explain_withheld_validation_code(reason.value)
-    assert ordinary is not None
-    assert withheld is not None
-    assert ordinary[0] in withheld[0]
-    assert ordinary[1] in withheld[1]
-    assert "withheld configuration" in withheld[1]
-
-
 def test_allowlisted_candidate_feedback_projects_coalesce_union_type_facts() -> None:
     """The coalesce type conflict reaches the planner as structured facts.
 
     The projection strips raw validation messages, so without this payload the
     closed code names the failing NODE but never the FIELD — and the static
     guidance is unreachable for a field a plugin contributed as a computed
-    output rather than the author declaring it (elspeth-85f3cc3022). Custody
-    follows ``row_union_schema``: branch types are read from upstream
-    connections the detail does not name, so any config ownership suppresses
-    them.
+    output rather than the author declaring it (elspeth-85f3cc3022).
     """
     entry = ValidationEntry(
         component="node:merge_results",
@@ -3725,183 +3580,10 @@ def test_allowlisted_candidate_feedback_projects_coalesce_union_type_facts() -> 
     # The message itself is still withheld.
     assert "detail" not in projected
 
-    withheld = _allowlisted_candidate_feedback(
-        _feedback_result(summary),
-        finalizer_owned=_FinalizerOwnedRefs(config=frozenset({"upstream_source"})),
-    )
-    assert "coalesce_union_type" not in withheld["validation"]["errors"][0]
-    assert "PRIVATE-UPSTREAM-FIELD" not in canonical_json(withheld)
-
-
-def test_allowlisted_candidate_feedback_withholds_cross_component_fact_payloads() -> None:
-    """Fact payloads deriving from a config-owned component are suppressed
-    even on a disclosed model-authored entry (elspeth-5904b1683a review
-    finding): contract ``extra_fields`` are computed from the PRODUCER's live
-    guarantees, and row_union branch declarations from unattributed upstream
-    connections — entry-own attribution alone would leak a bound private
-    source's real field names through the consumer's entry.
-    """
-    contract_entry = ValidationEntry(
-        component="node:consumer",
-        message="Schema contract violation: 'source' -> 'consumer'.",
-        severity="high",
-        error_code="schema_contract_violation",
-        contract=SchemaContractDetail(
-            producer="source",
-            consumer="consumer",
-            extra_fields=("PRIVATE-BOUND-COLUMN",),
-        ),
-    )
-    row_union_entry = ValidationEntry(
-        component="node:union",
-        message="row_union 'union' has incompatible branch schemas",
-        severity="high",
-        error_code="row_union_schema_incompatible",
-        row_union_schema=RowUnionSchemaDetail(
-            branches=(
-                RowUnionBranchSchemaDetail(
-                    branch="a",
-                    mode="fixed",
-                    fields=(RowUnionFieldSchemaDetail(name="PRIVATE-UPSTREAM-FIELD", field_type="str", required=True, nullable=False),),
-                ),
-            ),
-            conflicting_fields=("PRIVATE-UPSTREAM-FIELD",),
-        ),
-    )
-    summary = ValidationSummary(is_valid=False, errors=(contract_entry, row_union_entry))
-    owned = _FinalizerOwnedRefs(config=frozenset({"source"}))
-
-    feedback = _allowlisted_candidate_feedback(
-        _feedback_result(summary),
-        finalizer_owned=owned,
-    )
-    contract_projected, union_projected = feedback["validation"]["errors"]
-    # Entries stay attributed to their model-authored components...
-    assert contract_projected["component"] == "node:consumer"
-    assert union_projected["component"] == "node:union"
-    # ...but the cross-component fact payloads are suppressed.
-    assert "contract" not in contract_projected
-    assert "row_union_schema" not in union_projected
-    serialized = canonical_json(feedback)
-    assert "PRIVATE-BOUND-COLUMN" not in serialized
-    assert "PRIVATE-UPSTREAM-FIELD" not in serialized
-
-    # The same rejection with no finalizer ownership discloses both payloads.
-    open_feedback = _allowlisted_candidate_feedback(
-        _feedback_result(summary),
-    )
-    assert open_feedback["validation"]["errors"][0]["contract"]["extra_fields"] == ["PRIVATE-BOUND-COLUMN"]
-    assert open_feedback["validation"]["errors"][1]["row_union_schema"]["conflicting_fields"] == ["PRIVATE-UPSTREAM-FIELD"]
-
-    # A node-producer contract uses BARE node ids: normalization must match
-    # ownership refs in both directions.
-    node_contract = ValidationEntry(
-        component="node:consumer",
-        message="Schema contract violation: 'producer_node' -> 'consumer'.",
-        severity="high",
-        error_code="schema_contract_violation",
-        contract=SchemaContractDetail(producer="producer_node", consumer="consumer", missing_fields=("needed",)),
-    )
-    node_summary = ValidationSummary(is_valid=False, errors=(node_contract,))
-    kept = _allowlisted_candidate_feedback(
-        _feedback_result(node_summary),
-        finalizer_owned=_FinalizerOwnedRefs(config=frozenset({"output:rows"})),
-    )
-    assert kept["validation"]["errors"][0]["contract"]["missing_fields"] == ["needed"]
-    suppressed = _allowlisted_candidate_feedback(
-        _feedback_result(node_summary),
-        finalizer_owned=_FinalizerOwnedRefs(config=frozenset({"node:producer_node"})),
-    )
-    assert "contract" not in suppressed["validation"]["errors"][0]
-
 
 @pytest.mark.asyncio
-async def test_finalizer_mutation_keeps_model_authored_component_detail(
-    tmp_path: Path,
-    tool_context: ToolContext,
-) -> None:
-    """The F14 disagreement regression (elspeth-5904b1683a).
-
-    The finalizer mutates a server-owned component's OPTIONS (here a VALID
-    private replacement, since candidate
-    validation fails fast on the first bad component) while the model's own
-    node carries an invalid option. The repair feedback must keep the node's
-    true component id and validator detail — the regressed candidate-global
-    predicate withheld both because the finalizer always mutates the candidate,
-    so every repair turn was blind and exhaustion was deterministic.
-    With its own mistake visible, the model's second candidate converges, and
-    the private bound value never crosses into the transcript.
-    """
-    private_value = "PRIVATE-REVIEWED-OPTION-CANARY"
-
-    def finalize(candidate: Mapping[str, Any]) -> Mapping[str, Any]:
-        finalized = deepcopy(dict(candidate))
-        # Reviewed-authority binding: a valid, private replacement value the
-        # provider context deliberately redacts.
-        finalized["source"]["options"]["path"] = str(tmp_path / "blobs" / _TEST_SESSION_ID / f"{private_value}.csv")
-        return finalized
-
-    def _candidate_with_node(*, bogus: bool) -> dict[str, Any]:
-        candidate = _pipeline(tmp_path)
-        options: dict[str, Any] = {"schema": {"mode": "observed"}, "mapping": {"name": "name"}}
-        if bogus:
-            # Type-invalid value for a known option: reliably rejected as
-            # plugin_options_invalid attributed to this node.
-            options["mapping"] = True
-        candidate["nodes"] = [
-            {
-                "id": "clean_rows",
-                "node_type": "transform",
-                "plugin": "field_mapper",
-                "input": "rows",
-                "on_success": "cleaned",
-                "on_error": "discard",
-                "options": options,
-            }
-        ]
-        candidate["outputs"][0]["sink_name"] = "cleaned"
-        return candidate
-
-    completion = _ScriptedCompletion(
-        _response_with_call_id("f14-first", "emit_pipeline_proposal", {"pipeline": _candidate_with_node(bogus=True)}),
-        _response_with_call_id("f14-repaired", "emit_pipeline_proposal", {"pipeline": _candidate_with_node(bogus=False)}),
-    )
-
-    await _plan(
-        tmp_path=tmp_path,
-        tool_context=tool_context,
-        completion=completion,
-        repair_budget=1,
-        candidate_finalizer=finalize,
-    )
-
-    assert len(completion.requests) == 2, "one rejection, one converging repair turn"
-    repair_messages = completion.requests[1]["messages"]
-    feedback = json.loads(repair_messages[-1]["content"])
-    entries = {entry["component"]: entry for entry in feedback["validation"]["errors"]}
-    # Pre-application rejections carry the literal component
-    # ``rejected_mutation`` and name their subject in the message prefix; the
-    # prefix parser attributes it to the model-authored node, so the projected
-    # entry is filed under that node's canonical ref and keeps its detail.
-    # One rejection can now name several components (elspeth-4fad98a453), so
-    # the projected component has to discriminate.
-    assert "node:clean_rows" in entries, feedback
-    node_entry = entries["node:clean_rows"]
-    assert node_entry["error_code"] == "plugin_options_invalid"
-    assert node_entry["detail"].startswith("Node 'clean_rows':")
-    assert "mapping" in node_entry["detail"]
-    # Nothing about this entry is withheld, so no blind-mode notice appears.
-    assert "repeat_notice" not in feedback
-    # The private server-bound value never crosses into the transcript.
-    assert private_value not in canonical_json(completion.requests[1])
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("withheld", [False, True])
-async def test_profile_rejection_keeps_diagnosis_through_feedback_and_attempt_audit(
-    tmp_path: Path, tool_context: ToolContext, withheld: bool
-) -> None:
-    """A finalizer-restored profile node keeps the policy code, not private prose."""
+async def test_profile_rejection_keeps_diagnosis_through_feedback_and_attempt_audit(tmp_path: Path, tool_context: ToolContext) -> None:
+    """An authored profile rejection keeps the policy code, not raw prose."""
     view, snapshot = _web_authored_policy_pair()
     candidate = _pipeline(tmp_path)
     candidate["nodes"] = [
@@ -3922,15 +3604,6 @@ async def test_profile_rejection_keeps_diagnosis_through_feedback_and_attempt_au
         }
     ]
     candidate["outputs"][0]["sink_name"] = "assessed"
-    private_alias = "PRIVATE-PROFILE-FINALIZER-CANARY"
-
-    def finalize(authored: Mapping[str, Any]) -> Mapping[str, Any]:
-        if not withheld:
-            return authored
-        finalized = deepcopy(dict(authored))
-        finalized["nodes"][0]["options"]["profile"] = private_alias
-        return finalized
-
     completion = _ScriptedCompletion(
         _response(("emit_pipeline_proposal", {"pipeline": candidate})),
         _response(("emit_pipeline_proposal", {"pipeline": candidate})),
@@ -3943,7 +3616,6 @@ async def test_profile_rejection_keeps_diagnosis_through_feedback_and_attempt_au
             completion=completion,
             recorder=recorder,
             policy_override=(view, snapshot),
-            candidate_finalizer=finalize,
             repair_budget=1,
             model_overrides={"escape_hatch_model": None},
         )
@@ -3954,182 +3626,131 @@ async def test_profile_rejection_keeps_diagnosis_through_feedback_and_attempt_au
     entry = feedback["validation"]["errors"][0]
     assert entry["error_code"] == "profile_unavailable"
     assert "operator must configure an operator profile" in entry["suggested_fix"]
-    assert entry["component"] == ("pipeline" if withheld else "node:assess")
+    assert entry["component"] == "node:assess"
     assert "detail" not in entry
-    assert private_alias not in canonical_json(completion.requests)
     rejected = [attempt for attempt in recorder.planner_attempts if attempt.outcome is ComposerPlannerAttemptOutcome.CANDIDATE_REJECTED]
     assert len(rejected) == 2
     assert all(attempt.rejection_codes == ("profile_unavailable",) for attempt in rejected)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("in_place_finalizer", [False, True])
-async def test_progressive_coalesce_repairs_do_not_stop_on_repeated_withheld_classifiers(
-    tmp_path: Path,
-    tool_context: ToolContext,
-    in_place_finalizer: bool,
+@pytest.mark.parametrize("case", ["repair-new-gap", "unrelated", "covered"])
+async def test_planner_repairs_new_required_control_gaps_without_rewriting_candidates(
+    tmp_path: Path, tool_context: ToolContext, case: str
 ) -> None:
-    def candidate(x_type: str, y_type: str) -> dict[str, Any]:
-        pipeline = _pipeline(tmp_path)
-        pipeline["source"]["options"]["schema"] = {"mode": "fixed", "fields": ["x: int", "y: int"]}
-        pipeline["nodes"] = [
-            {
-                "id": "fork_rows",
-                "node_type": "gate",
-                "input": "rows",
-                "condition": "True",
-                "routes": {"true": "fork", "false": "fork"},
-                "fork_to": ["left", "right"],
-                "options": {},
-            },
-            {
-                "id": "right_rows",
-                "node_type": "transform",
-                "plugin": "passthrough",
-                "input": "right",
-                "on_success": "right_done",
-                "on_error": "discard",
-                "options": {"schema": {"mode": "fixed", "fields": [f"x: {x_type}", f"y: {y_type}"]}},
-            },
-            {
-                "id": "merge_rows",
-                "node_type": "coalesce",
-                "input": "left",
-                "on_success": "merged",
-                "branches": {"left": "left", "right": "right_done"},
-                "policy": "require_all",
-                "merge": "union",
-                "options": {},
-            },
-        ]
-        pipeline["outputs"][0]["sink_name"] = "merged"
-        return pipeline
-
-    private_path = "outputs/PRIVATE-UNRELATED-FINALIZER.jsonl"
-
-    def finalize(pipeline: Mapping[str, Any]) -> Mapping[str, Any]:
-        finalized = pipeline if in_place_finalizer else deepcopy(dict(pipeline))
-        assert type(finalized) is dict
-        finalized["outputs"][0]["options"]["path"] = private_path
-        return finalized
-
-    candidates = [candidate("str", "str"), candidate("int", "str"), candidate("int", "int")]
-    context, _, _ = _candidate_context(tmp_path, _TEST_SESSION_ID)
-    results = [build_set_pipeline_candidate(finalize(deepcopy(item)), _empty_state(), context).result for item in candidates]
-    conflicts = [
-        next(entry for entry in result.validation.errors if entry.error_code == "coalesce_union_type_incompatible")
-        for result in results[:2]
-    ]
-    assert [entry.coalesce_union_type.field for entry in conflicts] == ["x", "y"]
-    assert results[2].success and results[2].validation.is_valid, results[2].validation.errors
-    assert _rejection_fingerprint(results[0]) == _rejection_fingerprint(results[1])
-    for item, result in zip(candidates[:2], results[:2], strict=True):
-        owned = _derive_finalizer_owned_refs(item, finalize(deepcopy(item)))
-        assert owned.config == frozenset({"output:merged"})
-        assert pipeline_planner._rejection_facts_withheld(result, owned)
-
-    completion = _ScriptedCompletion(
-        *[
-            _response_with_call_id(f"coalesce-{index}", "emit_pipeline_proposal", {"pipeline": item})
-            for index, item in enumerate(candidates, start=1)
-        ]
+    from elspeth.web.composer.planning_application import _required_controls_candidate_finalizer
+    from tests.integration.web.composer.test_freeform_proposal_prevalidation import _stored_pipeline_state
+    from tests.unit.web.composer.test_planner_authoring_aids import _guardrail_profile_view
+    from tests.unit.web.composer.test_required_control_autowire import (
+        CONTENT_SAFETY_ENTRY,
+        PROMPT_SHIELD_ENTRY,
+        _bare_llm_candidate,
+        _with_authored_controls,
+        assert_bounded_refusal_naming,
+        authoring_aids_sent,
     )
+
+    view, snapshot = _guardrail_profile_view(tmp_path)
+    raw = _bare_llm_candidate()
+    del raw["source"]["inline_blob"]
+    raw["source"]["options"]["path"] = _pipeline(tmp_path)["source"]["options"]["path"]
+    covered = _with_authored_controls(raw, llm_id="assess_ticket")
+    before = _stored_pipeline_state(raw, sources={"source": raw["source"]}, version=1) if case == "unrelated" else _empty_state()
+    initial_node_ids = {node.id for node in before.nodes}
+    if case == "unrelated":
+        expected = deepcopy(raw)
+        expected["metadata"]["description"] = "A clarified description."
+        replies = (expected,)
+    elif case == "covered":
+        expected = covered
+        replies = (covered,)
+    else:
+        expected = covered
+        replies = (raw, covered)
+    completion = _ScriptedCompletion(*(_response(("emit_pipeline_proposal", {"pipeline": candidate})) for candidate in replies))
     recorder = BufferingRecorder()
-    proposal = await _plan(
+    accepted = await _plan(
         tmp_path=tmp_path,
         tool_context=tool_context,
         completion=completion,
+        current_state=before,
         recorder=recorder,
-        repair_budget=2,
-        candidate_finalizer=finalize,
-        model_overrides={"escape_hatch_model": None},
+        policy_override=(view, snapshot),
+        candidate_finalizer=_required_controls_candidate_finalizer(policy_catalog=view, plugin_snapshot=snapshot),
     )
 
-    assert len(completion.requests) == 3
-    assert len(recorder.llm_calls) == 3
-    assert proposal.proposal.repair_count == 2
-    assert deep_thaw(proposal.proposal.pipeline) == finalize(deepcopy(candidates[2]))
-    assert [attempt.repeated_fingerprint for attempt in recorder.planner_attempts] == [False, True, False]
-    assert len({attempt.candidate_shape_hash for attempt in recorder.planner_attempts}) == 1
-    authored_hashes = [stable_hash(pipeline_planner.project_composer_authority_payload(item)) for item in candidates]
-    assert len(set(authored_hashes)) == 3
-    assert all(digest not in canonical_json(completion.requests) for digest in authored_hashes)
-    assert all(item["outputs"][0]["options"]["path"] == "outputs/result.jsonl" for item in candidates)
-    private_rejections = recorder.private_candidates[:2]
-    assert [item.status for item in private_rejections] == ["rejected", "rejected"]
-    assert all(type(item.status) is str for item in private_rejections)
-    assert [item.result_canonical for item in private_rejections] == [canonical_json(result.to_dict()) for result in results[:2]]
-    assert [
-        next(
-            entry["coalesce_union_type"]["field"]
-            for entry in json.loads(item.result_canonical)["validation"]["errors"]
-            if entry["error_code"] == "coalesce_union_type_incompatible"
-        )
-        for item in private_rejections
-    ] == ["x", "y"]
-    for request in completion.requests[1:]:
-        (feedback_message,) = [message for message in request["messages"][-1:] if message["role"] == "tool"]
-        feedback = json.loads(feedback_message["content"])
-        coalesce = next(entry for entry in feedback["validation"]["errors"] if entry["error_code"] == "coalesce_union_type_incompatible")
-        assert "coalesce_union_type" not in coalesce
-    second_feedback = json.loads(completion.requests[2]["messages"][-1]["content"])
-    assert second_feedback["repeat_notice"] == _REPEAT_NOTICE_WITHHELD
-    assert "cannot succeed" not in second_feedback["repeat_notice"]
-    assert "Only a structurally different" not in second_feedback["repeat_notice"]
-    assert private_path not in canonical_json(completion.requests)
+    assert {node.id for node in before.nodes} == initial_node_ids
+    assert [node["id"] for node in accepted.proposal.pipeline["nodes"]] == [node["id"] for node in expected["nodes"]]
+    if case == "repair-new-gap":
+        assert accepted.proposal.repair_count == 1
+        assert len(completion.requests) == 2
+        feedback = json.loads(completion.requests[1]["messages"][-1]["content"])
+        (error,) = feedback["validation"]["errors"]
+        assert error["error_code"] == "required_control_coverage"
+        assert error["missing_controls"] == [CONTENT_SAFETY_ENTRY, PROMPT_SHIELD_ENTRY]
+        assert_bounded_refusal_naming(error["detail"], ["content_safety", "prompt_shield"])
+        # The planner request that carried the refusal also carried every aid it names.
+        aids = authoring_aids_sent(completion.requests[1]["messages"])
+        assert {entry["control_capability"] for entry in error["missing_controls"]} <= set(aids)
+        assert "no_such_aid" not in aids
+        rejected, applied = recorder.private_candidates
+        assert rejected.status == "rejected"
+        assert applied.status == "accepted"
+        assert [node["id"] for node in json.loads(rejected.arguments_canonical)["pipeline"]["nodes"]] == ["assess_ticket"]
+    else:
+        assert accepted.proposal.repair_count == 0
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("vary_private_option", [False, True])
-async def test_repeated_rejection_with_withheld_facts_short_circuits_budget(
-    tmp_path: Path,
-    tool_context: ToolContext,
-    vary_private_option: bool,
-) -> None:
-    """An unchanged authored rejection does not earn another blind retry."""
-    finalized_values = []
-
-    def finalize(candidate: Mapping[str, Any]) -> Mapping[str, Any]:
-        assert type(candidate) is dict
-        value = not vary_private_option or not finalized_values
-        candidate["source"]["options"]["private_flag"] = value
-        finalized_values.append(value)
-        return candidate
-
-    candidate = _pipeline(tmp_path)
-    completion = _ScriptedCompletion(
-        _response_with_call_id("blind-first", "emit_pipeline_proposal", {"pipeline": deepcopy(candidate)}),
-        _response_with_call_id("blind-repeat", "emit_pipeline_proposal", {"pipeline": deepcopy(candidate)}),
+async def test_escape_hatch_receives_the_typed_refusal_and_every_aid_it_names(tmp_path: Path, tool_context: ToolContext) -> None:
+    # The escape-hatch request is a second planner surface (S2): the advisor reads
+    # the refused call's feedback and repairs from the same authoring aids.
+    from elspeth.web.composer.planning_application import _required_controls_candidate_finalizer
+    from tests.unit.web.composer.test_planner_authoring_aids import _guardrail_profile_view
+    from tests.unit.web.composer.test_required_control_autowire import (
+        CONTENT_SAFETY_ENTRY,
+        PROMPT_SHIELD_ENTRY,
+        _bare_llm_candidate,
+        _with_authored_controls,
+        authoring_aids_sent,
     )
-    recorder = BufferingRecorder()
 
-    with pytest.raises(PipelinePlannerError) as excinfo:
-        await _plan(
-            tmp_path=tmp_path,
-            tool_context=tool_context,
-            completion=completion,
-            recorder=recorder,
-            repair_budget=5,
-            candidate_finalizer=finalize,
-        )
+    view, snapshot = _guardrail_profile_view(tmp_path)
+    raw = _bare_llm_candidate()
+    del raw["source"]["inline_blob"]
+    raw["source"]["options"]["path"] = _pipeline(tmp_path)["source"]["options"]["path"]
+    covered = _with_authored_controls(raw, llm_id="assess_ticket")
+    completion = _ScriptedCompletion(
+        _response_with_call_id("refused-proposal", "emit_pipeline_proposal", {"pipeline": raw}),
+        _response_with_call_id("hatch-proposal", "emit_pipeline_proposal", {"pipeline": covered}),
+    )
 
-    assert excinfo.value.code == "REPAIR_EXHAUSTED"
-    assert "short-circuited" in str(excinfo.value)
-    assert "cannot converge" not in str(excinfo.value)
-    # Exactly two provider calls: the first rejection buys ONE blind repair
-    # turn; its identical rejection terminates instead of burning the
-    # remaining budget of 5.
+    accepted = await _plan(
+        tmp_path=tmp_path,
+        tool_context=tool_context,
+        completion=completion,
+        current_state=_empty_state(),
+        repair_budget=0,
+        policy_override=(view, snapshot),
+        candidate_finalizer=_required_controls_candidate_finalizer(policy_catalog=view, plugin_snapshot=snapshot),
+        model_overrides={
+            "escape_hatch_model": "openrouter/advisor-under-test",
+            "escape_hatch_provider": "openrouter",
+        },
+    )
+
+    assert [node["id"] for node in accepted.proposal.pipeline["nodes"]] == [node["id"] for node in covered["nodes"]]
     assert len(completion.requests) == 2
-    assert finalized_values == ([True, False] if vary_private_option else [True, True])
-    assert "private_flag" not in candidate["source"]["options"]
-    assert recorder.planner_attempts[-1].planner_code.value == "REPAIR_BLIND_REPEAT"
-    assert [item.status for item in recorder.private_candidates] == ["rejected", "rejected"]
-    assert all("private_flag" in item.result_canonical for item in recorder.private_candidates)
-    assert "private_flag" not in canonical_json(completion.requests)
-    assert stable_hash(pipeline_planner.project_composer_authority_payload(candidate)) not in canonical_json(completion.requests)
-    first_feedback = json.loads(completion.requests[1]["messages"][-1]["content"])
-    assert [entry["component"] for entry in first_feedback["validation"]["errors"]] == ["pipeline"]
-    assert "detail" not in first_feedback["validation"]["errors"][0]
+    hatch = completion.requests[1]
+    result = next(
+        event for event in _hatch_visible_events(hatch) if event["role"] == "tool" and event["tool_call_id"] == "refused-proposal"
+    )
+    (error,) = json.loads(result["content"])["validation"]["errors"]
+    assert error["error_code"] == "required_control_coverage"
+    assert error["missing_controls"] == [CONTENT_SAFETY_ENTRY, PROMPT_SHIELD_ENTRY]
+    aids = authoring_aids_sent(hatch["messages"])
+    assert {entry["control_capability"] for entry in error["missing_controls"]} <= set(aids)
+    assert "no_such_aid" not in aids
 
 
 @pytest.mark.asyncio
@@ -4890,7 +4511,7 @@ async def test_finalizer_integrity_error_outside_candidate_shape_stays_terminal(
 ) -> None:
     """A genuine integrity breach is never downgraded into repair feedback."""
 
-    def finalizer(candidate: Mapping[str, Any]) -> Mapping[str, Any]:
+    def finalizer(_before: CompositionState, candidate: CompositionState) -> None:
         raise AuditIntegrityError("reviewed source authority hash does not match the sealed session")
 
     completion = _ScriptedCompletion(
@@ -6145,9 +5766,8 @@ async def test_credential_tool_call_id_refusal_is_atomic_before_history_dispatch
     def mark_schema_loaded(plugin_type: str, plugin_name: str) -> None:
         schemas_marked.append((plugin_type, plugin_name))
 
-    def finalize_candidate(candidate: object) -> object:
+    def finalize_candidate(_before: CompositionState, candidate: CompositionState) -> None:
         finalized_candidates.append(candidate)
-        return candidate
 
     with engine.begin() as conn:
         messages_before = [
@@ -6238,9 +5858,8 @@ async def test_planner_provider_metadata_refusal_is_atomic_before_audit_history_
     def mark_schema_loaded(plugin_type: str, plugin_name: str) -> None:
         schemas_marked.append((plugin_type, plugin_name))
 
-    def finalize_candidate(candidate: object) -> object:
+    def finalize_candidate(_before: CompositionState, candidate: CompositionState) -> None:
         finalized_candidates.append(candidate)
-        return candidate
 
     with engine.begin() as conn:
         messages_before = [
@@ -8117,12 +7736,11 @@ async def test_escape_hatch_internal_finalizer_failure_records_internal_error_be
     recorder = BufferingRecorder()
     finalizer_calls = 0
 
-    def finalizer(candidate: Mapping[str, Any]) -> Mapping[str, Any]:
+    def finalizer(_before: CompositionState, candidate: CompositionState) -> None:
         nonlocal finalizer_calls
         finalizer_calls += 1
-        if finalizer_calls == 2:
+        if finalizer_calls == 1:
             raise RuntimeError("internal finalizer failure")
-        return candidate
 
     with pytest.raises(PipelinePlannerError) as caught:
         await _plan(
@@ -8407,60 +8025,6 @@ async def test_escape_hatch_retains_argument_rejection_without_copying_raw_data_
 
 
 @pytest.mark.asyncio
-async def test_escape_hatch_finalizer_change_uses_json_type_exact_comparison(
-    tmp_path: Path,
-    tool_context: ToolContext,
-) -> None:
-    finalizer_attempts = 0
-
-    def finalize(candidate: Mapping[str, Any]) -> Mapping[str, Any]:
-        nonlocal finalizer_attempts
-        finalizer_attempts += 1
-        finalized = deepcopy(dict(candidate))
-        if finalizer_attempts == 1:
-            finalized["source"]["options"]["private_flag"] = True
-        return finalized
-
-    raw_candidate = _pipeline(tmp_path)
-    raw_candidate["source"]["options"]["private_flag"] = 1
-    completion = _ScriptedCompletion(
-        _response_with_call_id("typed-authority-rejection", "emit_pipeline_proposal", {"pipeline": raw_candidate}),
-        _response_with_call_id("typed-authority-hatch", "emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)}),
-    )
-
-    await _plan(
-        tmp_path=tmp_path,
-        tool_context=tool_context,
-        completion=completion,
-        repair_budget=0,
-        candidate_finalizer=finalize,
-        model_overrides={
-            "escape_hatch_model": "openrouter/advisor-under-test",
-            "escape_hatch_provider": "openrouter",
-        },
-    )
-
-    events = _hatch_visible_events(completion.requests[1])
-    retained_call = next(
-        call for event in events for call in event.get("tool_calls", ()) if call["tool_call_id"] == "typed-authority-rejection"
-    )
-    assert retained_call["received_arguments"] == _redact_sensitive_content(json.dumps({"pipeline": raw_candidate}))
-    retained_arguments = json.loads(retained_call["received_arguments"])
-    assert type(retained_arguments["pipeline"]["source"]["options"]["private_flag"]) is int
-    assert retained_arguments["pipeline"]["source"]["options"]["private_flag"] == 1
-    result_message = next(event for event in events if event["role"] == "tool" and event["tool_call_id"] == "typed-authority-rejection")
-    feedback = json.loads(result_message["content"])
-    assert _feedback_error_codes(feedback) == ("plugin_options_invalid",)
-    error = feedback["validation"]["errors"][0]
-    assert error["component"] == "pipeline"
-    assert error["severity"] == "high"
-    assert error["error_code"] == "plugin_options_invalid"
-    assert error["error_class"] == "ValidationError"
-    assert set(error) == {"component", "severity", "error_code", "error_class", "explanation", "suggested_fix"}
-    assert "private_flag" not in result_message["content"]
-
-
-@pytest.mark.asyncio
 async def test_invalid_escape_hatch_candidate_preserves_original_exhaustion(
     tmp_path: Path,
     tool_context: ToolContext,
@@ -8498,12 +8062,11 @@ async def test_escape_hatch_finalizer_integrity_error_preserves_original_exhaust
 ) -> None:
     finalizer_attempts = 0
 
-    def finalizer(candidate: Mapping[str, Any]) -> Mapping[str, Any]:
+    def finalizer(_before: CompositionState, candidate: CompositionState) -> None:
         nonlocal finalizer_attempts
         finalizer_attempts += 1
-        if finalizer_attempts == 2:
+        if finalizer_attempts == 1:
             raise AuditIntegrityError("PRIVATE-HATCH-FINALIZER-CANARY")
-        return candidate
 
     completion = _ScriptedCompletion(
         _response_with_call_id("rejected-proposal", "emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)}),
@@ -8536,16 +8099,17 @@ async def test_escape_hatch_retains_unexecuted_composition_call_for_review(
     retained_candidate = _invalid_pipeline(tmp_path)
     omitted_candidate = _pipeline(tmp_path)
     omitted_candidate["metadata"] = {"name": "OMITTED-COMPOSITION-CANDIDATE"}
+    hatch_candidate = _pipeline(tmp_path)
+    hatch_candidate["metadata"] = {"name": "HATCH-COMPOSITION-CANDIDATE"}
     finalized_candidates = []
 
-    def finalize(candidate: Mapping[str, Any]) -> Mapping[str, Any]:
-        finalized_candidates.append(deepcopy(dict(candidate)))
-        return candidate
+    def finalize(_before: CompositionState, candidate: CompositionState) -> None:
+        finalized_candidates.append(candidate.metadata.name)
 
     completion = _ScriptedCompletion(
         _response_with_call_id("retained-rejection", "emit_pipeline_proposal", {"pipeline": retained_candidate}),
         _response_with_call_id("over-budget-composition", "emit_pipeline_proposal", {"pipeline": omitted_candidate}),
-        _response_with_call_id("hatch-proposal", "emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)}),
+        _response_with_call_id("hatch-proposal", "emit_pipeline_proposal", {"pipeline": hatch_candidate}),
     )
 
     await _plan(
@@ -8570,8 +8134,8 @@ async def test_escape_hatch_retains_unexecuted_composition_call_for_review(
         _redact_sensitive_content(json.dumps({"pipeline": omitted_candidate})),
     ]
     assert [event["tool_call_id"] for event in events if event["role"] == "tool"] == ["retained-rejection"]
-    assert omitted_candidate not in finalized_candidates
-    assert finalized_candidates == [retained_candidate, _pipeline(tmp_path)]
+    # Only a validated candidate reaches the finalizer: the hatch's, never the omitted call's.
+    assert finalized_candidates == [hatch_candidate["metadata"]["name"]]
     notice = next(
         message["content"] for message in hatch_messages if message["role"] == "user" and "senior advisor model" in message["content"]
     )
@@ -8717,250 +8281,6 @@ async def test_plugin_options_rejection_carries_the_violated_plugin_contract(
     assert contracts[0] == expected.to_dict()
     # Entries whose code is not the option-shape class stay contract-free.
     assert all("plugin_contracts" not in e for e in feedback["validation"]["errors"] if e is not options_entry)
-
-
-def test_violated_plugin_contract_is_withheld_for_a_config_owned_component() -> None:
-    """Config-owned entries withhold the contract with the detail it rides on.
-
-    The identity now arrives structurally, so withholding is no longer a
-    side effect of withholding the message — it is its own decision, and it
-    must still be made: naming which plugin a finalizer-config-owned component
-    runs discloses reviewed private configuration exactly as the message would
-    (elspeth-5904b1683a). One gate governs both facts.
-    """
-    summary = ValidationSummary(
-        is_valid=False,
-        errors=(
-            ValidationEntry(
-                component="rejected_mutation",
-                message="Source 'reviewed': Invalid options for source 'csv': unknown option 'bogus_option'.",
-                severity="error",
-                error_code="plugin_options_invalid",
-                plugin_identity=("source", "csv"),
-            ),
-        ),
-    )
-    result = _feedback_result(summary)
-    resolved: list[tuple[str, str]] = []
-
-    def _resolver(kind: Any, plugin_name: str) -> Mapping[str, Any]:
-        resolved.append((kind, plugin_name))
-        return {"plugin_id": f"{kind}/{plugin_name}"}
-
-    disclosed = _allowlisted_candidate_feedback(result, plugin_contract_resolver=_resolver)
-    assert disclosed["validation"]["errors"][0]["plugin_contracts"] == [{"plugin_id": "source/csv"}]
-    assert resolved == [("source", "csv")]
-
-    resolved.clear()
-    withheld = _allowlisted_candidate_feedback(
-        result,
-        finalizer_owned=_FinalizerOwnedRefs(config=frozenset({"source:reviewed"}), routing=frozenset()),
-        plugin_contract_resolver=_resolver,
-    )
-    entry = withheld["validation"]["errors"][0]
-    assert "plugin_contracts" not in entry
-    assert "detail" not in entry
-    # Never even asked: the resolver call itself would be a policy read keyed
-    # on a withheld identity.
-    assert resolved == []
-
-
-def test_schema_contract_detail_withholding_follows_the_participants_not_the_entry() -> None:
-    """A contract fact is withheld when a PARTICIPANT is config-owned, not only its own component.
-
-    ``_contract_participant_refs`` exists because a ``SchemaContractDetail``
-    names two components — producer and consumer — and either can be the
-    finalizer-bound one. An entry ABOUT a model-authored node can therefore
-    still quote a reviewed source's or sink's field set through its contract
-    payload, which is why the withholding decision reads the participants and
-    not just ``_entry_component_ref``.
-
-    CORRECTION (red-team seat, 2026-09-04). This docstring originally claimed
-    the arm "had no test", on the grounds that ``_contract_participant_refs``
-    was referenced nowhere under ``tests/``. That measured a SYMBOL NAME, not
-    coverage, and the claim was false.
-    ``test_allowlisted_candidate_feedback_withholds_cross_component_fact_payloads``
-    (landed 2026-08-04) already covers this arm and covers it BETTER: it kills
-    a mutant this test survives — dropping the ``f"node:{participant}"``
-    normalization. Treat that test as the guard and this one as a readable
-    matrix of the rule.
-
-    It is pinned in both directions deliberately. Withholding too little is a
-    custody leak; withholding too much is the failure recorded in
-    ``_allowlisted_candidate_feedback``'s own docstring, where a
-    candidate-global predecessor predicate made repair permanently blind
-    because the finalizer always mutates the candidate. The
-    forwarding arm below is what keeps a model-authored-to-model-authored
-    edge repairable, and it is load-bearing for diagnosing repair thrash
-    (elspeth-15c60e7c66): whether the planner was shown ``extra_fields``
-    decides whether a wasted repair turn is an observability defect or a
-    briefing one.
-    """
-    finalizer_owns_reviewed_ends = _FinalizerOwnedRefs(
-        config=frozenset({"source", "output:json_out"}),
-        routing=frozenset(),
-    )
-
-    def _summary(producer: str, consumer: str, component: str) -> ValidationSummary:
-        return ValidationSummary(
-            is_valid=False,
-            errors=(
-                ValidationEntry(
-                    component=component,
-                    message="Schema contract violation: producer -> consumer.",
-                    severity="high",
-                    error_code="locked_input_extras",
-                    contract=SchemaContractDetail(
-                        producer=producer,
-                        consumer=consumer,
-                        extra_fields=("content", "fingerprint"),
-                    ),
-                ),
-            ),
-        )
-
-    # Both ends model-authored: the planner already holds every name in the
-    # payload, so the repair turn gets the fields it must act on.
-    between_transforms = _allowlisted_candidate_feedback(
-        _feedback_result(_summary("llm_1", "field_mapper_1", "node:field_mapper_1")),
-        finalizer_owned=finalizer_owns_reviewed_ends,
-    )
-    assert between_transforms["validation"]["errors"][0]["contract"] == {
-        "producer": "llm_1",
-        "consumer": "field_mapper_1",
-        "extra_fields": ["content", "fingerprint"],
-    }
-
-    # THE ARM THIS TEST EXISTS FOR. Same entry component class as above — a
-    # model-authored node — but the PRODUCER is the reviewed source the binder
-    # wrote. An entry-only ownership check passes this through; only the
-    # participant check withholds it. Verified by mutation: neutering
-    # ``_contract_participant_refs`` to return no refs makes exactly this
-    # assertion fail, and it is the only one that fails.
-    from_reviewed_source = _allowlisted_candidate_feedback(
-        _feedback_result(_summary("source", "web_scrape_1", "node:web_scrape_1")),
-        finalizer_owned=finalizer_owns_reviewed_ends,
-    )
-    assert "contract" not in from_reviewed_source["validation"]["errors"][0]
-
-    # A reviewed SINK as consumer is withheld too, but NOT by the participant
-    # arm: its entry component IS ``output:json_out``, so the entry-own check
-    # already owns it and this survives the mutation above. Kept because the
-    # two paths overlapping here is the reason the participant arm looks
-    # redundant from a sink-consumer example and is not — do not treat this
-    # assertion as coverage of the cross-reference.
-    into_reviewed_sink = _allowlisted_candidate_feedback(
-        _feedback_result(_summary("llm_1", "output:json_out", "output:json_out")),
-        finalizer_owned=finalizer_owns_reviewed_ends,
-    )
-    assert "contract" not in into_reviewed_sink["validation"]["errors"][0]
-
-    # THE THIRD ROUTE. An entry whose subject cannot be attributed
-    # (``rejected_mutation`` with no ``rejected_component``) makes
-    # ``_entry_component_ref`` return None, and ``config = ref is None or ...``
-    # then fails CLOSED while the finalizer owns anything. Withholding has
-    # three routes, not one: the entry's own component is config-owned, a
-    # participant is config-owned, or the subject is unattributable. A fix
-    # aimed only at the reviewed-source case leaves the other two live (peer
-    # finding on elspeth-aad0394b95, 2026-09-04).
-    #
-    # REDUNDANT FOR DETECTION, kept for the matrix. Measured: mutating
-    # ``_entry_component_ref`` to never return None fails this assertion, but
-    # ALSO fails ``test_violated_plugin_contract_is_withheld_for_a_config_owned_component``
-    # and ``test_rejection_subject_is_read_structurally_never_parsed_from_the_message``
-    # with this test deselected. Those two are the guards; this line exists so
-    # the three routes read as one matrix. Stated because the first version of
-    # this test claimed coverage it did not add, and the same claim was nearly
-    # made again here.
-    unattributable = _allowlisted_candidate_feedback(
-        _feedback_result(_summary("llm_1", "field_mapper_1", "rejected_mutation")),
-        finalizer_owned=finalizer_owns_reviewed_ends,
-    )
-    assert "contract" not in unattributable["validation"]["errors"][0]
-
-    # Freeform baseline: no finalizer ownership, nothing to withhold against.
-    freeform = _allowlisted_candidate_feedback(
-        _feedback_result(_summary("llm_1", "field_mapper_1", "node:field_mapper_1")),
-    )
-    assert freeform["validation"]["errors"][0]["contract"]["extra_fields"] == ["content", "fingerprint"]
-
-
-def test_connectivity_facts_are_withheld_per_change_kind_not_per_component(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Routing ownership withholds connectivity but KEEPS the component id; config ownership takes both.
-
-    The sibling of ``_contract_participant_refs``: the other arm of the same
-    withholding predicate, and it was uncovered the same way. Six tests
-    reference ``coalesce_branch_unreachable``, but the only one that exercises
-    the code path calls ``_allowlisted_candidate_feedback`` with no
-    ``finalizer_owned``, so it runs against ``_FINALIZER_OWNS_NOTHING`` and
-    asserts the missing-fact ``KeyError``. It never reaches the withholding
-    branch at all. Exercising a function is not covering a branch.
-
-    Both failure directions are live here. Over-withholding is not theoretical:
-    a missing connection name can burn a whole repair budget re-emitting a
-    coalesce because nothing identifies the
-    connections that actually existed. Under-withholding discloses
-    finalizer-written routing destinations. The middle row below is the whole
-    point of scoping ownership per CHANGE KIND rather than per component — a
-    routing retarget suppresses the facts that would quote it, and nothing
-    else.
-
-    Mutation-verified: dropping the ``routing`` set from the withholding
-    predicate makes the middle assertion below fail. A first attempt at that
-    mutation emptied ``_CONNECTIVITY_FACT_CODES`` instead and the pin survived
-    — that constant feeds the aggregate ``withheld`` flag, while the
-    projection guard reads ``withholding.connectivity``. Recorded because the
-    surviving mutant looked like a worthless test and was actually a
-    mis-aimed mutation.
-    """
-    import elspeth.web.composer.pipeline_planner as planner_module
-
-    facts = {"co": {"reachable_branches": ["a"], "published_connections": ["straight_to_sink"]}}
-    monkeypatch.setattr(planner_module, "coalesce_reachability_facts", lambda _state: facts)
-
-    summary = ValidationSummary(
-        is_valid=False,
-        errors=(
-            ValidationEntry(
-                component="node:co",
-                message="closed diagnostic",
-                severity="error",
-                error_code="coalesce_branch_unreachable",
-            ),
-        ),
-    )
-    result = _feedback_result(summary)
-
-    def entry_for(owned: _FinalizerOwnedRefs | None) -> Mapping[str, Any]:
-        feedback = (
-            _allowlisted_candidate_feedback(result) if owned is None else _allowlisted_candidate_feedback(result, finalizer_owned=owned)
-        )
-        return feedback["validation"]["errors"][0]
-
-    # Nothing owned: the planner gets the wiring facts it needs to repair.
-    disclosed = entry_for(None)
-    assert disclosed["connectivity"] == facts["co"]
-    assert disclosed["component"] == "node:co"
-
-    # THE ARM THIS TEST EXISTS FOR. A routing-only retarget suppresses the
-    # connectivity facts — they would quote finalizer-written destinations —
-    # while KEEPING the true component id, because the node's options are
-    # still exactly what the model authored.
-    routing_owned = entry_for(_FinalizerOwnedRefs(routing=frozenset({"node:co"})))
-    assert "connectivity" not in routing_owned
-    assert routing_owned["component"] == "node:co"
-
-    # Config ownership takes both: facts AND identity.
-    config_owned = entry_for(_FinalizerOwnedRefs(config=frozenset({"node:co"})))
-    assert "connectivity" not in config_owned
-    assert config_owned["component"] == "pipeline"
-
-    # Ownership of an UNRELATED component must not withhold anything here —
-    # the predecessor candidate-global predicate did exactly that, and it is
-    # what made repair permanently blind.
-    unrelated = entry_for(_FinalizerOwnedRefs(config=frozenset({"source"})))
-    assert unrelated["connectivity"] == facts["co"]
-    assert unrelated["component"] == "node:co"
 
 
 def test_an_entry_without_a_carried_identity_attaches_nothing() -> None:
@@ -10545,7 +9865,7 @@ async def test_cancellation_after_response_closes_the_active_semantic_attempt(
 ) -> None:
     recorder = BufferingRecorder()
 
-    def cancel_after_response(_candidate: Mapping[str, Any]) -> Mapping[str, Any]:
+    def cancel_after_response(_before: CompositionState, candidate: CompositionState) -> None:
         raise asyncio.CancelledError
 
     with pytest.raises(asyncio.CancelledError) as caught:
@@ -11442,31 +10762,6 @@ def test_explain_tool_advertisement_is_dropped_once_every_code_is_enriched() -> 
     assert mixed_feedback["guidance"] == "To expand any code, call explain_validation_error with the exact code string."
 
 
-def test_withheld_mode_never_advertises_the_guaranteed_empty_explain_call() -> None:
-    """Blind-mode guidance is attached to every entry, so the call cannot add anything."""
-    summary = ValidationSummary(
-        is_valid=False,
-        errors=(
-            ValidationEntry(
-                component="source",
-                message="RAW_MESSAGE_CANARY",
-                severity="error",
-                error_code="plugin_options_invalid",
-            ),
-        ),
-    )
-
-    feedback = _allowlisted_candidate_feedback(
-        _feedback_result(summary),
-        finalizer_owned=_FinalizerOwnedRefs(config=frozenset({"source"}), routing=frozenset()),
-    )
-
-    (entry,) = feedback["validation"]["errors"]
-    assert entry["component"] == "pipeline"
-    assert entry["explanation"]
-    assert "guidance" not in feedback
-
-
 def test_truncated_component_rejection_feedback_reports_what_was_withheld() -> None:
     """A capped rejection says so; the model must not read it as the whole set."""
     summary = ValidationSummary(
@@ -11828,13 +11123,7 @@ def test_withheld_component_count_crashes_on_corrupt_first_party_count() -> None
 def test_rejection_subject_is_read_structurally_never_parsed_from_the_message() -> None:
     """``rejected_component`` is the only source of a rejection entry's subject.
 
-    Until elspeth-e405ad7cd2 the planner recovered the subject from the
-    ``Output 'rows': …`` message prefix with a regex — the prose-parsing shape
-    that lost three ``plugin_identity`` parsers. Now an entry that carries the
-    ref is attributed to it and disclosed when the finalizer owns something
-    ELSE; an entry that does not carry it is unattributable and fails closed
-    (masked to ``pipeline``) even though its message still names the subject
-    in exactly the format the regex used to read.
+    An error without a subject stays an unattributed rejection.
     """
     attributed = ValidationEntry(
         component="rejected_mutation",
@@ -11852,23 +11141,11 @@ def test_rejection_subject_is_read_structurally_never_parsed_from_the_message() 
     assert _entry_component_ref(attributed) == "output:rows"
     assert _entry_component_ref(unattributed) is None
 
-    owns_something_else = _FinalizerOwnedRefs(config=frozenset({"source"}), routing=frozenset())
-
-    disclosed = _allowlisted_candidate_feedback(
-        _feedback_result(ValidationSummary(is_valid=False, errors=(attributed,))),
-        finalizer_owned=owns_something_else,
-    )
-    (disclosed_entry,) = disclosed["validation"]["errors"]
-    assert disclosed_entry["component"] == "output:rows"
-    assert disclosed_entry["detail"] == "Output 'rows': RAW_MESSAGE_CANARY"
-
-    withheld = _allowlisted_candidate_feedback(
-        _feedback_result(ValidationSummary(is_valid=False, errors=(unattributed,))),
-        finalizer_owned=owns_something_else,
-    )
-    (withheld_entry,) = withheld["validation"]["errors"]
-    assert withheld_entry["component"] == "pipeline"
-    assert "RAW_MESSAGE_CANARY" not in json.dumps(withheld_entry)
+    feedback = _allowlisted_candidate_feedback(_feedback_result(ValidationSummary(is_valid=False, errors=(attributed, unattributed))))
+    first, second = feedback["validation"]["errors"]
+    assert first["component"] == "output:rows"
+    assert first["detail"] == "Output 'rows': RAW_MESSAGE_CANARY"
+    assert second["component"] == "rejected_mutation"
 
 
 def test_argument_rejection_projections_split_by_surface() -> None:

@@ -1213,19 +1213,13 @@ def _required_control_posture(tmp_path: Path) -> tuple[WebSettings, PluginAvaila
     return settings, snapshot, profiles, PolicyCatalogView(create_catalog_service(), snapshot, profiles)
 
 
-def test_auto_wired_required_controls_clear_the_execution_required_control_gate(tmp_path: Path) -> None:
-    """R2-F10 end to end: a bare llm proposal is blocked at the execution
-    validator's required-control gate; after ``wire_required_controls`` the
-    same proposal builds, every required-control check passes, and the only
-    control-related residue is the ACKNOWLEDGEABLE disclosure review — the
-    pipeline is repaired, not wedged."""
+def test_authored_required_controls_clear_the_execution_required_control_gate(tmp_path: Path) -> None:
+    """Authoring tolerance does not weaken the unchanged execution gate."""
     from elspeth.web.composer import yaml_generator
-    from elspeth.web.composer.required_controls import wire_required_controls
     from elspeth.web.composer.tools import build_set_pipeline_candidate
     from elspeth.web.execution import validation as validation_module
-    from elspeth.web.interpretation_state import REQUIRED_CONTROL_AUTO_WIRED_USER_TERM
     from tests.unit.web.composer.test_planner_authoring_aids import _custody_context, _empty_state
-    from tests.unit.web.composer.test_required_control_autowire import _INLINE_CONTENT, _bare_llm_candidate
+    from tests.unit.web.composer.test_required_control_autowire import _INLINE_CONTENT, _bare_llm_candidate, _with_authored_controls
 
     (tmp_path / "outputs").mkdir(exist_ok=True)
     settings, snapshot, profiles, view = _required_control_posture(tmp_path)
@@ -1253,16 +1247,11 @@ def test_auto_wired_required_controls_clear_the_execution_required_control_gate(
     assert unwired.readiness.blockers
     assert unwired.readiness.blockers[0].code == "required_control_coverage"
 
-    wired_result = _validate(wire_required_controls(bare, snapshot, view))
-    control_checks = {check.name: check.passed for check in wired_result.checks if "required_control" in check.name}
-    assert control_checks == {
-        "required_control_availability": True,
-        "required_control_coverage": True,
-    }
-    assert all("required_control" not in blocker.code for blocker in wired_result.readiness.blockers)
-    # The remaining gate is the acknowledgeable disclosure the pass staged.
-    pending = [error.message for error in wired_result.errors if error.error_code == "interpretation_review_pending"]
-    assert any(REQUIRED_CONTROL_AUTO_WIRED_USER_TERM in message for message in pending), pending
+    control_gates = {"required_control_availability", "required_control_coverage"}
+    wired_result = _validate(_with_authored_controls(bare, llm_id="assess_ticket"))
+    control_checks = {check.name: check.passed for check in wired_result.checks if check.name in control_gates}
+    assert control_checks == dict.fromkeys(control_gates, True)
+    assert {blocker.code for blocker in wired_result.readiness.blockers}.isdisjoint(control_gates)
 
 
 def test_configured_plugin_ids_cover_every_plugin_bearing_settings_section() -> None:
