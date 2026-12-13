@@ -69,7 +69,8 @@ tools live here.
   BRANCH-DRIFT.md              written by branch-drift.sh
   WP-REGISTER.md               the "## Register" table of WP-* work packages
   scheduler/edges.tsv          ordering edges between packages: file, behaviour, capacity
-  scheduler/holds.tsv          open holds; bookings.tsv: booked landing windows; acks.tsv: acknowledged alerts
+  scheduler/holds.tsv          open holds; bookings.tsv: booked windows; acks.tsv: acknowledged alerts
+                               (booking kinds: landing, run, evidence, external; any other is exit 3)
   scheduler/pins.tsv           pin classes: soft, broad, hard, info
   scheduler/STATUS-<owner>.tsv one per owner: the tips and ready ETAs of the branches it owns in §2
   scheduler/REPORT.md          written by the scheduler, with ALERTS.tsv, TRANSITIONS.txt, last-run.json

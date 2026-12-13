@@ -280,6 +280,12 @@ MUT = [
         "if isinstance(v, str) and not v.strip():",
         "if False:",
     ),
+    (
+        "M53 the external booking kind is refused",
+        "K90-booking-kinds-in-the-header-are-accepted-and-others-exit3",
+        'if r["kind"] not in ("landing", "run", "evidence", "external"):',
+        'if r["kind"] not in ("landing", "run", "evidence"):',
+    ),
 ]
 
 # (name, control case in drift_controls.py, anchor in branch-drift.sh, replacement). landed_on()'s "recorded LANDED"

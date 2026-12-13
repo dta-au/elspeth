@@ -33,6 +33,9 @@ INPUTS (all fail-closed: a row that cannot be fully read is exit 3, naming the f
                              "-" = none/unknown.
                              Edge kinds are file, behaviour, and capacity. A capacity edge orders packages built by the
                              same owner. The first lands or frees the owner before the second starts.
+                             Booking kinds: landing, run, evidence, external. Any other kind is exit 3. Only a landing
+                             booking whose label is a branch counts as that branch's window; every booking is listed
+                             in the report.
   <lane>/scheduler/STATUS-<lane>.tsv                   lane-written; one per lane; a lane may declare only branches
                              whose §2 Owner is that lane ("Lane A" -> STATUS-Lane-A.tsv).
                              Update the row on a new tip, a new ETA, or a stand-down or resume. No periodic refresh.

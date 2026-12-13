@@ -1159,6 +1159,24 @@ def _(c):
     return _empty_flags(c, ("--tmp",))
 
 
+@case("K90-booking-kinds-in-the-header-are-accepted-and-others-exit3")
+def _(c):
+    # the kinds come from the scheduler's own header (--help), so the documented list is what is tested
+    h = subprocess.run([sys.executable, "-I", A.scheduler, "--help"], capture_output=True, text=True, env=ENV)
+    text = " ".join(h.stdout.split())
+    i = text.find("Booking kinds: ")
+    kinds = [k.strip() for k in text[i + len("Booking kinds: ") : text.find(".", i)].split(",")] if i >= 0 else []
+    row = "1\t{}\tfix/alpha\t2026-12-14T12:10:00+11:00\t2026-12-14T12:40:00+11:00\tbooked\tatc\t2026-12-14T11:50:00+11:00\n"
+    refused = []
+    for k in [*kinds, "no-such-kind"]:
+        c.side["bookings.tsv"] = H["bookings.tsv"] + row.format(k)
+        rc = c.run(check=True)
+        if rc != 0:
+            refused.append(f"{k}: rc={rc} {c.err.strip()[-120:]!r}")
+    ok = "external" in kinds and len(refused) == 1 and refused[0].startswith("no-such-kind: rc=3") and "kind must be" in refused[0]
+    return ok, f"documented={kinds} refused={refused}"
+
+
 def main():
     global A, W
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
