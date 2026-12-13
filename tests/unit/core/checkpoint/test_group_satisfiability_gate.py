@@ -39,6 +39,7 @@ from elspeth.core.landscape.schema import (
     group_records_table,
     nodes_table,
     token_lineage_frames_table,
+    token_parents_table,
     token_work_items_table,
     tokens_table,
 )
@@ -52,7 +53,6 @@ from tests.fixtures.group_lineage import (
     RUN_ID,
     SOURCE_NODE_ID,
     ensure_fork_group_record,
-    make_landscape_db,
     payload_json,
     seed_expand_group,
     seed_fork_member,
@@ -60,7 +60,7 @@ from tests.fixtures.group_lineage import (
     seed_run,
     terminalize,
 )
-from tests.fixtures.landscape import leader_member_token, leader_token_for, make_factory
+from tests.fixtures.landscape import leader_member_token, leader_token_for, make_factory, make_landscape_db
 from tests.unit.engine.test_processor import _make_processor
 
 # These fixtures exercise the ordinary settlement checks in both modes.
@@ -710,6 +710,103 @@ class TestForkGroupMembership:
         seed_fork_member(db, token_id="tok-2x", member_key="unbound_branch", group_id="fork-2")
         with pytest.raises(AuditIntegrityError, match=r"'fork-2'.*unbound_branch"):
             check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=mode)
+
+
+_NESTED_FORKS = (
+    ("merge_outer", "root", ("outer_a", "outer_b")),
+    ("merge_inner", "outer_a", ("inner_a1", "inner_a2")),
+    ("merge_deep_x", "inner_a1", ("deep_x1", "deep_x2")),
+    ("merge_deep_y", "inner_a2", ("deep_y1", "deep_y2")),
+)
+_NESTED_FORK_BINDINGS = GroupBindingView(
+    fork_branch_closers={member: closer for closer, _opener, roster in _NESTED_FORKS for member in roster},
+    fork_branch_rosters={member: roster for _closer, _opener, roster in _NESTED_FORKS for member in roster},
+    scope_opener_closers={},
+    coalesce_closer_nodes={closer: f"coalesce::{closer}" for closer, _opener, _roster in _NESTED_FORKS},
+    collector_closer_nodes={},
+    require_all_collectors=frozenset(),
+)
+
+
+def _seed_nested_fork_losses(db: LandscapeDB, *, omit_losses_at: str | None = None) -> None:
+    """Persist terminal deep leaves and their ancestry before enclosing loss escalation."""
+    seed_run(db)
+    factory = make_factory(db)
+    leader = leader_token_for(db, RUN_ID)
+    factory.data_flow.create_token("row-1", coordination_token=leader, token_id="root")
+    paths: dict[str, tuple[LineageFrame, ...]] = {"root": ()}
+    for closer, opener, roster in _NESTED_FORKS:
+        group_id = f"fork-{closer}"
+        ensure_fork_group_record(factory, run_id=RUN_ID, group_id=group_id, opener_token_id=opener)
+        for member in roster:
+            path = (*paths[opener], LineageFrame(kind=FrameKind.FORK, group_id=group_id, member_key=member))
+            factory.data_flow.create_token("row-1", coordination_token=leader, token_id=member, lineage_path=path)
+            paths[member] = path
+        with db.engine.begin() as conn:
+            conn.execute(
+                insert(token_parents_table),
+                [
+                    {"token_id": member, "parent_token_id": opener, "run_id": RUN_ID, "ordinal": ordinal}
+                    for ordinal, member in enumerate(roster)
+                ],
+            )
+        factory.data_flow.record_token_outcome_leader(
+            coordination_token=leader,
+            ref=TokenRef(token_id=opener, run_id=RUN_ID),
+            outcome=TerminalOutcome.TRANSIENT,
+            path=TerminalPath.FORK_PARENT,
+        )
+
+    for closer, _opener, roster in _NESTED_FORKS[2:]:
+        for member in roster:
+            factory.data_flow.record_token_outcome_leader(
+                coordination_token=leader,
+                ref=TokenRef(token_id=member, run_id=RUN_ID),
+                outcome=TerminalOutcome.FAILURE,
+                path=TerminalPath.QUARANTINED_AT_SOURCE,
+                error_hash="0" * 16,
+            )
+            if closer != omit_losses_at:
+                seed_loss(db, member_key=member, token_id=member, adopted_epoch=1, closer_name=closer, group_id=f"fork-{closer}")
+
+
+class TestNestedForkRecovery:
+    def test_entry_admits_when_deep_losses_owe_an_enclosing_loss(self) -> None:
+        db = make_landscape_db()
+        _seed_nested_fork_losses(db)
+
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _NESTED_FORK_BINDINGS, mode=GroupSatisfiabilityMode.ENTRY)
+
+        assert gate.check.can_resume, gate.check.reason
+        assert gate.unsatisfiable_members == ()
+
+    def test_terminal_refuses_members_that_still_owe_losses(self) -> None:
+        db = make_landscape_db()
+        _seed_nested_fork_losses(db)
+
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _NESTED_FORK_BINDINGS, mode=GroupSatisfiabilityMode.TERMINAL)
+
+        assert not gate.check.can_resume
+        assert gate.check.cause is ResumeRefusalCause.GROUP_UNSATISFIABLE
+        assert [(member.closer_name, member.member_key) for member in gate.unsatisfiable_members] == [
+            ("merge_inner", "inner_a1"),
+            ("merge_inner", "inner_a2"),
+            ("merge_outer", "outer_a"),
+        ]
+
+    def test_entry_refuses_when_one_deep_roster_has_no_recorded_losses(self) -> None:
+        db = make_landscape_db()
+        _seed_nested_fork_losses(db, omit_losses_at="merge_deep_x")
+
+        gate = check_group_satisfiability_resumable(db, RUN_ID, _NESTED_FORK_BINDINGS, mode=GroupSatisfiabilityMode.ENTRY)
+
+        assert not gate.check.can_resume
+        assert gate.check.cause is ResumeRefusalCause.GROUP_UNSATISFIABLE
+        assert [(member.closer_name, member.member_key) for member in gate.unsatisfiable_members] == [
+            ("merge_deep_x", "deep_x1"),
+            ("merge_deep_x", "deep_x2"),
+            ("merge_inner", "inner_a1"),
+        ]
 
 
 @_both_modes
