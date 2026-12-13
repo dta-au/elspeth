@@ -307,6 +307,12 @@ DRIFT_MUT = [
         'return is_anc(sha) and (sha not in firstparent or word == "LANDED")',
         'return is_anc(sha) and word == "LANDED"',
     ),
+    (
+        "DM5 a flag with no value or an empty value is not refused",
+        "D23-flag-with-no-value-or-an-empty-value-exit2",
+        'if [ -z "$2" ]; then',
+        "if false; then",
+    ),
 ]
 
 

@@ -16,16 +16,24 @@
 # name may be followed by "." or ",").
 # EXIT: 0 no drift. 1 drift (sections A-F have entries). 3 the report is INCOMPLETE (section P): a row or table that
 #   cannot be read, a missing header column, an empty table, a missing register, or the tool itself failed (bad
-#   --line or --repo). 2 usage. Sections M and I never change the exit code.
+#   --line or --repo). 2 usage (a flag with no value or an empty one included). Sections M and I never change the
+#   exit code.
 set -u
 REPO=
 REGISTER=
 LINE=
+# A flag with no value, or an empty one, is a usage error (exit 2). The value is read as ${2-}, so a missing one is
+# empty: under set -u a bare $2 (and a ${2:?}) aborts with status 1, which is the drift code.
+need_value() {
+  if [ -z "$2" ]; then
+    echo "branch-drift.sh: $1 needs a non-empty value" >&2; exit 2
+  fi
+}
 while [ $# -gt 0 ]; do
   case "$1" in
-    --repo) REPO=${2:?}; shift 2 ;;
-    --register) REGISTER=${2:?}; shift 2 ;;
-    --line) LINE=${2:?}; shift 2 ;;
+    --repo) need_value "$1" "${2-}"; REPO=$2; shift 2 ;;
+    --register) need_value "$1" "${2-}"; REGISTER=$2; shift 2 ;;
+    --line) need_value "$1" "${2-}"; LINE=$2; shift 2 ;;
     *) echo "usage: branch-drift.sh --register FILE [--repo PATH] [--line REF]" >&2; exit 2 ;;
   esac
 done

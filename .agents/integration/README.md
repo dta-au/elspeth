@@ -50,6 +50,7 @@ moved during the run).
 | Flag | Default and refusals |
 |---|---|
 | `--register FILE` | Required: the `BRANCH-REGISTER.md` to compare. Missing: exit 2. |
+| any flag | Given with no value, or with an empty one: exit 2, never 1 (the drift code). |
 | `--repo PATH` | As for the scheduler. |
 | `--line REF` | As for the scheduler. |
 

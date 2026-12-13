@@ -473,6 +473,23 @@ def _(fx):
     return rc == 0 and not fx.has("I", "`bak`"), f"rc={rc} I={fx.sec('I')}"
 
 
+@case("D23-flag-with-no-value-or-an-empty-value-exit2")
+def _(fx):
+    # each flag in two forms: last on the line with no value, and given ""; both are usage (2), never drift (1)
+    fx.mkreg()
+    full = {"--repo": fx.repo, "--register": fx.reg, "--line": LINE}
+    bad = []
+    for flag in full:
+        rest = [x for k, v in full.items() if k != flag for x in (k, v)]
+        for form, tail in (("no value", [flag]), ("empty value", [flag, ""])):
+            r = subprocess.run(["bash", fx.tool, *rest, *tail], capture_output=True, text=True, cwd=fx.dir, env=ENV)
+            fx.out, fx.err = r.stdout, r.stderr
+            ok, why = one_line(fx, r.returncode, flag, "needs a non-empty value")
+            if not ok:
+                bad.append(f"{flag} {form}: {why}")
+    return not bad, "; ".join(bad) or "all six refused with exit 2"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--drift")
