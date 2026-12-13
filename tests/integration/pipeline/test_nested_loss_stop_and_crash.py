@@ -571,11 +571,20 @@ def test_a_failure_three_levels_deep_in_the_row_released_last_fails_only_that_ro
 def test_an_inner_group_that_merges_early_and_loses_every_branch_settles_its_enclosing_member(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, policy: str, outer_b: str, trigger: int
 ) -> None:
-    """An inner group that may merge before every branch arrives still fails when it loses them all, and that failure reaches
-    the enclosing require_all group as the loss of its member, whether the row is released per row or at the end of input.
+    """When an inner group that can merge early loses every branch, its failure is adopted as a member loss
+    at the enclosing require_all closer.
+
+    This holds whether the batch releases the row immediately or at end of input.
     """
-    head = _HEAD.replace("trigger: {{count: 100}}", f"trigger: {{{{count: {trigger}}}}}")
-    inner = _INNER_COALESCE.replace("policy: require_all", f"policy: {policy}\n    timeout_seconds: 30")
+    trigger_anchor = "trigger: {{count: 100}}"
+    assert _HEAD.count(trigger_anchor) == 1, "Expected exactly one batch trigger in the template"
+    head = _HEAD.replace(trigger_anchor, f"trigger: {{{{count: {trigger}}}}}")
+    assert (head != _HEAD) == (trigger != 100)
+
+    policy_anchor = "policy: require_all"
+    assert _INNER_COALESCE.count(policy_anchor) == 1, "Expected exactly one inner coalesce policy in the template"
+    inner = _INNER_COALESCE.replace(policy_anchor, f"policy: {policy}\n    timeout_seconds: 30")
+    assert inner != _INNER_COALESCE
     settings = (
         head.rstrip("\n")
         + _INNER_FORK
@@ -611,7 +620,7 @@ def test_an_inner_group_that_merges_early_and_loses_every_branch_settles_its_enc
                 group_losses_table.c.reason == "group_failed"
             )
         ).all()
-    # One loss, against outer_a at the enclosing closer, and the closer has been told of it.
+    # The ledger records one adopted loss against outer_a at merge_outer.
     assert [(closer, member) for closer, member, _epoch in escalated] == [("merge_outer", "outer_a")]
     assert None not in [epoch for _closer, _member, epoch in escalated]
     # The end of input did not force the enclosing group closed as incomplete.
