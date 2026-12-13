@@ -49,8 +49,8 @@ INPUTS (all fail-closed: a row that cannot be fully read is exit 3, naming the f
                              Only "unknown" ETAs on unlanded branches are subject to STATUS-STALE.
   <lane>/scheduler/pins.tsv  pin classes; kinds: soft | broad | hard | info.
   --drift                    run on a private copy of BRANCH-REGISTER.md; its sections fold in as DRIFT-*. An exit 0 or
-                             1 with no BRANCH-DRIFT.md, or one with no "## X. " section header, is a failed drift
-                             (exit 3), never "no drift".
+                             1 requires BRANCH-DRIFT.md with section headers P, A-F, M and I. A missing report or
+                             section makes the measurement incomplete (exit 3).
 OUTPUTS (<lane>/scheduler/): REPORT.md, ALERTS.tsv (current), TRANSITIONS.txt (append-only, created on the first
   transition; only new / changed / cleared), last-run.json. With --check: nothing (see the flag).
   A full run first replaces REPORT.md and last-run.json with a stub ("run <id> started at <time>: no result yet ...";
@@ -575,7 +575,7 @@ def hits(files, pats):
 # ------------------------------------------------------------------------------------------------ drift fold
 def run_drift(drift, repo, line, tmp, reg):
     """(exit code, {section letter: entries}, fault). fault names why an exit 0 or 1 cannot be trusted: no
-    BRANCH-DRIFT.md, or one with no "## X. " section header. An empty result is then a failed drift, not "no drift"."""
+    BRANCH-DRIFT.md, or missing section headers."""
     d = tempfile.mkdtemp(dir=tmp, prefix="drift-")
     shutil.copyfile(reg, os.path.join(d, "BRANCH-REGISTER.md"))
     r = subprocess.run(
@@ -597,10 +597,15 @@ def run_drift(drift, repo, line, tmp, reg):
                 sections[cur].append(ln[2:])
     fault = None
     if r.returncode in (0, 1):
+        missing = [s for s in "PABCDEFMI" if s not in sections]
         if not os.path.isfile(out):
             fault = f"branch-drift.sh exit {r.returncode} but wrote no BRANCH-DRIFT.md"
-        elif not sections:
-            fault = f'branch-drift.sh exit {r.returncode} but its BRANCH-DRIFT.md has no "## X. " section header'
+        elif missing:
+            prefix = f"branch-drift.sh exit {r.returncode} but its BRANCH-DRIFT.md"
+            if sections:
+                fault = f"{prefix} is missing sections: {', '.join(missing)}"
+            else:
+                fault = f'{prefix} has no "## X. " section header'
     return r.returncode, sections, fault
 
 

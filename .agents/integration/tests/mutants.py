@@ -271,8 +271,8 @@ MUT = [
     (
         "M51 a drift report with no section header is read as no drift",
         "K87-drift-report-without-a-section-header-is-exit3",
-        "elif not sections:",
-        "elif False:",
+        "elif missing:",
+        "elif sections and missing:",
     ),
     (
         "M52 an empty flag value is read as the default",

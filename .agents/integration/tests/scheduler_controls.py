@@ -1158,6 +1158,12 @@ def _(c):
     return _failed_drift(c, script, 'branch-drift.sh exit 0 but its BRANCH-DRIFT.md has no "## X. " section header')
 
 
+@case("truncated-drift-report-exit3-names-missing-sections")
+def _(c):
+    script = 'printf \'## A. Local branches (0)\\n- none\\n\' > "$(dirname "$4")/BRANCH-DRIFT.md"\nexit 0\n'
+    return _failed_drift(c, script, "branch-drift.sh exit 0 but its BRANCH-DRIFT.md is missing sections: P, B, C, D, E, F, M, I")
+
+
 def _empty_flags(c, flags):
     """Each flag given "" must be exit 2 with one line naming it; run from inside the fixture repo, so an empty --repo
     that fell back to the current directory would read the fixture, never a real checkout."""
