@@ -1,7 +1,8 @@
 """Shared by the pytest wrappers: run a control harness or the mutants in a subprocess and check every verdict line.
 
-The expected names come from the harness's own --list, never from a literal, so a case or mutant that silently stops
-running fails the test as surely as one that fails."""
+The expected names come from the harness's own --list, never from a literal, so a case or mutant that errors, is
+skipped, or is listed but not run fails the test as surely as one that fails. One deleted from the file is not
+detected: --list reads the same file."""
 
 import os
 import subprocess

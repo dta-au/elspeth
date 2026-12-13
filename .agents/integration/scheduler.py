@@ -15,9 +15,12 @@ FLAGS
                      directory, or not the top of a git worktree whose HEAD resolves: exit 2.
   --runs-glob GLOB   the landing runs' results.txt files. No default: absent, the report says the windows are not
                      measured. Given, the report states how many files matched.
-  --tmp DIR          private scratch space (default ~/.pt/scheduler), emptied at the end of every run.
+  --tmp DIR          private scratch space (default ~/.pt/scheduler), created if absent. Each run works in its own
+                     run-* child and removes it at the end; nothing else under --tmp is touched.
   --now ISO          the time to judge ages against (ISO-8601 with a UTC offset); default: now.
-  --check            parse every input, write nothing, exit 0 or 3.
+  --check            parse the lane files only (the registers and scheduler/*.tsv): the line is not resolved, drift
+                     is not run and run results are not read. Writes nothing to the lane folder (it may create
+                     --tmp, as above); exit 0 or 3.
   Any flag given an empty value: exit 2 (an empty value never stands for the default).
 
 Never merges, pushes, fetches, writes a ref, edits a register or messages anyone. Trial merges and the synthetic
@@ -26,9 +29,11 @@ removed at the end of every run.
 
 INPUTS (all fail-closed: a row that cannot be fully read is exit 3, naming the file, line and field; nothing defaults)
   <lane>/BRANCH-REGISTER.md  §1 (### 1a/1b/1c tables: WP, "Branch @ tip", Owner; optional "READY ETA" shown verbatim)
-                             §2 table (Branch, sha, State, Owner). Columns are found by header name.
+                             §2 table (Branch, sha, State, Owner); §3 table (Branch, sha, Proposed disposition).
+                             §1a, §1b, §1c, §2 and §3 must each hold table rows. Columns are found by header name.
                              "Branch @ tip" = "NAME @ HEX ..." (any prose after) or "none ..." (no branch yet).
-  <lane>/WP-REGISTER.md      the "## Register" table's WP column: every row holds one or more WP-* keys.
+  <lane>/WP-REGISTER.md      the "## Register" table, at least one row, with a WP column (every row holds one or more
+                             WP-* keys) and a State column.
   <lane>/scheduler/{edges,holds,bookings,acks}.tsv     written by the register keeper; exact headers (see HEADERS);
                              "-" = none/unknown.
                              Edge kinds are file, behaviour, and capacity. A capacity edge orders packages built by the
@@ -46,17 +51,19 @@ INPUTS (all fail-closed: a row that cannot be fully read is exit 3, naming the f
   --drift                    run on a private copy of BRANCH-REGISTER.md; its sections fold in as DRIFT-*. An exit 0 or
                              1 with no BRANCH-DRIFT.md, or one with no "## X. " section header, is a failed drift
                              (exit 3), never "no drift".
-OUTPUTS (<lane>/scheduler/): REPORT.md, ALERTS.tsv (current), TRANSITIONS.txt (append-only; only new / changed /
-  cleared), last-run.json. With --check: parse every input, write nothing, exit 0 or 3.
+OUTPUTS (<lane>/scheduler/): REPORT.md, ALERTS.tsv (current), TRANSITIONS.txt (append-only, created on the first
+  transition; only new / changed / cleared), last-run.json. With --check: nothing (see the flag).
   A full run first replaces REPORT.md and last-run.json with a stub ("run <id> started at <time>: no result yet ...";
   last-run.json "exit": null), as soon as --lane is read; its normal end overwrites both. A run that stops early (a
   crash, or a usage refusal after --lane) leaves the stub, never the previous run's result. ALERTS.tsv is not touched
   at the start: the next run reads it as the transition baseline.
 EXIT: 0 no open alert. 1 at least one open (unacked, severity "alert") alert. 3 incomplete: any input unreadable, a
   git or tool failure, a failed runtime control, or inputs that moved during the run (after one retry). 2 usage.
-  On exit 3 every alert whose input could not be read carries over as "unknown" and never transitions to cleared.
-LANDED: landed = merged onto the line through a merge (not on its first-parent chain), or recorded LANDED in §2; bare
-  ancestry is not a landing.
+  On an incomplete measurement (exit 3 with a full report) every alert whose input could not be read carries over as
+  "unknown" and never transitions to cleared. After a tool crash (exit 3 from the crash handler) ALERTS.tsv is left
+  as it was and REPORT.md is the stub.
+LANDED: landed = an ancestor of the line that a merge brought in (its tip is not on the line's first-parent chain), or
+  an ancestor recorded LANDED in §2; bare ancestry is not a landing.
 """
 
 import argparse

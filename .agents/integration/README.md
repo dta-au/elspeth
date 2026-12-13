@@ -10,8 +10,8 @@ the image, and the default `pytest tests/` selection does not reach it.
 | `scheduler.py` | Landing scheduler. Reads the branch and work-package registers and the `scheduler/*.tsv` side files, runs trial merges in a private object store, and writes `REPORT.md`, `ALERTS.tsv`, `TRANSITIONS.txt` and `last-run.json` into `<lane>/scheduler/`. |
 | `branch-drift.sh` | Compares `BRANCH-REGISTER.md` with git (local branches and the worktrees on them) and writes `BRANCH-DRIFT.md` beside the register. The scheduler runs it on a private copy of the register and folds its sections in as `DRIFT-*` alerts. |
 
-The full input grammar, every alert and the exit codes are in each tool's own
-header (`scheduler.py --help`, the comment block at the top of `branch-drift.sh`).
+The inputs and the exit codes are described in each tool's own header
+(`scheduler.py --help`, the comment block at the top of `branch-drift.sh`).
 
 ## The integration line
 
@@ -36,17 +36,19 @@ neither, both tools refuse with exit 2.
 | `--drift PATH` | `branch-drift.sh` beside `scheduler.py`. |
 | `--landing-wt PATH` | No default. Absent: the report says "landing worktree: not given" and nothing is measured against a line-to-be. Not a directory, or not the top of a git worktree whose HEAD resolves: exit 2. |
 | `--runs-glob GLOB` | No default. Absent: the report says the windows are "not measured". Given: the report states how many files matched. |
-| `--tmp DIR` | `~/.pt/scheduler`, emptied at the end of every run. |
+| `--tmp DIR` | `~/.pt/scheduler`, created if absent. Each run works in its own `run-*` child and removes it at the end; nothing else under `--tmp` is touched. |
 | `--now ISO` | Now. An ISO-8601 time with a UTC offset to judge ages against. |
-| `--check` | Parse every input, write nothing, exit 0 or 3. |
+| `--check` | Parses the lane files only (the registers and `scheduler/*.tsv`): it does not resolve the line, run drift or read run results. Writes nothing to the lane folder (it may create `--tmp`, as above). Exit 0 or 3. |
 
 Exit: 0 no open alert; 1 at least one open alert; 2 usage (any flag given an empty
 value included); 3 incomplete (an input
 could not be read, a git or tool failure, a failed runtime control, or inputs that
 moved during the run). A full run first replaces `REPORT.md` and `last-run.json`
 with a "no result yet" stub, which its normal end overwrites; a run that stops early
-leaves the stub, never the previous result. `ALERTS.tsv` is kept: the next run reads
-it as its baseline.
+leaves the stub, never the previous result. On an incomplete measurement (exit 3
+with a full report), alerts whose inputs could not be read become `unknown`. After a
+tool crash, `ALERTS.tsv` is left as it was (the next run reads it as its baseline)
+and `REPORT.md` is the stub.
 
 `branch-drift.sh --register FILE [--repo PATH] [--line REF]`
 
@@ -109,9 +111,13 @@ This runs, in about 35 seconds on two cores:
   home path, runtime `$HOME`, or concrete lane or worktree folder.
 
 Each wrapper takes the expected names from the harness's own `--list`, so a case or
-mutant that stops running fails the test. The harnesses also run on their own; from
-`.agents/integration/`, for example, `python tests/scheduler_controls.py --scheduler
-scheduler.py --drift branch-drift.sh --work <empty dir> [--only CASE]`. Every
+mutant that errors, is skipped, or is listed but not run fails the test. One deleted
+from the file is not detected: `--list` reads the same file. The harnesses also run
+on their own; give them absolute tool paths, since some controls run the tool from
+another directory. From the repository root, for example:
+`python .agents/integration/tests/scheduler_controls.py --scheduler
+"$PWD/.agents/integration/scheduler.py" --drift
+"$PWD/.agents/integration/branch-drift.sh" --work <empty dir> [--only CASE]`. Every
 harness lists its names with `--list`, and `tests/mutants.py` takes
 `--tool scheduler|drift`. A mutant whose anchor is not found exactly once, or whose
 kill is a crash, counts as surviving. A crash is read from the whole output of every

@@ -294,8 +294,13 @@ The role files are in `docs/maintainer/integration-team/`.
   active lead integrator and a responsive ATC. If either is unavailable, the
   lanes stop.
   - Why only the lanes: [M 2026-12-14] lanes are the ones that could do
-    damage by trying to land a branch on their own. The leadership roles
-    have well-defined scopes that cannot land anything, so they keep working.
+    damage by trying to land a branch on their own. The support roles (ATC,
+    Architect, Coordination, Tooling) cannot land anything; only the lead
+    lands. So the leadership roles keep working.
+  - During an absence: [I 2026-12-14] nobody rules. The lanes stop; the
+    leadership roles carry on with their own tasks and records but make no
+    rulings and give no orders until the lead is back or the maintainer
+    appoints one.
   - When: [I 2026-12-14] the lead or the ATC is unavailable when it is not
     listed by session name, or has not answered a message within 30 minutes.
     A lane checks at every start, resume and compaction, and before each new
@@ -322,7 +327,8 @@ The role files are in `docs/maintainer/integration-team/`.
        old ATC's log and the registers.
     3. General halt: put the stop file in the run's lane folder, so the
        runner refuses new runs (section 7), tell every session by listed
-       name that all work stops, and tell the maintainer.
+       name that all work stops, and tell the maintainer. This widens the
+       lanes-only stop above: a general halt stops every session.
   - Lifting a general halt: [I 2026-12-14] the lead removes the stop file
     only once a responsive ATC is back, and tells every session by listed
     name; or the maintainer lifts it.
@@ -496,7 +502,11 @@ purpose: it proposes improvements, smallest first, and pushes back on
 tooling that has not earned its place. It answers to the lead integrator and
 builds only what the lead approves, with implementation by Codex on sol or
 Claude Opus subagents, whichever fits (section 9). Its working brief is
-`docs/maintainer/integration-team/tooling-specialist.md`.
+`docs/maintainer/integration-team/tooling-specialist.md`. The integration
+tooling's own tests are run by the tooling specialist, and by the lead at
+landing, directly with `pytest .agents/integration/tests -n 0`, logged to a
+file and judged from the exit code. They are light and outside the ELSPETH
+suite, and `run.sh` takes only `tests/`.
 
 - A staged lane-folder tool is installed by the lead with `mv` (section 7);
   a tracked change goes through a lane branch and a HANDOFF like any other,

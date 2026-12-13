@@ -62,13 +62,13 @@ The most frequent case is expected to be about half the team lost to the kernel'
 - [ ] **The kernel's record:** `journalctl -k --since "<time>"` (or `dmesg -T`), searched for "Out of memory" and "Killed process". Note which processes died, their pids and when.
 - [ ] **Which sessions are still listed:** `claude agents --json`. A role missing from it is gone. A listed one may still be mid-turn.
 - [ ] **Runners and test workers left behind:** `ps -eo pid,ppid,etimes,stat,args` for the runner and for pytest and its workers.
-  - Parent pid 1 means detached or orphaned: the owning lane's RESUME note lists its detached jobs; one not listed is an orphan. State `D` or `Z` means half-dead.
+  - Parent pid 1 means detached or orphaned: the owning lane's RESUME note lists its detached jobs; one not listed is an orphan. State `Z` means dead and not yet reaped; `D` may only be waiting on I/O, so check again before judging.
   - Do not kill them on sight.
 - [ ] **Runner slots and locks:** which slot locks are held, and by which pid. A lock held by a dead pid is stale but is still evidence.
-- [ ] **Missing `.exit` files:** a run log with no `.exit` file was killed mid-run. It is **not a result**: never cite it as red or green.
+- [ ] **Missing `.exit` files:** a run log with no `.exit` file means the run is still running or was killed. Check its pid before judging, and never cite a killed run as red or green.
 - [ ] **Temp and disk:** half-written basetemps under `~/.pt/<session>/<lane>`, and `df -h` on the home and temp filesystems. A red caused by a full disk is not a result either.
 - [ ] **Each worktree:** `git -C <worktree> status --short`, HEAD against the register's tip, and uncommitted work. Keep uncommitted work until its owner or the lead decides.
-- [ ] **Registers against git:** the scheduler's `--check`, then a normal run, reading STALE-TIP, ABSENT and DRIFT.
+- [ ] **Registers against git:** during unpacking, the scheduler's `--check` only. A normal run happens only after the unpacking is written down, because it rewrites the reports. Read STALE-TIP, ABSENT and DRIFT from that run.
 - [ ] **What each lane was doing:** its last RESUME note against its last ledger and intake lines. The gap between the two is the work in flight.
 
 Bring a lane back only when its unpacking is written down, and brief it from that record.
