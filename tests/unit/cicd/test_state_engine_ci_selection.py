@@ -66,7 +66,6 @@ PUSH_WORKFLOWS = (
     REPO_ROOT / ".github/workflows/codeql.yaml",
     REPO_ROOT / ".github/workflows/enforce-allowlist-judge-gates.yaml",
 )
-RELEASE_KEEPS_IN_PROGRESS_RUNS = "${{ !startsWith(github.ref, 'refs/heads/release/') }}"
 BASH_ONLY_TOKENS = ("pipefail", "[[")
 
 
@@ -89,27 +88,11 @@ def test_container_job_steps_with_bash_syntax_declare_bash() -> None:
     assert offenders == []
 
 
-def test_release_refs_never_cancel_an_in_progress_required_run() -> None:
-    """A required gate must be allowed to finish on a release branch.
-
-    With ``cancel-in-progress: true`` every push cancels the running
-    workflow, and a release branch is landed in bursts: on 2026-09-04/05
-    release/0.8.0 took ~12 pushes in 11 h and not one CI run completed, so
-    the required ``CI Success`` check never rendered a verdict on any sha
-    (elspeth-d8749aeaa3). The expression below keeps the cancel for PRs and
-    feature refs and disables it for ``release/**``; the pending run is still
-    replaced by GitHub, so the tip is always tested eventually. All three
-    push-triggered workflows share one group shape and one expression so a
-    policy change is one edit, not three drifting ones.
-    """
-    seen: list[str] = []
+def test_release_event_concurrency_matches_across_ci_workflows() -> None:
+    expected = _workflow()["concurrency"]
     for path in PUSH_WORKFLOWS:
         workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
-        concurrency = workflow["concurrency"]
-        assert concurrency["group"] == "${{ github.workflow }}-${{ github.ref }}", path.name
-        assert concurrency["cancel-in-progress"] == RELEASE_KEEPS_IN_PROGRESS_RUNS, path.name
-        seen.append(path.name)
-    assert seen == ["ci.yaml", "codeql.yaml", "enforce-allowlist-judge-gates.yaml"]
+        assert workflow["concurrency"] == expected, path.name
 
 
 def test_state_engine_validation_job_runs_every_maintained_validator() -> None:
@@ -134,12 +117,12 @@ def test_state_engine_validation_job_pins_actions_and_frozen_install() -> None:
 
 def test_suites_report_independently_and_ci_success_requires_static_analysis() -> None:
     """Python suites report independently, and the aggregate requires every job."""
-    assert "needs" not in _job("test")
-    assert "needs" not in _job("testcontainer")
-    assert _job("integration")["needs"] == ["test"]
-    assert _job("timing-sensitive")["needs"] == ["test"]
+    assert _job("test")["needs"] == ["release-gate"]
+    assert _job("testcontainer")["needs"] == ["release-gate"]
+    assert _job("integration")["needs"] == ["release-gate", "test"]
+    assert _job("timing-sensitive")["needs"] == ["release-gate", "test"]
     for dependant in ("state-engine-validation", "azure-container-apps-bicep", "supply-chain-audit"):
-        assert _job(dependant)["needs"] == ["static-analysis"], dependant
+        assert _job(dependant)["needs"] == ["release-gate", "static-analysis"], dependant
     ci_success = _job("ci-success")
     assert "static-analysis" in ci_success["needs"]
     assert ci_success["if"] == "always()"
@@ -180,20 +163,7 @@ def test_test_job_steps_carry_no_marker_expression_of_their_own() -> None:
 
 
 def test_integration_job_carries_no_marker_expression_of_its_own() -> None:
-    """The Integration job's marker selection is pyproject addopts' too.
-
-    The same defect as the Test job's above, one job over, and still latent
-    when that one was fixed: this job is ``needs: [test]``, so it has been
-    skipped on every run while the Test job is red, and it is the only job in
-    the workflow carrying a provider credential. Its ``-m integration``
-    narrowed nothing — tests/integration/conftest.py auto-marks every node
-    under that path ``integration``, so the flag selected 3153 of 3153 — while
-    replacing the addopts expression and dropping every guard in it: 55
-    live_provider ids were selected, and tests/conftest.py refuses those with a
-    UsageError, which is exit 4. This job tolerates only exit 5, so the first
-    genuinely green Test job would have failed it and taken the run conclusion
-    (and build-push.yaml) with it (elspeth-7103e36698, elspeth-6128fc7f95).
-    """
+    """Integration uses the marker selection from pyproject.toml's addopts."""
     pytest_steps = [step for step in _job("integration")["steps"] if "pytest" in str(step.get("run", ""))]
     assert len(pytest_steps) == 1, [step.get("name") for step in pytest_steps]
     tokens = _pytest_arguments(pytest_steps[0]["run"])

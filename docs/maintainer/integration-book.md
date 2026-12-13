@@ -627,19 +627,17 @@ Six items. The lead's landing gates cover the whole tree on the merge
   open draft PRs: lanes never open PRs, and the integrator opens release PRs.
 - Run `scripts/branch-safety-check.sh --intent push` in the worktree being
   pushed. Never chain it to the push with `;`: a FAIL must stop the push.
-- Branch names that match the CI push patterns (`main`, `master`, `RC*`,
-  `release/**`) start CI. Others do not. A version cut may be held local when
-  its name would start CI before you want it.
+- Pushes to `main`, `master`, and `RC*` start full CI. Release branches
+  qualify through their pull requests to `main`.
 
 **Merging a release to main**
 
-- `main` requires a PR. The ruleset's strict required checks are read from
-  the **push-event CI run on the PR head**; Integration Tests runs only on
-  push events.
-- A PR from a branch outside the push patterns gets no push CI and cannot
-  merge. Push the same SHA to a `release/**` branch as well.
-- Opening a PR starts a second full CI run. Count it before telling peers CI
-  has finished. A full CI run takes about 2.5 hours.
+- `main` requires a PR and passing required checks. For a same-repository
+  `release/**` PR to `main`, add the `ci:run-release` label or mark the draft
+  ready for review to run full CI, including Integration Tests.
+- After pushing another release commit, remove and re-add `ci:run-release`
+  to qualify the updated PR. An existing label does not trigger a new run.
+  Wait for the required checks on the updated PR before merging.
 - Merging to main, and tagging, happen only when the maintainer authorises it
   for that release ([M 2026-11-22] for example, his authorisation to get a
   release onto main at that point). Before the merge: the fixes have landed,
@@ -1477,8 +1475,8 @@ and there are no tutorial-special paths. Read them there.
       section 10.
 - [ ] Leak review of the release delta; README and CHANGELOG review; fixes
       applied.
-- [ ] Release SHA pushed to `release/**`; PR open; push CI green on the PR
-      head; tutorial gate clean.
+- [ ] Release SHA pushed to `release/**`, PR open, deliberately triggered CI
+      green on the updated PR, and tutorial gate clean.
 - [ ] Maintainer's authorisation to merge; ordinary merge.
 - [ ] Main's post-merge CI green; tag the release merge; image workflow green.
 - [ ] Hygiene: `scripts/worktree-cleanup.sh`, merged and superseded branches

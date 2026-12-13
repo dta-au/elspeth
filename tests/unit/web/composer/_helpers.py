@@ -117,10 +117,11 @@ def _persisted_tool_responses(service: ComposerServiceImpl, session_id: str) -> 
 
 def _composer_service_with_session(catalog: CatalogService, settings: WebSettings) -> tuple[ComposerServiceImpl, str]:
     """Build an explicitly owned session for tests exercising chargeable compose."""
+    from tempfile import TemporaryDirectory
     from uuid import uuid4
+    from weakref import finalize
 
     import structlog
-    from sqlalchemy.pool import StaticPool
 
     from elspeth.web.sessions.engine import create_session_engine
     from elspeth.web.sessions.schema import initialize_session_schema
@@ -129,7 +130,10 @@ def _composer_service_with_session(catalog: CatalogService, settings: WebSetting
     from tests.unit.web.conftest import _make_session
     from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
-    engine = create_session_engine("sqlite:///:memory:", poolclass=StaticPool, connect_args={"check_same_thread": False})
+    database_dir = TemporaryDirectory(prefix="composer-session-")
+    engine = create_session_engine(f"sqlite:///{Path(database_dir.name) / 'sessions.db'}")
+    # Keep the database and its lock sidecars alive for as long as callers retain the engine.
+    finalize(engine, database_dir.cleanup)
     initialize_session_schema(engine)
     session_id = str(uuid4())
     with engine.begin() as conn:

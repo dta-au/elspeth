@@ -16,6 +16,8 @@ import pytest
 import yaml
 
 from elspeth.testing.pytest_xdist_auto import pytest_cmdline_main
+from tests.unit.cicd.test_ci_required_success import CHECKOUT_REF
+from tests.unit.cicd.test_workflow_runner_isolation import _interpolate
 from tests.unit.cicd.workflow_sources import EXECUTABLE_WORKFLOWS, all_workflow_paths
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -166,7 +168,7 @@ def test_python_matrix_ci_does_not_hard_disable_xdist() -> None:
 def _assert_timing_workflow_contract(workflow: dict[str, Any]) -> None:
     job = workflow["jobs"]["timing-sensitive"]
     ordinary = workflow["jobs"]["test"]
-    assert job["needs"] == ["test"]
+    assert job["needs"] == ["release-gate", "test"]
     # Runs after failed ordinary shards, but never after a cancelled run. With
     # always() the job started once the cancelled shards finished and ran for up
     # to its 120-minute timeout, ignoring every cancel request (run 42907094408,
@@ -284,6 +286,15 @@ def test_integration_lane_caps_xdist_workers_explicitly() -> None:
     assert _pytest_numprocesses_values(run) == ["2"]
 
 
+def test_integration_step_uses_engine_sweep_exclusion() -> None:
+    jobs = _ci_workflow()["jobs"]
+    integration_args = _pytest_args(_step_run(jobs["integration"], "Run integration tests"))
+    ordinary_args = _pytest_args(_step_run(jobs["test"], "Run tests with coverage"))
+    assert integration_args[integration_args.index("-p") + 1] == "scripts.ci_test_shards"
+    assert "--ci-exclude-engine-long-run" in integration_args
+    assert "--ci-exclude-engine-long-run" not in ordinary_args
+
+
 def test_judge_gates_workflow_mirrors_ci_concurrency_policy() -> None:
     """Policy-gate workflow must not race push and PR runs for one ref."""
     ci_workflow = _ci_workflow()
@@ -365,40 +376,23 @@ def test_override_rate_workflow_surfaces_pass_notice_in_step_summary() -> None:
     assert "Override-rate drift gate" in run
 
 
-def test_integration_job_runs_on_rc_and_release_branch_pushes() -> None:
-    """RC and maintained release pushes must not skip the integration lane."""
-    workflow = _ci_workflow()
-    integration_job = workflow["jobs"]["integration"]
-
-    condition = integration_job["if"]
-
-    assert condition == (
-        "(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && "
-        "(github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || "
-        "startsWith(github.ref, 'refs/heads/RC') || startsWith(github.ref, 'refs/heads/release/')))"
-    )
-
-
 def test_integration_lane_fails_closed_on_real_test_failures() -> None:
-    """A real integration failure must fail the lane.
-
-    The historical ``... || echo "Integration tests skipped (no API keys)"``
-    swallowed *every* non-zero pytest exit — assertion regressions, collection
-    errors, import failures, and infra faults all left the job green, and
-    ``build-push.yaml`` would then build an image off a broken CI run. The lane
-    must propagate real failures and tolerate only pytest's exit code 5 ("no
-    tests collected").
-    """
+    """Integration propagates every pytest status, including exit 5 for an empty selection."""
     workflow = _ci_workflow()
     integration_job = workflow["jobs"]["integration"]
     run = _step_run(integration_job, "Run integration tests")
 
-    # The blanket failure-swallow must be gone.
-    assert "|| echo" not in run
-    # Real failures propagate via the captured status.
-    assert 'exit "$status"' in run
-    # Only "no tests collected" (pytest exit 5) is tolerated as a skip.
-    assert "-eq 5" in run
+    stub = 'uv() { [[ "$1 $2 $3 $4" == "run python -m pytest" ]] || return 99; return "$PYTEST_STATUS"; }'
+    for status in range(6):
+        result = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", f"{stub}\n{run}"],
+            env={**os.environ, "PYTEST_STATUS": str(status)},
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        assert result.returncode == status, (status, result.returncode, result.stdout + result.stderr)
 
 
 def test_xdist_auto_defaults_to_parallel_locally(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -476,16 +470,6 @@ def test_pull_request_workflows_include_release_branches(workflow_path: Path) ->
     assert '"release/**"' in pull_request.group("branches")
 
 
-@pytest.mark.parametrize("workflow_path", (CI_WORKFLOW, CODEQL_WORKFLOW, JUDGE_GATES_WORKFLOW), ids=lambda path: path.name)
-def test_push_workflows_include_release_branches(workflow_path: Path) -> None:
-    """Merged release-branch changes must receive post-merge CI signal."""
-    workflow_text = workflow_path.read_text(encoding="utf-8")
-    push = re.search(r"(?m)^  push:\n    branches: \[(?P<branches>[^]]+)]$", workflow_text)
-
-    assert push is not None, f"{workflow_path.name} must declare push branch filters"
-    assert '"release/**"' in push.group("branches")
-
-
 def test_every_workflow_job_uses_the_declared_self_hosted_pool() -> None:
     """Hosted runners are forbidden; live topology proofs retain their cloud pool."""
     workflow_paths = all_workflow_paths()
@@ -523,7 +507,8 @@ def test_fork_pull_requests_fail_aggregate_statuses_without_checkout(
 ) -> None:
     """Skipped fork jobs cannot make either aggregate status green."""
     job = _workflow(workflow_path)["jobs"][job_name]
-    assert job["if"] == "always()"
+    assert job["if"].startswith("always()")
+    assert all("if" not in step for step in job["steps"])
     assert not any(str(step.get("uses", "")).startswith("actions/checkout@") for step in job["steps"])
     gate = job["steps"][0]
     assert gate["env"]["IS_FORK_PR"] == (
@@ -626,7 +611,7 @@ def test_judge_aggregate_still_requires_successful_override_rate(result: str) ->
     """Removing live judging cannot turn a failed deterministic check green."""
     job = _workflow(JUDGE_GATES_WORKFLOW)["jobs"]["judge-gates-success"]
     run = _step_run(job, "Check all judge gates passed")
-    run = run.replace("${{ needs.check-override-rate.result }}", result)
+    run = _interpolate(run, {"needs": {"check-override-rate": {"result": result}}})
 
     completed = subprocess.run(["bash", "-e", "-c", run], capture_output=True, text=True, check=False, timeout=5)
 
@@ -691,7 +676,7 @@ def _assert_long_run_workflow_contract(workflow: dict[str, Any]) -> None:
     assert set(workflow.get("on", workflow.get(True))) == {"workflow_call"}
     assert "concurrency" not in workflow and "defaults" not in workflow
     assert workflow["permissions"] == {"contents": "read"}
-    assert workflow["env"] == {"UV_VERSION": "0.10.2"}
+    assert workflow["env"] == {"UV_VERSION": "0.10.2", "CI_CHECKOUT_SHA": CHECKOUT_REF}
     assert set(workflow["jobs"]) == {"proof"}
     job = workflow["jobs"]["proof"]
     assert "uses" not in job and "defaults" not in job
@@ -732,7 +717,8 @@ def _assert_long_run_workflow_contract(workflow: dict[str, Any]) -> None:
         "PROOF_NODEID": "${{ matrix.proof-nodeid }}",
         "PROOF_TIMEOUT_SECONDS": "${{ matrix.execution-timeout-seconds }}",
     }
-    assert _step(job, "Checkout code")["with"] == {"path": "${{ env.CI_CHECKOUT_PATH }}", "ref": "${{ github.sha }}", "fetch-depth": 0}
+    assert _step(job, "Checkout code")["with"] == {"path": "${{ env.CI_CHECKOUT_PATH }}", "ref": CHECKOUT_REF, "fetch-depth": 0}
+    assert "Tested SHA: $CI_CHECKOUT_SHA" in _step_run(job, "Explain long-run proof and provisional budgets")
     assert _step(job, "Install dependencies")["run"] == "uv sync --frozen --all-extras"
     assert "Run long-run proof without coverage" not in {step["name"] for step in job["steps"] if "name" in step}
     for covered, name in ((True, "Run long-run proof with coverage"),):
@@ -923,7 +909,9 @@ def test_active_native_proof_result_remains_required(job_name: str, step_name: s
     job = _ci_workflow()["jobs"][job_name]
     assert producer in job["needs"]
     run = _step_run(job, step_name)
-    assert "${{ needs." + producer + ".result }}" in run
-    run = re.sub(r"\$\{\{ needs\.([\w-]+)\.result }}", lambda match: proof_result if match[1] == producer else "success", run)
-    result = subprocess.run(["bash", "-e", "-c", run], capture_output=True, text=True, check=False, timeout=5)
+    assert f"needs.{producer}.result" in run
+    needs = {name: {"result": proof_result if name == producer else "success"} for name in job["needs"]}
+    run = _interpolate(run, {"needs": needs})
+    env = {**os.environ, "RUN_FULL": "true", "INTEGRATION_SKIP_ALLOWED": "false"}
+    result = subprocess.run(["bash", "-e", "-c", run], env=env, capture_output=True, text=True, check=False, timeout=5)
     assert result.returncode == (0 if proof_result == "success" else 1), result.stdout + result.stderr
