@@ -2443,6 +2443,57 @@ async def test_turn_on_an_earlier_release_review_is_refused_before_any_provider_
 
 
 @pytest.mark.asyncio
+async def test_turn_on_an_earlier_release_review_held_by_a_source_is_refused_before_any_provider_call(tmp_path: Path) -> None:
+    """A readable head whose only earlier-release review is on its source is refused like one on a node.
+
+    No node carries a decision review, so the source is the only place the
+    review can be found. The turn refuses the session before the user row is
+    written and before either the ordinary or the recovery provider call.
+    """
+    from unittest.mock import AsyncMock
+
+    from elspeth.web.composer.protocol import ComposerService
+    from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, source_component_id
+    from tests.helpers.earlier_release_reviews import earlier_release_row
+
+    app, service = _make_app(tmp_path)
+    composer = _make_composer_mock()
+    composer.compose_recovery = AsyncMock(
+        spec=ComposerService.compose_recovery, side_effect=AssertionError("the recovery provider call was reached")
+    )
+    app.state.composer_service = composer
+    session = await service.create_session("alice", "Earlier release", "local")
+    data = earlier_release_state_dict()
+    for node in data["nodes"]:
+        rows = node["options"].get(INTERPRETATION_REQUIREMENTS_KEY, [])
+        node["options"][INTERPRETATION_REQUIREMENTS_KEY] = [row for row in rows if row["kind"] != "pipeline_decision"]
+    data["sources"]["source"]["options"][INTERPRETATION_REQUIREMENTS_KEY] = [earlier_release_row()]
+    with fenced_operation_context(app.state.session_engine, str(session.id)) as context:
+        await service.save_composition_state(
+            session.id,
+            CompositionStateData(
+                sources=data["sources"],
+                nodes=data["nodes"],
+                edges=data["edges"],
+                outputs=data["outputs"],
+                metadata_=data["metadata"],
+                is_valid=False,
+            ),
+            provenance="session_seed",
+            session_operation_context=context,
+        )
+    async with _running_job(app, service, session.id, kind="compose_message", content="Remove the shield.") as job:
+        with pytest.raises(UnregisteredStoredDecisionReviewError) as raised:
+            await _run(app, job)
+        assert (await _row(job)).status == "running"
+
+    composer.compose.assert_not_awaited()
+    composer.compose_recovery.assert_not_awaited()
+    assert (raised.value.component_id, raised.value.user_term) == (source_component_id("source"), EARLIER_RELEASE_USER_TERM)
+    assert [message for message in await service.get_messages(session.id, limit=None) if message.role == "user"] == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("damage", ["malformed_sibling_node", "malformed_completion_gates", "unreadable_nodes_column"])
 async def test_turn_on_an_earlier_release_review_in_a_malformed_head_is_refused_before_recovery(tmp_path: Path, damage: str) -> None:
     """The head holds an earlier release's decision review and, elsewhere, graph content this release cannot read.
