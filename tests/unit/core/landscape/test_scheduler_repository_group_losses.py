@@ -35,6 +35,7 @@ from elspeth.contracts.scheduler import GroupLossSpec
 from elspeth.core.landscape import execution_repository
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.group_settlement import GroupSettlementReads
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.scheduler import (
     GroupLossRepository,
@@ -454,10 +455,12 @@ def _replay_sqlite_read(conn: sqlite3.Connection, read: _SqliteRead) -> tuple[li
     return rows, steps
 
 
-def _measure_sqlite_read(db: LandscapeDB, path: Path, read: Callable[[], object]) -> tuple[list[tuple[object, ...]], int]:
+def _measure_sqlite_read(
+    db: LandscapeDB, path: Path, read: Callable[[], object], *, statement_fragment: str = "token_lineage_frames"
+) -> tuple[list[tuple[object, ...]], int]:
     with _capture_sqlite_reads(db) as captured:
         read()
-    [lineage_read] = [entry for entry in captured if "token_lineage_frames" in entry[0]]
+    [lineage_read] = [entry for entry in captured if statement_fragment in entry[0]]
     with closing(sqlite3.connect(path)) as conn:
         return _replay_sqlite_read(conn, lineage_read)
 
@@ -686,6 +689,7 @@ def _seed_group_scans(db: LandscapeDB, member_count: int, *, released: bool) -> 
 
 
 def _group_scan_candidates(factory: RecorderFactory, *, delivery: bool) -> list[tuple[str, str]]:
+    reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
     return list(
         factory.barrier_restore.group_failure_candidates(
             run_id=RUN_ID,
@@ -695,6 +699,7 @@ def _group_scan_candidates(factory: RecorderFactory, *, delivery: bool) -> list[
             scope_opener_nodes=(),
             fork_branch_closers={"outer-right": "outer", "right": "inner", "outer-left": "outer", "left": "inner"},
             enclosing_fork_closers={"inner": "outer"} if delivery else None,
+            check_group_lineage=lambda group_id: reads._check_group_lineage(run_id=RUN_ID, group_id=group_id),
         )
     )
 
@@ -755,6 +760,9 @@ def test_group_scans_match_pre_change_queries(
 def test_group_scan_steps_are_flat_as_branch_grows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, site: str) -> None:
     steps: list[int] = []
     reference_steps: list[int] = []
+    # The delivery proof is batched in the candidate statement. Its per-group
+    # member check runs separately and must read all members.
+    statement_fragment = "AS failure_witness" if site == "delivered-witness" else "token_lineage_frames"
     for member_count in (1, 16):
         path = tmp_path / f"branch-{member_count}.db"
         with LandscapeDB.from_url(f"sqlite:///{path}") as db:
@@ -768,15 +776,40 @@ def test_group_scan_steps_are_flat_as_branch_grows(tmp_path: Path, monkeypatch: 
                 else:
                     assert _group_scan_candidates(factory, delivery=site == "delivered-witness") == []
 
-            _, count = _measure_sqlite_read(db, path, read)
+            _, count = _measure_sqlite_read(db, path, read, statement_fragment=statement_fragment)
             steps.append(count)
             _restore_pre_change_group_scan_indexes(db)
             with _pre_change_group_scan_queries(monkeypatch):
-                _, count = _measure_sqlite_read(db, path, read)
+                _, count = _measure_sqlite_read(db, path, read, statement_fragment=statement_fragment)
             reference_steps.append(count)
 
     assert reference_steps[0] < reference_steps[1], reference_steps
     assert steps[0] == steps[1], steps
+
+
+def test_delivered_group_member_check_work_scales_with_members(tmp_path: Path) -> None:
+    steps = []
+    for member_count in (1, 16):
+        path = tmp_path / f"delivered-{member_count}.db"
+        with LandscapeDB.from_url(f"sqlite:///{path}") as db:
+            _seed_group_scans(db, member_count, released=False)
+            factory = RecorderFactory(db)
+            with _capture_sqlite_reads(db) as captured:
+                assert _group_scan_candidates(factory, delivery=True) == []
+            delivery, members, paths = captured
+            assert "AS failure_witness" in delivery[0]
+            assert _is_group_lineage_read(members[0])
+            assert members[1] == (RUN_ID, "inner-group")
+            expected = {"z-left", "right", *(f"a-desc-{index:02}" for index in range(member_count - 1))}
+            with closing(sqlite3.connect(path)) as conn:
+                member_rows, member_steps = _replay_sqlite_read(conn, members)
+                path_rows, path_steps = _replay_sqlite_read(conn, paths)
+            assert {row[0] for row in member_rows} == expected
+            assert {row[0] for row in path_rows} == expected
+            assert len(path_rows) == 4 + 3 * (member_count - 1)
+            steps.append(member_steps + path_steps)
+
+    assert 0 < steps[1] - steps[0] <= 48 * 15, steps
 
 
 # --- Bound-parameter budget (elspeth-5887 X2) ---------------------------------

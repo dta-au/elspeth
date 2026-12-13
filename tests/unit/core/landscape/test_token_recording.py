@@ -628,6 +628,30 @@ class TestCoalesceTokens:
         assert merged.token_id is not None
         assert merged.row_id == row.row_id
 
+    def test_rejects_non_dense_parent_lineage(self) -> None:
+        db, factory = _setup()
+        with db:
+            row, _root = _make_row(factory)
+            parents = _make_coalesce_parents(factory, row.row_id, ["a", "b"])
+            damaged = parents[1].token_id
+            with db.engine.begin() as conn:
+                updated = conn.execute(
+                    update(token_lineage_frames_table)
+                    .where(token_lineage_frames_table.c.token_id == damaged, token_lineage_frames_table.c.depth == 0)
+                    .values(depth=1)
+                )
+                assert updated.rowcount == 1
+
+            with pytest.raises(AuditIntegrityError, match="non-dense depths") as failure:
+                factory.data_flow.coalesce_tokens(
+                    parent_refs=[TokenRef(token_id=parent.token_id, run_id="run-1") for parent in parents],
+                    row_id=row.row_id,
+                    merged_payload={"merged": True},
+                    merged_contract=_MINIMAL_CONTRACT,
+                    coordination_token=leader_coordination_token(factory, "run-1"),
+                )
+            assert repr(damaged) in str(failure.value)
+
     def test_merged_token_has_join_group_id(self):
         _db, factory = _setup()
         row, _root = _make_row(factory, row_index=0)

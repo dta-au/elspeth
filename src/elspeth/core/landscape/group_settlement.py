@@ -257,6 +257,7 @@ class GroupSettlementReads:
             scope_opener_nodes=tuple(bindings.scope_opener_closers),
             fork_branch_closers=bindings.fork_branch_closers,
             enclosing_fork_closers=bindings.enclosing_fork_closers,
+            check_group_lineage=lambda group_id: self._check_group_lineage(run_id=run_id, group_id=group_id),
         )
         closer_for_frame = partial(self._frame_closer, run_id=run_id, bindings=bindings, restore=restore)
         for closer_name, group_id in candidates:
@@ -481,7 +482,10 @@ class GroupSettlementReads:
         if checked is not None and key in checked:
             return
         members = self._data_flow.group_lineage_token_ids(run_id=run_id, group_id=group_id)
-        self._data_flow.load_lineage_paths(run_id, members)
+        try:
+            self._data_flow.load_lineage_paths(run_id, members)
+        except AuditIntegrityError as error:
+            raise AuditIntegrityError(f"Cannot verify member lineage of group {group_id!r} in run {run_id!r}: {error}") from error
         if checked is not None:
             checked.add(key)
 

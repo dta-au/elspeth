@@ -9,12 +9,16 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from sqlalchemy import select
 
-from elspeth.contracts import RowResult, Token
+from elspeth.contracts import CoalesceName, RowResult, Token
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose
+from elspeth.core.checkpoint.recovery import group_binding_view_from_graph
 from elspeth.core.landscape.data_flow import tokens as data_flow_tokens
+from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.group_settlement import GroupSettlementReads
 from elspeth.engine import processor as engine_processor
 from elspeth.engine.processor import RowProcessor
 from elspeth.engine.work_items import WorkItem
@@ -118,11 +122,13 @@ def _fresh_record(root: Path) -> tuple[object, ...]:
 
 def _resume_from_window(
     root: Path, monkeypatch: pytest.MonkeyPatch, *, losses: frozenset[str], target: str, later_forks_first: bool
-) -> tuple[object, ...] | None:
+) -> None:
+    all_lost = losses == window._ALL_LOST
     run = window._build(root, SinkEffectExecutionPurpose.FRESH)
     try:
         window._interrupt_in_follower_window(run, monkeypatch, losses)
-        run_id = window._assert_cut(run, all_lost=losses == window._ALL_LOST)
+        run_id = window._assert_cut(run, all_lost=all_lost)
+        before = window._ledger(run) if target == "clean" and not all_lost else None
     finally:
         run.db.close()
     token_id = _seed_member_depth(root / "audit.db", run_id, target, later_forks_first=later_forks_first)
@@ -131,11 +137,25 @@ def _resume_from_window(
         if token_id is None:
             admitted, cause = window._resume(resumed, run_id)
             assert admitted, cause
-            return window._record(resumed)
-        with pytest.raises(AuditIntegrityError, match="non-dense depths") as failure:
-            window._resume(resumed, run_id)
-        assert repr(token_id) in str(failure.value)
-        return None
+            if all_lost:
+                assert window._record(resumed) == _fresh_record(root.parent / "control")
+            else:
+                assert before is not None
+                control = window._build(root.parent / "control", SinkEffectExecutionPurpose.FRESH)
+                try:
+                    control.run()
+                    window._assert_preserved(
+                        before,
+                        window._ledger(resumed),
+                        window._ledger(control),
+                        outer_node_id=str(control.graph.get_coalesce_id_map()[CoalesceName("merge_outer")]),
+                    )
+                finally:
+                    control.db.close()
+        else:
+            with pytest.raises(AuditIntegrityError, match="non-dense depths") as failure:
+                window._resume(resumed, run_id)
+            assert repr(token_id) in str(failure.value)
     finally:
         resumed.db.close()
 
@@ -147,16 +167,49 @@ def test_resume_settlement_verifies_member_lineage(
 ) -> None:
     losses = window._ALL_LOST if all_lost else window._PARTIAL_LOST
     monkeypatch.setattr(ValueTransform, "process", window._lose(losses, ValueTransform.process))
-    record = _resume_from_window(tmp_path / "run", monkeypatch, losses=losses, target=target, later_forks_first=later_forks_first)
-    if target == "clean":
-        # Compare partial recovery with a second run cut at the same audit point.
-        expected = (
-            _fresh_record(tmp_path / "control")
-            if all_lost
-            else _resume_from_window(tmp_path / "control", monkeypatch, losses=losses, target="clean", later_forks_first=later_forks_first)
+    _resume_from_window(tmp_path / "run", monkeypatch, losses=losses, target=target, later_forks_first=later_forks_first)
+
+
+@pytest.mark.parametrize("target", ["clean", "witness", "other-member"])
+def test_delivered_parent_loss_checks_candidate_lineage(
+    target: str, later_forks_first: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    losses = window._PARTIAL_LOST
+    monkeypatch.setattr(ValueTransform, "process", window._lose(losses, ValueTransform.process))
+    run = window._build(tmp_path / "run", SinkEffectExecutionPurpose.FRESH)
+    try:
+        assert window._interrupt_in_follower_window(run, monkeypatch, losses)
+        # The cut proves both deep groups failed and their losses reached merge_inner.
+        run_id = window._assert_cut(run, all_lost=False)
+        bindings = group_binding_view_from_graph(run.graph)
+        assert bindings.enclosing_fork_closers is not None
+        assert bindings.enclosing_fork_closers["merge_deep_x"] == "merge_inner"
+        with run.db.connection() as conn:
+            group_id = conn.execute(
+                select(window._frames.c.group_id)
+                .where(window._frames.c.run_id == run_id, window._frames.c.member_key.in_(window._DEEP_ROSTERS["merge_deep_x"]))
+                .distinct()
+            ).scalar_one()
+    finally:
+        run.db.close()
+
+    token_id = _seed_member_depth(run.root / "audit.db", run_id, target, later_forks_first=later_forks_first)
+    resumed = window._build(run.root, SinkEffectExecutionPurpose.RESUME)
+    try:
+        factory = RecorderFactory(resumed.db)
+        reads = GroupSettlementReads(
+            execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler, memoize_lineage_for_pass=True
         )
-        assert record is not None
-        assert record == expected
+        if token_id is None:
+            candidates = reads.failed_groups(run_id=run_id, bindings=bindings, restore=factory.barrier_restore)
+            assert [candidate.closer_name for candidate in candidates] == ["merge_inner"]
+        else:
+            with pytest.raises(AuditIntegrityError, match="non-dense depths") as failure:
+                reads.failed_groups(run_id=run_id, bindings=bindings, restore=factory.barrier_restore)
+            assert repr(group_id) in str(failure.value)
+            assert repr(token_id) in str(failure.value)
+    finally:
+        resumed.db.close()
 
 
 @pytest.mark.parametrize("target", ["clean", "witness", "other-member"])

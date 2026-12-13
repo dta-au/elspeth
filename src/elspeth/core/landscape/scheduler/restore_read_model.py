@@ -22,7 +22,7 @@ than re-deriving the join independently.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any, Protocol
@@ -1078,8 +1078,9 @@ class BarrierRestoreReadModel:
         scope_opener_nodes: Sequence[str],
         fork_branch_closers: Mapping[str, str],
         enclosing_fork_closers: Mapping[str, str] | None,
+        check_group_lineage: Callable[[str], None],
     ) -> Iterator[tuple[str, str]]:
-        """Yield failure keys in bounded pages, pruning durable settlement evidence in SQL."""
+        """Yield failure keys in bounded pages, checking lineage before pruning delivered losses."""
         failures = collector_group_failures_table
         coalesce_candidates = (
             select(group_losses_table.c.closer_name, group_losses_table.c.group_id)
@@ -1101,6 +1102,7 @@ class BarrierRestoreReadModel:
             .order_by(candidates.c.closer_name, candidates.c.group_id)
             .limit(_FAILURE_CANDIDATE_BATCH_SIZE)
         )
+        delivered: ColumnElement[bool] | None = None
         if enclosing_fork_closers:
             delivered = self._has_delivered_enclosing_loss(
                 run_id=run_id,
@@ -1123,9 +1125,7 @@ class BarrierRestoreReadModel:
                     .correlate(candidates)
                     .exists()
                 )
-                query = query.where(or_(~delivered, claims_empty))
-            else:
-                query = query.where(~delivered)
+                delivered = and_(~claims_empty, delivered)
         if coalesce_closer_nodes and fork_branch_closers:
             query = query.where(
                 ~self._has_released_coalesce_candidate(
@@ -1150,10 +1150,16 @@ class BarrierRestoreReadModel:
                 .correlate(candidates)
                 .exists()
             )
+        if delivered is not None:
+            query = query.add_columns(delivered.label("delivered"))
         page = self._ops.execute_fetchall(query)
         while page:
             for row in page:
-                yield str(row.closer_name), str(row.group_id)
+                group_id = str(row.group_id)
+                if delivered is not None and row.delivered:
+                    check_group_lineage(group_id)
+                    continue
+                yield str(row.closer_name), group_id
             if len(page) < _FAILURE_CANDIDATE_BATCH_SIZE:
                 return
             page = self._ops.execute_fetchall(query.where(key > (page[-1].closer_name, page[-1].group_id)))
@@ -1236,7 +1242,7 @@ class BarrierRestoreReadModel:
     def _has_delivered_enclosing_loss(
         *, run_id: str, candidates: Subquery, fork_branch_closers: Mapping[str, str], enclosing_fork_closers: Mapping[str, str]
     ) -> Exists:
-        """Prune only when the configured parent fork, its witness and the ledger agree."""
+        """Find delivery evidence for a candidate whose member lineage still needs checking."""
         records = group_records_table
         own_frame = token_lineage_frames_table.alias("failure_witness")
         ancestor = token_lineage_frames_table.alias("ancestor_frame")
@@ -1810,6 +1816,14 @@ class BarrierRestoreReadModel:
             parent_ids = {str(row.parent_token_id) for row in child_rows}
             if len(parent_ids) != 1 or not parent_ids.issubset(frozenset(member_ids)):
                 raise AuditIntegrityError(f"Committed aggregation residual batch {batch_id!r} has divergent child parentage")
+            # Restore reconstructs a continuation for each of these named children.
+            # A matching EXPAND frame alone does not validate the child's mint path.
+            try:
+                self._load_lineage_paths(run_id, [str(row.token_id) for row in child_rows])
+            except AuditIntegrityError as error:
+                raise AuditIntegrityError(
+                    f"Committed aggregation residual batch {batch_id!r}, group {batch_row.expansion_group_id!r}: {error}"
+                ) from error
 
             children: list[CommittedAggregationChild] = []
             for row in child_rows:
