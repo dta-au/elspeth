@@ -50,6 +50,10 @@ with a full report), alerts whose inputs could not be read become `unknown`. Aft
 tool crash, `ALERTS.tsv` is left as it was (the next run reads it as its baseline)
 and `REPORT.md` is the stub.
 
+`LANDING-BASE-STALE` alerts when the landing HEAD and the line tip diverge from
+a shared merge base. The landing was prepared on an older line tip. If they
+have no merge base, the scheduler reports both tips and exits 3.
+
 `branch-drift.sh --register FILE [--repo PATH] [--line REF]`
 
 | Flag | Default and refusals |

@@ -13,6 +13,8 @@ FLAGS
   --landing-wt PATH  the worktree holding a landing merge in flight (the line-to-be). No default: absent, the report
                      says "landing worktree: not given" and nothing is measured against a line-to-be. Given but not a
                      directory, or not the top of a git worktree whose HEAD resolves: exit 2.
+                     LANDING-BASE-STALE alerts when HEAD diverges from the line with a shared merge base. Unrelated
+                     histories make the measurement incomplete (exit 3).
   --runs-glob GLOB   the landing runs' results.txt files. No default: absent, the report says the windows are not
                      measured. Given, the report states how many files matched.
   --tmp DIR          private scratch space (default ~/.pt/scheduler), created if absent. Each run works in its own
@@ -678,8 +680,18 @@ def measure(a, now):
     ltb = None
     if a.landing_wt and os.path.isdir(a.landing_wt):
         h = subprocess.run(["git", "-C", a.landing_wt, "rev-parse", "HEAD"], capture_output=True, text=True)
-        if h.returncode == 0 and h.stdout.strip() != line and g.is_anc(line, h.stdout.strip()):
-            ltb = h.stdout.strip()
+        landing = h.stdout.strip()
+        if h.returncode == 0 and landing != line:
+            if g.is_anc(line, landing):
+                ltb = landing
+            elif not g.is_anc(landing, line):
+                info["landing_diverged"] = True
+                tips = f"landing HEAD {landing[:10]} and line tip {line[:10]}"
+                if g.run("merge-base", line, landing, ok=(0, 1)).returncode == 0:
+                    alert("LANDING-BASE-STALE", "landing", f"{tips}: the landing was prepared on an older line tip")
+                else:
+                    P.append(("git", f"{tips} have no merge base"))
+                    failed.add("git")
     info["line_to_be"] = ltb
     line_fp = set(g.out("rev-list", "--first-parent", line).split())  # once per run: landed_on's chain for the line
     ltb_fp = set(g.out("rev-list", "--first-parent", ltb).split()) if ltb else set()
@@ -1270,11 +1282,13 @@ def main():
 
 
 def report(a, sched, now, run_id, code, P, cur, info, trans):
+    ltb = info.get("line_to_be")
+    landing_label = ltb[:10] if ltb else ("none" if info.get("landing_diverged") else "none (no landing merge in flight)")
     L = [
         "# SCHEDULER REPORT (generated; do not edit)",
         "",
         f"- run {run_id} at {now.isoformat(timespec='seconds')}; exit {code}",
-        f"- line {str(info.get('line'))[:10]}; line-to-be {str(info.get('line_to_be'))[:10] if info.get('line_to_be') else 'none (no landing merge in flight)'}",
+        f"- line {str(info.get('line'))[:10]}; line-to-be {landing_label}",
     ]
     if a.landing_wt is None:
         L.append("- landing worktree: not given (--landing-wt absent; nothing measured against a line-to-be)")
@@ -1349,6 +1363,7 @@ def report(a, sched, now, run_id, code, P, cur, info, trans):
         "## Legend",
         "",
         "- A `capacity` edge orders packages built by the same owner. The first lands or frees the owner before the second starts.",
+        "- `LANDING-BASE-STALE` means the landing HEAD and the line tip diverged from a shared base.",
         "- `STOOD-DOWN` is informational. Tip checks and `APPROACH` window checks still apply while the lane is stood down.",
         f"- `STATUS-STALE` applies only to `unknown` ETAs on unlanded branches after {STALE_MIN} minutes.",
         "- landed = merged onto the line through a merge (not on its first-parent chain), or recorded LANDED in §2; bare ancestry is not a landing.",

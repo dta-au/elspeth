@@ -1096,6 +1096,27 @@ def _(c):
     return rc1 == 0 and tag in absent and rc2 == 0 and tag not in given, f"rc={rc1},{rc2} absent-tagged={tag in absent}"
 
 
+@case("stale-landing-base-exit1-names-both-tips")
+def _(c):
+    landing = git(c.repo, "commit-tree", f"{LINE0}^{{tree}}", "-p", LINE0, "-m", "landing from the old line")
+    git(c.land, "checkout", "-q", "--detach", landing)
+    line = commit_on(c.repo, "integration/test", {"line.txt": "line advances\n"}, "advance line")
+    rc = c.run()
+    detail = c.alerts.get("LANDING-BASE-STALE", {}).get("detail", "")
+    expected = f"landing HEAD {short(landing)} and line tip {short(line)}: the landing was prepared on an older line tip"
+    ok = rc == 1 and "LANDING-BASE-STALE" in c.open_keys() and detail == expected
+    return ok, f"rc={rc} detail={detail!r}"
+
+
+@case("unrelated-landing-history-exit3-names-both-tips")
+def _(c):
+    landing = git(c.repo, "commit-tree", f"{LINE0}^{{tree}}", "-m", "unrelated landing")
+    git(c.land, "checkout", "-q", "--detach", landing)
+    rc = c.run()
+    expected = f"landing HEAD {short(landing)} and line tip {short(LINE0)} have no merge base"
+    return rc == 3 and expected in c.err, f"rc={rc} err={c.err.strip()!r}"
+
+
 @case("K81-runs-glob-absent-is-not-measured-and-given-counts-its-matches")
 def _(c):
     rc1 = c.run(omit=("--runs-glob",))
