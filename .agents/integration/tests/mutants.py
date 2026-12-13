@@ -292,6 +292,18 @@ MUT = [
         "if not a.check and os.path.isdir(sched):",
         "if False:",
     ),
+    (
+        "M55 section G is not folded into alerts",
+        "K93-drift-g-entry-folds-into-alert",
+        'for s in "ABCDEFG":',
+        'for s in "ABCDEF":',
+    ),
+    (
+        "M56 a drift report without section G is accepted",
+        "K94-drift-report-missing-only-g-exit3",
+        'missing = [s for s in "PABCDEFGMI" if s not in sections]',
+        'missing = [s for s in "PABCDEFMI" if s not in sections]',
+    ),
 ]
 
 # (name, control case in drift_controls.py, anchor in branch-drift.sh, replacement). landed_on()'s "recorded LANDED"
@@ -326,6 +338,84 @@ DRIFT_MUT = [
         "D23-flag-with-no-value-or-an-empty-value-exit2",
         'if [ -z "$2" ]; then',
         "if false; then",
+    ),
+    (
+        "DM6 a known name prefix covers a dirty detached worktree",
+        "D33-known-name-prefix-does-not-cover-dirty-detached-worktree",
+        "elif name not in known6:",
+        "elif not any(name.startswith(known) for known in known6):",
+    ),
+    (
+        "DM7 a malformed known line is accepted",
+        "D29-malformed-known-line-exit3-names-line",
+        """P.append(f'line {i} (§6): a Known: line not of the form "Known: <worktree> DETACHED …": {l[:60]!r}')""",
+        "pass",
+    ),
+    (
+        "DM8 failed git status is treated as clean",
+        "D42-present-detached-worktree-status-failure-exit3-names-path",
+        'P.append(f"detached worktree {path}: git status failed (exit {status.returncode}): {status.stderr.strip()[:120]}")',
+        "pass",
+    ),
+    (
+        "DM9 the main checkout is checked for dirty detached drift",
+        "D34-dirty-detached-main-checkout-is-silent",
+        "for path, wt_head, detached, prunable in worktrees[1:] if detached",
+        "for path, wt_head, detached, prunable in worktrees if detached",
+    ),
+    (
+        "DM10 untracked status follows git config",
+        "D35-untracked-file-counts-with-status-config-disabled",
+        ', "--untracked-files=all"',
+        "",
+    ),
+    (
+        "DM11 only a numbered heading ends the section",
+        "D36-known-line-under-unnumbered-heading-does-not-cover-worktree",
+        '        if l.startswith("## "):\n            m = re.match(r"^## (\\d+)\\.", l)\n            sect = int(m.group(1)) if m else None',
+        '        m = re.match(r"^## (\\d+)\\.", l)\n        if m:\n            sect = int(m.group(1))',
+    ),
+    (
+        "DM12 known lines count outside section 6",
+        "D37-known-line-under-later-numbered-heading-does-not-cover-worktree",
+        'if sect == 6 and l.startswith("Known:"):',
+        'if l.startswith("Known:"):',
+    ),
+    (
+        "DM13 every worktree is treated as detached",
+        "D38-dirty-worktree-on-registered-branch-is-silent",
+        '"detached" in fields',
+        "True",
+    ),
+    (
+        "DM14 detached marker accepts a suffix",
+        "D39-known-line-without-detached-terminator-exit3-names-line",
+        "(?=[ ,]|$)",
+        "",
+    ),
+    (
+        "DM15 known worktree names are not validated",
+        "D40-known-line-with-invalid-name-exit3-names-line",
+        "if not known or not NAME.fullmatch(known.group(1)):",
+        "if not known:",
+    ),
+    (
+        "DM16 shared detached worktree names are accepted",
+        "D41-shared-detached-name-reports-both-dirty-worktrees",
+        "if k > 1:",
+        "if False:",
+    ),
+    (
+        "DM17 prunable worktrees are sent to git status",
+        "D31-removed-detached-worktree-exit1-reports-prune",
+        'prunable = any(field == "prunable" or field.startswith("prunable ") for field in fields)',
+        "prunable = False",
+    ),
+    (
+        "DM18 git status ignores untracked paths",
+        "D35-untracked-file-counts-with-status-config-disabled",
+        '"--untracked-files=all"',
+        '"--untracked-files=no"',
     ),
 ]
 

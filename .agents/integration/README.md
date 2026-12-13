@@ -8,7 +8,7 @@ the image, and the default `pytest tests/` selection does not reach it.
 | Tool | What it does |
 |---|---|
 | `scheduler.py` | Landing scheduler. Reads the branch and work-package registers and the `scheduler/*.tsv` side files, runs trial merges in a private object store, and writes `REPORT.md`, `ALERTS.tsv`, `TRANSITIONS.txt` and `last-run.json` into `<lane>/scheduler/`. |
-| `branch-drift.sh` | Compares `BRANCH-REGISTER.md` with git (local branches and the worktrees on them) and writes `BRANCH-DRIFT.md` beside the register. The scheduler runs it on a private copy of the register and folds its sections in as `DRIFT-*` alerts. |
+| `branch-drift.sh` | Compares `BRANCH-REGISTER.md` with local branches and worktrees and writes `BRANCH-DRIFT.md` beside the register. The scheduler runs it on a private copy of the register and folds its sections in as `DRIFT-*` alerts. |
 
 The inputs and the exit codes are described in each tool's own header
 (`scheduler.py --help`, the comment block at the top of `branch-drift.sh`).
@@ -63,8 +63,26 @@ have no merge base, the scheduler reports both tips and exits 3.
 | `--repo PATH` | As for the scheduler. |
 | `--line REF` | As for the scheduler. |
 
-Exit: 0 no drift; 1 drift (sections A-F have entries); 2 usage; 3 the report is
-incomplete (section P). Sections M and I never change the exit code.
+Exit 0 means no drift, 1 means drift (sections A-G have entries), 2 means a usage
+error, and 3 means the report is incomplete (section P). Sections M and I never
+change the exit code.
+
+Section G lists dirty detached worktrees outside the main checkout whose exact
+name has no §6 entry of the form `Known: <worktree-name> DETACHED`, with a space,
+comma, or end of line after `DETACHED`. Untracked files always count, whatever
+the git config says. A dirty detached worktree whose directory name another
+detached worktree shares is listed whatever §6 says, since one name cannot
+identify it. A detached worktree whose directory is gone (git marks it
+prunable) is listed too, with how to prune it. A `git status` that fails on a
+worktree that is still present makes the report incomplete (exit 3).
+
+Known limits: a locked detached worktree is not yet distinguished. Git never
+marks a locked worktree prunable, so one whose directory is removed makes the
+report incomplete (exit 3), and a prunable worktree whose directory still
+exists is reported as gone. A locked detached worktree inside the main
+checkout whose `.git` file is deleted is read as CLEAN even with uncommitted
+work: git status climbs to the main checkout. None of these cases existed as of
+2026-12-14 (no locked worktrees).
 
 ## The lane folder
 
@@ -95,9 +113,8 @@ onto it) sits on the first-parent chain and counts as landed only once it is
 recorded. Both tools apply this rule;
 `branch-drift.sh` reports a branch on the chain in section I, not as landed.
 
-A detached worktree has no branch to record, so it keeps the plain ancestor test
-(`scripts/worktree-cleanup.sh` treats it as landed when its HEAD is an ancestor of
-the base), and `branch-drift.sh` does not compare detached worktrees.
+For detached worktrees, `scripts/worktree-cleanup.sh` treats a worktree as landed
+when its HEAD is an ancestor of the base.
 
 ## Tests
 

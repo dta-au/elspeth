@@ -52,7 +52,7 @@ INPUTS (all fail-closed: a row that cannot be fully read is exit 3, naming the f
                              Only "unknown" ETAs on unlanded branches are subject to STATUS-STALE.
   <lane>/scheduler/pins.tsv  pin classes; kinds: soft | broad | hard | info.
   --drift                    run on a private copy of BRANCH-REGISTER.md; its sections fold in as DRIFT-*. An exit 0 or
-                             1 requires BRANCH-DRIFT.md with section headers P, A-F, M and I. A missing report or
+                             1 requires BRANCH-DRIFT.md with section headers P, A-G, M and I. A missing report or
                              section makes the measurement incomplete (exit 3).
 OUTPUTS (<lane>/scheduler/): REPORT.md, ALERTS.tsv (current), TRANSITIONS.txt (append-only, created on the first
   transition; only new / changed / cleared), last-run.json. With --check: nothing (see the flag).
@@ -607,7 +607,7 @@ def run_drift(drift, repo, line, tmp, reg):
                 sections[cur].append(ln[2:])
     fault = None
     if r.returncode in (0, 1):
-        missing = [s for s in "PABCDEFMI" if s not in sections]
+        missing = [s for s in "PABCDEFGMI" if s not in sections]
         if not os.path.isfile(out):
             fault = f"branch-drift.sh exit {r.returncode} but wrote no BRANCH-DRIFT.md"
         elif missing:
@@ -861,7 +861,7 @@ def measure(a, now):
         for x in [drift_fault] if drift_fault else (sect.get("P") or [f"branch-drift.sh failed (exit {drift_rc})"]):
             P.append(("drift", x))
     else:
-        for s in "ABCDEF":
+        for s in "ABCDEFG":
             for x in sect.get(s, []):
                 nm = re.search(r"`([^`]+)`", x)
                 k = f"DRIFT-{s}:{nm.group(1) if nm else hashlib.sha1(x.encode()).hexdigest()[:10]}"
