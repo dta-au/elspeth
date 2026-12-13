@@ -768,7 +768,9 @@ def _(c):
 def _(c):
     import datetime as _dt
 
-    nowt = _dt.datetime.fromisoformat(NOW).timestamp()
+    # the case's now is 10 days after the moment it runs, so the wall clock and the injected clock always differ by days
+    kn = (_dt.datetime.now(_dt.UTC) + _dt.timedelta(days=10)).replace(microsecond=0).astimezone()
+    nowt = kn.timestamp()
     runs = [
         ("r1", "start=10:00:00", "end=10:24:00", 0, 1, True),
         ("r2", "start=10:30:00", "end=10:55:00", 0, 1, True),
@@ -787,7 +789,7 @@ def _(c):
             write(os.path.join(d, "chain.exit"), f"exit={ex}\n")
         mt = nowt - (600 if name == "live" else (3 * 3600 if name == "dead" else 7200))
         os.utime(os.path.join(d, "results.txt"), (mt, mt))
-    c.run()
+    c.run(now=kn.isoformat())
     lr = json.loads(read(os.path.join(c.lane, "scheduler", "last-run.json")))
     rep = read(os.path.join(c.lane, "scheduler", "REPORT.md"))
     w = lr["windows"]
