@@ -270,7 +270,10 @@ cython_debug/
 # Node / frontend
 # ---------------------------------------------------------------------------
 .node_modules
-node_modules/
+# No trailing slash: "node_modules/" matches only a directory, and a worktree's
+# node_modules is often a symlink to the main checkout's (worktree-cleanup.sh
+# --link-node-modules).
+node_modules
 *.tsbuildinfo
 # Playwright artefacts (traces, reports, disposable backend data, saved auth).
 src/elspeth/web/frontend/test-results/

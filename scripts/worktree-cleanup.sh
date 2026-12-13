@@ -30,7 +30,10 @@
 #   3. Flags NO-VENV on present worktrees that lack the `.venv` symlink back to
 #      the main checkout (AGENTS.md "Worktrees live under .claude/worktrees").
 #      A missing link makes subprocess tests fail as ordinary assertion errors;
-#      --link-venv repairs it.
+#      --link-venv repairs it. --link-node-modules links the frontend's
+#      src/elspeth/web/frontend/node_modules from the main checkout, only where
+#      the worktree's package-lock.json is byte-identical to the main checkout's
+#      (without it the browser tests fail as file-not-found).
 #
 # Safety rules baked in (each one is a past incident):
 #   - never `git worktree remove --force` on a present tree: a DIRTY tree is
@@ -96,6 +99,7 @@
 #   scripts/worktree-cleanup.sh --execute           # prune MISSING, remove REMOVABLE
 #   scripts/worktree-cleanup.sh --execute --delete-branches
 #   scripts/worktree-cleanup.sh --execute --link-venv   # ONLY link .venv; removes nothing
+#   scripts/worktree-cleanup.sh --execute --link-node-modules --branch fix/x   # ONLY link frontend deps
 #   scripts/worktree-cleanup.sh --path '*/p4-*'     # restrict to matching paths
 #   scripts/worktree-cleanup.sh --branch fix/x --branch fix/y   # restrict to these branches
 #   scripts/worktree-cleanup.sh --base origin/main  # "landed" relative to another ref
@@ -122,13 +126,24 @@
 #                        NO-VENV worktrees and do nothing else (no prune, no
 #                        removal, no branch deletion); refused together with
 #                        --delete-branches, --discard-ignored or --superseded
+#   --link-node-modules  repair-only mode (combinable with --link-venv): symlink
+#                        $MAIN/src/elspeth/web/frontend/node_modules into each
+#                        selected worktree that has a frontend package.json and
+#                        no node_modules (a dangling link is replaced). Refused
+#                        (exit 2, nothing done) when any such worktree's
+#                        package-lock.json is not byte-identical to the main
+#                        checkout's, when a worktree's existing link sits beside
+#                        a different lock, or when the main checkout has no
+#                        node_modules directory. An existing node_modules
+#                        directory is never touched. Narrow with --path/--branch.
 #   --quiet              print only actions and the summary, not the full table
 #   -h, --help
 #
 # Exit codes:
 #   0  report printed (dry-run) or every requested action succeeded
 #   1  at least one action failed (the rest were still attempted)
-#   2  usage error or preconditions not met (including a filter that matches nothing)
+#   2  usage error or preconditions not met (including a filter that matches nothing,
+#      and a --link-node-modules lock mismatch)
 #
 # Idempotent: a second run after --execute finds nothing MISSING or REMOVABLE.
 # A FILTERED rerun is the exception by design: once --path's worktree or
@@ -145,6 +160,7 @@ PATH_GLOB=""
 DELETE_BRANCHES=0
 DISCARD_IGNORED=0
 LINK_VENV=0
+LINK_NODE=0
 QUIET=0
 declare -A BRANCH_FILTER=()
 
@@ -160,6 +176,7 @@ while [ $# -gt 0 ]; do
         --delete-branches) DELETE_BRANCHES=1 ;;
         --discard-ignored) DISCARD_IGNORED=1 ;;
         --link-venv) LINK_VENV=1 ;;
+        --link-node-modules) LINK_NODE=1 ;;
         --quiet) QUIET=1 ;;
         -h|--help) usage; exit 0 ;;
         *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -169,10 +186,11 @@ done
 
 # --link-venv is a repair-only mode: it never removes anything. A request that
 # also names a removal option is refused rather than half-honoured.
-if [ "$LINK_VENV" = 1 ] && { [ "$DELETE_BRANCHES" = 1 ] || [ "$DISCARD_IGNORED" = 1 ] || [ -n "$SUPERSEDED_FILE" ]; }; then
-    echo "--link-venv only repairs .venv links and removes nothing; run removal (--delete-branches, --discard-ignored, --superseded) separately" >&2
+if { [ "$LINK_VENV" = 1 ] || [ "$LINK_NODE" = 1 ]; } && { [ "$DELETE_BRANCHES" = 1 ] || [ "$DISCARD_IGNORED" = 1 ] || [ -n "$SUPERSEDED_FILE" ]; }; then
+    echo "--link-venv and --link-node-modules repair links only: a repair run removes nothing; run removal (--delete-branches, --discard-ignored, --superseded) separately" >&2
     exit 2
 fi
+FRONTEND=src/elspeth/web/frontend
 
 # The glob is matched against ABSOLUTE worktree paths, so a relative one such as
 # `.claude/worktrees/x` could only ever match nothing — a filtered run that looks
@@ -274,7 +292,7 @@ in_use() {
 #   <blank line>
 # ---------------------------------------------------------------------------
 declare -a ROWS=()          # "CLASS|AHEAD|VENV|BRANCH|PATH"
-declare -a MISSING=() REMOVABLE=() NOVENV=()
+declare -a MISSING=() REMOVABLE=() NOVENV=() PRESENT=()
 declare -A BRANCH_OF=() IGNORED_OF=() SUPERSEDED_WT=() CHECKED_OUT=()
 
 PATH_MATCHED=0
@@ -305,6 +323,7 @@ flush() {
     else
         # present worktree: venv status is independent of the class
         if [ -e "$wt/.venv" ]; then venv="ok"; else venv="NO-VENV"; NOVENV+=("$wt"); fi
+        PRESENT+=("$wt")
         if [ "$locked" = 1 ]; then
             class="LOCKED"
         elif in_use "$wt"; then
@@ -328,6 +347,12 @@ flush() {
             # symlink, keeps it counted.
             if [ -f "$wt/.env" ] && [ ! -L "$wt/.env" ] && [ ! -s "$wt/.env" ]; then
                 ignored="$(grep -vx '\.env' <<<"$ignored" || true)"
+            fi
+            # A SYMLINKED frontend node_modules (--link-node-modules) is a link to
+            # the main checkout's deps, like the .venv link: removing the worktree
+            # unlinks it and leaves its target alone. A real directory stays counted.
+            if [ -L "$wt/$FRONTEND/node_modules" ]; then
+                ignored="$(grep -vx "$FRONTEND/node_modules" <<<"$ignored" || true)"
             fi
             if [ "$st_ok" = 0 ]; then
                 class="UNKNOWN"
@@ -408,7 +433,7 @@ if [ "$FILTERED" = 1 ]; then
     echo "filter        :$([ -n "$PATH_GLOB" ] && printf ' --path %s' "$PATH_GLOB")$(for b in "${!BRANCH_FILTER[@]}"; do printf ' --branch %s' "$b"; done | sort -u)   (every action is limited to it)"
 fi
 [ -n "$SUPERSEDED_FILE" ] && echo "superseded    : ${#SUPERSEDED[@]} verdict(s) from $SUPERSEDED_FILE"
-echo "mode          : $([ "$EXECUTE" = 1 ] && echo EXECUTE || echo DRY-RUN)$([ "$LINK_VENV" = 1 ] && echo ' (link-venv only: nothing is removed)')"
+echo "mode          : $([ "$EXECUTE" = 1 ] && echo EXECUTE || echo DRY-RUN)$([ "$LINK_VENV" = 1 ] && echo ' (link-venv only: nothing is removed)')$([ "$LINK_NODE" = 1 ] && echo ' (link-node-modules only: nothing is removed)')"
 echo
 
 if [ "$QUIET" = 0 ]; then
@@ -443,18 +468,50 @@ act() {
     fi
 }
 
-if [ "$LINK_VENV" = 1 ]; then
-    # Repair-only mode: create missing .venv links and stop. No prune, no
-    # worktree removal, no branch deletion — a fresh lane tree at the base tip
-    # classifies as REMOVABLE, and repairing its venv must not delete it.
-    for w in "${NOVENV[@]}"; do
+if [ "$LINK_VENV" = 1 ] || [ "$LINK_NODE" = 1 ]; then
+    # Repair-only modes: create missing links and stop. No prune, no worktree
+    # removal, no branch deletion — a fresh lane tree at the base tip
+    # classifies as REMOVABLE, and repairing its links must not delete it.
+    declare -a NODE_LINK=() NODE_REFUSED=()
+    if [ "$LINK_NODE" = 1 ]; then
+        # Decided in full BEFORE any action, so a refusal changes nothing.
+        NM_SRC="$MAIN/$FRONTEND/node_modules"
+        MAIN_LOCK="$MAIN/$FRONTEND/package-lock.json"
+        if [ ! -d "$NM_SRC" ] || [ -L "$NM_SRC" ] || [ ! -f "$MAIN_LOCK" ]; then
+            echo "--link-node-modules: the main checkout has no $FRONTEND/node_modules directory or no package-lock.json beside it; install the deps there first" >&2
+            exit 2
+        fi
+        for w in "${PRESENT[@]}"; do
+            [ -f "$w/$FRONTEND/package.json" ] || continue      # no frontend in this tree
+            nm="$w/$FRONTEND/node_modules"
+            if [ -L "$nm" ] && [ -d "$nm" ]; then               # an existing, working link
+                cmp -s "$w/$FRONTEND/package-lock.json" "$MAIN_LOCK" \
+                    || NODE_REFUSED+=("$w: already linked, but its package-lock.json differs from the main checkout's")
+                continue
+            fi
+            if [ -e "$nm" ] && [ ! -L "$nm" ]; then continue; fi  # a real directory: never touched
+            if cmp -s "$w/$FRONTEND/package-lock.json" "$MAIN_LOCK"; then NODE_LINK+=("$w")
+            else NODE_REFUSED+=("$w: its package-lock.json is missing or differs from the main checkout's"); fi
+        done
+        if [ ${#NODE_REFUSED[@]} -gt 0 ]; then
+            for r in "${NODE_REFUSED[@]}"; do echo "refused: $r" >&2; done
+            echo "--link-node-modules links only where package-lock.json is byte-identical to the main checkout's; nothing was done. Narrow the run with --path/--branch, or install that worktree's own deps" >&2
+            exit 2
+        fi
+    fi
+    [ "$LINK_VENV" = 1 ] && for w in "${NOVENV[@]}"; do
         # A dangling symlink (target moved) is replaced; a real directory is left alone,
         # because a worktree with its own venv is a deliberate choice, not a defect.
         if [ -L "$w/.venv" ]; then act "rm dangling $w/.venv" rm -f "$w/.venv"; fi
         [ -d "$w/.venv" ] && continue
         act "ln -s $MAIN/.venv $w/.venv" ln -s "$MAIN/.venv" "$w/.venv"
     done
-    if [ "$EXECUTE" = 0 ] && [ ${#NOVENV[@]} -gt 0 ]; then
+    for w in "${NODE_LINK[@]}"; do
+        nm="$w/$FRONTEND/node_modules"
+        if [ -L "$nm" ]; then act "rm dangling $nm" rm -f "$nm"; fi   # only a link reaches here
+        act "ln -s $NM_SRC $nm" ln -s "$NM_SRC" "$nm"
+    done
+    if [ "$EXECUTE" = 0 ] && { { [ "$LINK_VENV" = 1 ] && [ ${#NOVENV[@]} -gt 0 ]; } || [ ${#NODE_LINK[@]} -gt 0 ]; }; then
         echo
         echo "dry-run: re-run with --execute to apply the actions above"
     fi
