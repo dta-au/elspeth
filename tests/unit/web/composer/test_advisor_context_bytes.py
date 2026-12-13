@@ -1,4 +1,4 @@
-"""Pin the rendered bytes of each internal advisor request shape.
+"""Pin the rendered bytes of selected representative internal advisor request shapes.
 
 Each shape is built by hand to mirror what the tool and checkpoint producers
 build. The pins are the provider message and the prompt-guard parts of each

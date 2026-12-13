@@ -68,7 +68,9 @@ def test_changed_fields_reports_every_state_payload_section() -> None:
         assert full_payload[section] != empty_payload[section], f"give the {section} section a value in this fixture"
         emptied = CompositionState.from_dict({**full_payload, section: empty_payload[section]})
         changed = _changed_fields(full, emptied)
-        assert changed, f"_changed_fields does not report a change to the {section} section"
+        assert any(path == section or path.startswith(f"{section}.") for path in changed), (
+            f"_changed_fields does not report a content change to the {section} section"
+        )
         assert all(path in {section, f"{section}_order"} or path.startswith(f"{section}.") for path in changed), changed
 
 

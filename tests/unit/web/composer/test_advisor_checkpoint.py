@@ -7143,10 +7143,13 @@ def test_checkpoint_evidence_identity_hashes_the_unbounded_summary(make_service,
 
 
 @pytest.mark.parametrize("headroom", [-1, 0, 1])
-def test_checkpoint_optional_render_boundary_uses_framing_and_escaping(simple_state, headroom: int):
+def test_checkpoint_optional_render_boundary_uses_framing_and_escaping(simple_state: CompositionState, headroom: int) -> None:
     """The production fitter measures optional prose as rendered: redacted, escaped and framed."""
     from elspeth.web.composer.advisor_context import (
+        AdvisorContextRequest,
+        AdvisorSummaryParts,
         advisor_checkpoint_summary_chars,
+        build_advisor_user_message,
         fit_advisor_checkpoint_summary,
     )
 
@@ -7164,22 +7167,27 @@ def test_checkpoint_optional_render_boundary_uses_framing_and_escaping(simple_st
         ).snapshot(),
     )
 
-    def with_parts(parts):
+    def with_parts(parts: AdvisorSummaryParts) -> AdvisorContextRequest:
         return dataclass_replace(arguments, schema_excerpt="".join(part.text for part in parts.values), summary_parts=parts)
 
-    def text(parts) -> str:
+    def text(parts: AdvisorSummaryParts) -> str:
         return "".join(part.text for part in parts.values)
 
     full = fit_advisor_checkpoint_summary(state, arguments, 10**9)
     required = fit_advisor_checkpoint_summary(state, arguments, 0)
     assert "Intent (stated)" in text(full) and "Intent (stated)" not in text(required)
-    optional_chars = advisor_checkpoint_summary_chars(with_parts(full)) - advisor_checkpoint_summary_chars(with_parts(required))
+    full_request = with_parts(full)
+    required_request = with_parts(required)
+    required_chars = advisor_checkpoint_summary_chars(required_request)
+    optional_chars = advisor_checkpoint_summary_chars(full_request) - required_chars
+    rendered_optional_chars = len(build_advisor_user_message(full_request)) - len(build_advisor_user_message(required_request))
+    assert optional_chars == rendered_optional_chars
     # Escaping each embedded fence line makes the rendered contribution longer than the raw text.
     assert optional_chars > len(text(full)) - len(text(required))
 
     cap = optional_chars + headroom
     fitted = fit_advisor_checkpoint_summary(state, arguments, cap)
-    assert advisor_checkpoint_summary_chars(with_parts(fitted)) - advisor_checkpoint_summary_chars(with_parts(required)) <= cap
+    assert advisor_checkpoint_summary_chars(with_parts(fitted)) - required_chars <= cap
     if headroom >= 0:
         assert fitted == full
     else:

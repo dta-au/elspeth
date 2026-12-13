@@ -307,22 +307,17 @@ _UNDECLARED_OWNED_COMPOSITION_STATE_FIELD = "owned composition-state authority c
 
 @dataclass(frozen=True, slots=True)
 class _OwnedCompositionStateSectionEntry:
-    """One authored record of an authority section, paired with the spec that parses it.
+    """An authored record's text field names and the spec that declares them.
 
-    The record is still unparsed: only its container type and its text keys
-    are established. ``Spec.from_dict`` admits its values later, from the
-    authority itself; this frozen copy is read only for its field names.
+    ``Spec.from_dict`` admits the record's values later from the authority.
     """
 
-    record: Mapping[str, object]
+    field_names: frozenset[str]
     spec: _OwnedCompositionStateSpec
-
-    def __post_init__(self) -> None:
-        freeze_fields(self, "record")
 
 
 def _owned_composition_state_spec_entries(payload: Mapping[str, Any]) -> tuple[_OwnedCompositionStateSectionEntry, ...]:
-    """Pair every authored sub-object in an authority with the spec that parses it.
+    """Collect authored field names after validating every section and record container.
 
     The closed six-field guard above proves the five section keys exist; this
     proves each section holds the container ``CompositionState.from_dict``
@@ -353,11 +348,11 @@ def _owned_composition_state_spec_entries(payload: Mapping[str, Any]) -> tuple[_
         records.append((entry, spec))
     owned: list[_OwnedCompositionStateSectionEntry] = []
     for record, spec in records:
-        text_keyed = {key: value for key, value in record.items() if type(key) is str}
+        field_names = frozenset(key for key in record if type(key) is str)
         # A key that is not text is a field no spec declares: the guard's refusal, raised here.
-        if len(text_keyed) != len(record):
+        if len(field_names) != len(record):
             raise AuditIntegrityError(_UNDECLARED_OWNED_COMPOSITION_STATE_FIELD)
-        owned.append(_OwnedCompositionStateSectionEntry(record=text_keyed, spec=spec))
+        owned.append(_OwnedCompositionStateSectionEntry(field_names=field_names, spec=spec))
     return tuple(owned)
 
 
@@ -371,7 +366,7 @@ def _reject_undeclared_owned_composition_state_fields(entries: tuple[_OwnedCompo
     declared record fields before nested value admission.
     """
     for entry in entries:
-        if set(entry.record) - {field.name for field in dataclass_fields(entry.spec)}:
+        if entry.field_names - {field.name for field in dataclass_fields(entry.spec)}:
             raise AuditIntegrityError(_UNDECLARED_OWNED_COMPOSITION_STATE_FIELD)
 
 
