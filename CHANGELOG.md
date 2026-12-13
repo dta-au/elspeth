@@ -42,6 +42,7 @@ The full history is in the repository's releases and commit history.
 - CI: the Integration job runs without provider credentials and excludes the long engine sweeps, which run in the test shards; an empty Integration selection now fails.
 - Tests: the composer test helper gives each service its own file-backed session database.
 - Scripts: `scripts/worktree-cleanup.sh` takes a repeatable `--branch NAME` filter that limits every action to the named branches. A relative `--path`, or a `--path` or `--branch` that matches nothing, is refused with exit 2, so repeating a filtered run after it has acted also exits 2. A worktree on `main`, `master`, `release/*` or `integration/*` is always kept (the new `PROTECTED` class). An empty `.env` no longer holds a tree. A run with no chosen base prints a warning.
+- Scripts: `scripts/worktree-cleanup.sh` takes `--link-node-modules`, a repair-only mode beside `--link-venv` that symlinks the main checkout's frontend `node_modules` into worktrees that lack it. The run is refused with exit 2, and nothing is linked, when a worktree's `package-lock.json` is not byte-identical to the main checkout's; an existing `node_modules` directory is never touched. A symlinked frontend `node_modules` no longer holds a landed worktree, and `.gitignore` now ignores a symlinked `node_modules`.
 
 ### Fixed
 
