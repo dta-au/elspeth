@@ -686,8 +686,9 @@ Six items. The lead's landing gates cover the whole tree on the merge
     in another form, it was removed by design (cite the ruling), or it is
     unlanded and is kept. Record each superseded branch in a verdict file,
     one `branch<TAB>verified-by<TAB>evidence` line per branch, and remove
-    them with `scripts/worktree-cleanup.sh --superseded <file>` (add
-    `--delete-branches` to delete the branches). The script still keeps a
+    them with `scripts/worktree-cleanup.sh --superseded <file>` (when adding
+    `--delete-branches`, name each branch with `--branch` or narrow with
+    `--path`). The script still keeps a
     listed tree that is dirty, in use, locked or holds ignored content. An
     unmerged published remote branch still goes to the maintainer.
   - A tree whose only uncommitted content is byte-identical to files

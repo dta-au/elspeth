@@ -45,6 +45,8 @@
 #     .hypothesis, .benchmarks, *.egg-info, .coverage) are disregarded, and so is
 #     an EMPTY regular file `.env` at the tree root (a test runner creates one so
 #     that pytest-dotenv's upward search stops inside the tree; it holds nothing).
+#     An ignored directory is also disregarded when it contains only directories
+#     and the traversal succeeds. A symlink counts as content.
 #     Anything else — lane notes under .claude/lanes/, a local .elspeth/ or data/,
 #     a .env with any content, node_modules — keeps the tree as IGNORED until you
 #     pass --discard-ignored.
@@ -81,6 +83,8 @@
 #   - --delete-branches only acts on the branch of a worktree that was
 #     REMOVABLE (landed) or SUPERSEDED (listed), and on listed branches that have
 #     no worktree; it never deletes an unlanded branch nobody recorded a verdict for.
+#   - executing with --delete-branches requires --branch or --path. An unfiltered
+#     dry run previews worktree actions and reports that branch deletion needs a filter.
 #   - --branch NAME (repeatable) limits EVERY action, worktree and branch alike,
 #     to the named branches: an unnamed REMOVABLE worktree, an unnamed MISSING
 #     registration and an unnamed listed branch are all left alone. It is the
@@ -97,13 +101,13 @@
 # Usage:
 #   scripts/worktree-cleanup.sh                     # report only
 #   scripts/worktree-cleanup.sh --execute           # prune MISSING, remove REMOVABLE
-#   scripts/worktree-cleanup.sh --execute --delete-branches
+#   scripts/worktree-cleanup.sh --execute --delete-branches --path '*/p4-*'
 #   scripts/worktree-cleanup.sh --execute --link-venv   # ONLY link .venv; removes nothing
 #   scripts/worktree-cleanup.sh --execute --link-node-modules --branch fix/x   # ONLY link frontend deps
 #   scripts/worktree-cleanup.sh --path '*/p4-*'     # restrict to matching paths
 #   scripts/worktree-cleanup.sh --branch fix/x --branch fix/y   # restrict to these branches
 #   scripts/worktree-cleanup.sh --base origin/main  # "landed" relative to another ref
-#   scripts/worktree-cleanup.sh --superseded verdicts.tsv --delete-branches --execute
+#   scripts/worktree-cleanup.sh --superseded verdicts.tsv --delete-branches --branch fix/x --execute
 #
 # Options:
 #   --execute            perform the actions (default: print them)
@@ -119,7 +123,9 @@
 #   --branch NAME        only consider worktrees on branch NAME and, with
 #                        --superseded, the listed branch NAME; repeatable; every
 #                        NAME must be a local branch
-#   --delete-branches    after removing a REMOVABLE worktree, delete its branch
+#   --delete-branches    delete branches of removed REMOVABLE or SUPERSEDED
+#                        worktrees and selected superseded branches with no
+#                        worktree. Requires --branch or --path with --execute
 #   --discard-ignored    treat IGNORED worktrees as REMOVABLE (their gitignored
 #                        content is deleted with them)
 #   --link-venv          repair-only mode: create the missing .venv symlink in
@@ -202,6 +208,10 @@ case "$PATH_GLOB" in
 esac
 FILTERED=0
 { [ -n "$PATH_GLOB" ] || [ ${#BRANCH_FILTER[@]} -gt 0 ]; } && FILTERED=1
+if [ "$EXECUTE" = 1 ] && [ "$DELETE_BRANCHES" = 1 ] && [ "$FILTERED" = 0 ]; then
+    echo "--delete-branches with --execute deletes branches only for the worktrees or branches you name: add --branch NAME (repeatable) or --path GLOB" >&2
+    exit 2
+fi
 
 # ---------------------------------------------------------------------------
 # Locate the main checkout. The first entry of `git worktree list` is always
@@ -354,6 +364,22 @@ flush() {
             if [ -L "$wt/$FRONTEND/node_modules" ]; then
                 ignored="$(grep -vx "$FRONTEND/node_modules" <<<"$ignored" || true)"
             fi
+            if [ -n "$ignored" ]; then
+                local entry entry_path first_content
+                ignored="$(
+                    while IFS= read -r entry; do
+                        entry_path="$wt/${entry%/}"
+                        # Strip the trailing slash before testing for symlinks.
+                        # A failed traversal cannot establish that a directory is empty.
+                        if [[ "$entry" == */ ]] && [ -d "$entry_path" ] && [ ! -L "$entry_path" ] \
+                            && first_content="$(find "$entry_path" -mindepth 1 ! -type d -print -quit 2>/dev/null)" \
+                            && [ -z "$first_content" ]; then
+                            continue
+                        fi
+                        printf '%s\n' "$entry"
+                    done <<<"$ignored"
+                )"
+            fi
             if [ "$st_ok" = 0 ]; then
                 class="UNKNOWN"
             elif [ -n "$dirty" ]; then
@@ -367,8 +393,8 @@ flush() {
                 class="UNMERGED"
                 ahead="$(git -C "$MAIN" rev-list --count "$BASE_SHA..$head")"
             elif [ -n "$ignored" ] && [ "$DISCARD_IGNORED" = 0 ]; then
-                class="IGNORED"; ahead="$(grep -c . <<<"$ignored")"
-                IGNORED_OF["$wt"]="$(head -n 3 <<<"$ignored" | tr '\n' ' ')"
+                class="IGNORED"
+                IGNORED_OF["$wt"]="$(grep -c . <<<"$ignored") item(s): $(head -n 3 <<<"$ignored" | tr '\n' ' ')"
             elif ! git -C "$MAIN" merge-base --is-ancestor "$head" "$BASE_SHA"; then
                 # Reached only for a listed, unprotected branch (see the UNMERGED arm).
                 class="SUPERSEDED"; REMOVABLE+=("$wt"); BRANCH_OF["$wt"]="$shortbranch"; SUPERSEDED_WT["$wt"]=1
@@ -441,7 +467,7 @@ if [ "$QUIET" = 0 ]; then
     for row in "${ROWS[@]}"; do
         IFS='|' read -r c a v b p <<<"$row"
         printf '%-10s %6s %-8s %-48s %s\n' "$c" "$a" "$v" "$b" "$p"
-        [ "$c" = IGNORED ] && printf '%-10s %6s %-8s %-48s   holds: %s\n' '' '' '' '' "${IGNORED_OF[$p]}"
+        [ "$c" = IGNORED ] && printf '%-10s %6s %-8s %-48s   holds %s\n' '' '' '' '' "${IGNORED_OF[$p]}"
     done
     echo
 fi
@@ -547,11 +573,12 @@ for w in "${REMOVABLE[@]}"; do
     # No --force: git re-checks cleanliness itself, a second guard behind ours.
     why="landed in $BASE"; [ -n "${SUPERSEDED_WT[$w]:-}" ] && why="superseded: ${SUPERSEDED[${BRANCH_OF[$w]}]}"
     act "git worktree remove $w   # $why" git -C "$MAIN" worktree remove "$w"
-    if [ "$DELETE_BRANCHES" = 1 ] && is_protected "${BRANCH_OF[$w]}"; then
+    [ "$DELETE_BRANCHES" = 1 ] && [ "$FILTERED" = 1 ] || continue
+    if is_protected "${BRANCH_OF[$w]}"; then
         # A protected integration branch is never deleted, landed or not: a
         # worktree that happens to have it checked out says nothing about it.
         echo "SKIP  git branch -D ${BRANCH_OF[$w]}   # protected integration branch"
-    elif [ "$DELETE_BRANCHES" = 1 ] && [ "${BRANCH_OF[$w]}" != "(detached)" ]; then
+    elif [ "${BRANCH_OF[$w]}" != "(detached)" ]; then
         # -D rather than -d: -d only accepts branches merged into HEAD/upstream,
         # but we already proved this head is an ancestor of --base (or a verdict
         # was recorded for it), which is the stronger, explicitly named test.
@@ -559,6 +586,15 @@ for w in "${REMOVABLE[@]}"; do
         act "git branch -D ${BRANCH_OF[$w]}   # $why" git -C "$MAIN" branch -D "${BRANCH_OF[$w]}"
     fi
 done
+
+if [ "$DELETE_BRANCHES" = 1 ] && [ "$FILTERED" = 0 ]; then
+    echo "NOTE  branch deletion needs --branch or --path; add one to see and run it"
+    if [ ${#MISSING[@]} -gt 0 ] || [ ${#REMOVABLE[@]} -gt 0 ]; then
+        echo
+        echo "dry-run: omit --delete-branches and re-run with --execute to apply the worktree actions above"
+    fi
+    exit "$FAILED"
+fi
 
 # Listed branches with no worktree at all: only the branch remains to delete.
 # CHECKED_OUT covers every worktree (it is recorded before filtering). A path
@@ -572,6 +608,8 @@ for b in "${!SUPERSEDED[@]}"; do
         echo "SKIP  git branch -D $b   # superseded, but not named by --branch"
     elif [ "$DELETE_BRANCHES" = 1 ]; then
         act "git branch -D $b   # superseded (no worktree): ${SUPERSEDED[$b]}" git -C "$MAIN" branch -D "$b"
+    elif [ "$FILTERED" = 0 ]; then
+        echo "NOTE  $b is superseded and has no worktree; add --delete-branches --branch $b to delete it"
     else
         echo "NOTE  $b is superseded and has no worktree; add --delete-branches to delete it"
     fi
