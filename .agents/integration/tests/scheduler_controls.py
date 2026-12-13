@@ -293,6 +293,16 @@ def _(c):
     return rc == 3 and expected in c.out, f"rc={rc} {c.out.strip()[:200]}"
 
 
+@case("invalid-sha-cell-in-dispositions-exit3-names-line")
+def _(c):
+    row = "| fix/old |"
+    c.reg_text = branch_register(c.tips).replace(f"{row} - |", f"{row} not-a-sha |", 1)
+    line = next(i for i, text in enumerate(c.reg_text.splitlines(), 1) if text.startswith(row))
+    rc = c.run(check=True)
+    expected = f"BRANCH-REGISTER.md:{line} (§3): invalid sha cell 'not-a-sha'"
+    return rc == 3 and expected in c.out, f"rc={rc} {c.out.strip()[:200]}"
+
+
 @case("indented-register-row-exit3-names-line")
 def _(c):
     row = "| integration/test |"
@@ -301,6 +311,13 @@ def _(c):
     rc = c.run(check=True)
     expected = f"BRANCH-REGISTER.md:{line}: indented table row"
     return rc == 3 and expected in c.out, f"rc={rc} {c.out.strip()[:200]}"
+
+
+@case("indented-line-outside-read-sections-is-not-refused")
+def _(c):
+    c.reg_text = branch_register(c.tips) + "\n## 9. Notes\n\n    | example |\n"
+    rc = c.run(check=True)
+    return rc == 0, f"rc={rc} {c.out.strip()[:200]}"
 
 
 @case("K05-damaged-s1-branch-cell-exit3")

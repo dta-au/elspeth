@@ -163,7 +163,7 @@ MUT = [
     (
         "M26 orphan rows ignored",
         "K51-orphan-row-after-table-exit3",
-        '            if sect in ("1", "2", "3"):\n                P.append(("register", f"{where}: a table row outside a table',
+        '            if sect in scope:\n                P.append(("register", f"{where}: a table row outside a table',
         '            if False:\n                P.append(("register", f"{where}: a table row outside a table',
     ),
     (

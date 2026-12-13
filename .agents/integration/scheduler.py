@@ -241,13 +241,13 @@ def synthetic_controls(g):
 
 
 # ------------------------------------------------------------------------------------------------ parsers
-def md_tables(path, P):
+def md_tables(path, P, scope):
     """Yield (section, subsection, line_no, header, cells) for every markdown table row.
     A table is a header line immediately followed by a separator line and ends at the first non-table line.
-    Indented rows are reported and skipped. A "|" line outside a table is yielded with header None (an ORPHAN row):
-    the parsers report it as exit 3, so a row appended after a table's closing blank line can never be silently
-    ignored. Every "## " / "### " heading starts a new section; one that is not numbered (or "## Register") gets
-    an "other:" name, so its tables are never read as another section's rows."""
+    Indented rows are reported and skipped in the caller's scope. A "|" line outside a table is yielded with header
+    None (an ORPHAN row): the parsers report it as exit 3, so a row appended after a table's closing blank line can
+    never be silently ignored. Every "## " / "### " heading starts a new section; one that is not numbered (or
+    "## Register") gets an "other:" name, so its tables are never read as another section's rows."""
     rows = []
     sect = sub = None
     head = None
@@ -270,7 +270,7 @@ def md_tables(path, P):
             head = None
             continue
         if not ln.startswith("|"):
-            if ln.lstrip().startswith("|"):
+            if sect in scope and ln.lstrip().startswith("|"):
                 P.append(("register", f"{os.path.basename(path)}:{i}: indented table row"))
             else:
                 head = None  # any non-table line ends the table
@@ -311,10 +311,11 @@ def parse_branch_register(path, P):
         P.append(("register", f"{path}: missing"))
         return s1, s2, s3
     seen = set()
-    for sect, sub, i, head, cells in md_tables(path, P):
+    scope = {"1", "2", "3"}
+    for sect, sub, i, head, cells in md_tables(path, P, scope):
         where = f"BRANCH-REGISTER.md:{i} (§{sub or sect})"
         if head is None:
-            if sect in ("1", "2", "3"):
+            if sect in scope:
                 P.append(("register", f"{where}: a table row outside a table (no header and separator line directly above it)"))
             continue
         if sect == "1" and sub in ("1a", "1b", "1c"):
@@ -388,7 +389,7 @@ def parse_wp_register(path, P):
         P.append(("register", f"{path}: missing"))
         return keys, states, 0
     n = 0
-    for sect, _sub, i, head, cells in md_tables(path, P):
+    for sect, _sub, i, head, cells in md_tables(path, P, {"Register"}):
         if sect != "Register":
             continue
         if head is None:
