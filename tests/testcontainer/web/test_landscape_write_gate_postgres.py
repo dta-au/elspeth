@@ -512,6 +512,7 @@ def test_request_open_refuses_missing_lineage_frame_indexes_until_created_by_ope
     runtime_database: _RuntimeDatabase,
     missing_indexes: tuple[str, ...],
 ) -> None:
+    old_index = "ix_token_lineage_frames_group"
     index_ddl = {
         "ix_token_lineage_frames_group_member_token": (
             "CREATE INDEX ix_token_lineage_frames_group_member_token ON token_lineage_frames (run_id, group_id, member_key, token_id)"
@@ -521,11 +522,15 @@ def test_request_open_refuses_missing_lineage_frame_indexes_until_created_by_ope
         ),
     }
     owner = runtime_database.owner_engine
+    assert old_index not in {index["name"] for index in inspect(owner).get_indexes("token_lineage_frames")}
+    with owner.begin() as conn:
+        conn.exec_driver_sql(f"CREATE INDEX {old_index} ON token_lineage_frames (run_id, group_id, member_key)")
     original = _catalog_identity(owner)
     with owner.begin() as conn:
         epoch = conn.execute(select(schema_identity_table.c.schema_epoch)).scalar_one()
         for name in missing_indexes:
             conn.exec_driver_sql(f"DROP INDEX {name}")
+    assert probe_schema_shape(owner) is LandscapeSchemaShape.INCOMPLETE
     assert probe_landscape_schema(owner) is SchemaState.PARTIAL
     before_request = _catalog_identity(owner)
     assert before_request != original
@@ -542,7 +547,9 @@ def test_request_open_refuses_missing_lineage_frame_indexes_until_created_by_ope
         LandscapeDB.from_url(url, create_tables=False, read_only=True)
 
     assert _catalog_identity(owner) == before_request
-    assert {index["name"] for index in inspect(owner).get_indexes("token_lineage_frames")}.isdisjoint(missing_indexes)
+    indexes = {index["name"] for index in inspect(owner).get_indexes("token_lineage_frames")}
+    assert indexes.isdisjoint(missing_indexes)
+    assert old_index in indexes
     with owner.begin() as conn:
         assert conn.execute(select(schema_identity_table.c.schema_epoch)).scalar_one() == epoch
         for name in missing_indexes:
@@ -552,6 +559,8 @@ def test_request_open_refuses_missing_lineage_frame_indexes_until_created_by_ope
         assert probe_schema_shape(opened.engine) is LandscapeSchemaShape.MATCHES
     with LandscapeDB.from_url(url, create_tables=False, read_only=True) as opened:
         assert probe_schema_shape(opened.engine) is LandscapeSchemaShape.MATCHES
+        indexes = {index["name"] for index in inspect(opened.engine).get_indexes("token_lineage_frames")}
+        assert indexes == index_ddl.keys() | {old_index}
         with opened.read_only_connection() as conn:
             assert conn.execute(select(schema_identity_table.c.schema_epoch)).scalar_one() == epoch
     assert _catalog_identity(owner) == original

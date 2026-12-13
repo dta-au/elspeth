@@ -14565,9 +14565,10 @@ def _raw_attribute_collector(unit: SourceUnit, units: tuple[SourceUnit, ...]) ->
 # Landscape creation now serializes and restores SQLAlchemy's transient DDL
 # rules and creates append-only run_prompt_inputs with run-owned evidence.
 # The EMPTY-only admission, locked callback and stamp are unchanged.
+# Two lineage-frame index names are registered as additive; no registry, stamp or admission change.
 _NEW_LANDSCAPE_STAMP_SOURCES = {
     "src/elspeth/web/schema_probe.py": "0e4ba641686cba00c9b459e3cc241ce686847211197c2563a4991f5a5d31c4cd",
-    "src/elspeth/core/landscape/database.py": "bc374bd3706226dae2f0a75c6f45a63df77dbcee3f8dd3f54a224801733b00dd",
+    "src/elspeth/core/landscape/database.py": "d3a602b5e2df89483c675579960081763e18824694c814eb99af45277606019f",
     "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
 }
 
@@ -16219,7 +16220,8 @@ _REVIEWED_REGISTRY_MODULES = {
     # Epoch 51 adds the append-only run_prompt_inputs table and required
     # trigger; constructor and deadline-guard ordering stay as before.
     # The incompatible-store diagnostic now links the published operator procedure.
-    "src/elspeth/core/landscape/database.py": "08ab20472b51312927bd2faf0b081b71d0e5b03b0aa90df7a84b9046b84da323",
+    # Two lineage-frame index names are registered as additive; no registry, stamp or admission change.
+    "src/elspeth/core/landscape/database.py": "288191f347242dff9a093671189223c69aa15d529efac134c15041241b6ed96f",
 }
 
 

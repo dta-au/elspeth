@@ -483,11 +483,12 @@ def _checked_loss_vm_steps(db: LandscapeDB, path: Path) -> int:
     return steps
 
 
-def _drop_group_scan_indexes(db: LandscapeDB) -> None:
+def _restore_pre_change_group_scan_indexes(db: LandscapeDB) -> None:
     """Recreate the pre-change index layout after measuring the current read."""
     with db.engine.begin() as conn:
         conn.exec_driver_sql("DROP INDEX ix_token_lineage_frames_group_member_token")
         conn.exec_driver_sql("DROP INDEX ix_token_lineage_frames_group_kind")
+        conn.exec_driver_sql("CREATE INDEX ix_token_lineage_frames_group ON token_lineage_frames (run_id, group_id, member_key)")
 
 
 def test_checked_group_loss_read_steps_are_flat_as_branch_grows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -522,7 +523,7 @@ def test_checked_group_loss_read_steps_are_flat_as_branch_grows(tmp_path: Path, 
                 )
 
             steps.append(_checked_loss_vm_steps(db, path))
-            _drop_group_scan_indexes(db)
+            _restore_pre_change_group_scan_indexes(db)
             with monkeypatch.context() as patch:
                 patch.setattr(group_losses, "group_loss_has_frame", _pre_change_group_loss_has_frame)
                 reference_steps.append(_checked_loss_vm_steps(db, path))
@@ -769,7 +770,7 @@ def test_group_scan_steps_are_flat_as_branch_grows(tmp_path: Path, monkeypatch: 
 
             _, count = _measure_sqlite_read(db, path, read)
             steps.append(count)
-            _drop_group_scan_indexes(db)
+            _restore_pre_change_group_scan_indexes(db)
             with _pre_change_group_scan_queries(monkeypatch):
                 _, count = _measure_sqlite_read(db, path, read)
             reference_steps.append(count)

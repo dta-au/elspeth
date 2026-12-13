@@ -1670,6 +1670,7 @@ class TestJournalPathGuards:
     ) -> None:
         db_path = tmp_path / "landscape.db"
         url = f"sqlite:///{db_path}"
+        old_index = "ix_token_lineage_frames_group"
         index_ddl = {
             "ix_token_lineage_frames_group_member_token": (
                 "CREATE INDEX ix_token_lineage_frames_group_member_token ON token_lineage_frames (run_id, group_id, member_key, token_id)"
@@ -1681,9 +1682,11 @@ class TestJournalPathGuards:
         engine = create_engine(url)
         try:
             metadata.create_all(engine)
+            assert old_index not in {index["name"] for index in inspect(engine).get_indexes("token_lineage_frames")}
             _stamp_current_landscape_identity(engine)
             with engine.begin() as conn:
                 conn.exec_driver_sql(f"PRAGMA user_version = {SQLITE_SCHEMA_EPOCH}")
+                conn.exec_driver_sql(f"CREATE INDEX {old_index} ON token_lineage_frames (run_id, group_id, member_key)")
                 for name in missing_indexes:
                     conn.exec_driver_sql(f"DROP INDEX {name}")
             assert database_module.probe_schema_shape(engine) is database_module.LandscapeSchemaShape.INCOMPLETE
@@ -1702,7 +1705,7 @@ class TestJournalPathGuards:
 
             indexes = {item["name"] for item in inspect(engine).get_indexes("token_lineage_frames")}
             assert indexes.isdisjoint(missing_indexes)
-            assert "ix_token_lineage_frames_group" in indexes
+            assert old_index in indexes
             with engine.begin() as conn:
                 assert conn.exec_driver_sql("PRAGMA user_version").scalar_one() == SQLITE_SCHEMA_EPOCH
                 for name in missing_indexes:
@@ -1714,9 +1717,8 @@ class TestJournalPathGuards:
             assert database_module.probe_schema_shape(opened.engine) is database_module.LandscapeSchemaShape.MATCHES
         with LandscapeDB.from_url(url, create_tables=False, read_only=True) as opened:
             assert database_module.probe_schema_shape(opened.engine) is database_module.LandscapeSchemaShape.MATCHES
-            assert "ix_token_lineage_frames_group" in {
-                index["name"] for index in inspect(opened.engine).get_indexes("token_lineage_frames")
-            }
+            indexes = {index["name"] for index in inspect(opened.engine).get_indexes("token_lineage_frames")}
+            assert indexes == index_ddl.keys() | {old_index}
             with opened.read_only_connection() as conn:
                 assert conn.exec_driver_sql("PRAGMA user_version").scalar_one() == SQLITE_SCHEMA_EPOCH
 
