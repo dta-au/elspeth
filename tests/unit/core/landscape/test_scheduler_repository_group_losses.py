@@ -465,10 +465,6 @@ def _measure_sqlite_read(
         return _replay_sqlite_read(conn, lineage_read)
 
 
-def _is_group_lineage_read(statement: str) -> bool:
-    return statement.splitlines()[0].strip() == "SELECT DISTINCT token_lineage_frames.token_id"
-
-
 def _is_group_witness_read(statement: str) -> bool:
     return (
         statement.splitlines()[0].strip() == "SELECT token_lineage_frames.token_id"
@@ -760,8 +756,9 @@ def test_group_scans_match_pre_change_queries(
 def test_group_scan_steps_are_flat_as_branch_grows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, site: str) -> None:
     steps: list[int] = []
     reference_steps: list[int] = []
-    # The delivery proof is batched in the candidate statement. Its per-group
-    # member check runs separately and must read all members.
+    # Isolate the delivery witness probe. The in-page member scan has its own growth pin.
+    if site == "delivered-witness":
+        monkeypatch.setattr(BarrierRestoreReadModel, "_has_non_dense_group_member", staticmethod(lambda **_kwargs: false()))
     statement_fragment = "AS failure_witness" if site == "delivered-witness" else "token_lineage_frames"
     for member_count in (1, 16):
         path = tmp_path / f"branch-{member_count}.db"
@@ -796,20 +793,73 @@ def test_delivered_group_member_check_work_scales_with_members(tmp_path: Path) -
             factory = RecorderFactory(db)
             with _capture_sqlite_reads(db) as captured:
                 assert _group_scan_candidates(factory, delivery=True) == []
-            delivery, members, paths = captured
+            (delivery,) = captured
             assert "AS failure_witness" in delivery[0]
-            assert _is_group_lineage_read(members[0])
-            assert members[1] == (RUN_ID, "inner-group")
+            assert "AS member_path" in delivery[0]
             expected = {"z-left", "right", *(f"a-desc-{index:02}" for index in range(member_count - 1))}
+            # Confirm the same member and frame populations as the separate-read pin.
+            member_ids = factory.data_flow.group_lineage_token_ids(run_id=RUN_ID, group_id="inner-group")
+            paths = factory.data_flow.load_lineage_paths(RUN_ID, member_ids)
+            assert set(member_ids) == set(paths) == expected
+            assert sum(map(len, paths.values())) == 4 + 3 * (member_count - 1)
             with closing(sqlite3.connect(path)) as conn:
-                member_rows, member_steps = _replay_sqlite_read(conn, members)
-                path_rows, path_steps = _replay_sqlite_read(conn, paths)
-            assert {row[0] for row in member_rows} == expected
-            assert {row[0] for row in path_rows} == expected
-            assert len(path_rows) == 4 + 3 * (member_count - 1)
-            steps.append(member_steps + path_steps)
+                rows, page_steps = _replay_sqlite_read(conn, delivery)
+            assert rows == []
+            steps.append(page_steps)
 
     assert 0 < steps[1] - steps[0] <= 48 * 15, steps
+
+
+@pytest.mark.parametrize(
+    ("token_id", "depth", "change", "expected_refusal"),
+    [
+        pytest.param("z-left", 1, {}, False, id="clean"),
+        pytest.param("z-left", 1, {"depth": 2}, True, id="non-witness-gap"),
+        pytest.param("a-desc-00", 2, {"depth": 3}, True, id="witness-gap"),
+        pytest.param("z-left", 1, {"kind": FrameKind.EXPAND.value}, False, id="wrong-kind"),
+        pytest.param("z-left", 0, {"member_key": "unbound"}, False, id="missing-binding"),
+        pytest.param("z-left", 0, {"member_key": "outer-right"}, False, id="contradicting-member"),
+    ],
+)
+def test_group_member_density_sql_agrees_with_python(
+    db: LandscapeDB, token_id: str, depth: int, change: dict[str, object], expected_refusal: bool
+) -> None:
+    _seed_group_scans(db, 16, released=False)
+    group_id = "inner-group"
+    frames = token_lineage_frames_table
+    factory = RecorderFactory(db)
+    assert factory.execution.any_member_token_for_group(run_id=RUN_ID, group_id=group_id) == "a-desc-00"
+    if change:
+        with db.engine.begin() as conn:
+            result = conn.execute(
+                frames.update().where(frames.c.run_id == RUN_ID, frames.c.token_id == token_id, frames.c.depth == depth).values(change)
+            )
+            assert result.rowcount == 1
+    assert token_id in factory.data_flow.group_lineage_token_ids(run_id=RUN_ID, group_id=group_id)
+
+    with db.connection() as conn:
+        sql_refuses = conn.execute(
+            select(BarrierRestoreReadModel._has_non_dense_group_member(run_id=RUN_ID, group_id=group_id))
+        ).scalar_one()
+    reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
+    try:
+        reads._check_group_lineage(run_id=RUN_ID, group_id=group_id)
+    except AuditIntegrityError as error:
+        assert "non-dense depths" in str(error) and repr(group_id) in str(error) and repr(token_id) in str(error)
+        python_refuses = True
+    else:
+        python_refuses = False
+
+    # Kind, closer bindings and member-key agreement have independent readers.
+    # M4 (only check min(depth)) incorrectly admits both zero-based gap fixtures.
+    assert sql_refuses == python_refuses == expected_refusal
+
+
+def test_delivered_group_density_disagreement_refuses(db: LandscapeDB, monkeypatch: pytest.MonkeyPatch) -> None:
+    _seed_group_scans(db, 1, released=False)
+    monkeypatch.setattr(BarrierRestoreReadModel, "_has_non_dense_group_member", staticmethod(lambda **_kwargs: ~false()))
+    with pytest.raises(AuditIntegrityError, match=r"SQL and Python member lineage checks disagree.*inner-group"):
+        _group_scan_candidates(RecorderFactory(db), delivery=True)
 
 
 # --- Bound-parameter budget (elspeth-5887 X2) ---------------------------------

@@ -565,7 +565,11 @@ class BarrierIntakeCoordinator:
         collector group has no verdict. A pending empty group is a
         ``require_all`` collector group with no members and no verdict.
         """
-        unsettled = len(self._scheduler.list_unadopted_group_losses(run_id=self._run_id))
+        unsettled = len(
+            self._scheduler.list_unadopted_group_losses(
+                run_id=self._run_id, verify_lineage=True, frame_kinds=self._group_settlement_bindings().closer_frame_kinds
+            )
+        )
         pending_empty = 0
         if self._collector_executor is not None:
             if not isinstance(self._barrier_restore_reads, BarrierRestoreReadModel):
@@ -595,7 +599,9 @@ class BarrierIntakeCoordinator:
         intake pass apiece. A parked verdict whose roster is still open is not
         counted: no intake pass can stage it until its members settle.
         """
-        if self._scheduler.list_unadopted_group_losses(run_id=self._run_id):
+        if self._scheduler.list_unadopted_group_losses(
+            run_id=self._run_id, verify_lineage=True, frame_kinds=self._group_settlement_bindings().closer_frame_kinds
+        ):
             return True
         for closer_name, group_id in self._failed_group_notes:
             binding = self._binding_for_closer_name(closer_name)

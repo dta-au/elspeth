@@ -1080,7 +1080,7 @@ class BarrierRestoreReadModel:
         enclosing_fork_closers: Mapping[str, str] | None,
         check_group_lineage: Callable[[str], None],
     ) -> Iterator[tuple[str, str]]:
-        """Yield failure keys in bounded pages, checking lineage before pruning delivered losses."""
+        """Yield failure keys in bounded pages, pruning only dense delivered groups."""
         failures = collector_group_failures_table
         coalesce_candidates = (
             select(group_losses_table.c.closer_name, group_losses_table.c.group_id)
@@ -1126,6 +1126,9 @@ class BarrierRestoreReadModel:
                     .exists()
                 )
                 delivered = and_(~claims_empty, delivered)
+            non_dense = self._has_non_dense_group_member(run_id=run_id, group_id=candidates.c.group_id)
+            # CASE gates the member scan on delivery, before the page limit.
+            query = query.where(case((delivered, non_dense), else_=True)).add_columns(delivered.label("delivered"))
         if coalesce_closer_nodes and fork_branch_closers:
             query = query.where(
                 ~self._has_released_coalesce_candidate(
@@ -1150,19 +1153,34 @@ class BarrierRestoreReadModel:
                 .correlate(candidates)
                 .exists()
             )
-        if delivered is not None:
-            query = query.add_columns(delivered.label("delivered"))
         page = self._ops.execute_fetchall(query)
         while page:
             for row in page:
                 group_id = str(row.group_id)
                 if delivered is not None and row.delivered:
                     check_group_lineage(group_id)
-                    continue
+                    raise AuditIntegrityError(f"SQL and Python member lineage checks disagree for group {group_id!r} in run {run_id!r}.")
                 yield str(row.closer_name), group_id
             if len(page) < _FAILURE_CANDIDATE_BATCH_SIZE:
                 return
             page = self._ops.execute_fetchall(query.where(key > (page[-1].closer_name, page[-1].group_id)))
+
+    @staticmethod
+    def _has_non_dense_group_member(*, run_id: str, group_id: str | ColumnElement[str]) -> ColumnElement[bool]:
+        """Apply the path loader's depth invariant to tokens carrying any frame of the group."""
+        member = token_lineage_frames_table.alias("group_member")
+        path = token_lineage_frames_table.alias("member_path")
+        # The (token_id, run_id, depth) primary key makes depths unique per
+        # path, so the extrema and row count establish density. Match all
+        # frames of each token, including frames belonging to other groups.
+        non_dense_path = (
+            select(func.count())
+            .where(path.c.token_id == member.c.token_id, path.c.run_id == member.c.run_id)
+            .having(or_(func.min(path.c.depth) != 0, func.max(path.c.depth) != func.count() - 1))
+            .correlate(member)
+            .exists()
+        )
+        return select(1).where(member.c.run_id == run_id, member.c.group_id == group_id, non_dense_path).correlate_except(member).exists()
 
     def _has_released_coalesce_candidate(
         self,

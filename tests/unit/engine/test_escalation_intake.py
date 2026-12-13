@@ -15,17 +15,21 @@ to check that replay settles the enclosing closer.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
+from sqlalchemy import select
 
 from elspeth.contracts import Token
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import FrameKind, TerminalOutcome, TerminalPath
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.types import CoalesceName, NodeID
 from elspeth.core.config import CoalesceSettings
 from elspeth.core.dag.group_bindings import CloserKind, GroupBinding, GroupBindingRegistry
+from elspeth.core.landscape.schema import group_losses_table, group_records_table
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.clock import MockClock
 from elspeth.engine.coalesce_executor import CoalesceExecutor
@@ -495,6 +499,45 @@ def test_a_staged_loss_no_pass_has_replayed_is_owed(nested_intake_harness):
     (staged,) = [loss for loss in h.group_losses() if loss.reason == "group_failed"]
     assert staged.adopted_epoch is None
     assert h.coordinator.owes_escalation() is True
+
+
+@pytest.mark.parametrize("decision", ["count", "boolean"])
+@pytest.mark.parametrize("lineage", ["clean", "crossed-member", "frameless"])
+def test_owed_group_work_decisions_check_unadopted_loss_lineage(nested_intake_harness, decision: str, lineage: str) -> None:
+    h = nested_intake_harness(nesting=False)
+    intake = h.coordinator._barrier_intake
+    with h.factory._db.engine.begin() as conn:
+        if lineage == "frameless":
+            token_id = conn.execute(
+                select(group_records_table.c.opener_token_id).where(
+                    group_records_table.c.run_id == h.run_id, group_records_table.c.group_id == h.solo_group_id
+                )
+            ).scalar_one()
+        else:
+            token_id = h.solo_member_tokens["solo_2" if lineage == "crossed-member" else "solo_1"]
+        conn.execute(
+            group_losses_table.insert().values(
+                loss_id="unadopted-solo-loss",
+                run_id=h.run_id,
+                closer_name=h.solo_closer_name,
+                group_id=h.solo_group_id,
+                member_key="solo_1",
+                token_id=token_id,
+                reason="quarantined",
+                recorded_by="worker:test",
+                recorded_at=datetime(2026, 6, 12, tzinfo=UTC),
+            )
+        )
+    if decision == "count":
+        decide, expected = intake.count_owed_group_work, (1, 0)
+    else:
+        decide, expected = intake.owes_escalation, True
+    if lineage == "clean":
+        assert decide() == expected
+    else:
+        with pytest.raises(AuditIntegrityError, match="carries no matching minted lineage frame") as failure:
+            decide()
+        assert repr(h.solo_group_id) in str(failure.value) and repr(token_id) in str(failure.value)
 
 
 def test_nothing_parked_and_nothing_unreplayed_is_not_owed(nested_intake_harness):

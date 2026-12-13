@@ -60,6 +60,7 @@ from elspeth.core.landscape.schema import (
     runs_table,
     token_lineage_frames_table,
     token_work_items_table,
+    tokens_table,
 )
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.coalesce_executor import CoalesceExecutor, CoalesceOutcome
@@ -1181,6 +1182,95 @@ def test_resume_skips_processing_when_every_enclosing_loss_is_already_adopted(tm
         fresh["db"].close()
 
 
+@pytest.mark.parametrize("lineage", ["clean", "crossed-member", "frameless"])
+def test_resume_work_decision_checks_unadopted_loss_lineage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lineage: str) -> None:
+    shape = _HELD_NOTHING
+    monkeypatch.setattr(ValueTransform, "process", _lose(_SHAPES[shape][1], ValueTransform.process))
+    env = _cut_at_last_read(tmp_path, shape, docs=[_DOCS[0]])
+    losses, frames = group_losses_table, token_lineage_frames_table
+    try:
+        with env["db"].connection() as conn:
+            target = conn.execute(select(losses).where(losses.c.closer_name == "merge_outer", losses.c.reason == "group_failed")).one()
+            assert target.adopted_epoch is not None
+            if lineage == "crossed-member":
+                token_id = conn.execute(
+                    select(frames.c.token_id)
+                    .where(
+                        frames.c.run_id == target.run_id,
+                        frames.c.group_id == target.group_id,
+                        frames.c.member_key != target.member_key,
+                        frames.c.kind == FrameKind.FORK.value,
+                    )
+                    .order_by(frames.c.token_id)
+                    .limit(1)
+                ).scalar_one()
+            elif lineage == "frameless":
+                token_id = conn.execute(
+                    select(tokens_table.c.token_id)
+                    .where(
+                        tokens_table.c.run_id == target.run_id,
+                        tokens_table.c.token_id.not_in(select(frames.c.token_id).where(frames.c.run_id == target.run_id)),
+                    )
+                    .order_by(tokens_table.c.token_id)
+                    .limit(1)
+                ).scalar_one()
+            else:
+                token_id = target.token_id
+    finally:
+        env["db"].close()
+
+    fresh = _build(tmp_path / "cut", shape, purpose=SinkEffectExecutionPurpose.RESUME)
+    db: LandscapeDB = fresh["db"]
+    coordinator = fresh["orchestrator"]._resume_coordinator
+    reconstruct = coordinator.reconstruct_resume_state
+    read_losses = TokenSchedulerRepository.list_unadopted_group_losses
+    at_decision = False
+    decision_read = False
+    decision_losses: list[str] | None = None
+
+    def reconstruct_and_change_loss(*args: Any, **kwargs: Any) -> resume_module.ResumeState:
+        nonlocal at_decision
+        state = reconstruct(*args, **kwargs)
+        # The resume entry gates have run. The decision must verify the row it now reads.
+        assert not state.has_restored_barrier_work
+        assert state.factory.scheduler.count_active_work(run_id=target.run_id) == 0
+        with db.engine.begin() as conn:
+            changed = conn.execute(losses.update().where(losses.c.loss_id == target.loss_id).values(adopted_epoch=None, token_id=token_id))
+            assert changed.rowcount == 1
+        at_decision = True
+        return state
+
+    def observe_decision(repo: TokenSchedulerRepository, **kwargs: Any) -> Any:
+        nonlocal decision_read, decision_losses
+        if not at_decision or decision_read:
+            return read_losses(repo, **kwargs)
+        decision_read = True
+        rows = read_losses(repo, **kwargs)
+        decision_losses = [row.loss_id for row in rows]
+        return rows
+
+    def stop_at_processing(*_args: Any, **_kwargs: Any) -> NoReturn:
+        raise _ProcessFault("clean loss reached processing")
+
+    try:
+        with monkeypatch.context() as observer:
+            observer.setattr(coordinator, "reconstruct_resume_state", reconstruct_and_change_loss)
+            observer.setattr(coordinator, "process_resumed_rows", stop_at_processing)
+            observer.setattr(TokenSchedulerRepository, "list_unadopted_group_losses", observe_decision)
+            if lineage == "clean":
+                with pytest.raises(_ProcessFault, match="clean loss reached processing"):
+                    _resume(fresh)
+                assert decision_losses == [target.loss_id]
+            else:
+                with pytest.raises(AuditIntegrityError, match="carries no matching minted lineage frame") as failure:
+                    _resume(fresh)
+                assert repr(target.group_id) in str(failure.value) and repr(token_id) in str(failure.value)
+                assert decision_losses is None
+            assert decision_read
+    finally:
+        db.close()
+
+
 def test_resume_owed_failure_query_count_is_independent_of_settled_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     shape = _HELD_NOTHING
     monkeypatch.setattr(ValueTransform, "process", _lose(_SHAPES[shape][1], ValueTransform.process))
@@ -1396,7 +1486,9 @@ def test_failure_candidate_prune_agrees_with_its_point_read(tmp_path: Path, monk
     db: LandscapeDB = env["db"]
     try:
         bindings = group_binding_view_from_graph(env["graph"])
-        read_model = RecorderFactory(db).barrier_restore
+        factory = RecorderFactory(db)
+        read_model = factory.barrier_restore
+        settlement = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
         with db.connection() as conn:
             run_id = conn.execute(select(runs_table.c.run_id)).scalar_one()
             if is_release:
@@ -1423,6 +1515,7 @@ def test_failure_candidate_prune_agrees_with_its_point_read(tmp_path: Path, monk
                 scope_opener_nodes=tuple(bindings.scope_opener_closers),
                 fork_branch_closers=bindings.fork_branch_closers,
                 enclosing_fork_closers=None,
+                check_group_lineage=lambda group_id: settlement._check_group_lineage(run_id=run_id, group_id=group_id),
             )
         )
         point_read = read_model.has_released_group_for_node if is_release else read_model.has_empty_collector_verdict
