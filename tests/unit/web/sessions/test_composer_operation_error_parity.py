@@ -4,9 +4,11 @@ import errno
 import inspect
 import json
 from pathlib import Path
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import Request
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy.exc import OperationalError
 from starlette.exceptions import HTTPException
 from structlog.testing import capture_logs
@@ -16,7 +18,7 @@ from elspeth.contracts.secrets import FingerprintKeyMissingError, SecretDecrypti
 from elspeth.web.app import create_app
 from elspeth.web.async_workers import AsyncWorkerAdmissionTimeoutError
 from elspeth.web.config import WebSettings
-from elspeth.web.interpretation_state import UnregisteredStoredDecisionReviewError
+from elspeth.web.interpretation_state import EarlierReleaseStoredDataError, UnregisteredStoredDecisionReviewError
 from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.sessions.composer_operation_errors import project_composer_operation_error, request_cancelled_error
 from elspeth.web.sessions.protocol import StaleComposeStateError
@@ -114,7 +116,7 @@ async def test_earlier_release_review_answers_the_earlier_release_conversation_4
         }
     )
     exc = UnregisteredStoredDecisionReviewError(component_id="node", user_term="term")
-    response = await parity_app.exception_handlers[UnregisteredStoredDecisionReviewError](request, exc)
+    response = await parity_app.exception_handlers[EarlierReleaseStoredDataError](request, exc)
     assert response.status_code == 409
     assert json.loads(response.body) == {
         "detail": {
@@ -125,6 +127,88 @@ async def test_earlier_release_review_answers_the_earlier_release_conversation_4
     }
     projected = project_composer_operation_error(exc, request_id="parity-request")
     assert (projected.http_status, projected.body) == (409, json.loads(response.body))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [pytest.param("messages", id="earlier-conversation-get"), pytest.param("compose", id="earlier-review-turn")],
+)
+async def test_existing_earlier_release_errors_keep_their_public_409(
+    parity_app, test_client, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str
+) -> None:
+    if path == "messages":
+        from elspeth.contracts.composer_audit import ComposerToolStatus
+        from elspeth.web.composer.audit import begin_dispatch, finish_success
+        from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation
+        from tests.unit.web.sessions.test_messages_route_tool_outcomes import _get, _seed_compose_turn_with_outcomes
+
+        test_client.app.add_exception_handler(HTTPException, parity_app.exception_handlers[HTTPException])
+        # A previous release recorded this refusal as a successful dispatch.
+        result = {"success": False}
+        invocation = finish_success(
+            begin_dispatch("call_read", "list_transforms", {}, version_before=2, actor="compose_loop"),
+            result_payload=result,
+            version_after=2,
+        )
+        envelope = StoredToolInvocation.for_write(
+            invocation,
+            arguments_canonical=invocation.arguments_canonical,
+            authority_arguments_canonical=None,
+            result_canonical=invocation.result_canonical,
+            error_class=None,
+            error_message=None,
+        ).to_envelope()
+        envelope["invocation"]["status"] = ComposerToolStatus.SUCCESS.value
+        seeded = _seed_compose_turn_with_outcomes(test_client, stored_contents={"call_read": result}, read_envelope=envelope)
+        response = await _get(test_client, f"/api/sessions/{seeded['session_id']}/messages")
+        status, body, request_id = response.status_code, response.json(), response.headers["X-Request-ID"]
+    else:
+        from elspeth.web.sessions.protocol import CompositionStateData
+        from tests.helpers.composer_operations import submit_and_settle
+        from tests.helpers.earlier_release_reviews import earlier_release_state_dict
+        from tests.helpers.session_fences import fenced_operation_context
+        from tests.integration.web.composer.test_freeform_planner_failure_translation import _build_app
+
+        async def unexpected_completion(**_kwargs):
+            pytest.fail("An earlier-release decision review must be refused before provider dispatch")
+
+        client, engine, sessions = _build_app(tmp_path, monkeypatch, unexpected_completion)
+        async with AsyncClient(transport=ASGITransport(app=client.app), base_url="http://test") as compose_client:
+            created = await compose_client.post("/api/sessions", json={"title": "Earlier review"})
+            assert created.status_code == 201, created.text
+            session_id = UUID(created.json()["id"])
+            data = earlier_release_state_dict()
+            with fenced_operation_context(engine, session_id) as context:
+                head = await sessions.save_composition_state(
+                    session_id,
+                    CompositionStateData(
+                        sources=data["sources"],
+                        nodes=data["nodes"],
+                        edges=data["edges"],
+                        outputs=data["outputs"],
+                        metadata_=data["metadata"],
+                    ),
+                    provenance="session_seed",
+                    session_operation_context=context,
+                )
+            settled = await submit_and_settle(
+                compose_client,
+                client.app,
+                path=f"/api/sessions/{session_id}/messages",
+                body={"content": "Describe my pipeline.", "operation_id": str(uuid4()), "state_id": str(head.id)},
+            )
+        status, body = settled.error()
+        request_id = settled.accepted.headers["X-Request-ID"]
+
+    assert status == 409
+    assert body == {
+        "detail": {
+            "code": "session_conversation_earlier_release",
+            "message": "This session was recorded by an earlier release. Start a new session to continue in this release.",
+            "request_id": request_id,
+        }
+    }
 
 
 def test_integrity_group_outweighs_unknown_defect_and_never_uses_exception_text() -> None:

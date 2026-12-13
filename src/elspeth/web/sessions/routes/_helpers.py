@@ -71,7 +71,6 @@ from elspeth.web.composer import yaml_generator
 from elspeth.web.composer.advisor_decision import AdvisorGateDecision
 from elspeth.web.composer.audit import (
     BufferingRecorder,
-    audit_envelope,
     llm_call_audit_envelope,
     llm_call_audit_summary,
 )
@@ -131,6 +130,7 @@ from elspeth.web.execution.completion_gates import (
 )
 from elspeth.web.execution.schemas import RunAccounting, RunStatusResponse, ValidationResult
 from elspeth.web.execution.validation import validate_pipeline
+from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
 from elspeth.web.middleware.rate_limit import WebRateLimiter, get_rate_limiter
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
@@ -418,7 +418,7 @@ class _ToolCallOutcomeKind(StrEnum):
     """Everything else (lookups, advisor hints)."""
 
 
-class EarlierReleaseConversationError(Exception):
+class EarlierReleaseConversationError(EarlierReleaseStoredDataError):
     """This conversation contains a tool receipt from an earlier release."""
 
 
@@ -482,10 +482,16 @@ def _tool_call_outcomes_by_call_id(
     and was refused must not render as applied, which is exactly the
     dishonesty class this projection exists to remove.
     """
+    from elspeth.web.composer.stored_tool_invocation import is_stored_tool_invocation_envelope, read_stored_tool_outcome
     from elspeth.web.composer.visible_tool_event import VISIBLE_TOOL_EVENT_KIND, VisibleToolEvent
 
     outcomes: dict[str, _ToolCallOutcome] = {}
     for row in messages:
+        if row.role == "audit":
+            for audit_envelope in row.tool_calls or ():
+                if is_stored_tool_invocation_envelope(audit_envelope):
+                    read_stored_tool_outcome(audit_envelope)
+            continue
         if row.role != "tool" or row.tool_call_id is None:
             continue
         envelope = row.tool_calls[0] if row.tool_calls else None
@@ -512,29 +518,8 @@ def _tool_call_outcomes_by_call_id(
         status: ComposerToolStatus | None = None
         version_before = version_after = None
         if envelope is not None and not primary_row:
-            # The per-call delta lives one level DOWN, under ``invocation``:
-            # the fallback writer stores exactly
-            # ``redacted_tool_invocation_content_and_envelope(...)[1]``, which
-            # is ``{"_kind": "audit", "invocation": {...}}`` — the fixed
-            # legacy contract. Primary companions were handled above.
-            # Reading these keys off the top level found nothing
-            # on every real row, so an applied mutation fell through to
-            # COMPLETED and rendered as a lookup (elspeth-f5e6723133's own
-            # failure mode). The DB round-trip does not demote authorship
-            # (rows come back as ``mappingproxy`` after the freeze in
-            # ``ChatMessageRecord.__post_init__``), so this is a Tier-1
-            # direct read: a missing or non-mapping ``invocation`` is
-            # corruption and crashes here instead of defaulting to an empty
-            # delta that would silently reclassify the call.
-            delta: Mapping[str, Any] = envelope["invocation"]
-            # Absence is a legitimate envelope shape, not a damaged row, so the
-            # membership read is the honest form.
-            version_before = delta["version_before"] if "version_before" in delta else None
-            version_after = delta["version_after"] if "version_after" in delta else None
-            try:
-                status = ComposerToolStatus(delta["status"])
-            except (KeyError, TypeError, ValueError) as exc:
-                raise AuditIntegrityError("Stored tool invocation status is malformed") from exc
+            delta = read_stored_tool_outcome(envelope)
+            status, version_before, version_after = delta.status, delta.version_before, delta.version_after
             if status is ComposerToolStatus.CANCELLED:
                 outcomes[row.tool_call_id] = _ToolCallOutcome(outcome=_ToolCallOutcomeKind.CANCELLED, applied_state_version=None)
                 continue
@@ -644,10 +629,16 @@ def _message_response(
         raise AuditIntegrityError("Private Composer evidence cannot be projected into a public message")
     from elspeth.web.composer.visible_tool_event import VISIBLE_TOOL_EVENT_KIND, VisibleToolEvent
 
-    for envelope in msg.tool_calls or ():
-        if "_kind" in envelope and envelope["_kind"] == VISIBLE_TOOL_EVENT_KIND:
-            VisibleToolEvent.from_envelope(envelope)
+    content = msg.content
     tool_calls = deep_thaw(msg.tool_calls) if msg.tool_calls is not None else None
+    for envelope in tool_calls or ():
+        visible = None
+        if "_kind" in envelope and envelope["_kind"] == VISIBLE_TOOL_EVENT_KIND:
+            visible = VisibleToolEvent.from_envelope(envelope)
+        if msg.role == "tool":
+            from elspeth.web.composer.hint_projection import project_listed_tool_result
+
+            content = project_listed_tool_result(content, envelope, visible)
     if tool_calls is not None and tool_outcomes:
         stamped: list[Any] = []
         for entry in tool_calls:
@@ -696,12 +687,12 @@ def _message_response(
         session_id=str(msg.session_id),
         operation_id=str(msg.operation_id) if msg.operation_id is not None else None,
         role=msg.role,
-        content=msg.content,
+        content=content,
         raw_content=msg.raw_content if include_raw_content else None,
         segments=[
             ChatMessageSegmentResponse(kind=segment.kind, content=segment.content)
             for segment in visible_message_segments(
-                content=msg.content,
+                content=content,
                 raw_content=msg.raw_content if msg.role == "assistant" else None,
             )
         ],
@@ -1821,21 +1812,7 @@ def _is_composer_audit_tool_message(message: ChatMessageRecord) -> bool:
     replaying them without the assistant's tool-call request would create
     orphan OpenAI tool messages.
     """
-    if message.role == "audit":
-        return True
-    if message.role != "tool":
-        return False
-    if message.tool_calls is None:
-        return True
-    for tool_call in message.tool_calls:
-        if "_kind" not in tool_call:
-            continue
-        kind = tool_call["_kind"]
-        if kind in {"audit", "llm_call_audit"}:
-            return True
-        if kind is not None:
-            return True
-    return True
+    return message.role in {"audit", "tool"}
 
 
 def _is_composer_llm_audit_tool_message(message: ChatMessageRecord) -> bool:
@@ -4174,7 +4151,6 @@ __all__ = [
     "_verify_session_ownership",
     "annotations",
     "asyncio",
-    "audit_envelope",
     "cast",
     "client_cancelled_progress_event",
     "composer_completion_events_table",

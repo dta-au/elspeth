@@ -411,7 +411,24 @@ EARLIER_RELEASE_SESSION_CODE: Final = "session_conversation_earlier_release"
 EARLIER_RELEASE_SESSION_MESSAGE: Final = "This session was recorded by an earlier release. Start a new session to continue in this release."
 
 
-class UnregisteredStoredDecisionReviewError(Exception):
+class EarlierReleaseStoredDataError(Exception):
+    """The current release cannot use this session's stored data.
+
+    ValueError is translated into live tool refusals, InterpretationResolveError
+    can retire a review, and AuditIntegrityError answers 500. Earlier-release
+    refusals have their own session-level response.
+    """
+
+    code: ClassVar[str] = EARLIER_RELEASE_SESSION_CODE
+    public_message: ClassVar[str] = EARLIER_RELEASE_SESSION_MESSAGE
+
+    @classmethod
+    def http_detail(cls) -> dict[str, str]:
+        """The public detail shared by routes and compose operations."""
+        return {"code": cls.code, "message": cls.public_message}
+
+
+class UnregisteredStoredDecisionReviewError(EarlierReleaseStoredDataError):
     """A STORED pipeline-decision review names a user term this release does not register.
 
     An earlier release could store a ``pipeline_decision`` review (a row in a
@@ -425,15 +442,7 @@ class UnregisteredStoredDecisionReviewError(Exception):
     Only stored data takes this error. A term the planner proposes now is a
     model mistake and keeps its ordinary admission refusal.
 
-    Deliberately not a ``ValueError``, ``InterpretationResolveError`` or
-    ``AuditIntegrityError``: ``except ValueError`` arms turn a ValueError into a
-    model-facing tool refusal or a review-drift verdict, the dead-site sweep
-    retires a review on ``InterpretationResolveError``, and an audit-integrity
-    failure answers 500.
     """
-
-    code: ClassVar[str] = EARLIER_RELEASE_SESSION_CODE
-    public_message: ClassVar[str] = EARLIER_RELEASE_SESSION_MESSAGE
 
     def __init__(self, *, component_id: str | None, user_term: str) -> None:
         super().__init__(
@@ -441,11 +450,6 @@ class UnregisteredStoredDecisionReviewError(Exception):
         )
         self.component_id = component_id
         self.user_term = user_term
-
-    @classmethod
-    def http_detail(cls) -> dict[str, str]:
-        """The 409 ``detail`` body, the same code and message as the earlier-release conversation refusal."""
-        return {"code": cls.code, "message": cls.public_message}
 
 
 def refuse_unregistered_stored_decision_review(*, kind: InterpretationKind, user_term: str, component_id: str | None) -> None:

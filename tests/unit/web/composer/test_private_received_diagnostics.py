@@ -89,19 +89,20 @@ def test_nonnull_private_facts_preserve_exact_public_serialization_and_repr():
     from dataclasses import replace
 
     from elspeth.contracts.composer_audit import PrivateFailureFacts, PrivateReceivedDiagnostic
-    from elspeth.web.composer.audit import audit_envelope, llm_call_audit_envelope
+    from elspeth.web.composer.audit import llm_call_audit_envelope
+    from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
     from tests.unit.contracts.test_composer_audit import _make_invocation
     from tests.unit.contracts.test_composer_llm_audit import _make_call
 
     facts = PrivateFailureFacts('{"text":"PRIVATE FACT CANARY"}')
     receipt = PrivateReceivedDiagnostic("evidence", "call", "unknown_tool", '{"text":"PRIVATE FACT CANARY"}', "{}", "PRIVATE FACT CANARY")
-    original_call, original_invocation = _make_call(), _make_invocation()
+    original_call, original_invocation = _make_call(), _make_invocation(tool_name="unknown_tool")
     call = replace(original_call, private_failure=facts, private_diagnostics=(receipt,))
     invocation = replace(original_invocation, private_failure=facts)
     assert call.to_dict() == original_call.to_dict()
     assert invocation.to_dict() == original_invocation.to_dict()
     assert llm_call_audit_envelope(call) == llm_call_audit_envelope(original_call)
-    assert audit_envelope(invocation) == audit_envelope(original_invocation)
+    assert redacted_tool_invocation_content_and_envelope(invocation) == redacted_tool_invocation_content_and_envelope(original_invocation)
     assert "PRIVATE FACT CANARY" not in repr((facts, receipt, call, invocation))
 
 

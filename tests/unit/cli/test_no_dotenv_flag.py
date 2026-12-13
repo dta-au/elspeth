@@ -10,7 +10,10 @@ tests write lives in ``tmp_path``.  The probe is where
 
 from __future__ import annotations
 
+import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -24,6 +27,8 @@ from elspeth.cli import app
 pytestmark = pytest.mark.usefixtures("dotenv_free_environment")
 
 _SENTINEL = "ELSPETH_TEST_ISSUE_353_DOTENV_SENTINEL"
+_ROOT = Path(__file__).resolve().parents[3]
+_PARSE_WARNING = "python-dotenv could not parse statement"
 
 
 def _write_dotenv(directory: Path) -> tuple[Path, Path]:
@@ -133,12 +138,13 @@ def test_a_dotenv_beside_the_package_is_not_loaded_from_another_cwd(tmp_path: Pa
     beside_package = _nearest_dotenv(Path(elspeth.cli.__file__).resolve().parent)
     if beside_package is None:
         pytest.skip("no .env above the installed elspeth package to exclude")
+    watched = tuple(key for key, value in dotenv_values(beside_package).items() if value is not None and key not in os.environ)
+    if not watched:
+        pytest.skip("the beside-package .env sets no variable absent from the test environment")
     empty_cwd = tmp_path / "empty"
     empty_cwd.mkdir()
     assert _nearest_dotenv(empty_cwd) is None, "precondition: no .env above the tmp cwd"
     monkeypatch.chdir(empty_cwd)
-    watched = tuple(key for key in dotenv_values(beside_package) if key not in os.environ)
-    assert watched, "precondition: the beside-package .env sets a variable absent from the test environment"
 
     exit_code, output, seen = _invoke(["plugins", "list"], watched)
 
@@ -146,3 +152,71 @@ def test_a_dotenv_beside_the_package_is_not_loaded_from_another_cwd(tmp_path: Pa
     # Compare names only: the file may hold real credentials, and an
     # assertion diff of values would print them.
     assert sorted(key for key, value in seen.items() if value is not None) == []
+
+
+def _run_cli(cwd: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(map(str, (_ROOT / "src", _ROOT / "elspeth-lints" / "src")))}
+    env.pop("PYTHON_DOTENV_DISABLED", None)
+    env.pop("DATABASE_URL", None)
+    return subprocess.run(
+        [sys.executable, "-c", "from elspeth.cli import app; app()", *arguments],
+        cwd=cwd,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+@pytest.fixture
+def malformed_env_file(tmp_path: Path) -> Path:
+    file = tmp_path / "malformed.env"
+    file.write_text('BROKEN="unterminated\n', encoding="utf-8")
+    return file
+
+
+@pytest.mark.parametrize(
+    ("arguments", "output_key"),
+    [
+        pytest.param(["plugins", "list", "--format", "json"], "source", id="plugins-list"),
+        pytest.param(["plugins", "inspect", "source", "csv", "--format", "json"], "name", id="plugins-inspect"),
+        pytest.param(["health", "--json", "--skip-web"], "checks", id="health"),
+    ],
+)
+def test_dotenv_warning_stays_off_json_stdout(malformed_env_file: Path, arguments: list[str], output_key: str) -> None:
+    result = _run_cli(malformed_env_file.parent, "--env-file", str(malformed_env_file), *arguments)
+    assert result.returncode == 0, result.stderr
+    assert output_key in json.loads(result.stdout)
+    assert _PARSE_WARNING in result.stderr
+
+
+def test_dotenv_warning_stays_on_text_stdout(malformed_env_file: Path) -> None:
+    result = _run_cli(malformed_env_file.parent, "--env-file", str(malformed_env_file), "plugins", "list", "--format", "text")
+    assert result.returncode == 0, result.stderr
+    assert _PARSE_WARNING in result.stdout
+    assert "SOURCES:" in result.stdout
+    assert _PARSE_WARNING not in result.stderr
+
+
+def test_explicit_missing_env_file_still_exits_one(tmp_path: Path) -> None:
+    missing = tmp_path / "missing.env"
+    result = _run_cli(tmp_path, "--env-file", str(missing), "plugins", "list")
+    assert result.returncode == 1
+    assert f"Error: .env file not found: {missing}" in result.stderr
+
+
+def test_no_dotenv_still_warns_about_ignored_explicit_file(malformed_env_file: Path) -> None:
+    result = _run_cli(
+        malformed_env_file.parent, "--no-dotenv", "--env-file", str(malformed_env_file), "plugins", "list", "--format", "json"
+    )
+    assert result.returncode == 0, result.stderr
+    assert "source" in json.loads(result.stdout)
+    assert "Warning: --env-file ignored because --no-dotenv is set." in result.stderr
+    assert _PARSE_WARNING not in result.stderr
+
+
+def test_usage_error_leaves_dotenv_unloaded(malformed_env_file: Path) -> None:
+    result = _run_cli(malformed_env_file.parent, "--env-file", str(malformed_env_file), "plugins", "inspect", "source")
+    assert result.returncode == 2
+    assert _PARSE_WARNING not in result.stdout
+    assert _PARSE_WARNING not in result.stderr

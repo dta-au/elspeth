@@ -26,9 +26,14 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import cast
+from typing import TypedDict, cast
 
 from elspeth.contracts.freeze import freeze_fields
+
+
+class ComposerHintWire(TypedDict):
+    text: str
+    requires_tools: list[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,7 +50,7 @@ class ComposerHint:
             raise TypeError("composer hint requirements must be a frozenset of tool names")
         _assert_safe_assistance_text(self.text, "ComposerHint.text")
 
-    def to_wire(self) -> dict[str, str | list[str]]:
+    def to_wire(self) -> ComposerHintWire:
         return {"text": self.text, "requires_tools": sorted(self.requires_tools)}
 
 

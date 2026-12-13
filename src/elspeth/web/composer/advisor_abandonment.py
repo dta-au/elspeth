@@ -58,9 +58,11 @@ class AdvisorAbandonmentReview:
     registration_revision: int
     records: tuple[AdvisorEvidenceRecord, ...] = field(repr=False)
     transcript_binding: str | None = None
+    delivery_records: tuple[AdvisorEvidenceRecord, ...] | None = field(default=None, repr=False)
 
     def provider_messages(self) -> list[AdvisorEvidenceMessage]:
-        return [record.provider_message() for record in self.records]
+        records = self.records if self.delivery_records is None else self.delivery_records
+        return [record.provider_message() for record in records]
 
 
 def _record(label: str, content: str, parts: tuple[PromptGuardContentPart, ...] | None = None) -> AdvisorEvidenceRecord:
@@ -133,6 +135,11 @@ def build_abandonment_review(
         ),
         deployment_capability_record(plugin_snapshot),
     ]
+    delivery_replacements: dict[int, AdvisorEvidenceRecord] = {}
+    if visible_transcript is None:
+        from elspeth.web.composer.hint_projection import project_request_messages
+
+        delivery = detach_prompt_guard_evidence(project_request_messages(list(messages), frozenset()))
     for index, message in enumerate(detached.messages if visible_transcript is None else ()):
         role = message["role"]
         # The advisor has the authoring instruction prefix already. The
@@ -141,22 +148,36 @@ def build_abandonment_review(
             continue
         content = message["content"] if "content" in message else None
         if type(content) is str and content and content != request:
-            records.append(_record(f"logical transcript record {index}, role={role}", content, detached.content_parts[index]))
+            label = f"logical transcript record {index}, role={role}"
+            if visible_transcript is None:
+                delivery_message = delivery.messages[index]
+                if "content" not in delivery_message or type(delivery_content := delivery_message["content"]) is not str:
+                    raise AuditIntegrityError("Advisor delivery transcript lacks its projected text")
+                if delivery_content != content:
+                    delivery_replacements[len(records)] = _record(label, delivery_content, delivery.content_parts[index])
+            records.append(_record(label, content, detached.content_parts[index]))
         if "tool_calls" not in message:
             continue
         calls = message["tool_calls"]
         if type(calls) is not list:
             raise AuditIntegrityError("Advisor transcript tool calls lack their admitted array")
         for call_index, call in enumerate(calls):
+            if type(call) is not dict or "function" not in call:
+                raise AuditIntegrityError("Advisor transcript tool call lacks its admitted function")
             function = call["function"]
+            if type(function) is not dict or "name" not in function or "arguments" not in function:
+                raise AuditIntegrityError("Advisor transcript tool call lacks its admitted function fields")
+            name = function["name"]
             arguments = function["arguments"]
+            if type(name) is not str or type(arguments) is not str:
+                raise AuditIntegrityError("Advisor transcript tool function lacks its admitted name or argument text")
             argument_parts = None
             argument_entries = detached.tool_argument_parts[index]
             if argument_entries is not None:
                 argument_parts = next((entry.parts for entry in argument_entries if entry.tool_call_index == call_index), None)
             records.append(
                 _record(
-                    f"attempted tool {function['name']}, transcript record {index}",
+                    f"attempted tool {name}, transcript record {index}",
                     arguments,
                     argument_parts if argument_parts is not None else json_argument_content_parts(arguments),
                 )
@@ -184,4 +205,7 @@ def build_abandonment_review(
         registration_revision,
         tuple(records),
         visible_transcript.binding if visible_transcript is not None else None,
+        tuple(delivery_replacements[index] if index in delivery_replacements else record for index, record in enumerate(records))
+        if delivery_replacements
+        else None,
     )

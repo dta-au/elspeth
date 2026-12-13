@@ -22,7 +22,7 @@ import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, TypedDict, TypeGuard, cast
 from uuid import UUID, uuid4
 
 if TYPE_CHECKING:
@@ -206,6 +206,7 @@ from elspeth.web.execution.runtime_preflight import RuntimePreflightCoordinator
 from elspeth.web.execution.schemas import (
     ValidationResult,
 )
+from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from elspeth.web.required_work import RequiredWorkBinding
@@ -341,6 +342,20 @@ def _tool_batch_staged_terminal_interpretation_review_handoff(tool_outcomes: tup
 _REPLY_ONLY_HISTORY_PREFIX = "Historical tool protocol record (quoted data):\n"
 
 
+class _QuotedToolResultFields(TypedDict):
+    tool_call_id: str
+    content: str
+
+
+def _has_quoted_tool_result_fields(wire: dict[str, object]) -> TypeGuard[_QuotedToolResultFields]:
+    return (
+        type(wire) is dict
+        # Missing fields fail the same exact-string checks as malformed values.
+        and type(wire.get("tool_call_id")) is str
+        and type(wire.get("content")) is str
+    )
+
+
 def _reply_only_messages(llm_messages: list[dict[str, Any]], *, turn_evidence: TurnEvidence | None = None) -> list[dict[str, Any]]:
     """Retain attributed tool evidence as quoted data when no tools are advertised."""
     # Native thinking belongs to the original complete assistant/tool exchange.
@@ -374,12 +389,9 @@ def _reply_only_messages(llm_messages: list[dict[str, Any]], *, turn_evidence: T
         )
         quoted_role = "user" if historical_message["role"] == "tool" else historical_message["role"]
         quoted_content = _REPLY_ONLY_HISTORY_PREFIX + serialized + suffix
-        if (
-            turn_evidence is not None
-            and wire["role"] == "tool"
-            and type(wire.get("tool_call_id")) is str
-            and type(wire.get("content")) is str
-        ):
+        if turn_evidence is not None and wire["role"] == "tool":
+            if not _has_quoted_tool_result_fields(wire):
+                raise AuditIntegrityError("Quoted tool result requires an exact string call ID and content")
             turn_evidence.register_quoted_inspection(
                 tool_call_id=wire["tool_call_id"],
                 original_content=wire["content"],
@@ -3502,7 +3514,14 @@ class ComposerServiceImpl:
                         llm_calls=preflight_failure.llm_calls,
                         failed_turn=preflight_failure.failed_turn,
                     ) from preflight_failure.original_exc
-                except (AssertionError, MemoryError, RecursionError, SystemError, AuditIntegrityError) as fatal_failure:
+                except (
+                    AssertionError,
+                    MemoryError,
+                    RecursionError,
+                    SystemError,
+                    AuditIntegrityError,
+                    EarlierReleaseStoredDataError,
+                ) as fatal_failure:
                     current_invocations = recorder.invocations[invocation_start:]
                     if not current_invocations:
                         raise

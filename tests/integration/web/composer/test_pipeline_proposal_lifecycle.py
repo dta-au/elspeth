@@ -39,6 +39,7 @@ from elspeth.web.composer.pipeline_proposal import (
 from elspeth.web.composer.redaction import redact_tool_call_arguments, semantic_redacted_pipeline_arguments_hash
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
+from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.engine import create_session_engine
@@ -1023,7 +1024,9 @@ async def test_pipeline_dispatch_recovery_rejects_noncanonical_json_representati
     assert type(invocation) is dict
     result_canonical = invocation["result_canonical"]
     assert type(result_canonical) is str
-    invocation["result_canonical"] = f" {result_canonical}"
+    noncanonical = f" {result_canonical}"
+    invocation["result_canonical"] = noncanonical
+    invocation["result_hash"] = hashlib.sha256(noncanonical.encode("utf-8")).hexdigest()
     _replace_audit_envelope(service, session_id, message_id, envelope)
     authority = await service.get_authoritative_pipeline_proposal(
         session_id=session_id,
@@ -1047,11 +1050,13 @@ async def test_pipeline_dispatch_recovery_rejects_duplicate_json_object_key(serv
     arguments_canonical = invocation["arguments_canonical"]
     assert type(arguments_canonical) is str
     assert arguments_canonical.count('"sources":{}') == 1
-    invocation["arguments_canonical"] = arguments_canonical.replace(
+    duplicate_key = arguments_canonical.replace(
         '"sources":{}',
         '"sources":{},"sources":{}',
         1,
     )
+    invocation["arguments_canonical"] = duplicate_key
+    invocation["arguments_hash"] = hashlib.sha256(duplicate_key.encode("utf-8")).hexdigest()
     _replace_audit_envelope(service, session_id, message_id, envelope)
     authority = await service.get_authoritative_pipeline_proposal(
         session_id=session_id,
@@ -1087,12 +1092,26 @@ def test_pipeline_dispatch_binding_round_trips_reserved_mapping(
             "tool_call_id": "reserved-mapping-call",
             "tool_name": "set_pipeline",
             "status": ComposerToolStatus.SUCCESS.value,
+            "version_before": 1,
+            "version_after": 2,
             "arguments_canonical": arguments_canonical,
             "arguments_hash": arguments_hash,
             "authority_arguments_canonical": authority_arguments_canonical,
             "authority_arguments_hash": authority_arguments_hash,
             "result_canonical": result_canonical,
             "result_hash": result_hash,
+            "result_variant": "completed",
+            "display_result_variant": "completed",
+            "error_class": None,
+            "error_message": None,
+            "started_at": "2026-05-04T00:00:00+00:00",
+            "finished_at": "2026-05-04T00:00:00+00:00",
+            "latency_ms": 0,
+            "actor": "test",
+            "cache_hit": False,
+            "error_category": None,
+            "strict_sent": None,
+            "wire_conformant": None,
         },
     }
 
@@ -1106,7 +1125,7 @@ def test_pipeline_dispatch_binding_round_trips_reserved_mapping(
     assert binding.result_hash == result_hash
 
 
-def test_pipeline_dispatch_binding_reads_pre_upgrade_stored_text() -> None:
+def test_pipeline_dispatch_binding_refuses_pre_upgrade_stored_text() -> None:
     arguments_canonical = (
         '{"__elspeth_canonical_type__":"mapping","entries":[{"key":"__elspeth_canonical_type__","value":{"literal":true}}]}'
     )
@@ -1118,6 +1137,8 @@ def test_pipeline_dispatch_binding_reads_pre_upgrade_stored_text() -> None:
             "tool_call_id": "stored-mapping-call",
             "tool_name": "set_pipeline",
             "status": ComposerToolStatus.SUCCESS.value,
+            "version_before": 1,
+            "version_after": 2,
             "arguments_canonical": arguments_canonical,
             "arguments_hash": pre_upgrade_hash,
             "authority_arguments_canonical": arguments_canonical,
@@ -1127,9 +1148,8 @@ def test_pipeline_dispatch_binding_reads_pre_upgrade_stored_text() -> None:
         },
     }
 
-    binding = PipelineDispatchAuditBinding.from_persisted_envelope(envelope)
-
-    assert binding.arguments_hash == pre_upgrade_hash
+    with pytest.raises(EarlierReleaseStoredToolInvocationError):
+        PipelineDispatchAuditBinding.from_persisted_envelope(envelope)
 
 
 def test_pre_upgrade_raw_reserved_mapping_hash_differs_from_stored_hash() -> None:

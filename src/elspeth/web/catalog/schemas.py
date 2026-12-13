@@ -9,16 +9,26 @@ reaching the UI.
 
 from __future__ import annotations
 
-from typing import Any, Literal
+from collections.abc import Sequence
+from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, field_serializer, field_validator
 
 from elspeth.contracts.enums import DerivedAuditCharacteristics
-from elspeth.contracts.plugin_assistance import ComposerHint, normalize_composer_hints
+from elspeth.contracts.plugin_assistance import ComposerHint, admit_composer_hint
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, ControlMode, PluginCapability, WebConfigAuthority
 
 PluginKind = Literal["source", "transform", "sink"]
 AggregationOutputMode = Literal["transform", "passthrough"]
+
+
+def _admit_catalog_hints(value: object) -> tuple[ComposerHint, ...]:
+    if type(value) not in (tuple, list):
+        raise ValueError("composer_hints must be a sequence of objects")
+    try:
+        return tuple(admit_composer_hint(hint) for hint in cast(Sequence[object], value))
+    except TypeError as exc:
+        raise ValueError("composer_hints must contain objects with text and requires_tools") from exc
 
 
 class _StrictResponse(BaseModel):
@@ -91,11 +101,11 @@ class PluginSummary(_StrictResponse):
     @field_validator("composer_hints", mode="before")
     @classmethod
     def _admit_hints(cls, value: object) -> tuple[ComposerHint, ...]:
-        return normalize_composer_hints(value)
+        return _admit_catalog_hints(value)
 
     @field_serializer("composer_hints")
-    def _serialize_hints(self, hints: tuple[ComposerHint, ...]) -> list[dict[str, str | list[str]]]:
-        return [hint.to_wire() for hint in hints]
+    def _serialize_hints(self, hints: tuple[ComposerHint, ...]) -> list[str]:
+        return [hint.text for hint in hints]
 
     # Secret availability gate for composer discovery. The composer filters
     # plugins with unsatisfied requirements before exposing them to the LLM.
@@ -132,11 +142,11 @@ class PluginSchemaInfo(_StrictResponse):
     @field_validator("composer_hints", mode="before")
     @classmethod
     def _admit_hints(cls, value: object) -> tuple[ComposerHint, ...]:
-        return normalize_composer_hints(value)
+        return _admit_catalog_hints(value)
 
     @field_serializer("composer_hints")
-    def _serialize_hints(self, hints: tuple[ComposerHint, ...]) -> list[dict[str, str | list[str]]]:
-        return [hint.to_wire() for hint in hints]
+    def _serialize_hints(self, hints: tuple[ComposerHint, ...]) -> list[str]:
+        return [hint.text for hint in hints]
 
     # Mirrors PluginSummary.secret_requirements on the full-schema surface so
     # get_plugin_schema and get_plugin_assistance can enforce the same gate.

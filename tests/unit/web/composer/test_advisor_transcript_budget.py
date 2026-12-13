@@ -26,6 +26,7 @@ import pytest
 from litellm.types.utils import ModelResponse, Usage
 
 from elspeth.contracts.composer_llm_audit import ComposerContextBudgetRecord, ComposerLLMCall, ComposerLLMCallStatus
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer import advisor_context, advisor_policy, provider_gateway
 from elspeth.web.composer import advisor_transcript as transcript_module
@@ -35,6 +36,7 @@ from elspeth.web.composer.audit import BufferingRecorder, llm_call_audit_envelop
 from elspeth.web.composer.chargeable_admission import ComposerChargeableAdmission
 from elspeth.web.composer.llm_response_parsing import build_llm_call_record
 from elspeth.web.composer.provider_quota import admit_provider_attempt
+from elspeth.web.composer.tool_result_message import build_tool_result_message
 from elspeth.web.composer.withheld_replies import withheld_reply_envelope
 from elspeth.web.config import WebSettings
 from elspeth.web.sessions.protocol import ChatMessageRecord
@@ -216,7 +218,12 @@ class _Session:
                     "content": "THIS_TURN_PROSE",
                     "tool_calls": [{"id": "call-now", "type": "function", "function": {"name": "get_pipeline_state", "arguments": "{}"}}],
                 },
-                {"role": "tool", "tool_call_id": "call-now", "content": json.dumps({"success": True, "data": "THIS_TURN_RESULT"})},
+                build_tool_result_message(
+                    "call-now",
+                    json.dumps({"success": True, "data": "THIS_TURN_RESULT"}),
+                    (),
+                    ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED),
+                ),
             ]
         )
         return owner.snapshot()

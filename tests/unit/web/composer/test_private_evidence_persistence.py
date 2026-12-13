@@ -20,7 +20,6 @@ from elspeth.web.composer._compose_loop_carriers import _AdmittedAssistantMessag
 from elspeth.web.composer.audit import (
     BufferingRecorder,
     ComposerToolCancellation,
-    audit_envelope,
     begin_dispatch,
     begin_dispatch_or_arg_error,
     finish_arg_error,
@@ -697,10 +696,10 @@ def test_recorder_binds_owned_receipt_and_public_projection_never_carries_it():
     (bound,) = recorder.invocations
     assert bound.private_authoring is receipt
     assert bound.to_dict() == invocation.to_dict()
-    assert audit_envelope(bound) == audit_envelope(invocation)
     assert "PRIVATE RECEIPT CANARY" not in repr(bound)
     assert "PRIVATE RECEIPT CANARY" not in repr(receipt)
     content, envelope = redacted_tool_invocation_content_and_envelope(bound)
+    assert (content, envelope) == redacted_tool_invocation_content_and_envelope(invocation)
     assert "PRIVATE RECEIPT CANARY" not in json.dumps(envelope)
     assert "PRIVATE RECEIPT CANARY" not in content
     assert "private_authoring" not in envelope["invocation"]

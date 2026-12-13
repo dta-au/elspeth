@@ -43,6 +43,7 @@ from elspeth.web.catalog.schemas import (
     PluginSecretRequirement,
     PluginSummary,
 )
+from elspeth.web.composer.hint_requirements import validate_hint_requirements
 
 # A plugin class the catalog can introspect. Narrower than bare ``type`` so
 # the attribute access on ``plugin_cls.name`` / ``plugin_cls.get_config_schema()``
@@ -344,7 +345,6 @@ class CatalogServiceImpl:
         assistance = plugin_cls.get_agent_assistance(issue_code=None)
         if assistance is None:
             return ()
-        from elspeth.web.composer.hint_projection import validate_hint_requirements
 
         hints = cast(tuple[ComposerHint, ...], assistance.composer_hints)
         validate_hint_requirements(hints)

@@ -2,18 +2,26 @@
 
 import hashlib
 import json
+import threading
 from dataclasses import replace
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import select, update
 
+from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.canonical import canonical_json
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory, AdvisorTranscriptOwner
+from elspeth.web.composer.audit import begin_dispatch, finish_arg_error
+from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence
+from elspeth.web.composer.planner_authoring_aids import planner_plugin_contract
+from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
+from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.sessions._persist_payload import RedactedToolRow
 from elspeth.web.sessions.models import chat_messages_table
 from elspeth.web.sessions.routes._helpers import _composer_chat_history, _message_response
@@ -63,6 +71,7 @@ def _kwargs(session, context):
         received_arguments=original,
         effective_arguments=effective,
         selected_result=selected,
+        result_variant=ToolResultVariant.COMPLETED,
         display_arguments=display_arguments,
         display_result=display_result,
     )
@@ -112,6 +121,279 @@ async def _history(service, session, context):
         records=rows,
     )
     return rows, json.loads(AdvisorTranscriptOwner(request="Continue", history=history).snapshot().provider_json)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("compact", [False, True], ids=["inventory", "compact-schema"])
+@pytest.mark.parametrize("missing_copy", [None, "selected", "canonical"], ids=["current", "earlier-selected", "earlier-canonical"])
+async def test_stored_result_requires_each_copys_own_variant(visible_writer, compact, missing_copy):
+    from tests.unit.web.composer.test_operation_outcome_persistence import _web_dispatch
+
+    service, session, _, holder = visible_writer
+    context = holder["context"]
+    if compact:
+        name = "get_plugin_schema"
+        schema = create_catalog_service().get_schema("source", "csv")
+        result, invocation = await _web_dispatch(name)
+        assert result.success
+        selected = json.dumps(result.to_dict() | {"data": planner_plugin_contract(schema).to_dict()})
+        selected_variant = ToolResultVariant.PLANNER_SCHEMA
+    else:
+        name = "list_sources"
+        _, invocation = await _web_dispatch(name)
+        assert invocation.result_canonical is not None
+        selected = invocation.result_canonical
+        selected_variant = ToolResultVariant.COMPLETED
+
+    display, public = redacted_tool_invocation_content_and_envelope(invocation)
+    assert selected != display
+    companion = VisibleToolEvent.capture(
+        context=context,
+        request_id=None,
+        tool_call_id=invocation.tool_call_id,
+        tool_name=name,
+        received_arguments=invocation.arguments_canonical,
+        effective_arguments=invocation.arguments_canonical,
+        selected_result=selected,
+        result_variant=selected_variant,
+        display_arguments=public["invocation"]["arguments_canonical"],
+        display_result=display,
+        display_result_variant=ToolResultVariant.COMPLETED,
+    )
+    row = await service.add_message(
+        session.id,
+        "audit",
+        display,
+        writer_principal="compose_loop",
+        tool_calls=[public, companion.to_envelope()],
+        session_operation_context=context,
+    )
+    if missing_copy is not None:
+        # Recreate historical evidence after the current writer has checked it.
+        if missing_copy == "selected":
+            payload = json.loads(companion.payload_json)
+            del payload["result_variant"], payload["display_result_variant"]
+            stored_json = json.dumps(payload)
+            companion = replace(companion, payload_json=stored_json, payload_hash=hashlib.sha256(stored_json.encode()).hexdigest())
+        else:
+            del public["invocation"]["result_variant"], public["invocation"]["display_result_variant"]
+        with service._engine.begin() as conn:
+            conn.execute(
+                update(chat_messages_table)
+                .where(chat_messages_table.c.id == str(row.id))
+                .values(tool_calls=[public, companion.to_envelope()])
+            )
+        with pytest.raises(EarlierReleaseStoredToolInvocationError):
+            await _history(service, session, context)
+        return
+
+    _, transcript = await _history(service, session, context)
+    event = next(item for item in transcript["events"] if item["event_id"] == str(row.id))
+    (canonical,) = event["legacy_invocations"]
+    assert event["selected_variant"] == selected_variant.value
+    assert event["display_variant"] == canonical["result_variant"] == ToolResultVariant.COMPLETED.value
+    assert event["content"] == json.loads(companion.payload_json)["selected_result"]
+    assert canonical["result_canonical"] == display
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("companion_variant", [ToolResultVariant.ARGUMENT_ERROR, ToolResultVariant.SUBSTITUTION])
+async def test_companion_display_variant_is_bound_even_when_canonical_result_is_absent(visible_writer, companion_variant):
+    service, session, _, holder = visible_writer
+    context = holder["context"]
+    invocation = finish_arg_error(
+        begin_dispatch("variant-display", "list_sources", {}, version_before=1, actor="composer"),
+        error_class="ToolArgumentError",
+        error_category=ToolArgumentErrorCategory.MODEL_VALIDATION,
+        error_message="Tool arguments were rejected.",
+    )
+    content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+    public = envelope["invocation"]
+    assert public["result_canonical"] is None
+    assert public["display_result_variant"] == ToolResultVariant.ARGUMENT_ERROR.value
+    companion = VisibleToolEvent.capture(
+        context=context,
+        request_id=None,
+        tool_call_id=invocation.tool_call_id,
+        tool_name=invocation.tool_name,
+        received_arguments=None,
+        effective_arguments=None,
+        selected_result=None,
+        result_variant=ToolResultVariant.ARGUMENT_ERROR,
+        display_result_variant=companion_variant,
+        display_arguments=public["arguments_canonical"],
+        display_result=content,
+    )
+    row = await service.add_message(
+        session.id,
+        "audit",
+        content,
+        writer_principal="compose_loop",
+        tool_calls=[envelope, companion.to_envelope()],
+        session_operation_context=context,
+    )
+    if companion_variant is ToolResultVariant.SUBSTITUTION:
+        with pytest.raises(AuditIntegrityError, match="display result variants disagree"):
+            await _history(service, session, context)
+    else:
+        _, delivered = await _history(service, session, context)
+        event = next(event for event in delivered["events"] if event["event_id"] == str(row.id))
+        assert event["display_variant"] == ToolResultVariant.ARGUMENT_ERROR.value
+        assert "selected_variant" not in event
+
+
+@pytest.mark.asyncio
+async def test_advisor_refuses_earlier_result_before_sending_request(tmp_path, monkeypatch):
+    from elspeth.web.composer.advisor_transcript import AdvisorVisibleTranscript
+    from elspeth.web.composer.audit import BufferingRecorder
+    from tests.unit.web.composer.test_advisor_transcript_budget import _arguments, _owner, _transport
+
+    event = {
+        "event_id": "earlier-tool",
+        "source": "persisted_session",
+        "authorship": "tool",
+        "role": "tool",
+        "content": "EARLIER_DISPLAY_CANARY",
+        "history_availability": "stored_projection_original_result_bytes_unavailable",
+        "legacy_invocations": [{"tool_name": "list_sources", "result_canonical": "EARLIER_CANONICAL_CANARY"}],
+    }
+    transcript = AdvisorVisibleTranscript(
+        request="Continue",
+        binding="history",
+        provider_json=json.dumps({"events": [event], "availability_gaps": []}),
+        semantic_binding="history",
+    )
+    requests = _transport(monkeypatch)
+    with pytest.raises(EarlierReleaseStoredToolInvocationError):
+        await _owner(tmp_path)._call_advisor_with_audit(_arguments(transcript), recorder=BufferingRecorder())
+    assert requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("writer", ["dispatch", "unwind", "settlement"])
+@pytest.mark.parametrize("name", ["list_sources", "inspect_prompt_targets"], ids=["success", "refusal"])
+async def test_invocation_only_writers_reload_with_result_variant(visible_writer, writer, name):
+    from elspeth.web.sessions.composer_turn import _turn_audit_cohort_drafts
+    from elspeth.web.sessions.routes._helpers import _persist_tool_invocations, _persist_turn_audit_cohort
+    from tests.unit.web.composer.test_operation_outcome_persistence import _web_dispatch
+
+    service, session, _, holder = visible_writer
+    context = holder["context"]
+    _, invocation = await _web_dispatch(name, node_id="missing" if name == "inspect_prompt_targets" else None)
+    if writer == "dispatch":
+        await _persist_tool_invocations(
+            service, session.id, (invocation,), None, plugin_crash_pending=True, required_audit=True, session_operation_context=context
+        )
+    elif writer == "unwind":
+        await _persist_turn_audit_cohort(
+            service,
+            session.id,
+            (invocation,),
+            (),
+            tool_composition_state_id=None,
+            llm_composition_state_id=None,
+            plugin_crash_pending=True,
+            required_audit=True,
+            session_operation_context=context,
+        )
+    else:
+        drafts, _ = _turn_audit_cohort_drafts(
+            (invocation,),
+            (),
+            tool_composition_state_id=None,
+            llm_composition_state_id=None,
+            parent_assistant_id=None,
+            session_operation_context=context,
+        )
+        await service.add_messages_atomic(session.id, drafts, writer_principal="compose_loop", session_operation_context=context)
+
+    await _assert_retained_invocation_reaches_hatch(service, session, context, name, success=name == "list_sources")
+
+
+async def _assert_retained_invocation_reaches_hatch(service, session, context, name, *, success):
+    from elspeth.web.composer.hint_projection import project_hatch_transcript
+
+    rows, _ = await _history(service, session, context)
+    current = rows[-1]
+    (stored,) = (
+        envelope["invocation"]
+        for row in rows
+        for envelope in row.tool_calls or ()
+        if envelope["_kind"] == "audit" and envelope["invocation"]["tool_name"] == name
+    )
+    assert stored["result_variant"] == ToolResultVariant.COMPLETED.value
+    history = AdvisorTranscriptHistory.from_records(
+        session_id=str(session.id), actor_user_id="alice", current_request_id=str(current.id), request=current.content, records=rows
+    )
+    transcript = AdvisorTranscriptOwner(request=current.content, history=history).snapshot()
+    (event,) = (
+        event
+        for event in json.loads(project_hatch_transcript(transcript, frozenset()).provider_json)["events"]
+        if event.get("tool_name") == name
+    )
+    assert event["content_ref"] == "legacy_invocations[0].result_canonical"
+    (canonical,) = event["legacy_invocations"]
+    assert canonical["result_variant"] == ToolResultVariant.COMPLETED.value
+    assert json.loads(canonical["result_canonical"])["success"] is success
+
+
+@pytest.mark.asyncio
+async def test_successful_sibling_in_failed_planner_batch_reaches_later_hatch(visible_writer, tmp_path, tool_context, monkeypatch):
+    from elspeth.web.composer import pipeline_planner
+    from elspeth.web.composer.audit import BufferingRecorder
+    from elspeth.web.composer.planning_application import PlanningApplication
+    from tests.unit.web.composer.test_llm_call_audit_summary import _PlannerAuditHost
+    from tests.unit.web.composer.test_pipeline_planner import _custody, _plan, _response, _ScriptedCompletion
+
+    success_recorded = threading.Event()
+    original = pipeline_planner.execute_discovery_tool_with_context
+
+    class Recorder(BufferingRecorder):
+        def record(self, invocation):
+            super().record(invocation)
+            if invocation.tool_name == "list_sources":
+                success_recorded.set()
+
+    def discovery(name, *args, **kwargs):
+        if name == "list_sinks":
+            assert success_recorded.wait(5), "the successful dispatch must reach the recorder first"
+            raise RuntimeError("discovery sibling failed")
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline_planner, "execute_discovery_tool_with_context", discovery)
+    service, session, authority, holder = visible_writer
+    context = holder["context"]
+    intent = "Select a source and sink."
+    human = await service.add_message(session.id, "user", intent, writer_principal="route_user_message", session_operation_context=context)
+    recorder = Recorder()
+    with pytest.raises(RuntimeError, match="discovery sibling failed"):
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=_ScriptedCompletion(_response(("list_sources", {}), ("list_sinks", {}))),
+            recorder=recorder,
+            intent=intent,
+            originating_message=pipeline_planner.PlannerOriginatingMessage(
+                session_id=str(session.id), message_id=str(human.id), user_id="alice", content=intent
+            ),
+            custody_config=replace(
+                _custody(tmp_path), session_engine=service._engine, session_operation_context=context, session_operation_authority=authority
+            ),
+        )
+    assert {item.tool_name: item.status.value for item in recorder.invocations} == {"list_sources": "success", "list_sinks": "plugin_crash"}
+    await PlanningApplication._persist_pipeline_planner_audit(
+        _PlannerAuditHost(service),
+        session_id=session.id,
+        current_state_id=None,
+        llm_calls=recorder.llm_calls,
+        planner_attempts=recorder.planner_attempts,
+        invocations=recorder.invocations,
+        withheld_replies=recorder.withheld_replies,
+        private_candidates=recorder.private_candidates,
+        session_operation_context=context,
+        visible_tool_events=recorder.visible_tool_events,
+    )
+    await _assert_retained_invocation_reaches_hatch(service, session, context, "list_sources", success=True)
 
 
 @pytest.mark.asyncio
@@ -188,6 +470,7 @@ def test_capture_redacts_whole_assignment_and_has_no_authored_uuid_key_exemption
         received_arguments=secret,
         effective_arguments=secret,
         selected_result=secret,
+        result_variant=ToolResultVariant.COMPLETED,
         display_arguments="{}",
         display_result="{}",
     )
@@ -204,6 +487,7 @@ def test_capture_redacts_whole_assignment_and_has_no_authored_uuid_key_exemption
             received_arguments=value,
             effective_arguments=value,
             selected_result=value,
+            result_variant=ToolResultVariant.COMPLETED,
             display_arguments="{}",
             display_result="{}",
         )
@@ -233,6 +517,7 @@ def test_capture_excludes_inline_custody_bytes_from_every_visible_tool_string(in
         received_arguments=authored,
         effective_arguments=authored,
         selected_result=json.dumps({"data": {"pipeline": json.loads(authored)}}),
+        result_variant=ToolResultVariant.COMPLETED,
         display_arguments="{}",
         display_result="{}",
     )
@@ -262,6 +547,7 @@ def test_capture_refuses_unparseable_pipeline_strings_without_losing_ordinary_ot
         received_arguments=malformed,
         effective_arguments=malformed,
         selected_result=malformed,
+        result_variant=ToolResultVariant.COMPLETED,
         display_arguments="{}",
         display_result="{}",
     )
@@ -279,6 +565,7 @@ def test_capture_refuses_unparseable_pipeline_strings_without_losing_ordinary_ot
         received_arguments=ordinary,
         effective_arguments=ordinary,
         selected_result=ordinary,
+        result_variant=ToolResultVariant.COMPLETED,
         display_arguments="{}",
         display_result="{}",
     )
@@ -292,6 +579,8 @@ async def test_historical_hash_valid_inline_evidence_is_private_readable_but_ref
     context = holder["context"]
     kwargs, *_ = _kwargs(session, context)
     authored = json.dumps({"source": {"inline_blob": {"content": "HISTORICAL_INLINE_PRIVATE_CANARY"}}})
+    completed = {"success": True, "validation": {}, "affected_nodes": [], "version": 1}
+    display = json.dumps(completed)
     safe = VisibleToolEvent.capture(
         context=context,
         request_id="request",
@@ -299,14 +588,15 @@ async def test_historical_hash_valid_inline_evidence_is_private_readable_but_ref
         tool_name="set_pipeline",
         received_arguments=authored,
         effective_arguments=authored,
-        selected_result=authored,
+        selected_result=json.dumps(completed | {"data": json.loads(authored)}),
+        result_variant=ToolResultVariant.COMPLETED,
         display_arguments="{}",
-        display_result="{}",
+        display_result=display,
     )
     kwargs["redacted_assistant_tool_calls"] = (
         {"id": "visible-call", "type": "function", "function": {"name": "set_pipeline", "arguments": "{}"}},
     )
-    kwargs["redacted_tool_rows"] = (RedactedToolRow("visible-call", "{}", None, safe),)
+    kwargs["redacted_tool_rows"] = (RedactedToolRow("visible-call", display, None, safe),)
     kwargs["private_tool_evidence"] = (
         build_private_tool_evidence(
             session_id=str(session.id),
@@ -372,6 +662,7 @@ def test_pipeline_capture_with_credential_assignment_records_explicit_gaps_and_r
         received_arguments=authored,
         effective_arguments=authored,
         selected_result=authored,
+        result_variant=ToolResultVariant.COMPLETED,
         display_arguments="{}",
         display_result="{}",
     )
@@ -396,6 +687,7 @@ def test_stored_outer_duplicate_fields_cannot_hide_inline_custody_bytes(slot):
         received_arguments="{}",
         effective_arguments="{}",
         selected_result="{}",
+        result_variant=ToolResultVariant.COMPLETED,
         display_arguments="{}",
         display_result="{}",
     )
@@ -410,8 +702,10 @@ def test_stored_outer_duplicate_fields_cannot_hide_inline_custody_bytes(slot):
     "body",
     [
         "{",
-        '{"received_arguments":"\\udc80","effective_arguments":null,"selected_result":null,"availability_gaps":[]}',
-        '{"received_arguments":"\udc80","effective_arguments":null,"selected_result":null,"availability_gaps":[]}',
+        '{"received_arguments":"\\udc80","effective_arguments":null,"selected_result":null,"availability_gaps":[],'
+        '"result_variant":"completed","display_result_variant":"completed"}',
+        '{"received_arguments":"\udc80","effective_arguments":null,"selected_result":null,"availability_gaps":[],'
+        '"result_variant":"completed","display_result_variant":"completed"}',
     ],
 )
 def test_stored_outer_parse_and_unicode_failures_raise_audit_integrity_error(body):
@@ -425,6 +719,7 @@ def test_stored_outer_parse_and_unicode_failures_raise_audit_integrity_error(bod
         received_arguments="{}",
         effective_arguments="{}",
         selected_result="{}",
+        result_variant=ToolResultVariant.COMPLETED,
         display_arguments="{}",
         display_result="{}",
     )
@@ -445,6 +740,7 @@ def test_capture_roundtrips_large_aggregate_without_omitting_any_ordinary_slot()
         received_arguments=original,
         effective_arguments=original,
         selected_result=original,
+        result_variant=ToolResultVariant.COMPLETED,
         display_arguments="{}",
         display_result="{}",
     )
@@ -491,12 +787,23 @@ async def test_actual_fork_retains_source_binding_as_explicit_gap_not_child_auth
 
 
 @pytest.mark.asyncio
-async def test_actual_planner_tools_and_public_call_gaps_survive_joined_cohort_reload(visible_writer, tmp_path, tool_context):
+@pytest.mark.parametrize("compact", [False, True], ids=["inventory", "compact-schema"])
+async def test_actual_planner_tools_and_public_call_gaps_survive_joined_cohort_reload(visible_writer, tmp_path, tool_context, compact):
     from elspeth.web.composer.audit import BufferingRecorder
+    from elspeth.web.composer.hint_projection import project_hatch_transcript
     from elspeth.web.composer.pipeline_planner import PlannerOriginatingMessage
     from elspeth.web.composer.planning_application import PlanningApplication
+    from elspeth.web.composer.turn_effects import TurnEvidence
     from tests.unit.web.composer.test_llm_call_audit_summary import _PlannerAuditHost
-    from tests.unit.web.composer.test_pipeline_planner import _custody, _inline_pipeline, _plan, _response, _ScriptedCompletion
+    from tests.unit.web.composer.test_pipeline_planner import (
+        _custody,
+        _empty_state,
+        _inline_pipeline,
+        _invalid_pipeline,
+        _plan,
+        _response,
+        _ScriptedCompletion,
+    )
 
     service, session, authority, holder = visible_writer
     context = holder["context"]
@@ -504,7 +811,7 @@ async def test_actual_planner_tools_and_public_call_gaps_survive_joined_cohort_r
     human = await service.add_message(session.id, "user", intent, writer_principal="route_user_message", session_operation_context=context)
     recorder = BufferingRecorder()
     completion = _ScriptedCompletion(
-        _response(("list_sources", {})),
+        _response(("get_plugin_schema", {"plugin_type": "source", "name": "csv"}) if compact else ("list_sources", {})),
         _response(("emit_pipeline_proposal", {"pipeline": _inline_pipeline(tmp_path)})),
     )
     await _plan(
@@ -547,6 +854,55 @@ async def test_actual_planner_tools_and_public_call_gaps_survive_joined_cohort_r
     assert all(gap["operation_provenance"] == "write_time_COMPOSE_attested" for gap in gaps)
     assert all("no response bytes" in gap["reason"] for gap in gaps)
     assert all(message["role"] not in {"tool", "audit"} for message in _composer_chat_history(rows))
+
+    request = rows[-1]
+    history = AdvisorTranscriptHistory.from_records(
+        session_id=str(session.id), actor_user_id="alice", current_request_id=str(request.id), request=request.content, records=rows
+    )
+    snapshot = AdvisorTranscriptOwner(request=request.content, history=history).snapshot()
+    (filtered,) = (
+        event
+        for event in json.loads(project_hatch_transcript(snapshot, frozenset()).provider_json)["events"]
+        if "legacy_invocations" in event
+    )
+    data = json.loads(filtered["content"])["data"]
+    card = data if compact else next(card for card in data["available"] if card["name"] == "csv")
+    assert card["composer_hints"]
+    stored_data = json.loads(restored["content"])["data"]
+    stored_card = stored_data if compact else next(card for card in stored_data["available"] if card["name"] == "csv")
+    assert card["composer_hints"] == [hint["text"] for hint in stored_card["composer_hints"] if not hint["requires_tools"]]
+    assert filtered["legacy_invocations"][0]["result_hash"] == restored["legacy_invocations"][0]["result_hash"]
+    evidence = TurnEvidence(
+        session_id=str(session.id),
+        session_operation_context=context,
+        request_id=str(request.id),
+        request=request.content,
+        initial_state_id=None,
+        initial_state=_empty_state(),
+        actor_user_id="alice",
+        advisor_history=history,
+    )
+    retry = _ScriptedCompletion(
+        _response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})),
+        _response(("emit_pipeline_proposal", {"pipeline": _inline_pipeline(tmp_path)})),
+    )
+    await _plan(
+        tmp_path=tmp_path,
+        tool_context=tool_context,
+        completion=retry,
+        intent=request.content,
+        originating_message=PlannerOriginatingMessage(
+            session_id=str(session.id), message_id=str(request.id), user_id="alice", content=request.content
+        ),
+        custody_config=replace(
+            _custody(tmp_path), session_engine=service._engine, session_operation_context=context, session_operation_authority=authority
+        ),
+        turn_evidence=evidence,
+        repair_budget=0,
+        model_overrides={"escape_hatch_model": "openrouter/advisor-under-test", "escape_hatch_provider": "openrouter"},
+    )
+    assert retry.requests[1]["model"] == "openrouter/advisor-under-test"
+    assert restored["selected_variant"] == ("planner_schema" if compact else "completed")
 
 
 @pytest.mark.asyncio

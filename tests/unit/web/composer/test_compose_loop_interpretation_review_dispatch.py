@@ -54,6 +54,7 @@ from elspeth.contracts.composer_interpretation import (
     InterpretationKind,
     InterpretationSource,
 )
+from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY
 from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
 from elspeth.web.composer._compose_loop_carriers import _AdmittedAssistantMessage
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointVerdict
@@ -5314,7 +5315,12 @@ async def test_review_reply_projects_tool_history_for_installed_bedrock_adapter(
             headers={},
         )
     assert len(reply_wire) == len(original_history) + 1
-    guard_metadata_keys = {PROMPT_GUARD_TRUST_KEY, PROMPT_GUARD_CONTENT_PARTS_KEY, PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY}
+    guard_metadata_keys = {
+        PROMPT_GUARD_TRUST_KEY,
+        PROMPT_GUARD_CONTENT_PARTS_KEY,
+        PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY,
+        TOOL_RESULT_ORIGIN_KEY,
+    }
     assert all(guard_metadata_keys.isdisjoint(message) for message in reply_wire)
     tool_records = 0
     for original, projected in zip(original_history, reply_wire, strict=False):

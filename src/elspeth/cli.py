@@ -5,6 +5,7 @@ Entry point for the elspeth CLI tool.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 from collections.abc import Callable, Collection, Iterator, Mapping
@@ -13,11 +14,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, cast, get_args
 
+import click
 import typer
 import yaml
 from dynaconf.vendor.ruamel.yaml.parser import ParserError as YamlParserError
 from dynaconf.vendor.ruamel.yaml.scanner import ScannerError as YamlScannerError
 from pydantic import TypeAdapter, ValidationError
+from typer.core import TyperCommand
 
 import elspeth.contracts.errors as contract_errors
 from elspeth import __version__
@@ -42,6 +45,7 @@ from elspeth.contracts.types import AggregationName
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.config import ElspethSettings, resolve_config
 from elspeth.core.dag import ExecutionGraph, GraphValidationError
+from elspeth.core.logging import route_elspeth_logs_to_stderr
 from elspeth.core.retention.availability import PurgeUnavailableError, refuse_payload_purge
 from elspeth.core.secrets import refuse_deferred_secret_validation_in_run
 from elspeth.core.security.config_secrets import SecretLoadError, load_secrets_from_config
@@ -74,6 +78,49 @@ __all__ = [
     "bootstrap_and_run",
     "load_settings",  # Re-exported from config for convenience
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class _DotenvOptions:
+    enabled: bool
+    env_file: Path | None
+
+
+@dataclass(frozen=True, slots=True)
+class _MachineOutput:
+    parameter: str
+    value: str | bool
+
+
+_JSON_FLAG = _MachineOutput("json_output", True)
+_JSON_FORMAT = _MachineOutput("output_format", "json")
+_MACHINE_OUTPUTS: dict[Callable[..., object], _MachineOutput] = {}
+
+
+def _machine_output[Callback: Callable[..., object]](mode: _MachineOutput) -> Callable[[Callback], Callback]:
+    def declare(callback: Callback) -> Callback:
+        _MACHINE_OUTPUTS[callback] = mode
+        return callback
+
+    return declare
+
+
+class ElspethCommand(TyperCommand):
+    """Route logs from parsed leaf options before loading the root's dotenv."""
+
+    @property
+    def machine_output(self) -> _MachineOutput | None:
+        return _MACHINE_OUTPUTS.get(inspect.unwrap(self.callback)) if self.callback is not None else None
+
+    def invoke(self, ctx: click.Context) -> object:
+        mode = self.machine_output
+        if mode is not None and ctx.params[mode.parameter] == mode.value:
+            route_elspeth_logs_to_stderr()
+        options = ctx.find_root().obj
+        if type(options) is _DotenvOptions and options.enabled:
+            _load_dotenv(env_file=options.env_file)
+        return super().invoke(ctx)
+
 
 app = typer.Typer(
     name="elspeth",
@@ -123,7 +170,8 @@ def _parse_audit_export_key_references(values: list[str] | None) -> dict[str, st
     return references
 
 
-@audit_export_app.command("verify")
+@audit_export_app.command("verify", cls=ElspethCommand)
+@_machine_output(_JSON_FLAG)
 def verify_delivered_audit_export(
     path: Path = typer.Argument(..., help="Delivered JSON file or portable CSV bundle directory."),
     key_ref: list[str] | None = typer.Option(
@@ -140,6 +188,9 @@ def verify_delivered_audit_export(
     json_output: bool = typer.Option(False, "--json", help="Emit one stable JSON result object."),
 ) -> None:
     """Verify the manifest, record chain, content hashes, and delivered files."""
+    if json_output:
+        route_elspeth_logs_to_stderr()
+
     from elspeth.contracts.errors import AuditIntegrityError
     from elspeth.core.audit_export_verifier import (
         AuditExportVerificationError,
@@ -313,18 +364,6 @@ def _run_doctor_command(
     from elspeth.web.deployment_contract import ContractCheck
     from elspeth.web.doctor import sanitize_error
 
-    if json_output:
-        # In --json mode stdout IS the report (parsed by the ECS/ACA acceptance
-        # drivers and the PostgreSQL doctor proofs). configure_logging() targets
-        # stdout for container capture, and settings load below can emit a
-        # WARNING (WebSettings' composer_turn_budget_underfunded disclosure,
-        # elspeth-f159d2394b), so the log channel moves to stderr FIRST. The
-        # disclosure stays a log line by design — it is not a ContractCheck
-        # (a binary check cannot carry a disclosure honestly; elspeth-4b27604bb7).
-        from elspeth.core.logging import route_elspeth_logs_to_stderr
-
-        route_elspeth_logs_to_stderr()
-
     try:
         settings = settings_from_env()
     except Exception as exc:
@@ -346,7 +385,8 @@ def _run_doctor_command(
         raise typer.Exit(1)
 
 
-@doctor_app.command("deployment")
+@doctor_app.command("deployment", cls=ElspethCommand)
+@_machine_output(_JSON_FLAG)
 def doctor_deployment(
     init_schema: bool = typer.Option(
         False,
@@ -356,6 +396,10 @@ def doctor_deployment(
     json_output: bool = typer.Option(False, "--json", help="Emit a bare ordered JSON check list."),
 ) -> None:
     """Check the provider-neutral external PostgreSQL deployment contract."""
+    if json_output:
+        # Settings load can emit warnings before the doctor writes its JSON report.
+        route_elspeth_logs_to_stderr()
+
     from elspeth.web.doctor import collect_deployment_checks
 
     _run_doctor_command(
@@ -365,7 +409,8 @@ def doctor_deployment(
     )
 
 
-@doctor_app.command("aws-ecs")
+@doctor_app.command("aws-ecs", cls=ElspethCommand)
+@_machine_output(_JSON_FLAG)
 def doctor_aws_ecs(
     init_schema: bool = typer.Option(
         False,
@@ -375,6 +420,10 @@ def doctor_aws_ecs(
     json_output: bool = typer.Option(False, "--json", help="Emit a bare ordered JSON check list."),
 ) -> None:
     """Check whether this environment satisfies the AWS ECS contract."""
+    if json_output:
+        # Settings load can emit warnings before the doctor writes its JSON report.
+        route_elspeth_logs_to_stderr()
+
     from elspeth.web.doctor import collect_checks
 
     _run_doctor_command(
@@ -400,20 +449,10 @@ def _load_dotenv(env_file: Path | None = None) -> bool:
 
     Returns:
         True if .env was found and loaded, False otherwise.
-
-    Raises:
-        typer.Exit: If explicit env_file path doesn't exist.
     """
     from dotenv import find_dotenv, load_dotenv
 
     if env_file is not None:
-        if not env_file.exists():
-            typer.secho(
-                f"Error: .env file not found: {env_file}",
-                fg=typer.colors.RED,
-                err=True,
-            )
-            raise typer.Exit(1)
         return load_dotenv(env_file, override=False)
 
     # Search upward from the working directory. A bare ``load_dotenv()``
@@ -474,6 +513,7 @@ def _emit_worker_evicted_event(error: RunWorkerEvictedError, output_format: Lite
 
 @app.callback()
 def main(
+    ctx: typer.Context,
     version: bool | None = typer.Option(
         None,
         "--version",
@@ -513,14 +553,21 @@ def main(
     log_level = "DEBUG" if verbose else "INFO"
     configure_logging(json_output=json_logs, level=log_level)
 
-    if not no_dotenv:
-        _load_dotenv(env_file=env_file)
-    elif env_file is not None:
-        typer.secho(
-            "Warning: --env-file ignored because --no-dotenv is set.",
-            fg=typer.colors.YELLOW,
-            err=True,
-        )
+    if env_file is not None:
+        if no_dotenv:
+            typer.secho(
+                "Warning: --env-file ignored because --no-dotenv is set.",
+                fg=typer.colors.YELLOW,
+                err=True,
+            )
+        elif not env_file.exists():
+            typer.secho(
+                f"Error: .env file not found: {env_file}",
+                fg=typer.colors.RED,
+                err=True,
+            )
+            raise typer.Exit(1)
+    ctx.obj = _DotenvOptions(enabled=not no_dotenv, env_file=env_file)
 
 
 def _ensure_output_directories(
@@ -1128,7 +1175,8 @@ def _require_marked_export(config: ElspethSettings) -> None:
     export_config.public_snapshot_config()
 
 
-@app.command()
+@app.command(cls=ElspethCommand)
+@_machine_output(_JSON_FORMAT)
 def run(
     settings: str = typer.Option(
         ...,
@@ -1166,6 +1214,9 @@ def run(
     Requires --execute flag to actually run (safety feature).
     Use --dry-run to validate configuration without executing.
     """
+    if output_format == "json":
+        route_elspeth_logs_to_stderr()
+
     refuse_deferred_secret_validation_in_run()
     settings_path = Path(settings).expanduser()
 
@@ -1460,7 +1511,8 @@ def run(
         raise typer.Exit(exit_code)
 
 
-@app.command()
+@app.command(cls=ElspethCommand)
+@_machine_output(_JSON_FLAG)
 def explain(
     run_id: str = typer.Option(
         ...,
@@ -1523,6 +1575,9 @@ def explain(
         # Interactive TUI
         elspeth explain --run latest --database ./audit.db
     """
+    if json_output:
+        route_elspeth_logs_to_stderr()
+
     import json as json_module
 
     from elspeth.cli_helpers import resolve_database_url, resolve_run_id
@@ -2209,7 +2264,7 @@ def _format_validation_error(
     console.print(panel)
 
 
-@app.command()
+@app.command(cls=ElspethCommand)
 def validate(
     settings: str = typer.Option(
         ...,
@@ -2372,7 +2427,8 @@ plugins_app = typer.Typer(help="Plugin management commands.")
 app.add_typer(plugins_app, name="plugins")
 
 
-@plugins_app.command("list")
+@plugins_app.command("list", cls=ElspethCommand)
+@_machine_output(_JSON_FORMAT)
 def plugins_list(
     plugin_type: str | None = typer.Option(
         None,
@@ -2387,6 +2443,9 @@ def plugins_list(
     ),
 ) -> None:
     """List available plugins."""
+    if output_format == "json":
+        route_elspeth_logs_to_stderr()
+
     from elspeth.cli_plugins import format_plugins_list_text, list_plugins_payload, list_plugins_text_payload, parse_plugin_kind
 
     if output_format not in {"text", "json"}:
@@ -2408,7 +2467,8 @@ def plugins_list(
     typer.echo(format_plugins_list_text(payload), nl=False)
 
 
-@plugins_app.command("inspect")
+@plugins_app.command("inspect", cls=ElspethCommand)
+@_machine_output(_JSON_FORMAT)
 def plugins_inspect(
     plugin_type: str = typer.Argument(..., help="Plugin type (source, transform, sink)."),
     name: str = typer.Argument(..., help="Plugin name."),
@@ -2419,6 +2479,9 @@ def plugins_inspect(
     ),
 ) -> None:
     """Inspect one plugin's catalog schema."""
+    if output_format == "json":
+        route_elspeth_logs_to_stderr()
+
     from elspeth.cli_plugins import format_plugin_inspect_text, inspect_plugin_payload, parse_plugin_kind
 
     if output_format not in {"text", "json"}:
@@ -2591,7 +2654,7 @@ def _composer_auth_provider(auth_db: Path, *, retire_identity: RetireIdentity) -
     return LocalAuthProvider.for_account_administration(auth_db, retire_identity=retire_identity)
 
 
-@composer_users_app.command("add")
+@composer_users_app.command("add", cls=ElspethCommand)
 def composer_users_add(
     username: str = typer.Argument(..., help="Local composer username to create."),
     password: str = typer.Option(
@@ -2642,7 +2705,7 @@ def composer_users_add(
     typer.echo(f"Added composer user {username} in {db_path}")
 
 
-@composer_users_app.command("remove")
+@composer_users_app.command("remove", cls=ElspethCommand)
 def composer_users_remove(
     username: str = typer.Argument(..., help="Local composer username to remove."),
     reason: str = typer.Option(
@@ -2760,7 +2823,7 @@ _AUTH_PROVIDER_NAMES: frozenset[str] = frozenset(get_args(AuthProviderType))
 """The ``AuthProviderType`` members, as strings a CLI argument can be checked against."""
 
 
-@composer_users_app.command("bootstrap-admin")
+@composer_users_app.command("bootstrap-admin", cls=ElspethCommand)
 def composer_users_bootstrap_admin(
     provider: str = typer.Argument(..., help="Identity provider of the subject: local, oidc, entra, vanguard or google."),
     subject: str = typer.Argument(..., help="The IdP subject (``sub``) of the person who becomes the first admin."),
@@ -2888,7 +2951,7 @@ def composer_users_bootstrap_admin(
     typer.echo(f"Bootstrapped admin {activated.record.username} ({activated.record.identity_id}) for {provider}:{subject}")
 
 
-@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+@app.command(cls=ElspethCommand, context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
 def purge() -> None:
     """Payload purge is not available in this release.
 
@@ -3241,7 +3304,8 @@ def _emit_not_resumable_event(
         _echo_leaderless_abandon_hint(error.run_id, hint, hint_failure)
 
 
-@app.command()
+@app.command(cls=ElspethCommand)
+@_machine_output(_JSON_FORMAT)
 def resume(
     run_id: str = typer.Argument(..., help="Run ID to resume"),
     database: str | None = typer.Option(
@@ -3285,6 +3349,9 @@ def resume(
         # Resume with explicit database path
         elspeth resume run-abc123 --database ./landscape.db --execute
     """
+    if output_format == "json":
+        route_elspeth_logs_to_stderr()
+
     refuse_deferred_secret_validation_in_run()
     from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
     from elspeth.core.landscape import LandscapeDB
@@ -3716,7 +3783,8 @@ def resume(
         _close_landscape_db(db, pending_exc=sys.exc_info()[1])
 
 
-@app.command("export-resume")
+@app.command("export-resume", cls=ElspethCommand)
+@_machine_output(_JSON_FORMAT)
 def export_resume(
     run_id: str = typer.Argument(..., help="Finalized run whose audit export should be resumed."),
     database: str | None = typer.Option(
@@ -3763,6 +3831,9 @@ def export_resume(
         # Actually resume the export
         elspeth export-resume run-abc123 --execute
     """
+    if output_format == "json":
+        route_elspeth_logs_to_stderr()
+
     from elspeth.core.landscape import LandscapeDB
     from elspeth.engine.orchestrator.export import audit_export_resume_refusal, resume_audit_export
 
@@ -3993,7 +4064,8 @@ class _AbandonPreflightPayload(TypedDict):
     refusal: str | None
 
 
-@app.command()
+@app.command(cls=ElspethCommand)
+@_machine_output(_JSON_FORMAT)
 def abandon(
     run_id: str = typer.Argument(..., help="Run ID of the leaderless run to finalize"),
     database: str | None = typer.Option(
@@ -4046,6 +4118,9 @@ def abandon(
         # Explicit database path
         elspeth abandon run-abc123 --database ./landscape.db --execute
     """
+    if output_format == "json":
+        route_elspeth_logs_to_stderr()
+
     from elspeth.core.landscape import LandscapeDB
     from elspeth.engine.orchestrator.abandon import abandon_leaderless_run, inspect_leaderless_run
 
@@ -4224,7 +4299,8 @@ def abandon(
         _close_landscape_db(db, pending_exc=sys.exc_info()[1])
 
 
-@app.command()
+@app.command(cls=ElspethCommand)
+@_machine_output(_JSON_FORMAT)
 def join(
     run_id: str = typer.Argument(..., help="Run ID to join as a follower worker."),
     database: str | None = typer.Option(
@@ -4265,6 +4341,9 @@ def join(
         # Attach with explicit settings and database
         elspeth join run-abc123 --settings ./settings.yaml --database ./landscape.db
     """
+    if output_format == "json":
+        route_elspeth_logs_to_stderr()
+
     refuse_deferred_secret_validation_in_run()
     import traceback
 
@@ -4782,7 +4861,8 @@ def join(
             db.close()
 
 
-@app.command()
+@app.command(cls=ElspethCommand)
+@_machine_output(_JSON_FLAG)
 def health(
     ctx: typer.Context,
     json_output: bool = typer.Option(
@@ -4836,6 +4916,9 @@ def health(
         # Verbose with details
         elspeth health --verbose
     """
+    if json_output:
+        route_elspeth_logs_to_stderr()
+
     import json as json_module
     import subprocess
     import sys
@@ -5072,7 +5155,7 @@ def health(
         raise typer.Exit(1)
 
 
-@app.command()
+@app.command(cls=ElspethCommand)
 def web(
     port: int = typer.Option(8451, help="Port to listen on"),
     host: str = typer.Option("127.0.0.1", help="Host to bind to"),

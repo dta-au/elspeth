@@ -107,6 +107,7 @@ from elspeth.web.composer.context_budget import (
 from elspeth.web.composer.context_budget_apply import (
     CONTEXT_BUDGET_OMISSION_ALLOWANCE_BYTES,
     CONTEXT_BUDGET_TRANSCRIPT_GAP_ALLOWANCE_BYTES,
+    detached_request_wire_bytes,
     first_history_shed_of_turn,
     held_after_provider_rejection,
     largest_component,
@@ -232,6 +233,7 @@ from elspeth.web.composer.tools.wire_projection import (
 )
 from elspeth.web.composer.turn_effects import AdvisorPublicationReview, BlobDeliveryAttempt, TurnEvidence
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
+from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.credential_guard import (
     CredentialMaterialRefused,
     require_no_credential_material,
@@ -243,6 +245,7 @@ from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.required_work import required_failure_leaves
 from elspeth.web.resource_identity import canonical_resource_uuid
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy
+from elspeth.web.sessions.composer_operations import ComposerOperationFenceLost
 from elspeth.web.sessions.protocol import SessionOperationAuthority, SessionServiceProtocol
 
 _PLANNER_DISCOVERY_TOOL_NAME_SET: Final[frozenset[str]] = frozenset(PLANNER_DISCOVERY_TOOL_NAMES)
@@ -810,8 +813,9 @@ def _planner_error(
     return PipelinePlannerError(message, code=code, detail_codes=detail_codes, provider_size_reason=provider_size_reason)
 
 
-def _carries_integrity_failure(exc: BaseException) -> bool:
-    return isinstance(exc, AuditIntegrityError) or any(isinstance(leaf, AuditIntegrityError) for leaf in required_failure_leaves(exc))
+def _carries_integrity_or_fence_failure(exc: BaseException) -> bool:
+    authoritative = (AuditIntegrityError, SessionOperationFenceLost, ComposerOperationFenceLost)
+    return isinstance(exc, authoritative) or any(isinstance(leaf, authoritative) for leaf in required_failure_leaves(exc))
 
 
 class PlannerDeclined(PipelinePlannerError):
@@ -3108,7 +3112,7 @@ def _hatch_transcript_message(transcript: AdvisorVisibleTranscript) -> dict[str,
 
 def _planner_request_size(messages: Sequence[Mapping[str, Any]], tools: Sequence[Mapping[str, Any]]) -> int:
     """Wire bytes of a planner request as sent: what ``max_request_bytes`` bounds (see :func:`request_wire_bytes`)."""
-    return request_wire_bytes(messages, tools)
+    return detached_request_wire_bytes(messages, tools)
 
 
 def _planner_context_budget_components(
@@ -3829,6 +3833,7 @@ async def _plan_pipeline_inner(
             raise AuditIntegrityError("planner call input snapshot must be an exact object")
         marked_messages = cast(list[dict[str, Any]], call_input_snapshot["messages"])
         marked_tools = cast(list[dict[str, Any]], call_input_snapshot["tools"])
+        transport_messages = guard_evidence.for_transport(marked_messages)
         advisor_content = (
             tuple(
                 PreparedAdvisorContent(index, message["content"])
@@ -3976,7 +3981,7 @@ async def _plan_pipeline_inner(
             response: Any = None
             kwargs = build_planner_request_kwargs(
                 model=effective_model,
-                messages=marked_messages,
+                messages=transport_messages,
                 tools=marked_tools,
                 max_completion_tokens=budget_policy.max_completion_tokens,
                 temperature=model_config.temperature,
@@ -4677,8 +4682,8 @@ async def _plan_pipeline_inner(
             # it is not the hatch's ordinary failure-to-propose fallback.
             raise
         except Exception as exc:
-            # Integrity errors are turn-fatal and take precedence over the hatch refusal.
-            if _carries_integrity_failure(exc):
+            # Keep integrity failures and lost ownership available to the turn's settlement.
+            if _carries_integrity_or_fence_failure(exc):
                 raise
             if is_hatch_turn:
                 trail.finalize_active_exception(exc)
@@ -5148,8 +5153,7 @@ async def _plan_pipeline_inner(
                 )
                 continue
             except Exception as exc:
-                # Integrity errors are turn-fatal and take precedence over the hatch refusal.
-                if _carries_integrity_failure(exc):
+                if _carries_integrity_or_fence_failure(exc):
                     raise
                 if is_hatch_turn:
                     trail.finalize_active_exception(exc)
@@ -5352,13 +5356,14 @@ async def _plan_pipeline_inner(
                 variant_sink=result_variants,
             )
             if custody_config.session_operation_context is not None:
-                from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
+                from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_record
 
                 invocation = next(
                     item for item in reversed(recorder.invocations) if item.tool_call_id == call.call_id and item.tool_name == call.name
                 )
-                display_result, display_envelope = redacted_tool_invocation_content_and_envelope(invocation)
-                display_invocation = cast(dict[str, Any], display_envelope["invocation"])
+                display_result, display_invocation = redacted_tool_invocation_content_and_record(invocation)
+                display_variant = display_invocation.display_variant
+                assert display_variant is not None
                 recorder.record_visible_tool_event(
                     invocation,
                     VisibleToolEvent.capture(
@@ -5369,7 +5374,9 @@ async def _plan_pipeline_inner(
                         received_arguments=call.raw_arguments,
                         effective_arguments=invocation.arguments_canonical,
                         selected_result=serialized_result,
-                        display_arguments=display_invocation["arguments_canonical"],
+                        result_variant=result_variants[0],
+                        display_result_variant=display_variant,
+                        display_arguments=display_invocation.arguments_canonical,
                         display_result=display_result,
                     ),
                 )

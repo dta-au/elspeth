@@ -2,16 +2,36 @@
 
 import hashlib
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
 
 from elspeth.contracts.composer_audit import ComposerToolStatus
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory, AdvisorTranscriptOwner
+from elspeth.web.composer.hint_projection import project_hatch_transcript
+from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError
+from elspeth.web.composer.tool_result_message import build_tool_result_message
+from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_RESPONSE_CONTRACT
+from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.sessions.protocol import ChatMessageRecord
 from elspeth.web.validation import _redact_sensitive_content
+
+_CURRENT_INVOCATION_FIELDS = {
+    "error_class": None,
+    "error_message": None,
+    "started_at": "2026-05-04T00:00:00+00:00",
+    "finished_at": "2026-05-04T00:00:00+00:00",
+    "latency_ms": 0,
+    "actor": "test",
+    "cache_hit": False,
+    "error_category": None,
+    "strict_sent": None,
+    "wire_conformant": None,
+}
 
 
 def _row(session, role, content, *, writer="compose_loop", **kwargs):
@@ -85,7 +105,7 @@ def test_transcript_redacts_secrets_and_losslessly_guards_long_tail_and_nested_j
     owner = AdvisorTranscriptOwner(request="Current")
     owner.begin_messages([])
     body = "Read these supplied rules. " * 1700 + "TAIL_REQUIREMENT_CANARY"
-    owner.observe_messages([{"role": "tool", "tool_call_id": "read-1", "content": json.dumps({"content": body})}])
+    owner.observe_messages([build_tool_result_message("read-1", json.dumps({"content": body}), (), _READ_ORIGIN)])
     secret = "sk-" + "z" * 48
     owner.observe_messages([{"role": "assistant", "content": "Visible " + secret}])
     snapshot = owner.snapshot()
@@ -138,7 +158,11 @@ def test_cross_session_rows_and_forged_current_human_are_refused():
         )
 
 
-def _read_history(*, offset=0, end=None, session_id=None):
+_READ_ORIGIN = ToolResultOrigin("get_blob_content", ToolResultVariant.COMPLETED)
+_STATE_ORIGIN = ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED)
+
+
+def _read_history(*, offset=0, end=None, session_id=None, current_variant=True):
     sid, blob = session_id or uuid4(), str(uuid4())
     operation = uuid4()
     text = "Generic normative instructions. " * 1000 + "REFERENCE_TAIL_CANARY"
@@ -188,6 +212,10 @@ def _read_history(*, offset=0, end=None, session_id=None):
         request=current.content,
         records=(assistant, tool, current),
     )
+    if current_variant:
+        events = json.loads(history.events_json)
+        events[1]["display_variant"] = ToolResultVariant.COMPLETED.value
+        history = replace(history, events_json=json.dumps(events))
     metadata = {
         "id": blob,
         "session_id": str(sid),
@@ -198,6 +226,38 @@ def _read_history(*, offset=0, end=None, session_id=None):
         "creation_modality": "user_upload",
     }
     return history, metadata, raw, text
+
+
+@pytest.mark.parametrize("representation", ["selected", "canonical"])
+@pytest.mark.parametrize("variant", ["missing", "invalid"])
+def test_historical_recovery_requires_read_variant(representation, variant):
+    history, metadata, raw, _ = _read_history(current_variant=False)
+    events = json.loads(history.events_json)
+    event = events[1]
+    if representation == "canonical":
+        call = events[0]["tool_calls"][0]
+        result_record = {
+            "tool_name": call["tool_name"],
+            "arguments_canonical": call["effective_arguments"],
+            "result_canonical": event.pop("content"),
+            "status": "success",
+        }
+        event["legacy_invocations"] = [result_record]
+    else:
+        result_record = event
+    if variant == "invalid":
+        result_record["result_variant" if representation == "canonical" else "display_variant"] = "unknown"
+    history = replace(history, events_json=json.dumps(events))
+    calls = []
+    owner = AdvisorTranscriptOwner(request="Continue", history=history, blob_reader=lambda blob: calls.append(blob) or (metadata, raw))
+    if variant == "invalid":
+        with pytest.raises(AuditIntegrityError, match="invalid stored result variant"):
+            owner.snapshot()
+        assert not calls
+    else:
+        with pytest.raises(EarlierReleaseStoredToolInvocationError):
+            owner.snapshot()
+        assert not calls
 
 
 @pytest.mark.parametrize("case", ["valid", "partial", "stale", "missing", "wrong_origin", "credential"])
@@ -262,7 +322,7 @@ def test_nested_unicode_escapes_are_guard_inspected_as_decoded_text():
     owner = AdvisorTranscriptOwner(request="Current")
     owner.begin_messages([])
     encoded = '{"content": "\\u0049\\u004e\\u0053\\u0054\\u0052\\u0055\\u0043\\u0054"}'
-    owner.observe_messages([{"role": "tool", "tool_call_id": "encoded", "content": encoded}])
+    owner.observe_messages([build_tool_result_message("encoded", encoded, (), _READ_ORIGIN)])
     snapshot = owner.snapshot()
     parts = snapshot.untrusted_content_parts()
     assert "".join(part.text for part in parts) == snapshot.provider_json
@@ -272,7 +332,7 @@ def test_nested_unicode_escapes_are_guard_inspected_as_decoded_text():
 def test_visible_transcript_changes_exact_binding_but_repeated_evidence_does_not_fake_progress():
     owner = AdvisorTranscriptOwner(request="Current")
     owner.begin_messages([])
-    first = {"role": "tool", "tool_call_id": "one", "content": json.dumps({"success": True, "data": {"schema_fact": "A declared field"}})}
+    first = build_tool_result_message("one", json.dumps({"success": True, "data": {"schema_fact": "A declared field"}}), (), _STATE_ORIGIN)
     owner.observe_messages([first])
     original = owner.snapshot()
     owner.observe_messages([dict(first) | {"tool_call_id": "two"}])
@@ -281,58 +341,153 @@ def test_visible_transcript_changes_exact_binding_but_repeated_evidence_does_not
     assert repeated.semantic_binding == original.semantic_binding
     owner.observe_messages(
         [
-            {
-                "role": "tool",
-                "tool_call_id": "three",
-                "content": json.dumps({"success": True, "data": {"schema_fact": "A newly supplied constraint"}}),
-            }
+            build_tool_result_message(
+                "three", json.dumps({"success": True, "data": {"schema_fact": "A newly supplied constraint"}}), (), _STATE_ORIGIN
+            )
         ]
     )
     assert owner.snapshot().semantic_binding != repeated.semantic_binding
 
 
 @pytest.mark.parametrize("stored_role", ["tool", "audit"])
-def test_legacy_audit_recovery_checks_canonical_hashes_before_disclosure(stored_role):
-    from dataclasses import replace
-
+@pytest.mark.parametrize("tagged", [False, True], ids=["earlier-release", "current"])
+def test_audit_recovery_requires_variant_tags_and_canonical_hashes_before_disclosure(stored_role, tagged):
     history, metadata, raw, _text = _read_history()
     events = json.loads(history.events_json)
     canonical_arguments = events[0]["tool_calls"][0]["effective_arguments"]
     canonical_result = events[1]["content"]
     sid = uuid4()
     invocation = {
+        **_CURRENT_INVOCATION_FIELDS,
         "tool_call_id": "legacy-read",
         "tool_name": "get_blob_content",
         "status": "success",
+        "version_before": 1,
+        "version_after": 1,
         "arguments_canonical": canonical_arguments,
         "arguments_hash": hashlib.sha256(canonical_arguments.encode()).hexdigest(),
         "result_canonical": canonical_result,
         "result_hash": hashlib.sha256(canonical_result.encode()).hexdigest(),
     }
+    if tagged:
+        invocation.update(result_variant="completed", display_result_variant="completed")
     tool = _row(sid, stored_role, canonical_result, sequence_no=1, tool_calls=[{"_kind": "audit", "invocation": invocation}])
     current = _row(sid, "user", "Continue", writer="route_user_message", sequence_no=2)
+    if not tagged:
+        with pytest.raises(EarlierReleaseStoredToolInvocationError):
+            AdvisorTranscriptHistory.from_records(
+                session_id=str(sid), actor_user_id="actor", current_request_id=str(current.id), request="Continue", records=(tool, current)
+            )
+        return
     legacy = AdvisorTranscriptHistory.from_records(
         session_id=str(sid), actor_user_id="actor", current_request_id=str(current.id), request="Continue", records=(tool, current)
     )
     owner = AdvisorTranscriptOwner(request="Continue", history=legacy, blob_reader=lambda _blob: (metadata | {"session_id": str(sid)}, raw))
-    assert "REFERENCE_TAIL_CANARY" in owner.snapshot().provider_json
+    snapshot = owner.snapshot()
+    event = json.loads(snapshot.provider_json)["events"][0]
+    delivered = project_hatch_transcript(snapshot, frozenset())
+    assert "REFERENCE_TAIL_CANARY" in event["recovered_read"]["content"]
+    assert "REFERENCE_TAIL_CANARY" in delivered.provider_json
     tampered = replace(tool, tool_calls=[{"_kind": "audit", "invocation": invocation | {"arguments_hash": "0" * 64}}])
-    with pytest.raises(AuditIntegrityError):
+    with pytest.raises(AuditIntegrityError, match="canonical binding is invalid"):
         AdvisorTranscriptHistory.from_records(
             session_id=str(sid), actor_user_id="actor", current_request_id=str(current.id), request="Continue", records=(tampered, current)
         )
+
+
+@pytest.mark.parametrize(
+    ("status", "has_result", "variants"),
+    [
+        pytest.param("success", True, {"result_variant": "substitution", "display_result_variant": "completed"}, id="different-variants"),
+        pytest.param(
+            "arg_error", True, {"result_variant": "completed", "display_result_variant": "completed"}, id="argument-error-completed"
+        ),
+        pytest.param("cancelled", True, {"result_variant": "completed", "display_result_variant": "completed"}, id="cancelled-with-result"),
+        pytest.param("failed", False, {"display_result_variant": "substitution"}, id="refusal-without-result"),
+        pytest.param(
+            "success", False, {"result_variant": "substitution", "display_result_variant": "substitution"}, id="tagged-absent-result"
+        ),
+        pytest.param("success", True, {"display_result_variant": "completed"}, id="canonical-without-result-variant"),
+        pytest.param("success", True, {"result_variant": "completed"}, id="canonical-without-display-variant"),
+        pytest.param(
+            "success",
+            True,
+            {"result_variant": "planner_schema", "display_result_variant": "planner_schema"},
+            id="compact-variant-on-canonical-schema",
+        ),
+        pytest.param("success", False, {"result_variant": None, "display_result_variant": "substitution"}, id="explicit-null-variant"),
+    ],
+)
+def test_invocation_only_history_refuses_impossible_public_variants(status, has_result, variants):
+    sid = uuid4()
+    name = "get_plugin_schema" if variants.get("result_variant") == "planner_schema" else "list_sources"
+    arguments = '{"name":"csv","plugin_type":"source"}' if name == "get_plugin_schema" else "{}"
+    result = None
+    if has_result:
+        data = (
+            PLUGIN_SCHEMA_RESPONSE_CONTRACT.admit(create_catalog_service().get_schema("source", "csv")).to_wire()
+            if name == "get_plugin_schema"
+            else {"available": []}
+        )
+        result = json.dumps({"success": True, "validation": {}, "affected_nodes": [], "version": 1, "data": data})
+    invocation = {
+        **_CURRENT_INVOCATION_FIELDS,
+        "tool_call_id": "invocation-only",
+        "tool_name": name,
+        "status": status,
+        "version_before": 1,
+        "version_after": 1 if status == "success" else None,
+        "arguments_canonical": arguments,
+        "arguments_hash": hashlib.sha256(arguments.encode()).hexdigest(),
+        "result_canonical": result,
+        "result_hash": hashlib.sha256(result.encode()).hexdigest() if result is not None else None,
+        **variants,
+    }
+    tool = _row(sid, "audit", result or "{}", sequence_no=1, tool_calls=[{"_kind": "audit", "invocation": invocation}])
+    current = _row(sid, "user", "Continue", writer="route_user_message", sequence_no=2)
+
+    def read_history():
+        return AdvisorTranscriptHistory.from_records(
+            session_id=str(sid), actor_user_id="actor", current_request_id=str(current.id), request="Continue", records=(tool, current)
+        )
+
+    if "display_result_variant" not in variants:
+        with pytest.raises(EarlierReleaseStoredToolInvocationError):
+            read_history()
+    else:
+        with pytest.raises(AuditIntegrityError, match="invalid stored result variant"):
+            read_history()
 
 
 @pytest.mark.parametrize("status", [*(member.value for member in ComposerToolStatus), "unknown_status"])
 def test_legacy_audit_admits_owned_tool_statuses_and_refuses_unknown(status: str) -> None:
     sid = uuid4()
     arguments = "{}"
-    invocation = {
+    projected_invocation = {
         "tool_call_id": "legacy-tool",
         "tool_name": "list_models",
         "status": status,
         "arguments_canonical": arguments,
         "arguments_hash": hashlib.sha256(arguments.encode()).hexdigest(),
+    }
+    variant = {
+        "success": "substitution",
+        "arg_error": "argument_error",
+        "failed": "completed",
+    }.get(status, "substitution")
+    if status == "failed":
+        result = '{"success":false}'
+        projected_invocation.update(
+            result_canonical=result, result_hash=hashlib.sha256(result.encode()).hexdigest(), result_variant=variant
+        )
+    invocation = {
+        **_CURRENT_INVOCATION_FIELDS,
+        "result_canonical": None,
+        "result_hash": None,
+        **projected_invocation,
+        "display_result_variant": variant,
+        "version_before": 1,
+        "version_after": 1 if status in {"success", "failed"} else None,
     }
     tool = _row(sid, "audit", "", sequence_no=1, tool_calls=[{"_kind": "audit", "invocation": invocation}])
     current = _row(sid, "user", "Continue", writer="route_user_message", sequence_no=2)
@@ -347,7 +502,7 @@ def test_legacy_audit_admits_owned_tool_statuses_and_refuses_unknown(status: str
             read_history()
     else:
         event = json.loads(read_history().events_json)[0]
-        assert event["legacy_invocations"] == [invocation]
+        assert event["legacy_invocations"] == [projected_invocation]
 
 
 def test_withheld_visible_prose_is_recovered_without_replaying_private_provider_packets():
@@ -445,7 +600,7 @@ def _transcript_with_history():
                 "content": "Checking the state",
                 "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "get_pipeline_state", "arguments": "{}"}}],
             },
-            {"role": "tool", "tool_call_id": "call-1", "content": json.dumps({"success": True, "data": {"nodes": []}})},
+            build_tool_result_message("call-1", json.dumps({"success": True, "data": {"nodes": []}}), (), _STATE_ORIGIN),
         ]
     )
     return owner.snapshot().with_request_reference("initial_planner_request.intent")
@@ -466,13 +621,18 @@ def _legacy_invocation(call_id: str, arguments: dict, result: dict) -> dict:
     arguments_canonical = json.dumps(arguments, separators=(",", ":"), sort_keys=True)
     result_canonical = json.dumps(result, separators=(",", ":"), sort_keys=True)
     return {
+        **_CURRENT_INVOCATION_FIELDS,
         "tool_call_id": call_id,
         "tool_name": "get_blob_content",
         "status": "success",
+        "version_before": 1,
+        "version_after": 1,
         "arguments_canonical": arguments_canonical,
         "arguments_hash": hashlib.sha256(arguments_canonical.encode()).hexdigest(),
         "result_canonical": result_canonical,
         "result_hash": hashlib.sha256(result_canonical.encode()).hexdigest(),
+        "result_variant": "completed",
+        "display_result_variant": "completed",
     }
 
 

@@ -8,9 +8,16 @@ from inspect import signature
 
 import pytest
 
+from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.web.composer.discovery_cache import make_cache_key
+from elspeth.web.composer.hint_requirements import COMPOSER_TOOL_NAMES, validate_hint_requirements
+from elspeth.web.composer.pipeline_planner import planner_tool_definitions
+from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
+from elspeth.web.composer.tools._dispatch import get_tool_definitions
+from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_RESPONSE_CONTRACT
 from elspeth.web.dependencies import create_catalog_service
 
 
@@ -23,30 +30,29 @@ def test_csv_source_hints_declare_tool_requirements() -> None:
     assert assistance.composer_hints[6].requires_tools == frozenset()
 
 
-def test_source_card_projection_uses_offered_tool_set() -> None:
-    assert util.find_spec("elspeth.web.composer.hint_projection") is not None
-    module = import_module("elspeth.web.composer.hint_projection")
-    card = create_catalog_service().get_schema("source", "csv")
-    offered = frozenset({"inspect_source"})
-    projected = module.project_source_card(card, offered)
-    texts = tuple(hint.text for hint in projected.composer_hints)
-    assert card.composer_hints[2].text in texts
-    assert card.composer_hints[12].text not in texts
-    assert card.composer_hints[6].text in texts
-    assert len(card.composer_hints) > len(projected.composer_hints)
-
-
 def test_unknown_required_tool_fails_closed() -> None:
-    assert util.find_spec("elspeth.web.composer.hint_projection") is not None
-    module = import_module("elspeth.web.composer.hint_projection")
-    hint_module = import_module("elspeth.contracts.plugin_assistance")
     with pytest.raises(ValueError, match="unknown composer tool"):
-        module.validate_hint_requirements((hint_module.ComposerHint("Try a tool", frozenset({"tool_that_does_not_exist"})),))
+        validate_hint_requirements((ComposerHint("Try a tool", frozenset({"tool_that_does_not_exist"})),))
+
+
+def test_hint_requirement_tool_names_match_live_registries() -> None:
+    from elspeth.composer_mcp.server import _build_tool_defs
+
+    web = {definition["name"] for definition in get_tool_definitions()}
+    web_loop = {definition["function"]["name"] for definition in composer_loop_tool_definitions(ToolContractDialect.NONE)}
+    planner = {definition["function"]["name"] for definition in planner_tool_definitions(dialect=ToolContractDialect.NONE)}
+    mcp = {definition["name"] for definition in _build_tool_defs()}
+    assert web | web_loop | planner | mcp == COMPOSER_TOOL_NAMES
+
+
+@pytest.mark.parametrize("name", ["handoff_to_user", "restore_parked_graph"])
+def test_recovery_tools_are_eligible_hint_requirements(name: str) -> None:
+    validate_hint_requirements((ComposerHint("Use the recovery control.", frozenset({name})),))
 
 
 def test_catalog_startup_rejects_unknown_required_tool() -> None:
     assert util.find_spec("elspeth.web.composer.hint_projection") is not None
-    from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
+    from elspeth.contracts.plugin_assistance import PluginAssistance
     from elspeth.web.catalog.service import CatalogServiceImpl
     from tests.unit.web.catalog.test_service_extended_summary import _FakePluginManager, _HintedTransform
 
@@ -83,25 +89,35 @@ def test_catalog_keeps_full_hints_with_annotations() -> None:
     assert card.composer_hints[12].requires_tools == frozenset({"request_interpretation_review"})
 
 
-def test_request_projection_filters_tool_result_copy_and_keeps_plain_hint() -> None:
+def test_request_projection_drops_unoffered_hint_and_preserves_stored_bytes() -> None:
     assert util.find_spec("elspeth.web.composer.hint_projection") is not None
     module = import_module("elspeth.web.composer.hint_projection")
     card = create_catalog_service().get_schema("source", "csv")
+    stored_bytes = json.dumps(
+        {
+            "success": True,
+            "validation": {},
+            "affected_nodes": [],
+            "version": 0,
+            "data": PLUGIN_SCHEMA_RESPONSE_CONTRACT.admit(card).to_wire(),
+        }
+    ).encode()
     original = {
         "role": "tool",
         "tool_call_id": "call_1",
-        "content": json.dumps(
-            {"success": True, "validation": {}, "affected_nodes": [], "version": 0, "data": card.model_dump(mode="json")}
-        ),
+        "content": stored_bytes.decode(),
         TOOL_RESULT_ORIGIN_KEY: ToolResultOrigin("get_plugin_schema", ToolResultVariant.COMPLETED),
     }
     messages = [original]
     projected = module.project_request_messages(messages, frozenset({"inspect_source"}))
     hints = json.loads(projected[0]["content"])["data"]["composer_hints"]
-    assert any(hint["text"] == card.composer_hints[2].text for hint in hints)
-    assert not any(hint["text"] == card.composer_hints[12].text for hint in hints)
-    assert any(hint["text"] == card.composer_hints[6].text for hint in hints)
-    assert original == messages[0]
+    assert card.composer_hints[2].text in hints
+    omitted = card.composer_hints[12]
+    assert omitted.requires_tools == frozenset({"request_interpretation_review"})
+    assert omitted.to_wire() in json.loads(stored_bytes)["data"]["composer_hints"]
+    assert omitted.text not in hints
+    assert card.composer_hints[6].text in hints
+    assert messages[0]["content"].encode() == stored_bytes
 
 
 def test_recovery_reply_quotes_projected_copy_and_preserves_stored_event() -> None:
@@ -112,7 +128,15 @@ def test_recovery_reply_quotes_projected_copy_and_preserves_stored_event() -> No
     from elspeth.web.composer.service import _reply_only_protocol_records, _reply_stage_messages
 
     card = create_catalog_service().get_schema("source", "csv")
-    event_bytes = json.dumps({"success": True, "validation": {}, "affected_nodes": [], "version": 0, "data": card.model_dump(mode="json")})
+    event_bytes = json.dumps(
+        {
+            "success": True,
+            "validation": {},
+            "affected_nodes": [],
+            "version": 0,
+            "data": PLUGIN_SCHEMA_RESPONSE_CONTRACT.admit(card).to_wire(),
+        }
+    )
     stored_event = {
         "role": "tool",
         "tool_call_id": "call_1",
@@ -125,8 +149,8 @@ def test_recovery_reply_quotes_projected_copy_and_preserves_stored_event() -> No
     quoted_records = [record for message in reply for record in _reply_only_protocol_records(message["content"])]
     [quoted_tool] = [record for record in quoted_records if record["role"] == "tool"]
     hints = json.loads(quoted_tool["content"])["data"]["composer_hints"]
-    assert any(hint["text"] == card.composer_hints[6].text for hint in hints)
-    assert not any(hint["text"] == card.composer_hints[2].text for hint in hints)
+    assert card.composer_hints[6].text in hints
+    assert card.composer_hints[2].text not in hints
     assert stored_event["content"] == event_bytes
 
 
@@ -193,15 +217,15 @@ def test_real_source_discovery_is_projected_for_each_receiving_offer(path: str) 
         message = module.project_request_messages([original], offered)[0]
         projected = json.loads(message["content"])
     hints = next(card for card in projected["data"]["available"] if card["name"] == "csv")["composer_hints"]
-    expected = [hint for hint in csv_card["composer_hints"] if set(hint["requires_tools"]) <= offered]
+    expected = [hint["text"] for hint in csv_card["composer_hints"] if set(hint["requires_tools"]) <= offered]
     assert hints == expected
-    assert any(hint["requires_tools"] == [] for hint in hints)
-    assert any(hint not in hints for hint in csv_card["composer_hints"])
+    assert any(not hint["requires_tools"] and hint["text"] in hints for hint in csv_card["composer_hints"])
+    assert any(hint["text"] not in hints for hint in csv_card["composer_hints"])
     assert json.dumps(payload, sort_keys=True) == original_snapshot
     assert canary in csv_card["composer_hints"]
 
 
-def test_cli_and_catalog_keep_full_annotated_source_card() -> None:
+def test_cli_and_catalog_serialize_all_source_hint_texts() -> None:
     from elspeth.cli_plugins import inspect_plugin_payload, list_plugins_payload
 
     catalog = create_catalog_service()
@@ -211,6 +235,6 @@ def test_cli_and_catalog_keep_full_annotated_source_card() -> None:
     inspected = inspect_plugin_payload("source", "csv")
     assert type(summary.composer_hints[2]) is not str
     assert detail.composer_hints[2].requires_tools == frozenset({"inspect_source"})
-    assert listed["composer_hints"][2]["requires_tools"] == ["inspect_source"]
-    assert inspected["composer_hints"][2]["requires_tools"] == ["inspect_source"]
-    assert listed["composer_hints"][6]["requires_tools"] == []
+    texts = [hint.text for hint in detail.composer_hints]
+    assert summary.model_dump(mode="json")["composer_hints"] == listed["composer_hints"] == texts
+    assert detail.model_dump(mode="json")["composer_hints"] == inspected["composer_hints"] == texts

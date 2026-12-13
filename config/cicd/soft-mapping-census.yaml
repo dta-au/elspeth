@@ -15,7 +15,7 @@ files:
   src/elspeth/composer_mcp/server.py:
     Mapping[str, Any]: 1
     Mapping[str, object]: 1
-    dict[str, Any]: 10
+    dict[str, Any]: 9
   src/elspeth/config_loading.py:
     Mapping[str, object]: 2
     boundary: 2
@@ -92,7 +92,7 @@ files:
     dict[str, object]: 2
   src/elspeth/contracts/prompt_guard.py:
     Mapping[str, Any]: 5
-    dict[str, Any]: 3
+    dict[str, object]: 6
   src/elspeth/contracts/results.py:
     dict[str, Any]: 2
     dict[str, object]: 2
@@ -756,10 +756,9 @@ files:
   src/elspeth/web/composer/audit.py:
     Mapping[str, Any]: 8
     dict[str, Any]: 1
-    dict[str, object]: 6
+    dict[str, object]: 5
   src/elspeth/web/composer/audit_storage.py:
-    dict[str, Any]: 1
-    dict[str, object]: 6
+    dict[str, object]: 5
   src/elspeth/web/composer/authority_hashing.py:
     Mapping[str, Any]: 4
   src/elspeth/web/composer/boot_probe.py:
@@ -774,6 +773,7 @@ files:
     Mapping[str, object]: 1
   src/elspeth/web/composer/context_budget_apply.py:
     Mapping[str, Any]: 4
+    Mapping[str, object]: 1
     dict[str, Any]: 6
   src/elspeth/web/composer/context_budget_history.py:
     Mapping[str, Any]: 5
@@ -825,6 +825,7 @@ files:
   src/elspeth/web/composer/provider_gateway.py:
     Mapping[str, Any]: 7
     dict[str, Any]: 10
+    dict[str, object]: 1
   src/elspeth/web/composer/provider_telemetry.py:
     Mapping[str, object]: 1
   src/elspeth/web/composer/provider_thinking.py:
@@ -847,6 +848,7 @@ files:
     Mapping[str, Any]: 3
     Mapping[str, object]: 1
     dict[str, Any]: 22
+    dict[str, object]: 1
   src/elspeth/web/composer/session_tool.py:
     boundary: 1
     dict[str, Any]: 4
@@ -1045,7 +1047,7 @@ files:
   src/elspeth/web/sessions/protocol.py:
     Mapping[str, Any]: 35
   src/elspeth/web/sessions/routes/_helpers.py:
-    Mapping[str, Any]: 4
+    Mapping[str, Any]: 3
     dict[str, Any]: 1
     dict[str, object]: 12
   src/elspeth/web/sessions/routes/composer/pipeline_settlement.py:
@@ -1068,10 +1070,10 @@ files:
   src/elspeth/web/shareable_reviews/service.py:
     dict[str, object]: 1
 totals:
-  Mapping[str, Any]: 769
-  Mapping[str, object]: 309
+  Mapping[str, Any]: 768
+  Mapping[str, object]: 310
   MutableMapping[str, Any]: 9
   boundary: 67
-  dict[str, Any]: 978
-  dict[str, object]: 380
-  soft: 2445
+  dict[str, Any]: 973
+  dict[str, object]: 386
+  soft: 2446

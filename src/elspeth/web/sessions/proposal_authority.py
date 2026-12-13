@@ -24,6 +24,7 @@ from elspeth.web.composer.pipeline_planner import PipelinePlanResult
 from elspeth.web.composer.pipeline_proposal import (
     composition_content_hash,
 )
+from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation, indexed_invocation_call_id
 from elspeth.web.coordination.repository import (
     _ForkCreationTransaction,
 )
@@ -320,13 +321,9 @@ def _pipeline_rejected_payload(
 def _load_pipeline_dispatch_envelope_groups(conn: Connection, *, session_id: str) -> Mapping[str, tuple[object, ...]]:
     """Read the session's ``tool_calls`` once and group envelopes by invocation call id.
 
-    The grouping is an exact partition for dispatch custody, not a filter:
-    :func:`_pipeline_dispatch_recovery_from_envelope` returns ``None`` before
-    any validation for a non-dict envelope, a non-dict ``invocation``, or an
-    ``invocation.tool_call_id`` unequal to the expected (exact ``str``) call
-    id, and a JSON-decoded non-string can never equal a string. Every other
-    envelope is kept, in row and list order, duplicates included, so the
-    duplicate and mismatch verdicts are the same as a scan of every row.
+    The owner selects candidates by exact call id. Recovery decodes matching
+    envelopes in row and list order, preserving duplicates and malformed
+    same-call evidence for the custody verdict.
     """
     rows = conn.execute(select(chat_messages_table.c.tool_calls).where(chat_messages_table.c.session_id == session_id)).fetchall()
     groups: dict[str, list[object]] = {}
@@ -335,13 +332,8 @@ def _load_pipeline_dispatch_envelope_groups(conn: Connection, *, session_id: str
         if type(tool_calls) is not list:
             continue
         for envelope in tool_calls:
-            if type(envelope) is not dict:
-                continue
-            invocation = envelope["invocation"] if "invocation" in envelope else None
-            if type(invocation) is not dict:
-                continue
-            tool_call_id = invocation["tool_call_id"] if "tool_call_id" in invocation else None
-            if type(tool_call_id) is not str:
+            tool_call_id = indexed_invocation_call_id(envelope)
+            if tool_call_id is None:
                 continue
             if tool_call_id not in groups:
                 groups[tool_call_id] = []
@@ -417,32 +409,16 @@ def _pipeline_dispatch_recovery_from_envelope(
     expected_tool_call_id: str,
 ) -> PipelineDispatchRecovery | None:
     """Restore one successful same-call dispatch; ignore unrelated and failed attempts."""
-    if type(envelope) is not dict:
+    if indexed_invocation_call_id(envelope) != expected_tool_call_id:
         return None
-    invocation = envelope["invocation"] if "invocation" in envelope else None
-    if type(invocation) is not dict:
-        return None
-    tool_call_id = invocation["tool_call_id"] if "tool_call_id" in invocation else None
-    if tool_call_id != expected_tool_call_id:
-        return None
-    envelope_kind = envelope["_kind"] if "_kind" in envelope else None
-    if envelope_kind != "audit":
-        raise AuditIntegrityError("pipeline dispatch envelope kind is malformed")
-    tool_name = invocation["tool_name"] if "tool_name" in invocation else None
-    if tool_name != "set_pipeline":
+    invocation = StoredToolInvocation.from_envelope(envelope)
+    if invocation.tool_name != "set_pipeline":
         raise AuditIntegrityError("pipeline dispatch call id is bound to a different tool")
-    raw_status = invocation["status"] if "status" in invocation else None
-    if type(raw_status) is not str:
-        raise AuditIntegrityError("pipeline dispatch status is malformed")
-    try:
-        status = ComposerToolStatus(raw_status)
-    except (TypeError, ValueError) as exc:
-        raise AuditIntegrityError("pipeline dispatch status is malformed") from exc
-    if status is not ComposerToolStatus.SUCCESS:
+    if invocation.status is not ComposerToolStatus.SUCCESS:
         return None
-    binding = PipelineDispatchAuditBinding.from_persisted_envelope(envelope)
-    result_canonical = invocation["result_canonical"] if "result_canonical" in invocation else None
-    if type(result_canonical) is not str:
+    binding = PipelineDispatchAuditBinding.from_stored_invocation(invocation)
+    result_canonical = invocation.result_canonical
+    if result_canonical is None:
         raise AuditIntegrityError("pipeline dispatch result canonical is malformed")
     try:
         result_payload = json.loads(result_canonical)

@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, PrivateToolAuthoring
+from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.session_operation import SessionOperationContext
@@ -19,6 +20,7 @@ from elspeth.web.composer._compose_loop_carriers import (
 from elspeth.web.composer.bounded_json import bounded_json_loads
 from elspeth.web.composer.discovery_cache import serialize_tool_result
 from elspeth.web.composer.redaction_telemetry import RedactionTelemetry
+from elspeth.web.composer.stored_tool_invocation import display_variant_for
 from elspeth.web.composer.tool_error_payloads import (
     INVALID_TOOL_ARGUMENTS_REDACTION_STATUS,
     unknown_tool_arguments_redaction,
@@ -376,15 +378,27 @@ async def persist_turn_audit(
             },
         )
 
+    invocations = {invocation.tool_call_id: invocation for invocation in private_invocations}
+
     def visible_event_for(outcome: _ToolOutcome, display_result: str) -> VisibleToolEvent | None:
         if session_operation_context is None:
             return None
+        invocation = invocations.get(outcome.call.id)
+        if invocation is None or invocation.tool_name != outcome.call.function.name:
+            raise AuditIntegrityError("Visible tool storage lacks its exact recorded dispatch")
+        display_variant = display_variant_for(invocation.status, invocation.result_canonical is not None)
         authoring = next((item for item in private_authorings if item.tool_call_id == outcome.call.id), None)
-        received, effective, selected = (
+        received, effective, selected, variant = (
             turn_evidence.transcript.current_tool_strings(outcome.call.id, outcome.call.function.name)
             if turn_evidence is not None
-            else (None, None, None)
+            else (None, None, None, None)
         )
+        if selected is None:
+            producing_variant = display_variant
+        elif type(variant) is ToolResultVariant:
+            producing_variant = variant
+        else:
+            raise AuditIntegrityError("Visible tool storage selected result lacks its producing variant")
         display_call = next(item for item in redacted_assistant_tool_calls if item["id"] == outcome.call.id)
         return VisibleToolEvent.capture(
             context=session_operation_context,
@@ -394,22 +408,25 @@ async def persist_turn_audit(
             received_arguments=received if received is not None else authoring.raw_arguments if authoring is not None else None,
             effective_arguments=effective if effective is not None else outcome.call.function.arguments,
             selected_result=selected,
+            result_variant=producing_variant,
+            display_result_variant=display_variant,
             display_arguments=display_call["function"]["arguments"],
             display_result=display_result,
         )
 
     redacted_rows: list[RedactedToolRow] = []
     for index, tool_outcome in enumerate(tool_outcomes):
+        crashed = crash_pending and index == len(tool_outcomes) - 1 and tool_outcome.error_class is not None
+        if tool_outcome.error_class is None:
+            display_status = None
+        elif crashed:
+            display_status = ComposerToolStatus.PLUGIN_CRASH
+        else:
+            display_status = ComposerToolStatus.ARG_ERROR
         display_result = _serialize_response_via_walker(
             tool_outcome,
             telemetry=redaction_telemetry,
-            failure_status=(
-                None
-                if tool_outcome.error_class is None
-                else (
-                    ComposerToolStatus.PLUGIN_CRASH if crash_pending and index == len(tool_outcomes) - 1 else ComposerToolStatus.ARG_ERROR
-                )
-            ),
+            failure_status=display_status,
         )
         redacted_rows.append(
             RedactedToolRow(
@@ -443,7 +460,6 @@ async def persist_turn_audit(
         from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence, diagnostic_evidence_identity
 
         authorings = {authoring.tool_call_id: authoring for authoring in private_authorings}
-        invocations = {invocation.tool_call_id: invocation for invocation in private_invocations}
         expected_ids = {outcome.call.id for outcome in tool_outcomes}
         if (
             set(authorings) != expected_ids

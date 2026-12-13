@@ -18,6 +18,7 @@ import pytest_asyncio
 from sqlalchemy import select
 
 from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErrorCategory
+from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.prompt_guard import (
     PROMPT_GUARD_CONTENT_PARTS_KEY,
@@ -36,6 +37,7 @@ from elspeth.web.composer.prompt_guard_rendering import json_content_parts
 from elspeth.web.composer.provider_quota import ProviderInvocationFamily, ProviderInvocationOwner
 from elspeth.web.composer.service import ComposerServiceImpl, _reply_only_messages
 from elspeth.web.composer.state import SourceSpec
+from elspeth.web.composer.tool_result_message import build_tool_result_message
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.prompt_guard_config import PromptGuardSettings
@@ -55,7 +57,7 @@ _USER = "Explain the neutral schema fields."
 _TOOL_ID = "feedback-call"
 _PRIMARY = "openai/gpt-4o"
 _ADVISOR = "openai/o3"
-_GUARD_METADATA = {PROMPT_GUARD_CONTENT_PARTS_KEY, PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY, PROMPT_GUARD_TRUST_KEY}
+_GUARD_METADATA = {PROMPT_GUARD_CONTENT_PARTS_KEY, PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY, PROMPT_GUARD_TRUST_KEY, TOOL_RESULT_ORIGIN_KEY}
 
 
 @dataclass
@@ -338,7 +340,11 @@ async def test_actual_feedback_reaches_azure_complete_and_keeps_original_json_wi
 async def test_generic_feedback_credentials_and_atomic_oversize_never_dispatch(invocation, monkeypatch, reply_only, rejection):
     value = "https://fixture-user:fixture-password@catalog.example.test" if rejection == "credential" else "界" * 10_001
     content = json.dumps({"error": value})
-    messages = [{"role": "tool", "tool_call_id": _TOOL_ID, "content": content, PROMPT_GUARD_CONTENT_PARTS_KEY: json_content_parts(content)}]
+    messages = [
+        build_tool_result_message(
+            _TOOL_ID, content, json_content_parts(content), ToolResultOrigin("get_blob_content", ToolResultVariant.COMPLETED)
+        )
+    ]
     if reply_only:
         messages = _reply_only_messages(messages)
 

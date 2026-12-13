@@ -30,6 +30,7 @@ from elspeth.contracts.composer_llm_audit import (
 )
 from elspeth.contracts.composer_planner_audit import ComposerPlannerAttemptOutcome, ComposerPlannerAttemptPhase, ComposerPlannerCode
 from elspeth.contracts.composer_progress import ComposerProgressEvent, ComposerProgressSink
+from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.prompt_guard import PROMPT_GUARD_CONTENT_PARTS_KEY, detach_prompt_guard_evidence
 from elspeth.core.canonical import canonical_json
@@ -1412,7 +1413,12 @@ def test_a_planner_refusal_names_the_tool_round_whose_arguments_dominate() -> No
             "content": "ok",
             "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "t", "arguments": json.dumps({"pad": "a" * 20_000})}}],
         },
-        {"role": "tool", "tool_call_id": "c1", "content": "done"},
+        {
+            "role": "tool",
+            "tool_call_id": "c1",
+            "content": "done",
+            TOOL_RESULT_ORIGIN_KEY: ToolResultOrigin("t", ToolResultVariant.COMPLETED),
+        },
     ]
 
     def named(split: ComposerLLMRequestByteSplit) -> str:

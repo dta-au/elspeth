@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -20,7 +21,8 @@ from scripts.staging.turn_evidence import _timed_invocation
 from elspeth.composer_mcp import server as mcp_server
 from elspeth.composer_mcp.audit import JsonlEventRecorder, events_sidecar_path, verify_events_sidecar_integrity
 from elspeth.composer_mcp.server import create_server
-from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, PrivateToolAuthoring
+from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, PrivateToolAuthoring, ToolArgumentErrorCategory
+from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json
 from elspeth.web.catalog.policy_view import PolicyCatalogView
@@ -31,9 +33,18 @@ from elspeth.web.composer._compose_loop_carriers import (
     _ToolOutcome,
 )
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory, AdvisorTranscriptOwner
-from elspeth.web.composer.audit import BufferingRecorder, begin_dispatch, dispatch_with_audit, finish_advisor_disposition, finish_success
+from elspeth.web.composer.audit import (
+    BufferingRecorder,
+    begin_dispatch,
+    dispatch_with_audit,
+    finish_advisor_disposition,
+    finish_arg_error,
+    finish_success,
+)
 from elspeth.web.composer.audit_storage import private_tool_invocation_draft, redacted_tool_invocation_content_and_envelope
+from elspeth.web.composer.context_budget import CONTEXT_BUDGET_TOOL_RESULT_STUB
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, build_private_tool_evidence
+from elspeth.web.composer.hint_projection import project_hatch_transcript
 from elspeth.web.composer.no_tool_policy import (
     blocking_result_from_tool_invocations,
     failed_composition_blocker,
@@ -45,6 +56,7 @@ from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tools._common import ToolResult, _failure_result
 from elspeth.web.composer.tools._dispatch import execute_tool
 from elspeth.web.composer.turn_audit import persist_turn_audit
+from elspeth.web.composer.turn_effects import TurnEvidence
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.execution.runtime_preflight import RuntimePreflightCoordinator
@@ -76,6 +88,10 @@ async def _web_dispatch(tool_name: str, *, node_id: str | None = None) -> tuple[
             "edges": [],
             "outputs": [],
         }
+    elif tool_name == "set_source":
+        arguments = {"plugin": "csv", "options": {}, "on_success": "rows", "on_validation_failure": "discard"}
+    elif tool_name == "get_plugin_schema":
+        arguments = {"plugin_type": "source", "name": "csv"}
     recorder = BufferingRecorder()
 
     async def dispatch() -> ToolResult:
@@ -140,9 +156,17 @@ async def test_web_completed_refusal_is_a_failed_dispatch(tool: str) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("shape", ["tool", "audit", "audit-with-visible-companion"])
-async def test_refusal_writer_database_and_advisor_history_round_trip(tmp_path: Path, shape: str) -> None:
-    _, invocation = await _web_dispatch("inspect_prompt_targets", node_id="missing")
+@pytest.mark.parametrize(
+    ("shape", "with_schemas"),
+    [
+        ("tool", False),
+        ("audit", False),
+        ("audit-with-visible-companion", False),
+        pytest.param("audit-with-visible-companion", True, id="completed-refusal-with-schema"),
+    ],
+)
+async def test_refusal_writer_database_and_advisor_history_round_trip(tmp_path: Path, shape: str, with_schemas: bool) -> None:
+    _, invocation = await (_web_dispatch("set_source") if with_schemas else _web_dispatch("inspect_prompt_targets", node_id="missing"))
     content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
     engine = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
     try:
@@ -172,6 +196,7 @@ async def test_refusal_writer_database_and_advisor_history_round_trip(tmp_path: 
                     received_arguments=None,
                     effective_arguments=invocation.arguments_canonical,
                     selected_result=invocation.result_canonical,
+                    result_variant=ToolResultVariant.COMPLETED,
                     display_arguments=envelope["invocation"]["arguments_canonical"],
                     display_result=content,
                 )
@@ -212,6 +237,16 @@ async def test_refusal_writer_database_and_advisor_history_round_trip(tmp_path: 
     assert "recovered_read" not in projected
     if shape == "audit-with-visible-companion":
         assert projected["selected_result_retained"] is True
+    if with_schemas:
+        assert projected["selected_variant"] == ToolResultVariant.COMPLETED.value
+        assert projected["display_variant"] == ToolResultVariant.COMPLETED.value
+        original = json.loads(projected["content"])["plugin_schemas"]["source/csv"]["composer_hints"]
+        assert any(hint["requires_tools"] for hint in original)
+        replay = json.loads(project_hatch_transcript(advisor, frozenset()).provider_json)["events"]
+        (delivered,) = (event for event in replay if "legacy_invocations" in event)
+        hints = json.loads(delivered["content"])["plugin_schemas"]["source/csv"]["composer_hints"]
+        assert hints == [hint["text"] for hint in original if not hint["requires_tools"]]
+        assert delivered["legacy_invocations"][0]["result_hash"] == stored["result_hash"]
 
     envelope["invocation"]["status"] = "made_up"
     corrupted = [replace(row, tool_calls=[envelope]) if row.role in {"audit", "tool"} else row for row in records]
@@ -374,6 +409,20 @@ def test_advisor_disposition_preserves_its_existing_success_status() -> None:
         finish_advisor_disposition(audit, result_payload={"success": False}, version_after=1)
 
 
+def test_argument_error_without_canonical_result_keeps_display_variant() -> None:
+    invocation = finish_arg_error(
+        begin_dispatch("arg-error", "list_sources", {}, version_before=1, actor="test"),
+        error_class="CredentialMaterialRefused",
+        error_category=ToolArgumentErrorCategory.CREDENTIAL_MATERIAL,
+        error_message="credential material refused",
+    )
+    content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+    public = envelope["invocation"]
+    assert public["result_canonical"] is None and "result_variant" not in public
+    assert public["display_result_variant"] == ToolResultVariant.ARGUMENT_ERROR.value
+    assert json.loads(content)["_redaction_status"] == "arg_error"
+
+
 @pytest.mark.asyncio
 async def test_chat_writer_refuses_success_status_with_a_refusal_result() -> None:
     _, refusal = await _web_dispatch("inspect_prompt_targets", node_id="missing")
@@ -435,6 +484,73 @@ async def test_failed_private_tool_draft_refuses_a_tampered_result_hash(tmp_path
                     session_id=str(session.id),
                     session_operation_context=context,
                 )
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("variant", [None, ToolResultVariant.SUBSTITUTION], ids=["missing", "selected-substitution"])
+async def test_turn_writer_refuses_a_selected_result_without_its_variant(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variant: ToolResultVariant | None
+) -> None:
+    result, invocation = await _web_dispatch("list_sources")
+    call = _AdmittedToolCall(invocation.tool_call_id, _AdmittedToolFunction(invocation.tool_name, "{}"))
+    authoring = PrivateToolAuthoring(call.id, call.function.name, invocation.arguments_canonical, None, call.function.arguments)
+    engine = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}")
+    try:
+        initialize_session_schema(engine)
+        with engine.begin() as conn:
+            ensure_test_identity(conn, identity_id="actor")
+        service = FencedSessionServiceHarness(engine, telemetry=build_sessions_telemetry(), log=structlog.get_logger("test"))
+        session = await service.create_session("actor", "Missing producing variant", "local")
+        with fenced_operation_context(engine, session.id) as context:
+            evidence = TurnEvidence(
+                session_id=str(session.id),
+                session_operation_context=context,
+                request_id="catalogue-request",
+                request="List sources",
+                initial_state_id=None,
+                initial_state=result.updated_state,
+            )
+            monkeypatch.setattr(
+                evidence.transcript, "current_tool_strings", lambda *_: ("{}", "{}", CONTEXT_BUDGET_TOOL_RESULT_STUB, variant)
+            )
+            expected = (
+                pytest.raises(AuditIntegrityError, match="selected result lacks its producing variant")
+                if variant is None
+                else nullcontext()
+            )
+            with expected:
+                await persist_turn_audit(
+                    sessions_service=service,
+                    redaction_telemetry=NoopRedactionTelemetry(),
+                    tool_outcomes=(_ToolOutcome(call, result, None, None, None, 1, 1),),
+                    decoded_args_by_call_id={call.id: {}},
+                    private_authorings=(authoring,),
+                    private_invocations=(invocation,),
+                    assistant_message=_AdmittedAssistantMessage("Checking the catalogue."),
+                    raw_assistant_content=None,
+                    assistant_tool_calls=(call,),
+                    crash_pending=False,
+                    session_id=str(session.id),
+                    session_operation_context=context,
+                    current_state_id=None,
+                    persisted_tool_call_turn=False,
+                    persisted_assistant_message_id=None,
+                    persisted_assistant_content=None,
+                    assistant_row_uses_current_dispatch=True,
+                    turn_evidence=evidence,
+                )
+        records = await service.get_messages(session.id, limit=None, include_private_evidence=False)
+        if variant is None:
+            assert records == []
+        else:
+            (tool_row,) = (record for record in records if record.role == "tool")
+            (envelope,) = tool_row.tool_calls
+            stored = json.loads(VisibleToolEvent.from_envelope(envelope).payload_json)
+            assert stored["selected_result"] == CONTEXT_BUDGET_TOOL_RESULT_STUB
+            assert stored["result_variant"] == variant.value
+            assert stored["display_result_variant"] == ToolResultVariant.COMPLETED.value
     finally:
         engine.dispose()
 

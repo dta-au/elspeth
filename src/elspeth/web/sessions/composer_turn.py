@@ -106,6 +106,7 @@ from elspeth.web.execution.completion_gates import (
     project_committed_graph_review,
     resolve_completion_gate_facts,
 )
+from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
 from elspeth.web.required_sql_outcomes import RequiredSQLRaised
 from elspeth.web.required_work import (
     RequiredAuthorityKind,
@@ -596,6 +597,7 @@ async def _required_audit[T](observation: ComposerTurnObservation, work: Corouti
         raise
     except (
         AuditIntegrityError,
+        EarlierReleaseStoredDataError,
         SQLAlchemyError,
         HTTPException,
         ComposerOperationCancelledDuringTurn,
@@ -1474,6 +1476,13 @@ async def _run_composer_turn(
             # Awaited inline in the turn task: attach_llm_calls rides on the
             # CancelledError instance and a task boundary would drop it.
             result: ComposerResult | GraphRecoveryResponse
+            advisor_history = AdvisorTranscriptHistory.from_records(
+                session_id=str(turn.session_id),
+                actor_user_id=turn.actor_user_id,
+                current_request_id=str(turn_user_message_id),
+                request=message_text,
+                records=records,
+            )
             if recovery_context.malformed_head:
                 result = await composer.compose_recovery(
                     message=message_text,
@@ -1503,13 +1512,7 @@ async def _run_composer_turn(
                     recovery_context=recovery_context,
                     retained_operation_context=retained_operation_context,
                     context_budget_history=ContextBudgetHistory.from_records(records),
-                    advisor_history=AdvisorTranscriptHistory.from_records(
-                        session_id=str(turn.session_id),
-                        actor_user_id=turn.actor_user_id,
-                        current_request_id=str(turn_user_message_id),
-                        request=message_text,
-                        records=records,
-                    ),
+                    advisor_history=advisor_history,
                 )
             # F-B2/C2: first statement after compose() returns.
             observation.compose_result = result
@@ -1524,6 +1527,7 @@ async def _run_composer_turn(
                 receipt = _freeform_child_result(outcome)
             except (
                 AuditIntegrityError,
+                EarlierReleaseStoredDataError,
                 SQLAlchemyError,
                 HTTPException,
                 InvariantError,

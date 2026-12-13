@@ -68,6 +68,7 @@ from elspeth.web.composer.audit_storage import private_diagnostic_drafts
 from elspeth.web.composer.capability_skill import load_pipeline_capability_core
 from elspeth.web.composer.context_budget import ContextBudgetPolicy
 from elspeth.web.composer.context_budget_history import ContextBudgetHistory
+from elspeth.web.composer.discovery_response import admit_discovery_result
 from elspeth.web.composer.pipeline_planner import (
     PLANNER_DISCOVERY_TOOL_NAMES,
     PipelinePlannerError,
@@ -113,6 +114,7 @@ from elspeth.web.composer.tools.schema_contract import canonical_set_pipeline_sc
 from elspeth.web.composer.tools.sessions import build_set_pipeline_candidate, canonicalize_authored_node_review_requirements
 from elspeth.web.composer.visible_tool_event import visible_response_gap
 from elspeth.web.config import WebSettings
+from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.dependencies import create_catalog_service
@@ -136,6 +138,7 @@ from elspeth.web.required_work import (
     RequiredWorkCoordinator,
     RequiredWorkRole,
 )
+from elspeth.web.sessions.composer_operations import ComposerOperationFenceLost
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
     blobs_table,
@@ -1882,10 +1885,13 @@ async def test_discovery_round_uses_real_read_only_tool_then_terminal(
     assert json.loads(messages[result_index]["content"])["success"] is True
     source_cards = json.loads(messages[result_index]["content"])["data"]["available"]
     csv_card = next(card for card in source_cards if card["name"] == "csv")
-    assert isinstance(csv_card["composer_hints"][2], dict)
-    offered_hint_requirements = {frozenset(hint["requires_tools"]) for hint in csv_card["composer_hints"]}
-    assert frozenset({"inspect_source"}) in offered_hint_requirements
-    assert frozenset({"request_interpretation_review"}) not in offered_hint_requirements
+    from elspeth.web.dependencies import create_catalog_service
+
+    csv_hints = create_catalog_service().get_schema("source", "csv").composer_hints
+    offered = {tool["function"]["name"] for tool in completion.requests[1]["tools"]}
+    assert csv_card["composer_hints"] == [hint.text for hint in csv_hints if hint.requires_tools <= offered]
+    assert csv_hints[2].text in csv_card["composer_hints"]
+    assert csv_hints[12].text not in csv_card["composer_hints"]
     assert messages[result_index + 1]["content"] == ("All declared information gaps are closed; emit the terminal proposal now.")
     assert len(recorder.invocations) == 1
     assert recorder.invocations[0].tool_name == "list_sources"
@@ -1894,16 +1900,16 @@ async def test_discovery_round_uses_real_read_only_tool_then_terminal(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("receiving_path", ["normal", "repair_retry", "senior_hatch"])
-async def test_csv_discovery_hints_match_intercepted_planner_offer(tmp_path: Path, tool_context: ToolContext, receiving_path: str) -> None:
+@pytest.mark.parametrize("inspect_offered", [False, True], ids=["inspect-withheld", "inspect-offered"])
+async def test_csv_discovery_hints_match_intercepted_planner_offer(
+    tmp_path: Path, tool_context: ToolContext, receiving_path: str, inspect_offered: bool
+) -> None:
     """The real planner request carries only CSV guidance actionable with its sent tools."""
     from elspeth.web.dependencies import create_catalog_service
 
     csv_hints = create_catalog_service().get_schema("source", "csv").composer_hints
-    inspect_text = csv_hints[2] if isinstance(csv_hints[2], str) else csv_hints[2].text
-    if isinstance(csv_hints[2], str):
-        review_text = csv_hints[17]
-    else:
-        review_text = next(hint.text for hint in csv_hints if hint.requires_tools == frozenset({"request_interpretation_review"}))
+    inspect_text = csv_hints[2].text
+    review_text = next(hint.text for hint in csv_hints if hint.requires_tools == frozenset({"request_interpretation_review"}))
 
     responses = [_response(("list_sources", {}))]
     overrides: dict[str, object] = {}
@@ -1920,13 +1926,22 @@ async def test_csv_discovery_hints_match_intercepted_planner_offer(tmp_path: Pat
     responses.append(_response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})))
     completion = _ScriptedCompletion(*responses)
 
-    await _plan(
-        tmp_path=tmp_path,
-        tool_context=tool_context,
-        completion=completion,
-        repair_budget=1,
-        model_overrides=overrides,
-    )
+    real_definitions = pipeline_planner.planner_tool_definitions
+
+    def _selected_definitions(
+        policy: pipeline_planner.PlannerDiscoveryPolicy | None = None, *, dialect: ToolContractDialect
+    ) -> list[dict[str, Any]]:
+        tools = real_definitions(policy, dialect=dialect)
+        return [tool for tool in tools if inspect_offered or tool["function"]["name"] != "inspect_source"]
+
+    with patch.object(pipeline_planner, "planner_tool_definitions", new=_selected_definitions):
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            repair_budget=1,
+            model_overrides=overrides,
+        )
 
     request = completion.requests[-1]
     assert len(completion.requests) == len(responses)
@@ -1936,7 +1951,7 @@ async def test_csv_discovery_hints_match_intercepted_planner_offer(tmp_path: Pat
     else:
         tool_contents = [message["content"] for message in request["messages"] if message["role"] == "tool"]
     offered = {tool["function"]["name"] for tool in request["tools"]}
-    assert "inspect_source" in offered
+    assert ("inspect_source" in offered) is inspect_offered
     assert "request_interpretation_review" not in offered
     tool_payloads = [json.loads(content) for content in tool_contents]
     csv_cards = [
@@ -1948,10 +1963,10 @@ async def test_csv_discovery_hints_match_intercepted_planner_offer(tmp_path: Pat
     ]
     assert csv_cards, "the intercepted request must contain the actual list_sources card"
     for card in csv_cards:
-        texts = [hint if isinstance(hint, str) else hint["text"] for hint in card["composer_hints"]]
-        assert inspect_text in texts
+        texts = card["composer_hints"]
+        assert (inspect_text in texts) is inspect_offered
         assert review_text not in texts
-        assert all(set(hint["requires_tools"]) <= offered for hint in card["composer_hints"])
+        assert texts == [hint.text for hint in csv_hints if hint.requires_tools <= offered]
 
 
 @pytest.mark.asyncio
@@ -2279,9 +2294,9 @@ def _assert_contract_matches_tool_offer(
     if unoffered_tool is not None:
         assert unoffered_tool not in offered
         (unoffered_hint,) = [hint for hint in catalogue_hints if hint["requires_tools"] == [unoffered_tool]]
-        assert unoffered_hint not in actual["composer_hints"]
+        assert unoffered_hint["text"] not in actual["composer_hints"]
 
-    expected = {**catalogue, "composer_hints": [hint for hint in catalogue_hints if set(hint["requires_tools"]).issubset(offered)]}
+    expected = {**catalogue, "composer_hints": [hint["text"] for hint in catalogue_hints if set(hint["requires_tools"]) <= offered]}
     assert actual == expected
 
 
@@ -2293,10 +2308,10 @@ def test_contract_comparison_rejects_hint_for_unoffered_tool() -> None:
     }
     catalogue = {"plugin_id": "source/csv", "composer_hints": [offered_hint, unoffered_hint]}
     request = {"tools": [{"function": {"name": "inspect_source"}}]}
-    actual = {**catalogue, "composer_hints": [offered_hint]}
+    actual = {**catalogue, "composer_hints": [offered_hint["text"]]}
     _assert_contract_matches_tool_offer(actual, catalogue, request)
 
-    actual_with_extra_hint = {**actual, "composer_hints": [offered_hint, unoffered_hint]}
+    actual_with_extra_hint = {**actual, "composer_hints": [offered_hint["text"], unoffered_hint["text"]]}
     with pytest.raises(AssertionError):
         _assert_contract_matches_tool_offer(actual_with_extra_hint, catalogue, request)
 
@@ -2444,7 +2459,13 @@ async def test_generic_linear_plan_receives_every_targeted_schema_contract(
         assert payload["success"] is True
         contract = payload["data"]
         schema = catalog.get_schema("transform", plugin_name)
-        catalogue_contract = planner_plugin_contract(schema).to_dict() if "plugin_id" in contract else schema.model_dump(mode="json")
+        from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_RESPONSE_CONTRACT
+
+        catalogue_contract = (
+            planner_plugin_contract(schema).to_dict()
+            if "plugin_id" in contract
+            else PLUGIN_SCHEMA_RESPONSE_CONTRACT.admit(schema).to_wire()
+        )
         _assert_contract_matches_tool_offer(
             contract, catalogue_contract, request, unoffered_tool="set_pipeline" if plugin_name == "field_mapper" else None
         )
@@ -3065,7 +3086,7 @@ async def test_parallel_discovery_results_remain_correlated_by_tool_call_id(
         if tool_name != first_completed_tool:
             assert first_recorded.wait(timeout=5), "first completion must be audited before the second finishes"
         result = original(*args, **kwargs)
-        expected_data[tool_name] = json.loads(pipeline_planner.serialize_tool_result(result))["data"]
+        expected_data[tool_name] = admit_discovery_result(tool_name, result).to_dict()["data"]
         return result
 
     monkeypatch.setattr(planner_module, "execute_discovery_tool_with_context", synchronized_discovery)
@@ -8422,6 +8443,54 @@ async def test_escape_hatch_finalizer_propagates_integrity_error(
             completion=completion,
             repair_budget=0,
             candidate_finalizer=finalizer,
+            model_overrides={
+                "escape_hatch_model": "openrouter/advisor-under-test",
+                "escape_hatch_provider": "openrouter",
+            },
+        )
+
+    assert caught.value is failure
+    assert completion.requests[1]["model"] == "openrouter/advisor-under-test"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fence_kind", ["session", "composer"])
+@pytest.mark.parametrize("boundary", ["model-call", "candidate-build"])
+@pytest.mark.parametrize("grouped", [False, True], ids=["plain", "grouped"])
+async def test_escape_hatch_fence_loss_propagates_unchanged(
+    tmp_path: Path,
+    tool_context: ToolContext,
+    fence_kind: str,
+    boundary: str,
+    grouped: bool,
+) -> None:
+    fence = (
+        SessionOperationFenceLost(FenceLossReason.TOKEN_MISMATCH)
+        if fence_kind == "session"
+        else ComposerOperationFenceLost(session_id=UUID(_TEST_SESSION_ID), operation_id="test-operation", attempt=1)
+    )
+    failure = ExceptionGroup("hatch outcomes", [ValueError("secondary failure"), fence]) if grouped else fence
+    candidate_finalizer = None
+    hatch_response: _Response | Exception = failure
+    if boundary == "candidate-build":
+        hatch_response = _response_with_call_id("hatch-proposal", "emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})
+
+        def finalizer(_before: CompositionState, _candidate: CompositionState) -> None:
+            raise failure
+
+        candidate_finalizer = finalizer
+    completion = _ScriptedCompletion(
+        _response_with_call_id("rejected-proposal", "emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)}),
+        hatch_response,
+    )
+
+    with pytest.raises(type(failure)) as caught:
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            repair_budget=0,
+            candidate_finalizer=candidate_finalizer,
             model_overrides={
                 "escape_hatch_model": "openrouter/advisor-under-test",
                 "escape_hatch_provider": "openrouter",

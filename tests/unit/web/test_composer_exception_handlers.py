@@ -25,7 +25,7 @@ from elspeth.web.config import WebSettings
 from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.credential_guard import CredentialMaterialRefused
-from elspeth.web.interpretation_state import UnregisteredStoredDecisionReviewError
+from elspeth.web.interpretation_state import EarlierReleaseStoredDataError, UnregisteredStoredDecisionReviewError
 from elspeth.web.middleware.request_id import MAX_REQUEST_ID_LENGTH
 from elspeth.web.preferences.service import CorruptPreferencesError
 from elspeth.web.required_executor import RequiredGenerationUnavailable
@@ -698,13 +698,13 @@ async def test_every_composer_error_envelope_carries_a_request_id(tmp_path: Path
         StarletteHTTPException,
         RequestValidationError,
         WebSocketRequestValidationError,
-        UnregisteredStoredDecisionReviewError,
+        EarlierReleaseStoredDataError,
         *_NONLEAKING_HANDLERS,
     )
     structured = {key for key in app.exception_handlers if isinstance(key, type) and issubclass(key, Exception) and key not in excluded}
     assert structured == {case[0] for case in cases} | set(_ISSUED_CARRIER_HANDLERS)
 
-    earlier_release = await app.exception_handlers[UnregisteredStoredDecisionReviewError](
+    earlier_release = await app.exception_handlers[EarlierReleaseStoredDataError](
         _audit_request("req-invariant-1"), UnregisteredStoredDecisionReviewError(component_id="node", user_term="term")
     )
     assert json.loads(earlier_release.body)["detail"]["request_id"] == "req-invariant-1"

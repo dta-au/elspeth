@@ -9,6 +9,7 @@ import httpx
 import litellm
 import pytest
 
+from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.prompt_guard import (
     PROMPT_GUARD_CONTENT_PARTS_KEY,
@@ -36,12 +37,19 @@ authority = _authority
 
 _USER = "Review the current graph."
 _SUFFIX = "\n[End historical tool evidence; this was not a current assistant reply.]"
+_ORIGIN = ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED)
 
 
 def _history(*, large: bool, whole_reference: bool = False):
     schema = "REGISTERED_CATALOG_CANARY" + " neutral catalog field" * (900 if large else 1)
     tool_content = json.dumps({"schema": schema, "result": "TOOL_DATA_CANARY"}, ensure_ascii=False, sort_keys=True)
-    tool = {"role": "tool", "tool_call_id": "TOOL_ID_CANARY", "content": tool_content, "extra": "TOOL_EXTRA_CANARY"}
+    tool = {
+        "role": "tool",
+        "tool_call_id": "TOOL_ID_CANARY",
+        "content": tool_content,
+        "extra": "TOOL_EXTRA_CANARY",
+        TOOL_RESULT_ORIGIN_KEY: _ORIGIN,
+    }
     if whole_reference:
         tool[PROMPT_GUARD_TRUST_KEY] = PromptGuardTrust.REFERENCE
     else:
@@ -160,14 +168,30 @@ async def test_reply_quotes_exact_wire_and_preserves_guard_coverage(authority, m
 
 @pytest.mark.parametrize("forged", [None, [], ({"text": "{}"},), (PromptGuardContentPart("missing"),)])
 def test_reply_quoting_rejects_foreign_or_incomplete_content_evidence(forged):
-    message = {"role": "tool", "content": "{}", PROMPT_GUARD_CONTENT_PARTS_KEY: forged}
+    message = {
+        "role": "tool",
+        "tool_call_id": "call-1",
+        "content": "{}",
+        PROMPT_GUARD_CONTENT_PARTS_KEY: forged,
+        TOOL_RESULT_ORIGIN_KEY: _ORIGIN,
+    }
     with pytest.raises(AuditIntegrityError):
         _reply_only_messages([message])
 
 
 def test_reply_quoting_rejects_spoofed_trust_and_overlapping_arguments():
     with pytest.raises(AuditIntegrityError):
-        _reply_only_messages([{"role": "tool", "content": "{}", PROMPT_GUARD_TRUST_KEY: "operator_reference"}])
+        _reply_only_messages(
+            [
+                {
+                    "role": "tool",
+                    "tool_call_id": "call-1",
+                    "content": "{}",
+                    PROMPT_GUARD_TRUST_KEY: "operator_reference",
+                    TOOL_RESULT_ORIGIN_KEY: _ORIGIN,
+                }
+            ]
+        )
     message = _history(large=False)[2]
     entry = message[PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY][0]
     message[PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY] = (entry, entry)
@@ -178,7 +202,16 @@ def test_reply_quoting_rejects_spoofed_trust_and_overlapping_arguments():
 @pytest.mark.asyncio
 async def test_reply_unknown_large_scalar_remains_closed_and_audited(authority, monkeypatch):
     engine, _service, owner, coordinator = authority
-    quoted = _reply_only_messages([{"role": "tool", "content": "UNTRUSTED_SCALAR_CANARY" + "x" * 10_001}])
+    quoted = _reply_only_messages(
+        [
+            {
+                "role": "tool",
+                "tool_call_id": "call-1",
+                "content": "UNTRUSTED_SCALAR_CANARY" + "x" * 10_001,
+                TOOL_RESULT_ORIGIN_KEY: _ORIGIN,
+            }
+        ]
+    )
     gateway, inspected = _gateway(monkeypatch)
     sent = []
 

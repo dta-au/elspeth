@@ -36,6 +36,7 @@ from sqlalchemy.engine import Engine
 from structlog.typing import FilteringBoundLogger
 
 from elspeth.contracts.composer_interpretation import InterpretationKind
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.prompt_guard import PromptGuardCall, PromptGuardCallResult, PromptGuardDecision
@@ -7511,12 +7512,15 @@ async def test_actual_advisor_large_transcript_retains_one_complete_body_through
     physical_advisor.bind(service)
     owner = AdvisorTranscriptOwner(request="Review the actual visible work")
     owner.begin_messages([])
+    from elspeth.web.composer.tool_result_message import build_tool_result_message
+
     messages = [
-        {
-            "role": "tool",
-            "tool_call_id": f"read-{index}",
-            "content": json.dumps({"content": "Generic reference text. " * 1500 + f"REFERENCE_TAIL_{index}"}),
-        }
+        build_tool_result_message(
+            f"read-{index}",
+            json.dumps({"content": "Generic reference text. " * 1500 + f"REFERENCE_TAIL_{index}"}),
+            (),
+            ToolResultOrigin("get_blob_content", ToolResultVariant.COMPLETED),
+        )
         for index in range(10)
     ]
     owner.observe_messages(messages)

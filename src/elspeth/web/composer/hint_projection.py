@@ -1,88 +1,35 @@
-"""Project plugin-authored guidance for the receiving Composer tool offer."""
+"""Project plugin-authored guidance for Composer delivery and message listings."""
 
 from __future__ import annotations
 
 import json
+from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from functools import cache
-from typing import cast, overload
 
 from pydantic import JsonValue
 
 from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
-from elspeth.contracts.hashing import stable_hash
-from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
+from elspeth.contracts.hashing import canonical_json, stable_hash
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.prompt_guard import PROMPT_GUARD_CONTENT_PARTS_KEY
-from elspeth.web.catalog.schemas import PluginSchemaInfo, PluginSummary
 from elspeth.web.composer.advisor_transcript import AdvisorVisibleTranscript
-from elspeth.web.composer.inventory_response_contracts import PLUGIN_INVENTORY_RESPONSE_CONTRACT, parse_plugin_inventory
+from elspeth.web.composer.discovery_response import HINT_DISCOVERY_RESPONSE_CONTRACTS
+from elspeth.web.composer.hint_requirements import COMPOSER_TOOL_NAMES
+from elspeth.web.composer.inventory_response_contracts import parse_plugin_inventory
 from elspeth.web.composer.planner_authoring_aids import read_planner_plugin_contract_wire
-from elspeth.web.composer.prompt_guard_rendering import json_content_parts
+from elspeth.web.composer.prompt_guard_rendering import JsonPath, json_content_parts
+from elspeth.web.composer.stored_tool_invocation import (
+    StoredToolInvocation,
+    is_stored_tool_invocation_envelope,
+    project_tool_invocation_listing,
+    read_recorded_variant,
+)
 from elspeth.web.composer.tools._generation_responses import PLUGIN_ASSISTANCE_RESPONSE_CONTRACT
-from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_RESPONSE_CONTRACT, read_plugin_schema_wire
+from elspeth.web.composer.tools._generation_schema_response import read_plugin_schema_wire
 from elspeth.web.composer.tools._registry import response_contract_for, should_augment_with_plugin_schemas
-
-
-@cache
-def _composer_tool_names() -> frozenset[str]:
-    """Names from the sync, async, MCP and planner registrars."""
-    from elspeth.composer_mcp.server import _build_tool_defs
-    from elspeth.contracts.composer_llm_audit import ToolContractDialect
-    from elspeth.web.composer.pipeline_planner import planner_terminal_tool_definition
-    from elspeth.web.composer.tools._dispatch import get_tool_definitions
-
-    return frozenset(
-        [
-            *(definition["name"] for definition in get_tool_definitions()),
-            *(definition["name"] for definition in _build_tool_defs()),
-            planner_terminal_tool_definition(dialect=ToolContractDialect.NONE)["function"]["name"],
-        ]
-    )
-
-
-def validate_hint_requirements(hints: tuple[ComposerHint, ...]) -> None:
-    """Fail catalog startup when a plugin declares an unavailable tool."""
-    registered = _composer_tool_names()
-    for hint in hints:
-        unknown = hint.requires_tools - registered
-        if unknown:
-            raise ValueError(f"unknown composer tool in hint requirements: {sorted(unknown)}")
-
-
-@overload
-def project_source_card(card: PluginSummary, offered: frozenset[str]) -> PluginSummary: ...
-
-
-@overload
-def project_source_card(card: PluginSchemaInfo, offered: frozenset[str]) -> PluginSchemaInfo: ...
-
-
-@overload
-def project_source_card(card: PluginAssistance, offered: frozenset[str]) -> PluginAssistance: ...
-
-
-@overload
-def project_source_card(card: tuple[ComposerHint, ...], offered: frozenset[str]) -> tuple[ComposerHint, ...]: ...
-
-
-def project_source_card(
-    card: PluginSummary | PluginSchemaInfo | PluginAssistance | tuple[ComposerHint, ...],
-    offered: frozenset[str],
-) -> PluginSummary | PluginSchemaInfo | PluginAssistance | tuple[ComposerHint, ...]:
-    """Keep only hints whose complete declared requirement is in the offer."""
-    if type(offered) is not frozenset:
-        raise TypeError("offered Composer tools must be a frozenset")
-    if isinstance(card, tuple):
-        return tuple(hint for hint in card if hint.requires_tools <= offered)
-    if isinstance(card, PluginAssistance):
-        hints = tuple(hint for hint in cast(tuple[ComposerHint, ...], card.composer_hints) if hint.requires_tools <= offered)
-        return replace(card, composer_hints=hints)
-    if isinstance(card, PluginSummary | PluginSchemaInfo):
-        hints = tuple(hint for hint in card.composer_hints if hint.requires_tools <= offered)
-        return card.model_copy(update={"composer_hints": hints})
-    raise TypeError("unsupported Composer source card")
+from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 
 
 class CorruptDiscoveryResultError(AuditIntegrityError):
@@ -99,20 +46,22 @@ class _ProjectableToolMessage:
 
 
 def _record_tool_name(tool_name: object) -> str:
-    if type(tool_name) is str and tool_name in _composer_tool_names():
+    if type(tool_name) is str and tool_name in COMPOSER_TOOL_NAMES:
         return repr(tool_name)
     return "<unregistered tool>"
 
 
 def _admit_tool_message(value: object, index: int) -> _ProjectableToolMessage | None:
-    if not isinstance(value, dict) or value.get("role") != "tool":
+    if not isinstance(value, Mapping) or value.get("role") != "tool":
         return None
+    if type(value) is not dict:
+        raise CorruptDiscoveryResultError(f"request messages[{index}] tool result must be an exact dict")
     if TOOL_RESULT_ORIGIN_KEY not in value:
-        return None
+        raise CorruptDiscoveryResultError(f"request messages[{index}] result lacks its origin record")
     origin = value[TOOL_RESULT_ORIGIN_KEY]
     tool_name = origin.tool_name if type(origin) is ToolResultOrigin else None
     record = f"request messages[{index}] result for tool {_record_tool_name(tool_name)}"
-    if type(origin) is not ToolResultOrigin or type(origin.tool_name) is not str or type(origin.variant) is not ToolResultVariant:
+    if type(origin) is not ToolResultOrigin:
         raise CorruptDiscoveryResultError(f"{record} has an invalid origin record")
     content = value.get("content")
     if type(content) is not str:
@@ -124,45 +73,42 @@ def _card_tool(tool_name: str) -> bool:
     if tool_name == "emit_pipeline_proposal":
         return True
     try:
-        return response_contract_for(tool_name) in {
-            PLUGIN_INVENTORY_RESPONSE_CONTRACT,
-            PLUGIN_ASSISTANCE_RESPONSE_CONTRACT,
-            PLUGIN_SCHEMA_RESPONSE_CONTRACT,
-        } or should_augment_with_plugin_schemas(tool_name)
+        return response_contract_for(tool_name) in HINT_DISCOVERY_RESPONSE_CONTRACTS or should_augment_with_plugin_schemas(tool_name)
     except KeyError:
         return False
 
 
-def _project_hints(card: dict[str, JsonValue], hints: tuple[ComposerHint, ...], offered: frozenset[str]) -> bool:
-    selected = project_source_card(hints, offered)
-    if len(selected) == len(hints):
-        return False
-    card["composer_hints"] = [cast(JsonValue, hint.to_wire()) for hint in selected]
+type _SelectHints = Callable[[tuple[ComposerHint, ...]], Iterable[ComposerHint]]
+
+
+def _project_hints(card: dict[str, JsonValue], hints: tuple[ComposerHint, ...], select_hints: _SelectHints) -> bool:
+    """Render admitted hints into the consumer's copy of the card."""
+    card["composer_hints"] = [hint.text for hint in select_hints(hints)]
     return True
 
 
-def _project_schema_card(card: object, offered: frozenset[str], record: str) -> bool:
+def _project_schema_card(card: object, select_hints: _SelectHints, record: str) -> bool:
     if type(card) is not dict:
         raise CorruptDiscoveryResultError(f"{record} has an invalid plugin schema card")
     try:
         schema = read_plugin_schema_wire(card)
     except (TypeError, ValueError, FrameworkBugError):
         raise CorruptDiscoveryResultError(f"{record} has a plugin schema card outside its owned wire contract") from None
-    return _project_hints(card, schema.composer_hints, offered)
+    return _project_hints(card, schema.composer_hints, select_hints)
 
 
-def _project_planner_contract(card: object, offered: frozenset[str], record: str) -> bool:
+def _project_planner_contract(card: object, select_hints: _SelectHints, record: str) -> bool:
     if type(card) is not dict:
         raise CorruptDiscoveryResultError(f"{record} has an invalid planner plugin contract card")
     try:
         contract = read_planner_plugin_contract_wire(card)
     except (TypeError, ValueError):
         raise CorruptDiscoveryResultError(f"{record} has a planner plugin contract card outside its owned wire contract") from None
-    return _project_hints(card, contract.composer_hints, offered)
+    return _project_hints(card, contract.composer_hints, select_hints)
 
 
 def _project_completed(
-    result: dict[str, JsonValue], tool_name: str, variant: ToolResultVariant, offered: frozenset[str], record: str
+    result: dict[str, JsonValue], tool_name: str, variant: ToolResultVariant, select_hints: _SelectHints, record: str
 ) -> bool:
     success = result.get("success")
     if type(success) is not bool:
@@ -200,17 +146,17 @@ def _project_completed(
                 card = available[index]
                 if type(card) is not dict:
                     raise CorruptDiscoveryResultError(f"{record} has an invalid inventory plugin card")
-                changed = _project_hints(card, plugin.composer_hints, offered) or changed
+                changed = _project_hints(card, plugin.composer_hints, select_hints) or changed
             return changed
         if tool_name == "get_plugin_assistance":
             try:
                 assistance = PLUGIN_ASSISTANCE_RESPONSE_CONTRACT.parse(data)
             except (TypeError, ValueError, FrameworkBugError):
                 raise CorruptDiscoveryResultError(f"{record} has assistance outside its owned wire contract") from None
-            return _project_hints(data, assistance.composer_hints, offered)
+            return _project_hints(data, assistance.composer_hints, select_hints)
         if variant is ToolResultVariant.PLANNER_SCHEMA:
-            return _project_planner_contract(data, offered, record)
-        return _project_schema_card(data, offered, record)
+            return _project_planner_contract(data, select_hints, record)
+        return _project_schema_card(data, select_hints, record)
     if should_augment_with_plugin_schemas(tool_name):
         attachments = result.get("plugin_schemas")
         if attachments is None or attachments == "<redacted-response-mapping>":
@@ -219,12 +165,12 @@ def _project_completed(
             raise CorruptDiscoveryResultError(f"{record} has invalid failure schema attachments")
         changed = False
         for card in attachments.values():
-            changed = _project_schema_card(card, offered, record) or changed
+            changed = _project_schema_card(card, select_hints, record) or changed
         return changed
     return False
 
 
-def _project_feedback(result: dict[str, JsonValue], offered: frozenset[str], record: str) -> bool:
+def _project_feedback(result: dict[str, JsonValue], select_hints: _SelectHints, record: str) -> bool:
     validation = result.get("validation")
     if result.get("success") is not False or type(validation) is not dict:
         raise CorruptDiscoveryResultError(f"{record} has an invalid planner terminal feedback envelope")
@@ -241,12 +187,12 @@ def _project_feedback(result: dict[str, JsonValue], offered: frozenset[str], rec
         if type(contracts) is not list:
             raise CorruptDiscoveryResultError(f"{record} has invalid planner terminal feedback contracts")
         for contract in contracts:
-            changed = _project_planner_contract(contract, offered, record) or changed
+            changed = _project_planner_contract(contract, select_hints, record) or changed
     return changed
 
 
 def _project_result(
-    result: object, tool_name: str, variant: ToolResultVariant, offered: frozenset[str], record: str
+    result: object, tool_name: str, variant: ToolResultVariant, select_hints: _SelectHints, record: str
 ) -> tuple[object, bool]:
     if not _card_tool(tool_name):
         return result, False
@@ -274,17 +220,28 @@ def _project_result(
     if type(result) is not dict:
         raise CorruptDiscoveryResultError(f"{record} requires a JSON object")
     if variant is ToolResultVariant.TERMINAL_FEEDBACK:
-        if tool_name != "emit_pipeline_proposal":
-            raise CorruptDiscoveryResultError(f"{record} has an invalid producing tool for terminal feedback")
-        return result, _project_feedback(result, offered, record)
-    return result, _project_completed(result, tool_name, variant, offered, record)
+        return result, _project_feedback(result, select_hints, record)
+    return result, _project_completed(result, tool_name, variant, select_hints, record)
+
+
+def _project_offered_result(
+    result: object, tool_name: str, variant: ToolResultVariant, offered: frozenset[str], record: str
+) -> tuple[object, bool]:
+    """Project a delivery using its concrete tool offer."""
+
+    def select_offered_hints(hints: tuple[ComposerHint, ...]) -> Iterable[ComposerHint]:
+        if type(offered) is not frozenset:
+            raise TypeError("offered Composer tools must be a frozenset")
+        return (hint for hint in hints if hint.requires_tools <= offered)
+
+    return _project_result(result, tool_name, variant, select_offered_hints, record)
 
 
 def project_request_messages[T](messages: list[T], offered: frozenset[str]) -> list[T]:
     """Project only server-attributed tool results in a provider request copy."""
+    admitted = [_admit_tool_message(message, index) for index, message in enumerate(messages)]
     projected_messages = deepcopy(messages)
-    for index, message in enumerate(projected_messages):
-        owned = _admit_tool_message(message, index)
+    for message, owned in zip(projected_messages, admitted, strict=True):
         if owned is None:
             continue
         if owned.origin.variant is ToolResultVariant.SUBSTITUTION:
@@ -295,72 +252,183 @@ def project_request_messages[T](messages: list[T], offered: frozenset[str]) -> l
             if _card_tool(owned.origin.tool_name):
                 raise CorruptDiscoveryResultError(f"{owned.record} contains invalid JSON") from None
             continue
-        projected, changed = _project_result(decoded, owned.origin.tool_name, owned.origin.variant, offered, owned.record)
+        projected, changed = _project_offered_result(decoded, owned.origin.tool_name, owned.origin.variant, offered, owned.record)
         if changed:
             assert isinstance(message, dict)
             rendered = json.dumps(projected, ensure_ascii=False)
             message["content"] = rendered
-            message[PROMPT_GUARD_CONTENT_PARTS_KEY] = json_content_parts(rendered, ensure_ascii=False)
+            message[PROMPT_GUARD_CONTENT_PARTS_KEY] = json_content_parts(
+                rendered, ensure_ascii=False, reference_paths=_reference_paths(projected, owned.origin)
+            )
     return projected_messages
+
+
+def _reference_paths(result: object, origin: ToolResultOrigin) -> frozenset[JsonPath]:
+    """Rebuild the producer's reference partition after rendering the hints."""
+    assert type(result) is dict
+    if origin.variant is ToolResultVariant.TERMINAL_FEEDBACK:
+        return frozenset(
+            ("validation", "errors", index, "plugin_contracts")
+            for index, entry in enumerate(result["validation"]["errors"])
+            if "plugin_contracts" in entry
+        )
+    if origin.tool_name == "get_plugin_schema":
+        return frozenset({("data",)})
+    if should_augment_with_plugin_schemas(origin.tool_name):
+        return frozenset({("plugin_schemas",)})
+    return frozenset()
 
 
 def project_wire_result(
     result: dict[str, JsonValue], offered: frozenset[str], tool_name: str, variant: ToolResultVariant
 ) -> dict[str, JsonValue]:
     """Project an immediate result using the dispatched name and owned outcome."""
+    ToolResultOrigin(tool_name, variant)
     copied = deepcopy(result)
     record = f"MCP result for tool {_record_tool_name(tool_name)}"
-    projected, _ = _project_result(copied, tool_name, variant, offered, record)
+    projected, _ = _project_offered_result(copied, tool_name, variant, offered, record)
     if type(projected) is not dict:
         raise CorruptDiscoveryResultError(f"{record} requires a JSON object")
     return projected
 
 
+def _select_all_stored_hints(hints: tuple[ComposerHint, ...]) -> tuple[ComposerHint, ...]:
+    return hints
+
+
+def _project_listed_content(content: str, tool_name: str, variant: ToolResultVariant) -> str:
+    if not _card_tool(tool_name) or variant is ToolResultVariant.SUBSTITUTION:
+        return content
+    try:
+        result = json.loads(content)
+    except json.JSONDecodeError:
+        raise CorruptDiscoveryResultError("Listed tool result contains invalid JSON") from None
+    projected, changed = _project_result(result, tool_name, variant, _select_all_stored_hints, "Listed tool result")
+    return canonical_json(projected) if changed else content
+
+
+def project_listed_tool_result(content: str, envelope: dict[str, JsonValue], visible: VisibleToolEvent | None) -> str:
+    """Render all stored hints as text in the listing's detached envelope and result.
+
+    The hash fields in this view identify the corresponding stored evidence.
+    """
+    if visible is not None:
+        if _card_tool(visible.tool_name):
+            payload = json.loads(visible.payload_json)
+            display_variant = read_recorded_variant(payload, "display_result_variant", visible.tool_name)
+            content = _project_listed_content(content, visible.tool_name, display_variant)
+            selected = payload["selected_result"]
+            if selected is not None:
+                selected_variant = read_recorded_variant(payload, "result_variant", visible.tool_name)
+                rendered = _project_listed_content(selected, visible.tool_name, selected_variant)
+                if rendered != selected:
+                    payload["selected_result"] = rendered
+                    envelope["payload_json"] = json.dumps(payload, ensure_ascii=False)
+        envelope["stored_payload_hash"] = envelope.pop("payload_hash")
+        envelope["stored_display_arguments_hash"] = envelope.pop("display_arguments_hash")
+        envelope["stored_display_result_hash"] = envelope.pop("display_result_hash")
+        return content
+    if is_stored_tool_invocation_envelope(envelope):
+        invocation = StoredToolInvocation.from_envelope(envelope)
+        canonical = invocation.result_canonical
+        if canonical is not None:
+            assert invocation.result_variant is not None
+            canonical = _project_listed_content(canonical, invocation.tool_name, invocation.result_variant)
+        project_tool_invocation_listing(envelope, canonical)
+        return _project_listed_content(content, invocation.tool_name, invocation.display_variant)
+    return content
+
+
 def project_hatch_transcript(transcript: AdvisorVisibleTranscript, offered: frozenset[str]) -> AdvisorVisibleTranscript:
     """Project only attributed tool-result events in a hatch request copy."""
+    return _project_transcript(transcript, offered, hatch=True)
+
+
+def project_advisor_transcript(transcript: AdvisorVisibleTranscript) -> AdvisorVisibleTranscript:
+    """Create the Advisor delivery text for its empty tool offer."""
+    return _project_transcript(transcript, frozenset(), hatch=False)
+
+
+def _project_transcript(transcript: AdvisorVisibleTranscript, offered: frozenset[str], *, hatch: bool) -> AdvisorVisibleTranscript:
     if type(transcript) is not AdvisorVisibleTranscript:
-        raise TypeError("hatch transcript must be an owned visible transcript")
+        raise TypeError("transcript must be an owned visible transcript")
     payload = json.loads(transcript.provider_json)
     changed = False
     for index, event in enumerate(payload["events"]):
-        if event.get("role") != "tool" or type(event.get("tool_name")) is not str:
+        if event["role"] != "tool":
             continue
-        tool_name = event["tool_name"]
-        record = f"hatch events[{index}] result for tool {_record_tool_name(tool_name)}"
-        try:
-            variant = ToolResultVariant(event["result_variant"])
-        except (KeyError, ValueError):
-            raise CorruptDiscoveryResultError(f"{record} has an invalid result variant") from None
-        if variant is ToolResultVariant.SUBSTITUTION:
-            continue
-        if type(event.get("content")) is str:
-            field = event
-            key = "content"
-        elif event.get("content_ref") == "legacy_invocations[0].result_canonical":
-            invocations = event.get("legacy_invocations")
-            if type(invocations) is not list or len(invocations) != 1 or type(invocations[0]) is not dict:
-                raise CorruptDiscoveryResultError(f"{record} has invalid result provenance")
-            field = invocations[0]
-            key = "result_canonical"
-        else:
-            continue
-        content = field.get(key)
-        if type(content) is not str:
-            continue
-        try:
-            decoded = json.loads(content)
-        except json.JSONDecodeError:
-            if _card_tool(tool_name):
-                raise CorruptDiscoveryResultError(f"{record} contains invalid JSON") from None
-            continue
-        projected, row_changed = _project_result(decoded, tool_name, variant, offered, record)
-        if row_changed:
-            field[key] = json.dumps(projected, ensure_ascii=False)
-            changed = True
+        location = f"{'hatch' if hatch else 'Advisor'} events[{index}]"
+        persisted = event["source"] == "persisted_session"
+        invocations = event["legacy_invocations"] if "legacy_invocations" in event else []
+        if type(invocations) is not list or any(type(invocation) is not dict for invocation in invocations):
+            raise CorruptDiscoveryResultError(f"{location} has invalid result provenance")
+        name = event["tool_name"] if "tool_name" in event else invocations[0]["tool_name"] if len(invocations) == 1 else None
+        content_variant_key = "result_variant"
+        if persisted:
+            selected = event.get("selected_result_retained") is True
+            content_variant_key = "selected_variant" if selected else "display_variant"
+            other_variant_key = "display_variant" if selected else "selected_variant"
+            if other_variant_key in event:
+                _recorded_variant(event, other_variant_key, name, location)
+        content_changed = _project_event_result(event, "content", content_variant_key, name, offered, location, persisted=persisted)
+        changed = content_changed or changed
+        for invocation in invocations:
+            canonical_changed = _project_event_result(
+                invocation, "result_canonical", "result_variant", invocation["tool_name"], offered, location, persisted=persisted
+            )
+            changed = canonical_changed or changed
+        if (
+            "content_ref" in event
+            and event["content_ref"] == "legacy_invocations[0].result_canonical"
+            and (len(invocations) != 1 or "result_canonical" not in invocations[0])
+        ):
+            raise CorruptDiscoveryResultError(f"{location} has invalid result provenance")
     if not changed:
         return transcript
     return replace(
         transcript,
-        binding=stable_hash({"transcript": transcript.binding, "offered": sorted(offered)}),
+        binding=stable_hash({"transcript": transcript.binding, "offered": sorted(offered)}) if hatch else transcript.binding,
         provider_json=json.dumps(payload, ensure_ascii=False),
     )
+
+
+def _recorded_variant(fields: Mapping[str, JsonValue], key: str, tool_name: object, location: str) -> ToolResultVariant:
+    try:
+        return read_recorded_variant(fields, key, tool_name)
+    except AuditIntegrityError as exc:
+        raise CorruptDiscoveryResultError(f"{location} result for tool {_record_tool_name(tool_name)}: {exc}") from exc
+
+
+def _project_event_result(
+    field: dict[str, JsonValue],
+    key: str,
+    variant_key: str,
+    tool_name: object,
+    offered: frozenset[str],
+    location: str,
+    *,
+    persisted: bool,
+) -> bool:
+    content = field[key] if key in field else None
+    if content is None:
+        if variant_key in field:
+            _recorded_variant(field, variant_key, tool_name, location)
+        return False
+    record = f"{location} result for tool {_record_tool_name(tool_name)}"
+    if not persisted and variant_key not in field:
+        raise CorruptDiscoveryResultError(f"{record}: Live tool result lacks its result variant")
+    variant = _recorded_variant(field, variant_key, tool_name, location)
+    if type(content) is not str:
+        raise CorruptDiscoveryResultError(f"{record} lacks serialized content")
+    if type(tool_name) is not str:
+        raise CorruptDiscoveryResultError(f"{record} lacks its tool name")
+    if not _card_tool(tool_name) or variant is ToolResultVariant.SUBSTITUTION:
+        return False
+    try:
+        decoded = json.loads(content)
+    except json.JSONDecodeError:
+        raise CorruptDiscoveryResultError(f"{record} contains invalid JSON") from None
+    projected, changed = _project_offered_result(decoded, tool_name, variant, offered, record)
+    if changed:
+        field[key] = json.dumps(projected, ensure_ascii=False)
+    return changed

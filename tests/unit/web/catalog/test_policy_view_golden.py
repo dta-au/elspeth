@@ -14,7 +14,7 @@ _GOLDEN = Path("tests/golden/web/catalog/policy_view/transform__llm.json")
 _SOURCE_GOLDEN = Path("tests/golden/web/catalog/policy_view/source__llm.json")
 
 
-def test_profiled_llm_policy_schema_matches_golden() -> None:
+def _llm_public_schemas() -> tuple[dict[str, object], dict[str, object]]:
     settings = WebSettings(
         composer_max_composition_turns=4,
         composer_context_max_prompt_tokens=200_000,
@@ -42,14 +42,18 @@ def test_profiled_llm_policy_schema_matches_golden() -> None:
         available_aliases=("tutorial",),
     )
 
-    assert public.model_dump(mode="json") == json.loads(_GOLDEN.read_text())
-
     source_public = profiles.public_schema(
         PluginId("source", "llm"),
         create_catalog_service().get_schema("source", "llm"),
         available_aliases=("tutorial",),
     )
-    assert source_public.model_dump(mode="json") == json.loads(_SOURCE_GOLDEN.read_text())
+    return public.model_dump(mode="json"), source_public.model_dump(mode="json")
+
+
+def test_profiled_llm_policy_schema_matches_golden() -> None:
+    transform, source = _llm_public_schemas()
+    assert transform == json.loads(_GOLDEN.read_text())
+    assert source == json.loads(_SOURCE_GOLDEN.read_text())
 
 
 def _bedrock_public_schema(plugin_name: str, alias: str) -> dict[str, object]:

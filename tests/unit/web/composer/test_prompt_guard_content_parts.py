@@ -12,6 +12,7 @@ import litellm
 import pytest
 from sqlalchemy import select
 
+from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.prompt_guard import (
     PROMPT_GUARD_CONTENT_PARTS_KEY,
@@ -46,6 +47,7 @@ from tests.unit.web.composer.test_prompt_guard_admission import authority as _au
 from tests.unit.web.composer.test_prompt_guard_clients import _settings
 
 authority = _authority
+_ORIGIN = ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED)
 
 
 def _prepare(messages, *, content_parts=None, tool_argument_parts=None, user_prompt="Build a graph", enforce_azure_character_limits=True):
@@ -76,14 +78,34 @@ def _allow(request: httpx.Request) -> httpx.Response:
 @pytest.mark.parametrize("forged", [None, [], [PromptGuardContentPart("evidence")], ({"text": "evidence"},), "evidence"])
 def test_foreign_partition_cannot_mint_trust(forged):
     with pytest.raises(AuditIntegrityError):
-        detach_prompt_guard_evidence([{"role": "tool", "content": "evidence", PROMPT_GUARD_CONTENT_PARTS_KEY: forged}])
+        detach_prompt_guard_evidence(
+            [
+                {
+                    "role": "tool",
+                    "tool_call_id": "call-1",
+                    "content": "evidence",
+                    PROMPT_GUARD_CONTENT_PARTS_KEY: forged,
+                    TOOL_RESULT_ORIGIN_KEY: _ORIGIN,
+                }
+            ]
+        )
 
 
 @pytest.mark.parametrize("texts", [("second", "first"), ("first",), ("firstsecond", "extra")])
 def test_parts_must_cover_every_wire_character_in_order(texts):
     parts = tuple(PromptGuardContentPart(text) for text in texts)
     with pytest.raises(AuditIntegrityError, match="complete wire content"):
-        detach_prompt_guard_evidence([{"role": "tool", "content": "firstsecond", PROMPT_GUARD_CONTENT_PARTS_KEY: parts}])
+        detach_prompt_guard_evidence(
+            [
+                {
+                    "role": "tool",
+                    "tool_call_id": "call-1",
+                    "content": "firstsecond",
+                    PROMPT_GUARD_CONTENT_PARTS_KEY: parts,
+                    TOOL_RESULT_ORIGIN_KEY: _ORIGIN,
+                }
+            ]
+        )
 
 
 def test_partition_is_detached_and_never_reaches_legacy_wire_projection():
@@ -91,16 +113,22 @@ def test_partition_is_detached_and_never_reaches_legacy_wire_projection():
     messages = [
         {
             "role": "tool",
+            "tool_call_id": "call-1",
             "content": "catalog graph",
             "metadata": {"observed": ["original"]},
             PROMPT_GUARD_CONTENT_PARTS_KEY: parts,
+            TOOL_RESULT_ORIGIN_KEY: _ORIGIN,
         }
     ]
     evidence = detach_prompt_guard_evidence(messages)
     wire, trusted = detach_prompt_guard_messages(messages)
     assert evidence.content_parts == (parts,)
     assert trusted == evidence.trusted_message_indexes == frozenset()
-    assert wire == evidence.messages == [{"role": "tool", "content": "catalog graph", "metadata": {"observed": ["original"]}}]
+    assert (
+        wire
+        == evidence.messages
+        == [{"role": "tool", "tool_call_id": "call-1", "content": "catalog graph", "metadata": {"observed": ["original"]}}]
+    )
     messages[0]["metadata"]["observed"].append("later")
     assert evidence.messages[0]["metadata"] == {"observed": ["original"]}
     with pytest.raises(AuditIntegrityError, match="conflicts"):
@@ -111,7 +139,16 @@ def test_partition_is_detached_and_never_reaches_legacy_wire_projection():
 
 def test_detached_wire_preparation_preserves_immutable_producer_evidence():
     part = PromptGuardContentPart("catalog", PromptGuardTrust.REFERENCE)
-    messages = [{"role": "tool", "content": "catalog", "metadata": {"observed": ["original"]}, PROMPT_GUARD_CONTENT_PARTS_KEY: (part,)}]
+    messages = [
+        {
+            "role": "tool",
+            "tool_call_id": "call-1",
+            "content": "catalog",
+            "metadata": {"observed": ["original"]},
+            PROMPT_GUARD_CONTENT_PARTS_KEY: (part,),
+            TOOL_RESULT_ORIGIN_KEY: _ORIGIN,
+        }
+    ]
     evidence = detach_prompt_guard_evidence(messages)
     original_parts = evidence.content_parts
 
@@ -269,9 +306,15 @@ async def test_complete_large_reply_context_uses_real_guard_before_fenced_sdk(au
             "tool_call_id": "catalog-call",
             "content": catalog_content,
             PROMPT_GUARD_CONTENT_PARTS_KEY: json_content_parts(catalog_content, reference_paths=frozenset({("schema",)})),
+            TOOL_RESULT_ORIGIN_KEY: _ORIGIN,
         },
         *[
-            {"role": "tool", "tool_call_id": f"evidence-{index}", "content": f"COMPLETE_EVIDENCE_{index:02}:" + "x" * 8500}
+            {
+                "role": "tool",
+                "tool_call_id": f"evidence-{index}",
+                "content": f"COMPLETE_EVIDENCE_{index:02}:" + "x" * 8500,
+                TOOL_RESULT_ORIGIN_KEY: _ORIGIN,
+            }
             for index in range(40)
         ],
         {"role": "user", "content": user},
@@ -480,7 +523,15 @@ async def test_size_policy_preserves_other_input_refusals_and_complete_audit(aut
 async def test_unconfigured_debug_size_policy_still_refuses_foreign_or_incomplete_coverage(authority, parts):
     engine, _service, owner, coordinator = authority
     custody = owner.mint(ProviderInvocationFamily.PRIMARY)
-    messages = [{"role": "tool", "content": "x" * 10_001, PROMPT_GUARD_CONTENT_PARTS_KEY: parts}]
+    messages = [
+        {
+            "role": "tool",
+            "tool_call_id": "call-1",
+            "content": "x" * 10_001,
+            PROMPT_GUARD_CONTENT_PARTS_KEY: parts,
+            TOOL_RESULT_ORIGIN_KEY: _ORIGIN,
+        }
+    ]
     with pytest.raises(AuditIntegrityError):
         evidence = detach_prompt_guard_evidence(messages)
         await enforce_prompt_guard(
@@ -533,7 +584,15 @@ async def test_later_azure_batch_prevents_sdk_and_durably_settles_one_check(auth
         PromptGuardContentPart("registered catalog", PromptGuardTrust.REFERENCE),
         *(PromptGuardContentPart(f"node {index}:" + "x" * 6000) for index in range(3)),
     )
-    original = [{"role": "tool", "content": "".join(part.text for part in parts), PROMPT_GUARD_CONTENT_PARTS_KEY: parts}]
+    original = [
+        {
+            "role": "tool",
+            "tool_call_id": "call-1",
+            "content": "".join(part.text for part in parts),
+            PROMPT_GUARD_CONTENT_PARTS_KEY: parts,
+            TOOL_RESULT_ORIGIN_KEY: _ORIGIN,
+        }
+    ]
     mount = PromptGuardMount(AzurePromptGuardClient(_settings(), http_transport=httpx.MockTransport(serve)))
     task = asyncio.create_task(
         _litellm_acompletion(

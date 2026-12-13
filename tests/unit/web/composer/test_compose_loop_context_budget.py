@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from elspeth.contracts.composer_llm_audit import ComposerContextBudgetRecord, ComposerLLMCall, ComposerLLMCallStatus
+from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.web.composer import context_budget_history
@@ -103,6 +104,7 @@ class _RecordingProvider:
 
 
 _ANTHROPIC_MODEL = "anthropic/claude-3-5-sonnet-20241022"
+_STATE_ORIGIN = ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED)
 
 
 def _service(max_prompt_tokens: int, **overrides: Any) -> tuple[ComposerServiceImpl, str]:
@@ -404,7 +406,7 @@ async def test_tool_results_of_the_turn_are_not_stubbed_while_history_is_shed() 
                 "tool_calls": [{"id": call_id, "type": "function", "function": {"name": "get_pipeline_state", "arguments": "{}"}}],
             }
         )
-        llm_messages.append({"role": "tool", "tool_call_id": call_id, "content": short})
+        llm_messages.append({"role": "tool", "tool_call_id": call_id, "content": short, TOOL_RESULT_ORIGIN_KEY: _STATE_ORIGIN})
     unshed = deepcopy(llm_messages)
 
     selected, _tools, _delivery, record = await service._prepare_primary_delivery(
@@ -885,7 +887,7 @@ def test_a_segments_saving_is_its_wire_saving_never_more(content: str) -> None:
             "content": None,
             "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "t", "arguments": "{}"}}],
         },
-        {"role": "tool", "tool_call_id": "c1", "content": content},
+        {"role": "tool", "tool_call_id": "c1", "content": content, TOOL_RESULT_ORIGIN_KEY: _STATE_ORIGIN},
     ]
     messages = [*prefix, *tool_round]
     segments, positions = tool_result_segments(messages, message_wire_split(messages, None), start=2, stop=len(messages))
@@ -986,7 +988,7 @@ def _tool_round(call_id: str, content: str) -> list[dict[str, Any]]:
             "content": None,
             "tool_calls": [{"id": call_id, "type": "function", "function": {"name": "get_pipeline_state", "arguments": "{}"}}],
         },
-        {"role": "tool", "tool_call_id": call_id, "content": content},
+        {"role": "tool", "tool_call_id": call_id, "content": content, TOOL_RESULT_ORIGIN_KEY: _STATE_ORIGIN},
     ]
 
 

@@ -22,6 +22,7 @@ import pytest
 import structlog
 from sqlalchemy.pool import StaticPool
 
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.web.composer import service as service_module
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory, AdvisorTranscriptOwner
@@ -32,6 +33,7 @@ from elspeth.web.composer.service import (
     _REPLY_STAGE_INSTRUCTION,
     ComposerAvailability,
 )
+from elspeth.web.composer.tool_result_message import build_tool_result_message
 from elspeth.web.composer.turn_effects import TurnEvidence
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.sessions.engine import create_session_engine
@@ -459,6 +461,7 @@ _PLANNER_SHAPED_PROVIDER_JSON = (
     '"argument_provenance": "provider_received", "effective_arguments_ref": "received_arguments"}]}, '
     '{"event_id": "current:2", "source": "current_request", "role": "tool", "authorship": "tool", '
     '"content": "{\\"success\\": true, \\"data\\": {\\"nodes\\": 3}}", "tool_call_id": "call_a", '
+    '"tool_name": "get_pipeline_state", "result_variant": "completed", '
     '"primary_delivery": "not_yet_confirmed_by_a_successful_prepared_request"}, '
     '{"event_id": "provider:planner-call-1", "source": "current_request", "role": "assistant", "authorship": "composer", '
     '"content": "Three nodes are wired.", "tool_calls": [], "provider_call_id": "planner-call-1", "admission": "admitted"}], '
@@ -469,7 +472,7 @@ _PLANNER_SHAPED_PROVIDER_JSON = (
 
 
 def test_control_a_ledger_used_as_the_planner_uses_it_snapshots_to_the_same_values() -> None:
-    """The planner shares this ledger and reads ``snapshot()``; these values were measured before any reply-stage change.
+    """The planner shares this ledger and reads ``snapshot()`` with the tool's producing origin.
 
     The ledger is driven the way the planner drives it: setup excluded, the
     loop's messages observed, one provider reply recorded. The four values of
@@ -483,14 +486,19 @@ def test_control_a_ledger_used_as_the_planner_uses_it_snapshots_to_the_same_valu
         "content": None,
         "tool_calls": [{"id": "call_a", "type": "function", "function": {"name": "get_pipeline_state", "arguments": "{}"}}],
     }
-    result = {"role": "tool", "tool_call_id": "call_a", "content": json.dumps({"success": True, "data": {"nodes": 3}})}
+    result = build_tool_result_message(
+        "call_a",
+        json.dumps({"success": True, "data": {"nodes": 3}}),
+        (),
+        ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED),
+    )
     owner.observe_messages([*setup, call, result])
     owner.record_provider_reply(provider_call_id="planner-call-1", message={"role": "assistant", "content": "Three nodes are wired."})
 
     snapshot = owner.snapshot()
 
     assert snapshot.request == "rate the pages"
-    assert snapshot.binding == "8fbdc9df1871e2085e4da3e6d5bef5db891a7c4be0ad4abb5f3cb34c76ea787d"
+    assert snapshot.binding == "985accbd1869070e50655804d1572bf81946b50982e3aa83c82e654825886e5f"
     assert snapshot.semantic_binding == "c7fb9c043d0f40005a7edf2e4eb616da419df68e7eb5411461e4580a35a3dbb1"
     assert snapshot.provider_json == _PLANNER_SHAPED_PROVIDER_JSON
     # Every event of this ledger belongs to the turn in progress (it has no
@@ -504,7 +512,7 @@ def test_control_a_ledger_used_as_the_planner_uses_it_snapshots_to_the_same_valu
 
 
 def test_control_every_ledger_call_the_planner_makes_gives_the_same_values() -> None:
-    """The planner's other calls on the shared ledger and its snapshot, pinned to values measured on the unchanged tree.
+    """The planner's other calls on the shared ledger preserve the transcript's exact wire bytes.
 
     On the ledger: ``begin_messages``, ``observe_messages``, ``record_provider_reply`` as received and then
     ``admit_provider_reply``. On the snapshot: ``with_request_reference``, ``untrusted_content_parts``,
@@ -518,35 +526,40 @@ def test_control_every_ledger_call_the_planner_makes_gives_the_same_values() -> 
         "content": None,
         "tool_calls": [{"id": "call_a", "type": "function", "function": {"name": "get_pipeline_state", "arguments": "{}"}}],
     }
-    result = {"role": "tool", "tool_call_id": "call_a", "content": json.dumps({"success": True, "data": {"nodes": 3}})}
+    result = build_tool_result_message(
+        "call_a",
+        json.dumps({"success": True, "data": {"nodes": 3}}),
+        (),
+        ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED),
+    )
     owner.observe_messages([*setup, call, result])
     owner.record_provider_reply(
         provider_call_id="planner-call-1",
         message={"role": "assistant", "content": "Three nodes are wired."},
         admission="received_unadmitted",
     )
-    assert owner.snapshot().binding == "e9ba967e6a16cbbc69197b48b0f36041e89bdddbcfb9a901d09a24f4594f0dad"
+    assert owner.snapshot().binding == "67ffbbaf26835715d8e848f1691d006c4d02eec048b5fcafb2f4c3e9cb4cb061"
 
     owner.admit_provider_reply("planner-call-1")
     snapshot = owner.snapshot()
 
-    assert snapshot.binding == "8fbdc9df1871e2085e4da3e6d5bef5db891a7c4be0ad4abb5f3cb34c76ea787d"
+    assert snapshot.binding == "985accbd1869070e50655804d1572bf81946b50982e3aa83c82e654825886e5f"
     assert snapshot.provider_json == _PLANNER_SHAPED_PROVIDER_JSON
-    assert snapshot.event_bytes() == (319, 253, 234)
-    assert snapshot.event_wire_bytes() == (359, 293, 264)
+    assert snapshot.event_bytes() == (319, 319, 234)
+    assert snapshot.event_wire_bytes() == (359, 367, 264)
     assert owner.candidate_event_id(provider_call_id="planner-call-1", candidate="Three nodes are wired.") == "provider:planner-call-1"
     referenced = snapshot.with_request_reference("initial_planner_request.intent")
-    assert referenced.binding == "68badfb2ff5ec54a9cb574e338718907587b3e4ad1178aa8ff784393236cb06f"
+    assert referenced.binding == "349d4bf0ab0a138faafc42de8a9497095625f66d8ec2d98644e747dfe5c3935a"
     assert (
-        hashlib.sha256(referenced.provider_json.encode()).hexdigest() == "d00660b0f79a4f37ca7744e9bb5f8872c9d5e393d5616db4153a78c67ffc01fc"
+        hashlib.sha256(referenced.provider_json.encode()).hexdigest() == "9eae0dd64ac9c29bcc6118257d49be7d775797f290b9e18b920b0d36f8ad6c77"
     )
     parts = snapshot.untrusted_content_parts()
-    assert len(parts) == 153
+    assert len(parts) == 163
     assert "".join(part.text for part in parts) == snapshot.provider_json
     assert all(part.trust is None for part in parts)
     assert (
         hashlib.sha256(json.dumps([[part.text, part.inspection_text] for part in parts]).encode()).hexdigest()
-        == "cc24abbcebe829becd9d074da0264ed7630686ccf531ef625d0d222ec4443fea"
+        == "89069494af504d8302d2e0774de05bc01786834f74e26992ba7d760063db6efa"
     )
 
 
@@ -579,32 +592,34 @@ def _assert_csv_hints_on_sent_offer(request: dict[str, Any], *, expected_present
         assert native, "the intercepted request must contain the real list_sources card"
         assert quoted == []
         cards = native
+    hints = create_catalog_service().get_schema("source", "csv").composer_hints
+    expected = [hint.text for hint in hints if hint.requires_tools <= (frozenset() if expect_quote else offered)]
+    assert expected_present in expected
+    assert expected_absent not in expected
     for card in cards:
-        texts = [hint if isinstance(hint, str) else hint["text"] for hint in card["composer_hints"]]
-        assert expected_present in texts
-        assert expected_absent not in texts
-        assert all(set(hint["requires_tools"]) <= offered for hint in card["composer_hints"])
-        if expect_quote:
-            assert all(hint["requires_tools"] == [] for hint in card["composer_hints"])
+        assert card["composer_hints"] == expected
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("receiving_path", ["ordinary_web", "last_chance"])
-async def test_csv_discovery_hints_match_intercepted_web_offer(receiving_path: str) -> None:
+@pytest.mark.parametrize("inspect_offered", [False, True], ids=["inspect-withheld", "inspect-offered"])
+async def test_csv_discovery_hints_match_intercepted_web_offer(receiving_path: str, inspect_offered: bool) -> None:
     """The ordinary and final Web request use their actual registrar offer."""
     catalog = create_catalog_service()
     csv_hints = catalog.get_schema("source", "csv").composer_hints
-    inspect_text = csv_hints[2] if isinstance(csv_hints[2], str) else csv_hints[2].text
-    if isinstance(csv_hints[2], str):
-        review_text = csv_hints[17]
-    else:
-        review_text = next(hint.text for hint in csv_hints if hint.requires_tools == frozenset({"request_interpretation_review"}))
+    inspect_text = csv_hints[2].text
+    plain_text = next(hint.text for hint in csv_hints if not hint.requires_tools)
+    review_text = next(hint.text for hint in csv_hints if hint.requires_tools == frozenset({"request_interpretation_review"}))
     settings = _make_settings(composer_max_composition_turns=1 if receiving_path == "last_chance" else 15)
     service, session_id = _composer_service_with_session(catalog, settings)
     real_definitions = service_module.composer_loop_tool_definitions
 
-    def _without_review(dialect: Any) -> list[dict[str, Any]]:
-        return [tool for tool in real_definitions(dialect) if tool["function"]["name"] != "request_interpretation_review"]
+    excluded_tools = {"request_interpretation_review"}
+    if not inspect_offered:
+        excluded_tools.add("inspect_source")
+
+    def _selected_definitions(dialect: Any) -> list[dict[str, Any]]:
+        return [tool for tool in real_definitions(dialect) if tool["function"]["name"] not in excluded_tools]
 
     responses = [_fake_response_with_tool_call(tool_call_id="call_sources", tool_name="list_sources", arguments={})]
     if receiving_path == "last_chance":
@@ -613,8 +628,8 @@ async def test_csv_discovery_hints_match_intercepted_web_offer(receiving_path: s
         )
     responses.append(_make_llm_response(content="Done."))
     with (
-        patch.object(service_module, "composer_loop_tool_definitions", side_effect=_without_review),
-        patch("elspeth.web.composer.provider_gateway._litellm_acompletion", new_callable=AsyncMock, side_effect=responses) as transport,
+        patch.object(service_module, "composer_loop_tool_definitions", side_effect=_selected_definitions),
+        patch("litellm.acompletion", new_callable=AsyncMock, side_effect=responses) as transport,
     ):
         await service.compose("List sources", [], _empty_state(), session_id=session_id)
 
@@ -623,9 +638,11 @@ async def test_csv_discovery_hints_match_intercepted_web_offer(receiving_path: s
     assert all("_elspeth_tool_result_origin" not in message for request in requests for message in request["messages"])
     request = requests[-1] if receiving_path == "last_chance" else requests[1]
     offered = {tool["function"]["name"] for tool in request["tools"]}
-    assert "inspect_source" in offered
+    assert ("inspect_source" in offered) is inspect_offered
     assert "request_interpretation_review" not in offered
-    _assert_csv_hints_on_sent_offer(request, expected_present=inspect_text, expected_absent=review_text, expect_quote=False)
+    _assert_csv_hints_on_sent_offer(
+        request, expected_present=inspect_text if inspect_offered else plain_text, expected_absent=review_text, expect_quote=False
+    )
 
 
 @pytest.mark.asyncio

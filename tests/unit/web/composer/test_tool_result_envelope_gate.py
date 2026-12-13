@@ -200,6 +200,7 @@ _DATA_HELPER_PAYLOADS: dict[str, type | _ListPayload | _Literal | None] = {
     "_serialize_set_pipeline_node": common._SetPipelineNodePayload,
     "_serialize_node": common._SetPipelineNodePayload,
     "_serialize_plugin_assistance_example": generation._PluginAssistanceExamplePayload,
+    "_serialize_plugin_assistance_hint": generation.ComposerHintWire,
 }
 
 # A type attribution whose helper is not defined under ``web/composer``, and where its payload IS

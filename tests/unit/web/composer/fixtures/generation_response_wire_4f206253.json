@@ -1,5 +1,5 @@
 {
-  "captured_head": "a757ac855d6918fb2ea7c8da2e5d01261fd91a40",
+  "captured_head": "6d7bd2b5235c526fdd8aa441d0af66ad85123028",
   "cases": {
     "diff_empty": {
       "success": true,
@@ -27,7 +27,7 @@
     },
     "assistance": {
       "success": true,
-      "data": "{\"plugin_type\": \"transform\", \"plugin_name\": \"passthrough\", \"issue_code\": null, \"summary\": \"Deep-copies each row unchanged for wiring or debugging stages.\", \"suggested_fixes\": [], \"examples\": [], \"composer_hints\": [\"Use passthrough only when you need a named stage that preserves every input field.\", \"It does not rename, drop, coerce, filter, or add fields; choose another transform for data changes.\", \"Use schema.mode=observed for flexible wiring, or an explicit schema to enforce upstream shape.\"]}"
+      "data": "{\"plugin_type\": \"transform\", \"plugin_name\": \"passthrough\", \"issue_code\": null, \"summary\": \"Deep-copies each row unchanged for wiring or debugging stages.\", \"suggested_fixes\": [], \"examples\": [], \"composer_hints\": [{\"text\": \"Use passthrough only when you need a named stage that preserves every input field.\", \"requires_tools\": []}, {\"text\": \"It does not rename, drop, coerce, filter, or add fields; choose another transform for data changes.\", \"requires_tools\": []}, {\"text\": \"Use schema.mode=observed for flexible wiring, or an explicit schema to enforce upstream shape.\", \"requires_tools\": []}]}"
     },
     "assistance_none": {
       "success": true,

@@ -21,7 +21,7 @@ from sqlalchemy import Engine
 from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
-from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistanceExample
+from elspeth.contracts.plugin_assistance import ComposerHint, ComposerHintWire, PluginAssistanceExample
 from elspeth.contracts.plugin_protocols import SinkProtocol, SourceProtocol, TransformProtocol
 from elspeth.contracts.schema import FieldDefinition, get_aggregation_contract_options, get_raw_schema_config
 from elspeth.contracts.session_operation import SessionOperationContext
@@ -2350,7 +2350,11 @@ class _PluginAssistancePayload(TypedDict):
     summary: str | None
     suggested_fixes: list[str]
     examples: list[_PluginAssistanceExamplePayload]
-    composer_hints: list[dict[str, str | list[str]]]
+    composer_hints: list[ComposerHintWire]
+
+
+def _serialize_plugin_assistance_hint(hint: ComposerHint) -> ComposerHintWire:
+    return hint.to_wire()
 
 
 def _serialize_plugin_assistance_example(example: PluginAssistanceExample) -> _PluginAssistanceExamplePayload:
@@ -2448,7 +2452,7 @@ def _get_plugin_assistance_admitted(
         "summary": assistance.summary,
         "suggested_fixes": list(assistance.suggested_fixes),
         "examples": [_serialize_plugin_assistance_example(ex) for ex in assistance.examples],
-        "composer_hints": [hint.to_wire() for hint in cast(tuple[ComposerHint, ...], assistance.composer_hints)],
+        "composer_hints": [_serialize_plugin_assistance_hint(hint) for hint in cast(tuple[ComposerHint, ...], assistance.composer_hints)],
     }
     return _discovery_result(state, payload)
 
@@ -2466,7 +2470,7 @@ _GET_PLUGIN_ASSISTANCE_DECLARATION = ToolDeclaration(
         "    are also carried on list_sources / list_sinks / "
         "    get_plugin_schema responses; this tool is the explicit path.) `examples` "
         "    may also be populated in this mode — it is plugin-defined, not exclusive "
-        "    to failure mode.\n"
+        "    to failure mode. Each `composer_hints` item is a plain guidance string.\n"
         "  * Pass an ``issue_code`` (validators emit these as requirement_code "
         "    on semantic_contracts entries) to get failure-time guidance — "
         "    `summary`, `suggested_fixes`, and `examples` — each a `title` with the "

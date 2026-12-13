@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import FrozenInstanceError, replace
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
@@ -96,6 +98,28 @@ def _context() -> tuple[CatalogServiceImpl, OperatorProfileRegistry, PluginAvail
         binding_generation_fingerprint="captured-profile-generation",
     )
     return catalog, registry, snapshot
+
+
+@pytest.mark.parametrize("field", ["full_schema_json", "public_schema_json"])
+def test_detached_schema_readback_requires_hint_objects(field: str) -> None:
+    catalog, registry, snapshot = _context()
+    inputs = build_interpretation_validation_inputs(
+        profile_aware=True, plugin_snapshot=snapshot, profile_registry=registry, catalog=catalog
+    )
+    plugin_id = PluginId("transform", "llm")
+    entry = next(item for item in inputs.plugins if item.plugin_id == plugin_id)
+    full = inputs.get_schema("transform", "llm")
+    assert full.composer_hints
+    assert inputs.public_schema(plugin_id, full, available_aliases=("text-model",)).composer_hints
+    raw = json.loads(entry.full_schema_json if field == "full_schema_json" else entry.public_schema_json)
+    raw["composer_hints"] = ["Use the model catalogue."]
+    malformed = replace(entry, **{field: json.dumps(raw)})
+    invalid_inputs = replace(inputs, plugins=tuple(malformed if item is entry else item for item in inputs.plugins))
+    with pytest.raises(ValidationError, match="composer_hints"):
+        if field == "full_schema_json":
+            invalid_inputs.get_schema("transform", "llm")
+        else:
+            invalid_inputs.public_schema(plugin_id, full, available_aliases=("text-model",))
 
 
 def _capture(

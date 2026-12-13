@@ -185,6 +185,7 @@ from elspeth.web.credential_guard import (
 from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
+    EarlierReleaseStoredDataError,
     interpretation_sites,
     server_staged_review_preservation_error,
 )
@@ -2973,8 +2974,8 @@ async def run_tool_batch(
                 # handler below: interpreter/Tier-1 invariant states must
                 # unwind, never be laundered into a recoverable envelope.
                 raise
-            except AuditIntegrityError:
-                # Tier-1 audit invariant — same passthrough as the sync path.
+            except (AuditIntegrityError, EarlierReleaseStoredDataError):
+                # Stored-data failures keep their own session-level response.
                 raise
             except Exception as tool_exc:
                 # elspeth-9c01c943a5: the session-aware dispatch converts
@@ -3473,9 +3474,8 @@ async def run_tool_batch(
                 llm_calls=recorder.llm_calls,
                 failed_turn=preflight_exc.failed_turn,
             ) from preflight_exc.original_exc
-        except AuditIntegrityError:
-            # Tier-1 audit invariant. Do not let the plugin-bug
-            # catch-all below launder it into ComposerPluginCrashError.
+        except (AuditIntegrityError, EarlierReleaseStoredDataError):
+            # Stored-data failures keep their own session-level response.
             raise
         except CredentialMaterialRefused as refused:
             # The dispatch-time argument scan refused the model's tool

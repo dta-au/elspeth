@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.prompt_guard import detach_prompt_guard_messages
 from elspeth.core.canonical import canonical_json
 from elspeth.web.composer.context_budget import (
@@ -26,7 +27,7 @@ from elspeth.web.composer.context_budget import (
     SheddableSegment,
     decide_context_budget,
 )
-from elspeth.web.composer.context_budget_apply import message_bytes, request_wire_bytes, stubbed_tool_message
+from elspeth.web.composer.context_budget_apply import detached_request_wire_bytes, message_bytes, stubbed_tool_message
 from elspeth.web.composer.context_budget_history import request_anchor
 from elspeth.web.composer.provider_context import capture_provider_context
 from tests.unit.web.composer.test_compose_loop_context_budget import (
@@ -246,8 +247,10 @@ def _decide_across_a_stub(case: str, bytes_per_token: int) -> dict[str, int]:
     anchor_call = replace(
         _earlier_call(()), prompt_tokens=_provider_count(anchor_request, bytes_per_token), private_request=private_request
     )
+    origin = ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED)
+    attributed = [{**message, TOOL_RESULT_ORIGIN_KEY: origin} if message["role"] == "tool" else message for message in candidate]
     anchor = request_anchor(
-        calls=[anchor_call], model=anchor_call.model_requested, dialect=None, messages=candidate, tools=None, mutable_positions=mutable
+        calls=[anchor_call], model=anchor_call.model_requested, dialect=None, messages=attributed, tools=None, mutable_positions=mutable
     )
     assert anchor.tokens == anchor_call.prompt_tokens
     segments = [
@@ -258,7 +261,7 @@ def _decide_across_a_stub(case: str, bytes_per_token: int) -> dict[str, int]:
         )
         for index in sorted(mutable)
     ]
-    request_bytes = request_wire_bytes(candidate, None)
+    request_bytes = detached_request_wire_bytes(candidate, None)
     # Price the unshed request under A2 so the high mark forces a shed even when
     # its all-byte arm is cheaper than the anchored arm.
     unshed_estimate = _expected_a2_tokens(request_bytes, anchor.tokens, anchor.wire_bytes, anchor.shared_bytes)
@@ -284,7 +287,7 @@ def _decide_across_a_stub(case: str, bytes_per_token: int) -> dict[str, int]:
         "expected_shared_bytes": sum(_wire(message) for message in shared_messages) + len("[]"),
         "stubs_sent": sum(m["role"] == "tool" and m["content"] == CONTEXT_BUDGET_TOOL_RESULT_STUB for m in sent),
         "bytes_after": decision.request_bytes_after,
-        "sent_wire_bytes": request_wire_bytes(sent, None),
+        "sent_wire_bytes": detached_request_wire_bytes(sent, None),
         "estimated_tokens_after": decision.estimated_tokens_after,
         "provider_count_of_sent": _provider_count(sent, bytes_per_token),
     }

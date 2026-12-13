@@ -86,7 +86,6 @@ __all__ = [
     "BufferingRecorder",
     "DispatchAudit",
     "DispatchOutcome",
-    "audit_envelope",
     "begin_dispatch",
     "begin_dispatch_or_arg_error",
     "build_canonicalization_sentinel",
@@ -486,28 +485,6 @@ class BufferingRecorder(
         """
         del session_id  # explicit unused-arg discard
         return
-
-
-def audit_envelope(invocation: ComposerToolInvocation) -> dict[str, object]:
-    """Wrap an invocation in the canonical ``tool_calls`` JSON envelope.
-
-    Returns the dict that lands in the ``tool_calls`` JSON column on a
-    ``role=tool`` chat message row::
-
-        {"_kind": "audit", "invocation": {...}}
-
-    The ``_kind`` discriminator distinguishes audit-side payloads from
-    assistant-side OpenAI tool-call request payloads (which use the same
-    column on assistant rows). Code that reads back ``chat_messages`` and
-    needs to handle both shapes can dispatch on ``_kind``.
-
-    The ``invocation`` field is the dataclass's ``to_dict()`` output —
-    JSON-friendly (datetime → ISO 8601, StrEnum → str). Auditors verifying
-    Tier-1 integrity recompute SHA-256 over ``invocation.arguments_canonical``
-    and compare to ``invocation.arguments_hash``; mismatch is evidence of
-    tampering.
-    """
-    return {"_kind": "audit", "invocation": invocation.to_dict()}
 
 
 _LLM_CALL_PUBLIC_AUDIT_FIELDS: Final[tuple[str, ...]] = (

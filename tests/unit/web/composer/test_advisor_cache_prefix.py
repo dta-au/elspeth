@@ -16,18 +16,28 @@ import pytest
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.types.utils import ModelResponse, Usage
 
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.hashing import stable_hash
+from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer import advisor_context, provider_gateway
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.chargeable_admission import ComposerChargeableAdmission
+from elspeth.web.composer.discovery_cache import tool_result_content_parts
+from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
 from elspeth.web.composer.pipeline_planner import PlannerBudgetPolicy, PlannerContinuationBudget
 from elspeth.web.composer.provider_quota import admit_provider_attempt, composer_quota_scope
-from elspeth.web.composer.tools import ADVISOR_TRIGGER_DETERMINISTIC_EARLY, ADVISOR_TRIGGER_DETERMINISTIC_END
+from elspeth.web.composer.tool_result_message import build_tool_result_message
+from elspeth.web.composer.tools import ADVISOR_TRIGGER_DETERMINISTIC_EARLY, ADVISOR_TRIGGER_DETERMINISTIC_END, execute_tool
+from elspeth.web.composer.turn_effects import TurnEvidence
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.contracts import SessionOperationContext, SessionOperationFence, SessionOperationKind
 from elspeth.web.coordination.quota_authority import ProviderAttempt
+from elspeth.web.dependencies import create_catalog_service
+from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.protocol import SessionServiceProtocol
+from tests.helpers.advisor_review import _TRANSCRIPT_HEADER, _section
+from tests.unit.web.composer._helpers import _empty_state
 
 _SKILL = "Stable composer skill prefix.\n" * 80
 
@@ -88,6 +98,72 @@ def _transport(monkeypatch: pytest.MonkeyPatch, *, creation: int = 0, read: int 
 
     monkeypatch.setattr(provider_gateway, "_litellm_acompletion", completion)
     return requests
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["hint", "publication"])
+async def test_advisor_discovery_delivery_matches_empty_offer_and_recorded_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    request = "Review the available CSV source."
+    state = _empty_state()
+    evidence = TurnEvidence(
+        session_id=None,
+        session_operation_context=None,
+        request_id="request",
+        request=request,
+        initial_state_id=None,
+        initial_state=state,
+    )
+    catalog = create_catalog_service()
+    snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
+    view = PolicyCatalogView.for_trained_operator(catalog, snapshot)
+    result = admit_discovery_result("list_sources", execute_tool("list_sources", {}, state, view, plugin_snapshot=snapshot))
+    original = serialize_admitted_discovery_result(result)
+    evidence.transcript.observe_messages(
+        [
+            build_tool_result_message(
+                "csv-inventory",
+                original,
+                tool_result_content_parts(result, original),
+                ToolResultOrigin("list_sources", ToolResultVariant.COMPLETED),
+            )
+        ]
+    )
+    publication = evidence.review_candidate(candidate="CSV is available.", request=request, current_state=state)
+    assert publication.transcript is not None
+    binding = (publication.binding, publication.semantic_repair_key, publication.transcript.binding)
+    full_review = publication.payload_json
+    arguments = _arguments("reactive" if mode == "hint" else ADVISOR_TRIGGER_DETERMINISTIC_END)
+    if mode == "hint":
+        arguments["advisor_transcript"] = publication.transcript
+    else:
+        arguments["publication_review"] = publication
+    requests = _transport(monkeypatch)
+    recorder = BufferingRecorder()
+    await _owner(tmp_path, "openai/gpt-4.1")._call_advisor_with_audit(arguments, recorder=recorder, structured_output=mode == "publication")
+    (sent,) = requests
+    assert not sent.get("tools")
+    (call,) = recorder.llm_calls
+    assert call.private_request is not None and call.private_request.canonical is not None
+    assert json.loads(call.private_request.canonical)["messages"] == sent["messages"]
+    assert call.messages_hash == stable_hash(sent["messages"])
+    assert call.tools_spec_hash is None
+    delivered = json.loads(_section(sent["messages"][1]["content"], _TRANSCRIPT_HEADER))
+    (event,) = delivered["events"]
+    cards = json.loads(event["content"])["data"]["available"]
+    (csv,) = (card for card in cards if card["name"] == "csv")
+    assert csv["composer_hints"]
+    assert all(not hint["requires_tools"] for hint in csv["composer_hints"])
+    assert any(
+        card["name"] == "csv" and any(hint["requires_tools"] for hint in card["composer_hints"])
+        for card in json.loads(original)["data"]["available"]
+    )
+    after = evidence.review_candidate(candidate="CSV is available.", request=request, current_state=state)
+    assert after.transcript is not None
+    assert (after.binding, after.semantic_repair_key, after.transcript.binding) == binding
+    assert after.payload_json == full_review
+    assert after.transcript.provider_json == publication.transcript.provider_json
 
 
 @pytest.mark.asyncio

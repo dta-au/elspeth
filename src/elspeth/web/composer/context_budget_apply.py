@@ -17,6 +17,8 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, Final
 
+from pydantic import JsonValue
+
 from elspeth.contracts.composer_llm_audit import ComposerContextBudgetRecord, ComposerLLMCall, ComposerLLMRequestByteSplit
 from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.prompt_guard import (
@@ -67,11 +69,12 @@ def request_wire_bytes(messages: Sequence[Mapping[str, Any]], tools: Sequence[Ma
     string-content message by that content alone, so it is never larger than
     this and is used only to label segments and name components.
     """
-    return len(
-        canonical_json({"messages": detach_prompt_guard_messages(messages)[0], "tools": list(tools) if tools is not None else []}).encode(
-            "utf-8"
-        )
-    )
+    return detached_request_wire_bytes(detach_prompt_guard_messages(messages)[0], tools)
+
+
+def detached_request_wire_bytes(messages: Sequence[Mapping[str, object]], tools: Sequence[Mapping[str, JsonValue]] | None) -> int:
+    """Measure already-detached wire messages without re-admitting them."""
+    return len(canonical_json({"messages": list(messages), "tools": list(tools) if tools is not None else []}).encode("utf-8"))
 
 
 def message_wire_split(messages: Sequence[Mapping[str, Any]], tools: Sequence[Mapping[str, Any]] | None) -> ComposerLLMRequestByteSplit:

@@ -432,11 +432,6 @@ export interface ComposerProgressSnapshot {
 
 // ── Plugin Catalog ──────────────────────────────────────────────────────────
 
-export interface ComposerHint {
-  text: string;
-  requires_tools: string[];
-}
-
 /** Plugin summary from the catalog listing endpoints.
  *
  * Phase 7A added reference-content fields populated by plugin authors.
@@ -466,7 +461,7 @@ export interface PluginSummary {
   example_use: string | null;
   capability_tags: string[];
   audit_characteristics: AuditCharacteristicFlag[];
-  composer_hints: ComposerHint[];
+  composer_hints: string[];
 }
 
 export type CatalogKnobField = {
@@ -484,7 +479,7 @@ export interface PluginSchemaInfo {
   /** Lowered composer knob schema — already on the wire (catalog/schemas.py),
    *  now typed so pluginCatalogStore exposes it to the inspector. */
   knob_schema: { fields: CatalogKnobField[] };
-  composer_hints: ComposerHint[];
+  composer_hints: string[];
 }
 
 export type PluginPolicyCapability = "llm" | "prompt_shield" | "content_safety";

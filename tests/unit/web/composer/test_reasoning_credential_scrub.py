@@ -9,6 +9,8 @@ from uuid import uuid4
 import pytest
 
 from elspeth.contracts.composer_llm_audit import ComposerContextBudgetRecord, ComposerLLMCallStatus
+from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
+from elspeth.contracts.prompt_guard import detach_prompt_guard_evidence
 from elspeth.web.composer.audit import llm_call_audit_envelope
 from elspeth.web.composer.llm_response_parsing import build_llm_call_record
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
@@ -240,7 +242,12 @@ async def test_current_loop_outgoing_thinking_is_complete_or_request_refused(
     history = [
         {"role": "user", "content": "inspect plugins"},
         assistant,
-        {"role": "tool", "tool_call_id": "call_a", "content": "{}"},
+        {
+            "role": "tool",
+            "tool_call_id": "call_a",
+            "content": "{}",
+            TOOL_RESULT_ORIGIN_KEY: ToolResultOrigin("list_plugins", ToolResultVariant.COMPLETED),
+        },
     ]
     outgoing = history if credential_thinking else _reply_only_messages(history)
     captured = []
@@ -283,7 +290,7 @@ async def test_current_loop_outgoing_thinking_is_complete_or_request_refused(
     else:
         assert captured[0][1]["thinking_blocks"] == blocks
         assert captured[0][1]["tool_calls"] == assistant["tool_calls"]
-        assert captured[0][2] == history[2]
+        assert captured[0][2] == detach_prompt_guard_evidence([history[2]]).messages[0]
 
 
 def test_completed_turn_history_has_no_native_thinking_to_shed() -> None:
