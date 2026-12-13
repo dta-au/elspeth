@@ -18,6 +18,7 @@ FLAGS
   --tmp DIR          private scratch space (default ~/.pt/scheduler), emptied at the end of every run.
   --now ISO          the time to judge ages against (ISO-8601 with a UTC offset); default: now.
   --check            parse every input, write nothing, exit 0 or 3.
+  Any flag given an empty value: exit 2 (an empty value never stands for the default).
 
 Never merges, pushes, fetches, writes a ref, edits a register or messages anyone. Trial merges and the synthetic
 controls write objects ONLY into a private object store under --tmp (the repo's own store is a read-only alternate),
@@ -1092,6 +1093,11 @@ def main():
     ap.add_argument("--now", default=None)
     ap.add_argument("--check", action="store_true")
     a = ap.parse_args()
+    for k, v in vars(a).items():
+        if isinstance(v, str) and not v.strip():
+            # an empty value is a usage error, never a request for the default (an empty --repo reads the cwd)
+            print(f"scheduler: --{k.replace('_', '-')} was given an empty value; give a value or leave the flag out", file=sys.stderr)
+            return 2
     try:
         now = dt.datetime.fromisoformat(a.now) if a.now else dt.datetime.now().astimezone()
         if now.tzinfo is None:

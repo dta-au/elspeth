@@ -272,6 +272,12 @@ MUT = [
         "elif not sections:",
         "elif False:",
     ),
+    (
+        "M52 an empty flag value is read as the default",
+        "K88-empty-flag-value-exit2",
+        "if isinstance(v, str) and not v.strip():",
+        "if False:",
+    ),
 ]
 
 # (name, control case in drift_controls.py, anchor in branch-drift.sh, replacement). landed_on()'s "recorded LANDED"

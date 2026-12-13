@@ -1129,6 +1129,28 @@ def _(c):
     return _failed_drift(c, script, 'branch-drift.sh exit 0 but its BRANCH-DRIFT.md has no "## X. " section header')
 
 
+def _empty_flags(c, flags):
+    """Each flag given "" must be exit 2 with one line naming it; run from inside the fixture repo, so an empty --repo
+    that fell back to the current directory would read the fixture, never a real checkout."""
+    bad = []
+    for flag in flags:
+        rc = c.run(check=True, over={flag: ""}, cwd=c.repo)
+        ok, why = _usage_refusal(c, rc, flag, "was given an empty value")
+        if not ok:
+            bad.append(f"{flag}: {why}")
+    return not bad, "; ".join(bad) or f"all refused: {' '.join(flags)}"
+
+
+@case("K88-empty-flag-value-exit2")
+def _(c):
+    return _empty_flags(c, ("--repo", "--line", "--lane", "--drift", "--landing-wt", "--runs-glob", "--now"))
+
+
+@case("K89-empty-tmp-exit2")
+def _(c):
+    return _empty_flags(c, ("--tmp",))
+
+
 def main():
     global A, W
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)

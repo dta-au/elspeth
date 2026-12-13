@@ -40,7 +40,8 @@ neither, both tools refuse with exit 2.
 | `--now ISO` | Now. An ISO-8601 time with a UTC offset to judge ages against. |
 | `--check` | Parse every input, write nothing, exit 0 or 3. |
 
-Exit: 0 no open alert; 1 at least one open alert; 2 usage; 3 incomplete (an input
+Exit: 0 no open alert; 1 at least one open alert; 2 usage (any flag given an empty
+value included); 3 incomplete (an input
 could not be read, a git or tool failure, a failed runtime control, or inputs that
 moved during the run).
 
