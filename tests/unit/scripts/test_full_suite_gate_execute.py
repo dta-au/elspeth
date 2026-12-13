@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -139,6 +140,19 @@ def _ancestors(pid: int) -> list[int]:
     return chain
 
 
+def _seen_within(find_waiters: Callable[[], set[int]], attempts: int = 50, pause: float = 0.01) -> bool:
+    """True if any of `attempts` reads of /proc/locks lists a waiter.
+
+    A single read of /proc/locks can omit a live record while other locks on the host change
+    (measured under lock churn), so absence counts only when it persists across reads.
+    """
+    for _ in range(attempts):
+        if find_waiters():
+            return True
+        time.sleep(pause)
+    return False
+
+
 # The stage's own test records when it started, whether the lock was held when it
 # tried to acquire it, and which CPUs it could run on.
 _STAGE_BODY = """\
@@ -204,7 +218,7 @@ def test_lock_queues_the_stage(tmp_path: Path) -> None:
                     # Measure the hold from the actual wait, not from process launch.
                     # Check that the gate is still queued even if stage startup is slow.
                     if not gate_done.wait(5):
-                        queued_until_release = bool(find_gate_waiters())
+                        queued_until_release = _seen_within(find_gate_waiters)
                     break
                 gate_done.wait(0.02)
         finally:

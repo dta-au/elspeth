@@ -141,7 +141,15 @@ jobs:
           CENSUS_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_EVENT_NAME" == push && "$CENSUS_BASE" == 0000000000000000000000000000000000000000 ]]; then
+          # A push off main is checked against the merge-base with origin/main,
+          # not the previous push, so reasons land with their sites and do not
+          # go stale against an earlier push.
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" != refs/heads/main ]]; then
+            if ! CENSUS_BASE="$(git merge-base HEAD refs/remotes/origin/main)"; then
+              echo "Cannot find the merge base with origin/main to use as the census base." >&2
+              exit 1
+            fi
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$CENSUS_BASE" == 0000000000000000000000000000000000000000 ]]; then
             if ! CENSUS_BASE="$(git merge-base HEAD refs/remotes/origin/main)"; then
               echo "Cannot find a census base for this new branch from origin/main." >&2
               exit 1

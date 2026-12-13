@@ -30,7 +30,7 @@ The full history is in the repository's releases and commit history.
 - Source schemas quarantine an otherwise valid row that contains text that is not valid UTF-8.
 - The Composer no longer adds a required prompt-shield or content-safety control for you. An edit that would leave an LLM step without a control this deployment requires is refused and changes nothing, both when it is proposed and when the proposal is accepted, unless that step already lacked the control in the same way before the edit. The refusal lists each missing control, its role and plugin, and how many LLM steps lack it. Accepting such a proposal returns HTTP 422 (`proposal_required_controls_changed`), rejects it and applies nothing; ask the Composer to propose the change again with the control. A step that already lacked the control does not block other edits, and neither does a required control that has no plugin available in this deployment; in both cases the run is refused before it starts. Earlier releases inserted the missing control steps when the change was accepted. A single change staged before the session had a saved state is now refused as stale (HTTP 409 `proposal_base_state_changed`, the proposal stays pending) once a state exists, before it runs, instead of failing later at commit.
 - Sessions recorded before 0.8.21 that hold a review of a control the Composer added in an earlier release can no longer be continued. The Web Composer says the session was recorded by an earlier release; choose Start a new session to continue. This release does not migrate those reviews.
-- Stores written before this release are not carried forward.
+- This release does not migrate or clean up records stored by earlier releases. These upgrade notes list the stored records it refuses.
 - Payload purge is not available in this release. `elspeth purge` prints an error, exits 1 and changes nothing, whatever options are given (including `--dry-run`); its earlier options are no longer listed. Remove or disable scheduled purge jobs. Stored payloads are kept: `payload_store.retention_days` and the web setting `payload_store_retention_days` are still accepted but have no effect, so plan payload storage accordingly. The audit-readiness Retention row and the Explain narrative state that payload purge is not available instead of showing a retention period. Library callers: `PurgeManager.purge_payloads` raises `PurgeUnavailableError`, and `elspeth.core.retention` no longer re-exports `PurgeManager` or `PurgeResult`.
 - A Dataverse write already recorded as UNKNOWN before upgrading stays UNKNOWN when its run is resumed. Start a new run of the affected pipeline to perform the write.
 - A sink that declares `FreshMemberReconcileCapability` must implement `reconcile_fresh_member_effect`. Preflight refuses a sink that does not, before the run starts.
@@ -56,6 +56,10 @@ The full history is in the repository's releases and commit history.
 - The database sink's guidance states that web runs accept only PostgreSQL URLs; command-line runs also accept SQLite.
 - Accepting a proposal reports a broken internal invariant or unreadable stored data as a server error instead of a conflict. A proposal refused because the session moved on, or because a review card or its prompt file no longer matches, still returns HTTP 409.
 - A session's run list no longer fails when one of its saved pipeline versions can no longer be opened; the list reads only each run's version number.
+
+### Dependencies
+
+- filelock moves to 4.3.3 in the application and gateway locks, for published advisories. A `filelock>=4.3.0` floor in the application's dependency constraints keeps earlier releases out of its lock.
 
 ## 0.8.20 - 2026-12-01
 

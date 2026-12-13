@@ -105,3 +105,622 @@ reasons:
       Declared non-raising Tier-3 boundary over one power_automate node's thawed, web-authored options before
       redaction. It reads only the auth mapping's wired trigger_url_secret marker and the authored allowed_origin
       through the owned parsers and returns a probe-only SAS trigger URL or None; nothing else is built from the mapping.
+  - file: src/elspeth/web/composer/_state_json.py
+    context: _is_plain_json_object
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Type guard to CompositionJsonObject: walks the value iteratively and is true only for an exact dict whose
+      keys are text and whose values are plain JSON scalars, dicts or lists, with no recursive container.
+  - file: src/elspeth/web/composer/_state_json.py
+    context: _plain_scalar
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Type guard: true only for None or an exact bool, int, str, or finite float.
+  - file: src/elspeth/web/composer/_state_json.py
+    context: _project_json.container
+    position: param:item
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Selects the projection frame for one container of _project_json: an object frame or an array frame for the
+      declared container types only, else ValueError.
+  - file: src/elspeth/web/composer/_state_json.py
+    context: _project_json.project_child
+    position: param:item
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Returns a scalar child of _project_json unchanged or pushes a new container frame, raising ValueError on a
+      recursive container; every child passes the same exact type checks.
+  - file: src/elspeth/web/composer/_state_json.py
+    context: _project_json
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Builds a fresh JsonValue copy of a JSON value iteratively. It accepts only plain scalars and the declared
+      container types (dict, list and tuple, or the frozen MappingProxyType and FrozenJsonArray) and raises
+      ValueError on any other leaf, a non-text key or a recursive container.
+  - file: src/elspeth/web/composer/_state_json.py
+    context: admit_composition_json_object
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Returns the same exact dict as CompositionJsonObject after proving its JSON shape with
+      _is_plain_json_object, or raises ValueError.
+  - file: src/elspeth/web/composer/_state_json.py
+    context: project_composition_json_object
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Requires a dict or MappingProxyType root and returns a fresh CompositionJsonObject projection of it, or
+      raises ValueError.
+  - file: src/elspeth/web/composer/_state_json.py
+    context: thaw_composition_column
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Returns a fresh JsonValue projection of one frozen session column value, or raises ValueError for anything
+      that is not JSON.
+  - file: src/elspeth/web/composer/audit_storage.py
+    context: _validate_successful_result
+    position: param:result
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Checks a decoded canonical tool result: raises AuditIntegrityError when a SUCCESS invocation carries a dict
+      whose success field is False, and returns nothing.
+  - file: src/elspeth/web/composer/diagnostic_evidence.py
+    context: _is_valid_identity
+    position: param:correlation
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Called from DiagnosticEvidenceIdentity.__post_init__, which raises AuditIntegrityError on False: true only
+      for an exact str in the receipt format or a lowercase sha256 hex digest, as the domain requires.
+  - file: src/elspeth/web/composer/diagnostic_evidence.py
+    context: _is_valid_identity
+    position: param:domain
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Called from DiagnosticEvidenceIdentity.__post_init__, which raises AuditIntegrityError on False: true only
+      for an exact str that is a stored evidence domain, with a correlation in that domain's format.
+  - file: src/elspeth/web/composer/no_tool_policy.py
+    context: _completed_invocation_payload
+    position: return
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Renamed from _invocation_success_payload, whose object return is removed under the old name. It returns the
+      decoded canonical result of a completed invocation, now for the FAILED status as well, or None; each caller
+      checks the exact shape with a type check or a match pattern before reading it.
+  - file: src/elspeth/web/composer/state.py
+    context: CompositionState._restore
+    position: param:data
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Body of CompositionState.from_dict. It takes the stored composition as object, admits only the version,
+      sources, nodes, edges, outputs and metadata fields, builds each section through its owned from_dict, and
+      returns an owned CompositionState or raises CompositionRestoreError.
+  - file: src/elspeth/web/composer/state.py
+    context: CompositionState.from_dict
+    position: param:data
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Replaces the removed d: dict[str, Any] parameter of the same method. CompositionState.from_dict takes the
+      stored record as object, admits only its declared fields with exact type checks, and returns an owned
+      CompositionState or raises CompositionRestoreError; nothing is read from the record unchecked. Any other
+      error from the section readers is re-raised as CompositionRestoreError.
+  - file: src/elspeth/web/composer/state.py
+    context: EdgeSpec.from_dict
+    position: param:data
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Replaces the removed d: dict[str, Any] parameter of the same method. EdgeSpec.from_dict takes the stored
+      record as object, admits only its declared fields with exact type checks, and returns an owned EdgeSpec or
+      raises CompositionRestoreError; nothing is read from the record unchecked.
+  - file: src/elspeth/web/composer/state.py
+    context: NodeSpec.from_dict
+    position: param:data
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Replaces the removed d: dict[str, Any] parameter of the same method. NodeSpec.from_dict takes the stored
+      record as object, admits only its declared fields with exact type checks, and returns an owned NodeSpec or
+      raises CompositionRestoreError; nothing is read from the record unchecked.
+  - file: src/elspeth/web/composer/state.py
+    context: OutputSpec.from_dict
+    position: param:data
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Replaces the removed d: dict[str, Any] parameter of the same method. OutputSpec.from_dict takes the stored
+      record as object, admits only its declared fields with exact type checks, and returns an owned OutputSpec or
+      raises CompositionRestoreError; nothing is read from the record unchecked.
+  - file: src/elspeth/web/composer/state.py
+    context: PipelineMetadata.from_dict
+    position: param:data
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Replaces the removed d: dict[str, Any] parameter of the same method. PipelineMetadata.from_dict takes the
+      stored record as object, admits only its declared fields with exact type checks, and returns an owned
+      PipelineMetadata or raises CompositionRestoreError; nothing is read from the record unchecked.
+  - file: src/elspeth/web/composer/state.py
+    context: SourceSpec.from_dict
+    position: param:data
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Replaces the removed d: dict[str, Any] parameter of the same method. SourceSpec.from_dict takes the stored
+      record as object, admits only its declared fields with exact type checks, and returns an owned SourceSpec or
+      raises CompositionRestoreError; nothing is read from the record unchecked.
+  - file: src/elspeth/web/composer/state.py
+    context: _has_text_values
+    position: param:value
+    form: dict[str, object]
+    boundary: false
+    count: 1
+    reason: >-
+      Type guard over an object already checked to be a dict with text keys: narrows it to dict[str, str] only
+      when every value is exact str.
+  - file: src/elspeth/web/composer/state.py
+    context: _is_edge_type
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Type guard: true only for an exact str that is one of the composer edge kinds (EdgeType).
+  - file: src/elspeth/web/composer/state.py
+    context: _is_node_type
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Type guard: true only for an exact str that is one of the composer node kinds (NodeType).
+  - file: src/elspeth/web/composer/state.py
+    context: _project_text_array
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Projects a list, tuple or FrozenJsonArray of exact str into a fresh list[str], or raises
+      CompositionRestoreError.
+  - file: src/elspeth/web/composer/state.py
+    context: _project_text_map
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Projects a dict or MappingProxyType of exact str keys and values into a fresh dict[str, str], or raises
+      CompositionRestoreError.
+  - file: src/elspeth/web/composer/state.py
+    context: _require_present_optional
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Refuses a written null for an optional field with CompositionOptionalNullError and passes any other value on
+      unchanged to the caller's exact type check.
+  - file: src/elspeth/web/composer/state.py
+    context: _require_present_optional
+    position: return
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Returns its input unchanged after refusing None. Each caller passes the result straight to an exact type
+      check (text, integer, finite number, array, text map or config object) or discards it before checking the
+      original value itself.
+  - file: src/elspeth/web/composer/state.py
+    context: _restore_array
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Checks that the value is an exact list and returns it as list[object] for per-item checks, or raises
+      CompositionRestoreError.
+  - file: src/elspeth/web/composer/state.py
+    context: _restore_config_object
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Checks a plugin options or trigger object with admit_composition_json_object: an exact dict of finite JSON
+      values with text keys, returned unchanged as CompositionJsonObject, or CompositionRestoreError.
+  - file: src/elspeth/web/composer/state.py
+    context: _restore_edge_type
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Returns the value as the owned EdgeType literal when it is a known composer edge kind, or raises
+      CompositionRestoreError.
+  - file: src/elspeth/web/composer/state.py
+    context: _restore_finite_number
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Returns an exact int, or an exact float that is finite, or raises CompositionRestoreError.
+  - file: src/elspeth/web/composer/state.py
+    context: _restore_integer
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Checks that the value is an exact int and returns it, or raises CompositionRestoreError.
+  - file: src/elspeth/web/composer/state.py
+    context: _restore_metadata_name
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Checks that the pipeline name is exact str and returns it, or raises CompositionMetadataNameError.
+  - file: src/elspeth/web/composer/state.py
+    context: _restore_node_branches
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Checks coalesce or row_union branches: a text-to-text object or a list of exact str, returned as the owned
+      CoalesceBranches; refuses a written null and a distinct row_union list that should have been stored as an
+      object.
+  - file: src/elspeth/web/composer/state.py
+    context: _restore_node_fork
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Checks fork destinations: refuses a written null, then requires a list of exact str and returns tuple[str,
+      ...].
+  - file: src/elspeth/web/composer/state.py
+    context: _restore_node_routes
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Checks gate routes: refuses a written null, then requires a text-to-text object and returns dict[str, str].
+  - file: src/elspeth/web/composer/state.py
+    context: _restore_node_type
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Returns the value as the owned NodeType literal when it is a known composer node kind, or raises
+      CompositionRestoreError.
+  - file: src/elspeth/web/composer/state.py
+    context: _restore_nullable_text
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Returns None for None, otherwise requires exact str and returns it, or raises CompositionRestoreError.
+  - file: src/elspeth/web/composer/state.py
+    context: _restore_object
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Checks that the value is an exact dict with text keys and, when given, no undeclared fields; returns it as
+      CompositionObjectPayload or raises CompositionRestoreError.
+  - file: src/elspeth/web/composer/state.py
+    context: _restore_omittable_text
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Checks an optional text field that is present: refuses a written null with CompositionOptionalNullError,
+      then requires exact str and returns it.
+  - file: src/elspeth/web/composer/state.py
+    context: _restore_text_map
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Checks an object with text keys and exact str values and returns it as dict[str, str], or raises
+      CompositionRestoreError.
+  - file: src/elspeth/web/composer/state.py
+    context: _restore_text
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Checks that the value is exact str and returns it, or raises CompositionRestoreError.
+  - file: src/elspeth/web/composer/state.py
+    context: _restore_version
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Checks that the composition version is an exact positive int and returns it, or raises
+      CompositionRestoreError.
+  - file: src/elspeth/web/composer/state.py
+    context: _row_union_normalized_branches
+    position: param:branches
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Called from NodeSpec.__post_init__ for row_union branches given as a sequence. It accepts a tuple, list or
+      FrozenJsonArray of exact str, keeps duplicates as a tuple for validation to reject, and otherwise returns
+      the owned identity mapping; any other value raises CompositionRestoreError.
+  - file: src/elspeth/web/composer/state.py
+    context: _write_config_object
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Projects a spec's frozen options or trigger mapping into a fresh plain CompositionJsonObject for writing;
+      only a dict or MappingProxyType root of finite JSON values with text keys is accepted, else
+      CompositionRestoreError.
+  - file: src/elspeth/web/composer/tools/generation.py
+    context: _PluginAssistanceExamplePayload
+    position: annassign:after
+    form: dict[str, object]
+    boundary: false
+    count: 1
+    reason: >-
+      Thawed copy of the owned PluginAssistanceExample.after (Mapping[str, object]), an open plugin configuration
+      sketch whose keys depend on the plugin. It replaces the removed dict[str, Any] return and Any parameter of
+      _serialize_plugin_assistance_example.
+  - file: src/elspeth/web/composer/tools/generation.py
+    context: _PluginAssistanceExamplePayload
+    position: annassign:before
+    form: dict[str, object]
+    boundary: false
+    count: 1
+    reason: >-
+      Thawed copy of the owned PluginAssistanceExample.before (Mapping[str, object]), an open plugin configuration
+      sketch whose keys depend on the plugin. It replaces the removed dict[str, Any] return and Any parameter of
+      _serialize_plugin_assistance_example.
+  - file: src/elspeth/web/execution/envelope.py
+    context: _exact_env_reference_as_marker
+    position: param:held
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Replacement callback with the signature replace_at_admitted_sites requires. For an environment-reference site
+      it only compares the held value with the exact admitted reference text and raises
+      EnvironmentReferenceEnvelopeRefused when they differ; it then returns admitted_env_reference_as_marker's
+      result, the marker mapping or None.
+  - file: src/elspeth/web/execution/secret_sites.py
+    context: _outside_option_refusals.collect
+    position: param:tree
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Read-only scan of one non-options field value of the typed CompositionStatePayload, whose TypedDict items
+      yield object; it passes the value to collect_option_secret_references and records each reference found as an
+      owned SecretSiteRefusal.
+  - file: src/elspeth/web/sessions/converters.py
+    context: _state_collection
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Reads a stored nodes, edges or outputs column: SQL null becomes an empty list, otherwise the projected value
+      must be an exact list or CompositionRestoreError is raised.
+  - file: src/elspeth/web/sessions/converters.py
+    context: _thaw_column
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Projects one stored composition column to fresh JsonValue through thaw_composition_column; a value that is
+      not JSON raises CompositionRestoreError.
+  - file: src/elspeth/web/sessions/converters.py
+    context: composition_payload_from_columns
+    position: param:edges
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      The stored edges column, taken as object so the record's declared type is not trusted; it is projected to
+      fresh JSON by the column readers and returned in the owned CompositionColumnPayload, and a value that is not
+      JSON or has the wrong container type raises CompositionRestoreError.
+  - file: src/elspeth/web/sessions/converters.py
+    context: composition_payload_from_columns
+    position: param:metadata
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      The stored metadata column, taken as object so the record's declared type is not trusted; it is projected to
+      fresh JSON by _thaw_column and returned in the owned CompositionColumnPayload, and a value that is not JSON
+      raises CompositionRestoreError. Its object shape is checked afterwards by PipelineMetadata.from_dict.
+  - file: src/elspeth/web/sessions/converters.py
+    context: composition_payload_from_columns
+    position: param:nodes
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      The stored nodes column, taken as object so the record's declared type is not trusted; it is projected to
+      fresh JSON by the column readers and returned in the owned CompositionColumnPayload, and a value that is not
+      JSON or has the wrong container type raises CompositionRestoreError.
+  - file: src/elspeth/web/sessions/converters.py
+    context: composition_payload_from_columns
+    position: param:outputs
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      The stored outputs column, taken as object so the record's declared type is not trusted; it is projected to
+      fresh JSON by the column readers and returned in the owned CompositionColumnPayload, and a value that is not
+      JSON or has the wrong container type raises CompositionRestoreError.
+  - file: src/elspeth/web/sessions/converters.py
+    context: composition_payload_from_columns
+    position: param:sources
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      The stored sources column, taken as object so the record's declared type is not trusted; it is projected to
+      fresh JSON by the column readers and returned in the owned CompositionColumnPayload, and a value that is not
+      JSON or has the wrong container type raises CompositionRestoreError.
+  - file: src/elspeth/web/sessions/protocol.py
+    context: CompositionStateRecord.__post_init__
+    position: param:source
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Replaces the removed CompositionStateRecord.source Mapping[str, Any] field. The reserved singular column is
+      now an init-only value that must be None: require_empty_source_column raises AuditIntegrityError for
+      anything else, so the record no longer holds an untyped source.
+  - file: src/elspeth/web/sessions/routes/_helpers.py
+    context: _tool_call_rejection
+    position: param:content
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Reads the JSON-decoded content of a stored tool row. It follows only exact dict and list types to the
+      leading validation error and returns the owned _ToolCallRejection for a registered error code, or None when
+      the row carries no such code.
+  - file: src/elspeth/web/sessions/service.py
+    context: SessionServiceImpl.find_run._sync
+    position: return
+    form: erasure:Any
+    boundary: false
+    count: 1
+    reason: >-
+      Moved unchanged from get_run._sync, which is removed under the old name: the single-row fetch now lives in
+      find_run and get_run delegates to it. The driver row is converted to the owned RunRecord by
+      _row_to_run_record and is not returned to callers.
+  - file: src/elspeth/web/sessions/state_envelope.py
+    context: require_empty_source_column
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Checks the reserved singular source column: returns only when it is None and raises AuditIntegrityError for
+      any other value.
+  - file: src/elspeth/web/sessions/state_envelope.py
+    context: unwrap_state_column
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Form swap at the same position from Any to object. It accepts only None or the current envelope, a dict with
+      exactly _version and data at the current version and a non-null payload, and raises AuditIntegrityError for
+      anything else.
+  - file: src/elspeth/web/composer/tools/_common.py
+    context: _ToolResultDataField
+    position: annassign:data
+    form: dict[str, object]
+    boundary: false
+    count: 1
+    reason: >-
+      Still a soft type over owned data, owed to the typed tool-contract work. This is the tool-result data slot; it
+      replaces the removed dict[str, Any] sites, but the mutation tools still have no per-tool response contract, so
+      their data reaches this slot without an owned type.
+  - file: src/elspeth/web/composer/turn_effects.py
+    context: _changed_fields
+    position: annassign:projections
+    form: dict[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Still a soft type over owned data, owed to the typed state-contract work. CompositionState.to_dict now returns
+      the typed CompositionStatePayload, and this annotation erases it back to dict[str, Any] so the comparison can
+      delete and re-key entries; the comparison should work over the typed payload instead.
+  - file: src/elspeth/web/composer/audit.py
+    context: finish_advisor_disposition
+    position: param:result_payload
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Still a soft type over owned data, owed to the typed advisor-contract work. The advisor result envelopes are
+      built by the composer as plain dicts with no owned type yet; this parameter checks only that the value is a
+      dict without a success field before it is recorded.
+  - file: src/elspeth/web/composer/audit.py
+    context: _finish_completed
+    position: param:result_payload
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      Still a soft type over owned data, owed to the typed advisor-contract work. It records either a tool result or
+      an advisor result envelope, and the advisor envelopes have no owned type yet, so the parameter cannot name the
+      union of the two.
+  - file: src/elspeth/web/sessions/pending_interpretation.py
+    context: _SessionPendingInterpretationPlanner.plan
+    position: annassign:final_nodes
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Still a soft type over owned data, owed to the typed node-contract work. The node list is held as plain
+      mappings, the same type the interpretation resolvers return and the stored state record declares; it can be
+      typed only when nodes are typed across the stored state.
+  - file: src/elspeth/web/sessions/pipeline_review_evidence.py
+    context: verify_opt_out_transformation
+    position: annassign:nodes
+    form: Mapping[str, Any]
+    boundary: false
+    count: 1
+    reason: >-
+      Still a soft type over owned data, owed to the typed node-contract work. The node list is held as plain
+      mappings, the same type the interpretation resolvers return and the stored state record declares; it can be
+      typed only when nodes are typed across the stored state.
