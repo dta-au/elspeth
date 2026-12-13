@@ -8,6 +8,8 @@ Exit 0 only when every case run passes."""
 import argparse
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 
@@ -316,6 +318,27 @@ def _(fx):
     rc = fx.run()
     expected = f"- line {line} (§2): indented table row"
     return rc == 3 and expected in fx.sec("P"), f"rc={rc} P={fx.sec('P')}"
+
+
+@case("ancestry-git-error-exit3-names-sha")
+def _(fx):
+    fx.mkreg()
+    sha = fx.g("rev-parse", "fly")
+    real_git = shutil.which("git")
+    assert real_git is not None
+    bin_dir = os.path.join(fx.dir, "bin")
+    stand_in = os.path.join(bin_dir, "git")
+    write(
+        stand_in,
+        "#!/usr/bin/env bash\n"
+        f'if [[ "$3" == merge-base && "$4" == --is-ancestor && "$5" == {sha} ]]; then exit 128; fi\n'
+        f'exec {shlex.quote(real_git)} "$@"\n',
+    )
+    os.chmod(stand_in, 0o755)
+    rc = fx.run(env={"PATH": bin_dir + os.pathsep + ENV["PATH"]})
+    expected = f"git could not check ancestry of {sha}"
+    ok = rc == 3 and expected in fx.err and any(expected in p and "exit 128" in p for p in fx.sec("P"))
+    return ok, f"rc={rc} P={fx.sec('P')}"
 
 
 @case("D08-register-missing-exit3")
