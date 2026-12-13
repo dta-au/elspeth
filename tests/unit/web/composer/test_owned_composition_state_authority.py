@@ -205,6 +205,7 @@ def test_owned_state_draft_hash_binds_every_private_source_identity() -> None:
     first = _proposal(owned_composition_state_authority(_state(blob_ids=(_BLOB_A,))))
     second = _proposal(owned_composition_state_authority(_state(blob_ids=(_BLOB_B,))))
 
+    assert first.draft_hash == "31a511570c04b5da821db712ed080df6152ebffbed2d5af73e276ce81fbaa24b"
     assert first.draft_hash != second.draft_hash
 
 

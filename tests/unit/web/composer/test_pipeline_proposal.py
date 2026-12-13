@@ -23,9 +23,15 @@ from elspeth.web.composer.pipeline_proposal import (
     PresentBase,
     composition_content_hash,
     pipeline_draft_hash,
+    reviewed_anchor_hash,
 )
 
 _STATE_ID = UUID("00000000-0000-4000-8000-000000000001")
+
+
+def test_reviewed_anchor_hash_keeps_canonical_bytes() -> None:
+    facts = {"source": {"blob_ref": "a", "fields": ["x", "x"]}, "reviewed": True}
+    assert reviewed_anchor_hash(facts) == "1f13a50c32d62f2f6b3f2453a9d93036482e6d8f957eede574b9b16e53fef7d4"
 
 
 class _StrSubclass(str):
