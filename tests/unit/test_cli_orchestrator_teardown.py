@@ -265,10 +265,11 @@ def test_explain_exit_not_masked_by_db_close_failure():
 
 
 def test_cli_db_commands_use_failure_preserving_close_helper():
-    """Resume, explain, and purge must not use bare db.close() teardown."""
+    """Resume and explain must not use bare db.close() teardown."""
     import elspeth.cli as cli
 
-    for command in (cli.resume, cli.explain, cli.purge):
+    # purge opens no database in this release; tests/unit/cli/test_purge_command.py proves it (rows and tree unchanged).
+    for command in (cli.resume, cli.explain):
         source = textwrap.dedent(inspect.getsource(command))
         assert "_close_landscape_db" in source, command.__name__
         tree = ast.parse(source)

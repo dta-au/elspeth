@@ -1,9 +1,10 @@
 """Retention management for PayloadStore content.
 
-Provides PurgeManager for identifying and deleting expired payloads
-while preserving audit trail integrity (hashes remain in Landscape).
+Payload purge is not available in this release: the package exports only the
+refusal (``elspeth.core.retention.availability``). The purge manager stays in
+``elspeth.core.retention.purge`` and refuses before it deletes anything.
 """
 
-from elspeth.core.retention.purge import PurgeManager, PurgeResult
+from elspeth.core.retention.availability import PURGE_UNAVAILABLE_MESSAGE, PurgeUnavailableError, refuse_payload_purge
 
-__all__ = ["PurgeManager", "PurgeResult"]
+__all__ = ["PURGE_UNAVAILABLE_MESSAGE", "PurgeUnavailableError", "refuse_payload_purge"]

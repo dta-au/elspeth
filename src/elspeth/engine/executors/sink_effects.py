@@ -37,6 +37,7 @@ from elspeth.contracts.sink_effect_http import (
     SinkEffectHTTPPostFactory,
 )
 from elspeth.contracts.sink_effects import (
+    FreshMemberReconcileCapability,
     MemberSinkEffectCapability,
     RestagingSinkEffectCapability,
     RestrictedSinkEffectContext,
@@ -945,6 +946,7 @@ class SinkEffectCoordinator:
                     ctx,
                     lease,
                     heartbeat,
+                    fresh=not any(attempt.action is SinkEffectAttemptAction.COMMIT for attempt in history_by_ordinal[member.ordinal]),
                     coordination_token=coordination_token,
                 )
             else:
@@ -1036,6 +1038,7 @@ class SinkEffectCoordinator:
         lease: SinkEffectLease,
         heartbeat: _SinkEffectLeaseHeartbeat,
         *,
+        fresh: bool,
         coordination_token: CoordinationToken,
     ) -> tuple[SinkEffectReconcileResult, SinkEffectAttempt]:
         self._guard_external_effect()
@@ -1055,7 +1058,10 @@ class SinkEffectCoordinator:
         revoke: Callable[[], None] | None = None
         try:
             attempt_ctx, revoke = self._member_attempt_context(ctx, heartbeat, coordination_token=coordination_token)
-            result = sink.reconcile_member_effect(plan, member, effect_input, attempt_ctx)
+            if fresh and isinstance(sink, FreshMemberReconcileCapability):
+                result = sink.reconcile_fresh_member_effect(plan, member, effect_input, attempt_ctx)
+            else:
+                result = sink.reconcile_member_effect(plan, member, effect_input, attempt_ctx)
             heartbeat.refresh_and_check(coordination_token=coordination_token)
         except BaseException:
             self._effects.mark_response_lost(attempt.attempt_id, coordination_token=coordination_token)

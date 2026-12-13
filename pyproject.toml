@@ -297,6 +297,7 @@ constraint-dependencies = [
     "oauthlib>=4,<5",
     "PyJWT>=2.15,<3",
     "virtualenv>=21.14.9",  # Security fixes for environment creation and discovery
+    "filelock>=4.3.0",  # Security fixes for published advisories
 ]
 
 [tool.uv.sources]

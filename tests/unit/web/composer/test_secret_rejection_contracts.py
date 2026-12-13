@@ -419,6 +419,37 @@ def test_wire_refusal_code_subject_and_surviving_graph(
         assert (text["explanation"], text["suggested_fix"]) == explain_validation_code(code)
 
 
+@pytest.mark.parametrize("key", ["auth.api_key", "[0]"])
+@pytest.mark.parametrize("dispatch", [False, True], ids=["direct", "public"])
+def test_wire_refuses_an_option_key_no_wiring_rule_can_name(key: str, dispatch: bool, context: ToolContext) -> None:
+    """Validation refuses a reference under such a key, so the tool never writes one, even under a rule naming it."""
+    state = _state()
+    inventory = _ReferenceInventory()
+    policy = _policy("transform", "passthrough", key)
+    args = _wire_arguments("node", "clean", key)
+    before = state.to_dict()
+    active = replace(context, secret_service=inventory, secret_wiring_policy=policy)
+    if dispatch:
+        result = execute_tool(
+            "wire_secret_ref",
+            args,
+            state,
+            active.catalog,
+            plugin_snapshot=active.plugin_snapshot,
+            secret_service=inventory,
+            secret_wiring_policy=policy,
+            user_id=active.user_id,
+            validate_arguments=True,
+        )
+        standing = active.catalog.validate_composition_state(state).validation
+    else:
+        result = call_declared_tool("wire_secret_ref", args, state, active)
+        standing = state.validate()
+    assert inventory.calls == []
+    assert state.to_dict() == before
+    _assert_refusal(result, state, standing, "secret_ref_unaddressable", None)
+
+
 @pytest.mark.parametrize(
     "target,component,plugin,target_id,affected",
     [

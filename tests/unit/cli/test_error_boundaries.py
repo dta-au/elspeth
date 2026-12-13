@@ -142,20 +142,6 @@ class TestYamlRootTypeErrors:
         assert "mapping/object" in output
         assert "traceback" not in output
 
-    def test_purge_non_mapping_yaml_without_database_fails_cleanly(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """purge should fail cleanly when local settings.yaml root is not a mapping."""
-        settings_file = tmp_path / "settings.yaml"
-        self._write_non_mapping_yaml(settings_file)
-        monkeypatch.chdir(tmp_path)
-
-        result = runner.invoke(app, ["purge", "--dry-run"])
-
-        assert result.exit_code == 1
-        output = result.output.lower()
-        assert "configuration error in settings.yaml" in output
-        assert "mapping/object" in output
-        assert "traceback" not in output
-
 
 class TestDatabaseConnectionErrors:
     """Test database connection error handling."""

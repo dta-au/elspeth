@@ -412,11 +412,8 @@ its key-strength and generation controls in § 7.1.
   [EV-215] [EV-227].
 - Internal storage paths and blob locations are removed from state sent to
   the model by the redaction manifest (`src/elspeth/web/composer/redaction.py`).
-  A committed snapshot holds a hash per manifest entry, and the
-  [composer redaction gate](../../.github/workflows/composer-redaction-gate.yml)
-  classifies any pull request that changes it as weakening or strengthening
-  and requires the matching label, with a written rationale for a weakening
-  ([policy guide](../guides/redaction-policy-changes.md)) [EV-014] [EV-220].
+  The adequacy guard compares the live manifest hashes against a committed
+  snapshot ([policy guide](../guides/redaction-policy-changes.md)) [EV-014] [EV-220].
 - Raw stored blob bodies and inline blob bodies at tool admission are
   data-plane content, so the credential detector does not rewrite or scan
   those bodies. Blob excerpts and source facts promoted into Composer/provider
@@ -476,7 +473,7 @@ them; verification is an operator step in a trusted context [EV-221].
 
 ### 5.2 CI secrets
 
-Secret names referenced by `.github/workflows/*` at
+Secret names for the workflows listed below were measured at
 `487ac85a377f135e012bb206e3769cd65f6fadb8` (names only) [EV-223]:
 
 | Workflow | Trigger at snapshot (current hold noted) | Secrets referenced | Use |
@@ -485,7 +482,7 @@ Secret names referenced by `.github/workflows/*` at
 | `enforce-allowlist-judge-gates.yaml` | Push and pull request | `OPENROUTER_API_KEY` | Judge-quality policy check (no signing) |
 | `build-push.yaml` | After CI on `main` (automatic publication now held), version tags, manual | `GITHUB_TOKEN`, `ACR_REGISTRY`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` | Push images to GHCR and Azure Container Registry; images are signed keyless with cosign through the workflow's OIDC token [EV-626] |
 | `state-engine-live-provider.yml` | Manual only | `OPENROUTER_API_KEY`, `AZURE_API_KEY`, `AZURE_CLIENT_SECRET`, `AZURE_CONTENT_SAFETY_KEY`, `AZURE_DOCUMENT_INTELLIGENCE_KEY`, `AZURE_CONTENT_UNDERSTANDING_KEY`, `AZURE_SEARCH_API_KEY`, `ELSPETH_STATE_ENGINE_AWS_POSTGRES_URL`, `GATEWAY_BEARER` | Live-provider tests; each job runs in a named GitHub environment |
-| `codeql.yaml`, `composer-redaction-gate.yml`, `mutation-testing.yaml`, `pages.yaml` | — | None | — |
+| `codeql.yaml`, `mutation-testing.yaml`, `pages.yaml` | — | None | — |
 
 The secret names above record the historical snapshot. Current
 [`build-push.yaml`](../../.github/workflows/build-push.yaml) still observes main

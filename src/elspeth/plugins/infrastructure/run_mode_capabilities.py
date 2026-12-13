@@ -1,8 +1,8 @@
 """Preconstruction plugin admission for replay and verify runs.
 
 The name check runs before registry discovery. The class check then compares
-the registered class with the built-in class object, so a third-party plugin
-cannot gain replay authority by using a built-in name.
+the registered class with the built-in class object, so a different class
+registered under a built-in name cannot gain replay authority.
 """
 
 from __future__ import annotations

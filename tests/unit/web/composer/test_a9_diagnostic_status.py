@@ -11,7 +11,7 @@ from uuid import UUID
 import pytest
 from pydantic import JsonValue
 
-from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus
+from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
@@ -66,10 +66,17 @@ _EXPECTED_STATUSES: dict[str, frozenset[str]] = {
     "operation-failure": frozenset({"operation_failure"}),
     "planner-response": frozenset({"received_response"}),
 }
+# Include statuses written by other evidence domains as well as the related
+# provider outcomes and argument-error categories that aren't evidence statuses.
+_STATUS_VOCABULARY = (
+    frozenset().union(*_EXPECTED_STATUSES.values())
+    | {status.value for status in ComposerLLMCallStatus}
+    | {category.value for category in ToolArgumentErrorCategory}
+)
 # Spellings used elsewhere (rejection codes, batch dispositions, older fixtures)
 # that no evidence writer stores; every domain must refuse them.
 _RETIRED_SPELLINGS = frozenset({"refused", "argument_error", "received", "failure"})
-_EVERY_STATUS = sorted(frozenset().union(*_EXPECTED_STATUSES.values()) | {"not_a_status"} | _RETIRED_SPELLINGS)
+_STATUS_CASES = sorted(_STATUS_VOCABULARY | _RETIRED_SPELLINGS | {"not_a_status"})
 
 
 def _tool_evidence(status: str, *, tool_name: str = "upsert_node") -> ComposerDiagnosticEvidence:
@@ -267,32 +274,24 @@ def test_each_domain_admits_exactly_its_writers_statuses(producer: Callable[[], 
 
 
 @pytest.mark.parametrize(("producer", "domain", "produced_status"), _PRODUCERS)
-@pytest.mark.parametrize("status", _EVERY_STATUS)
-def test_stored_status_is_admitted_only_in_its_domain(
-    producer: Callable[[], object], domain: str, produced_status: str, status: str
+@pytest.mark.parametrize("status", _STATUS_CASES)
+@pytest.mark.parametrize("entry_path", ["stored", "constructed"])
+def test_diagnostic_status_is_admitted_only_in_its_domain(
+    producer: Callable[[], object], domain: str, produced_status: str, status: str, entry_path: str
 ) -> None:
     original = _read(producer())
     assert original.status == produced_status
-    envelope = _with_payload(original, status=status)
+
+    def admit() -> ComposerDiagnosticEvidence:
+        if entry_path == "stored":
+            return _read(_with_payload(original, status=status))
+        return replace(original, status=status)
+
     if status in _EXPECTED_STATUSES[domain]:
-        assert _read(envelope).status == status
+        assert admit().status == status
     else:
         with pytest.raises(AuditIntegrityError):
-            _read(envelope)
-
-
-@pytest.mark.parametrize(("producer", "domain", "produced_status"), _PRODUCERS)
-@pytest.mark.parametrize("status", _EVERY_STATUS)
-def test_constructed_status_is_admitted_only_in_its_domain(
-    producer: Callable[[], object], domain: str, produced_status: str, status: str
-) -> None:
-    original = _read(producer())
-    assert original.status == produced_status
-    if status in _EXPECTED_STATUSES[domain]:
-        assert replace(original, status=status).status == status
-    else:
-        with pytest.raises(AuditIntegrityError):
-            replace(original, status=status)
+            admit()
 
 
 @pytest.mark.parametrize(

@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Never
 
 from elspeth.contracts.aws_s3 import S3ProfiledAuditIdentities
 from elspeth.contracts.aws_textract import TextractProfiledAuditIdentities
-from elspeth.contracts.secrets import SecretScope
+from elspeth.contracts.secrets import AdmittedSecretSites, SecretScope
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.execution._rendered_pipeline_yaml import RenderedPipelineYaml
 from elspeth.web.execution.schemas import (
@@ -18,6 +18,7 @@ from elspeth.web.execution.schemas import (
     ValidationReadinessBlocker,
     ValidationWarning,
 )
+from elspeth.web.plugin_policy.validation import OperatorProfileSecretReference
 
 if TYPE_CHECKING:
     from elspeth.core.config import ElspethSettings
@@ -126,6 +127,7 @@ class PolicyLoweredState:
 
     authored_state: CompositionState
     state: CompositionState
+    operator_profile_secret_references: tuple[OperatorProfileSecretReference, ...]
     profiled_s3_audit_identities: S3ProfiledAuditIdentities
     profiled_textract_audit_identities: TextractProfiledAuditIdentities
     operator_resolved_model_node_ids: frozenset[str]
@@ -133,11 +135,15 @@ class PolicyLoweredState:
 
 @dataclass(frozen=True, slots=True)
 class SecretValidatedState:
-    """Policy-lowered state plus secret evidence collected at its boundary."""
+    """Policy-lowered state plus secret evidence collected at its boundary.
+
+    ``admitted_secret_sites`` is ``None`` when the gate had no secret service
+    or principal and so judged nothing: nothing may then be resolved.
+    """
 
     policy: PolicyLoweredState
     all_secret_refs: tuple[tuple[str, SecretScope | None], ...]
-    env_ref_names: frozenset[str]
+    admitted_secret_sites: AdmittedSecretSites | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -146,7 +152,7 @@ class AuthoredValidatedState:
 
     policy: PolicyLoweredState
     all_secret_refs: tuple[tuple[str, SecretScope | None], ...]
-    env_ref_names: frozenset[str]
+    admitted_secret_sites: AdmittedSecretSites | None
     semantic_contracts: tuple[SemanticEdgeContractResponse, ...]
 
     @classmethod
@@ -166,7 +172,7 @@ class AuthoredValidatedState:
         return cls(
             policy=secret.policy,
             all_secret_refs=secret.all_secret_refs,
-            env_ref_names=secret.env_ref_names,
+            admitted_secret_sites=secret.admitted_secret_sites,
             semantic_contracts=semantic_contracts,
         )
 
@@ -183,7 +189,7 @@ def _snapshot_authored_evidence(authored: AuthoredValidatedState) -> AuthoredVal
     return AuthoredValidatedState(
         policy=authored.policy,
         all_secret_refs=authored.all_secret_refs,
-        env_ref_names=authored.env_ref_names,
+        admitted_secret_sites=authored.admitted_secret_sites,
         semantic_contracts=authored.semantic_contracts,
     )
 

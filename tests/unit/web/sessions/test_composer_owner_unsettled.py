@@ -5,7 +5,10 @@ the END Advisor call (about 14-20 s at that session's size) kept the 30 s
 COMPOSE lease's 10 s renewal from running. The lease lapsed, the turn could
 write nothing more, the owner Task ended with an exception group and no
 terminal, and the reaper settled the row. These tests drive the same sequence
-with a 3 s lease and a 4.5 s blocking stall inside the composer call.
+with a 3 s lease and a 4.5 s blocking stall inside the composer call. The
+awaited control keeps production-like slack instead (a 12 s lease renewed
+every 4 s, against a 14 s delay), so a loaded host would have to hold a
+renewal back by about 8 s to lapse its lease.
 """
 
 from __future__ import annotations
@@ -25,6 +28,11 @@ from tests.unit.web.sessions.test_composer_settled_log_pointer import _Recording
 
 _LEASE_SECONDS = 3
 _STALL_SECONDS = 4.5
+# The control's lease renews every lease / 3 = 4 s, leaving 8 s of slack for a
+# busy loop, and its delay outlasts one whole lease, so completing proves that
+# renewal kept the lease rather than that the turn finished inside it.
+_CONTROL_LEASE_SECONDS = 12
+_CONTROL_DELAY_SECONDS = 14
 
 
 class _LoopStallingComposer(_BudgetedComposer):
@@ -36,18 +44,18 @@ class _LoopStallingComposer(_BudgetedComposer):
 
 
 class _AwaitingComposer(_BudgetedComposer):
-    """The same delay, awaited: the loop stays free to renew the lease."""
+    """A delay longer than the control lease, awaited: the loop stays free to renew the lease."""
 
     async def compose(self, *args, **kwargs):
-        await asyncio.sleep(_STALL_SECONDS)
+        await asyncio.sleep(_CONTROL_DELAY_SECONDS)
         return await super().compose(*args, **kwargs)
 
 
-async def _stall_one_operation(tmp_path, monkeypatch, composer_type=_LoopStallingComposer):
+async def _stall_one_operation(tmp_path, monkeypatch, composer_type=_LoopStallingComposer, lease_seconds=_LEASE_SECONDS):
     app, service, engine, _composer = _file_app(tmp_path)
     app.state.composer_service = composer_type()
     # The production default is 30 s renewed every 10 s; scaled down, same shape.
-    service._session_operation_lease_seconds = _LEASE_SECONDS
+    service._session_operation_lease_seconds = lease_seconds
     authority = ComposerAsyncOperationAuthority(
         engine, owner_instance_id=service.session_operation_owner_instance_id, claim_lease_seconds=30
     )
@@ -93,10 +101,11 @@ async def test_a_live_owner_that_lost_its_lease_is_not_reported_as_a_stopped_ser
     assert "server stopped" not in terminal.result_json
 
 
+@pytest.mark.timing_sensitive
 @pytest.mark.asyncio
 async def test_the_same_delay_awaited_keeps_the_lease_and_completes(tmp_path, monkeypatch) -> None:
     """Control: the turn outlasting its lease is not the cause; the blocked loop is."""
-    _record, terminal, log = await _stall_one_operation(tmp_path, monkeypatch, _AwaitingComposer)
+    _record, terminal, log = await _stall_one_operation(tmp_path, monkeypatch, _AwaitingComposer, lease_seconds=_CONTROL_LEASE_SECONDS)
     assert log.named("composer_operation.owner_unsettled") == []
     assert terminal is not None and terminal.status == "completed" and terminal.settled_by == "owner_terminal"
 

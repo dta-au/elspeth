@@ -119,6 +119,7 @@ def _validate(component_type: str, plugin: str, options: dict[str, Any]) -> Phas
         PolicyLoweredState(
             authored_state=state,
             state=state,
+            operator_profile_secret_references=(),
             profiled_s3_audit_identities=(),
             profiled_textract_audit_identities=(),
             operator_resolved_model_node_ids=frozenset(),

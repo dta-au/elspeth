@@ -5,13 +5,17 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from sqlalchemy.exc import ArgumentError
 
+from elspeth.cli import _instantiate_plugins_for_runtime_preflight
 from elspeth.config_loading import load_settings_from_yaml_string
+from elspeth.contracts.secrets import DeferredSecretValueValidation
+from elspeth.core.secrets import SECRET_REF_VALIDATION_PLACEHOLDER, deferred_secret_value_validation
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.infrastructure.runtime_factory import instantiate_plugins_from_config
 from elspeth.web.composer import yaml_generator
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
-from elspeth.web.execution.preflight import instantiate_runtime_plugins, make_policy_bound_sink_factory
+from elspeth.web.execution.preflight import build_validated_runtime_graph, instantiate_runtime_plugins, make_policy_bound_sink_factory
 from elspeth.web.plugin_policy.models import PluginId
 from tests.unit.web.execution.test_preflight_side_effects import _web_settings
 from tests.unit.web.plugin_policy.test_availability import _build_with_policy
@@ -98,3 +102,30 @@ def test_remote_postgresql_database_sink_retains_runtime_and_delayed_factory_adm
     assert bundle.sinks["primary"].name == "database"
     binding = make_policy_bound_sink_factory(runtime, plugin_snapshot=snapshot)("primary")
     assert binding.sink.name == "database"
+
+
+def test_deferred_database_url_preview_and_strict_run_construction(tmp_path: Path) -> None:
+    settings = _web_settings(tmp_path).model_copy(update={"plugin_allowlist": ("sink:database",)})
+    _policy, snapshot = _build_with_policy(settings)
+    state = _state_with_output(
+        tmp_path,
+        OutputSpec(
+            name="primary",
+            plugin="database",
+            options={
+                "url": SECRET_REF_VALIDATION_PLACEHOLDER,
+                "table": "records",
+                "schema": {"mode": "observed"},
+                "effect_ledger": {"table": "_elspeth_effects", "schema_version": 1, "permissions": ["select", "insert"]},
+            },
+            on_write_failure="discard",
+        ),
+    )
+    runtime = load_settings_from_yaml_string(yaml_generator.generate_yaml(state))
+    with deferred_secret_value_validation(DeferredSecretValueValidation()):
+        bundle = instantiate_runtime_plugins(runtime, plugin_snapshot=snapshot)
+        assert bundle.sinks["primary"].name == "database"
+    with pytest.raises(PluginConfigError):
+        build_validated_runtime_graph(runtime, plugin_snapshot=snapshot)
+    with pytest.raises(ArgumentError):
+        _instantiate_plugins_for_runtime_preflight(runtime)

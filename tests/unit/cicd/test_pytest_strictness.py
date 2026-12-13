@@ -28,7 +28,8 @@ def _run_pytest_under_repository_configuration(tmp_path: Path, *arguments: str) 
     # PYTEST_ADDOPTS is dropped so the child sees only the repository's
     # configuration, not whatever the calling shell adds.
     environment = {name: value for name, value in os.environ.items() if name != "PYTEST_ADDOPTS"}
-    environment["PYTHONPATH"] = os.pathsep.join([str(ROOT / "src"), str(ROOT / "elspeth-lints/src")])
+    # The child can explicitly load tests.conftest from its temporary cwd.
+    environment["PYTHONPATH"] = os.pathsep.join([str(ROOT / "src"), str(ROOT / "elspeth-lints/src"), str(ROOT)])
     return subprocess.run(
         [
             sys.executable,
@@ -70,10 +71,23 @@ def test_unregistered_marker_fails_collection_under_the_repository_configuration
     assert "'unregistered_marker_name' not found in `markers` configuration option" in output, output
 
 
-def test_dotenv_plugin_reads_dot_env_by_default(pytestconfig: pytest.Config) -> None:
+def test_dotenv_plugin_reads_dot_env_by_default(tmp_path: Path) -> None:
     # pyproject.toml does not set the plugin-owned ``env_files`` key, so which
     # file loads rests on pytest-dotenv's own default.
-    assert pytestconfig.getini("env_files") == [".env"]
+    (tmp_path / ".env").write_text("", encoding="utf-8")
+    (tmp_path / "conftest.py").write_text(
+        "import pytest\n\n\ndef pytest_configure(config: pytest.Config) -> None:\n"
+        "    print(f'env_files={config.getini(\"env_files\")!r}')\n",
+        encoding="utf-8",
+    )
+    planted = tmp_path / "test_planted.py"
+    planted.write_text("def test_planted() -> None:\n    pass\n", encoding="utf-8")
+
+    result = _run_pytest_under_repository_configuration(tmp_path, "-p", "dotenv", "-s", str(planted))
+
+    output = result.stdout + result.stderr
+    assert result.returncode == pytest.ExitCode.OK, output
+    assert "env_files=['.env']" in result.stdout.splitlines(), output
 
 
 _DOTENV_PROBE = "ELSPETH_STRICTNESS_DOTENV_PROBE"
@@ -111,6 +125,53 @@ def test_disabling_the_dotenv_plugin_is_accepted_and_loads_nothing(tmp_path: Pat
     output = result.stdout + result.stderr
     assert result.returncode == pytest.ExitCode.OK, output
     assert f"{_DOTENV_PROBE}=None" in output, output
+
+
+def _plant_envfile_case(tmp_path: Path, expected_value: str | None) -> tuple[Path, Path]:
+    envfile = tmp_path / "foo"
+    envfile.write_text(f"{_DOTENV_PROBE}=planted\n", encoding="utf-8")
+    planted = tmp_path / "test_planted.py"
+    planted.write_text(
+        f"import os\n\n\ndef test_planted() -> None:\n    assert os.environ.get({_DOTENV_PROBE!r}) == {expected_value!r}\n",
+        encoding="utf-8",
+    )
+    return envfile, planted
+
+
+def test_implicit_envfile_is_not_loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(_DOTENV_PROBE, raising=False)
+    _, planted = _plant_envfile_case(tmp_path, expected_value=None)
+
+    result = _run_pytest_under_repository_configuration(tmp_path, "-p", "tests.conftest", "-p", "dotenv", "-o", "env_files=", str(planted))
+
+    assert result.returncode == pytest.ExitCode.OK, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("absolute", [True, False], ids=["absolute-path", "relative-default-name"])
+def test_explicit_envfile_is_loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, absolute: bool) -> None:
+    monkeypatch.setenv(_DOTENV_PROBE, "exported")
+    envfile, planted = _plant_envfile_case(tmp_path, expected_value="planted")
+    option = f"--envfile={envfile if absolute else envfile.name}"
+
+    result = _run_pytest_under_repository_configuration(
+        tmp_path, "-p", "tests.conftest", "-p", "dotenv", "-o", "env_files=", option, str(planted)
+    )
+
+    assert result.returncode == pytest.ExitCode.OK, result.stdout + result.stderr
+
+
+def test_dotenv_free_environment_runs_without_the_dotenv_plugin(tmp_path: Path) -> None:
+    planted = tmp_path / "test_planted.py"
+    planted.write_text(
+        "def test_planted(dotenv_free_environment: None) -> None:\n    print('dotenv-free fixture ready')\n",
+        encoding="utf-8",
+    )
+
+    result = _run_pytest_under_repository_configuration(tmp_path, "-p", "tests.conftest", "-p", "no:dotenv", "-s", str(planted))
+
+    output = result.stdout + result.stderr
+    assert result.returncode == pytest.ExitCode.OK, output
+    assert "dotenv-free fixture ready" in result.stdout, output
 
 
 def test_unknown_config_option_fails_under_the_repository_configuration(tmp_path: Path) -> None:

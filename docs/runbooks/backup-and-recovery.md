@@ -364,9 +364,10 @@ the failed recovery set and select another known-good point.
 ## Retention
 
 Set backup and quarantine retention from deployment policy, legal requirements
-and tested recovery objectives. The default payload purge-eligibility setting
-is 90 days; it does not set audit-database or backup retention and does not
-delete content automatically.
+and tested recovery objectives. The default payload retention setting is 90
+days; it does not set audit-database or backup retention. Payload purge is not
+available in this release, so payloads are retained and the setting has no
+effect; plan payload and backup storage accordingly.
 
 ## See Also
 

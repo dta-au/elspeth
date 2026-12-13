@@ -85,11 +85,9 @@ jobs:
       )
 
     permissions:
-      actions: read
       checks: read
       contents: read
       packages: write
-      pull-requests: read
       statuses: read
       id-token: write
 
@@ -135,8 +133,7 @@ jobs:
           python3 scripts/cicd/check_release_required_checks.py \
             --repo "$GITHUB_REPOSITORY" \
             --sha "$IMAGE_SHA" \
-            --ruleset-name main \
-            --target-branch main
+            --ruleset-name main
 
       - name: Set up QEMU (for multi-platform builds)
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1

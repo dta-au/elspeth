@@ -49,6 +49,13 @@ from tests.unit.web.execution.test_loop_bridge import _ImpatientFuture
 
 TEST_CSV = Path(__file__).parent / "fixtures" / "test_input.csv"
 _BOUND_SECONDS = 30.0
+# Added to a failure after which this test empties the lease registry by hand, so a
+# shutdown error that follows reads as the consequence it is, not as a separate fault.
+_DROPPED_BY_HAND_NOTE = (
+    "after this failure the test dropped the unreleased lease obligation by hand; a later "
+    "'cleanup obligation is unregistered or replaced' AuditIntegrityError from this app's shutdown "
+    "is a consequence of that drop, not an audit-integrity fault"
+)
 _SCHEMA = {"mode": "fixed", "fields": ["id: int", "name: str", "value: int"]}
 
 
@@ -490,6 +497,7 @@ async def _run_with_a_held_write(
             note = f"held-write setup failed with {type(raised).__name__}: {raised}"
             _SCENARIO_NOTES.append(note)
             raised.add_note("\n".join([note, *_lease_registry_notes(lease_registry)]))
+            raised.add_note(_DROPPED_BY_HAND_NOTE)
             scenario_failures.append(raised)
             run.drop_the_unreleased_lease_obligation()
             run.release.set()
@@ -502,6 +510,7 @@ async def _run_with_a_held_write(
             )
             _SCENARIO_NOTES.append(f"the test body had already ended with {type(raised).__name__}: {raised} at {where}")
             raised.add_note("\n".join(_lease_registry_notes(lease_registry)))
+            raised.add_note(_DROPPED_BY_HAND_NOTE)
             scenario_failures.append(raised)
             run.drop_the_unreleased_lease_obligation()
             raise

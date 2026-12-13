@@ -2339,13 +2339,19 @@ def _is_plugin_config_probe_exception(exc: Exception, *, config_error_prefix: st
     The typed exceptions are shared across plugin kinds — a missing plugin or a
     bad template is the same draft-config event whichever factory raised it.
     Only the untyped ``ValueError`` needs the per-kind prefix.
+    A missing fingerprint key is a deployment setting the probe cannot supply,
+    so it abstains.
     """
+    from elspeth.contracts.security import SecretFingerprintError
     from elspeth.plugins.infrastructure.config_base import PluginConfigError
     from elspeth.plugins.infrastructure.manager import PluginNotFoundError
     from elspeth.plugins.infrastructure.templates import TemplateError
     from elspeth.plugins.infrastructure.validation import UnknownPluginTypeError
 
-    if isinstance(exc, (DeferredBlobContractProbe, PluginConfigError, PluginNotFoundError, TemplateError, UnknownPluginTypeError)):
+    if isinstance(
+        exc,
+        (DeferredBlobContractProbe, PluginConfigError, PluginNotFoundError, SecretFingerprintError, TemplateError, UnknownPluginTypeError),
+    ):
         return True
     return type(exc) is ValueError and str(exc).startswith(config_error_prefix)
 

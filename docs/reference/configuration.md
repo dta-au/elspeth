@@ -3717,7 +3717,7 @@ payload_store:
 |-------|------|---------|-------------|
 | `backend` | string | `filesystem` | Storage backend |
 | `base_path` | path | `.elspeth/payloads` | Base path for filesystem backend |
-| `retention_days` | int | `90` | Payload retention in days |
+| `retention_days` | int | `90` | Payload retention in days. Accepted, but has no effect in this release: payload purge is not available, so stored payloads are kept. |
 
 ---
 
