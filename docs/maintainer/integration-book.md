@@ -242,8 +242,9 @@ The role files are in `docs/maintainer/integration-team/`.
     reason.
 - **Delegated actions.** [M 2026-12-14] The lead may delegate a named
   coordination action to traffic control for the lead's current session
-  (for example, a merge it need not come back for). Each delegation is
-  recorded in the ledger with its terms. It lapses when that session ends:
+  (for example, a merge it need not come back for). The lead sends each
+  delegation, with its terms, to policy and coordination, which records it
+  in the ledger. It lapses when that session ends:
   nothing binds beyond one session, and the next lead starts with none. A
   delegated action is carried out under the same rules as the lead's own
   (for a merge: section 5 and the landing checklist in section 12, in the
@@ -992,12 +993,13 @@ Six items. The lead's landing gates cover the whole tree on the merge
   - `mypy src`;
   - the pre-commit hooks at the merge commit, including the elspeth-lints
     changed-file rules.
-  Lanes run ruff and mypy on the files they changed and their scoped tests;
-  they do not repeat these.
+  Before its HANDOFF a lane runs these as CI runs them, with its scoped tests
+  (section 6); the landing gates run them again on the merged tree.
 - **When the tip goes red, nothing else lands** until it is green. [I] If the
   landing gates on a merged tree fail, the lane is not landed: undo the
   local, unpushed merge (`git reset --keep`) and send the lane back for a fix
-  round.
+  round. [Lead 2026-12-14] Send the lane the gate's log path and a tally of
+  the failures by error class; the lane diagnoses them.
 - Evidence from a throwaway merge counts only after you have checked its HEAD
   and tree are what you think they are. Record which evidence ran on which
   tree, and what was not run.
