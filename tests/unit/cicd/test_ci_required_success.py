@@ -125,17 +125,26 @@ def test_ci_success_depends_on_every_required_and_heavy_producer() -> None:
         assert name in aggregate["needs"] and jobs[name]["name"] == check_name
 
 
-def test_integration_job_does_not_reference_actions_secrets() -> None:
-    job = _workflow()["jobs"]["integration"]
-    fields = [("job env", job.get("env", {}))]
-    for index, step in enumerate(job["steps"], start=1):
-        name = step.get("name") or step.get("id") or step.get("uses") or f"step {index}"
-        fields.extend((f"{name} {field}", step.get(field, {})) for field in ("env", "with"))
+def _scalars(value: Any, location: str) -> Iterator[tuple[str, str]]:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield from _scalars(item, f"{location}.{key}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            yield from _scalars(item, f"{location}[{index}]")
+    else:
+        yield location, str(value)
 
+
+def test_integration_job_does_not_reference_actions_secrets() -> None:
+    workflow = _workflow()
+    # Workflow-level env reaches every job, so it is scanned with the whole Integration job:
+    # run scripts, container, services, env, with and every other field.
+    scanned = {"workflow env": workflow.get("env", {}), "integration": workflow["jobs"]["integration"]}
     secret_reference = re.compile(r"\$\{\{[^}]*?(?<![\w.])secrets\b", re.IGNORECASE)
-    for location, values in fields:
-        for key, value in values.items():
-            assert not secret_reference.search(str(value)), f"Integration {location}.{key} must not reference Actions secrets"
+    for root, value in scanned.items():
+        for location, text in _scalars(value, root):
+            assert not secret_reference.search(text), f"{location} must not reference Actions secrets"
 
 
 def test_gate_and_aggregate_run_inline_without_checkout_or_fetch() -> None:

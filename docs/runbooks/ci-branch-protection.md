@@ -34,7 +34,6 @@ skipped Integration result in two cases. The PR targets a branch other than
 `main` or `master` with Dependabot as the PR author and a `dependabot/` head,
 and the workflow was triggered when the PR was opened or synchronized by Dependabot.
 CI Success requires Integration to succeed in every other case.
-A workflow re-run keeps the original action and actor for this check.
 
 ## Required Repository Rules
 
