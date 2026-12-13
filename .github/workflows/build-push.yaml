@@ -7,9 +7,8 @@
 # Triggers:
 #   - Main CI completion is observed; automatic publication is held
 #   - On version tags (v*). This includes pre-release/RC tags such as
-#     v0.8.0-RC-280726: the tag may point at a release/* branch commit (CI
-#     runs on release/** pushes), and the required-checks gate below verifies
-#     that exact commit's CI evidence. Pushing the git tag is the operator
+#     v0.8.0-RC-280726. The required-checks gate below verifies CI evidence
+#     for the exact tagged commit. Pushing the git tag is the operator
 #     action that publishes a release-candidate image; nothing else does.
 #   - Manual dispatch with registry selection
 #
