@@ -2494,7 +2494,9 @@ async def test_turn_on_an_earlier_release_review_held_by_a_source_is_refused_bef
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("damage", ["malformed_sibling_node", "malformed_completion_gates", "unreadable_nodes_column"])
+@pytest.mark.parametrize(
+    "damage", ["malformed_sibling_node", "malformed_completion_gates", "unreadable_nodes_column", "undecodable_edges_column"]
+)
 async def test_turn_on_an_earlier_release_review_in_a_malformed_head_is_refused_before_recovery(tmp_path: Path, damage: str) -> None:
     """The head holds an earlier release's decision review and, elsewhere, graph content this release cannot read.
 
@@ -2548,7 +2550,12 @@ async def test_turn_on_an_earlier_release_review_in_a_malformed_head_is_refused_
         # Bind the scalar head before injecting damage the fixture's initial
         # get_current_state call would otherwise try to decode.
         with app.state.session_engine.begin() as conn:
-            conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(head.id)).values(**damaged[damage]))
+            if damage == "undecodable_edges_column":
+                conn.exec_driver_sql("UPDATE composition_states SET edges = ? WHERE id = ?", ("{", str(head.id)))
+            else:
+                conn.execute(
+                    update(composition_states_table).where(composition_states_table.c.id == str(head.id)).values(**damaged[damage])
+                )
         # Either refusal; the recovery mock's own AssertionError is neither, so reaching recovery still fails.
         with pytest.raises((UnregisteredStoredDecisionReviewError, AuditIntegrityError)):
             await _run(app, job)
