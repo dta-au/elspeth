@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import replace
+from unittest.mock import Mock
 
 import pytest
 from sqlalchemy import delete, event, insert, select, update
@@ -21,7 +22,7 @@ from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.enums import CollectorGroupFailureReason, FrameKind, NodeType, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identity import LineageFrame
-from elspeth.contracts.types import CoalesceName, NodeID
+from elspeth.contracts.types import CoalesceName, CollectorName, NodeID
 from elspeth.core.checkpoint.recovery import (
     GroupBindingView,
     GroupSatisfiabilityMode,
@@ -44,7 +45,10 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     tokens_table,
 )
-from elspeth.engine.barrier_coordination import BarrierIntakeCoordinator
+from elspeth.engine.barrier_coordination import BarrierIntakeCoordinator, BarrierJournalRestoreContext
+from elspeth.engine.coalesce_executor import CoalesceExecutor
+from elspeth.engine.executors.collector import CollectorExecutor
+from tests.fixtures.factories import make_context
 from tests.fixtures.group_lineage import (
     COALESCE_NODE_ID,
     EXPAND_GROUP,
@@ -109,6 +113,64 @@ _NESTED_COLLECTOR = replace(
     require_all_collectors=frozenset({_COLLECTOR_NAME}),
 )
 _ENCLOSING_MEMBER = LineageFrame(kind=FrameKind.FORK, group_id=FORK_GROUP, member_key="path_a")
+
+
+def test_binding_view_refuses_a_closer_with_two_frame_kinds() -> None:
+    with pytest.raises(AuditIntegrityError, match=r"both FORK and EXPAND.*merger"):
+        replace(_FORK_BINDINGS, scope_opener_closers={OPENER_NODE_ID: "merger"})
+
+
+def _seed_closed_fork_with_adopted_losses(db: LandscapeDB, *, arrived: bool) -> None:
+    seed_run(db)
+    for branch, token_id in (("path_a", "tok-a"), ("path_b", "tok-b")):
+        seed_fork_member(db, token_id=token_id, member_key=branch)
+        if arrived:
+            _seed_arrival(db, token_id=token_id)
+        terminalize(db, token_id)
+        seed_loss(db, member_key=branch, token_id=token_id, adopted_epoch=1)
+    ensure_fork_group_record(make_factory(db), run_id=RUN_ID, group_id=FORK_GROUP, opener_token_id="tok-a")
+
+
+@_both_modes
+@pytest.mark.parametrize("corruption", ["no-frames", "opposite-kind", "unbound-closer"])
+def test_group_gate_checks_losses_independently_of_frame_discovery(mode: GroupSatisfiabilityMode, corruption: str) -> None:
+    db = make_landscape_db()
+    # Independent arrivals ensure the unknown closer is the only reason for refusal.
+    _seed_closed_fork_with_adopted_losses(db, arrived=corruption == "unbound-closer")
+    assert check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=mode).check.can_resume
+    closer = "unknown" if corruption == "unbound-closer" else "merger"
+    with db.engine.begin() as conn:
+        if corruption == "no-frames":
+            conn.execute(delete(token_lineage_frames_table).where(token_lineage_frames_table.c.group_id == FORK_GROUP))
+        elif corruption == "opposite-kind":
+            conn.execute(
+                update(token_lineage_frames_table)
+                .where(token_lineage_frames_table.c.group_id == FORK_GROUP)
+                .values(kind=FrameKind.EXPAND.value)
+            )
+        else:
+            conn.execute(update(group_losses_table).where(group_losses_table.c.closer_name == "merger").values(closer_name=closer))
+
+    with pytest.raises(AuditIntegrityError, match=rf"{RUN_ID}.*{closer}.*{FORK_GROUP}.*path_[ab].*tok-[ab]"):
+        check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=mode)
+
+
+@_both_modes
+def test_empty_binding_view_allows_provenance_and_refuses_a_loss(mode: GroupSatisfiabilityMode) -> None:
+    db = make_landscape_db()
+    seed_run(db)
+    seed_fork_member(db, token_id="tok-a", member_key="path_a")
+    seed_fork_member(db, token_id="tok-b", member_key="path_b")
+    ensure_fork_group_record(make_factory(db), run_id=RUN_ID, group_id=FORK_GROUP, opener_token_id="tok-a")
+    terminalize(db, "tok-a")
+    terminalize(db, "tok-b")
+    with db.engine.begin() as conn:
+        conn.execute(delete(token_lineage_frames_table).where(token_lineage_frames_table.c.group_id == FORK_GROUP))
+
+    assert check_group_satisfiability_resumable(db, RUN_ID, _UNBOUND, mode=mode).check.can_resume
+    seed_loss(db, member_key="path_a", token_id="tok-a", adopted_epoch=1)
+    with pytest.raises(AuditIntegrityError, match=r"merger.*path_a.*tok-a"):
+        check_group_satisfiability_resumable(db, RUN_ID, _UNBOUND, mode=mode)
 
 
 def _enqueue_journal_row(db: LandscapeDB, *, token_id: str, node_id: str) -> None:
@@ -448,8 +510,8 @@ def _record_collector_failure(db: LandscapeDB, reason: CollectorGroupFailureReas
         )
 
 
-def _nested_collector_intake(factory: RecorderFactory) -> BarrierIntakeCoordinator:
-    registry = GroupBindingRegistry(
+def _nested_collector_registry() -> GroupBindingRegistry:
+    return GroupBindingRegistry(
         bindings=(
             GroupBinding(
                 kind=FrameKind.FORK,
@@ -473,13 +535,86 @@ def _nested_collector_intake(factory: RecorderFactory) -> BarrierIntakeCoordinat
             ),
         )
     )
+
+
+def _nested_collector_intake(factory: RecorderFactory) -> BarrierIntakeCoordinator:
     return _make_processor(
         factory,
         run_id=RUN_ID,
         source_node_id=SOURCE_NODE_ID,
         coalesce_node_ids={CoalesceName("merger"): NodeID(COALESCE_NODE_ID)},
-        group_bindings=registry,
+        group_bindings=_nested_collector_registry(),
     )._barrier_intake
+
+
+def test_coalesce_restore_refuses_a_loss_with_an_expand_frame() -> None:
+    db = make_landscape_db()
+    seed_run(db)
+    seed_fork_member(db, token_id="tok-a", member_key="path_a")
+    seed_loss(db, member_key="path_a", token_id="tok-a", adopted_epoch=None)
+    with db.engine.begin() as conn:
+        conn.execute(
+            update(token_lineage_frames_table).where(token_lineage_frames_table.c.token_id == "tok-a").values(kind=FrameKind.EXPAND.value)
+        )
+    factory = make_factory(db)
+    coalesce = Mock(spec=CoalesceExecutor)
+    before = factory.scheduler.list_group_losses(run_id=RUN_ID)
+
+    with pytest.raises(AuditIntegrityError, match=r"merger.*fg-1.*path_a.*tok-a"):
+        _make_processor(
+            factory,
+            run_id=RUN_ID,
+            source_node_id=SOURCE_NODE_ID,
+            coalesce_executor=coalesce,
+            coalesce_node_ids={CoalesceName("merger"): NodeID(COALESCE_NODE_ID)},
+            group_bindings=_nested_collector_registry(),
+            barrier_restore=BarrierJournalRestoreContext(resume_checkpoint_id="checkpoint", barrier_scalars=None, batch_id_remap={}),
+        )
+
+    assert before and all(loss.adopted_epoch is None for loss in before)
+    assert factory.scheduler.list_group_losses(run_id=RUN_ID) == before
+    assert coalesce.mock_calls == []
+
+
+def test_mixed_replay_checks_every_loss_before_adopting_any() -> None:
+    db, members = _seed_nested_collector(member_count=1)
+    (member,) = members
+    _lose_collector_members(db, members)
+    seed_loss(db, member_key="path_a", token_id="tok-opener", adopted_epoch=None)
+    with db.engine.begin() as conn:
+        conn.execute(
+            update(token_lineage_frames_table)
+            .where(token_lineage_frames_table.c.token_id == member, token_lineage_frames_table.c.group_id == EXPAND_GROUP)
+            .values(kind=FrameKind.FORK.value)
+        )
+    factory = make_factory(db)
+    coalesce = Mock(spec=CoalesceExecutor)
+    coalesce.has_recorded_branch_loss.return_value = False
+    coalesce.notify_branch_lost.return_value = None
+    collector = Mock(spec=CollectorExecutor)
+    collector.has_replayed_member_loss.return_value = False
+    collector.notify_member_lost.return_value = None
+    intake = _make_processor(
+        factory,
+        run_id=RUN_ID,
+        source_node_id=SOURCE_NODE_ID,
+        coalesce_executor=coalesce,
+        coalesce_node_ids={CoalesceName("merger"): NodeID(COALESCE_NODE_ID)},
+        collector_executor=collector,
+        collector_node_ids={CollectorName(_COLLECTOR_NAME): NodeID(_COLLECTOR_NODE)},
+        group_bindings=_nested_collector_registry(),
+    )._barrier_intake
+    before = factory.scheduler.list_group_losses(run_id=RUN_ID)
+    ctx = make_context(run_id=RUN_ID)
+
+    assert [loss.closer_name for loss in before] == ["merger", _COLLECTOR_NAME]
+    assert all(loss.adopted_epoch is None for loss in before)
+    with pytest.raises(AuditIntegrityError, match=rf"{_COLLECTOR_NAME}.*{EXPAND_GROUP}.*{member}"):
+        intake.replay_durable_group_losses(ctx)
+
+    assert factory.scheduler.list_group_losses(run_id=RUN_ID) == before
+    assert coalesce.mock_calls == []
+    assert collector.mock_calls == []
 
 
 @pytest.fixture

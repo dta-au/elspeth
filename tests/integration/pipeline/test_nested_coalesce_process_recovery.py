@@ -9,8 +9,9 @@ from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.identity import LineageFrame, lineage_path_from_json
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.contracts.schema_contract import SchemaContract
-from elspeth.contracts.types import BranchName, CoalesceName, NodeID
+from elspeth.contracts.types import CoalesceName, NodeID
 from elspeth.core.config import CoalesceSettings
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.core.landscape.scheduler_repository import GroupLoss
 from elspeth.engine.clock import MockClock
 from elspeth.engine.orchestrator.outcomes import flush_coalesce_pending, handle_coalesce_timeouts
@@ -18,6 +19,7 @@ from elspeth.engine.orchestrator.types import ExecutionCounters
 from elspeth.engine.processor import BarrierJournalRestoreContext, RowProcessor
 from elspeth.engine.work_items import WorkItem
 from tests.fixtures.factories import make_context
+from tests.fixtures.group_bindings import registered_coalesce_binding
 from tests.fixtures.group_lineage import ensure_fork_group_record
 from tests.integration.pipeline.test_barrier_intake_dispositions import (
     _T0,
@@ -47,11 +49,18 @@ def test_nested_committed_merge_recovers_the_same_ready_cursor(monkeypatch: pyte
             outer_node,
             output_schema=SchemaContract(mode="OBSERVED", fields=(), locked=False),
         )
+        bindings = GroupBindingRegistry(
+            bindings=(
+                registered_coalesce_binding(executor, MERGE, fork_gate="inner_fork"),
+                registered_coalesce_binding(executor, outer, fork_gate="outer_fork"),
+            )
+        )
         return _make_processor(
             factory,
             coalesce_executor=executor,
             coalesce_node_ids={MERGE: COALESCE_NODE, outer: outer_node},
-            branch_to_coalesce={BranchName("left"): outer, BranchName("right"): outer},
+            branch_to_coalesce=bindings.branch_to_coalesce(),
+            group_bindings=bindings,
             node_to_next={COALESCE_NODE: outer_node},
             node_step_map={COALESCE_NODE: 2, outer_node: 3},
             coalesce_on_success_map={outer: "out"},

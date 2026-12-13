@@ -38,7 +38,7 @@ from elspeth.contracts.enums import FrameKind, TerminalOutcome, TerminalPath, Tr
 from elspeth.contracts.errors import OrchestrationInvariantError, RunLeadershipLostError, RunMembershipLostError
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.scheduler import TokenWorkStatus
-from elspeth.contracts.types import CoalesceName, NodeID
+from elspeth.contracts.types import BranchName, CoalesceName, NodeID
 from elspeth.core.config import AggregationSettings
 from elspeth.core.dag.group_bindings import CloserKind, GroupBinding
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
@@ -233,6 +233,7 @@ class TestLateArrivalRelease:
             factory,
             coalesce_executor=coalesce,
             coalesce_node_ids={CoalesceName("merge"): NodeID("coalesce::merge")},
+            branch_to_coalesce={BranchName("path_a"): CoalesceName("merge"), BranchName("path_b"): CoalesceName("merge")},
             node_step_map={NodeID("coalesce::merge"): 2},
         )
         ctx = make_context(

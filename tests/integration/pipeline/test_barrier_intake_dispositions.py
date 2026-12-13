@@ -47,6 +47,7 @@ from elspeth.contracts.scheduler import GroupLossSpec, SchedulerEventType, Token
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.contracts.types import BranchName, CoalesceName, NodeID
 from elspeth.core.config import CoalesceSettings
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.database import begin_write
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
@@ -70,6 +71,7 @@ from elspeth.engine.spans import SpanFactory
 from elspeth.engine.tokens import TokenManager
 from elspeth.testing import make_row
 from tests.fixtures.factories import make_context
+from tests.fixtures.group_bindings import registered_coalesce_binding
 from tests.fixtures.group_lineage import ensure_fork_group_record
 from tests.integration.pipeline.test_coalesce_sweep_escalation_durability import _mint_group_member_token
 from tests.unit.engine.test_processor import (
@@ -139,10 +141,13 @@ def _coalesce_processor(
     barrier_restore: Any = None,
     stamp_blocked_rows_adopted: bool = True,
 ) -> Any:
+    bindings = GroupBindingRegistry(bindings=(registered_coalesce_binding(executor, MERGE, fork_gate="branch_fork"),))
     return _make_processor(
         factory,
         coalesce_executor=executor,
         coalesce_node_ids={MERGE: COALESCE_NODE},
+        group_bindings=bindings,
+        branch_to_coalesce=bindings.branch_to_coalesce(),
         node_step_map={COALESCE_NODE: 2},
         coalesce_on_success_map={MERGE: "out"},
         sink_names=frozenset({"out"}),
@@ -187,7 +192,12 @@ def _arrive_via_intake(factory: Any, processor: Any, token: TokenInfo, *, ingest
     )
     # META-38: the crafted FORK frame's group gets the group_records row a real
     # fork mints (the merge reads the written release fact for it).
-    ensure_fork_group_record(factory, run_id=RUN_ID, group_id=token.lineage_path[-1].group_id, opener_token_id=token.token_id)
+    frame = token.lineage_path[-1]
+    binding = processor._group_bindings.binding_for(frame)
+    assert binding is not None and binding.closer_name == MERGE
+    ensure_fork_group_record(
+        factory, run_id=RUN_ID, group_id=frame.group_id, opener_token_id=token.token_id, member_count=len(binding.member_roster)
+    )
     processor._live_barrier_holds[token.token_id] = _LiveBarrierHold(
         token=token, barrier_key="merge", arrived_monotonic=processor._clock.monotonic()
     )

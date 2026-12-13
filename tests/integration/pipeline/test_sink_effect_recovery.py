@@ -40,6 +40,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectState,
 )
 from elspeth.contracts.types import NodeID, SinkName
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution import sink_effect_reservation as sink_effect_reservation_module
@@ -315,6 +316,7 @@ def test_ts14_resume_terminalizes_callback_loss_without_republishing_sink_effect
             run_id=run_id,
             source_node_id=source_node_id,
             source_on_success="output",
+            group_bindings=GroupBindingRegistry(bindings=()),
             traversal=traversal,
             scheduler=recovered_factory.scheduler,
             scheduler_lease_owner=leader.worker_id,

@@ -296,7 +296,7 @@ class BarrierIntakeCoordinator:
         row_union_node_ids: Mapping[RowUnionName, NodeID] | None = None,
         complete_row_union_fire: Callable[..., None] | None = None,
         released_row_union_items: Callable[..., tuple[WorkItem, ...]] | None = None,
-        group_bindings: GroupBindingRegistry | None = None,
+        group_bindings: GroupBindingRegistry,
         settlement_bindings: GroupBindingView | None = None,
         collector_executor: CollectorExecutor | None = None,
         collector_node_ids: Mapping[CollectorName, NodeID] | None = None,
@@ -306,6 +306,7 @@ class BarrierIntakeCoordinator:
             [TokenInfo, CoalesceName], tuple[CoalesceName | None, RowUnionName | None, CollectorName | None]
         ],
     ) -> None:
+        """Initialize barrier intake with the graph's FORK and EXPAND bindings."""
         self._run_id = run_id
         self._scheduler = scheduler
         self._data_flow = data_flow
@@ -334,7 +335,7 @@ class BarrierIntakeCoordinator:
         self._row_union_node_ids: Mapping[RowUnionName, NodeID] = row_union_node_ids or {}
         self._complete_row_union_fire = complete_row_union_fire
         self._released_row_union_items = released_row_union_items
-        self._group_bindings: GroupBindingRegistry = group_bindings if group_bindings is not None else GroupBindingRegistry(bindings=())
+        self._group_bindings = group_bindings
         self._collector_executor = collector_executor
         self._collector_node_ids: Mapping[CollectorName, NodeID] = collector_node_ids or {}
         self._require_all_collector_openers: dict[str, str] = {
@@ -1387,7 +1388,9 @@ class BarrierIntakeCoordinator:
         dispositions: list[BarrierIntakeDisposition] = []
         if self._coalesce_executor is None and self._row_union_executor is None and self._collector_executor is None:
             return dispositions
-        losses = self._scheduler.list_unadopted_group_losses(run_id=self._run_id, verify_lineage=True)
+        losses = self._scheduler.list_unadopted_group_losses(
+            run_id=self._run_id, verify_lineage=True, frame_kinds=self._group_settlement_bindings().closer_frame_kinds
+        )
         if not losses:
             return dispositions
         if ctx is not None and shutdown_requested(ctx.shutdown_event):
@@ -1557,7 +1560,7 @@ class BarrierIntakeCoordinator:
         reason is not used by staging.
         """
         self._group_failure_repark_owed = False
-        bindings = self._settlement_bindings or group_binding_view_from_bindings(self._group_bindings.bindings)
+        bindings = self._group_settlement_bindings()
         if not isinstance(self._barrier_restore_reads, BarrierRestoreReadModel):
             if not bindings.escalation_candidate_closers():
                 return
@@ -1569,6 +1572,11 @@ class BarrierIntakeCoordinator:
         )
         for group in failed:
             self.note_group_failed(closer_name=group.closer_name, group_id=group.group_id, reason=_RESTORED_GROUP_FAILURE_REASON)
+
+    def _group_settlement_bindings(self) -> GroupBindingView:
+        if self._settlement_bindings is None:
+            self._settlement_bindings = group_binding_view_from_bindings(self._group_bindings.bindings)
+        return self._settlement_bindings
 
     def _note_coalesce_group_failed_from_token(self, *, closer_name: str, token: TokenInfo, reason: str) -> None:
         """Park a FAIL verdict keyed on the arriving/consumed token's innermost
@@ -2587,6 +2595,7 @@ class BarrierRecoveryCoordinator:
                 run_id=self._run_id,
                 closer_names=frozenset(coalesce_keys),
                 verify_lineage=True,
+                frame_kind=FrameKind.FORK,
             )
             if self._coalesce_executor is not None
             else []

@@ -707,9 +707,11 @@ class TokenSchedulerRepository:
     # Group-loss ledger (GroupLossRepository)
     # ------------------------------------------------------------------
 
-    def list_unadopted_group_losses(self, *, run_id: str, verify_lineage: bool = False) -> list[GroupLoss]:
+    def list_unadopted_group_losses(
+        self, *, run_id: str, verify_lineage: bool = False, frame_kinds: Mapping[str, FrameKind] | None = None
+    ) -> list[GroupLoss]:
         """Group-loss rows not yet replayed into leader memory (SE.5 intake read)."""
-        return self.group_losses.list_unadopted_group_losses(run_id=run_id, verify_lineage=verify_lineage)
+        return self.group_losses.list_unadopted_group_losses(run_id=run_id, verify_lineage=verify_lineage, frame_kinds=frame_kinds)
 
     def list_group_losses(
         self,
@@ -718,7 +720,7 @@ class TokenSchedulerRepository:
         closer_names: frozenset[str] | None = None,
         group_id: str | None = None,
         verify_lineage: bool = False,
-        frame_kind: FrameKind | None = None,
+        frame_kind: FrameKind | Mapping[str, FrameKind] | None = None,
     ) -> list[GroupLoss]:
         """ALL group-loss rows, adopted or not (SE.4 takeover restore read); ``group_id`` narrows it to one group."""
         return self.group_losses.list_group_losses(

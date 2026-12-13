@@ -385,6 +385,9 @@ def _synthesize_group_bindings_from_legacy_maps(
     coalesce_members: dict[CoalesceName, list[str]] = {}
     for branch, coalesce_name in (branch_to_coalesce or {}).items():
         coalesce_members.setdefault(coalesce_name, []).append(str(branch))
+    for coalesce_name in coalesce_node_ids or {}:
+        if coalesce_name not in coalesce_members:
+            raise ValueError(f"Coalesce closer {coalesce_name!r} has no branches in branch_to_coalesce")
     for coalesce_name, members in coalesce_members.items():
         # .get with a synthetic fallback, not direct indexing: callers that
         # set branch_to_coalesce without coalesce_node_ids already exercise
@@ -408,6 +411,9 @@ def _synthesize_group_bindings_from_legacy_maps(
     row_union_members: dict[RowUnionName, list[str]] = {}
     for branch, row_union_name in (branch_to_row_union or {}).items():
         row_union_members.setdefault(row_union_name, []).append(str(branch))
+    for row_union_name in row_union_node_ids or {}:
+        if row_union_name not in row_union_members:
+            raise ValueError(f"Row-union closer {row_union_name!r} has no branches in branch_to_row_union")
     for row_union_name, members in row_union_members.items():
         # .get with a synthetic fallback (see the coalesce loop above): the
         # old _row_union_group_released already tolerated a missing
@@ -1218,6 +1224,7 @@ class TestDrainContinuationEntry:
             factory,
             source_on_success="source_sink",
             coalesce_node_ids={CoalesceName("merge"): NodeID("coalesce::merge")},
+            group_bindings=GroupBindingRegistry(bindings=()),
             coalesce_on_success_map={CoalesceName("merge"): "coalesce_sink"},
             node_step_map={NodeID("coalesce::merge"): 1},
             node_to_next={NodeID("coalesce::merge"): None},
@@ -1253,6 +1260,7 @@ class TestDrainContinuationEntry:
             factory,
             source_on_success="source_sink",
             coalesce_node_ids={CoalesceName("merge"): NodeID("coalesce::merge")},
+            group_bindings=GroupBindingRegistry(bindings=()),
             coalesce_on_success_map={CoalesceName("merge"): "coalesce_sink"},
             node_step_map={NodeID("coalesce::merge"): 1, NodeID("transform-1"): 2},
             node_to_next={NodeID("coalesce::merge"): NodeID("transform-1"), NodeID("transform-1"): None},
@@ -2905,6 +2913,7 @@ class TestDurableSchedulerResumeDrain:
             factory,
             coalesce_executor=coalesce,
             coalesce_node_ids={CoalesceName("merge"): coalesce_node},
+            branch_to_coalesce={BranchName("path_a"): CoalesceName("merge"), BranchName("path_b"): CoalesceName("merge")},
             node_step_map={coalesce_node: 1},
             node_to_next={NodeID("source-0"): coalesce_node, coalesce_node: None},
             coalesce_on_success_map={CoalesceName("merge"): "merged_sink"},
@@ -3027,6 +3036,7 @@ class TestDurableSchedulerResumeDrain:
         arrange_executor = self._make_real_coalesce_executor(factory, coalesce_node)
         processor_kwargs: dict[str, Any] = {
             "coalesce_node_ids": {CoalesceName("merge"): coalesce_node},
+            "branch_to_coalesce": {BranchName("path_a"): CoalesceName("merge"), BranchName("path_b"): CoalesceName("merge")},
             "node_step_map": {NodeID("source-0"): 0, coalesce_node: 1},
             "node_to_next": {NodeID("source-0"): coalesce_node, coalesce_node: None},
             "coalesce_on_success_map": {CoalesceName("merge"): "merged_sink"},
@@ -3150,6 +3160,7 @@ class TestDurableSchedulerResumeDrain:
             factory,
             coalesce_executor=resumed_executor,
             coalesce_node_ids={CoalesceName("merge"): coalesce_node},
+            branch_to_coalesce={BranchName("path_a"): CoalesceName("merge"), BranchName("path_b"): CoalesceName("merge")},
             node_step_map={NodeID("source-0"): 0, coalesce_node: 1},
             node_to_next={NodeID("source-0"): coalesce_node, coalesce_node: None},
             coalesce_on_success_map={CoalesceName("merge"): "merged_sink"},
@@ -3860,6 +3871,7 @@ class TestReadyEmissionEnqueueParity:
         processor = _make_processor(
             factory,
             coalesce_node_ids={CoalesceName("merge"): coalesce_node},
+            group_bindings=GroupBindingRegistry(bindings=()),
             node_step_map={NodeID("source-0"): 0, coalesce_node: 1, continue_node: 2},
             node_to_next={NodeID("source-0"): coalesce_node, coalesce_node: continue_node, continue_node: None},
             coalesce_on_success_map={CoalesceName("merge"): "merged_sink"},

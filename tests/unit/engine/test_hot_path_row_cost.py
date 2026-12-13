@@ -95,8 +95,8 @@ _PINS: dict[str, dict[str, dict[str, object]]] = {
     "sqlite": {
         "linear": {
             "counters": {
-                "statements": (587, 97),
-                "commits": (67, 13),
+                "statements": (590, 97),
+                "commits": (68, 13),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (16, 13),
                 "contracts.hashing.canonical_json": (106, 45),
@@ -129,12 +129,13 @@ INSERT token_work_items 0 1
 INSERT tokens 0 1
 PRAGMA foreign_keys 3 0
 PRAGMA journal_mode 3 0
-PRAGMA query_only 54 10
+PRAGMA query_only 56 10
 SELECT <expression> 129 11
 SELECT artifacts 1 0
 SELECT calls 3 0
 SELECT checkpoints 1 1
 SELECT collector_group_failures 1 0
+SELECT group_losses 1 0
 SELECT node_states 6 9
 SELECT nodes 5 1
 SELECT operations 11 0
@@ -168,8 +169,8 @@ UPDATE token_work_items 1 2
         },
         "fork": {
             "counters": {
-                "statements": (626, 338),
-                "commits": (70, 45),
+                "statements": (629, 337),
+                "commits": (71, 45),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (20, 20),
                 "contracts.hashing.canonical_json": (114, 75),
@@ -207,7 +208,7 @@ INSERT token_work_items 0 3
 INSERT tokens 0 3
 PRAGMA foreign_keys 3 0
 PRAGMA journal_mode 3 0
-PRAGMA query_only 54 48
+PRAGMA query_only 56 48
 SELECT <expression> 138 40
 SELECT artifacts 1 0
 SELECT calls 3 0
@@ -215,7 +216,7 @@ SELECT checkpoints 1 1
 SELECT coalesce_effect_members 0 1
 SELECT coalesce_effects 0 2
 SELECT collector_group_failures 1 0
-SELECT group_losses 3 6
+SELECT group_losses 3 0
 SELECT group_records 0 2
 SELECT node_states 6 18
 SELECT nodes 5 5
@@ -229,7 +230,7 @@ SELECT sink_effect_attempts 26 0
 SELECT sink_effect_members 10 0
 SELECT sink_effect_streams 11 0
 SELECT sink_effects 51 0
-SELECT token_lineage_frames 1 8
+SELECT token_lineage_frames 2 13
 SELECT token_outcomes 4 4
 SELECT token_parents 1 4
 SELECT token_work_items 9 26
@@ -253,8 +254,8 @@ UPDATE token_work_items 1 11
     "postgres": {
         "linear": {
             "counters": {
-                "statements": (502, 79),
-                "commits": (67, 13),
+                "statements": (504, 79),
+                "commits": (68, 13),
                 "core.canonical.canonical_json": (20, 14),
                 "core.canonical.stable_hash": (16, 13),
                 "contracts.hashing.canonical_json": (106, 45),
@@ -289,6 +290,7 @@ UPDATE token_work_items 1 11
                 "SELECT calls": (3, 0),
                 "SELECT checkpoints": (1, 1),
                 "SELECT collector_group_failures": (1, 0),
+                "SELECT group_losses": (1, 0),
                 "SELECT node_states": (7, 9),
                 "SELECT nodes": (5, 1),
                 "SELECT operations": (11, 0),
@@ -306,7 +308,7 @@ UPDATE token_work_items 1 11
                 "SELECT token_parents": (0, 1),
                 "SELECT token_work_items": (5, 7),
                 "SELECT tokens": (3, 4),
-                "SET <expression>": (28, 5),
+                "SET <expression>": (29, 5),
                 "UPDATE node_states": (1, 2),
                 "UPDATE nodes": (1, 0),
                 "UPDATE operations": (2, 0),
@@ -323,8 +325,8 @@ UPDATE token_work_items 1 11
         },
         "fork": {
             "counters": {
-                "statements": (531, 263),
-                "commits": (70, 45),
+                "statements": (533, 262),
+                "commits": (71, 45),
                 "core.canonical.canonical_json": (24, 36),
                 "core.canonical.stable_hash": (20, 20),
                 "contracts.hashing.canonical_json": (114, 75),
@@ -366,7 +368,7 @@ UPDATE token_work_items 1 11
                 "SELECT coalesce_effect_members": (0, 1),
                 "SELECT coalesce_effects": (0, 2),
                 "SELECT collector_group_failures": (1, 0),
-                "SELECT group_losses": (3, 6),
+                "SELECT group_losses": (3, 0),
                 "SELECT group_records": (0, 2),
                 "SELECT node_states": (7, 19),
                 "SELECT nodes": (5, 5),
@@ -380,12 +382,12 @@ UPDATE token_work_items 1 11
                 "SELECT sink_effect_members": (10, 0),
                 "SELECT sink_effect_streams": (11, 0),
                 "SELECT sink_effects": (51, 0),
-                "SELECT token_lineage_frames": (1, 8),
+                "SELECT token_lineage_frames": (2, 13),
                 "SELECT token_outcomes": (4, 4),
                 "SELECT token_parents": (1, 4),
                 "SELECT token_work_items": (9, 26),
                 "SELECT tokens": (3, 20),
-                "SET <expression>": (28, 24),
+                "SET <expression>": (29, 24),
                 "UPDATE coalesce_effects": (0, 1),
                 "UPDATE node_states": (1, 3),
                 "UPDATE nodes": (1, 0),

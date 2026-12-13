@@ -83,10 +83,20 @@ class GroupBindingView:
     # Direct repository callers may have bindings without a graph's computed regions.
     enclosing_fork_closers: Mapping[str, str] | None = None
     fork_rosters_by_closer: Mapping[str, tuple[str, ...]] = field(init=False, repr=False, compare=False)
+    closer_frame_kinds: Mapping[str, FrameKind] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         rosters = {self.fork_branch_closers[branch]: roster for branch, roster in self.fork_branch_rosters.items()}
+        fork_closers = set(self.fork_branch_closers.values())
+        expand_closers = set(self.scope_opener_closers.values())
+        if conflicting_closers := fork_closers & expand_closers:
+            raise AuditIntegrityError(f"Closers bind both FORK and EXPAND frames: {sorted(conflicting_closers)}.")
         object.__setattr__(self, "fork_rosters_by_closer", rosters)
+        object.__setattr__(
+            self,
+            "closer_frame_kinds",
+            {**dict.fromkeys(fork_closers, FrameKind.FORK), **dict.fromkeys(expand_closers, FrameKind.EXPAND)},
+        )
         freeze_fields(
             self,
             "fork_branch_closers",
@@ -96,6 +106,7 @@ class GroupBindingView:
             "collector_closer_nodes",
             "enclosing_fork_closers",
             "fork_rosters_by_closer",
+            "closer_frame_kinds",
         )
 
     def escalation_candidate_closers(self) -> frozenset[str]:
@@ -233,8 +244,14 @@ class GroupSettlementReads:
             return
         candidates = restore.group_failure_candidates(
             run_id=run_id,
-            coalesce_closers=candidate_closers.intersection(bindings.coalesce_closer_nodes),
+            coalesce_closer_nodes={name: node for name, node in bindings.coalesce_closer_nodes.items() if name in candidate_closers},
             collector_by_node={node: name for name, node in bindings.collector_closer_nodes.items() if name in candidate_closers},
+            empty_collector_by_opener={
+                opener: bindings.collector_closer_nodes[name]
+                for opener, name in bindings.scope_opener_closers.items()
+                if name in candidate_closers and name in bindings.require_all_collectors
+            },
+            scope_opener_nodes=tuple(bindings.scope_opener_closers),
             fork_branch_closers=bindings.fork_branch_closers,
             enclosing_fork_closers=bindings.enclosing_fork_closers,
         )
@@ -251,9 +268,10 @@ class GroupSettlementReads:
                     f"Failure evidence for group {group_id!r} (run {run_id!r}) is recorded at closer {closer_name!r}, "
                     f"but the group's bound closer is {own_closer!r}."
                 )
-            if not self._closed_without_release(
+            closed_without_release = self._closed_without_release(
                 run_id=run_id, closer_name=closer_name, group_id=group_id, kind=record.kind, bindings=bindings, restore=restore
-            ):
+            )
+            if not closed_without_release and closer_name not in bindings.collector_closer_nodes:
                 continue
             if not self._failure_on_record(
                 run_id=run_id,
@@ -263,6 +281,8 @@ class GroupSettlementReads:
                 bindings=bindings,
                 restore=restore,
             ):
+                continue
+            if not closed_without_release:
                 continue
             enclosing = self.enclosing_frame(run_id=run_id, group_id=group_id, closer_for_frame=closer_for_frame)
             if enclosing is None or enclosing[0].kind is not FrameKind.FORK:
@@ -414,13 +434,22 @@ class GroupSettlementReads:
                     f"not at its bound collector {closer_name!r}."
                 )
             empty_expansion = reason == CollectorGroupFailureReason.EMPTY_EXPANSION.value
-            if empty_expansion != (declared == 0):
+            if empty_expansion:
+                if closer_name not in bindings.require_all_collectors or not restore.has_empty_collector_verdict(
+                    run_id=run_id, group_id=group_id, node_id=failure_node
+                ):
+                    raise AuditIntegrityError(
+                        f"Collector group {group_id!r} in run {run_id!r}: failure reason {reason!r} "
+                        f"disagrees with group_records.member_count={declared} or the bound empty expansion."
+                    )
+                # The opener's filter disposition owns the enclosing member's loss.
+                return False
+            if declared == 0:
                 raise AuditIntegrityError(
                     f"Collector group {group_id!r} in run {run_id!r}: failure reason {reason!r} "
                     f"disagrees with group_records.member_count={declared}."
                 )
-            # The opener's filter disposition owns the enclosing member's loss.
-            return not empty_expansion
+            return True
         return bool(self.lost_members(run_id=run_id, closer_name=closer_name, group_id=group_id, kind=FrameKind.FORK))
 
     def enclosing_frame(

@@ -38,8 +38,8 @@ from elspeth.contracts import PipelineRow
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.coordination import CoordinationToken
-from elspeth.contracts.enums import FrameKind, RunStatus
-from elspeth.contracts.errors import GracefulShutdownError, OrchestrationInvariantError
+from elspeth.contracts.enums import CollectorGroupFailureReason, FrameKind, RunStatus
+from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError, OrchestrationInvariantError
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose, SinkEffectInputKind
 from elspeth.core.checkpoint import CheckpointManager
@@ -1276,6 +1276,224 @@ def test_resume_owed_failure_query_count_is_independent_of_settled_history(tmp_p
         "rows": (small_rows, large_rows),
     }
     assert large_rows == small_rows, (small_rows, large_rows)
+
+
+def _count_settlement_reads(db: LandscapeDB, read: Callable[[], bool]) -> tuple[bool, int, int]:
+    statements = 0
+    rows = 0
+
+    def count_sql(*_args: object) -> None:
+        nonlocal statements
+        statements += 1
+
+    def count_row(_cursor: sqlite3.Cursor, row: tuple[object, ...]) -> tuple[object, ...]:
+        nonlocal rows
+        rows += 1
+        return row
+
+    def observe_rows(_connection: object, cursor: sqlite3.Cursor, *_args: object) -> None:
+        assert cursor.row_factory is None
+        cursor.row_factory = count_row
+
+    event.listen(db.engine, "before_cursor_execute", count_sql)
+    event.listen(db.engine, "after_cursor_execute", observe_rows)
+    try:
+        result = read()
+    finally:
+        event.remove(db.engine, "after_cursor_execute", observe_rows)
+        event.remove(db.engine, "before_cursor_execute", count_sql)
+    assert statements > 0
+    return result, statements, rows
+
+
+def _install_partial_inner_merge(monkeypatch: pytest.MonkeyPatch) -> str:
+    shape = "partial-inner-merge"
+    inner = _INNER_COALESCE.replace("policy: require_all", "policy: best_effort\n    timeout_seconds: 30")
+    settings = _nested_fork(late_sibling=False).replace(_INNER_COALESCE, inner)
+    loses = _writes("a2")
+    monkeypatch.setitem(_SHAPES, shape, (settings, loses))
+    monkeypatch.setattr(ValueTransform, "process", _lose(loses, ValueTransform.process))
+    return shape
+
+
+def _install_empty_require_all(monkeypatch: pytest.MonkeyPatch) -> str:
+    def emit_empty(self: JSONExplode, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+        return TransformResult.success_empty(success_reason={"action": "transformed"})
+
+    monkeypatch.setattr(JSONExplode, "passes_through_input", True)
+    monkeypatch.setattr(JSONExplode, "can_drop_rows", True)
+    monkeypatch.setattr(JSONExplode, "process", emit_empty)
+    return "collector-in-coalesce-settled-at-once"
+
+
+@pytest.mark.parametrize(
+    ("shape", "closer_name", "kind"),
+    [
+        pytest.param("coalesce-in-coalesce-settled-at-once", "merge_inner", FrameKind.FORK, id="coalesce"),
+        pytest.param("collector-in-row-union-settled-at-once", "union_ab", FrameKind.FORK, id="row-union"),
+        pytest.param("collector-in-coalesce-settled-at-once", "stitch", FrameKind.EXPAND, id="collector"),
+    ],
+)
+def test_binding_view_preserves_the_configured_closer_frame_kind(tmp_path: Path, shape: str, closer_name: str, kind: FrameKind) -> None:
+    env = _build(tmp_path, shape)
+    try:
+        view = group_binding_view_from_graph(env["graph"])
+        assert view.closer_frame_kinds[closer_name] is kind
+    finally:
+        env["db"].close()
+
+
+@pytest.mark.parametrize("history", ["partial-releases", "empty-verdicts"])
+def test_owed_failure_reads_are_flat_for_settled_histories(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, history: str) -> None:
+    shape = _install_partial_inner_merge(monkeypatch) if history == "partial-releases" else _install_empty_require_all(monkeypatch)
+
+    def measure(size: int) -> tuple[bool, int, int]:
+        docs = [dict(_DOCS[0], id=index, items=[]) for index in range(1, size + 1)]
+        env = _cut_at_last_read(tmp_path / str(size), shape, docs=docs)
+        db: LandscapeDB = env["db"]
+        try:
+            bindings = group_binding_view_from_graph(env["graph"])
+            factory = RecorderFactory(db)
+            reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
+            with db.connection() as conn:
+                run_id = conn.execute(select(runs_table.c.run_id)).scalar_one()
+                if history == "partial-releases":
+                    groups = (
+                        conn.execute(
+                            select(group_losses_table.c.group_id).where(group_losses_table.c.closer_name == "merge_inner").distinct()
+                        )
+                        .scalars()
+                        .all()
+                    )
+                else:
+                    groups = (
+                        conn.execute(
+                            select(collector_group_failures_table.c.group_id).where(
+                                collector_group_failures_table.c.failure_reason == CollectorGroupFailureReason.EMPTY_EXPANSION.value
+                            )
+                        )
+                        .scalars()
+                        .all()
+                    )
+            assert len(groups) == size
+            return _count_settlement_reads(
+                db, lambda: reads.has_owed_group_failure(run_id=run_id, bindings=bindings, restore=factory.barrier_restore)
+            )
+        finally:
+            db.close()
+
+    small = measure(3)
+    large = measure(70)
+    assert not small[0] and not large[0]
+    assert (large[1], large[2]) == (small[1], small[2]), {"statements": (small[1], large[1]), "rows": (small[2], large[2])}
+
+
+@pytest.mark.parametrize("history", ["partial-release", "empty-verdict"])
+def test_failure_candidate_prune_agrees_with_its_point_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, history: str) -> None:
+    is_release = history == "partial-release"
+    shape = _install_partial_inner_merge(monkeypatch) if is_release else _install_empty_require_all(monkeypatch)
+    env = _cut_at_last_read(tmp_path, shape, docs=[dict(_DOCS[0], items=[])])
+    db: LandscapeDB = env["db"]
+    try:
+        bindings = group_binding_view_from_graph(env["graph"])
+        read_model = RecorderFactory(db).barrier_restore
+        with db.connection() as conn:
+            run_id = conn.execute(select(runs_table.c.run_id)).scalar_one()
+            if is_release:
+                closer_name = "merge_inner"
+                group_id = conn.execute(
+                    select(group_losses_table.c.group_id).where(group_losses_table.c.closer_name == closer_name)
+                ).scalar_one()
+                node = bindings.coalesce_closer_nodes[closer_name]
+            else:
+                verdict = conn.execute(select(collector_group_failures_table)).one()
+                group_id, node = verdict.group_id, verdict.collector_node_id
+                closer_name = next(name for name, node_id in bindings.collector_closer_nodes.items() if node_id == node)
+
+        candidates = tuple(
+            read_model.group_failure_candidates(
+                run_id=run_id,
+                coalesce_closer_nodes={closer_name: node} if is_release else {},
+                collector_by_node={} if is_release else {node: closer_name},
+                empty_collector_by_opener={
+                    opener: node
+                    for opener, name in bindings.scope_opener_closers.items()
+                    if name == closer_name and name in bindings.require_all_collectors
+                },
+                scope_opener_nodes=tuple(bindings.scope_opener_closers),
+                fork_branch_closers=bindings.fork_branch_closers,
+                enclosing_fork_closers=None,
+            )
+        )
+        point_read = read_model.has_released_group_for_node if is_release else read_model.has_empty_collector_verdict
+        assert (point_read(run_id=run_id, node_id=node, group_id=group_id), (closer_name, group_id) not in candidates) == (True, True)
+    finally:
+        db.close()
+
+
+def test_owed_failure_search_stops_early_but_reparking_reads_every_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shape = _HELD_NOTHING
+    monkeypatch.setattr(ValueTransform, "process", _lose(_SHAPES[shape][1], ValueTransform.process))
+    docs = [dict(_DOCS[0], id=index) for index in range(1, 71)]
+    env = _cut_at_last_read(tmp_path, shape, docs=docs)
+    db: LandscapeDB = env["db"]
+    try:
+        losses = group_losses_table
+        records = group_records_table
+        bindings = group_binding_view_from_graph(env["graph"])
+        factory = RecorderFactory(db)
+        reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
+        with db.engine.begin() as conn:
+            run_id = conn.execute(select(runs_table.c.run_id)).scalar_one()
+            delivered = conn.execute(
+                select(losses.c.loss_id, records.c.group_id)
+                .join_from(losses, records, (records.c.run_id == losses.c.run_id) & (records.c.opener_token_id == losses.c.token_id))
+                .where(
+                    losses.c.run_id == run_id,
+                    losses.c.closer_name == "merge_outer",
+                    losses.c.reason == "group_failed",
+                    losses.c.adopted_epoch.is_not(None),
+                    records.c.kind == FrameKind.FORK.value,
+                )
+                .order_by(records.c.group_id)
+            ).all()
+            assert len(delivered) == 70
+            conn.execute(delete(losses).where(losses.c.loss_id == delivered[0].loss_id))
+
+        one = _count_settlement_reads(
+            db, lambda: reads.has_owed_group_failure(run_id=run_id, bindings=bindings, restore=factory.barrier_restore)
+        )
+        with db.engine.begin() as conn:
+            conn.execute(delete(losses).where(losses.c.loss_id.in_([row.loss_id for row in delivered[1:]])))
+        many = _count_settlement_reads(
+            db, lambda: reads.has_owed_group_failure(run_id=run_id, bindings=bindings, restore=factory.barrier_restore)
+        )
+
+        assert one[0] and many[0]
+        assert one[2] > 0, "the row counter must see the owed key and its evidence"
+        assert one[1] == many[1], {"statements": (one[1], many[1]), "rows": (one[2], many[2])}
+        assert [group.group_id for group in _failed_groups(env, run_id)] == [row.group_id for row in delivered]
+    finally:
+        db.close()
+
+
+def test_empty_verdict_with_a_nonzero_member_count_still_raises(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shape = _install_empty_require_all(monkeypatch)
+    env = _cut_at_last_read(tmp_path, shape, docs=[dict(_DOCS[0], items=[])])
+    db: LandscapeDB = env["db"]
+    try:
+        with db.engine.begin() as conn:
+            verdict = conn.execute(select(collector_group_failures_table)).one()
+            assert verdict.failure_reason == CollectorGroupFailureReason.EMPTY_EXPANSION.value
+            conn.execute(
+                update(group_records_table)
+                .where(group_records_table.c.run_id == verdict.run_id, group_records_table.c.group_id == verdict.group_id)
+                .values(member_count=1)
+            )
+        with pytest.raises(AuditIntegrityError, match=r"member_count=1 but 0 distinct member frames"):
+            _failed_groups(env, verdict.run_id)
+    finally:
+        db.close()
 
 
 def _entry_check(env: dict[str, Any]) -> Any:

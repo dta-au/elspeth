@@ -42,11 +42,17 @@ from elspeth.core.landscape.group_settlement import GroupBindingView, GroupSettl
 from elspeth.core.landscape.model_loaders import RunLoader
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.scheduler import BarrierJournalRepository, SchedulerEventStore, SchedulerReadModel
-from elspeth.core.landscape.scheduler.group_losses import group_member_loss_query, validated_member_loss_reasons
+from elspeth.core.landscape.scheduler.group_losses import (
+    group_loss_has_frame,
+    group_member_loss_query,
+    raise_unmatched_group_loss,
+    validated_member_loss_reasons,
+)
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
     SOURCE_COMPLETE_LIFECYCLE_STATES,
+    group_losses_table,
     group_records_table,
     node_states_table,
     run_sources_table,
@@ -546,6 +552,16 @@ def check_group_satisfiability_resumable(
                                 closer_name=closer_name, group_id=group_id, member_key=member_key, kind=FrameKind.EXPAND
                             )
                         )
+
+        # A group with no surviving frame of its bound kind can escape discovery above.
+        ledger = group_losses_table
+        unmatched = conn.execute(
+            select(ledger.c.run_id, ledger.c.closer_name, ledger.c.group_id, ledger.c.member_key, ledger.c.token_id)
+            .where(ledger.c.run_id == run_id, ~group_loss_has_frame(kind=bindings.closer_frame_kinds))
+            .limit(1)
+        ).first()
+        if unmatched is not None:
+            raise_unmatched_group_loss(unmatched._mapping)
 
     if unsatisfiable and mode is GroupSatisfiabilityMode.ENTRY:
         unsatisfiable = _members_no_resume_can_settle(db, run_id, bindings, unsatisfiable)

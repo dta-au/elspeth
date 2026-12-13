@@ -42,11 +42,13 @@ from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.types import CollectorName, NodeID
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.engine.barrier_coordination import BarrierIntakeCoordinator, BarrierIntakeDispositionKind
 from elspeth.engine.clock import MockClock
 from elspeth.engine.executors.collector import CollectorOutcome
 from elspeth.engine.work_items import WorkItemFactory
+from tests.fixtures.group_bindings import collector_binding
 from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run
 from tests.helpers.tree_gate import iter_gate_sources
 from tests.unit.engine.test_barrier_coordination import (
@@ -231,6 +233,13 @@ def _make_collector_coordinator(
         settle_failed_coalesce_group=lambda consumed_tokens, **kwargs: [],
         record_group_member_terminals=lambda *args, **kwargs: [],
         take_pending_group_losses=lambda: (),
+        group_bindings=GroupBindingRegistry(
+            bindings=(
+                collector_binding(
+                    opener_node_id=NodeID("explode"), closer_node_id=NodeID("collector-node"), closer_name="stitch", policy="best_effort"
+                ),
+            )
+        ),
         collector_executor=collector_executor,  # type: ignore[arg-type]
         collector_node_ids={CollectorName("stitch"): NodeID("collector-node")},
         complete_collector_fire=lambda **kwargs: (_ for _ in ()).throw(AssertionError("not reached")),

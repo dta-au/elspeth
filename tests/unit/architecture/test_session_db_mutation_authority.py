@@ -6208,21 +6208,25 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         1,
         None,
     ),
+    # Re-pinned: the read gains optional group, unadopted and lineage-frame
+    # predicates; same acquisition, same read-only SELECT, no event.
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/group_losses.py",
         "GroupLossRepository.list_unadopted_group_losses",
         "<non-session-write-connection>",
         "write_connection",
-        "f732585b7aa48d54",
+        "6bb7a56ecba2593d",
         1,
         None,
     ),
+    # Re-pinned: the read gains optional group, unadopted and lineage-frame
+    # predicates; same acquisition, same read-only SELECT, no event.
     WriterIdentity(
         "src/elspeth/core/landscape/scheduler/group_losses.py",
         "GroupLossRepository.list_group_losses",
         "<non-session-write-connection>",
         "write_connection",
-        "cef661b3bb02b1dc",
+        "5e2a108d8b1f69cc",
         1,
         None,
     ),

@@ -15,11 +15,17 @@ durable roster authority instead (declared FORK roster, or an EXPAND
 
 from __future__ import annotations
 
+import sqlite3
+from collections.abc import Mapping
+from contextlib import closing
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
-from sqlalchemy import insert, select
+from sqlalchemy import case, event, false, insert, select
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.sql import FromClause
+from sqlalchemy.sql.selectable import Exists
 
 from elspeth.contracts import NodeType, RunStatus
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
@@ -28,9 +34,10 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.scheduler import GroupLossSpec
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
-from elspeth.core.landscape.scheduler import GroupLossRepository, authenticate_adoption_loss, record_group_loss
+from elspeth.core.landscape.scheduler import GroupLossRepository, authenticate_adoption_loss, group_losses, record_group_loss
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
+    group_losses_table,
     nodes_table,
     rows_table,
     runs_table,
@@ -311,6 +318,164 @@ def test_mark_failed_records_every_staged_group_loss_in_one_transaction(seeded_c
         ("page_stitcher", "eg_outer", claimed.token_id),
     }
     assert all(loss.recorded_by for loss in ledger)
+
+
+def _pre_change_group_loss_has_frame(losses: FromClause = group_losses_table, *, kind: FrameKind | Mapping[str, FrameKind]) -> Exists:
+    # Pre-change reference predicate for equivalence and the VM-step control.
+    frames = token_lineage_frames_table
+    query = select(1).where(
+        frames.c.run_id == losses.c.run_id,
+        frames.c.group_id == losses.c.group_id,
+        frames.c.member_key == losses.c.member_key,
+        frames.c.token_id == losses.c.token_id,
+    )
+    if isinstance(kind, FrameKind):
+        query = query.where(frames.c.kind == kind.value)
+    elif kind:
+        kind_by_closer = case({name: frame_kind.value for name, frame_kind in kind.items()}, value=losses.c.closer_name)
+        query = query.where(frames.c.kind == kind_by_closer)
+    else:
+        query = query.where(false())
+    return query.correlate(losses).exists()
+
+
+@pytest.mark.parametrize("fork_loss_token", ["shallow", "deep"])
+@pytest.mark.parametrize(
+    ("kind", "expected_losses"),
+    [
+        (FrameKind.FORK, {"fork-match", "wrong-kind-for-closer", "unknown-closer"}),
+        (FrameKind.EXPAND, {"expand-match"}),
+        ({"merge": FrameKind.FORK, "collect": FrameKind.EXPAND}, {"fork-match", "expand-match"}),
+        ({}, set()),
+    ],
+    ids=["fork", "expand", "by-closer", "empty"],
+)
+def test_group_loss_lineage_matches_pre_change_predicate(
+    db: LandscapeDB, fork_loss_token: str, kind: FrameKind | Mapping[str, FrameKind], expected_losses: set[str]
+) -> None:
+    _seed_run_and_nodes(db)
+    for index, token in enumerate(("shallow", "deep", "sibling", "no-frame")):
+        _seed_row_and_token(db, row_id=f"row-{token}", token_id=token, source_row_index=index)
+
+    with db.engine.begin() as conn:
+        for token in ("shallow", "deep", "sibling"):
+            conn.execute(
+                insert(token_lineage_frames_table).values(
+                    token_id=token, run_id=RUN_ID, depth=0, kind=FrameKind.FORK.value, group_id="fork", member_key="branch"
+                )
+            )
+        for token in ("deep", "sibling"):
+            conn.execute(
+                insert(token_lineage_frames_table).values(
+                    token_id=token, run_id=RUN_ID, depth=1, kind=FrameKind.EXPAND.value, group_id="expand", member_key=token
+                )
+            )
+        # Include another token's valid member, plus rows whose only defect
+        # is the addressed group, the closer's kind or the missing frame.
+        for loss_id, closer, group, member, token in (
+            ("fork-match", "merge", "fork", "branch", fork_loss_token),
+            ("expand-match", "collect", "expand", "deep", "deep"),
+            ("wrong-token", "collect", "expand", "sibling", "deep"),
+            ("wrong-kind-for-closer", "collect", "fork", "branch", "deep"),
+            ("wrong-group", "merge", "other-group", "branch", "deep"),
+            ("wrong-member", "merge", "fork", "other-member", "deep"),
+            ("unknown-closer", "unmapped", "fork", "branch", "deep"),
+            ("no-frame", "merge", "fork", "empty-member", "no-frame"),
+        ):
+            conn.execute(
+                insert(group_losses_table).values(
+                    loss_id=loss_id,
+                    run_id=RUN_ID,
+                    closer_name=closer,
+                    group_id=group,
+                    member_key=member,
+                    token_id=token,
+                    reason="quarantined",
+                    recorded_by=WORKER,
+                    recorded_at=_NOW,
+                )
+            )
+
+        losses = group_losses_table.alias("loss")
+        selected = select(losses.c.loss_id)
+        old = set(conn.execute(selected.where(_pre_change_group_loss_has_frame(losses, kind=kind))).scalars())
+        new = set(conn.execute(selected.where(group_losses.group_loss_has_frame(losses, kind=kind))).scalars())
+        assert new == old == expected_losses
+
+
+def _checked_loss_vm_steps(db: LandscapeDB, path: Path) -> int:
+    captured: list[tuple[str, tuple[object, ...]]] = []
+
+    def capture(
+        _conn: object, _cursor: object, statement: str, parameters: tuple[object, ...], _context: object, _executemany: bool
+    ) -> None:
+        if "FROM group_losses" in statement and "token_lineage_frames" in statement:
+            captured.append((statement, parameters))
+
+    event.listen(db.engine, "before_cursor_execute", capture)
+    try:
+        losses = GroupLossRepository(db.engine).list_group_losses(run_id=RUN_ID, verify_lineage=True, frame_kind={"merge": FrameKind.FORK})
+    finally:
+        event.remove(db.engine, "before_cursor_execute", capture)
+    assert [loss.token_id for loss in losses] == ["lost"]
+    [(statement, parameters)] = captured
+
+    steps = 0
+
+    def tick() -> int:
+        nonlocal steps
+        steps += 1
+        return 0
+
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(statement, parameters).fetchall()  # Warm the statement before counting.
+        conn.set_progress_handler(tick, 1)
+        try:
+            rows = conn.execute(statement, parameters).fetchall()
+        finally:
+            conn.set_progress_handler(None, 1)
+    assert [row[-1] for row in rows] == [1]
+    return steps
+
+
+def test_checked_group_loss_read_steps_are_flat_as_branch_grows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    steps: list[int] = []
+    reference_steps: list[int] = []
+    for member_frame_count in (1, 16):
+        path = tmp_path / f"branch-{member_frame_count}.db"
+        with LandscapeDB.from_url(f"sqlite:///{path}") as db:
+            _seed_run_and_nodes(db)
+            # Put the named token last in the group/member index's candidate range.
+            tokens = [f"other-{index}" for index in range(member_frame_count - 1)] + ["lost"]
+            for index, token in enumerate(tokens):
+                _seed_row_and_token(db, row_id=f"row-{token}", token_id=token, source_row_index=index)
+            with db.engine.begin() as conn:
+                for token in tokens:
+                    conn.execute(
+                        insert(token_lineage_frames_table).values(
+                            token_id=token, run_id=RUN_ID, depth=0, kind=FrameKind.FORK.value, group_id="fork", member_key="branch"
+                        )
+                    )
+                    conn.execute(
+                        insert(token_lineage_frames_table).values(
+                            token_id=token, run_id=RUN_ID, depth=1, kind=FrameKind.EXPAND.value, group_id="expand", member_key=token
+                        )
+                    )
+                record_group_loss(
+                    conn,
+                    run_id=RUN_ID,
+                    spec=GroupLossSpec(closer_name="merge", group_id="fork", member_key="branch", token_id="lost", reason="quarantined"),
+                    recorded_by=WORKER,
+                    now=_NOW,
+                )
+
+            steps.append(_checked_loss_vm_steps(db, path))
+            with monkeypatch.context() as patch:
+                patch.setattr(group_losses, "group_loss_has_frame", _pre_change_group_loss_has_frame)
+                reference_steps.append(_checked_loss_vm_steps(db, path))
+
+    assert reference_steps[0] < reference_steps[1], reference_steps
+    assert steps[0] == steps[1], steps
 
 
 # --- Bound-parameter budget (elspeth-5887 X2) ---------------------------------
