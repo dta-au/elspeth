@@ -176,6 +176,7 @@ from elspeth.web.composer.tools.discovery import is_proposal_eligible_tool
 from elspeth.web.composer.tools.generation import MalformedSourceProofClaim, _admit_source_proof_claims
 from elspeth.web.composer.tools.sessions import ADVISOR_TRIGGER_CANNOT_COMPLETE, RequestAdvisorHintArgumentsModel, SetPipelineCandidate
 from elspeth.web.composer.tools.wire_projection import _WIRE_TOOL_DEFS, decode_wire_arguments, encode_semantic_arguments
+from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.credential_guard import (
     CredentialMaterialRefused,
     require_no_credential_material,
@@ -3476,6 +3477,11 @@ async def run_tool_batch(
             ) from preflight_exc.original_exc
         except (AuditIntegrityError, EarlierReleaseStoredDataError):
             # Stored-data failures keep their own session-level response.
+            raise
+        except SessionOperationFenceLost:
+            # The turn no longer holds its session (for example, file custody
+            # proved the fence lost). That is the turn's lapsed-lease outcome,
+            # not a tool bug, so it must not become a plugin crash either.
             raise
         except CredentialMaterialRefused as refused:
             # The dispatch-time argument scan refused the model's tool

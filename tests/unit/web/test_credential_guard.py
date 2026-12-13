@@ -28,6 +28,7 @@ from elspeth.web.sessions.routes.workflow.approvals import ApprovalDecisionBody,
 from elspeth.web.sessions.routes.workflow.library import CurateLibraryEntryRequest, PublishLibraryEntryRequest
 from elspeth.web.sessions.routes.workflow.reviews import AttestBody, RequestReviewBody
 from tests.fixtures import provider_custody as provider_custody_fixtures
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 from tests.unit.web.composer._helpers import _make_llm_response, _make_settings
 
 provider_custody = provider_custody_fixtures.provider_custody
@@ -890,7 +891,7 @@ async def _credential_request_on(
         # that masking does not cover. Turn the masking off to put one there.
         monkeypatch.setattr(advisor_context, "_redact_sensitive_content", lambda text: text)
         await composer._advisor_checkpoint._call_advisor_with_audit(
-            {"trigger": "reactive", "problem_summary": _REQUEST_CANDIDATE, "recent_errors": [], "attempted_actions": []},
+            advisor_request(trigger="proactive_security_safety", problem_summary=_REQUEST_CANDIDATE),
             recorder=recorder,
             provider_owner=owner,
         )

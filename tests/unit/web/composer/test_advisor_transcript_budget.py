@@ -31,6 +31,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer import advisor_context, advisor_policy, provider_gateway
 from elspeth.web.composer import advisor_transcript as transcript_module
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
+from elspeth.web.composer.advisor_context import AdvisorContextRequest
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory, AdvisorTranscriptOwner, AdvisorVisibleTranscript
 from elspeth.web.composer.audit import BufferingRecorder, llm_call_audit_envelope
 from elspeth.web.composer.chargeable_admission import ComposerChargeableAdmission
@@ -41,6 +42,7 @@ from elspeth.web.composer.withheld_replies import withheld_reply_envelope
 from elspeth.web.config import WebSettings
 from elspeth.web.sessions.protocol import ChatMessageRecord
 from tests.unit.web.composer import test_advisor_checkpoint as checkpoint_fixtures
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 
 _SKILL = "Stable composer skill prefix.\n" * 40
 _ADVISOR_MODEL = "openai/gpt-4.1"
@@ -236,14 +238,8 @@ def _probe(turns: int) -> AdvisorVisibleTranscript:
     return session.snapshot()
 
 
-def _arguments(transcript: AdvisorVisibleTranscript) -> dict[str, Any]:
-    return {
-        "trigger": "reactive",
-        "problem_summary": "Inspect the actual candidate.",
-        "recent_errors": [],
-        "attempted_actions": [],
-        "advisor_transcript": transcript,
-    }
+def _arguments(transcript: AdvisorVisibleTranscript) -> AdvisorContextRequest:
+    return advisor_request(problem_summary="Inspect the actual candidate.", advisor_transcript=transcript)
 
 
 def _sent_transcript(content: str) -> dict[str, Any]:

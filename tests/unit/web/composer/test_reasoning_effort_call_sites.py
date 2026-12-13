@@ -19,6 +19,7 @@ from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer import provider_gateway
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.config import WebSettings
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 
 
 def _settings(data_dir: Path, **overrides: Any) -> WebSettings:
@@ -116,12 +117,7 @@ async def test_advisor_call_carries_the_advisor_knob(
 ) -> None:
     captured = _capture(monkeypatch)
     await _service(tmp_path, composer_advisor_model=advisor_model)._advisor_checkpoint._call_advisor_with_audit(
-        {
-            "trigger": "reactive",
-            "problem_summary": "stuck",
-            "recent_errors": [],
-            "attempted_actions": [],
-        },
+        advisor_request(problem_summary="stuck"),
         recorder=None,
     )
     assert captured[expected_key] == expected_value

@@ -26,6 +26,7 @@ from elspeth.web.composer.turn_effects import DeliveryScope, TurnEvidence
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions._persist_payload import CommittedCheckpointWitness
 from elspeth.web.sessions.protocol import CompositionStateRecord
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 
 SID = "11111111-1111-4111-8111-111111111111"
 CONTEXT = SessionOperationContext(SessionOperationFence(SID, "actual-session-fence", "lease", 1), SessionOperationKind.COMPOSE)
@@ -43,7 +44,7 @@ def test_publication_provider_projection_preserves_digest_and_scrubs_text(monkey
     candidate = "Call 4348119242 " + _ADVISOR_UNTRUSTED_SUMMARY_END
     review = _evidence().review_candidate(candidate=candidate, request="Inspect", current_state=_state())
     message = build_advisor_user_message(
-        {"trigger": "test", "problem_summary": "test", "recent_errors": [], "attempted_actions": [], "publication_review": review}
+        advisor_request(trigger="deterministic_end_checkpoint", problem_summary="test", publication_review=review)
     )
     assert message.count(_ADVISOR_UNTRUSTED_SUMMARY_BEGIN) == message.count(_ADVISOR_UNTRUSTED_SUMMARY_END) == 3
     wire = message.rsplit(_ADVISOR_UNTRUSTED_SUMMARY_BEGIN + "\n", 1)[1].split("\n" + _ADVISOR_UNTRUSTED_SUMMARY_END, 1)[0]
@@ -57,12 +58,8 @@ def test_publication_provider_projection_preserves_digest_and_scrubs_text(monkey
 
 @pytest.mark.parametrize("unowned", ("{}", {}, object()))
 def test_publication_provider_projection_refuses_unowned_review(unowned):
-    from elspeth.web.composer.advisor_context import build_advisor_user_message
-
     with pytest.raises(TypeError, match="owned"):
-        build_advisor_user_message(
-            {"trigger": "test", "problem_summary": "test", "recent_errors": [], "attempted_actions": [], "publication_review": unowned}
-        )
+        advisor_request(trigger="deterministic_end_checkpoint", problem_summary="test", publication_review=unowned)
 
 
 def test_publication_provider_projection_scrubs_only_explicit_text_leaves():

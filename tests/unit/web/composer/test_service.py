@@ -132,6 +132,7 @@ from tests.helpers.advisor_review import parse_advisor_publication_review
 from tests.helpers.litellm_dispatch import Failure, Route, provider_failure
 from tests.helpers.prompt_guard_clients import SingleCallPromptGuardClient, request_from_call
 from tests.helpers.session_fences import fenced_operation_context
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 from tests.unit.web.composer._helpers import (
     FakeChoice,
     FakeFunction,
@@ -2589,7 +2590,7 @@ class TestComposerMultiTurnToolCalls:
         async def review_echo(
             arguments: dict[str, Any], *, on_provider_dispatch: Callable[[], None] | None = None, **_kwargs: Any
         ) -> tuple[str, dict[str, object]]:
-            review = json.loads(arguments["publication_review"].payload_json)
+            review = json.loads(arguments.publication_review.payload_json)
             reviews.append(review)
             assert len(reviews) <= 2, "Only two END responses are supplied"
             assert review["current_request"] == "Review this pipeline"
@@ -2743,7 +2744,7 @@ class TestComposerMultiTurnToolCalls:
         async def rereview(
             arguments: dict[str, Any], *, on_provider_dispatch: Callable[[], None] | None = None, **_kwargs: Any
         ) -> tuple[str, dict[str, object]]:
-            review = json.loads(arguments["publication_review"].payload_json)
+            review = json.loads(arguments.publication_review.payload_json)
             reviews.append(review)
             assert len(reviews) <= 2, "Only the original two review responses are supplied"
             assert review["current_request"] == "Review this pipeline"
@@ -2783,13 +2784,13 @@ class TestComposerMultiTurnToolCalls:
         assert reviews[0]["current_graph_hash"] != reviews[1]["current_graph_hash"]
         first_arguments = advisor_call.await_args_list[0].args[0]
         second_arguments = advisor_call.await_args_list[1].args[0]
-        assert first_arguments["recent_errors"] == []
-        assert first_arguments["attempted_actions"] == []
-        assert any(prior_finding in item for item in second_arguments["recent_errors"])
-        assert any("set_metadata" in item for item in second_arguments["attempted_actions"])
-        assert "review pass 2" in second_arguments["problem_summary"].lower()
-        assert "assess the current evidence independently" in second_arguments["problem_summary"].lower()
-        assert "Pipeline: Repaired" in second_arguments["schema_excerpt"]
+        assert first_arguments.recent_errors == ()
+        assert first_arguments.attempted_actions == ()
+        assert any(prior_finding in item for item in second_arguments.recent_errors)
+        assert any("set_metadata" in item for item in second_arguments.attempted_actions)
+        assert "review pass 2" in second_arguments.problem_summary.lower()
+        assert "assess the current evidence independently" in second_arguments.problem_summary.lower()
+        assert "Pipeline: Repaired" in second_arguments.schema_excerpt
         stored = await service._require_sessions_service().get_messages(UUID(session_id), limit=None)
         passes = [
             row.tool_calls[0]["pass"]
@@ -2830,7 +2831,7 @@ class TestComposerMultiTurnToolCalls:
         async def rereview(
             arguments: dict[str, Any], *, on_provider_dispatch: Callable[[], None] | None = None, **_kwargs: Any
         ) -> tuple[str, dict[str, object]]:
-            review = json.loads(arguments["publication_review"].payload_json)
+            review = json.loads(arguments.publication_review.payload_json)
             reviewed.append(review)
             assert len(reviewed) <= 2, "Only two END responses are supplied"
             assert review["current_request"] == "Review this pipeline"
@@ -2878,10 +2879,10 @@ class TestComposerMultiTurnToolCalls:
         assert "Looks ready." not in result.message
         assert "The pipeline has no configured output." not in result.message
         second_arguments = advisor_call.await_args_list[1].args[0]
-        assert any("FLAGGED: missing output" in item for item in second_arguments["recent_errors"])
-        assert second_arguments["attempted_actions"] == ["No successful pipeline mutation occurred since the prior advisor pass."]
-        assert "current evidence identity" in second_arguments["problem_summary"].lower()
-        assert "prior semantic repair evidence identity" in second_arguments["problem_summary"].lower()
+        assert any("FLAGGED: missing output" in item for item in second_arguments.recent_errors)
+        assert second_arguments.attempted_actions == ("No successful pipeline mutation occurred since the prior advisor pass.",)
+        assert "current evidence identity" in second_arguments.problem_summary.lower()
+        assert "prior semantic repair evidence identity" in second_arguments.problem_summary.lower()
 
     @staticmethod
     def _wired_source_only_state() -> CompositionState:
@@ -6491,12 +6492,7 @@ class TestComposerAvailabilityAndBadRequest:
             monkeypatch.setattr("elspeth.web.composer.provider_gateway._litellm_acompletion", fail_completion)
             if call_path == "advisor":
                 call = service._advisor_checkpoint._call_advisor_with_audit(
-                    {
-                        "trigger": "proactive_security_safety",
-                        "problem_summary": "Need guidance.",
-                        "recent_errors": [],
-                        "attempted_actions": [],
-                    },
+                    advisor_request(problem_summary="Need guidance."),
                     recorder=recorder,
                 )
             else:

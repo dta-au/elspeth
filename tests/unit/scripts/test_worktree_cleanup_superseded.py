@@ -42,7 +42,7 @@ def repo(tmp_path: Path) -> Path:
     for branch in ("landed", "reimpl", "unlisted", "dirty"):
         _git(main, "worktree", "add", "--quiet", "-b", branch, str(wts / branch))
         _commit(wts / branch, f"{branch}.txt")
-    _git(main, "merge", "--quiet", "--ff-only", "landed")
+    _git(main, "merge", "--quiet", "--no-ff", "--no-edit", "landed")
     (wts / "dirty" / "wip.txt").write_text("unsaved", encoding="utf-8")
     # `bare`: an unlanded branch with no worktree at all.
     _git(main, "checkout", "--quiet", "-b", "bare")
@@ -82,7 +82,7 @@ def test_without_verdicts_unlanded_branches_stay(repo: Path) -> None:
 
 def test_listed_branch_is_superseded_and_removed(repo: Path, tmp_path: Path) -> None:
     verdicts = _verdicts(tmp_path, "reimpl\tlead\tdev@abc reimplements it", "dirty\tlead\tsame", "bare\tlead\tdropped")
-    dry = _run(repo, "--superseded", str(verdicts), "--delete-branches")
+    dry = _run(repo, "--superseded", str(verdicts))
     assert dry.returncode == 0, dry.stderr
     rows = _rows(dry.stdout)
     assert rows["reimpl"] == "SUPERSEDED"
@@ -91,7 +91,21 @@ def test_listed_branch_is_superseded_and_removed(repo: Path, tmp_path: Path) -> 
     assert "superseded: verified-by lead; evidence dev@abc reimplements it" in dry.stdout
     assert (tmp_path / "wt" / "reimpl").is_dir(), "the dry run changed nothing"
 
-    done = _run(repo, "--superseded", str(verdicts), "--delete-branches", "--execute")
+    done = _run(
+        repo,
+        "--superseded",
+        str(verdicts),
+        "--delete-branches",
+        "--execute",
+        "--branch",
+        "landed",
+        "--branch",
+        "reimpl",
+        "--branch",
+        "dirty",
+        "--branch",
+        "bare",
+    )
     assert done.returncode == 0, done.stdout + done.stderr
     branches = set(_git(repo, "branch", "--format=%(refname:short)").split())
     assert not (tmp_path / "wt" / "reimpl").exists()
@@ -123,7 +137,7 @@ def test_path_filter_never_deletes_a_bare_listed_branch(repo: Path, tmp_path: Pa
         ("reimpl lead evidence", "need exactly"),
         ("reimpl\tlead\tev\textra", "need exactly"),
         ("nosuch\tlead\tev", "no local branch nosuch"),
-        ("dev\tlead\tev", None),  # accepted: dev is not protected by name, but it is the base so it is landed
+        ("dev\tlead\tev", None),  # accepted because dev is not protected by name; MAIN still keeps it
         ("release/0.1\tlead\tev", "protected branch"),
         ("integration/x\tlead\tev", "protected branch"),
         ("main\tlead\tev", "protected branch"),
@@ -146,7 +160,9 @@ def test_duplicate_verdict_is_refused(repo: Path, tmp_path: Path) -> None:
 
 
 def test_integration_branch_config_sets_the_default_base(repo: Path) -> None:
-    _git(repo, "branch", "integ", "reimpl")
+    _git(repo, "checkout", "--quiet", "-b", "integ")
+    _git(repo, "merge", "--quiet", "--no-ff", "--no-edit", "reimpl")
+    _git(repo, "checkout", "--quiet", "dev")
     _git(repo, "config", "elspeth.integrationBranch", "integ")
     result = _run(repo)
     assert result.returncode == 0, result.stderr
@@ -167,7 +183,7 @@ def test_benchmarks_cache_does_not_hold_a_tree(repo: Path, tmp_path: Path) -> No
     (landed / ".gitignore").write_text(".benchmarks/\n", encoding="utf-8")
     _git(landed, "add", ".gitignore")
     _git(landed, "commit", "--quiet", "-m", "ignore")
-    _git(repo, "merge", "--quiet", "--no-edit", "landed")
+    _git(repo, "merge", "--quiet", "--no-ff", "--no-edit", "landed")
     (landed / ".benchmarks").mkdir()
     (landed / ".benchmarks" / "run.json").write_text("{}", encoding="utf-8")
     assert _rows(_run(repo).stdout)["landed"] == "REMOVABLE"

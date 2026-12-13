@@ -876,17 +876,8 @@ allowed_dict_patterns:
   # advisory passes append their guidance to the SAME OpenAI chat-completion
   # ``llm_messages`` list ({role, content, ...}) shared across the compose loop,
   # the same shape exemption the proof-repair entries above already carry.
-  # ``_build_checkpoint_arguments`` returns the checkpoint tool-call argument dict
-  # (heterogeneous {phase, state-derived scalars}), not reducible to a TypedDict —
-  # same rationale as ``_build_session_aware_kwargs:return`` below.
   - "src/elspeth/web/composer/composition_completion.py:CompositionCompletion._attempt_preflight_repair:llm_messages (list)"
   - "src/elspeth/web/composer/advisor_checkpoint.py:AdvisorCheckpointOwner._maybe_run_early_checkpoint:llm_messages (list)"
-  - "src/elspeth/web/composer/advisor_checkpoint.py:AdvisorCheckpointOwner._build_checkpoint_arguments:return"
-  # R2-F14 (elspeth-5403f346c0): the format-retry helper returns a COPY of that
-  # same checkpoint-argument dict with the verdict-format re-prompt appended to
-  # ``problem_summary``. Identical shape, identical rationale — it cannot be a
-  # TypedDict without ``_build_checkpoint_arguments`` becoming one first.
-  - "src/elspeth/web/composer/advisor_policy.py:advisor_arguments_with_format_reprompt:return"
   # Phase 5b Task 5 follow-on: session-aware async tool dispatch. The
   # ``arguments`` dict is Tier-3 LLM-supplied JSON; the per-handler
   # Pydantic boundary inside the tool surface validates the shape. The

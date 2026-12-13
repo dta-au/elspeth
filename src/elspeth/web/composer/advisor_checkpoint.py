@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 from openai import OpenAIError
 from pydantic import ValidationError as PydanticValidationError
@@ -61,6 +61,7 @@ from elspeth.web.composer.advisor_output import (
     parse_advisor_checkpoint_response,
     sanitize_advisor_note,
 )
+from elspeth.web.composer.advisor_policy import advisor_request_with_format_reprompt
 from elspeth.web.composer.advisor_prompt_files import (
     UNREAD_PROMPT_FILES,
     AdvisorPromptFile,
@@ -150,6 +151,16 @@ _ADVISOR_RECENT_ERRORS_MAX_ITEMS: Final[int] = 5
 _ADVISOR_LIST_ITEM_MAX_CHARS: Final[int] = 2_000
 # Session operations whose read prompt-file facts are kept (most recent first out).
 _PROMPT_FILE_CACHE_OPERATIONS: Final[int] = 32
+
+
+def _advisor_request_from_model(arguments: RequestAdvisorHintArgumentsModel) -> _advisor_context.AdvisorContextRequest:
+    return _advisor_context.AdvisorContextRequest(
+        trigger=arguments.trigger,
+        problem_summary=arguments.problem_summary,
+        recent_errors=tuple(arguments.recent_errors),
+        attempted_actions=tuple(arguments.attempted_actions),
+        schema_excerpt=arguments.schema_excerpt,
+    )
 
 
 def _compose_deadline_time() -> float:
@@ -405,7 +416,7 @@ class AdvisorCheckpointOwner:
         # fixed system side is bounded separately by the packaged skill plus
         # load_deployment_skill's byte cap; this setting bounds the
         # LLM-controlled variable part.
-        total_chars = len(_advisor_context.build_advisor_user_message(validated.to_internal_request()))
+        total_chars = len(_advisor_context.build_advisor_user_message(_advisor_request_from_model(validated)))
         char_cap = self._settings.composer_advisor_max_prompt_tokens * _advisor_context.ADVISOR_CHARS_PER_TOKEN
         if total_chars > char_cap:
             # Nothing is raised by the cap check; the rejection it records is
@@ -449,11 +460,11 @@ class AdvisorCheckpointOwner:
         and P4 to persist the outer tool audit row before an original
         first-party exception is re-raised.
         """
-        internal_request = dict(arguments.to_internal_request())
+        internal_request = _advisor_request_from_model(arguments)
         if advisor_transcript is not None:
             if type(advisor_transcript) is not AdvisorVisibleTranscript:
                 raise TypeError("Advisor hint requires an owned visible transcript")
-            internal_request["advisor_transcript"] = advisor_transcript
+            internal_request = replace(internal_request, advisor_transcript=advisor_transcript)
         is_abandonment = arguments.trigger == ADVISOR_TRIGGER_CANNOT_COMPLETE
         if is_abandonment:
             if type(abandonment_context) is not AdvisorAbandonmentReview:
@@ -462,7 +473,7 @@ class AdvisorCheckpointOwner:
                 advisor_transcript is None or advisor_transcript.binding != abandonment_context.transcript_binding
             ):
                 raise InvariantError("Abandonment review differs from the actual visible transcript")
-            internal_request["abandonment_context"] = abandonment_context
+            internal_request = replace(internal_request, abandonment_context=abandonment_context)
         elif abandonment_context is not None:
             raise InvariantError("Proactive advice cannot acquire an abandonment review")
         attempt_call_offset = len(recorder.llm_calls) if recorder is not None else 0
@@ -476,8 +487,11 @@ class AdvisorCheckpointOwner:
                     self._settings.composer_advisor_max_prompt_tokens * _advisor_context.ADVISOR_CHARS_PER_TOKEN,
                     await self._advisor_prompt_files(current_state, session_operation_context),
                 )
-                internal_request["schema_excerpt"] = "".join(part.text for part in summary.values)
-                internal_request["_elspeth_advisor_summary_parts"] = summary
+                internal_request = replace(
+                    internal_request,
+                    schema_excerpt="".join(part.text for part in summary.values),
+                    summary_parts=summary,
+                )
             guidance, metadata = await self._call_advisor_with_audit(
                 internal_request,
                 recorder=recorder,
@@ -527,7 +541,7 @@ class AdvisorCheckpointOwner:
 
     async def _call_advisor_with_audit_body(
         self,
-        arguments: Mapping[str, Any],
+        arguments: _advisor_context.AdvisorContextRequest,
         *,
         recorder: BufferingRecorder | None,
         timeout: float | None = None,
@@ -572,7 +586,7 @@ class AdvisorCheckpointOwner:
         if continuation_budget is not None:
             max_completion = min(max_completion, continuation_budget.policy.max_completion_tokens)
 
-        trigger = cast(str, arguments["trigger"])
+        trigger = arguments.trigger
         trigger_instructions = "\n\n" + _advisor_context.advisor_system_instructions_for_trigger(trigger)
         system_msg = self._composer_skill_text + trigger_instructions
         checkpoint_phase: AdvisorCheckpointPhase | None = None
@@ -586,14 +600,11 @@ class AdvisorCheckpointOwner:
                 checkpoint_phase = "end"
             else:
                 raise InvariantError("Structured advisor request requires an owned checkpoint trigger")
-        # Required fields (trigger, problem_summary, recent_errors,
-        # attempted_actions) are validated by _TOOL_REQUIRED_PATHS before this
-        # method runs, so direct dict access is sound. schema_excerpt is the
-        # only optional field — we test "in arguments" rather than .get() to
-        # keep the Tier-3 trust-boundary rules clean.
+        # The internal request was built from the admitted public model or by
+        # the deterministic checkpoint producer before this method runs.
         user_msg = _advisor_context.build_advisor_user_message(arguments)
         char_cap = self._settings.composer_advisor_max_prompt_tokens * _advisor_context.ADVISOR_CHARS_PER_TOKEN
-        if checkpoint_phase is None and "advisor_transcript" not in arguments and len(user_msg) > char_cap:
+        if checkpoint_phase is None and arguments.advisor_transcript is None and len(user_msg) > char_cap:
             raise InvariantError("Advisor input exceeded its admitted complete-message budget")
         # Checkpoint builders retain the complete required graph and fit only
         # optional additions. The public hint's allowance is not a graph cap.
@@ -605,8 +616,8 @@ class AdvisorCheckpointOwner:
             {"role": "user", "content": user_msg},
         ]
         if abandonment_review:
-            review = arguments["abandonment_context"]
-            if type(review) is not AdvisorAbandonmentReview:
+            review = arguments.abandonment_context
+            if review is None:
                 raise InvariantError("Advisor abandonment context lacks producer ownership")
             messages.extend(dict(message) for message in review.provider_messages())
         if self._composer_skill_text and supports_anthropic_prompt_cache_markers(advisor_model):
@@ -623,15 +634,14 @@ class AdvisorCheckpointOwner:
         if transcript is not None:
             unshaped = arguments
 
-            def bound(shaped: AdvisorVisibleTranscript) -> tuple[str, object]:
+            def bound(shaped: AdvisorVisibleTranscript) -> _advisor_context.AdvisorContextRequest:
                 # Where this request carries its transcript: its publication review, or its own argument.
-                if "publication_review" in unshaped:
-                    return "publication_review", replace(unshaped["publication_review"], transcript=shaped)
-                return "advisor_transcript", shaped
+                if unshaped.publication_review is not None:
+                    return replace(unshaped, publication_review=replace(unshaped.publication_review, transcript=shaped))
+                return replace(unshaped, advisor_transcript=shaped)
 
             def rendered(shaped: AdvisorVisibleTranscript) -> str:
-                key, value = bound(shaped)
-                return _advisor_context.build_advisor_user_message({**unshaped, key: value})
+                return _advisor_context.build_advisor_user_message(bound(shaped))
 
             sent_transcript = self._advisor_transcript_by_age(
                 transcript,
@@ -647,8 +657,7 @@ class AdvisorCheckpointOwner:
                 counts = sent_transcript.history_by_age
                 on_earlier_turn_sent(counts is not None and counts.whole + counts.request_only > 0)
             if sent_transcript is not transcript:
-                key, value = bound(sent_transcript)
-                arguments = {**unshaped, key: value}
+                arguments = bound(sent_transcript)
                 user_msg = _advisor_context.build_advisor_user_message(arguments)
         # Rendering the parts grows with the transcript: it runs in the worker
         # pool so the event loop stays free for lease renewal and polls.
@@ -922,7 +931,7 @@ class AdvisorCheckpointOwner:
     @quota_provider_calls
     async def _call_advisor_with_audit_legacy(
         self,
-        arguments: Mapping[str, Any],
+        arguments: _advisor_context.AdvisorContextRequest,
         *,
         recorder: BufferingRecorder | None,
         timeout: float | None = None,
@@ -945,7 +954,7 @@ class AdvisorCheckpointOwner:
 
     async def _call_advisor_with_audit(
         self,
-        arguments: Mapping[str, Any],
+        arguments: _advisor_context.AdvisorContextRequest,
         *,
         recorder: BufferingRecorder | None,
         timeout: float | None = None,
@@ -991,22 +1000,20 @@ class AdvisorCheckpointOwner:
         publication_review: AdvisorPublicationReview | None = None,
         advisor_transcript: AdvisorVisibleTranscript | None = None,
         prompt_files: AdvisorPromptFiles = UNREAD_PROMPT_FILES,
-    ) -> dict[str, Any]:
+    ) -> _advisor_context.AdvisorContextRequest:
         """Synthesize the (Tier-1, trusted) advisor ``arguments`` for a checkpoint.
 
-        The dict matches the shape ``build_advisor_user_message`` consumes
-        (``trigger``, ``problem_summary``, ``recent_errors``,
-        ``attempted_actions``, optional ``schema_excerpt``, optional
-        ``user_message``). Because the data is backend-produced — not
-        LLM-supplied — it deliberately BYPASSES ``_validate_advisor_arguments``
-        (which guards the Tier-3 tool boundary). A compact pipeline summary
+        The owned record carries the fields consumed by
+        ``build_advisor_user_message``. A compact pipeline summary
         (topology + node options + field contracts) is passed as
         ``schema_excerpt``.
 
-        ``user_message`` is the complete originating user turn, rendered as
-        untrusted data. END publication evidence already owns that complete
-        request, so its separate fallback is omitted rather than duplicated.
-        Required request text is not part of the optional graph-prose allowance.
+        ``user_message`` is the complete originating user turn. With no
+        publication review or visible transcript supplied, it becomes the
+        request of a visible transcript, rendered as untrusted data; END
+        publication evidence already owns the complete request, so it is not
+        added again. Required request text is not part of the optional
+        graph-prose allowance.
         """
         pipeline_summary = _advisor_context.summarize_pipeline_for_advisor(state, prompt_files)
         if publication_review is None and advisor_transcript is None and user_message is not None:
@@ -1014,24 +1021,26 @@ class AdvisorCheckpointOwner:
         # Identity covers complete evidence, before optional prose fitting.
         char_cap = self._settings.composer_advisor_max_prompt_tokens * _advisor_context.ADVISOR_CHARS_PER_TOKEN
         if phase == "early":
-            early_arguments: dict[str, Any] = {
-                "trigger": ADVISOR_TRIGGER_DETERMINISTIC_EARLY,
-                "problem_summary": (
+            early_arguments = _advisor_context.AdvisorContextRequest(
+                trigger=ADVISOR_TRIGGER_DETERMINISTIC_EARLY,
+                problem_summary=(
                     "Review this pipeline APPROACH early (it was just established). "
                     "Is the topology internally coherent? Are producer->consumer "
                     "field contracts coherent (does each node consume fields its upstream "
                     "actually emits, accounting for subtractive transforms)? Name concrete gaps."
                 ),
-                "recent_errors": [],
-                "attempted_actions": [],
-                "schema_excerpt": pipeline_summary,
-            }
+                recent_errors=(),
+                attempted_actions=(),
+                schema_excerpt=pipeline_summary,
+            )
             if advisor_transcript is not None:
-                early_arguments["advisor_transcript"] = advisor_transcript
+                early_arguments = replace(early_arguments, advisor_transcript=advisor_transcript)
             summary_parts = _advisor_context.fit_advisor_checkpoint_summary(state, early_arguments, char_cap, prompt_files)
-            early_arguments["schema_excerpt"] = "".join(part.text for part in summary_parts.values)
-            early_arguments["_elspeth_advisor_summary_parts"] = summary_parts
-            return early_arguments
+            return replace(
+                early_arguments,
+                schema_excerpt="".join(part.text for part in summary_parts.values),
+                summary_parts=summary_parts,
+            )
         review_state = advisor_review_state or _AdvisorReviewState()
         current_evidence_hash = stable_hash({"advisor_evidence": pipeline_summary})
         pass_context = ""
@@ -1059,9 +1068,9 @@ class AdvisorCheckpointOwner:
                 ]
             else:
                 attempted_actions = ["No successful pipeline mutation occurred since the prior advisor pass."]
-        end_arguments: dict[str, Any] = {
-            "trigger": ADVISOR_TRIGGER_DETERMINISTIC_END,
-            "problem_summary": (
+        end_arguments = _advisor_context.AdvisorContextRequest(
+            trigger=ADVISOR_TRIGGER_DETERMINISTIC_END,
+            problem_summary=(
                 pass_context + "Advisory review of the supplied evidence. Assess whether the visible "
                 "pipeline evidence is internally sound and whether the complete current user request, when supplied, "
                 "aligns with it. Flag any concrete visible mismatch, broken field contract, or "
@@ -1091,22 +1100,22 @@ class AdvisorCheckpointOwner:
                 "contract merely because its value or entry is withheld, and never read a "
                 "withheld entry as absent. "
             ),
-            "recent_errors": recent_errors,
-            "attempted_actions": attempted_actions,
-            "schema_excerpt": pipeline_summary,
-        }
+            recent_errors=tuple(recent_errors),
+            attempted_actions=tuple(attempted_actions),
+            schema_excerpt=pipeline_summary,
+        )
         if publication_review is not None:
             if type(publication_review) is not AdvisorPublicationReview:
                 raise TypeError("END publication review must be an owned snapshot")
-            end_arguments["publication_review"] = publication_review
+            end_arguments = replace(end_arguments, publication_review=publication_review)
         elif advisor_transcript is not None:
-            end_arguments["advisor_transcript"] = advisor_transcript
-        elif user_message is not None and user_message.strip():
-            end_arguments["user_message"] = user_message
+            end_arguments = replace(end_arguments, advisor_transcript=advisor_transcript)
         summary_parts = _advisor_context.fit_advisor_checkpoint_summary(state, end_arguments, char_cap, prompt_files)
-        end_arguments["schema_excerpt"] = "".join(part.text for part in summary_parts.values)
-        end_arguments["_elspeth_advisor_summary_parts"] = summary_parts
-        return end_arguments
+        return replace(
+            end_arguments,
+            schema_excerpt="".join(part.text for part in summary_parts.values),
+            summary_parts=summary_parts,
+        )
 
     def _advisor_blocked_result(
         self,
@@ -1592,7 +1601,7 @@ class AdvisorCheckpointOwner:
         last_response_unparseable = False
         last_failure_retryable = True
         last_request_failure: ProviderRequestFailure | None = None
-        call_arguments: dict[str, Any] = arguments
+        call_arguments: _advisor_context.AdvisorContextRequest = arguments
         format_reprompt_pending = False
         # The cap a reply of the last attempt ran out of before its verdict
         # (finish reason ``length``), read from that attempt's call record.
@@ -1650,11 +1659,11 @@ class AdvisorCheckpointOwner:
                     summary_parts = _advisor_context.fit_advisor_checkpoint_summary(state, call_arguments, char_cap, prompt_files)
                 except _advisor_context.AdvisorGraphCoverageUnavailable:
                     return graph_coverage_withheld()
-                call_arguments = {
-                    **call_arguments,
-                    "schema_excerpt": "".join(part.text for part in summary_parts.values),
-                    "_elspeth_advisor_summary_parts": summary_parts,
-                }
+                call_arguments = replace(
+                    call_arguments,
+                    schema_excerpt="".join(part.text for part in summary_parts.values),
+                    summary_parts=summary_parts,
+                )
             if continuation_budget is not None and not continuation_budget.reserve_attempt(now=_compose_deadline_time()):
                 # Withheld before this attempt went: the last call that did go keeps its rejection.
                 return continuation_withheld(provider_failure=last_request_failure)
@@ -1731,9 +1740,7 @@ class AdvisorCheckpointOwner:
                     # for size) gets a plain retry, so the pass record stays true.
                     format_reprompt_pending = first_attempt_accepted is False
                     call_arguments = (
-                        _advisor_policy.advisor_arguments_with_format_reprompt(arguments, schema_valid=False)
-                        if format_reprompt_pending
-                        else arguments
+                        advisor_request_with_format_reprompt(arguments, schema_valid=False) if format_reprompt_pending else arguments
                     )
                 else:
                     call_arguments = arguments
@@ -1794,7 +1801,7 @@ class AdvisorCheckpointOwner:
             # As for malformed text above: the re-prompt answers the first attempt's rejected text only.
             format_reprompt_pending = first_attempt_accepted is False
             call_arguments = (
-                _advisor_policy.advisor_arguments_with_format_reprompt(arguments, schema_valid=verdict.response_schema_valid is True)
+                advisor_request_with_format_reprompt(arguments, schema_valid=verdict.response_schema_valid is True)
                 if format_reprompt_pending
                 else arguments
             )

@@ -23,9 +23,15 @@ from elspeth.web.composer.pipeline_proposal import (
     PresentBase,
     composition_content_hash,
     pipeline_draft_hash,
+    reviewed_anchor_hash,
 )
 
 _STATE_ID = UUID("00000000-0000-4000-8000-000000000001")
+
+
+def test_reviewed_anchor_hash_keeps_canonical_bytes() -> None:
+    facts = {"source": {"blob_ref": "a", "fields": ["x", "x"]}, "reviewed": True}
+    assert reviewed_anchor_hash(facts) == "1f13a50c32d62f2f6b3f2453a9d93036482e6d8f957eede574b9b16e53fef7d4"
 
 
 class _StrSubclass(str):
@@ -419,7 +425,9 @@ def test_envelope_defines_no_duplicate_topology_dataclasses_or_rationale() -> No
         for name, value in vars(module).items()
         if isinstance(value, type) and value.__module__ == module.__name__ and is_dataclass(value)
     }
-    assert dataclass_names == {"AbsentBase", "PresentBase", "PipelineProposal"}
+    # The field-name guard's private entry pairs a record's field names with a reference to an existing
+    # state spec class; it carries no topology data, so it duplicates no topology type.
+    assert dataclass_names == {"AbsentBase", "PresentBase", "PipelineProposal", "_OwnedCompositionStateSectionEntry"}
     assert [field.name for field in fields(PipelineProposal)] == [
         "pipeline",
         "draft_hash",

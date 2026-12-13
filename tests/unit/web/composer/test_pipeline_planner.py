@@ -6193,6 +6193,48 @@ async def test_cancellation_during_custody_settles_then_reraises_without_proposa
 
 
 @pytest.mark.asyncio
+async def test_custody_fence_loss_leaves_a_turn_without_the_hatch_as_itself(
+    tmp_path: Path,
+    tool_context: ToolContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fence loss from custody settlement leaves the planner unconverted.
+
+    Nothing turns it into an integrity failure or a planner error, so the
+    composer worker sees the fence-loss leaf and reports the ordinary
+    lapsed-lease retry outcome. That mapping is pinned in
+    tests/unit/web/sessions/test_composer_owner_unsettled.py.
+    """
+    engine, origin = await _session_context()
+    lost = SessionOperationFenceLost(FenceLossReason.STALE_EPOCH)
+
+    async def fence_losing_finalize(*_args: Any, **_kwargs: Any) -> object:
+        raise lost
+
+    monkeypatch.setattr("elspeth.web.composer.pipeline_planner.finalize_pipeline_custody", fence_losing_finalize)
+    completion = _ScriptedCompletion(_response(("emit_pipeline_proposal", {"pipeline": _inline_pipeline(tmp_path)})))
+
+    with pytest.raises(SessionOperationFenceLost) as caught:
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            originating_message=origin,
+            custody_config=PlannerCustodyConfig(
+                data_dir=str(tmp_path),
+                session_engine=engine,
+                max_storage_per_session=1_000_000,
+                secret_service=None,
+                runtime_preflight=None,
+            ),
+        )
+
+    assert caught.value is lost
+    with engine.begin() as conn:
+        assert conn.execute(select(func.count()).select_from(composition_proposals_table)).scalar_one() == 0
+
+
+@pytest.mark.asyncio
 @pytest.mark.timing_sensitive
 async def test_real_inline_custody_returns_only_blob_id_and_ready_row(
     tmp_path: Path,

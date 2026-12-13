@@ -21,6 +21,7 @@ from elspeth.contracts.hashing import stable_hash
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer import advisor_context, provider_gateway
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
+from elspeth.web.composer.advisor_context import AdvisorContextRequest
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.chargeable_admission import ComposerChargeableAdmission
 from elspeth.web.composer.discovery_cache import tool_result_content_parts
@@ -37,6 +38,7 @@ from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.protocol import SessionServiceProtocol
 from tests.helpers.advisor_review import _TRANSCRIPT_HEADER, _section
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 from tests.unit.web.composer._helpers import _empty_state
 
 _SKILL = "Stable composer skill prefix.\n" * 80
@@ -72,8 +74,10 @@ def _owner(tmp_path: Path, model: str, *, skill: str = _SKILL) -> AdvisorCheckpo
     )
 
 
-def _arguments(trigger: str) -> dict[str, Any]:
-    return {"trigger": trigger, "problem_summary": "Inspect the actual candidate.", "recent_errors": [], "attempted_actions": []}
+def _arguments(trigger: str) -> AdvisorContextRequest:
+    return advisor_request(
+        trigger="proactive_security_safety" if trigger == "reactive" else trigger, problem_summary="Inspect the actual candidate."
+    )
 
 
 def _transport(monkeypatch: pytest.MonkeyPatch, *, creation: int = 0, read: int = 0) -> list[dict[str, Any]]:
@@ -134,11 +138,14 @@ async def test_advisor_discovery_delivery_matches_empty_offer_and_recorded_reque
     assert publication.transcript is not None
     binding = (publication.binding, publication.semantic_repair_key, publication.transcript.binding)
     full_review = publication.payload_json
-    arguments = _arguments("reactive" if mode == "hint" else ADVISOR_TRIGGER_DETERMINISTIC_END)
     if mode == "hint":
-        arguments["advisor_transcript"] = publication.transcript
+        arguments = advisor_request(
+            trigger="proactive_security_safety", problem_summary="Inspect the actual candidate.", advisor_transcript=publication.transcript
+        )
     else:
-        arguments["publication_review"] = publication
+        arguments = advisor_request(
+            trigger=ADVISOR_TRIGGER_DETERMINISTIC_END, problem_summary="Inspect the actual candidate.", publication_review=publication
+        )
     requests = _transport(monkeypatch)
     recorder = BufferingRecorder()
     await _owner(tmp_path, "openai/gpt-4.1")._call_advisor_with_audit(arguments, recorder=recorder, structured_output=mode == "publication")
@@ -153,12 +160,10 @@ async def test_advisor_discovery_delivery_matches_empty_offer_and_recorded_reque
     (event,) = delivered["events"]
     cards = json.loads(event["content"])["data"]["available"]
     (csv,) = (card for card in cards if card["name"] == "csv")
+    (stored_csv,) = (card for card in json.loads(original)["data"]["available"] if card["name"] == "csv")
+    assert any(hint["requires_tools"] for hint in stored_csv["composer_hints"])
     assert csv["composer_hints"]
-    assert all(not hint["requires_tools"] for hint in csv["composer_hints"])
-    assert any(
-        card["name"] == "csv" and any(hint["requires_tools"] for hint in card["composer_hints"])
-        for card in json.loads(original)["data"]["available"]
-    )
+    assert csv["composer_hints"] == [hint["text"] for hint in stored_csv["composer_hints"] if not hint["requires_tools"]]
     after = evidence.review_candidate(candidate="CSV is available.", request=request, current_state=state)
     assert after.transcript is not None
     assert (after.binding, after.semantic_repair_key, after.transcript.binding) == binding
