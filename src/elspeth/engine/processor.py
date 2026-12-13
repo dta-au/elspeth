@@ -97,6 +97,7 @@ if TYPE_CHECKING:
     )
     from elspeth.contracts.events import TelemetryEvent
     from elspeth.contracts.payload_store import PayloadStore
+    from elspeth.core.landscape.group_settlement import GroupBindingView
     from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
     from elspeth.engine.clock import Clock
     from elspeth.engine.coalesce_executor import CoalesceExecutor
@@ -431,6 +432,7 @@ class RowProcessor:
         collector_executor: CollectorExecutor | None = None,
         collector_on_success_map: dict[CollectorName, str] | None = None,
         group_bindings: GroupBindingRegistry | None = None,
+        settlement_bindings: GroupBindingView | None = None,
         branch_to_sink: dict[BranchName, SinkName] | None = None,
         unbound_branch_first_node: dict[BranchName, NodeID] | None = None,
         sink_names: frozenset[str] | None = None,
@@ -866,6 +868,7 @@ class RowProcessor:
             coalesce_node_ids=self._coalesce_node_ids,
             group_bindings=self._group_bindings,
             coordination_token=coordination_token,
+            settlement_bindings=settlement_bindings,
             scheduler_lease_owner=self._scheduler_lease_owner,
             live_barrier_holds=self._live_barrier_holds,
             resume_checkpoint_id=self._resume_checkpoint_id,

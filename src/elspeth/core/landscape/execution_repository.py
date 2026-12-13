@@ -99,6 +99,7 @@ from elspeth.core.landscape.model_loaders import (
 )
 from elspeth.core.landscape.row_data import CallDataResult
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
+from elspeth.core.landscape.scheduler.group_losses import group_member_witness_query
 from elspeth.core.landscape.schema import (
     aggregation_result_members_table,
     aggregation_result_outputs_table,
@@ -538,15 +539,7 @@ class ExecutionRepository:
         nesting guarantees every member of a group shares the same
         enclosing prefix, so ONE witness token is sufficient — ``None``
         means the group minted no frames at all."""
-        query = (
-            select(token_lineage_frames_table.c.token_id)
-            .where(
-                token_lineage_frames_table.c.run_id == run_id,
-                token_lineage_frames_table.c.group_id == group_id,
-            )
-            .limit(1)
-        )
-        row = self._ops.execute_fetchone(query)
+        row = self._ops.execute_fetchone(group_member_witness_query(run_id=run_id, group_id=group_id))
         return None if row is None else str(row.token_id)
 
     def member_keys_for_group(self, *, run_id: str, group_id: str) -> tuple[str, ...]:

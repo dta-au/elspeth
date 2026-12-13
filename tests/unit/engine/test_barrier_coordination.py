@@ -153,7 +153,7 @@ class RecordingScheduler:
             self.release_contexts.append(dict(release_context))
         return len(tuple(token_ids))
 
-    def list_unadopted_group_losses(self, *, run_id: str) -> list[object]:
+    def list_unadopted_group_losses(self, *, run_id: str, verify_lineage: bool = False) -> list[object]:
         return list(self.losses)
 
     def adopt_group_losses(self, **kwargs: object) -> None:
@@ -1463,6 +1463,7 @@ class TestRowUnionRecovery:
         scheduler.list_group_losses.assert_called_once_with(
             run_id="run-1",
             closer_names=frozenset({"merge"}),
+            verify_lineage=True,
         )
 
     def test_intake_pending_row_union_group_is_left_for_next_intake(self) -> None:

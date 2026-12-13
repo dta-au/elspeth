@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import json
 from collections import Counter, defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import pytest
 from sqlalchemy import and_, or_, select
-from sqlalchemy.engine import Connection, RowMapping
+from sqlalchemy.engine import Connection
 
 from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts import PipelineRow, RowResult
@@ -508,7 +508,7 @@ _AUDIT_TABLES = (
     (token_outcomes_table, "outcome_id"),
 )
 _TERMINAL_STATES = {NodeStateStatus.COMPLETED.value, NodeStateStatus.FAILED.value}
-type Ledger = dict[str, dict[str, RowMapping]]
+type Ledger = dict[str, dict[str, Mapping[Any, Any]]]
 
 
 def _ledger(run: _Run) -> Ledger:
@@ -517,7 +517,7 @@ def _ledger(run: _Run) -> Ledger:
         return {table.name: {row[key]: row for row in conn.execute(select(table)).mappings()} for table, key in _AUDIT_TABLES}
 
 
-def _parsed_error(row: RowMapping) -> dict[str, Any] | None:
+def _parsed_error(row: Mapping[Any, Any]) -> dict[str, Any] | None:
     if row["error_json"] is None:
         return None
     error = json.loads(row["error_json"])
@@ -530,7 +530,7 @@ def _assert_preserved(before: Ledger, after: Ledger, control: Ledger, *, outer_n
         # The source node ID includes the input-path hash.
         return "source_docs" if node.startswith("source_docs_") else node
 
-    def descriptor(table: str, row: RowMapping, *, include_node_cause: bool) -> tuple[object, ...]:
+    def descriptor(table: str, row: Mapping[Any, Any], *, include_node_cause: bool) -> tuple[object, ...]:
         if table == group_losses_table.name:
             return (table, row["closer_name"], row["member_key"], row["reason"], row["adopted_epoch"] is not None)
         if table == node_states_table.name:
@@ -540,7 +540,7 @@ def _assert_preserved(before: Ledger, after: Ledger, control: Ledger, *, outer_n
                 return (*state, error.get("failure_reason") if error is not None else None)
             return state
         assert table == token_outcomes_table.name
-        return (table, row["outcome"], row["path"], row["completed"])
+        return (table, row["outcome"], row["path"], row["completed"], row["error_hash"])
 
     # (a1) Every pre-cut terminal row is unchanged at its original primary key.
     for table, _key in _AUDIT_TABLES:
@@ -559,7 +559,7 @@ def _assert_preserved(before: Ledger, after: Ledger, control: Ledger, *, outer_n
         assert all(current[column] == value for column, value in row.items() if column != "status" and value is not None), ("(a2)", key)
 
     # (a3) Resume closes the expected states with the control's status and parsed error.
-    control_closures: defaultdict[str, list[RowMapping]] = defaultdict(list)
+    control_closures: defaultdict[str, list[Mapping[Any, Any]]] = defaultdict(list)
     for row in control[node_states_table.name].values():
         if row["status"] in _TERMINAL_STATES:
             control_closures[row["node_id"]].append(row)
@@ -672,5 +672,12 @@ def test_follower_consumed_members_preserve_record(tmp_path: Path, monkeypatch: 
             with pytest.raises(AssertionError) as removed:
                 _assert_preserved(before, tampered, control_rows, outer_node_id=outer_node_id)
             assert "(c)" in str(removed.value)
+
+        tampered = {name: rows.copy() for name, rows in resumed_rows.items()}
+        original = resumed_rows[outcomes][outcome_key]
+        different_hash = "0" * 16 if original["error_hash"] != "0" * 16 else "1" * 16
+        tampered[outcomes][outcome_key] = {**original, "error_hash": different_hash}
+        with pytest.raises(AssertionError, match=r"\(b\)"):
+            _assert_preserved(before, tampered, control_rows, outer_node_id=outer_node_id)
     finally:
         resumed.db.close()

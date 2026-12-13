@@ -16,7 +16,7 @@ from enum import StrEnum
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import or_, select
-from sqlalchemy.engine import Row
+from sqlalchemy.engine import Connection, Row
 
 from elspeth.contracts import (
     Checkpoint,
@@ -42,11 +42,11 @@ from elspeth.core.landscape.group_settlement import GroupBindingView, GroupSettl
 from elspeth.core.landscape.model_loaders import RunLoader
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.scheduler import BarrierJournalRepository, SchedulerEventStore, SchedulerReadModel
+from elspeth.core.landscape.scheduler.group_losses import group_member_loss_query, validated_member_loss_reasons
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
     SOURCE_COMPLETE_LIFECYCLE_STATES,
-    group_losses_table,
     group_records_table,
     node_states_table,
     run_sources_table,
@@ -58,6 +58,7 @@ from elspeth.core.landscape.schema import (
 
 if TYPE_CHECKING:
     from elspeth.core.dag import ExecutionGraph
+    from elspeth.core.dag.bound_regions import BoundRegion
     from elspeth.core.dag.group_bindings import GroupBinding
 
 _CHECKPOINT_STATE_CACHE_MAX = 16
@@ -353,7 +354,7 @@ class GroupUnsatisfiableResumeError(Exception):
 
 
 def _group_member_is_settled_or_live(
-    conn: Any,
+    conn: Connection,
     *,
     run_id: str,
     closer_name: str,
@@ -362,8 +363,8 @@ def _group_member_is_settled_or_live(
 ) -> bool:
     """The three-limb satisfiability check for one minted member (spec §8).
 
-    Lost: named in ``group_losses``. Live: a frame-bearing token with no
-    completed terminal. Arrived: a journal row for the member that was HELD
+    The caller has already checked the group's recorded losses. Live: a
+    frame-bearing token with no completed terminal. Arrived: a journal row for the member that was HELD
     at this closer's barrier — the address columns name the barrier and
     ``barrier_blocked_at`` proves the hold. The address alone is not
     arrival: ``coalesce_name`` / ``row_union_name`` / ``collector_name`` /
@@ -375,21 +376,6 @@ def _group_member_is_settled_or_live(
     or failed-group member keeps its stamp after the hold resolves, a
     diverted or dropped member never gets one (elspeth-76e936568e).
     """
-    lost = conn.execute(
-        select(group_losses_table.c.loss_id)
-        .where(
-            group_losses_table.c.run_id == run_id,
-            group_losses_table.c.closer_name == closer_name,
-            group_losses_table.c.group_id == group_id,
-            group_losses_table.c.member_key == member_key,
-            # NO adopted_epoch filter: §6.2 full-table-read discipline —
-            # adoption is a leader-memory cursor, not a truth filter.
-        )
-        .limit(1)
-    ).fetchone()
-    if lost is not None:
-        return True
-
     frames = token_lineage_frames_table
     live = conn.execute(
         select(frames.c.token_id)
@@ -469,7 +455,7 @@ def check_group_satisfiability_resumable(
     accepts on that ground.
     """
     unsatisfiable: list[UnsatisfiableGroupMember] = []
-    with db.engine.connect() as conn:
+    with db.read_only_connection() as conn:
         # --- FORK groups: roster authority is the declared branch list. ---
         fork_rows = conn.execute(
             select(token_lineage_frames_table.c.group_id, token_lineage_frames_table.c.member_key)
@@ -499,8 +485,11 @@ def check_group_satisfiability_resumable(
             sample = next(iter(bound))
             closer_name = bindings.fork_branch_closers[sample]
             roster = bindings.fork_branch_rosters[sample]
+            losses = validated_member_loss_reasons(
+                conn.execute(group_member_loss_query(run_id=run_id, closer_name=closer_name, group_id=group_id, kind=FrameKind.FORK))
+            )
             for member_key in roster:
-                if not _group_member_is_settled_or_live(
+                if member_key not in losses and not _group_member_is_settled_or_live(
                     conn, run_id=run_id, closer_name=closer_name, group_id=group_id, member_key=member_key
                 ):
                     unsatisfiable.append(
@@ -545,8 +534,11 @@ def check_group_satisfiability_resumable(
                     )
                 }
                 assert_expand_member_count(run_id=run_id, group_id=group_id, declared=int(row.member_count), minted=len(minted))
+                losses = validated_member_loss_reasons(
+                    conn.execute(group_member_loss_query(run_id=run_id, closer_name=closer_name, group_id=group_id, kind=FrameKind.EXPAND))
+                )
                 for member_key in sorted(minted):
-                    if not _group_member_is_settled_or_live(
+                    if member_key not in losses and not _group_member_is_settled_or_live(
                         conn, run_id=run_id, closer_name=closer_name, group_id=group_id, member_key=member_key
                     ):
                         unsatisfiable.append(
@@ -598,7 +590,7 @@ def _members_no_resume_can_settle(
     ]
 
 
-def group_binding_view_from_bindings(bindings: Iterable[GroupBinding]) -> GroupBindingView:
+def group_binding_view_from_bindings(bindings: Iterable[GroupBinding], *, regions: Sequence[BoundRegion] | None = None) -> GroupBindingView:
     """Project group bindings into the binding facts the settlement reads take.
 
     A FORK binding contributes every declared branch (whole-roster, ruling
@@ -629,6 +621,18 @@ def group_binding_view_from_bindings(bindings: Iterable[GroupBinding]) -> GroupB
             collector_closer_nodes[binding.closer_name] = str(binding.closer_node_id)
             if binding.policy == "require_all":
                 require_all_collectors.add(binding.closer_name)
+    enclosing_fork_closers = None
+    if regions is not None:
+        enclosing_by_node = {
+            node: region.binding for region in sorted(regions, key=lambda region: region.depth) for node in region.member_node_ids
+        }
+        enclosing_fork_closers = {
+            region.binding.closer_name: enclosing.closer_name
+            for region in regions
+            if region.binding.closer_kind in (CloserKind.COALESCE, CloserKind.COLLECTOR)
+            and (enclosing := enclosing_by_node.get(region.binding.opener_node_id)) is not None
+            and enclosing.kind is FrameKind.FORK
+        }
     return GroupBindingView(
         fork_branch_closers=fork_branch_closers,
         fork_branch_rosters=fork_branch_rosters,
@@ -636,6 +640,7 @@ def group_binding_view_from_bindings(bindings: Iterable[GroupBinding]) -> GroupB
         coalesce_closer_nodes=coalesce_closer_nodes,
         collector_closer_nodes=collector_closer_nodes,
         require_all_collectors=frozenset(require_all_collectors),
+        enclosing_fork_closers=enclosing_fork_closers,
     )
 
 
@@ -645,7 +650,7 @@ def group_binding_view_from_graph(graph: ExecutionGraph) -> GroupBindingView:
     THE single seam coupling the satisfiability gate to the DAG layer; the
     projection itself is :func:`group_binding_view_from_bindings`.
     """
-    return group_binding_view_from_bindings(graph.get_group_bindings().bindings)
+    return group_binding_view_from_bindings(graph.get_group_bindings().bindings, regions=graph.get_bound_regions())
 
 
 class RecoveryManager:

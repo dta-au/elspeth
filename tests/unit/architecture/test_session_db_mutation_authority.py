@@ -6089,17 +6089,6 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         None,
         # A shared canonical-version resume check was added above.
     ),
-    # The Landscape connection and its same-module helper only execute SELECTs.
-    # The mode-specific settlement check runs after the connection closes.
-    WriterIdentity(
-        "src/elspeth/core/checkpoint/recovery.py",
-        "check_group_satisfiability_resumable",
-        "<non-session-write-connection>",
-        "write_connection",
-        "64de0ff264c86fb6",
-        1,
-        None,
-    ),
     # MEMBER-FENCE (elspeth-43ddb79074): the three entries below moved by LINE
     # ONLY -- same symbol, same fingerprint, same domain -- because the
     # membership fence added ~200 lines above them. (Since 0.8.21 this manifest
@@ -6224,7 +6213,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "GroupLossRepository.list_unadopted_group_losses",
         "<non-session-write-connection>",
         "write_connection",
-        "96de5f8f04d0d42b",
+        "f732585b7aa48d54",
         1,
         None,
     ),
@@ -6233,7 +6222,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "GroupLossRepository.list_group_losses",
         "<non-session-write-connection>",
         "write_connection",
-        "1035402be3b32955",
+        "cef661b3bb02b1dc",
         1,
         None,
     ),
@@ -20528,7 +20517,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
         None,
         connection_escape=True,
     )
-    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 55
+    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 54
     assert export_read_transaction in _REVIEWED_NON_SESSION_CONNECTIONS
     expected_session_reachable: tuple[WriterIdentity, ...] = (
         WriterIdentity(

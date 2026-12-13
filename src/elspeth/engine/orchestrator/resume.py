@@ -973,9 +973,8 @@ class ResumeCoordinator:
         # resumed run would wedge at its closer forever (ADR-042 D4). ENTRY
         # mode accepts a member a failed inner group still owes a loss: the
         # first intake pass after the restore parks and stages it.
-        group_gate = check_group_satisfiability_resumable(
-            self._db, guarded_run_id, group_binding_view_from_graph(graph), mode=GroupSatisfiabilityMode.ENTRY
-        )
+        settlement_bindings = group_binding_view_from_graph(graph)
+        group_gate = check_group_satisfiability_resumable(self._db, guarded_run_id, settlement_bindings, mode=GroupSatisfiabilityMode.ENTRY)
         if not group_gate.check.can_resume:
             raise GroupUnsatisfiableResumeError(guarded_run_id, group_gate.unsatisfiable_members)
 
@@ -1105,11 +1104,9 @@ class ResumeCoordinator:
                 # is owed one, and only the first intake pass parks and stages
                 # it, so the run takes the processing path for it too.
                 if not has_unadopted_group_loss:
-                    has_owed_group_failure = bool(
-                        GroupSettlementReads(
-                            execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler
-                        ).failed_groups(run_id=run_id, bindings=group_binding_view_from_graph(graph), restore=factory.barrier_restore)
-                    )
+                    has_owed_group_failure = GroupSettlementReads(
+                        execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler
+                    ).has_owed_group_failure(run_id=run_id, bindings=settlement_bindings, restore=factory.barrier_restore)
             has_owed_group_work = bool(
                 pending_empty_collector_groups or collector_groups_awaiting_verdict or has_unadopted_group_loss or has_owed_group_failure
             )

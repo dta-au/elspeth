@@ -67,6 +67,7 @@ if TYPE_CHECKING:
     from elspeth.core.config import AggregationSettings
     from elspeth.core.landscape.data_flow_repository import DataFlowRepository
     from elspeth.core.landscape.execution_repository import ExecutionRepository
+    from elspeth.core.landscape.group_settlement import GroupBindingView
     from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
     from elspeth.engine.clock import Clock
     from elspeth.engine.coalesce_executor import CoalesceExecutor, CoalesceOutcome
@@ -296,6 +297,7 @@ class BarrierIntakeCoordinator:
         complete_row_union_fire: Callable[..., None] | None = None,
         released_row_union_items: Callable[..., tuple[WorkItem, ...]] | None = None,
         group_bindings: GroupBindingRegistry | None = None,
+        settlement_bindings: GroupBindingView | None = None,
         collector_executor: CollectorExecutor | None = None,
         collector_node_ids: Mapping[CollectorName, NodeID] | None = None,
         complete_collector_fire: Callable[..., None] | None = None,
@@ -309,6 +311,7 @@ class BarrierIntakeCoordinator:
         self._data_flow = data_flow
         self._execution = execution
         self._barrier_restore_reads = barrier_restore_reads
+        self._settlement_bindings = settlement_bindings
         self._aggregation_executor = aggregation_executor
         self._coalesce_executor = coalesce_executor
         self._nav = nav
@@ -618,13 +621,16 @@ class BarrierIntakeCoordinator:
                 continue
             enclosing = self._settlement.enclosing_frame(
                 run_id=self._run_id,
-                opener_token_id=self._settlement.opener_token_id(run_id=self._run_id, group_id=group_id),
+                group_id=group_id,
                 closer_for_frame=self._registered_closer_for_frame,
             )
             if enclosing is None:
                 continue
             frame, enclosing_closer = enclosing
-            lost = self._settlement.lost_members(run_id=self._run_id, closer_name=enclosing_closer, group_id=frame.group_id)
+            self._escalated_member_token_id(failed_group_id=group_id, enclosing=frame)
+            lost = self._settlement.lost_members(
+                run_id=self._run_id, closer_name=enclosing_closer, group_id=frame.group_id, kind=frame.kind
+            )
             if frame.member_key not in lost:
                 owed += 1
         return owed
@@ -1381,7 +1387,7 @@ class BarrierIntakeCoordinator:
         dispositions: list[BarrierIntakeDisposition] = []
         if self._coalesce_executor is None and self._row_union_executor is None and self._collector_executor is None:
             return dispositions
-        losses = self._scheduler.list_unadopted_group_losses(run_id=self._run_id)
+        losses = self._scheduler.list_unadopted_group_losses(run_id=self._run_id, verify_lineage=True)
         if not losses:
             return dispositions
         if ctx is not None and shutdown_requested(ctx.shutdown_event):
@@ -1551,10 +1557,10 @@ class BarrierIntakeCoordinator:
         reason is not used by staging.
         """
         self._group_failure_repark_owed = False
-        bindings = group_binding_view_from_bindings(self._group_bindings.bindings)
-        if not bindings.fork_branch_closers or not (bindings.coalesce_closer_nodes or bindings.collector_closer_nodes):
-            return
+        bindings = self._settlement_bindings or group_binding_view_from_bindings(self._group_bindings.bindings)
         if not isinstance(self._barrier_restore_reads, BarrierRestoreReadModel):
+            if not bindings.escalation_candidate_closers():
+                return
             raise OrchestrationInvariantError("Re-parking restored group failures requires the barrier restore read model")
         failed = self._settlement.failed_groups(
             run_id=self._run_id,
@@ -1726,7 +1732,7 @@ class BarrierIntakeCoordinator:
                 continue
             enclosing = self._settlement.enclosing_frame(
                 run_id=self._run_id,
-                opener_token_id=self._settlement.opener_token_id(run_id=self._run_id, group_id=group_id),
+                group_id=group_id,
                 closer_for_frame=self._registered_closer_for_frame,
             )
             if enclosing is None:
@@ -2580,6 +2586,7 @@ class BarrierRecoveryCoordinator:
             self._scheduler.list_group_losses(
                 run_id=self._run_id,
                 closer_names=frozenset(coalesce_keys),
+                verify_lineage=True,
             )
             if self._coalesce_executor is not None
             else []

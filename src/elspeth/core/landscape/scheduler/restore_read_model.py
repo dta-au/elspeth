@@ -22,12 +22,14 @@ than re-deriving the join independently.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any, Protocol
 
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, case, func, select, tuple_
+from sqlalchemy.sql import Subquery
+from sqlalchemy.sql.selectable import Exists
 
 from elspeth.contracts import (
     AggregationMemberAction,
@@ -54,6 +56,13 @@ from elspeth.core.landscape.batch_lineage import batch_retry_lineage_ids, record
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.collector_group_failure_holds import RecordedCollectorGroupFailureHold, parse_collector_group_failure_hold
 from elspeth.core.landscape.model_loaders import TokenOutcomeLoader
+from elspeth.core.landscape.scheduler.group_losses import (
+    assert_group_loss_has_frame,
+    group_loss_has_frame,
+    group_member_loss_query,
+    group_member_witness_query,
+    validated_member_loss_reasons,
+)
 from elspeth.core.landscape.schema import (
     aggregation_result_members_table,
     aggregation_result_outputs_table,
@@ -76,6 +85,7 @@ from elspeth.core.landscape.schema import (
 )
 
 _TOKEN_ID_CHUNK_SIZE = 500
+_FAILURE_CANDIDATE_BATCH_SIZE = 64
 
 
 def _recorded_coalesce_group_verdict(error_json: str) -> tuple[str, tuple[str, ...]] | None:
@@ -470,14 +480,15 @@ class BarrierRestoreReadModel:
                 released.update(str(row.closes_group_id) for row in rows)
                 if collector_names:
                     rows = snapshot.select_all(
-                        select(group_losses_table.c.closer_name, group_losses_table.c.group_id)
+                        select(group_losses_table, group_loss_has_frame(kind=FrameKind.EXPAND).label("has_frame"))
                         .where(group_losses_table.c.run_id == run_id)
                         .where(group_losses_table.c.closer_name.in_(collector_names))
                         .where(group_losses_table.c.group_id.in_(chunk))
                         .where(group_losses_table.c.adopted_epoch.isnot(None))
-                        .distinct()
                     )
-                    adopted_losses.update((str(row.closer_name), str(row.group_id)) for row in rows)
+                    for row in rows:
+                        assert_group_loss_has_frame(row._mapping)
+                        adopted_losses.add((str(row.closer_name), str(row.group_id)))
         return CollectorAdoptionHistory(
             state_token_ids=frozenset(states),
             settled_groups=frozenset(settled),
@@ -623,6 +634,7 @@ class BarrierRestoreReadModel:
         for closer_name, collector_node_id, policy in closers:
             lost = func.count(func.distinct(group_losses_table.c.member_key)).label("lost")
             adopted = func.count(group_losses_table.c.adopted_epoch).label("adopted")
+            invalid = func.sum(case((group_loss_has_frame(kind=FrameKind.EXPAND), 0), else_=1)).label("invalid")
             completed_here = (
                 select(node_states_table.c.state_id)
                 .select_from(
@@ -641,7 +653,7 @@ class BarrierRestoreReadModel:
                 .exists()
             )
             query = (
-                select(group_losses_table.c.group_id, group_records_table.c.member_count, lost, adopted)
+                select(group_losses_table.c.group_id, group_records_table.c.member_count, lost, adopted, invalid)
                 # Outer: a loss whose group has no record must reach the check
                 # below, not vanish from the answer.
                 .outerjoin(
@@ -680,6 +692,10 @@ class BarrierRestoreReadModel:
                     raise AuditIntegrityError(
                         f"group {row.group_id!r} at closer {closer_name!r} (run {run_id!r}) has {int(row.lost)} lost members "
                         f"recorded but only {int(row.member_count)} members"
+                    )
+                if int(row.invalid) > 0:
+                    raise AuditIntegrityError(
+                        f"Group {row.group_id!r} at closer {closer_name!r} in run {run_id!r} has losses without matching minted lineage frames."
                     )
                 if policy == "best_effort" and int(row.lost) == int(row.member_count):
                     continue
@@ -1005,14 +1021,95 @@ class BarrierRestoreReadModel:
         row = self._ops.execute_fetchone(query)
         return None if row is None else (str(row.collector_node_id), str(row.failure_reason))
 
-    def collector_group_failures(self, *, run_id: str) -> tuple[tuple[str, str], ...]:
-        """``(group_id, collector_node_id)`` for every recorded collector group failure in one run."""
-        query = (
-            select(collector_group_failures_table.c.group_id, collector_group_failures_table.c.collector_node_id)
-            .where(collector_group_failures_table.c.run_id == run_id)
-            .order_by(collector_group_failures_table.c.group_id)
+    def group_failure_candidates(
+        self,
+        *,
+        run_id: str,
+        coalesce_closers: frozenset[str],
+        collector_by_node: Mapping[str, str],
+        fork_branch_closers: Mapping[str, str],
+        enclosing_fork_closers: Mapping[str, str] | None,
+    ) -> Iterator[tuple[str, str]]:
+        """Yield failure keys in bounded pages, pruning already-delivered enclosing losses in SQL."""
+        failures = collector_group_failures_table
+        coalesce_candidates = (
+            select(group_losses_table.c.closer_name, group_losses_table.c.group_id)
+            .where(group_losses_table.c.run_id == run_id, group_losses_table.c.closer_name.in_(coalesce_closers))
+            .distinct()
         )
-        return tuple((str(row.group_id), str(row.collector_node_id)) for row in self._ops.execute_fetchall(query))
+        candidates = (
+            coalesce_candidates.union_all(
+                select(case(dict(collector_by_node), value=failures.c.collector_node_id), failures.c.group_id).where(
+                    failures.c.run_id == run_id, failures.c.collector_node_id.in_(collector_by_node)
+                )
+            ).subquery()
+            if collector_by_node
+            else coalesce_candidates.subquery()
+        )
+        key = tuple_(candidates.c.closer_name, candidates.c.group_id)
+        query = (
+            select(candidates.c.closer_name, candidates.c.group_id)
+            .order_by(candidates.c.closer_name, candidates.c.group_id)
+            .limit(_FAILURE_CANDIDATE_BATCH_SIZE)
+        )
+        if enclosing_fork_closers:
+            query = query.where(
+                ~self._has_delivered_enclosing_loss(
+                    run_id=run_id,
+                    candidates=candidates,
+                    fork_branch_closers=fork_branch_closers,
+                    enclosing_fork_closers=enclosing_fork_closers,
+                )
+            )
+        page = self._ops.execute_fetchall(query)
+        while page:
+            for row in page:
+                yield str(row.closer_name), str(row.group_id)
+            if len(page) < _FAILURE_CANDIDATE_BATCH_SIZE:
+                return
+            page = self._ops.execute_fetchall(query.where(key > (page[-1].closer_name, page[-1].group_id)))
+
+    @staticmethod
+    def _has_delivered_enclosing_loss(
+        *, run_id: str, candidates: Subquery, fork_branch_closers: Mapping[str, str], enclosing_fork_closers: Mapping[str, str]
+    ) -> Exists:
+        """Prune only when the configured parent fork, its witness and the ledger agree."""
+        records = group_records_table
+        own_frame = token_lineage_frames_table.alias("failure_witness")
+        ancestor = token_lineage_frames_table.alias("ancestor_frame")
+        opener_frame = token_lineage_frames_table.alias("opener_frame")
+        enclosing_loss = group_losses_table.alias("enclosing_loss")
+        witness_token = group_member_witness_query(run_id=run_id, group_id=candidates.c.group_id).correlate(candidates).scalar_subquery()
+        parent_closer = case(dict(enclosing_fork_closers), value=candidates.c.closer_name)
+        ancestor_closer = case(dict(fork_branch_closers), value=ancestor.c.member_key)
+        return (
+            select(1)
+            .where(
+                records.c.run_id == run_id,
+                records.c.group_id == candidates.c.group_id,
+                own_frame.c.run_id == records.c.run_id,
+                own_frame.c.group_id == records.c.group_id,
+                own_frame.c.token_id == witness_token,
+                ancestor.c.run_id == own_frame.c.run_id,
+                ancestor.c.token_id == own_frame.c.token_id,
+                ancestor.c.depth < own_frame.c.depth,
+                ancestor.c.kind == FrameKind.FORK.value,
+                ancestor_closer == parent_closer,
+                opener_frame.c.run_id == records.c.run_id,
+                opener_frame.c.token_id == records.c.opener_token_id,
+                opener_frame.c.depth == ancestor.c.depth,
+                opener_frame.c.kind == ancestor.c.kind,
+                opener_frame.c.group_id == ancestor.c.group_id,
+                opener_frame.c.member_key == ancestor.c.member_key,
+                enclosing_loss.c.run_id == ancestor.c.run_id,
+                enclosing_loss.c.closer_name == parent_closer,
+                enclosing_loss.c.group_id == ancestor.c.group_id,
+                enclosing_loss.c.member_key == ancestor.c.member_key,
+                group_loss_has_frame(enclosing_loss, kind=FrameKind.FORK),
+            )
+            .correlate(candidates)
+            .exists()
+        )
 
     def get_completed_group_ids_for_nodes(
         self,
@@ -1116,16 +1213,8 @@ class BarrierRestoreReadModel:
         unification). No dual read — the join predecessor is gone, not kept
         alongside this as a second path.
         """
-        query = (
-            select(group_losses_table.c.loss_id)
-            .where(
-                group_losses_table.c.run_id == run_id,
-                group_losses_table.c.closer_name == closer_name,
-                group_losses_table.c.group_id == group_id,
-            )
-            .limit(1)
-        )
-        return self._ops.execute_fetchone(query) is not None
+        query = group_member_loss_query(run_id=run_id, closer_name=closer_name, group_id=group_id, kind=FrameKind.FORK)
+        return bool(validated_member_loss_reasons(self._ops.execute_fetchall(query)))
 
     def has_group_member_loss(self, *, run_id: str, closer_name: str, group_id: str, member_key: str) -> bool:
         """Return whether the durable group_losses ledger records THIS member's loss.
@@ -1139,17 +1228,10 @@ class BarrierRestoreReadModel:
         ``_pending`` state carries no history of losses recorded before
         open, after close, or across a takeover.
         """
-        query = (
-            select(group_losses_table.c.loss_id)
-            .where(
-                group_losses_table.c.run_id == run_id,
-                group_losses_table.c.closer_name == closer_name,
-                group_losses_table.c.group_id == group_id,
-                group_losses_table.c.member_key == member_key,
-            )
-            .limit(1)
+        query = group_member_loss_query(run_id=run_id, closer_name=closer_name, group_id=group_id).where(
+            group_losses_table.c.member_key == member_key
         )
-        return self._ops.execute_fetchone(query) is not None
+        return bool(validated_member_loss_reasons(self._ops.execute_fetchall(query)))
 
     def get_group_member_losses(self, *, run_id: str, closer_name: str, group_id: str) -> dict[str, str]:
         """member_key -> reason for EVERY recorded loss of one bound group,
@@ -1165,13 +1247,8 @@ class BarrierRestoreReadModel:
         wins (``record_group_loss`` is idempotent on the natural key), so
         one reason per member_key.
         """
-        query = select(group_losses_table.c.member_key, group_losses_table.c.reason).where(
-            group_losses_table.c.run_id == run_id,
-            group_losses_table.c.closer_name == closer_name,
-            group_losses_table.c.group_id == group_id,
-        )
-        rows = self._ops.execute_fetchall(query)
-        return {str(row.member_key): str(row.reason) for row in rows}
+        query = group_member_loss_query(run_id=run_id, closer_name=closer_name, group_id=group_id, kind=FrameKind.EXPAND)
+        return validated_member_loss_reasons(self._ops.execute_fetchall(query))
 
     def find_failed_unrouted_terminal_token_ids(self, run_id: str, token_ids: Sequence[str]) -> frozenset[str]:
         """Token ids holding terminal ``(FAILURE, UNROUTED)`` outcomes.

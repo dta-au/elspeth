@@ -28,8 +28,8 @@ a loss owed to an enclosing expand member is not one staging is sure to write.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass, field
 from functools import partial
 from typing import TYPE_CHECKING
 
@@ -80,8 +80,13 @@ class GroupBindingView:
     coalesce_closer_nodes: Mapping[str, str]
     collector_closer_nodes: Mapping[str, str]
     require_all_collectors: frozenset[str]
+    # Direct repository callers may have bindings without a graph's computed regions.
+    enclosing_fork_closers: Mapping[str, str] | None = None
+    fork_rosters_by_closer: Mapping[str, tuple[str, ...]] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
+        rosters = {self.fork_branch_closers[branch]: roster for branch, roster in self.fork_branch_rosters.items()}
+        object.__setattr__(self, "fork_rosters_by_closer", rosters)
         freeze_fields(
             self,
             "fork_branch_closers",
@@ -89,7 +94,17 @@ class GroupBindingView:
             "scope_opener_closers",
             "coalesce_closer_nodes",
             "collector_closer_nodes",
+            "enclosing_fork_closers",
+            "fork_rosters_by_closer",
         )
+
+    def escalation_candidate_closers(self) -> frozenset[str]:
+        """Closers whose failure can owe a loss to an enclosing bound fork."""
+        if self.enclosing_fork_closers is not None:
+            return frozenset(self.enclosing_fork_closers)
+        possible = frozenset(self.coalesce_closer_nodes) | frozenset(self.collector_closer_nodes)
+        fork_closers = frozenset(self.fork_branch_closers.values())
+        return frozenset(closer for closer in possible if fork_closers - {closer})
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,11 +131,13 @@ class GroupSettlementReads:
         self._data_flow = data_flow
         self._scheduler = scheduler
 
-    def lost_members(self, *, run_id: str, closer_name: str, group_id: str) -> frozenset[str]:
+    def lost_members(self, *, run_id: str, closer_name: str, group_id: str, kind: FrameKind) -> frozenset[str]:
         """Every member of one group named in ``group_losses`` at its closer, adopted or not."""
         return frozenset(
             loss.member_key
-            for loss in self._scheduler.list_group_losses(run_id=run_id, closer_names=frozenset({closer_name}), group_id=group_id)
+            for loss in self._scheduler.list_group_losses(
+                run_id=run_id, closer_names=frozenset({closer_name}), group_id=group_id, verify_lineage=True, frame_kind=kind
+            )
         )
 
     def roster_settled(self, *, run_id: str, closer_name: str, group_id: str, kind: FrameKind, fork_roster: tuple[str, ...]) -> bool:
@@ -144,7 +161,7 @@ class GroupSettlementReads:
                     f"DISTINCT token_lineage_frames.member_key count={len(roster)}."
                 )
             assert_expand_member_count(run_id=run_id, group_id=group_id, declared=record.member_count, minted=len(roster))
-        settled_members = self.lost_members(run_id=run_id, closer_name=closer_name, group_id=group_id)
+        settled_members = self.lost_members(run_id=run_id, closer_name=closer_name, group_id=group_id, kind=kind)
         for member_key in roster:
             if member_key in settled_members:
                 continue
@@ -185,11 +202,20 @@ class GroupSettlementReads:
             raise AuditIntegrityError(
                 f"Escalation for failed group {failed_group_id!r} (run {run_id!r}): the live token at the "
                 f"enclosing frame {enclosing!r} is {resolved!r}, but the failed group's opener is "
-                f"{opener_token_id!r} — a successor was minted at that frame by a group the ledger says failed."
+                f"{opener_token_id!r}; the opener and the minted lineage disagree."
             )
         return resolved
 
     def failed_groups(self, *, run_id: str, bindings: GroupBindingView, restore: BarrierRestoreReadModel) -> tuple[FailedGroup, ...]:
+        """Read the current set of failed groups that need re-parking at intake."""
+        return tuple(self._iter_failed_groups(run_id=run_id, bindings=bindings, restore=restore))
+
+    def has_owed_group_failure(self, *, run_id: str, bindings: GroupBindingView, restore: BarrierRestoreReadModel) -> bool:
+        """Stop at the first failed group whose enclosing member is owed a loss."""
+        candidates = self._iter_failed_groups(run_id=run_id, bindings=bindings, restore=restore)
+        return next(candidates, None) is not None
+
+    def _iter_failed_groups(self, *, run_id: str, bindings: GroupBindingView, restore: BarrierRestoreReadModel) -> Iterator[FailedGroup]:
         """Every failed bound group whose enclosing bound member has no loss yet.
 
         Candidates come from the failure evidence itself: the losses recorded
@@ -202,16 +228,18 @@ class GroupSettlementReads:
                 row, its loss names a closer that is not the group's own, or
                 the token at its enclosing frame is not its opener.
         """
-        candidates: set[tuple[str, str]] = {
-            (loss.closer_name, loss.group_id)
-            for loss in self._scheduler.list_group_losses(run_id=run_id, closer_names=frozenset(bindings.coalesce_closer_nodes))
-        }
-        collector_by_node = {node_id: closer_name for closer_name, node_id in bindings.collector_closer_nodes.items()}
-        for group_id, node_id in restore.collector_group_failures(run_id=run_id):
-            if node_id in collector_by_node:
-                candidates.add((collector_by_node[node_id], group_id))
-        failed: list[FailedGroup] = []
-        for closer_name, group_id in sorted(candidates):
+        candidate_closers = bindings.escalation_candidate_closers()
+        if not candidate_closers:
+            return
+        candidates = restore.group_failure_candidates(
+            run_id=run_id,
+            coalesce_closers=candidate_closers.intersection(bindings.coalesce_closer_nodes),
+            collector_by_node={node: name for name, node in bindings.collector_closer_nodes.items() if name in candidate_closers},
+            fork_branch_closers=bindings.fork_branch_closers,
+            enclosing_fork_closers=bindings.enclosing_fork_closers,
+        )
+        closer_for_frame = partial(self._frame_closer, run_id=run_id, bindings=bindings, restore=restore)
+        for closer_name, group_id in candidates:
             record = self._execution.get_group_record(run_id=run_id, group_id=group_id)
             if record is None:
                 raise AuditIntegrityError(
@@ -223,16 +251,6 @@ class GroupSettlementReads:
                     f"Failure evidence for group {group_id!r} (run {run_id!r}) is recorded at closer {closer_name!r}, "
                     f"but the group's bound closer is {own_closer!r}."
                 )
-            enclosing = self.enclosing_frame(
-                run_id=run_id,
-                opener_token_id=record.opener_token_id,
-                closer_for_frame=partial(self._frame_closer, run_id=run_id, bindings=bindings, restore=restore),
-            )
-            if enclosing is None or enclosing[0].kind is not FrameKind.FORK:
-                continue
-            frame, enclosing_closer = enclosing
-            if frame.member_key in self.lost_members(run_id=run_id, closer_name=enclosing_closer, group_id=frame.group_id):
-                continue
             if not self._closed_without_release(
                 run_id=run_id, closer_name=closer_name, group_id=group_id, kind=record.kind, bindings=bindings, restore=restore
             ):
@@ -246,9 +264,15 @@ class GroupSettlementReads:
                 restore=restore,
             ):
                 continue
+            enclosing = self.enclosing_frame(run_id=run_id, group_id=group_id, closer_for_frame=closer_for_frame)
+            if enclosing is None or enclosing[0].kind is not FrameKind.FORK:
+                continue
+            frame, enclosing_closer = enclosing
             self.escalated_member_token(run_id=run_id, failed_group_id=group_id, enclosing=frame)
-            failed.append(FailedGroup(closer_name=closer_name, group_id=group_id, enclosing=frame, enclosing_closer_name=enclosing_closer))
-        return tuple(failed)
+            if frame.member_key not in self.lost_members(
+                run_id=run_id, closer_name=enclosing_closer, group_id=frame.group_id, kind=frame.kind
+            ):
+                yield FailedGroup(closer_name=closer_name, group_id=group_id, enclosing=frame, enclosing_closer_name=enclosing_closer)
 
     def member_recoverable(
         self, *, run_id: str, bindings: GroupBindingView, restore: BarrierRestoreReadModel, member: LineageFrame
@@ -287,13 +311,6 @@ class GroupSettlementReads:
                     f"Group {record.group_id!r} (run {run_id!r}) is reached twice while walking down from member "
                     f"{member!r}; lineage frames cannot form a cycle."
                 )
-            enclosing = self.enclosing_frame(
-                run_id=run_id,
-                opener_token_id=record.opener_token_id,
-                closer_for_frame=partial(self._frame_closer, run_id=run_id, bindings=bindings, restore=restore),
-            )
-            if enclosing is None or enclosing[0] != member:
-                continue
             kind = FrameKind(record.kind)
             closer_name = self._group_closer(run_id=run_id, group_id=record.group_id, kind=kind, bindings=bindings, restore=restore)
             if closer_name is None:
@@ -302,15 +319,26 @@ class GroupSettlementReads:
                 run_id=run_id, closer_name=closer_name, group_id=record.group_id, kind=kind, bindings=bindings, restore=restore
             ):
                 continue
-            self.escalated_member_token(run_id=run_id, failed_group_id=record.group_id, enclosing=member)
-            if self._failure_on_record(
+            recorded_failure = self._failure_on_record(
                 run_id=run_id,
                 closer_name=closer_name,
                 group_id=record.group_id,
                 declared=record.member_count,
                 bindings=bindings,
                 restore=restore,
-            ):
+            )
+            # Empty expansions settle through the opener's filter disposition.
+            if kind is FrameKind.EXPAND and record.member_count == 0:
+                continue
+            enclosing = self.enclosing_frame(
+                run_id=run_id,
+                group_id=record.group_id,
+                closer_for_frame=partial(self._frame_closer, run_id=run_id, bindings=bindings, restore=restore),
+            )
+            if enclosing is None or enclosing[0] != member:
+                continue
+            self.escalated_member_token(run_id=run_id, failed_group_id=record.group_id, enclosing=member)
+            if recorded_failure:
                 return True
             if self.all_lost_collector_owes_verdict(closer_name=closer_name, record=record, bindings=bindings, restore=restore):
                 return True
@@ -335,7 +363,7 @@ class GroupSettlementReads:
             return False
         roster = frozenset(self._execution.member_keys_for_group(run_id=record.run_id, group_id=record.group_id))
         return (
-            self.lost_members(run_id=record.run_id, closer_name=closer_name, group_id=record.group_id) == roster
+            self.lost_members(run_id=record.run_id, closer_name=closer_name, group_id=record.group_id, kind=FrameKind.EXPAND) == roster
             and restore.collector_group_failure_node(run_id=record.run_id, group_id=record.group_id) is None
             and not restore.has_completed_group_for_node(
                 run_id=record.run_id, node_id=bindings.collector_closer_nodes[closer_name], group_id=record.group_id
@@ -393,14 +421,22 @@ class GroupSettlementReads:
                 )
             # The opener's filter disposition owns the enclosing member's loss.
             return not empty_expansion
-        return bool(self.lost_members(run_id=run_id, closer_name=closer_name, group_id=group_id))
+        return bool(self.lost_members(run_id=run_id, closer_name=closer_name, group_id=group_id, kind=FrameKind.FORK))
 
     def enclosing_frame(
-        self, *, run_id: str, opener_token_id: str, closer_for_frame: Callable[[LineageFrame], str | None]
+        self, *, run_id: str, group_id: str, closer_for_frame: Callable[[LineageFrame], str | None]
     ) -> tuple[LineageFrame, str] | None:
-        """The innermost bound frame the group's opener carries, with its closer; ``None`` for an outermost group."""
-        path = self._data_flow.load_lineage_paths(run_id, [opener_token_id])[opener_token_id]
-        for frame in reversed(path):
+        """Derive the enclosing bound frame from an independent minted member's path."""
+        witness = self._execution.any_member_token_for_group(run_id=run_id, group_id=group_id)
+        if witness is None:
+            raise AuditIntegrityError(f"Escalation for group {group_id!r} in run {run_id!r} found no minted lineage witness.")
+        path = self._data_flow.load_lineage_paths(run_id, [witness])[witness]
+        depth = next((index for index, frame in enumerate(path) if frame.group_id == group_id), None)
+        if depth is None:
+            raise AuditIntegrityError(
+                f"Escalation for group {group_id!r} in run {run_id!r}: witness token {witness!r} lacks the group's lineage frame."
+            )
+        for frame in reversed(path[:depth]):
             closer_name = closer_for_frame(frame)
             if closer_name is not None:
                 return frame, closer_name
@@ -439,7 +475,6 @@ class GroupSettlementReads:
 
 def _fork_roster(bindings: GroupBindingView, closer_name: str) -> tuple[str, ...]:
     """The declared branch roster of one fork-bound closer."""
-    for branch, roster in sorted(bindings.fork_branch_rosters.items()):
-        if bindings.fork_branch_closers[branch] == closer_name:
-            return roster
-    raise AuditIntegrityError(f"No declared fork roster binds closer {closer_name!r}.")
+    if closer_name not in bindings.fork_rosters_by_closer:
+        raise AuditIntegrityError(f"No declared fork roster binds closer {closer_name!r}.")
+    return bindings.fork_rosters_by_closer[closer_name]

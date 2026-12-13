@@ -14,7 +14,7 @@ import sqlite3
 from dataclasses import replace
 
 import pytest
-from sqlalchemy import insert, update
+from sqlalchemy import delete, event, insert, select, update
 
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.checkpoint import ResumeRefusalCause
@@ -29,15 +29,16 @@ from elspeth.core.checkpoint.recovery import (
 )
 from elspeth.core.dag.group_bindings import CloserKind, GroupBinding, GroupBindingRegistry
 from elspeth.core.landscape.database import LandscapeDB
-from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.group_settlement import GroupSettlementReads
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
     collector_group_failures_table,
+    group_losses_table,
     group_records_table,
     nodes_table,
+    rows_table,
     token_lineage_frames_table,
     token_parents_table,
     token_work_items_table,
@@ -209,6 +210,21 @@ class TestForkGroups:
         gate = check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=mode)
         assert not gate.check.can_resume
         assert [m.member_key for m in gate.unsatisfiable_members] == ["path_b"]
+
+    @pytest.mark.parametrize("missing_frame", [True, False], ids=["missing-frame", "swapped-token"])
+    def test_loss_must_name_the_minted_fork_member(self, mode: GroupSatisfiabilityMode, missing_frame: bool) -> None:
+        db = make_landscape_db()
+        seed_run(db)
+        seed_fork_member(db, token_id="tok-a", member_key="path_a")
+        seed_fork_member(db, token_id="tok-b", member_key="path_b")
+        if missing_frame:
+            with db.engine.begin() as conn:
+                conn.execute(delete(token_lineage_frames_table).where(token_lineage_frames_table.c.token_id == "tok-b"))
+        seed_loss(db, member_key="path_a", token_id="tok-a", adopted_epoch=1)
+        seed_loss(db, member_key="path_b", token_id="tok-b" if missing_frame else "tok-a", adopted_epoch=None)
+
+        with pytest.raises(AuditIntegrityError, match=r"path_b.*no matching minted lineage frame"):
+            check_group_satisfiability_resumable(db, RUN_ID, _FORK_BINDINGS, mode=mode)
 
     def test_mixed_binding_within_one_group_is_integrity_error(self, mode: GroupSatisfiabilityMode) -> None:
         """Ruling 23 whole-roster: one group half-bound is corrupt config/audit state."""
@@ -552,9 +568,7 @@ class TestNestedCollectorRecovery:
             closer_name=_COLLECTOR_NAME, record=record, bindings=_NESTED_COLLECTOR, restore=factory.barrier_restore
         )
 
-    def test_missing_collector_members_still_owe_enclosing_loss(
-        self, recorded_collector_failure: LandscapeDB, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_missing_collector_members_still_owe_enclosing_loss(self, recorded_collector_failure: LandscapeDB) -> None:
         """A recorded two-member failure with both members lost is still an escalation candidate."""
         factory = make_factory(recorded_collector_failure)
         reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
@@ -568,11 +582,7 @@ class TestNestedCollectorRecovery:
             _ENCLOSING_MEMBER,
         )
 
-        def reject_arbitrary_member(self: ExecutionRepository, *, run_id: str, group_id: str) -> str | None:
-            pytest.fail(f"Restore should resolve the opener of {group_id!r} in {run_id!r} directly")
-
         intake = _nested_collector_intake(factory)
-        monkeypatch.setattr(ExecutionRepository, "any_member_token_for_group", reject_arbitrary_member)
         intake._repark_restored_group_failures()
         intake._stage_pending_escalations()
 
@@ -726,6 +736,159 @@ _NESTED_FORK_BINDINGS = GroupBindingView(
     collector_closer_nodes={},
     require_all_collectors=frozenset(),
 )
+
+
+def _seed_two_level_forks(db: LandscapeDB, *, row_id: str, open_inner: bool) -> None:
+    factory = make_factory(db)
+    leader = leader_token_for(db, RUN_ID)
+    parent = f"{row_id}-root"
+    factory.data_flow.create_token(row_id, coordination_token=leader, token_id=parent)
+    for closer, _opener, roster in _NESTED_FORKS[: 2 if open_inner else 1]:
+        group_id = f"{row_id}-{closer}"
+        outer_path = factory.data_flow.load_lineage_paths(RUN_ID, [parent])[parent]
+        ensure_fork_group_record(factory, run_id=RUN_ID, group_id=group_id, opener_token_id=parent)
+        for arm in roster:
+            factory.data_flow.create_token(
+                row_id,
+                coordination_token=leader,
+                token_id=f"{row_id}-{arm}",
+                lineage_path=(*outer_path, LineageFrame(kind=FrameKind.FORK, group_id=group_id, member_key=arm)),
+            )
+        with db.engine.begin() as conn:
+            conn.execute(
+                insert(token_parents_table),
+                [
+                    {"token_id": f"{row_id}-{arm}", "parent_token_id": parent, "run_id": RUN_ID, "ordinal": ordinal}
+                    for ordinal, arm in enumerate(roster)
+                ],
+            )
+        factory.data_flow.record_token_outcome_leader(
+            coordination_token=leader,
+            ref=TokenRef(token_id=parent, run_id=RUN_ID),
+            outcome=TerminalOutcome.TRANSIENT,
+            path=TerminalPath.FORK_PARENT,
+        )
+        parent = f"{row_id}-{roster[0]}"
+
+
+def _nested_fork_intake(factory: RecorderFactory) -> BarrierIntakeCoordinator:
+    registry = GroupBindingRegistry(
+        bindings=tuple(
+            GroupBinding(
+                kind=FrameKind.FORK,
+                opener_node_id=NodeID(f"gate::{closer}"),
+                opener_name=opener,
+                closer_node_id=NodeID(_NESTED_FORK_BINDINGS.coalesce_closer_nodes[closer]),
+                closer_name=closer,
+                closer_kind=CloserKind.COALESCE,
+                policy="require_all",
+                member_roster=roster,
+            )
+            for closer, opener, roster in _NESTED_FORKS
+        )
+    )
+    return _make_processor(factory, run_id=RUN_ID, source_node_id=SOURCE_NODE_ID, group_bindings=registry)._barrier_intake
+
+
+class TestStoredForkFailure:
+    @pytest.mark.parametrize("path", ["staging", "repark", "count"])
+    def test_group_opener_must_agree_with_its_member_witness(self, path: str) -> None:
+        db = make_landscape_db()
+        seed_run(db)
+        with db.engine.begin() as conn:
+            conn.execute(
+                insert(rows_table).values(
+                    row_id="row-2",
+                    run_id=RUN_ID,
+                    source_node_id=SOURCE_NODE_ID,
+                    row_index=1,
+                    source_row_index=1,
+                    ingest_sequence=1,
+                    source_data_hash="1" * 64,
+                    created_at=NOW,
+                )
+            )
+        _seed_two_level_forks(db, row_id="row-1", open_inner=True)
+        _seed_two_level_forks(db, row_id="row-2", open_inner=False)
+        inner = "row-1-merge_inner"
+        for arm in ("inner_a1", "inner_a2"):
+            terminalize(db, f"row-1-{arm}")
+            seed_loss(db, member_key=arm, token_id=f"row-1-{arm}", adopted_epoch=1, closer_name="merge_inner", group_id=inner)
+        with db.engine.begin() as conn:
+            conn.execute(update(group_records_table).where(group_records_table.c.group_id == inner).values(opener_token_id="row-2-outer_a"))
+
+        intake = _nested_fork_intake(make_factory(db))
+        if path != "repark":
+            intake.note_group_failed(closer_name="merge_inner", group_id=inner, reason="all_members_lost")
+        check = {
+            "staging": intake._stage_pending_escalations,
+            "repark": intake._repark_restored_group_failures,
+            "count": intake.count_parked_group_failures,
+        }[path]
+        with pytest.raises(AuditIntegrityError, match=r"enclosing frame.*opener"):
+            check()
+        with db.engine.connect() as conn:
+            assert conn.execute(select(group_losses_table.c.loss_id).where(group_losses_table.c.closer_name == "merge_outer")).all() == []
+
+    @pytest.mark.parametrize("missing_frame", [True, False], ids=["missing-frame", "swapped-token"])
+    @pytest.mark.parametrize("path", ["roster", "repark"])
+    def test_closed_roster_requires_a_minted_frame_for_each_loss(self, missing_frame: bool, path: str) -> None:
+        db = make_landscape_db()
+        seed_run(db)
+        _seed_two_level_forks(db, row_id="row-1", open_inner=True)
+        first, second = "row-1-inner_a1", "row-1-inner_a2"
+        group_id = "row-1-merge_inner"
+        if missing_frame:
+            with db.engine.begin() as conn:
+                conn.execute(
+                    delete(token_lineage_frames_table).where(
+                        token_lineage_frames_table.c.token_id == second, token_lineage_frames_table.c.group_id == group_id
+                    )
+                )
+        seed_loss(db, member_key="inner_a1", token_id=first, adopted_epoch=1, closer_name="merge_inner", group_id=group_id)
+        seed_loss(
+            db,
+            member_key="inner_a2",
+            token_id=second if missing_frame else first,
+            adopted_epoch=1,
+            closer_name="merge_inner",
+            group_id=group_id,
+        )
+        factory = make_factory(db)
+        reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
+
+        if path == "repark":
+            intake = _nested_fork_intake(factory)
+            with pytest.raises(AuditIntegrityError, match=r"inner_a2.*no matching minted lineage frame"):
+                intake._repark_restored_group_failures()
+        else:
+            with pytest.raises(AuditIntegrityError, match=r"inner_a2.*no matching minted lineage frame"):
+                reads.roster_settled(
+                    run_id=RUN_ID, closer_name="merge_inner", group_id=group_id, kind=FrameKind.FORK, fork_roster=("inner_a1", "inner_a2")
+                )
+
+    def test_flat_fork_skips_the_failure_scan(self) -> None:
+        db = make_landscape_db()
+        seed_run(db)
+        factory = make_factory(db)
+        reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
+        statement_count = 0
+
+        def count_sql(*_args: object) -> None:
+            nonlocal statement_count
+            statement_count += 1
+
+        event.listen(db.engine, "before_cursor_execute", count_sql)
+        try:
+            with db.engine.begin() as conn:
+                before_select = statement_count
+                conn.execute(select(1))
+                assert statement_count - before_select == 1
+            before_scan = statement_count
+            assert reads.failed_groups(run_id=RUN_ID, bindings=_FORK_BINDINGS, restore=factory.barrier_restore) == ()
+            assert statement_count == before_scan, "flat fork issued SQL while scanning for group failures"
+        finally:
+            event.remove(db.engine, "before_cursor_execute", count_sql)
 
 
 def _seed_nested_fork_losses(db: LandscapeDB, *, omit_losses_at: str | None = None) -> None:

@@ -18,6 +18,7 @@ test process. It is not a killed operating-system process.
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
 from collections import Counter
 from collections.abc import Callable, Sequence
@@ -25,11 +26,11 @@ from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, event, select, update
 
 import elspeth.engine.orchestrator.resume as resume_module
 from elspeth.config_loading import load_settings_from_yaml_string
@@ -47,7 +48,8 @@ from elspeth.core.config import CheckpointSettings
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.group_settlement import FailedGroup, GroupSettlementReads
+from elspeth.core.landscape.group_settlement import FailedGroup, GroupBindingView, GroupSettlementReads
+from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
     collector_group_failures_table,
@@ -1177,6 +1179,103 @@ def test_resume_skips_processing_when_every_enclosing_loss_is_already_adopted(tm
         assert _status(fresh) == RunStatus.COMPLETED_WITH_FAILURES
     finally:
         fresh["db"].close()
+
+
+def test_resume_owed_failure_query_count_is_independent_of_settled_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    shape = _HELD_NOTHING
+    monkeypatch.setattr(ValueTransform, "process", _lose(_SHAPES[shape][1], ValueTransform.process))
+
+    def decision_counts(history_size: int) -> tuple[int, int]:
+        root = tmp_path / str(history_size)
+        docs = [dict(_DOCS[0], id=index) for index in range(1, history_size + 2)]
+        env = _cut_at_last_read(root, shape, docs=docs)
+        try:
+            with env["db"].engine.begin() as conn:
+                delivered = (
+                    conn.execute(
+                        select(group_losses_table.c.loss_id)
+                        .join(
+                            group_records_table,
+                            (group_records_table.c.run_id == group_losses_table.c.run_id)
+                            & (group_records_table.c.opener_token_id == group_losses_table.c.token_id),
+                        )
+                        .where(
+                            group_losses_table.c.closer_name == "merge_outer",
+                            group_losses_table.c.reason == "group_failed",
+                            group_losses_table.c.adopted_epoch.is_not(None),
+                            group_records_table.c.kind == FrameKind.FORK.value,
+                        )
+                        .order_by(group_records_table.c.group_id.desc())
+                    )
+                    .scalars()
+                    .all()
+                )
+                assert len(delivered) == history_size + 1
+                # Leave the last candidate in search order outstanding so an
+                # unpruned scan must inspect the whole settled prefix.
+                conn.execute(delete(group_losses_table).where(group_losses_table.c.loss_id == delivered[0]))
+        finally:
+            env["db"].close()
+
+        fresh = _build(root / "cut", shape, purpose=SinkEffectExecutionPurpose.RESUME)
+        engine = fresh["db"].engine
+        statement_count = 0
+        row_count = 0
+
+        def count_sql(*_args: object) -> None:
+            nonlocal statement_count
+            statement_count += 1
+
+        def count_row(_cursor: sqlite3.Cursor, row: tuple[object, ...]) -> tuple[object, ...]:
+            nonlocal row_count
+            row_count += 1
+            return row
+
+        def observe_rows(_connection: object, cursor: sqlite3.Cursor, *_args: object) -> None:
+            # SQLite calls the row factory for each fetched row, including
+            # the entire candidate page even when the search stops early.
+            assert cursor.row_factory is None
+            cursor.row_factory = count_row
+
+        def measure_decision(decide: Callable[[], bool]) -> NoReturn:
+            event.listen(engine, "before_cursor_execute", count_sql)
+            event.listen(engine, "after_cursor_execute", observe_rows)
+            try:
+                assert decide(), "the resume decision must find the outstanding failure"
+            finally:
+                event.remove(engine, "after_cursor_execute", observe_rows)
+                event.remove(engine, "before_cursor_execute", count_sql)
+            raise _ProcessFault("observed resume decision")
+
+        class ObservedSettlementReads(GroupSettlementReads):
+            def failed_groups(
+                self, *, run_id: str, bindings: GroupBindingView, restore: BarrierRestoreReadModel
+            ) -> tuple[FailedGroup, ...]:
+                project = super().failed_groups
+                return measure_decision(lambda: bool(project(run_id=run_id, bindings=bindings, restore=restore)))
+
+            def has_owed_group_failure(self, *, run_id: str, bindings: GroupBindingView, restore: BarrierRestoreReadModel) -> bool:
+                decide = super().has_owed_group_failure
+                return measure_decision(lambda: decide(run_id=run_id, bindings=bindings, restore=restore))
+
+        try:
+            with monkeypatch.context() as observer:
+                observer.setattr(resume_module, "GroupSettlementReads", ObservedSettlementReads)
+                with pytest.raises(_ProcessFault, match="observed resume decision"):
+                    _resume(fresh)
+            assert statement_count > 0, "the SQL listener must see the resume decision"
+            assert row_count > 0, "the row counter must see the resume decision fetch results"
+            return statement_count, row_count
+        finally:
+            fresh["db"].close()
+
+    small_statements, small_rows = decision_counts(5)
+    large_statements, large_rows = decision_counts(50)
+    assert large_statements == small_statements, {
+        "statements": (small_statements, large_statements),
+        "rows": (small_rows, large_rows),
+    }
+    assert large_rows == small_rows, (small_rows, large_rows)
 
 
 def _entry_check(env: dict[str, Any]) -> Any:

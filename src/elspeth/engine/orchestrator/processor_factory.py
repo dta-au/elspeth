@@ -32,6 +32,7 @@ from elspeth.contracts.types import (
     NodeID,
     RowUnionName,
 )
+from elspeth.core.checkpoint.recovery import group_binding_view_from_graph
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.engine.barrier_coordination import BarrierJournalRestoreContext
 from elspeth.engine.orchestrator.graph_wiring import build_dag_traversal_context
@@ -479,6 +480,7 @@ def build_row_processor(
         collector_executor=collector_executor,
         collector_on_success_map=collector_on_success_map,
         group_bindings=group_bindings,
+        settlement_bindings=group_binding_view_from_graph(graph) if barrier_restore is not None else None,
         branch_to_sink=branch_to_sink,
         unbound_branch_first_node=unbound_branch_first_node,
         sink_names=frozenset(config.sinks),
