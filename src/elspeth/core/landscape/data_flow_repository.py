@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
+from sqlalchemy import select
 from sqlalchemy.engine import Connection
 from sqlalchemy.engine import Row as SQLAlchemyRow
 
@@ -65,6 +66,7 @@ from elspeth.core.landscape.model_loaders import (
     ValidationErrorLoader,
 )
 from elspeth.core.landscape.ports import LandscapeConnectionProvider
+from elspeth.core.landscape.schema import token_lineage_frames_table
 
 if TYPE_CHECKING:
     from elspeth.contracts.errors import ContractViolation
@@ -298,6 +300,12 @@ class DataFlowRepository:
     def load_lineage_paths(self, run_id: str, token_ids: Sequence[str]) -> dict[str, tuple[LineageFrame, ...]]:
         """Batch-load durable lineage paths for many tokens in one query."""
         return self.tokens.load_lineage_paths(run_id, token_ids)
+
+    def group_lineage_token_ids(self, *, run_id: str, group_id: str) -> tuple[str, ...]:
+        """Read every distinct token whose lineage carries the group."""
+        frames = token_lineage_frames_table
+        query = select(frames.c.token_id).where(frames.c.run_id == run_id, frames.c.group_id == group_id).distinct()
+        return tuple(str(row.token_id) for row in self._ops.execute_fetchall(query))
 
     def coalesce_tokens(
         self,

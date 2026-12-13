@@ -593,7 +593,12 @@ def _members_no_resume_can_settle(
     whose members all settle issues no extra query.
     """
     factory = RecorderFactory(db)
-    reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=TokenSchedulerRepository(db.engine))
+    reads = GroupSettlementReads(
+        execution=factory.execution,
+        data_flow=factory.data_flow,
+        scheduler=TokenSchedulerRepository(db.engine),
+        memoize_lineage_for_pass=True,
+    )
     return [
         member
         for member in unsatisfiable

@@ -1105,7 +1105,10 @@ class ResumeCoordinator:
                 # it, so the run takes the processing path for it too.
                 if not has_unadopted_group_loss:
                     has_owed_group_failure = GroupSettlementReads(
-                        execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler
+                        execution=factory.execution,
+                        data_flow=factory.data_flow,
+                        scheduler=factory.scheduler,
+                        memoize_lineage_for_pass=True,
                     ).has_owed_group_failure(run_id=run_id, bindings=settlement_bindings, restore=factory.barrier_restore)
             has_owed_group_work = bool(
                 pending_empty_collector_groups or collector_groups_awaiting_verdict or has_unadopted_group_loss or has_owed_group_failure

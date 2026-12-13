@@ -415,22 +415,28 @@ def test_group_loss_lineage_matches_pre_change_predicate(
         assert new == old == expected_losses
 
 
-def _measure_sqlite_read(db: LandscapeDB, path: Path, read: Callable[[], object]) -> tuple[list[tuple[object, ...]], int]:
-    captured: list[tuple[str, tuple[object, ...]]] = []
+type _SqliteRead = tuple[str, tuple[object, ...]]
+
+
+@contextmanager
+def _capture_sqlite_reads(db: LandscapeDB) -> Iterator[list[_SqliteRead]]:
+    captured: list[_SqliteRead] = []
 
     def capture(
         _conn: object, _cursor: object, statement: str, parameters: tuple[object, ...], _context: object, _executemany: bool
     ) -> None:
-        if "token_lineage_frames" in statement:
+        if statement.lstrip().upper().startswith(("SELECT", "WITH")):
             captured.append((statement, parameters))
 
     event.listen(db.engine, "before_cursor_execute", capture)
     try:
-        read()
+        yield captured
     finally:
         event.remove(db.engine, "before_cursor_execute", capture)
-    [(statement, parameters)] = captured
 
+
+def _replay_sqlite_read(conn: sqlite3.Connection, read: _SqliteRead) -> tuple[list[tuple[object, ...]], int]:
+    statement, parameters = read
     steps = 0
 
     def tick() -> int:
@@ -438,15 +444,33 @@ def _measure_sqlite_read(db: LandscapeDB, path: Path, read: Callable[[], object]
         steps += 1
         return 0
 
-    with closing(sqlite3.connect(path)) as conn:
-        expected = conn.execute(statement, parameters).fetchall()  # Warm the statement before counting.
-        conn.set_progress_handler(tick, 1)
-        try:
-            rows = conn.execute(statement, parameters).fetchall()
-        finally:
-            conn.set_progress_handler(None, 1)
+    expected = conn.execute(statement, parameters).fetchall()  # Warm the statement before counting.
+    conn.set_progress_handler(tick, 1)
+    try:
+        rows = conn.execute(statement, parameters).fetchall()
+    finally:
+        conn.set_progress_handler(None, 1)
     assert rows == expected
     return rows, steps
+
+
+def _measure_sqlite_read(db: LandscapeDB, path: Path, read: Callable[[], object]) -> tuple[list[tuple[object, ...]], int]:
+    with _capture_sqlite_reads(db) as captured:
+        read()
+    [lineage_read] = [entry for entry in captured if "token_lineage_frames" in entry[0]]
+    with closing(sqlite3.connect(path)) as conn:
+        return _replay_sqlite_read(conn, lineage_read)
+
+
+def _is_group_lineage_read(statement: str) -> bool:
+    return statement.splitlines()[0].strip() == "SELECT DISTINCT token_lineage_frames.token_id"
+
+
+def _is_group_witness_read(statement: str) -> bool:
+    return (
+        statement.splitlines()[0].strip() == "SELECT token_lineage_frames.token_id"
+        and "ORDER BY token_lineage_frames.member_key, token_lineage_frames.token_id" in statement
+    )
 
 
 def _checked_loss_vm_steps(db: LandscapeDB, path: Path) -> int:
@@ -457,6 +481,13 @@ def _checked_loss_vm_steps(db: LandscapeDB, path: Path) -> int:
     rows, steps = _measure_sqlite_read(db, path, read)
     assert [row[-1] for row in rows] == [1]
     return steps
+
+
+def _drop_group_scan_indexes(db: LandscapeDB) -> None:
+    """Recreate the pre-change index layout after measuring the current read."""
+    with db.engine.begin() as conn:
+        conn.exec_driver_sql("DROP INDEX ix_token_lineage_frames_group_member_token")
+        conn.exec_driver_sql("DROP INDEX ix_token_lineage_frames_group_kind")
 
 
 def test_checked_group_loss_read_steps_are_flat_as_branch_grows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -491,6 +522,7 @@ def test_checked_group_loss_read_steps_are_flat_as_branch_grows(tmp_path: Path, 
                 )
 
             steps.append(_checked_loss_vm_steps(db, path))
+            _drop_group_scan_indexes(db)
             with monkeypatch.context() as patch:
                 patch.setattr(group_losses, "group_loss_has_frame", _pre_change_group_loss_has_frame)
                 reference_steps.append(_checked_loss_vm_steps(db, path))
@@ -697,6 +729,13 @@ def test_group_scans_match_pre_change_queries(
                 .values({changed_field: new_value})
             )
             assert changed.rowcount == 1
+    with db.connection() as conn:
+        expected_witness = min(
+            (str(member_key), str(token_id))
+            for member_key, token_id in conn.execute(
+                select(frames.c.member_key, frames.c.token_id).where(frames.c.run_id == RUN_ID, frames.c.group_id == "inner-group")
+            )
+        )[1]
     factory = RecorderFactory(db)
 
     def read() -> tuple[str | None, list[tuple[str, str]]]:
@@ -708,7 +747,7 @@ def test_group_scans_match_pre_change_queries(
     with _pre_change_group_scan_queries(monkeypatch):
         reference = read()
     candidates = [] if changed_field is None else [("inner", "inner-group")]
-    assert read() == reference == ("a-desc-00", candidates)
+    assert read() == reference == (expected_witness, candidates)
 
 
 @pytest.mark.parametrize("site", ["member-witness", "release-roster", "delivered-witness"])
@@ -730,10 +769,7 @@ def test_group_scan_steps_are_flat_as_branch_grows(tmp_path: Path, monkeypatch: 
 
             _, count = _measure_sqlite_read(db, path, read)
             steps.append(count)
-            # Recreate the pre-change index layout for the negative control.
-            with db.engine.begin() as conn:
-                conn.exec_driver_sql("DROP INDEX ix_token_lineage_frames_group_member_token")
-                conn.exec_driver_sql("DROP INDEX ix_token_lineage_frames_group_kind")
+            _drop_group_scan_indexes(db)
             with _pre_change_group_scan_queries(monkeypatch):
                 _, count = _measure_sqlite_read(db, path, read)
             reference_steps.append(count)

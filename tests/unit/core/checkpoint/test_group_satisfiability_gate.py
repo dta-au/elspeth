@@ -11,7 +11,10 @@ refuse (ADR-020 batch posture, made structural).
 from __future__ import annotations
 
 import sqlite3
+from collections import Counter
+from contextlib import closing
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -31,7 +34,7 @@ from elspeth.core.checkpoint.recovery import (
 from elspeth.core.dag.group_bindings import CloserKind, GroupBinding, GroupBindingRegistry
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.group_settlement import GroupSettlementReads
+from elspeth.core.landscape.group_settlement import FailedGroup, GroupSettlementReads
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
@@ -57,6 +60,7 @@ from tests.fixtures.group_lineage import (
     OPENER_NODE_ID,
     RUN_ID,
     SOURCE_NODE_ID,
+    ensure_expand_group_record,
     ensure_fork_group_record,
     payload_json,
     seed_expand_group,
@@ -66,6 +70,13 @@ from tests.fixtures.group_lineage import (
     terminalize,
 )
 from tests.fixtures.landscape import leader_member_token, leader_token_for, make_factory, make_landscape_db
+from tests.unit.core.landscape.test_scheduler_repository_group_losses import (
+    _capture_sqlite_reads,
+    _is_group_lineage_read,
+    _is_group_witness_read,
+    _replay_sqlite_read,
+    _SqliteRead,
+)
 from tests.unit.engine.test_processor import _make_processor
 
 # These fixtures exercise the ordinary settlement checks in both modes.
@@ -444,9 +455,12 @@ def empty_nested_collector() -> LandscapeDB:
     return db
 
 
-def _seed_nested_collector(*, member_count: int, terminal_opener: bool = True) -> tuple[LandscapeDB, list[str]]:
+def _seed_nested_collector(
+    *, member_count: int, terminal_opener: bool = True, db: LandscapeDB | None = None
+) -> tuple[LandscapeDB, list[str]]:
     """A bound collector inside path_a, with no enclosing loss or collector node completion."""
-    db = make_landscape_db()
+    if db is None:
+        db = make_landscape_db()
     seed_run(db)
     members = seed_expand_group(db, member_count=member_count)
     seed_fork_member(db, token_id="tok-b", member_key="path_b")
@@ -1105,6 +1119,240 @@ class TestNestedForkRecovery:
             ("merge_deep_x", "deep_x2"),
             ("merge_inner", "inner_a1"),
         ]
+
+
+def _advance_lineage_depth(db: LandscapeDB, *, token_id: str, depth: int) -> None:
+    frames = token_lineage_frames_table
+    with db.engine.begin() as conn:
+        changed = conn.execute(
+            update(frames).where(frames.c.run_id == RUN_ID, frames.c.token_id == token_id, frames.c.depth == depth).values(depth=depth + 1)
+        )
+        assert changed.rowcount == 1
+
+
+@pytest.mark.parametrize("target", ["clean", "witness", "other-member"])
+def test_entry_checks_lineage_of_group_awaiting_its_first_loss(target: str) -> None:
+    with make_landscape_db() as db:
+        _seed_nested_fork_losses(db, omit_losses_at="merge_inner")
+        group_id = "fork-merge_inner"
+        with db.connection() as conn:
+            for ledger in (group_losses_table, collector_group_failures_table):
+                assert (
+                    conn.execute(select(ledger.c.group_id).where(ledger.c.run_id == RUN_ID, ledger.c.group_id == group_id)).first() is None
+                )
+        factory = make_factory(db)
+        assert factory.execution.any_member_token_for_group(run_id=RUN_ID, group_id=group_id) == "deep_x1"
+
+        def entry() -> None:
+            gate = check_group_satisfiability_resumable(db, RUN_ID, _NESTED_FORK_BINDINGS, mode=GroupSatisfiabilityMode.ENTRY)
+            assert gate.check.can_resume, gate.check.reason
+            assert gate.unsatisfiable_members == ()
+
+        if target == "clean":
+            entry()
+        else:
+            token_id, depth = ("deep_x1", 2) if target == "witness" else ("inner_a2", 1)
+            _advance_lineage_depth(db, token_id=token_id, depth=depth)
+            with pytest.raises(AuditIntegrityError, match=rf"{token_id!r}.*non-dense depths"):
+                entry()
+
+
+@pytest.mark.parametrize("target", ["clean", "witness", "other-member"])
+@pytest.mark.parametrize("reader", ["entry", "owed", "failed", "parked", "staging"])
+def test_failed_group_readers_check_member_lineage(nested_collector: tuple[LandscapeDB, list[str]], reader: str, target: str) -> None:
+    db, members = nested_collector
+    _lose_collector_members(db, members)
+    _record_collector_failure(db, CollectorGroupFailureReason.COLLECTOR_MISSING_MEMBERS)
+    factory = make_factory(db)
+    assert factory.execution.any_member_token_for_group(run_id=RUN_ID, group_id=EXPAND_GROUP) == members[0]
+    reads = GroupSettlementReads(execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler)
+    intake = _nested_collector_intake(factory)
+    intake.note_group_failed(closer_name=_COLLECTOR_NAME, group_id=EXPAND_GROUP, reason="all_members_lost")
+
+    def read() -> None:
+        if reader == "entry":
+            gate = check_group_satisfiability_resumable(db, RUN_ID, _NESTED_COLLECTOR, mode=GroupSatisfiabilityMode.ENTRY)
+            assert gate.check.can_resume and gate.unsatisfiable_members == ()
+        elif reader == "owed":
+            assert reads.has_owed_group_failure(run_id=RUN_ID, bindings=_NESTED_COLLECTOR, restore=factory.barrier_restore)
+        elif reader == "failed":
+            assert reads.failed_groups(run_id=RUN_ID, bindings=_NESTED_COLLECTOR, restore=factory.barrier_restore) == (
+                FailedGroup(
+                    closer_name=_COLLECTOR_NAME, group_id=EXPAND_GROUP, enclosing=_ENCLOSING_MEMBER, enclosing_closer_name="merger"
+                ),
+            )
+        elif reader == "parked":
+            assert intake.count_parked_group_failures() == 1
+        else:
+            intake._stage_pending_escalations()
+            (loss,) = factory.scheduler.list_group_losses(
+                run_id=RUN_ID, closer_names=frozenset({"merger"}), group_id=FORK_GROUP, verify_lineage=True, frame_kind=FrameKind.FORK
+            )
+            assert (loss.member_key, loss.token_id, loss.reason) == ("path_a", "tok-opener", "group_failed")
+
+    if target == "clean":
+        read()
+    else:
+        token_id = members[0] if target == "witness" else members[1]
+        _advance_lineage_depth(db, token_id=token_id, depth=1)
+        with pytest.raises(AuditIntegrityError, match=rf"{token_id!r}.*non-dense depths"):
+            read()
+        assert not factory.scheduler.list_group_losses(
+            run_id=RUN_ID, closer_names=frozenset({"merger"}), group_id=FORK_GROUP, verify_lineage=True, frame_kind=FrameKind.FORK
+        )
+
+
+@pytest.mark.parametrize("lineage", ["dense", "non-dense"])
+def test_escalation_checks_lineage_minted_after_parked_count(lineage: str) -> None:
+    with make_landscape_db() as db:
+        seed_run(db)
+        _seed_two_level_forks(db, row_id="row-1", open_inner=True)
+        factory = make_factory(db)
+        intake = _nested_fork_intake(factory)
+        group_id = "row-1-merge_inner"
+        intake.note_group_failed(closer_name="merge_inner", group_id=group_id, reason="all_members_lost")
+        assert intake.count_parked_group_failures() == 1
+        intake._stage_pending_escalations()
+        assert not factory.scheduler.list_group_losses(
+            run_id=RUN_ID,
+            closer_names=frozenset({"merge_outer"}),
+            group_id="row-1-merge_outer",
+            verify_lineage=True,
+            frame_kind=FrameKind.FORK,
+        )
+
+        parent_id = "row-1-inner_a2"
+        path = factory.data_flow.load_lineage_paths(RUN_ID, [parent_id])[parent_id]
+        late_token = "late-member"
+        ensure_expand_group_record(factory, run_id=RUN_ID, group_id="late-group", opener_token_id=parent_id, member_count=1)
+        factory.data_flow.create_token(
+            "row-1",
+            coordination_token=leader_token_for(db, RUN_ID),
+            token_id=late_token,
+            lineage_path=(*path, LineageFrame(kind=FrameKind.EXPAND, group_id="late-group", member_key=late_token)),
+        )
+        with db.engine.begin() as conn:
+            conn.execute(insert(token_parents_table).values(token_id=late_token, parent_token_id=parent_id, run_id=RUN_ID, ordinal=0))
+        terminalize(db, late_token)
+        for arm in ("inner_a1", "inner_a2"):
+            token_id = f"row-1-{arm}"
+            terminalize(db, token_id)
+            seed_loss(db, member_key=arm, token_id=token_id, adopted_epoch=1, closer_name="merge_inner", group_id=group_id)
+        assert factory.execution.any_member_token_for_group(run_id=RUN_ID, group_id=group_id) == "row-1-inner_a1"
+
+        if lineage == "non-dense":
+            _advance_lineage_depth(db, token_id=late_token, depth=2)
+            with pytest.raises(AuditIntegrityError, match=rf"{late_token!r}.*non-dense depths"):
+                intake._stage_pending_escalations()
+        else:
+            intake._stage_pending_escalations()
+        losses = factory.scheduler.list_group_losses(
+            run_id=RUN_ID,
+            closer_names=frozenset({"merge_outer"}),
+            group_id="row-1-merge_outer",
+            verify_lineage=True,
+            frame_kind=FrameKind.FORK,
+        )
+        expected = [("outer_a", "row-1-outer_a", "group_failed")] if lineage == "dense" else []
+        assert [(loss.member_key, loss.token_id, loss.reason) for loss in losses] == expected
+
+
+def test_recoverable_walk_checks_each_group_once() -> None:
+    with make_landscape_db() as db:
+        _seed_nested_fork_losses(db)
+        factory = make_factory(db)
+        reads = GroupSettlementReads(
+            execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler, memoize_lineage_for_pass=True
+        )
+        member = LineageFrame(kind=FrameKind.FORK, group_id="fork-merge_outer", member_key="outer_a")
+        with _capture_sqlite_reads(db) as captured:
+            assert reads.member_recoverable(run_id=RUN_ID, bindings=_NESTED_FORK_BINDINGS, restore=factory.barrier_restore, member=member)
+
+    witness_reads = Counter(params[1] for statement, params in captured if _is_group_witness_read(statement))
+    member_reads = Counter(params[1] for statement, params in captured if _is_group_lineage_read(statement))
+    assert witness_reads == {"fork-merge_deep_x": 2, "fork-merge_deep_y": 1, "fork-merge_inner": 1}
+    assert member_reads == dict.fromkeys(witness_reads, 1)
+
+
+def _lineage_and_total_steps(path: Path, captured: list[_SqliteRead], members: list[str], *, passes: int) -> tuple[int, int]:
+    member_reads = [i for i, (statement, _) in enumerate(captured) if _is_group_lineage_read(statement)]
+    witness_reads = [i for i, (statement, _) in enumerate(captured) if _is_group_witness_read(statement)]
+    assert [captured[i][1][1] for i in witness_reads] == [EXPAND_GROUP] * passes
+    assert [captured[i][1] for i in member_reads] == [(RUN_ID, EXPAND_GROUP)] * passes
+    assert witness_reads == [i + 2 for i in member_reads]
+    check_steps = 0
+    total_steps = 0
+    with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)) as conn:
+        for i, read in enumerate(captured):
+            rows, steps = _replay_sqlite_read(conn, read)
+            total_steps += steps
+            if i in member_reads:
+                assert {row[0] for row in rows} == set(members)
+                _, path_params = captured[i + 1]
+                assert path_params[0] == RUN_ID
+                assert set(path_params[1:]) == set(members)
+                check_steps += steps
+            elif i - 1 in member_reads:
+                assert len(rows) == 2 * len(members)
+                check_steps += steps
+    return check_steps, total_steps
+
+
+def test_restore_group_lineage_work_scales_with_members(tmp_path: Path) -> None:
+    counts: list[tuple[int, int]] = []
+    for member_count in (1, 16):
+        path = tmp_path / f"restore-{member_count}.db"
+        with LandscapeDB.from_url(f"sqlite:///{path}") as db:
+            _, members = _seed_nested_collector(member_count=member_count, db=db)
+            _lose_collector_members(db, members)
+            _record_collector_failure(db, CollectorGroupFailureReason.COLLECTOR_MISSING_MEMBERS)
+            factory = make_factory(db)
+            intake = _nested_collector_intake(factory)
+
+            with _capture_sqlite_reads(db) as captured:
+                # Advisory and enforcing entry gates each have their own pass.
+                for _ in range(2):
+                    gate = check_group_satisfiability_resumable(db, RUN_ID, _NESTED_COLLECTOR, mode=GroupSatisfiabilityMode.ENTRY)
+                    assert gate.check.can_resume and gate.unsatisfiable_members == ()
+                reads = GroupSettlementReads(
+                    execution=factory.execution, data_flow=factory.data_flow, scheduler=factory.scheduler, memoize_lineage_for_pass=True
+                )
+                assert reads.has_owed_group_failure(run_id=RUN_ID, bindings=_NESTED_COLLECTOR, restore=factory.barrier_restore)
+                intake._repark_restored_group_failures()
+            counts.append(_lineage_and_total_steps(path, captured, members, passes=4))
+
+    _assert_group_lineage_work_growth(counts, passes=4, total_steps_per_pass_member=240)
+
+
+def test_end_of_run_group_lineage_work_scales_with_members(tmp_path: Path) -> None:
+    counts: list[tuple[int, int]] = []
+    for member_count in (1, 16):
+        path = tmp_path / f"staging-{member_count}.db"
+        with LandscapeDB.from_url(f"sqlite:///{path}") as db:
+            _, members = _seed_nested_collector(member_count=member_count, db=db)
+            _lose_collector_members(db, members)
+            factory = make_factory(db)
+            intake = _nested_collector_intake(factory)
+            intake.note_group_failed(closer_name=_COLLECTOR_NAME, group_id=EXPAND_GROUP, reason="all_members_lost")
+            assert intake.count_parked_group_failures() == 1
+            with _capture_sqlite_reads(db) as captured:
+                intake._stage_pending_escalations()
+            (loss,) = factory.scheduler.list_group_losses(
+                run_id=RUN_ID, closer_names=frozenset({"merger"}), group_id=FORK_GROUP, verify_lineage=True, frame_kind=FrameKind.FORK
+            )
+            assert (loss.member_key, loss.token_id, loss.reason) == ("path_a", "tok-opener", "group_failed")
+            counts.append(_lineage_and_total_steps(path, captured, members, passes=1))
+
+    _assert_group_lineage_work_growth(counts, passes=1, total_steps_per_pass_member=150)
+
+
+def _assert_group_lineage_work_growth(counts: list[tuple[int, int]], *, passes: int, total_steps_per_pass_member: int) -> None:
+    (small_check, small_total), (large_check, large_total) = counts
+    # Compare incremental VM work for the 15 added members, across all passes.
+    added_member_reads = 15 * passes
+    assert small_check > 0
+    assert 0 < large_check - small_check <= 48 * added_member_reads, counts
+    assert 0 < large_total - small_total <= total_steps_per_pass_member * added_member_reads, counts
 
 
 @_both_modes

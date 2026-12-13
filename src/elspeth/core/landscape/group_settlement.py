@@ -137,10 +137,13 @@ class GroupSettlementReads:
         execution: ExecutionRepository,
         data_flow: DataFlowRepository,
         scheduler: TokenSchedulerRepository,
+        memoize_lineage_for_pass: bool = False,
     ) -> None:
         self._execution = execution
         self._data_flow = data_flow
         self._scheduler = scheduler
+        # Restore readers may reuse successful checks within a single pass.
+        self._checked_group_lineage: set[tuple[str, str]] | None = set() if memoize_lineage_for_pass else None
 
     def lost_members(self, *, run_id: str, closer_name: str, group_id: str, kind: FrameKind) -> frozenset[str]:
         """Every member of one group named in ``group_losses`` at its closer, adopted or not."""
@@ -455,7 +458,8 @@ class GroupSettlementReads:
     def enclosing_frame(
         self, *, run_id: str, group_id: str, closer_for_frame: Callable[[LineageFrame], str | None]
     ) -> tuple[LineageFrame, str] | None:
-        """Derive the enclosing bound frame from an independent minted member's path."""
+        """Verify every member's lineage, then derive the enclosing bound frame from a witness."""
+        self._check_group_lineage(run_id=run_id, group_id=group_id)
         witness = self._execution.any_member_token_for_group(run_id=run_id, group_id=group_id)
         if witness is None:
             raise AuditIntegrityError(f"Escalation for group {group_id!r} in run {run_id!r} found no minted lineage witness.")
@@ -470,6 +474,16 @@ class GroupSettlementReads:
             if closer_name is not None:
                 return frame, closer_name
         return None
+
+    def _check_group_lineage(self, *, run_id: str, group_id: str) -> None:
+        checked = self._checked_group_lineage
+        key = (run_id, group_id)
+        if checked is not None and key in checked:
+            return
+        members = self._data_flow.group_lineage_token_ids(run_id=run_id, group_id=group_id)
+        self._data_flow.load_lineage_paths(run_id, members)
+        if checked is not None:
+            checked.add(key)
 
     def _frame_closer(
         self, frame: LineageFrame, *, run_id: str, bindings: GroupBindingView, restore: BarrierRestoreReadModel
