@@ -76,6 +76,11 @@ identify it. A detached worktree whose directory is gone (git marks it
 prunable) is listed too, with how to prune it. A `git status` that fails on a
 worktree that is still present makes the report incomplete (exit 3).
 
+Known limits: a locked detached worktree is not yet distinguished. Git never
+marks a locked worktree prunable, so one whose directory is removed makes the
+report incomplete (exit 3), and a prunable worktree whose directory still
+exists is reported as gone. Neither case existed as of 2026-12-14.
+
 ## The lane folder
 
 The lane folder lives outside the tracked tree (by convention under the

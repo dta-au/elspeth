@@ -5,6 +5,8 @@
 # main checkout. Untracked files always count (--untracked-files=all).
 # A dirty detached worktree with a shared name is reported.
 # A removed (prunable) detached worktree is a G entry.
+# Known limit: a locked detached worktree is not yet distinguished. Git never marks a locked worktree prunable, so one
+# whose directory is removed makes the report incomplete (exit 3); none exist as of 2026-12-14.
 # "Landed" means an ancestor of the LOCAL line ref that is off its first-parent chain (merged in) or
 # recorded LANDED. A branch on the chain is reported in I. A row marked LANDED is checked against plain ancestry (F).
 #   branch-drift.sh --register FILE [--repo PATH] [--line REF]
