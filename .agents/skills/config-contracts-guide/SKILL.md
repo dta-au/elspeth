@@ -61,7 +61,8 @@ class RetryManager:
 ## Enforcement Layers
 
 1. **mypy (structural typing)**: Verifies `RuntimeRetryConfig` satisfies `RuntimeRetryProtocol`
-2. **AST checker**: Verifies `from_settings()` uses all Settings fields (run: `.venv/bin/python -m scripts.check_contracts`)
+2. **AST checker** verifies `from_settings()` uses all Settings fields. Use the same base CI uses for branch pushes.
+   `PYTHONPATH="$PWD/src:$PWD/elspeth-lints/src" .venv/bin/python -m scripts.check_contracts --census-base "$(git merge-base HEAD refs/remotes/origin/main)"`
 3. **Alignment tests**: Verifies field mappings are correct and complete
 
 ## Key Files
@@ -81,7 +82,7 @@ class RetryManager:
 3. Map in `from_settings()` method (explicit assignment)
 4. If renamed: document in `FIELD_MAPPINGS` in `alignment.py`
 5. If internal-only: document in `INTERNAL_DEFAULTS` in `defaults.py`
-6. Run `.venv/bin/python -m scripts.check_contracts` and `pytest tests/unit/core/test_config_alignment.py`
+6. Run `PYTHONPATH="$PWD/src:$PWD/elspeth-lints/src" .venv/bin/python -m scripts.check_contracts --census-base "$(git merge-base HEAD refs/remotes/origin/main)"` and `pytest tests/unit/core/test_config_alignment.py`.
 
 ## Tier Model Enforcement Allowlist
 
