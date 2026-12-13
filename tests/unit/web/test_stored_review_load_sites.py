@@ -23,9 +23,9 @@ requires each to carry a pinned disposition that the gate then proves:
 
 Companion checks close the related classes:
 
-* every route that reserves a session operation receipt refuses before it
-  reserves, so a repeat of the operation answers the same refusal (a receipt
-  replays only what it stored);
+* every route that reserves a session operation receipt performs each pinned
+  refusal check before it reserves, so a repeat of the operation answers the
+  same refusal (a receipt replays only what it stored);
 * a walk from every refusal up its callers to the routes lists every broad
   ``except`` arm whose ``try`` covers the refusal or a call toward it; an arm
   is proven only when its whole body is a bare ``raise`` or an earlier arm of
@@ -36,27 +36,26 @@ Companion checks close the related classes:
 * every call that reaches a model provider is pinned, and the composer
   turn's provider calls are proven to run after the turn admission.
 
-``ELSPETH_STORED_REVIEW_GATE_SRC`` points the gate at another copy of the
-package tree (the controls use an exported copy). A root that yields no load
-sites fails the gate, so a wrong path cannot pass silently.
+The live gate scans the worktree's ``src/elspeth`` tree. In-file controls run
+the same checks on live sources and on ASTs changed in memory to remove a
+refusal, add a load site, or add an unproven broad except arm.
 """
 
 from __future__ import annotations
 
 import ast
-import os
 from collections import defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NamedTuple, TypedDict
 
 import pytest
 
 from tests.helpers.tree_gate import iter_gate_sources
 
 ROOT = Path(__file__).resolve().parents[3]
-_SRC_OVERRIDE = "ELSPETH_STORED_REVIEW_GATE_SRC"
-SRC = Path(os.environ[_SRC_OVERRIDE]) if _SRC_OVERRIDE in os.environ else ROOT / "src" / "elspeth"
+SRC = ROOT / "src" / "elspeth"
 
 # Call targets that load a stored head: hydrating a stored record, or
 # producing a stored ``CompositionStateRecord``.
@@ -284,12 +283,21 @@ def _visit(functions: dict[str, FunctionFacts], module: str, node: ast.AST, stac
         _visit(functions, module, child, [*stack, child.name], owner)
 
 
+def _parsed_modules(src: Path) -> Iterator[tuple[str, ast.Module]]:
+    for parsed in iter_gate_sources(src):
+        yield parsed.path.relative_to(src).as_posix(), parsed.tree
+
+
+def _scan_modules(modules: Iterable[tuple[str, ast.Module]]) -> dict[str, FunctionFacts]:
+    functions: dict[str, FunctionFacts] = {}
+    for module, tree in modules:
+        _visit(functions, module, tree, [], None)
+    return functions
+
+
 def scan(src: Path) -> dict[str, FunctionFacts]:
     """Every function in ``src`` with its calls, references, load targets and broad except arms."""
-    functions: dict[str, FunctionFacts] = {}
-    for parsed in iter_gate_sources(src):
-        _visit(functions, parsed.path.relative_to(src).as_posix(), parsed.tree, [], None)
-    return functions
+    return _scan_modules(_parsed_modules(src))
 
 
 def refusers(functions: dict[str, FunctionFacts]) -> frozenset[str]:
@@ -315,28 +323,22 @@ def _is_nested(functions: dict[str, FunctionFacts], key: str) -> bool:
     return parent != key and parent in functions
 
 
-_REFERENCE_INDEXES: dict[int, dict[str, list[str]]] = {}
-
-
 def _reference_index(functions: dict[str, FunctionFacts]) -> dict[str, list[str]]:
-    """Name -> the functions referencing it (built once per scan)."""
-    index = _REFERENCE_INDEXES.get(id(functions))
-    if index is None:
-        built: dict[str, list[str]] = defaultdict(list)
-        for other, facts in functions.items():
-            for name in facts.references:
-                built[name].append(other)
-        index = _REFERENCE_INDEXES[id(functions)] = dict(built)
-    return index
+    """Name -> the functions referencing it."""
+    index: dict[str, list[str]] = defaultdict(list)
+    for other, facts in functions.items():
+        for name in facts.references:
+            index[name].append(other)
+    return dict(index)
 
 
-def _referrers(functions: dict[str, FunctionFacts], key: str) -> dict[str, list[int]]:
+def _referrers(functions: dict[str, FunctionFacts], index: dict[str, list[str]], key: str) -> dict[str, list[int]]:
     """Functions that reference ``key``'s name, with the lines; a nested function only within its enclosing function."""
     name = functions[key].name
     owner = functions[key].owner
     parent = key.rsplit(".", 1)[0] if _is_nested(functions, key) else None
     found: dict[str, list[int]] = {}
-    for other in _reference_index(functions).get(name, []):
+    for other in index.get(name, []):
         if other == key:
             continue
         if parent is not None and other != parent and not other.startswith(parent + "."):
@@ -412,6 +414,9 @@ _RESOLVE = "web/sessions/service.py:SessionServiceImpl.resolve_interpretation_ev
 _EVENT_WRITER = "web/coordination/repository.py:_RepositoryInterpretationMutations._create_pending"
 _PIPELINE_SETTLEMENT = "web/sessions/routes/composer/pipeline_settlement.py:_settle_pipeline_proposal_under_compose_lock"
 _FORK_ROUTE = "web/sessions/routes/sessions.py:register_session_routes.fork_from_message"
+_REVERT_ROUTE = "web/sessions/routes/composer/state.py:revert_state"
+_CHECKPOINT_REFUSAL = "require_readable_stored_state"
+_PENDING_EVENT_REFUSAL = "refuse_unregistered_pending_decision_events"
 _FORK_STAGING = "web/sessions/service.py:SessionServiceImpl.fork_session._sync"
 _PIPELINE_ACCEPT = "web/composer/pipeline_commit.py:prepare_pipeline_proposal_commit"
 _TOOL_GUARD = "web/interpretation_state.py:reconcile_authoritative_reviews"
@@ -502,6 +507,10 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
     ),
     "web/sessions/converters.py:require_copyable_state": (
         frozenset({"state_from_record"}),
+        Refuses(),
+    ),
+    "web/sessions/converters.py:require_readable_stored_state": (
+        frozenset({"state_from_committed_record"}),
         Refuses(),
     ),
     "web/sessions/converters.py:state_from_committed_record": (
@@ -678,7 +687,11 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         ReadOnlyRender("lists review events for display; writes nothing"),
     ),
     "web/sessions/service.py:SessionServiceImpl.load_graph_recovery_context._sync": (
-        frozenset({_EVENT_TARGET, "_row_to_state_record", "state_from_record", "_effective_state_record_on_connection"}),
+        frozenset({"_row_to_state_record", "state_from_record", "_effective_state_record_on_connection"}),
+        Refuses(),
+    ),
+    "web/sessions/service.py:SessionServiceImpl._refuse_unregistered_pending_decision_events_on_connection": (
+        frozenset({_EVENT_TARGET}),
         Refuses(),
     ),
     "web/sessions/service.py:SessionServiceImpl._load_staged_fork_from_transaction": (
@@ -775,15 +788,12 @@ _KNOWN_REFUSING_SITES = frozenset(
     }
 )
 
-# Routes that reserve a session operation receipt. A receipt replays only what
-# it stored, so each must refuse a stored earlier-release head BEFORE it
-# reserves; the gate proves a refusal call precedes every reserving call.
-_RECEIPT_ROUTES = frozenset(
-    {
-        _FORK_ROUTE,
-        "web/sessions/routes/composer/state.py:revert_state",
-    }
-)
+# Each route must run all of its pinned checks before any call that can
+# reserve a receipt. A receipt replays only what it stored.
+_RECEIPT_OBLIGATIONS = {
+    _FORK_ROUTE: (_CHECKPOINT_REFUSAL,),
+    _REVERT_ROUTE: (_CHECKPOINT_REFUSAL, _PENDING_EVENT_REFUSAL),
+}
 
 # Where a function's name has more than one definition, callers found by name
 # would be unrelated code, so the walk follows these pinned callers instead.
@@ -882,7 +892,13 @@ def test_the_scan_finds_load_sites_of_every_kind(functions: dict[str, FunctionFa
     assert found & _HYDRATE_TARGETS and found & _RECORD_TARGETS and _EVENT_TARGET in found, sorted(found)
 
 
-def test_every_load_site_has_its_pinned_disposition(functions: dict[str, FunctionFacts]) -> None:
+class _DispositionViolations(NamedTuple):
+    unpinned: dict[str, list[str]]
+    stale: list[str]
+    drifted: dict[str, tuple[list[str], list[str]]]
+
+
+def _disposition_violations(functions: dict[str, FunctionFacts]) -> _DispositionViolations:
     sites = _load_sites(functions)
     unpinned = {key: sorted(targets) for key, targets in sites.items() if key not in _LOAD_SITES}
     stale = sorted(key for key in _LOAD_SITES if key not in sites)
@@ -891,7 +907,11 @@ def test_every_load_site_has_its_pinned_disposition(functions: dict[str, Functio
         for key, targets in sites.items()
         if key in _LOAD_SITES and _LOAD_SITES[key][0] != targets
     }
-    assert (unpinned, stale, drifted) == ({}, [], {})
+    return _DispositionViolations(unpinned, stale, drifted)
+
+
+def test_every_load_site_has_its_pinned_disposition(functions: dict[str, FunctionFacts]) -> None:
+    assert _disposition_violations(functions) == _DispositionViolations({}, [], {})
 
 
 def test_every_fixed_site_is_found_and_refuses(functions: dict[str, FunctionFacts], refusing: frozenset[str]) -> None:
@@ -900,13 +920,16 @@ def test_every_fixed_site_is_found_and_refuses(functions: dict[str, FunctionFact
     assert (missing, silent) == ([], [])
 
 
-def test_refusing_sites_call_a_refusal(functions: dict[str, FunctionFacts], refusing: frozenset[str]) -> None:
-    silent = sorted(
+def _silent_refusal_sites(functions: dict[str, FunctionFacts], refusing: frozenset[str]) -> list[str]:
+    return sorted(
         key
         for key, (_targets, disposition) in _LOAD_SITES.items()
         if isinstance(disposition, Refuses) and key in functions and not _calls_a_refusal(functions[key], refusing)
     )
-    assert silent == []
+
+
+def test_refusing_sites_call_a_refusal(functions: dict[str, FunctionFacts], refusing: frozenset[str]) -> None:
+    assert _silent_refusal_sites(functions, refusing) == []
 
 
 def test_sites_refusing_through_a_choke_call_it_and_it_refuses(functions: dict[str, FunctionFacts], refusing: frozenset[str]) -> None:
@@ -924,10 +947,11 @@ def test_sites_refusing_through_a_choke_call_it_and_it_refuses(functions: dict[s
 
 def test_caller_refused_sites_have_only_refusing_callers(functions: dict[str, FunctionFacts], refusing: frozenset[str]) -> None:
     problems: dict[str, object] = {}
+    index = _reference_index(functions)
     for key, (_targets, disposition) in _LOAD_SITES.items():
         if not isinstance(disposition, RefusedByCaller) or key not in functions:
             continue
-        callers = frozenset(_referrers(functions, key))
+        callers = frozenset(_referrers(functions, index, key))
         silent = sorted(caller for caller in callers if not _calls_a_refusal(functions[caller], refusing))
         if callers != disposition.callers or silent:
             problems[key] = {"callers": sorted(callers), "pinned": sorted(disposition.callers), "silent": silent}
@@ -951,25 +975,46 @@ def test_producers_are_record_producing_helpers(functions: dict[str, FunctionFac
     assert wrong == []
 
 
-def test_receipt_routes_refuse_before_they_reserve(functions: dict[str, FunctionFacts], refusing: frozenset[str]) -> None:
+class _LateRefusal(TypedDict):
+    first_refusal: int | None
+    reserving_calls: list[int]
+
+
+class _ReceiptViolations(NamedTuple):
+    unpinned: frozenset[str]
+    missing: frozenset[str]
+    late: dict[str, dict[str, _LateRefusal]]
+
+
+_RECEIPT_LOOKUP_ONLY_FLAGS = frozenset({"reserve_if_absent", "takeover_expired"})
+
+
+def _is_lookup_only(call: ast.Call) -> bool:
+    """A receipt call reserves nothing only when it turns off BOTH reserving an absent request and taking over an expired one.
+
+    Either flag left at its default (True) lets the call reach a reservation:
+    an expired receipt is taken over even when an absent one is not reserved.
+    """
+    disabled = {keyword.arg for keyword in call.keywords if isinstance(keyword.value, ast.Constant) and keyword.value.value is False}
+    return _RECEIPT_LOOKUP_ONLY_FLAGS.issubset(disabled)
+
+
+def _receipt_violations(functions: dict[str, FunctionFacts]) -> _ReceiptViolations:
     reserving = frozenset(key for key, facts in functions.items() if _RECEIPT_RESERVE in facts.call_names())
-    assert reserving == _RECEIPT_ROUTES
-    late: dict[str, object] = {}
-    for key in sorted(reserving):
+    pinned = frozenset(_RECEIPT_OBLIGATIONS)
+    late: dict[str, dict[str, _LateRefusal]] = {}
+    for key in sorted(reserving & pinned):
         facts = functions[key]
-        refusal = _first_refusal_line(facts, refusing)
-        reserve_lines = [
-            line
-            for name, line, node in facts.calls
-            if name == _RECEIPT_RESERVE
-            and not any(
-                keyword.arg == "reserve_if_absent" and isinstance(keyword.value, ast.Constant) and keyword.value.value is False
-                for keyword in node.keywords
-            )
-        ]
-        if refusal is None or not reserve_lines or refusal > min(reserve_lines):
-            late[key] = {"first_refusal": refusal, "reserving_calls": reserve_lines}
-    assert late == {}
+        reserve_lines = [line for name, line, node in facts.calls if name == _RECEIPT_RESERVE and not _is_lookup_only(node)]
+        for obligation in _RECEIPT_OBLIGATIONS[key]:
+            refusal = _first_refusal_line(facts, frozenset({obligation}))
+            if refusal is None or not reserve_lines or refusal >= min(reserve_lines):
+                late.setdefault(key, {})[obligation] = {"first_refusal": refusal, "reserving_calls": reserve_lines}
+    return _ReceiptViolations(reserving - pinned, pinned - reserving, late)
+
+
+def test_receipt_routes_refuse_before_they_reserve(functions: dict[str, FunctionFacts]) -> None:
+    assert _receipt_violations(functions) == _ReceiptViolations(frozenset(), frozenset(), {})
 
 
 def _refusal_origins(functions: dict[str, FunctionFacts], refusing: frozenset[str]) -> dict[str, list[int]]:
@@ -1011,6 +1056,7 @@ def _walk_to_routes(
         if not facts.stub:
             definitions[facts.name] += 1
     arms: dict[str, list[BroadArm]] = defaultdict(list)
+    index = _reference_index(functions)
     stopped: set[str] = set()
     routes: set[str] = set()
 
@@ -1028,7 +1074,7 @@ def _walk_to_routes(
             if facts.route_method is not None:
                 routes.add(key)
                 continue
-            callers = _referrers(functions, key)
+            callers = _referrers(functions, index, key)
             if not _is_nested(functions, key) and definitions[facts.name] != 1:
                 if key not in _PINNED_CALLERS:
                     stopped.add(key)
@@ -1054,21 +1100,27 @@ def test_the_walk_never_stops_on_an_unpinned_ambiguous_name(functions: dict[str,
 
 
 def test_pinned_callers_reference_their_hop(functions: dict[str, FunctionFacts]) -> None:
+    index = _reference_index(functions)
     unreferenced = {
-        key: sorted(callers - set(_referrers(functions, key))) if key in functions else ["<hop not found>"]
+        key: sorted(callers - set(_referrers(functions, index, key))) if key in functions else ["<hop not found>"]
         for key, callers in _PINNED_CALLERS.items()
     }
     assert {key: missing for key, missing in unreferenced.items() if missing} == {}
 
 
-def test_broad_except_arms_between_a_refusal_and_its_routes_are_dispositioned(
-    functions: dict[str, FunctionFacts], refusing: frozenset[str]
-) -> None:
+def _broad_arm_violations(functions: dict[str, FunctionFacts], refusing: frozenset[str]) -> dict[str, tuple[int | None, int | None]]:
+    """Mismatched (pinned, observed) counts of unproven arms, by function."""
     arms, _stopped, _routes = _walk_to_routes(functions, refusing)
     unproven = {key: len([arm for arm in found if arm.proven is None]) for key, found in arms.items()}
     observed = {key: count for key, count in unproven.items() if count}
     pinned = {key: len(reasons) for key, reasons in _ARM_REASONS.items()}
-    assert observed == pinned
+    return {key: (pinned.get(key), observed.get(key)) for key in pinned.keys() | observed.keys() if pinned.get(key) != observed.get(key)}
+
+
+def test_broad_except_arms_between_a_refusal_and_its_routes_are_dispositioned(
+    functions: dict[str, FunctionFacts], refusing: frozenset[str]
+) -> None:
+    assert _broad_arm_violations(functions, refusing) == {}
 
 
 def _provider_sites(functions: dict[str, FunctionFacts]) -> dict[str, list[int]]:
@@ -1126,3 +1178,145 @@ def test_the_composer_service_exposes_only_the_admitted_provider_entries() -> No
     )
     entries = {node.name for node in protocol.body if isinstance(node, ast.AsyncFunctionDef)}
     assert entries == {"compose", "compose_recovery", "explain_run_diagnostics"}
+
+
+_ATTEST_ROUTE = "web/sessions/routes/workflow/reviews.py:create_reviews_router.attest_review"
+
+
+class _ChangeRouteRefusal(ast.NodeTransformer):
+    def __init__(self, qualname: str, *, target: str = _CHECKPOINT_REFUSAL, wrap: bool = False) -> None:
+        self.factory, _, self.route = qualname.rpartition(".")
+        self.target = target
+        self.wrap = wrap
+        self.matches = 0
+
+    def visit_Module(self, node: ast.Module) -> ast.Module:
+        body = node.body
+        if self.factory:
+            (factory,) = (stmt for stmt in body if isinstance(stmt, ast.FunctionDef) and stmt.name == self.factory)
+            body = factory.body
+        (route,) = (stmt for stmt in body if isinstance(stmt, ast.AsyncFunctionDef) and stmt.name == self.route)
+        self.generic_visit(route)
+        assert self.matches == 1, f"expected one {self.target} call in {self.route}, found {self.matches}"
+        return node
+
+    def visit_Expr(self, node: ast.Expr) -> ast.Expr | ast.Try | None:
+        call = node.value.value if isinstance(node.value, ast.Await) else node.value
+        if not isinstance(call, ast.Call) or _callee(call.func) != self.target:
+            return node
+        self.matches += 1
+        if not self.wrap:
+            return None
+        wrapped = ast.Try(
+            body=[node],
+            handlers=[ast.ExceptHandler(type=ast.Name(id="Exception", ctx=ast.Load()), name=None, body=[ast.Pass()])],
+            orelse=[],
+            finalbody=[],
+        )
+        return ast.fix_missing_locations(ast.copy_location(wrapped, node))
+
+
+class _DropCallKeyword(ast.NodeTransformer):
+    """Remove one keyword from the single call to ``callee`` in a route that passes it."""
+
+    def __init__(self, qualname: str, *, callee: str, keyword: str) -> None:
+        self.factory, _, self.route = qualname.rpartition(".")
+        self.callee = callee
+        self.keyword = keyword
+        self.matches = 0
+
+    def visit_Module(self, node: ast.Module) -> ast.Module:
+        body = node.body
+        if self.factory:
+            (factory,) = (stmt for stmt in body if isinstance(stmt, ast.FunctionDef) and stmt.name == self.factory)
+            body = factory.body
+        (route,) = (stmt for stmt in body if isinstance(stmt, ast.AsyncFunctionDef) and stmt.name == self.route)
+        self.generic_visit(route)
+        assert self.matches == 1, f"expected one {self.callee} call passing {self.keyword} in {self.route}, found {self.matches}"
+        return node
+
+    def visit_Call(self, node: ast.Call) -> ast.Call:
+        self.generic_visit(node)
+        if _callee(node.func) != self.callee or not any(keyword.arg == self.keyword for keyword in node.keywords):
+            return node
+        self.matches += 1
+        node.keywords = [keyword for keyword in node.keywords if keyword.arg != self.keyword]
+        return node
+
+
+class _AddHydrationSite(ast.NodeTransformer):
+    def visit_Module(self, node: ast.Module) -> ast.Module:
+        node.body.extend(ast.parse("def gate_control_load(record):\n    return state_from_record(record)\n").body)
+        return node
+
+
+def _mutated_modules(mutations: dict[str, ast.NodeTransformer]) -> Iterator[tuple[str, ast.Module]]:
+    for module, tree in _parsed_modules(SRC):
+        if module in mutations:
+            changed = mutations[module].visit(tree)
+            assert isinstance(changed, ast.Module)
+            tree = changed
+        yield module, tree
+
+
+def test_control_detects_deleted_refusals(functions: dict[str, FunctionFacts], refusing: frozenset[str]) -> None:
+    attest_module, attest_route = _ATTEST_ROUTE.split(":")
+    fork_module, fork_route = _FORK_ROUTE.split(":")
+    changed = _scan_modules(
+        _mutated_modules({attest_module: _ChangeRouteRefusal(attest_route), fork_module: _ChangeRouteRefusal(fork_route)})
+    )
+    changed_refusing = refusers(changed)
+    assert _silent_refusal_sites(changed, changed_refusing) == sorted([_ATTEST_ROUTE, _FORK_ROUTE])
+    violations = _receipt_violations(changed)
+    assert not violations.unpinned and not violations.missing
+    assert violations.late.keys() == {_FORK_ROUTE}
+    assert violations.late[_FORK_ROUTE].keys() == {_CHECKPOINT_REFUSAL}
+    assert violations.late[_FORK_ROUTE][_CHECKPOINT_REFUSAL]["first_refusal"] is None
+    assert violations.late[_FORK_ROUTE][_CHECKPOINT_REFUSAL]["reserving_calls"]
+
+    assert _silent_refusal_sites(functions, refusing) == []
+    assert _receipt_violations(functions) == _ReceiptViolations(frozenset(), frozenset(), {})
+
+
+def test_control_detects_deleted_revert_pending_event_precheck(functions: dict[str, FunctionFacts]) -> None:
+    module, route = _REVERT_ROUTE.split(":")
+    changed = _scan_modules(_mutated_modules({module: _ChangeRouteRefusal(route, target=_PENDING_EVENT_REFUSAL)}))
+    _, reserve_line = [line for name, line, _node in functions[_REVERT_ROUTE].calls if name == _RECEIPT_RESERVE]
+    assert _receipt_violations(changed) == _ReceiptViolations(
+        frozenset(),
+        frozenset(),
+        {_REVERT_ROUTE: {_PENDING_EVENT_REFUSAL: {"first_refusal": None, "reserving_calls": [reserve_line]}}},
+    )
+    assert _receipt_violations(functions) == _ReceiptViolations(frozenset(), frozenset(), {})
+
+
+def test_control_detects_a_lookup_that_can_take_over_an_expired_receipt(functions: dict[str, FunctionFacts]) -> None:
+    """Without ``takeover_expired=False`` the revert's first lookup can reserve, ahead of both refusals."""
+    module, route = _REVERT_ROUTE.split(":")
+    changed = _scan_modules(_mutated_modules({module: _DropCallKeyword(route, callee=_RECEIPT_RESERVE, keyword="takeover_expired")}))
+    lookup_line, reserve_line = [line for name, line, _node in functions[_REVERT_ROUTE].calls if name == _RECEIPT_RESERVE]
+    violations = _receipt_violations(changed)
+    assert not violations.unpinned and not violations.missing
+    assert violations.late.keys() == {_REVERT_ROUTE}
+    assert violations.late[_REVERT_ROUTE].keys() == set(_RECEIPT_OBLIGATIONS[_REVERT_ROUTE])
+    for late in violations.late[_REVERT_ROUTE].values():
+        assert late["reserving_calls"] == [lookup_line, reserve_line]
+
+    assert _receipt_violations(functions) == _ReceiptViolations(frozenset(), frozenset(), {})
+
+
+def test_control_detects_new_load_site(functions: dict[str, FunctionFacts]) -> None:
+    module, _route = _ATTEST_ROUTE.split(":")
+    changed = _scan_modules(_mutated_modules({module: _AddHydrationSite()}))
+    assert _disposition_violations(changed) == _DispositionViolations({f"{module}:gate_control_load": ["state_from_record"]}, [], {})
+
+    assert _disposition_violations(functions) == _DispositionViolations({}, [], {})
+
+
+def test_control_detects_new_broad_except_arm(functions: dict[str, FunctionFacts], refusing: frozenset[str]) -> None:
+    module, route = _FORK_ROUTE.split(":")
+    changed = _scan_modules(_mutated_modules({module: _ChangeRouteRefusal(route, wrap=True)}))
+    pinned = len(_ARM_REASONS[_FORK_ROUTE])
+    assert _broad_arm_violations(changed, refusers(changed)) == {_FORK_ROUTE: (pinned, pinned + 1)}
+
+    assert _broad_arm_violations(functions, refusing) == {}

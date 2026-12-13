@@ -106,7 +106,7 @@ from elspeth.web.composer.state import (
     ValidationSummary,
 )
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
-from elspeth.web.composer.tools.generation import explain_validation_code, explain_withheld_validation_code
+from elspeth.web.composer.tools.generation import explain_validation_code
 from elspeth.web.composer.tools.schema_contract import canonical_set_pipeline_schema
 from elspeth.web.composer.tools.sessions import build_set_pipeline_candidate, canonicalize_authored_node_review_requirements
 from elspeth.web.composer.visible_tool_event import visible_response_gap
@@ -3538,17 +3538,6 @@ def test_coalesce_feedback_rejects_missing_internal_reachability_fact(monkeypatc
 
     with pytest.raises(KeyError, match="coalesce_missing"):
         _allowlisted_candidate_feedback(_feedback_result(summary))
-
-
-@pytest.mark.parametrize("reason", list(PluginUnavailableReason))
-def test_withheld_availability_guidance_keeps_the_closed_diagnosis(reason: PluginUnavailableReason) -> None:
-    ordinary = explain_validation_code(reason.value)
-    withheld = explain_withheld_validation_code(reason.value)
-    assert ordinary is not None
-    assert withheld is not None
-    assert ordinary[0] in withheld[0]
-    assert ordinary[1] in withheld[1]
-    assert "withheld configuration" in withheld[1]
 
 
 def test_allowlisted_candidate_feedback_projects_coalesce_union_type_facts() -> None:

@@ -33,16 +33,21 @@ REQUIRED_CONTROL_COVERAGE_CODE: Final[str] = "required_control_coverage"
 
 
 def required_control_repair(plugin: str | None = None) -> str:
-    """The one repair sentence shared by the refusal, the authoring aids and the explain fact."""
+    """The one repair sentence shared by the authoring aids and the explain fact."""
     name = repr(plugin) if plugin is not None else "<the selected control plugin>"
     return (
-        "Add the control yourself: add it first, or in the same edit as the LLM step it protects "
+        "Add the control yourself, before or in the same edit as the LLM step it protects "
         "(one set_pipeline can carry both). "
         f"For its configuration and field scope, call get_plugin_schema(plugin_type='transform', name={name})."
     )
 
 
 REQUIRED_CONTROL_REPAIR: Final[str] = required_control_repair()
+
+# Every planner-facing text that mentions the control mode states this one
+# fact and nothing more: the mode comes from operator configuration and no
+# composer action can change it.
+REQUIRED_CONTROL_MODE_FACT: Final[str] = "the control mode is an operator setting and the composer cannot change it."
 
 _EMITTED_VALIDATION_ERROR_CODES: Final[frozenset[str]] = frozenset(
     {

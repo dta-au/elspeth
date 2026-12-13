@@ -11,11 +11,10 @@ from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import select, text, update
+from sqlalchemy import null, select, text, update
 
 import tests.integration.pipeline.test_composer_runtime_agreement as agreement
 from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind
-from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import run_prompt_inputs_table
@@ -125,18 +124,19 @@ def test_owner_save_records_its_binding_inside_metadata_transaction(tmp_path) ->
     )
 
 
-def test_prompt_save_refuses_to_publish_an_unreadable_checkpoint(tmp_path: Path) -> None:
-    client, service, blob_service, session_id, blob, _second, _events = _live_prompt_setup(tmp_path)
+@pytest.mark.parametrize("damage", ["malformed_source", "null_metadata"])
+def test_prompt_save_refuses_to_publish_an_unreadable_checkpoint(tmp_path: Path, damage: str) -> None:
+    client, service, blob_service, session_id, blob, _second, _events = _live_prompt_setup(tmp_path, production_handlers=True)
     before_bytes = client.get(f"/api/sessions/{session_id}/blobs/{blob['id']}/content").content
     head = asyncio.run(service.get_current_state(UUID(session_id)))
     assert head is not None
-    bad_sources = envelope_state_column({"primary": {"plugin": "csv"}})
+    damaged = {"sources": envelope_state_column({"primary": {"plugin": "csv"}})} if damage == "malformed_source" else {"metadata_": null()}
     with blob_service._engine.begin() as conn:
-        conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(head.id)).values(sources=bad_sources))
+        conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(head.id)).values(**damaged))
     before = _save_side_effects(service, blob_service, session_id, blob["id"])
-    with pytest.raises(AuditIntegrityError, match="Saved composition state cannot be copied"):
-        _save(client, session_id, blob["id"], "after\n", blob["content_hash"])
-
+    response = _save(client, session_id, blob["id"], "after\n", blob["content_hash"])
+    assert response.status_code == 500, response.text
+    assert response.json()["error_type"] == "audit_integrity_error"
     assert _save_side_effects(service, blob_service, session_id, blob["id"]) == before
     assert client.get(f"/api/sessions/{session_id}/blobs/{blob['id']}/content").content == before_bytes
 
@@ -369,8 +369,15 @@ def _live_prompt_setup(
     field_path: str = "prompt_template",
     inline_slot: str | None = None,
     multiple_files: bool = False,
+    production_handlers: bool = False,
 ) -> tuple[Any, Any, Any, str, dict[str, Any], dict[str, Any] | None, dict[str, UUID]]:
     app, service, blob_service = _make_app(tmp_path)
+    if production_handlers:
+        from elspeth.web.middleware.request_id import RequestIdMiddleware
+        from tests.unit.web.sessions.test_routes import _install_stored_review_handlers
+
+        app.add_middleware(RequestIdMiddleware)
+        _install_stored_review_handlers(app, tmp_path)
     client = SyncASGITestClient(app)
     session_id = _create_session(client)
     first = _upload_blob(client, session_id, b"first before", "first.txt", "text/plain")

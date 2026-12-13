@@ -20,6 +20,7 @@ from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.core.secrets import collect_option_secret_references
 from elspeth.plugins.infrastructure.power_automate import PowerAutomateProtocolError, normalize_allowed_origin
 from elspeth.web.catalog.schemas import PluginKind, PluginSchemaInfo
+from elspeth.web.composer.error_codes import REQUIRED_CONTROL_MODE_FACT
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, SourceSpec, ValidationEntry, ValidationSummary
 from elspeth.web.interpretation_state import AUTHORING_METADATA_OPTION_KEYS
 from elspeth.web.plugin_policy.coverage import (
@@ -335,11 +336,10 @@ _CONTROL_COVERAGE_SUGGESTIONS: dict[str, str] = {
         "Interpose the required control transform upstream of the named node so every "
         "path carrying data into it passes the control first: route the producer (or "
         "source) through the control, then connect the control's output to this node. "
-        "Then validate again. If that layout is not possible, ask the operator to relax "
-        "the control mode to 'recommend' — it is not an authoring change."
+        "Then validate again. If that layout is not possible, say so; " + REQUIRED_CONTROL_MODE_FACT
     ),
     "input_fields_unprovable": (
-        "Do not auto-wire a field-scoped control from a guessed field list. Place a "
+        "Do not scope a control to a guessed field list. Place a "
         "blocking control after any downstream rewrites and set fields: 'all', or give the "
         "node an explicit options.required_input_fields list naming every field its prompt "
         "reads (the template sees exactly those fields) and then protect those exact fields. "
@@ -348,22 +348,19 @@ _CONTROL_COVERAGE_SUGGESTIONS: dict[str, str] = {
     "output_not_post_dominated": (
         "Wire the required control transform so it sits on every path that carries the "
         "named node's output before any sink, then validate again. If a conforming "
-        "layout is not possible, ask the operator to relax the control mode to "
-        "'recommend' — it is not an authoring change."
+        "layout is not possible, say so; " + REQUIRED_CONTROL_MODE_FACT
     ),
     "output_error_route_not_post_dominated": (
         "Set the named node's on_error to 'discard' — an on_error route is a separate "
         "write path and no control can sit on it (on_error may only name a sink or "
         "'discard'). Then validate again. If failed rows must be kept in a quarantine "
-        "sink, ask the operator to relax the control mode to 'recommend' — it is not an "
-        "authoring change."
+        "sink, say so; " + REQUIRED_CONTROL_MODE_FACT
     ),
     "output_validation_failure_route_not_post_dominated": (
         "Set the named source's on_validation_failure to 'discard'. The current graph "
         "cannot interpose a required output control on a source validation-failure "
         "route. Then validate again. If failed rows must be kept in a quarantine sink, "
-        "ask the operator to relax the control mode to 'recommend' — it is not an "
-        "authoring change."
+        "say so; " + REQUIRED_CONTROL_MODE_FACT
     ),
 }
 
@@ -410,10 +407,8 @@ def _control_coverage_finding(coverage: ControlCoverageFinding) -> PluginPolicyF
             "may only name a sink or 'discard', so no control can be interposed on an error "
             "branch — set this node's on_error to 'discard'. That drops the failed row's content "
             "(nothing reaches a sink to inspect later) while the audit trail still records its "
-            "terminal outcome and content hash. Preserving failed rows in a quarantine sink is an "
-            f"operator decision, not an authoring workaround: it needs the "
-            f"'{coverage.capability.value}' control mode relaxed to 'recommend', or the pipeline "
-            "run under the CLI/batch runtime where web plugin policy does not apply."
+            "terminal outcome and content hash. Failed rows cannot be kept in a quarantine sink "
+            f"while the '{coverage.capability.value}' control is required; {REQUIRED_CONTROL_MODE_FACT}"
         )
     elif coverage.reason == "output_validation_failure_route_not_post_dominated" and coverage.uncovered_stream is not None:
         message = (
@@ -423,9 +418,8 @@ def _control_coverage_finding(coverage: ControlCoverageFinding) -> PluginPolicyF
             f"so the source is not covered by the required '{coverage.capability.value}' "
             "output control. Set on_validation_failure to 'discard'. That drops the failed "
             "row's content while the audit trail still records its terminal outcome and "
-            "content hash. Preserving failed rows in a quarantine sink is an operator "
-            "decision: it requires the control mode relaxed to 'recommend', or the pipeline "
-            "run under the CLI/batch runtime where web plugin policy does not apply."
+            "content hash. Failed rows cannot be kept in a quarantine sink while this control "
+            f"is required; {REQUIRED_CONTROL_MODE_FACT}"
         )
     elif coverage.reason == "input_fields_unprovable":
         if coverage.scanned_fields:
@@ -443,7 +437,7 @@ def _control_coverage_finding(coverage: ControlCoverageFinding) -> PluginPolicyF
                 f"{coverage.role.value} control, but its protected field set is not an explicit declaration "
                 f"(known fields: {_field_set(coverage.protected_fields)}). The prompt template sees exactly "
                 "options.required_input_fields; with that list empty ([], the whole row) or not declared, "
-                "Composer cannot safely auto-wire a field-scoped control. Place a blocking control after any "
+                "a control scoped to specific fields cannot cover it. Place a blocking control after any "
                 "downstream rewrites with fields: 'all', or declare required_input_fields as the fields the "
                 "prompt reads."
             )
@@ -471,8 +465,7 @@ def _control_coverage_finding(coverage: ControlCoverageFinding) -> PluginPolicyF
             f"{_field_set(coverage.scanned_fields)} while the node reads row fields "
             f"{_field_set(coverage.protected_fields)}. Extend the control's 'fields' to include every "
             "field the node reads (or set it to 'all'), or change the node so it only reads fields the "
-            "control already scans. Then validate again. If neither is possible, ask the operator to "
-            "relax the control mode to 'recommend' — it is not an authoring change."
+            "control already scans. Then validate again. If neither is possible, say so; " + REQUIRED_CONTROL_MODE_FACT
         )
     return PluginPolicyFinding(
         stage="required_control_coverage",

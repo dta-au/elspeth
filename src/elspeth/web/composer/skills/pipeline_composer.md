@@ -505,8 +505,9 @@ component it is about in `rejected_component` (`source`, `source:<name>`,
 ABSENT the rejection is about the whole candidate rather than any one
 component, so repair from its `message`. A single-component tool's rejection
 is about the component you called it with. A `required_control_coverage`
-rejection lists `missing_controls`: one entry per missing control, naming its
-capability, role and plugin and how many LLM steps lack it.
+rejection lists `missing_controls`, one entry per control: `control_capability`,
+`control_role`, `control_plugin` and `uncovered_llm_steps` (uncovered LLM steps
+where the edit opens or widens a gap).
 <!-- taught:end -->
 
 <!-- taught:begin validation * validation.semantic_contracts; validation * validation.semantic_contracts[].* -->
@@ -582,20 +583,18 @@ per response, each after the one before is accepted.
 <!-- taught:end -->
 
 A rewire can re-open a review. A review of what feeds a step (prompt shield)
-or of a gate's routes re-opens when the
-rewire changes that fact. A routing-only result names each one in
-`reopened_reviews`; the user must approve it again before a run, so tell them
-which.
+or of a gate's routes re-opens when the rewire changes that fact. A
+routing-only result names each one in `reopened_reviews`; the user must
+approve it again before a run, so tell them which.
 
-Add deployment-required controls yourself, in the first candidate. The
-authoring aids name the selected plugin and its configuration. An edit that
-would leave an LLM step without a required control is refused and changes
-nothing: add the control first, or in the same edit as the LLM step. Add
-each control the refusal names as its authoring aid describes. A step
-that already lacked the control does not block other edits unless the
-edit gives that step a worse kind of gap; its
-`required_control_coverage` finding names the control to add, and the
-pipeline cannot run until you add it.
+Add deployment-required controls yourself, in the first candidate, as
+`authoring_aids.<capability>` describes: it names the selected plugin,
+placement and configuration. An edit that would leave an LLM step without a
+required control is refused and changes nothing; add each control the
+refusal names first, or in the same edit as the LLM step. A step that already
+lacked a control does not block other edits unless the edit widens that gap;
+its `required_control_coverage` finding names the step, and the run is refused
+until you fix it.
 
 <!-- taught:begin failure-data * data.repair.post_hoc_form.tool_sequence -->
 Under a credential failure's `repair` → `post_hoc_form`, `tool_sequence` is

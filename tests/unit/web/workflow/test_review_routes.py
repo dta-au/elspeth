@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 from fastapi import Request
-from sqlalchemy import insert, select
+from sqlalchemy import insert, null, select
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json
@@ -24,8 +24,9 @@ from elspeth.web.sessions.models import (
     sessions_table,
 )
 from elspeth.web.sessions.routes.workflow.reviews import create_reviews_router
-from elspeth.web.sessions.state_envelope import envelope_state_column
+from elspeth.web.sessions.state_envelope import envelope_state_column, unwrap_state_column
 from tests.fixtures.identities import ensure_test_identity
+from tests.unit.web.sessions.test_converters import _make_record
 
 SESSION = "11111111-1111-4111-8111-111111111111"
 STATE = "22222222-2222-4222-8222-222222222222"
@@ -56,6 +57,7 @@ class _AuditRecorder:
 def app(closed_local_app: Any) -> Any:
     engine = closed_local_app.app.state.phase3_engine
     now = datetime.now(UTC)
+    graph = _make_record(metadata_={"name": "demo", "description": ""})
     with engine.begin() as conn:
         for identity_id in ("alice", "bob", "carol", "dave"):
             ensure_test_identity(conn, identity_id=identity_id)
@@ -96,11 +98,11 @@ def app(closed_local_app: Any) -> Any:
                     version=version,
                     provenance="session_seed",
                     created_at=now,
-                    sources=envelope_state_column({"source": {"plugin": "csv", "options": {"path": "in.csv"}}}),
-                    nodes=envelope_state_column([{"id": "n1", "plugin": "passthrough", "options": {}}]),
-                    edges=envelope_state_column([]),
-                    outputs=envelope_state_column([]),
-                    metadata_=envelope_state_column({"name": "demo", "description": ""}),
+                    sources=envelope_state_column(graph.sources),
+                    nodes=envelope_state_column(graph.nodes),
+                    edges=envelope_state_column(graph.edges),
+                    outputs=envelope_state_column(graph.outputs),
+                    metadata_=envelope_state_column(graph.metadata_),
                 )
             )
     closed_local_app.app.state.review_authority = RepositoryReviewAuthority(engine)
@@ -139,18 +141,20 @@ def test_request_and_attest_bind_audit_to_open_exact_request(app: Any) -> None:
     assert attested.json()["session_id"] == SESSION
     assert attested.json()["state_id"] == STATE
     assert attested.json()["author_identity_id"] == "alice"
+    with app.app.state.phase3_engine.connect() as conn:
+        stored = conn.execute(select(composition_states_table).where(composition_states_table.c.id == STATE)).one()
     expected_digest = (
         "sha256:"
         + hashlib.sha256(
             canonical_json(
                 {
-                    "version": 1,
-                    "sources": {"source": {"plugin": "csv", "options": {"path": "in.csv"}}},
-                    "source": None,
-                    "nodes": [{"id": "n1", "plugin": "passthrough", "options": {}}],
-                    "edges": [],
-                    "outputs": [],
-                    "metadata": {"name": "demo", "description": ""},
+                    "version": stored.version,
+                    "sources": unwrap_state_column(stored.sources),
+                    "source": stored.source,
+                    "nodes": unwrap_state_column(stored.nodes),
+                    "edges": unwrap_state_column(stored.edges),
+                    "outputs": unwrap_state_column(stored.outputs),
+                    "metadata": unwrap_state_column(stored.metadata_),
                 }
             ).encode("utf-8")
         ).hexdigest()
@@ -361,10 +365,10 @@ def test_attesting_an_earlier_release_checkpoint_answers_the_earlier_release_409
     """
     from elspeth.web.middleware.request_id import RequestIdMiddleware
     from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL, earlier_release_state_dict
-    from tests.unit.web.sessions.test_routes import _install_earlier_release_handler
+    from tests.unit.web.sessions.test_routes import _install_stored_review_handlers
 
     app.app.add_middleware(RequestIdMiddleware)
-    _install_earlier_release_handler(app.app, tmp_path)
+    _install_stored_review_handlers(app.app, tmp_path)
     data = earlier_release_state_dict()
     with app.app.state.phase3_engine.begin() as conn:
         conn.execute(
@@ -381,5 +385,40 @@ def test_attesting_an_earlier_release_checkpoint_answers_the_earlier_release_409
     assert type(detail.pop("request_id")) is str
     assert detail == EARLIER_RELEASE_PUBLIC_DETAIL
     assert [name for name, _ in app.app.state.auth_audit_recorder.calls] == ["requested"]
+    with app.app.state.phase3_engine.connect() as conn:
+        assert conn.execute(select(review_attestations_table)).all() == []
+
+
+@pytest.mark.parametrize("damage", ["missing_user_term", "nontext_user_term", "malformed_edges", "null_metadata"])
+def test_attesting_an_unreadable_checkpoint_answers_the_audit_integrity_500(app, tmp_path, damage: str) -> None:
+    from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
+    from tests.helpers.earlier_release_reviews import earlier_release_node
+    from tests.unit.web.sessions.test_routes import _install_stored_review_handlers
+
+    _install_stored_review_handlers(app.app, tmp_path)
+
+    if damage == "malformed_edges":
+        damaged = {"edges": envelope_state_column({})}
+    elif damage == "null_metadata":
+        damaged = {"metadata_": null()}
+    else:
+        node = earlier_release_node()
+        row = node["options"][INTERPRETATION_REQUIREMENTS_KEY][0]
+        if damage == "missing_user_term":
+            del row["user_term"]
+        else:
+            row["user_term"] = 17
+        damaged = {"nodes": envelope_state_column([node])}
+    with app.app.state.phase3_engine.begin() as conn:
+        conn.execute(composition_states_table.update().where(composition_states_table.c.id == STATE).values(**damaged))
+    requested = _request(app)
+    assert requested.status_code == 201, requested.text
+    audit_before = list(app.app.state.auth_audit_recorder.calls)
+
+    refused = _attest(app, requested.json()["request_id"])
+
+    assert refused.status_code == 500, refused.text
+    assert refused.json()["error_type"] == "audit_integrity_error"
+    assert app.app.state.auth_audit_recorder.calls == audit_before
     with app.app.state.phase3_engine.connect() as conn:
         assert conn.execute(select(review_attestations_table)).all() == []

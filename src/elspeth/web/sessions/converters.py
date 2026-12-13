@@ -12,6 +12,7 @@ from a route module.
 
 from __future__ import annotations
 
+from itertools import chain
 from typing import TypedDict
 
 from pydantic import JsonValue
@@ -21,7 +22,11 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer._state_json import thaw_composition_column
 from elspeth.web.composer.state import CompositionRestoreError, CompositionState
 from elspeth.web.composer.yaml_generator import LoweredPipelineDocument, generate_pipeline_dict
-from elspeth.web.interpretation_state import refuse_unregistered_stored_decision_pipeline, refuse_unregistered_stored_decision_reviews
+from elspeth.web.interpretation_state import (
+    parse_interpretation_requirements,
+    refuse_unregistered_stored_decision_pipeline,
+    refuse_unregistered_stored_decision_reviews,
+)
 from elspeth.web.sessions.protocol import CompositionStateRecord
 
 
@@ -138,6 +143,17 @@ def refuse_unregistered_stored_decision_record(record: CompositionStateRecord) -
     point, a revert target, an attested checkpoint) observes the review.
     """
     refuse_unregistered_stored_decision_pipeline({"nodes": record.nodes, "sources": record.sources})
+
+
+def require_readable_stored_state(record: CompositionStateRecord) -> None:
+    """Admit an owned checkpoint before a durable operation uses it."""
+    refuse_unregistered_stored_decision_record(record)
+    state = state_from_committed_record(record)
+    for options in chain((source.options for source in state.sources.values()), (node.options for node in state.nodes)):
+        try:
+            parse_interpretation_requirements(options)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise AuditIntegrityError("Saved composition state has an unreadable review row") from exc
 
 
 def pipeline_dict_from_record(record: CompositionStateRecord) -> LoweredPipelineDocument:

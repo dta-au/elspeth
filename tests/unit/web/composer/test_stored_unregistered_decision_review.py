@@ -13,13 +13,14 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.interpretation_surfacing import InterpretationSurfacing
+from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools._common import _server_staged_requirement_boundary
 from elspeth.web.interpretation_state import (
@@ -35,7 +36,7 @@ from elspeth.web.interpretation_state import (
 )
 from elspeth.web.sessions.converters import require_copyable_state
 from elspeth.web.sessions.pending_interpretation import _resolve_pipeline_decision_review
-from elspeth.web.sessions.protocol import InterpretationResolveError
+from elspeth.web.sessions.protocol import CompositionStateRecord, InterpretationResolveError
 from tests.helpers.earlier_release_reviews import (
     EARLIER_RELEASE_NODE_ID,
     EARLIER_RELEASE_PUBLIC_DETAIL,
@@ -144,7 +145,7 @@ def test_a_stored_proposal_pipeline_with_an_earlier_release_review_is_refused(pi
     _assert_refused(raised, component_id)
 
 
-def _checkpoint_record(data: dict[str, Any]) -> Any:
+def _checkpoint_record(data: dict[str, Any]) -> CompositionStateRecord:
     return _make_record(
         sources=data["sources"], nodes=data["nodes"], edges=data["edges"], outputs=data["outputs"], metadata_=data["metadata"]
     )
@@ -182,6 +183,67 @@ def test_accepted_head_cohort_preparation_refuses_a_stored_earlier_release_revie
     with pytest.raises(UnregisteredStoredDecisionReviewError) as raised:
         _surfacing().prepare_surfaceable_pending_interpretation_reviews(_stored_state())
     _assert_refused(raised, EARLIER_RELEASE_NODE_ID)
+
+
+@pytest.mark.asyncio
+async def test_committed_pipeline_replay_refuses_before_preparing_its_review_cohort() -> None:
+    from unittest.mock import AsyncMock, Mock
+
+    from elspeth.web.required_work import RequiredWorkTicket
+    from elspeth.web.sessions.composer_app_services import ComposerAppServices
+    from elspeth.web.sessions.protocol import AuthoritativePipelineProposal, CompositionProposalRecord
+    from elspeth.web.sessions.routes.composer.pipeline_settlement import _settle_pipeline_proposal_under_compose_lock
+
+    head = _checkpoint_record(earlier_release_state_dict())
+    proposal_row = Mock(
+        spec=CompositionProposalRecord,
+        id=uuid4(),
+        session_id=head.session_id,
+        tool_call_id="committed-tool-call",
+        status="committed",
+        committed_state_id=head.id,
+    )
+    draft_hash = "a" * 64
+    authority = Mock(spec=AuthoritativePipelineProposal, row=proposal_row, proposal=Mock(draft_hash=draft_hash))
+
+    async def read_state(state_id: UUID, *, required_work: RequiredWorkTicket) -> CompositionStateRecord:
+        assert state_id == head.id
+        required_work.complete_without_submission()
+        return head
+
+    read_checkpoint = AsyncMock(side_effect=read_state)
+    surfacing = _surfacing()
+    prepare = Mock(wraps=surfacing.prepare_pending_interpretation_reviews)
+    services = Mock(
+        spec=ComposerAppServices,
+        session_service=Mock(get_state=read_checkpoint),
+        interpretation_surfacing=Mock(prepare_pending_interpretation_reviews=prepare),
+    )
+
+    with pytest.raises(UnregisteredStoredDecisionReviewError) as raised:
+        await _settle_pipeline_proposal_under_compose_lock(
+            services=services,
+            user_id="alice",
+            authority=authority,
+            draft_hash=draft_hash,
+            session_operation_context=make_compose_context(str(head.session_id)),
+            commit_timeout_seconds=1,
+        )
+
+    _assert_refused(raised, EARLIER_RELEASE_NODE_ID)
+    read_checkpoint.assert_awaited_once()
+    prepare.assert_not_called()
+
+
+def test_planner_candidate_cohort_preparation_rejects_an_unsurfaceable_site() -> None:
+    data = earlier_release_state_dict()
+    data["nodes"] = [earlier_release_node()]
+    candidate = CompositionState.from_dict(data)
+
+    with pytest.raises(InvariantError) as raised:
+        _surfacing().prepare_pending_interpretation_reviews(candidate)
+
+    assert str(raised.value) == "pipeline candidate has an unsurfaceable pending interpretation site"
 
 
 @pytest.mark.asyncio

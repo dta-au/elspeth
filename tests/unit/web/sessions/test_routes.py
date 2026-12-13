@@ -132,6 +132,7 @@ from tests.helpers.composer_operations import (
     settle_sync,
     submit_and_settle,
 )
+from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_USER_TERM
 from tests.helpers.prompt_guard_audit import assert_prompt_guard_check_shape, assert_prompt_guard_wire_payloads
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
@@ -1556,8 +1557,8 @@ def _install_manual_proposal_handler(app: FastAPI, tmp_path: Path) -> None:
     app.add_exception_handler(ComposerManualProposalFailure, observe_manual_proposal_failure)
 
 
-def _install_earlier_release_handler(app: FastAPI, tmp_path: Path) -> None:
-    """Answer the earlier-release review refusal with the handler ``create_app`` registers."""
+def _install_stored_review_handlers(app: FastAPI, tmp_path: Path) -> None:
+    """Use the stored-review and audit-integrity handlers registered by ``create_app``."""
     from contextlib import ExitStack
 
     from elspeth.web.app import create_app
@@ -1573,6 +1574,7 @@ def _install_earlier_release_handler(app: FastAPI, tmp_path: Path) -> None:
         app.add_exception_handler(
             UnregisteredStoredDecisionReviewError, handler_app.exception_handlers[UnregisteredStoredDecisionReviewError]
         )
+        app.add_exception_handler(AuditIntegrityError, handler_app.exception_handlers[AuditIntegrityError])
 
 
 async def _create_canonical_pipeline_route_proposal(
@@ -1874,17 +1876,22 @@ async def test_accepting_a_stored_proposal_with_an_earlier_release_review_answer
 
 
 @pytest.mark.asyncio
-async def test_accepting_a_pipeline_proposal_over_an_earlier_release_head_answers_the_earlier_release_409(
+@pytest.mark.parametrize("damage", ["earlier_release", "null_metadata"])
+async def test_accepting_a_pipeline_proposal_refuses_a_damaged_head(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    damage: str,
 ) -> None:
     # The proposal itself is clean; the head it is bound to is the state an
     # earlier release wrote. Replacing that head is refused as an earlier
     # release's session, and the head and proposal stay as they were.
     from dataclasses import replace
 
+    from sqlalchemy import null, select, update
+
     from elspeth.web.composer.pipeline_proposal import PipelineProposal, PresentBase, composition_content_hash
     from elspeth.web.sessions.converters import state_from_committed_record
+    from elspeth.web.sessions.models import composition_states_table, proposal_events_table, session_operation_receipts_table
     from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL, earlier_release_state_dict
 
     app, service, pipeline, session_id, creation, _ = await _prepare_canonical_pipeline_route_proposal(
@@ -1893,6 +1900,9 @@ async def test_accepting_a_pipeline_proposal_over_an_earlier_release_head_answer
         tool_call_id="earlier-release-head",
     )
     data = earlier_release_state_dict()
+    if damage == "null_metadata":
+        for node in data["nodes"]:
+            node["options"].pop("interpretation_requirements")
     async with _compose_session_operation_context(service, session_id) as context:
         head = await service.save_composition_state(
             session_id,
@@ -1913,19 +1923,35 @@ async def test_accepting_a_pipeline_proposal_over_an_earlier_release_head_answer
     _install_manual_proposal_handler(app, tmp_path)
     row = await _create_test_pipeline_composition_proposal(service, **creation)
     assert row.pipeline_metadata is not None
+    if damage == "null_metadata":
+        with service._engine.begin() as conn:
+            conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(head.id)).values(metadata_=null()))
+    history = await service.get_state_versions(session_id)
+    messages = await service.get_messages(session_id, limit=None)
+    with service._engine.connect() as conn:
+        events = conn.execute(select(proposal_events_table)).all()
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post(
             f"/api/sessions/{session_id}/proposals/{row.id}/accept", json={"draft_hash": row.pipeline_metadata.draft_hash}
         )
 
-    assert response.status_code == 409, response.text
     body = response.json()
-    assert type(body["detail"].pop("request_id")) is str
-    assert body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
+    if damage == "null_metadata":
+        assert response.status_code == 500, response.text
+        assert body["error_type"] == "audit_integrity_error"
+    else:
+        assert response.status_code == 409, response.text
+        assert type(body["detail"].pop("request_id")) is str
+        assert body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
     assert (await service.list_composition_proposals(session_id))[0].status == "pending"
     current = await service.get_current_state(session_id)
     assert current is not None and current.id == head.id
+    assert await service.get_state_versions(session_id) == history
+    assert await service.get_messages(session_id, limit=None) == messages
+    with service._engine.connect() as conn:
+        assert conn.execute(select(proposal_events_table)).all() == events
+        assert conn.execute(select(session_operation_receipts_table)).first() is None
 
 
 @pytest.mark.asyncio
@@ -1934,10 +1960,13 @@ async def test_accepting_a_tool_proposal_over_an_earlier_release_head_answers_th
     # whose term this release does not register. The stored tool call
     # re-executes over it and is refused as an earlier release's session; the
     # proposal stays pending and the head is not replaced.
+    from sqlalchemy import select
+
+    from elspeth.web.sessions.models import proposal_events_table, session_operation_receipts_table
     from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL, earlier_release_state_dict
 
     app, service = _make_app(tmp_path)
-    _install_earlier_release_handler(app, tmp_path)
+    _install_stored_review_handlers(app, tmp_path)
     session = await service.create_session("alice", "Earlier release", "local")
     data = earlier_release_state_dict()
     async with _compose_session_operation_context(service, session.id) as context:
@@ -1969,6 +1998,10 @@ async def test_accepting_a_tool_proposal_over_an_earlier_release_head_answers_th
         actor="composer-web:user:alice",
     )
 
+    history = await service.get_state_versions(session.id)
+    messages = await service.get_messages(session.id, limit=None)
+    with service._engine.connect() as conn:
+        events = conn.execute(select(proposal_events_table)).all()
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         response = await client.post(f"/api/sessions/{session.id}/proposals/{proposal.id}/accept", json={})
 
@@ -1979,23 +2012,53 @@ async def test_accepting_a_tool_proposal_over_an_earlier_release_head_answers_th
     assert (await service.list_composition_proposals(session.id))[0].status == "pending"
     current = await service.get_current_state(session.id)
     assert current is not None and current.id == head.id
+    assert await service.get_state_versions(session.id) == history
+    assert await service.get_messages(session.id, limit=None) == messages
+    with service._engine.connect() as conn:
+        assert conn.execute(select(proposal_events_table)).all() == events
+        assert conn.execute(select(session_operation_receipts_table)).first() is None
 
 
 @pytest.mark.asyncio
-async def test_reverting_to_an_earlier_release_checkpoint_answers_the_earlier_release_409(tmp_path: Path) -> None:
-    # An older checkpoint is the state an earlier release wrote; the head is
-    # clean. Copying the checkpoint forward would carry the unregistered
-    # decision review into a new head, so the revert is refused as an earlier
-    # release's session and the clean head stays. The refusal comes before an
-    # operation is reserved, so a repeat of the same operation id answers the
-    # same 409 and no operation row exists.
-    from sqlalchemy import func, select
+@pytest.mark.parametrize(
+    ("target_review", "pending_terms", "expected_status"),
+    [
+        pytest.param("earlier_release", (), 409, id="target_checkpoint"),
+        pytest.param(None, (EARLIER_RELEASE_USER_TERM,), 409, id="pending_event"),
+        pytest.param(None, (EARLIER_RELEASE_USER_TERM, b"corrupt"), 409, id="earlier_release_then_corrupt"),
+        pytest.param(None, (b"corrupt", EARLIER_RELEASE_USER_TERM), 409, id="corrupt_then_earlier_release"),
+        pytest.param(None, (b"corrupt",), 500, id="corrupt_pending_event_only"),
+        pytest.param("nontext", (), 500, id="nontext_checkpoint_term"),
+        pytest.param("null_metadata", (), 500, id="null_metadata"),
+        pytest.param("null_metadata_with_review", (), 409, id="null_metadata_with_review"),
+    ],
+)
+async def test_revert_refuses_unreadable_or_earlier_release_reviews_before_reservation(
+    tmp_path: Path, target_review: str | None, pending_terms: tuple[str | bytes, ...], expected_status: int
+) -> None:
+    from datetime import UTC, datetime, timedelta
 
-    from elspeth.web.sessions.models import session_operation_receipts_table
-    from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL, earlier_release_state_dict
+    from sqlalchemy import func, insert, null, select, update
+
+    from elspeth.contracts.composer_interpretation import (
+        InterpretationChoice,
+        InterpretationKind,
+        InterpretationSource,
+        InterpretationSurfaceOrigin,
+    )
+    from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
+    from elspeth.web.sessions.models import composition_states_table, interpretation_events_table, session_operation_receipts_table
+    from elspeth.web.sessions.state_envelope import envelope_state_column
+    from tests.helpers.earlier_release_reviews import (
+        EARLIER_RELEASE_NODE_ID,
+        EARLIER_RELEASE_PUBLIC_DETAIL,
+        earlier_release_node,
+        earlier_release_row,
+        earlier_release_state_dict,
+    )
 
     app, service = _make_app(tmp_path)
-    _install_earlier_release_handler(app, tmp_path)
+    _install_stored_review_handlers(app, tmp_path)
     session = await service.create_session("alice", "Earlier release", "local")
     data = earlier_release_state_dict()
     target = await _save_test_composition_state(
@@ -2008,7 +2071,9 @@ async def test_reverting_to_an_earlier_release_checkpoint_answers_the_earlier_re
             outputs=data["outputs"],
             metadata_=data["metadata"],
             is_valid=False,
-        ),
+        )
+        if target_review in {"earlier_release", "null_metadata_with_review"}
+        else CompositionStateData(metadata_={"name": "Clean target", "description": ""}),
         provenance="session_seed",
     )
     head = await _save_test_composition_state(
@@ -2017,25 +2082,62 @@ async def test_reverting_to_an_earlier_release_checkpoint_answers_the_earlier_re
         CompositionStateData(metadata_={"name": "Clean", "description": ""}, is_valid=True),
         provenance="session_seed",
     )
+    with app.state.session_engine.begin() as conn:
+        if target_review in {"null_metadata", "null_metadata_with_review"}:
+            conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(target.id)).values(metadata_=null()))
+        elif target_review == "nontext":
+            node = earlier_release_node()
+            node["options"][INTERPRETATION_REQUIREMENTS_KEY][0]["user_term"] = 17
+            conn.execute(
+                update(composition_states_table)
+                .where(composition_states_table.c.id == str(target.id))
+                .values(nodes=envelope_state_column([node]))
+            )
+        created_at = datetime.now(UTC)
+        for index, term in enumerate(pending_terms):
+            conn.execute(
+                insert(interpretation_events_table).values(
+                    id=str(uuid.uuid4()),
+                    session_id=str(session.id),
+                    composition_state_id=str(head.id),
+                    affected_node_id=EARLIER_RELEASE_NODE_ID,
+                    tool_call_id=f"pending-review-{index}",
+                    user_term=term,
+                    kind=InterpretationKind.PIPELINE_DECISION.value,
+                    llm_draft=earlier_release_row()["draft"],
+                    choice=InterpretationChoice.PENDING.value,
+                    created_at=created_at + timedelta(microseconds=index),
+                    actor="alice",
+                    interpretation_source=InterpretationSource.USER_APPROVED.value,
+                    surface_origin=InterpretationSurfaceOrigin.STATE_REVERT.value,
+                )
+            )
 
+    history_before = await service.get_state_versions(session.id)
+    messages_before = await service.get_messages(session.id, limit=None)
+    with app.state.session_engine.connect() as conn:
+        events_before = conn.execute(select(interpretation_events_table)).all()
     revert = {"operation_id": str(uuid.uuid4()), "state_id": str(target.id)}
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         first = await client.post(f"/api/sessions/{session.id}/state/revert", json=revert)
         repeat = await client.post(f"/api/sessions/{session.id}/state/revert", json=revert)
 
-    assert first.status_code == 409, first.text
-    first_body = first.json()
-    assert type(first_body["detail"].pop("request_id")) is str
-    assert first_body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
-    assert repeat.status_code == 409, repeat.text
-    repeat_body = repeat.json()
-    assert type(repeat_body["detail"].pop("request_id")) is str
-    assert repeat_body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
+    for response in (first, repeat):
+        assert response.status_code == expected_status, response.text
+        body = response.json()
+        if expected_status == 409:
+            assert type(body["detail"].pop("request_id")) is str
+            assert body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
+        else:
+            assert body["error_type"] == "audit_integrity_error"
     current = await service.get_current_state(session.id)
     assert current is not None and current.id == head.id
-    assert [record.id for record in await service.get_state_versions(session.id)] == [target.id, head.id]
+    assert [record.id for record in history_before] == [target.id, head.id]
+    assert await service.get_state_versions(session.id) == history_before
+    assert await service.get_messages(session.id, limit=None) == messages_before
     with app.state.session_engine.connect() as conn:
         assert conn.execute(select(func.count()).select_from(session_operation_receipts_table)).scalar_one() == 0
+        assert conn.execute(select(interpretation_events_table)).all() == events_before
 
 
 @pytest.mark.asyncio

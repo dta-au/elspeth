@@ -164,7 +164,7 @@ def required_control_refusal(
     aids = ", ".join(f"authoring_aids.{control.capability.value}" for control in missing)
     message = (
         "Nothing was changed. This edit would leave LLM steps without controls this deployment requires; "
-        "missing_controls lists each control, its role, its plugin and how many LLM steps lack it. "
+        "missing_controls lists each control, its role, its plugin and how many LLM steps are uncovered where this edit opens or widens a gap. "
         f"Add each control as {aids} describes, in this edit or before it, then try again."
     )
     return RequiredControlRefusal(message, tuple(missing))

@@ -3204,6 +3204,8 @@ class SessionServiceProtocol(Protocol):
         recovery: GraphRecoverySettlement | None = None,
     ) -> ComposerOperationRecord: ...
 
+    async def refuse_unregistered_pending_decision_events(self, session_id: UUID) -> None: ...
+
     async def load_graph_recovery_context(
         self,
         session_id: UUID,

@@ -36,7 +36,7 @@ from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_c
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
 from elspeth.web.paths import locate_in_session_folder, session_folder_path
 from elspeth.web.session_operation_handlers import record_session_operation_fence_loss
-from elspeth.web.sessions.converters import composition_payload_from_columns, refuse_unregistered_stored_decision_record
+from elspeth.web.sessions.converters import composition_payload_from_columns, require_readable_stored_state
 from elspeth.web.sessions.fork_custody import _free_text_embeds_parent_blob, _value_references_parent_blob
 from elspeth.web.sessions.operation_receipts import operation_receipt_response_hash
 from elspeth.web.sessions.prompt_file_review import prompt_file_binding_paths
@@ -981,7 +981,7 @@ def register_session_routes(router: APIRouter) -> None:
         # The copy check under the parent write lock stays.
         if fork_target.composition_state_id is not None:
             fork_point = await service.get_state_in_session(fork_target.composition_state_id, session_id)
-            refuse_unregistered_stored_decision_record(fork_point)
+            require_readable_stored_state(fork_point)
 
         async def _replay(result: object) -> ForkSessionResponse:
             if type(result) is not SessionForkReceiptResult:

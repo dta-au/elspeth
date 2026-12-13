@@ -159,13 +159,13 @@ class TestRevertEndpoint:
         target = await _save_test_composition_state(
             service,
             session.id,
-            CompositionStateData(is_valid=True),
+            CompositionStateData(metadata_={"name": "Pipeline", "description": ""}, is_valid=True),
             provenance="session_seed",
         )
         await _save_test_composition_state(
             service,
             session.id,
-            CompositionStateData(is_valid=True),
+            CompositionStateData(metadata_={"name": "Pipeline", "description": ""}, is_valid=True),
             provenance="session_seed",
         )
         operation_id = str(uuid.uuid4())
@@ -296,7 +296,7 @@ class TestRevertEndpoint:
         versions = await service.get_state_versions(session.id)
         messages = await service.get_messages(session.id, limit=None)
 
-        with pytest.raises(AuditIntegrityError, match="Saved composition state cannot be copied"):
+        with pytest.raises(AuditIntegrityError, match="Saved composition state cannot be restored"):
             client.post(
                 f"/api/sessions/{session.id}/state/revert",
                 json={"operation_id": str(uuid.uuid4()), "state_id": str(prior.id)},

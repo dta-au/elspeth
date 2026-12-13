@@ -84,7 +84,7 @@ from elspeth.web.paths import (
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields
-from elspeth.web.sessions.converters import refuse_unregistered_stored_decision_record
+from elspeth.web.sessions.converters import require_readable_stored_state
 from elspeth.web.sessions.inline_blob_preflight import (
     InlinePreflightState,
     inline_blob_refs,
@@ -1258,11 +1258,11 @@ async def revert_state(
             revert_target = await service.get_state(body.state_id, visible_session_id=session.id)
         except CompositionStateNotFoundError:
             raise HTTPException(status_code=404, detail="State not found") from None
-        # A target holding a decision review this release does not register is
-        # an earlier release's checkpoint. Refuse it before any operation is
-        # reserved, so a repeat of the same operation id answers the same 409;
-        # the copy check inside the revert transaction stays.
-        refuse_unregistered_stored_decision_record(revert_target)
+        # Check both the checkpoint to copy and the pending events before
+        # reserving a receipt. The copy check and sweep still run in the write
+        # transaction.
+        require_readable_stored_state(revert_target)
+        await service.refuse_unregistered_pending_decision_events(session.id)
         expected_current = await service.get_current_state(session.id)
         if expected_current is None:
             raise AuditIntegrityError("State revert session unexpectedly has no current checkpoint")

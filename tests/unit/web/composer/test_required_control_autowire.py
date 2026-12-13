@@ -37,9 +37,10 @@ CONTENT_SAFETY_ENTRY = {
 
 
 # Refusal message sizes measured on the real refusal (cap 500 unchanged). One control's
-# message differs only by the length of the aid key it names.
-REFUSAL_BYTES_ONE_CONTROL = {"prompt_shield": 288, "content_safety": 289}
-REFUSAL_BYTES_BOTH_CONTROLS = 319
+# message differs only by the length of the aid key it names. Moved +44 bytes when the
+# count sentence came to say the steps are those where the edit opens or widens a gap.
+REFUSAL_BYTES_ONE_CONTROL = {"prompt_shield": 332, "content_safety": 333}
+REFUSAL_BYTES_BOTH_CONTROLS = 363
 # The rule the pins measure against: the model-facing refusal stays within 500 bytes.
 REFUSAL_MESSAGE_CAP_BYTES = 500
 

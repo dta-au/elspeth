@@ -2239,9 +2239,8 @@ _SOURCE_CONFIG_ERROR_PREFIX = "Invalid configuration for source "
 # the authored mapping, which a code-keyed catalogue cannot hold. So each text
 # must stand alone on the path that reads it. In particular this catalogue text
 # must never say "see the message" — the repair turn is the only reader of it
-# and receives no message. That exact shape is a known live failure: the
-# ``_WITHHELD_VALIDATION_GUIDANCE`` docstring below records
-# ``plugin_options_invalid``'s fix opening with "Apply exactly what 'detail'
+# and receives no message. That exact shape is a known live failure:
+# ``plugin_options_invalid``'s fix once opened with "Apply exactly what 'detail'
 # names" when no detail was present, which sent live planners chasing a field
 # that did not exist and burned the repair budget.
 #

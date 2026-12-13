@@ -33,6 +33,7 @@ from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.schemas import PluginSummary
 from elspeth.web.composer import planner_authoring_aids
+from elspeth.web.composer.error_codes import REQUIRED_CONTROL_MODE_FACT
 from elspeth.web.composer.planner_authoring_aids import (
     PLACEHOLDER_BLOB_ID,
     build_planner_authoring_aids,
@@ -3094,7 +3095,10 @@ def test_content_safety_reuses_complete_controlled_error_contract(tmp_path: Path
     rendered = "\n".join(rules)
     assert "enclosing closer" in rendered and "required-control coverage" in rendered
     assert "Never relax the control or switch execution surfaces" in rendered
+    assert REQUIRED_CONTROL_MODE_FACT in rendered
+    assert "on_error on a transform, on_validation_failure on a source" in rendered
     assert "relax the control mode" not in rendered and "CLI/batch runtime" not in rendered
+    assert "ask the operator" not in rendered
 
 
 def test_disclosure_teaches_effective_retention_policy_and_grounded_repair() -> None:

@@ -24,7 +24,7 @@ from uuid import UUID
 import structlog
 from opentelemetry import metrics
 from pydantic import ValidationError
-from sqlalchemy import ColumnElement, Connection, Engine, and_, case, delete, desc, exists, func, insert, or_, select, update
+from sqlalchemy import Column, ColumnElement, Connection, Engine, and_, case, delete, desc, exists, func, insert, or_, select, update
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 
@@ -819,6 +819,14 @@ class _PendingInterpretationPublication:
         if type(validator) is not _SessionPendingInterpretationValidator or self._validator is not None:
             raise AuditIntegrityError("pending interpretation publication validator is prepared exactly once")
         self._validator = validator
+
+
+@dataclass(frozen=True, slots=True)
+class _RecoveryComponentRead:
+    """One component column read, distinguishing damage from a null payload."""
+
+    payload: object
+    damaged: bool
 
 
 class SessionServiceImpl:
@@ -7059,6 +7067,51 @@ class SessionServiceImpl:
             else cast(CompositionGraphRead, await self._run_sync(_sync))
         )
 
+    @staticmethod
+    def _refuse_unregistered_pending_decision_events_on_connection(conn: Connection, session_id: str) -> None:
+        # A head write can sweep pending events even after their review rows
+        # disappear from the graph. Inspect the session-wide pending set.
+        events = conn.execute(
+            select(interpretation_events_table.c.affected_node_id, interpretation_events_table.c.user_term).where(
+                interpretation_events_table.c.session_id == session_id,
+                interpretation_events_table.c.choice == InterpretationChoice.PENDING.value,
+                interpretation_events_table.c.kind == InterpretationKind.PIPELINE_DECISION.value,
+            )
+        ).all()
+        # A readable earlier-release review takes precedence over a corrupt
+        # term, regardless of the order in which the database returns rows.
+        has_corrupt_term = False
+        for event in events:
+            if type(event.user_term) is not str:
+                has_corrupt_term = True
+                continue
+            refuse_unregistered_stored_decision_review(
+                kind=InterpretationKind.PIPELINE_DECISION, user_term=event.user_term, component_id=event.affected_node_id
+            )
+        if has_corrupt_term:
+            raise AuditIntegrityError("Saved pending decision event has no text user term")
+
+    async def refuse_unregistered_pending_decision_events(self, session_id: UUID) -> None:
+        """Preflight pending decision events before reserving a state-write receipt."""
+
+        def _sync() -> None:
+            with self._engine.connect() as conn:
+                self._refuse_unregistered_pending_decision_events_on_connection(conn, str(session_id))
+
+        await self._run_sync(_sync)
+
+    @staticmethod
+    def _read_recovery_component(conn: Connection, column: Column[object], head_filter: ColumnElement[bool]) -> _RecoveryComponentRead:
+        # Each projection has its own JSON result processor. Decoding a
+        # sibling or an unrelated column cannot prevent observing this one.
+        try:
+            value = conn.execute(select(column).where(head_filter)).scalar_one()
+            return _RecoveryComponentRead(payload=unwrap_state_column(value), damaged=False)
+        except (ValueError, TypeError, RecursionError, AuditIntegrityError):
+            # A column with invalid JSON or an invalid envelope is damaged.
+            # Its sibling still has to be checked for an earlier-release row.
+            return _RecoveryComponentRead(payload=None, damaged=True)
+
     async def load_graph_recovery_context(
         self,
         session_id: UUID,
@@ -7093,24 +7146,7 @@ class SessionServiceImpl:
                     raise AuditIntegrityError("Recovery admission head differs from the bound base verified under this COMPOSE lease")
                 if type(version) is not int or version < (1 if head is not None else 0):
                     raise AuditIntegrityError("Recovery admission has invalid head version")
-                # A pending decision event is stored data the turn would surface
-                # and settle. One whose term this release does not register
-                # refuses the session here, before any provider call, even when
-                # the head no longer holds the review row.
-                for event in conn.execute(
-                    select(interpretation_events_table.c.affected_node_id, interpretation_events_table.c.user_term)
-                    .where(
-                        interpretation_events_table.c.session_id == sid,
-                        interpretation_events_table.c.choice == InterpretationChoice.PENDING.value,
-                        interpretation_events_table.c.kind == InterpretationKind.PIPELINE_DECISION.value,
-                    )
-                    .order_by(interpretation_events_table.c.created_at, interpretation_events_table.c.id)
-                ):
-                    if type(event.user_term) is not str:
-                        raise AuditIntegrityError("Recovery admission found a pending decision event without a user term")
-                    refuse_unregistered_stored_decision_review(
-                        kind=InterpretationKind.PIPELINE_DECISION, user_term=event.user_term, component_id=event.affected_node_id
-                    )
+                self._refuse_unregistered_pending_decision_events_on_connection(conn, sid)
                 parks = []
                 for row in conn.execute(
                     select(composition_graph_parks_table.c.id, composition_graph_parks_table.c.state_id, composition_states_table.c.version)
@@ -7133,21 +7169,19 @@ class SessionServiceImpl:
                 record = None
                 malformed = False
                 if current_id is not None:
+                    head_filter = and_(
+                        composition_states_table.c.id == str(current_id),
+                        composition_states_table.c.session_id == sid,
+                    )
+                    for column in (composition_states_table.c.nodes, composition_states_table.c.sources):
+                        component = self._read_recovery_component(conn, column, head_filter)
+                        if component.damaged:
+                            malformed = True
+                        else:
+                            refuse_unregistered_stored_decision_pipeline({column.key: component.payload})
+                if current_id is not None and not malformed:
                     try:
-                        row = conn.execute(
-                            select(composition_states_table).where(
-                                composition_states_table.c.id == str(current_id),
-                                composition_states_table.c.session_id == sid,
-                            )
-                        ).one()
-                        # The turn seeds from this head. A readable stored
-                        # decision review whose term this release does not
-                        # register refuses the session (earlier release) here,
-                        # before damaged data elsewhere in the head can route the
-                        # turn to recovery and before any provider call.
-                        refuse_unregistered_stored_decision_pipeline(
-                            {"nodes": self._unwrap_envelope(row.nodes), "sources": self._unwrap_envelope(row.sources)}
-                        )
+                        row = conn.execute(select(composition_states_table).where(head_filter)).one()
                         record = self._row_to_state_record(row)
                         if not qualify_editable_checkpoint(state_from_record(record)).eligible:
                             raise ValueError("Stored graph cannot be reconstructed as an editable draft")

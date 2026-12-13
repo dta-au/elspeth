@@ -66,7 +66,7 @@ from elspeth.web.composer._schema_response_grammar import (
     SchemaKeywordInvalid,
     validate_json_schema_scalar,
 )
-from elspeth.web.composer.error_codes import required_control_repair
+from elspeth.web.composer.error_codes import REQUIRED_CONTROL_MODE_FACT, required_control_repair
 from elspeth.web.composer.plugin_policy_disclosure import ProhibitedPluginDisclosure, prohibited_plugin_section
 from elspeth.web.composer.tools._generation_schema_response import PluginSchemaSnapshot
 from elspeth.web.composer.tools.generation import get_expression_grammar
@@ -691,8 +691,7 @@ _LLM_ON_ERROR_CONTROLLED_TRADEOFF_TEMPLATE: Final[str] = (
     "reaches a sink to inspect later, while the audit trail still records the "
     "row's terminal outcome and content hash. If failed llm rows must be "
     "preserved and no supported topology satisfies the required {control} "
-    "coverage, disclose that limitation and ask the operator for a supported "
-    "workflow or an explicit policy decision. Never relax the control or switch "
+    "coverage, say so; " + REQUIRED_CONTROL_MODE_FACT + " Never relax the control or switch "
     "execution surfaces to evade it. Do not keep re-attempting rejected quarantine shapes."
 )
 
@@ -1068,19 +1067,21 @@ def required_control_authoring_instruction(catalog: PolicyCatalogView, capabilit
     else:
         configuration = (
             "Start its options from this aid's direct_options, keeping each secret_ref marker unchanged. "
-            "Set each option named in deployment_fields to the value the user has given for this deployment, "
+            "Set each deployment_fields option to the value the user gave for this deployment, "
             "never one from an exemplar, example, schema or your own knowledge; if the user has not given it, "
-            "ask for it before authoring the control instead of guessing."
+            "ask before authoring the control."
         )
     match capability:
         case PluginCapability.PROMPT_SHIELD:
             placement = (
-                "input control before every LLM transform input. Cover every protected prompt field and keep prompt field access static."
+                "input control before every LLM transform input. Cover every protected prompt field; "
+                "only fields: 'all' covers a step whose required_input_fields is empty or missing."
             )
         case PluginCapability.CONTENT_SAFETY:
             placement = (
                 "output control after each LLM source or transform, before any sink on every path carrying its output. "
-                "Screen all protected output fields. For an unscreened failure route, use an eligible controlled closer or discard."
+                "Screen all protected output fields. Set an unscreened failure route to discard: "
+                "on_error on a transform, on_validation_failure on a source."
             )
         case _:
             raise ValueError("No planner wiring guidance for this required control")

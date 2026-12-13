@@ -258,11 +258,11 @@ def test_publishing_an_earlier_release_head_answers_the_earlier_release_409_befo
     from elspeth.web.sessions.protocol import CompositionStateData
     from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL, earlier_release_state_dict
     from tests.integration.web.conftest import _save_composition_state_with_compose_authority
-    from tests.unit.web.sessions.test_routes import _install_earlier_release_handler
+    from tests.unit.web.sessions.test_routes import _install_stored_review_handlers
 
     client, _actor, events = library_client
     client.app.add_middleware(RequestIdMiddleware)
-    _install_earlier_release_handler(client.app, tmp_path)
+    _install_stored_review_handlers(client.app, tmp_path)
     session_id = _seed_session_with_state(client, user_id="alice")
     data = earlier_release_state_dict()
     asyncio.run(
