@@ -815,7 +815,8 @@ def measure(a, now):
     info["drift_exit"] = drift_rc
     if drift_fault or drift_rc not in (0, 1) or sect.get("P"):
         failed.add("drift")
-        for x in [drift_fault] if drift_fault else sect.get("P", [f"branch-drift.sh failed (exit {drift_rc})"]):
+        # never an empty list: a failed drift with an empty (or "- none") P section still makes the run incomplete
+        for x in [drift_fault] if drift_fault else (sect.get("P") or [f"branch-drift.sh failed (exit {drift_rc})"]):
             P.append(("drift", x))
     else:
         for s in "ABCDEF":

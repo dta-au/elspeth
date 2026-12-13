@@ -1149,6 +1149,15 @@ def _empty_flags(c, flags):
     return not bad, "; ".join(bad) or f"all refused: {' '.join(flags)}"
 
 
+@case("K92-drift-exit3-with-an-empty-p-section-is-exit3")
+def _(c):
+    # the drift tool says incomplete (exit 3) but lists nothing under P: the run must still be incomplete
+    write(c.drift, 'printf \'## P. INCOMPLETE\\n- none\\n\' > "$(dirname "$4")/BRANCH-DRIFT.md"\nexit 3\n')
+    rc = c.run()
+    named = "INCOMPLETE [drift]: branch-drift.sh failed (exit 3)" in c.err
+    return rc == 3 and named, f"rc={rc} named={named} err={c.err.strip()[-160:]!r}"
+
+
 @case("K88-empty-flag-value-exit2")
 def _(c):
     return _empty_flags(c, ("--repo", "--line", "--lane", "--drift", "--landing-wt", "--runs-glob", "--now"))
