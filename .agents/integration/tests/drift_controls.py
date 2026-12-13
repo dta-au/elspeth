@@ -503,6 +503,14 @@ def _(fx):
     return not bad, "; ".join(bad) or "all six refused with exit 2"
 
 
+@case("D24-help-exits0-with-the-usage-line-on-stdout")
+def _(fx):
+    r = subprocess.run(["bash", fx.tool, "--help"], capture_output=True, text=True, cwd=fx.dir, env=ENV)
+    fx.out, fx.err = r.stdout, r.stderr
+    ok = r.returncode == 0 and r.stdout.startswith("usage: branch-drift.sh --register FILE")
+    return ok, f"rc={r.returncode} stdout={r.stdout.strip()[:120]!r}"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--drift")

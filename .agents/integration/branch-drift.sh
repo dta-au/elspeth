@@ -10,6 +10,7 @@
 #   --repo      default: the main checkout (the first `git worktree list` entry) of the git repository that holds the
 #               current directory. Outside a git repository: exit 2.
 #   --line      default: `git config elspeth.integrationBranch` read in --repo. Unset: exit 2.
+#   -h, --help  print the usage line to stdout and exit 0.
 # Register shape read: the §2 and §3 tables. Their columns are found by HEADER NAME ("Branch", "sha", and "State" in
 # §2 / "Proposed disposition" in §3); a Branch cell may hold several comma-separated branches with their shas in the
 # same order. "Is this branch named at all" is a whole-token search of the whole file (§4's prose list counts; a
@@ -34,6 +35,9 @@ while [ $# -gt 0 ]; do
     --repo) need_value "$1" "${2-}"; REPO=$2; shift 2 ;;
     --register) need_value "$1" "${2-}"; REGISTER=$2; shift 2 ;;
     --line) need_value "$1" "${2-}"; LINE=$2; shift 2 ;;
+    -h|--help)
+      echo "usage: branch-drift.sh --register FILE [--repo PATH] [--line REF]"
+      echo "flags, defaults and exit codes: the header comment of this file"; exit 0 ;;
     *) echo "usage: branch-drift.sh --register FILE [--repo PATH] [--line REF]" >&2; exit 2 ;;
   esac
 done
