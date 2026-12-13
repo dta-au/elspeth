@@ -23,7 +23,7 @@ from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_progress import ComposerProgressEvent
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
+from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts, detach_prompt_guard_evidence
 from elspeth.core.canonical import canonical_json
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.composer import tool_batch as tool_batch_module
@@ -3211,6 +3211,7 @@ async def test_overlapping_composes_keep_tool_audits_with_their_own_sessions(
 
     turns = {"alpha": 0, "beta": 0}
 
+    # The two direct loop calls carry session leases for persistence only.
     async def _llm(
         messages: Any,
         _tools: Any,
@@ -3221,7 +3222,7 @@ async def test_overlapping_composes_keep_tool_audits_with_their_own_sessions(
         prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
         prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
     ) -> _AdmittedLLMCompletion:
-        prompt = json.dumps(messages)
+        prompt = json.dumps(detach_prompt_guard_evidence(messages).messages)
         label = "alpha" if "overlap alpha 8472" in prompt else "beta"
         assert label == "alpha" or "overlap beta 9351" in prompt
         turns[label] += 1

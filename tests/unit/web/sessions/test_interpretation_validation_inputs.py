@@ -128,6 +128,21 @@ def _capture(
     return build_interpretation_validation_inputs(profile_aware=True, plugin_snapshot=snapshot, profile_registry=registry, catalog=catalog)
 
 
+def test_detached_schema_readback_preserves_hint_requirements() -> None:
+    catalog, registry, snapshot = _context()
+    plugin_id = PluginId("transform", "llm")
+    aliases = ("text-model",)
+    expected_full = catalog.get_schema(plugin_id.kind, plugin_id.name)
+    expected_public = registry.public_schema(plugin_id, expected_full, available_aliases=aliases)
+    assert any(hint.requires_tools for hint in expected_full.composer_hints)
+    assert any(hint.requires_tools for hint in expected_public.composer_hints)
+
+    inputs = _capture(catalog, registry, snapshot)
+    full = inputs.get_schema(plugin_id.kind, plugin_id.name)
+    assert full == expected_full
+    assert inputs.public_schema(plugin_id, full, available_aliases=aliases) == expected_public
+
+
 @pytest.mark.parametrize(
     ("plugin_id", "alias", "options"),
     [

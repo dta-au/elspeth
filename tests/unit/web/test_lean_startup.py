@@ -15,6 +15,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from textwrap import dedent
+from typing import Literal
 
 import click
 import pytest
@@ -74,7 +75,7 @@ import site
 import sys
 import sysconfig
 from contextlib import redirect_stdout
-from importlib.machinery import ExtensionFileLoader, FrozenImporter, ModuleSpec, NamespaceLoader, PathFinder
+from importlib.machinery import BuiltinImporter, ExtensionFileLoader, FrozenImporter, ModuleSpec, NamespaceLoader, PathFinder
 from importlib.metadata import distributions
 from io import StringIO
 from pathlib import Path
@@ -153,32 +154,35 @@ def loader_definition_is_admitted(loader):
         origin = vars(owner).get("__file__")
     return origin not in (None, "built-in", "frozen") and file_is_admitted(origin)
 
-def require_profile(fullname, spec, loaded_file=None, *, module=None):
-    if spec is None:
-        if loaded_file is None:
-            if fullname in sys.builtin_module_names or FrozenImporter.find_spec(fullname) is not None:
-                return
-            parent_name, separator, child = fullname.rpartition(".")
-            parent = sys.modules.get(parent_name)
-            if separator and parent is not None and vars(parent).get(child) is sys.modules[fullname]:
-                require_loaded_profile(parent_name, parent)
-                return
-            native_child = native_fileless_children.get(fullname)
-            if native_child is not None:
-                module, loader = native_child
-                parent = sys.modules.get(loader.name)
-                parent_spec = vars(parent).get("__spec__") if parent is not None else None
-                if sys.modules[fullname] is module and parent_spec is not None and parent_spec.loader is loader:
-                    require_profile(loader.name, parent_spec)
-                    return
-        origin = loaded_file
-    elif spec.loader is FrozenImporter:
-        return
-    else:
-        origin = spec.origin if spec.origin is not None else loaded_file
-        if origin in (None, "built-in") and fullname in sys.builtin_module_names:
+def require_profile(fullname, spec, loaded_file=None, *, module=None, finder=None):
+    if spec is None and loaded_file is None:
+        parent_name, separator, child = fullname.rpartition(".")
+        parent = sys.modules.get(parent_name)
+        if separator and parent is not None and vars(parent).get(child) is sys.modules[fullname]:
+            require_loaded_profile(parent_name, parent)
             return
-    if origin is not None:
+        native_child = native_fileless_children.get(fullname)
+        if native_child is not None:
+            native_module, loader = native_child
+            parent = sys.modules.get(loader.name)
+            parent_spec = vars(parent).get("__spec__") if parent is not None else None
+            if sys.modules[fullname] is native_module and parent_spec is not None and parent_spec.loader is loader:
+                require_loaded_profile(loader.name, parent)
+                return
+
+    origin = spec.origin if spec is not None and spec.origin is not None else loaded_file
+    if spec is not None and spec.origin in ("built-in", "frozen"):
+        importer = BuiltinImporter if spec.origin == "built-in" else FrozenImporter
+        if module is None:
+            bound = finder is importer
+        else:
+            bound = (
+                isinstance(module, ModuleType)
+                and vars(module).get("__spec__") is spec
+                and vars(module).get("__loader__") is importer
+            )
+        admitted = bound and spec.loader is importer
+    elif origin is not None:
         admitted = file_is_admitted(origin)
     elif spec is not None and spec.loader is not None and type(spec.loader) is not NamespaceLoader:
         # At audit time the cached module must still carry this spec and its
@@ -229,7 +233,7 @@ class ProfileImportFinder(importlib.abc.MetaPathFinder):
         for finder in original_finders:
             spec = finder.find_spec(fullname, path, target)
             if spec is not None:
-                require_profile(fullname, spec)
+                require_profile(fullname, spec, finder=finder)
                 if type(spec.loader) is ExtensionFileLoader:
                     spec.loader = ProfileExtensionLoader(fullname, spec.loader.path)
                 return spec
@@ -268,13 +272,16 @@ if preloaded_module is not None:
 if fileless_child is not None:
     module = ModuleType(fileless_child)
     sys.modules[fileless_child] = module
-    if fileless_loader:
+    if fileless_loader == "fileless-definition":
         owner = ModuleType(f"{fileless_child}_loader")
         exec("class ControlLoader: pass", vars(owner))
         loader = owner.ControlLoader()
         module.__spec__ = ModuleSpec(fileless_child, loader)
         module.__loader__ = loader
         sys.modules[owner.__name__] = owner
+    elif fileless_loader == "builtin-mismatch":
+        module.__spec__ = ModuleSpec(fileless_child, BuiltinImporter, origin="built-in")
+        module.__loader__ = FrozenImporter
 check_loaded_modules()
 original_finders = tuple(sys.meta_path)
 sys.meta_path[:] = [ProfileImportFinder()]
@@ -374,7 +381,7 @@ def _run_startup(
     preloaded_module: Path | None = None,
     stdlib_symlink: Path | None = None,
     fileless_child: str | None = None,
-    fileless_loader: bool = False,
+    fileless_loader: Literal["fileless-definition", "builtin-mismatch"] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     if target in {"catalog", "app"}:
         distributions = _profile_distributions(_lean_extras())
@@ -492,10 +499,12 @@ def test_lean_startup_refuses_fileless_child_absent_from_its_parent(tmp_path: Pa
     assert "lean_startup_completed" not in result.stdout
 
 
-@pytest.mark.parametrize("with_loader", [False, True], ids=["without-spec-or-loader", "fileless-loader-definition"])
-def test_lean_startup_refuses_fileless_module_without_file_backed_creator(tmp_path: Path, with_loader: bool) -> None:
+@pytest.mark.parametrize("loader", [None, "fileless-definition"], ids=["without-spec-or-loader", "fileless-loader-definition"])
+def test_lean_startup_refuses_fileless_module_without_file_backed_creator(
+    tmp_path: Path, loader: Literal["fileless-definition"] | None
+) -> None:
     name = "lean_profile_fileless_control"
-    result = _run_startup(tmp_path, "cli-list", fileless_child=name, fileless_loader=with_loader)
+    result = _run_startup(tmp_path, "cli-list", fileless_child=name, fileless_loader=loader)
     assert result.returncode != 0
     assert f"outside dependency profile: {name}\n" in result.stderr
     assert "lean_startup_completed" not in result.stdout

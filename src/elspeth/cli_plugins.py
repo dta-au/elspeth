@@ -9,7 +9,7 @@ from typing import Required, TypedDict, cast
 from elspeth.contracts import SinkProtocol, SourceProtocol, TransformProtocol
 from elspeth.plugins.infrastructure.discovery import get_plugin_description
 from elspeth.plugins.infrastructure.manager import PluginManager, get_shared_plugin_manager
-from elspeth.web.catalog.schemas import PluginKind, PluginSummary
+from elspeth.web.catalog.schemas import PluginKind, PluginSummary, catalog_hint_texts
 from elspeth.web.catalog.service import CatalogServiceImpl
 
 VALID_PLUGIN_TYPES: tuple[PluginKind, ...] = ("source", "transform", "sink")
@@ -97,12 +97,14 @@ def list_plugins_text_payload(plugin_type: PluginKind | None) -> dict[PluginKind
 def inspect_plugin_payload(plugin_type: PluginKind, name: str) -> PluginInspectPayload:
     """Return JSON-ready plugin schema detail plus summary config fields."""
     service = build_catalog_service()
-    schema = cast(PluginInspectPayload, service.get_schema(plugin_type, name).model_dump(mode="json"))
+    schema = service.get_schema(plugin_type, name)
     summary = next((item for item in _list_for_kind(service, plugin_type) if item.name == name), None)
     if summary is None:
         raise ValueError(f"Unknown {plugin_type} plugin: {name}")
-    schema["config_fields"] = _config_field_payloads(summary)
-    return schema
+    payload = cast(PluginInspectPayload, schema.model_dump(mode="json", exclude={"composer_hints"}))
+    payload["composer_hints"] = catalog_hint_texts(schema.composer_hints)
+    payload["config_fields"] = _config_field_payloads(summary)
+    return payload
 
 
 def format_plugins_list_text(payload: Mapping[PluginKind, Sequence[PluginSummaryPayload]]) -> str:
@@ -153,7 +155,9 @@ def format_plugin_inspect_text(payload: PluginInspectPayload) -> str:
 
 
 def _summary_payload(summary: PluginSummary) -> PluginSummaryPayload:
-    return cast(PluginSummaryPayload, summary.model_dump(mode="json"))
+    payload = cast(PluginSummaryPayload, summary.model_dump(mode="json", exclude={"composer_hints"}))
+    payload["composer_hints"] = catalog_hint_texts(summary.composer_hints)
+    return payload
 
 
 def _config_field_payloads(summary: PluginSummary) -> list[ConfigFieldPayload]:

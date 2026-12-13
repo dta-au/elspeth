@@ -77,7 +77,7 @@ def display_variant_for(status: ComposerToolStatus, has_canonical: bool) -> Tool
         raise AuditIntegrityError("Historical tool audit has an invalid stored result variant combination") from exc
 
 
-def read_recorded_variant(fields: Mapping[str, JsonValue], key: str, tool_name: object) -> ToolResultVariant:
+def read_recorded_variant(fields: Mapping[str, JsonValue], key: str, tool_name: JsonValue) -> ToolResultVariant:
     """Read the producing variant of a stored result or its delivery projection."""
     if key not in fields:
         raise EarlierReleaseStoredToolInvocationError
@@ -104,7 +104,7 @@ def is_stored_tool_invocation_envelope(envelope: object) -> bool:
     return (type(envelope) is dict or type(envelope) is MappingProxyType) and "_kind" in envelope and envelope["_kind"] == "audit"
 
 
-def indexed_invocation_call_id(envelope: object) -> str | None:
+def indexed_invocation_call_id(envelope: JsonValue) -> str | None:
     """Select a candidate for dispatch recovery before decoding the matching row.
 
     A same-call row still goes through the full decoder, including when its

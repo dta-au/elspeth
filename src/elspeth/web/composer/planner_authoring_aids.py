@@ -36,6 +36,7 @@ from threading import Lock
 from types import MappingProxyType
 from typing import Any, Final, NotRequired, Required, TypedDict, cast, get_args
 
+from pydantic import JsonValue
 from rfc8785 import CanonicalizationError
 
 from elspeth.contracts.freeze import deep_freeze, deep_thaw, freeze_fields
@@ -1234,7 +1235,7 @@ class PlannerPluginContract:
         }
 
 
-def read_planner_plugin_contract_wire(value: object) -> PlannerPluginContract:
+def read_planner_plugin_contract_wire(value: JsonValue) -> PlannerPluginContract:
     """Read exactly the JSON form emitted by PlannerPluginContract."""
     if type(value) is not dict or set(value) != {
         "plugin_id",
@@ -1252,9 +1253,13 @@ def read_planner_plugin_contract_wire(value: object) -> PlannerPluginContract:
         or type(value["knob_schema"]) is not dict
         or type(value["composer_hints"]) is not list
         or type(value["aggregation_output_modes"]) is not list
-        or any(type(mode) is not str for mode in value["aggregation_output_modes"])
     ):
         raise ValueError("planner plugin contract has invalid fields")
+    modes: list[str] = []
+    for mode in value["aggregation_output_modes"]:
+        if type(mode) is not str:
+            raise ValueError("planner plugin contract has invalid fields")
+        modes.append(mode)
     hints = tuple(admit_composer_hint(hint) for hint in value["composer_hints"])
     return PlannerPluginContract(
         plugin_id=value["plugin_id"],
@@ -1262,7 +1267,7 @@ def read_planner_plugin_contract_wire(value: object) -> PlannerPluginContract:
         json_schema=value["json_schema"],
         knob_schema=value["knob_schema"],
         composer_hints=hints,
-        aggregation_output_modes=tuple(value["aggregation_output_modes"]),
+        aggregation_output_modes=tuple(modes),
     )
 
 

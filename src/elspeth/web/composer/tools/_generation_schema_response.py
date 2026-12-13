@@ -131,7 +131,7 @@ def _snapshot(value: object) -> PluginSchemaSnapshot:
     )
 
 
-def read_plugin_schema_wire(value: object) -> PluginSchemaSnapshot:
+def read_plugin_schema_wire(value: JsonValue) -> PluginSchemaSnapshot:
     """Read the canonical JSON form emitted by this response contract."""
     if type(value) is not dict or set(value) != {field.name for field in fields(PluginSchemaSnapshot)}:
         raise _bad()
@@ -143,7 +143,7 @@ def read_plugin_schema_wire(value: object) -> PluginSchemaSnapshot:
     secrets_raw = value["secret_requirements"]
     capabilities_raw = value["policy_capabilities"]
     modes_raw = value["aggregation_output_modes"]
-    if any(type(item) is not list for item in (hints_raw, secrets_raw, capabilities_raw, modes_raw)):
+    if type(hints_raw) is not list or type(secrets_raw) is not list or type(capabilities_raw) is not list or type(modes_raw) is not list:
         raise _bad()
     try:
         hints = tuple(admit_composer_hint(item) for item in hints_raw)

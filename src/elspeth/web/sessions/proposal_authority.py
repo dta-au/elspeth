@@ -9,7 +9,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 from uuid import UUID
 
-from pydantic import ValidationError
+from pydantic import JsonValue, ValidationError
 from sqlalchemy import Connection, func, select
 
 from elspeth.contracts.composer_audit import ComposerToolStatus, PipelineDispatchAuditPayload
@@ -318,7 +318,7 @@ def _pipeline_rejected_payload(
     }
 
 
-def _load_pipeline_dispatch_envelope_groups(conn: Connection, *, session_id: str) -> Mapping[str, tuple[object, ...]]:
+def _load_pipeline_dispatch_envelope_groups(conn: Connection, *, session_id: str) -> Mapping[str, tuple[JsonValue, ...]]:
     """Read the session's ``tool_calls`` once and group envelopes by invocation call id.
 
     The owner selects candidates by exact call id. Recovery decodes matching
@@ -326,9 +326,9 @@ def _load_pipeline_dispatch_envelope_groups(conn: Connection, *, session_id: str
     same-call evidence for the custody verdict.
     """
     rows = conn.execute(select(chat_messages_table.c.tool_calls).where(chat_messages_table.c.session_id == session_id)).fetchall()
-    groups: dict[str, list[object]] = {}
+    groups: dict[str, list[JsonValue]] = {}
     for row in rows:
-        tool_calls = row.tool_calls
+        tool_calls: JsonValue = row.tool_calls
         if type(tool_calls) is not list:
             continue
         for envelope in tool_calls:
@@ -359,9 +359,9 @@ class PipelineDispatchEnvelopeIndex:
     def __init__(self, conn: Connection, *, session_id: str) -> None:
         self._conn = conn
         self._session_id = session_id
-        self._groups: Mapping[str, tuple[object, ...]] | None = None
+        self._groups: Mapping[str, tuple[JsonValue, ...]] | None = None
 
-    def envelopes_for(self, conn: Connection, *, session_id: str, tool_call_id: str) -> tuple[object, ...]:
+    def envelopes_for(self, conn: Connection, *, session_id: str, tool_call_id: str) -> tuple[JsonValue, ...]:
         """Return every envelope whose ``invocation.tool_call_id`` equals ``tool_call_id``."""
         if conn is not self._conn or session_id != self._session_id:
             raise AuditIntegrityError("pipeline dispatch envelope index was used outside its transaction")
@@ -404,7 +404,7 @@ def _persisted_pipeline_dispatch_content_hashes(
 
 
 def _pipeline_dispatch_recovery_from_envelope(
-    envelope: object,
+    envelope: JsonValue,
     *,
     expected_tool_call_id: str,
 ) -> PipelineDispatchRecovery | None:

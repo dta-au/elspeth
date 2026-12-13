@@ -186,7 +186,7 @@ def test_summary_carries_discovery_composer_hints() -> None:
     [s] = svc.list_transforms()
     assert tuple(hint.text for hint in s.composer_hints) == ("First imperative.", "Second imperative.")
     assert all(hint.requires_tools == frozenset() for hint in s.composer_hints)
-    assert s.model_dump(mode="json")["composer_hints"] == ["First imperative.", "Second imperative."]
+    assert s.model_dump(mode="json")["composer_hints"] == [hint.to_wire() for hint in s.composer_hints]
 
 
 def test_summary_empty_hints_when_plugin_does_not_override() -> None:
@@ -204,7 +204,7 @@ def test_schema_info_carries_discovery_composer_hints() -> None:
     info = svc.get_schema("transform", "hinted")
     assert tuple(hint.text for hint in info.composer_hints) == ("First imperative.", "Second imperative.")
     assert all(hint.requires_tools == frozenset() for hint in info.composer_hints)
-    assert info.model_dump(mode="json")["composer_hints"] == ["First imperative.", "Second imperative."]
+    assert info.model_dump(mode="json")["composer_hints"] == [hint.to_wire() for hint in info.composer_hints]
 
 
 def test_filled_source_summary_propagates_all_fields() -> None:

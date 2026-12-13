@@ -45,7 +45,7 @@ def _binding(_content: str, envelope: dict[str, object]) -> object:
 
 
 def _recovery(_content: str, envelope: dict[str, object]) -> object:
-    recovered = _pipeline_dispatch_recovery_from_envelope(envelope, expected_tool_call_id=_CALL_ID)
+    recovered = _pipeline_dispatch_recovery_from_envelope(json.loads(json.dumps(envelope)), expected_tool_call_id=_CALL_ID)
     assert recovered is not None and recovered.binding.tool_call_id == _CALL_ID
     return recovered.executor_content_hash
 

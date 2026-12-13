@@ -9,6 +9,7 @@ from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResul
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer import provider_gateway
 from tests.unit.web.composer import test_advisor_checkpoint as checkpoint_fixtures
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 
 make_service = checkpoint_fixtures.make_service
 simple_state = checkpoint_fixtures.simple_state
@@ -23,6 +24,7 @@ async def test_checkpoint_prepared_advisor_user_content_requires_exact_text(make
     from elspeth.web.composer.advisor_context import build_advisor_user_message
     from elspeth.web.composer.prompt_guard_rendering import json_content_parts
     from elspeth.web.composer.tool_result_message import build_tool_result_message
+    from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_RESPONSE_CONTRACT
     from elspeth.web.composer.tools.sessions import ADVISOR_TRIGGER_CANNOT_COMPLETE
     from elspeth.web.dependencies import create_catalog_service
     from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
@@ -30,18 +32,13 @@ async def test_checkpoint_prepared_advisor_user_content_requires_exact_text(make
 
     abandonment = entry in {"evidence", "projected-evidence"}
     service = make_service(composer_advisor_model="anthropic/claude-sonnet-4-6" if abandonment else "openai/o3")
-    arguments = {
-        "trigger": ADVISOR_TRIGGER_CANNOT_COMPLETE if abandonment else "proactive_security_safety",
-        "problem_summary": "Review the available source fields.",
-        "recent_errors": [],
-        "attempted_actions": [],
-    }
+    review = None
     evidence_texts = []
     if abandonment:
         catalog = create_catalog_service()
         transcript = []
         if entry == "projected-evidence":
-            schema = catalog.get_schema("source", "csv").model_dump(mode="json")
+            schema = PLUGIN_SCHEMA_RESPONSE_CONTRACT.admit(catalog.get_schema("source", "csv")).to_wire()
             content = json.dumps({"success": True, "validation": {}, "affected_nodes": [], "version": 1, "data": schema})
             transcript.append(
                 build_tool_result_message(
@@ -61,9 +58,12 @@ async def test_checkpoint_prepared_advisor_user_content_requires_exact_text(make
         selected = review.records if review.delivery_records is None else review.delivery_records
         evidence_texts = [record.provider_message()["content"] for record in selected]
         assert evidence_texts and all(type(content) is str for content in evidence_texts)
-        arguments["abandonment_context"] = review
-    if entry == "rerendered":
-        arguments["advisor_transcript"] = _transcript_with_history()
+    arguments = advisor_request(
+        trigger=ADVISOR_TRIGGER_CANNOT_COMPLETE if abandonment else "proactive_security_safety",
+        problem_summary="Review the available source fields.",
+        abandonment_context=review,
+        advisor_transcript=_transcript_with_history() if entry == "rerendered" else None,
+    )
     initial_text = build_advisor_user_message(arguments)
     assert type(initial_text) is str
 

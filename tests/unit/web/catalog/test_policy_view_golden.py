@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
+from elspeth.web.catalog.routes import PluginSchemaResponse
 from elspeth.web.config import WebSettings
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
@@ -47,7 +48,10 @@ def _llm_public_schemas() -> tuple[dict[str, object], dict[str, object]]:
         create_catalog_service().get_schema("source", "llm"),
         available_aliases=("tutorial",),
     )
-    return public.model_dump(mode="json"), source_public.model_dump(mode="json")
+    return (
+        PluginSchemaResponse.from_catalog(public).model_dump(mode="json"),
+        PluginSchemaResponse.from_catalog(source_public).model_dump(mode="json"),
+    )
 
 
 def test_profiled_llm_policy_schema_matches_golden() -> None:
@@ -84,7 +88,7 @@ def _bedrock_public_schema(plugin_name: str, alias: str) -> dict[str, object]:
         create_catalog_service().get_schema("transform", plugin_name),
         available_aliases=(alias,),
     )
-    return public.model_dump(mode="json")
+    return PluginSchemaResponse.from_catalog(public).model_dump(mode="json")
 
 
 def test_profiled_bedrock_prompt_shield_policy_schema_matches_golden() -> None:

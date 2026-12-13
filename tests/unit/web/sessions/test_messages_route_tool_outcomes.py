@@ -227,9 +227,8 @@ _VISIBLE_TOOL_HASH_FIELDS = ("payload_hash", "display_arguments_hash", "display_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["provider", "mcp", "catalogue", "cli", "messages", "audit-grade-messages"])
+@pytest.mark.parametrize("path", ["provider", "mcp", "catalogue", "messages", "audit-grade-messages"])
 async def test_returned_composer_hints_are_text_on_every_path(test_client: TestClient, tmp_path: Path, path: str) -> None:
-    from elspeth.cli_plugins import inspect_plugin_payload, list_plugins_payload
     from elspeth.contracts.composer_result_origin import ToolResultOrigin
     from elspeth.contracts.prompt_guard import detach_prompt_guard_evidence
     from elspeth.web.catalog.routes import catalog_router
@@ -288,12 +287,6 @@ async def test_returned_composer_hints_are_text_on_every_path(test_client: TestC
         summary = next(card for card in listing.json() if card["name"] == "csv")
         assert summary["composer_hints"] == detail.json()["composer_hints"] == expected
         returned = [listing.json(), detail.json()]
-    elif path == "cli":
-        listing = list_plugins_payload("source")
-        detail = inspect_plugin_payload("source", "csv")
-        summary = next(card for card in listing["source"] if card["name"] == "csv")
-        assert summary["composer_hints"] == detail["composer_hints"] == expected
-        returned = [listing, detail]
     else:
         query = "include_tool_rows=true"
         if path == "audit-grade-messages":

@@ -1,6 +1,7 @@
-"""A frozen name cannot account for a preloaded module with an external file."""
+"""Interpreter module admission requires provenance from the loaded module."""
 
 import os
+import sys
 from importlib.machinery import FrozenImporter
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -22,3 +23,21 @@ def test_lean_startup_checks_preloaded_external_file_under_frozen_name() -> None
         assert result.returncode != 0
         assert f"outside dependency profile: {name}" in result.stderr
         assert "lean_startup_completed" not in result.stdout
+
+
+def test_lean_startup_refuses_fileless_preload_without_frozen_provenance(tmp_path: Path) -> None:
+    name = "__hello__"
+    assert FrozenImporter.find_spec(name) is not None
+    result = _run_startup(tmp_path, "cli-list", fileless_child=name)
+    assert result.returncode != 0
+    assert f"outside dependency profile: {name}\n" in result.stderr
+    assert "lean_startup_completed" not in result.stdout
+
+
+def test_lean_startup_refuses_fileless_builtin_preload_with_mismatched_loader(tmp_path: Path) -> None:
+    name = "errno"
+    assert name in sys.builtin_module_names
+    result = _run_startup(tmp_path, "cli-list", fileless_child=name, fileless_loader="builtin-mismatch")
+    assert result.returncode != 0
+    assert f"outside dependency profile: {name}\n" in result.stderr
+    assert "lean_startup_completed" not in result.stdout

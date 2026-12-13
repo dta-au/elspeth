@@ -19,7 +19,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import litellm
 import pytest
@@ -38,9 +38,11 @@ from elspeth.web.composer.chargeable_admission import ComposerChargeableAdmissio
 from elspeth.web.composer.llm_response_parsing import build_llm_call_record
 from elspeth.web.composer.provider_quota import admit_provider_attempt
 from elspeth.web.composer.tool_result_message import build_tool_result_message
+from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 from elspeth.web.composer.withheld_replies import withheld_reply_envelope
 from elspeth.web.config import WebSettings
 from elspeth.web.sessions.protocol import ChatMessageRecord
+from tests.helpers.session_fences import make_compose_context
 from tests.unit.web.composer import test_advisor_checkpoint as checkpoint_fixtures
 from tests.unit.web.composer._advisor_request_builders import advisor_request
 
@@ -191,10 +193,38 @@ class _Session:
     def tool_round(self, label: str, result_chars: int = 4_000) -> None:
         self._calls += 1
         call_id = f"call-{self._calls}"
-        call = {"id": call_id, "type": "function", "function": {"name": "get_pipeline_state", "arguments": "{}"}}
-        assistant = self.add("assistant", f"TOOL_PROSE_{label}", tool_calls=[call])
+        tool_name, arguments = "get_pipeline_state", "{}"
+        context = make_compose_context(self.sid)
+        operation_id = UUID(context.fence.operation_id)
+        call = {
+            "id": call_id,
+            "type": "function",
+            "function": {"name": tool_name, "arguments": arguments},
+            "strict_sent": None,
+            "wire_conformant": None,
+        }
+        assistant = self.add("assistant", f"TOOL_PROSE_{label}", tool_calls=[call], operation_id=operation_id)
         result = json.dumps({"success": True, "data": {"state": f"TOOL_RESULT_{label}_" + "s" * result_chars}})
-        self.add("tool", result, tool_call_id=call_id, parent_assistant_id=assistant.id)
+        visible = VisibleToolEvent.capture(
+            context=context,
+            request_id=None,
+            tool_call_id=call_id,
+            tool_name=tool_name,
+            received_arguments=arguments,
+            effective_arguments=arguments,
+            selected_result=result,
+            result_variant=ToolResultVariant.COMPLETED,
+            display_arguments=arguments,
+            display_result=result,
+        ).with_parent(str(assistant.id))
+        self.add(
+            "tool",
+            result,
+            tool_calls=[visible.to_envelope()],
+            tool_call_id=call_id,
+            parent_assistant_id=assistant.id,
+            operation_id=operation_id,
+        )
 
     def audit_call(self, call: ComposerLLMCall) -> None:
         self.add("audit", "", tool_calls=[llm_call_audit_envelope(call)])

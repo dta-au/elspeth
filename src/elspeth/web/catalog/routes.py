@@ -19,6 +19,9 @@ from elspeth.web.catalog.schemas import (
     PluginPolicySelection,
     PluginSchemaInfo,
     PluginSummary,
+    _PluginSchemaFields,
+    _PluginSummaryFields,
+    catalog_hint_texts,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
 
@@ -28,6 +31,22 @@ catalog_router = APIRouter(tags=["catalog"])
 # The CatalogService protocol uses singular forms; REST paths use plural
 # (see Seam Contract C in web-ux-seam-contracts.md).
 _PLURAL_TO_SINGULAR: dict[str, PluginKind] = {"sources": "source", "transforms": "transform", "sinks": "sink"}
+
+
+class PluginSummaryResponse(_PluginSummaryFields[list[str]]):
+    """Browser listing with all catalog hint text in author order."""
+
+    @classmethod
+    def from_catalog(cls, summary: PluginSummary) -> PluginSummaryResponse:
+        return cls.model_validate(dict(summary) | {"composer_hints": catalog_hint_texts(summary.composer_hints)})
+
+
+class PluginSchemaResponse(_PluginSchemaFields[list[str]]):
+    """Browser schema detail with all catalog hint text in author order."""
+
+    @classmethod
+    def from_catalog(cls, schema: PluginSchemaInfo) -> PluginSchemaResponse:
+        return cls.model_validate(dict(schema) | {"composer_hints": catalog_hint_texts(schema.composer_hints)})
 
 
 def _get_catalog(request: Request, user: UserIdentity) -> tuple[PolicyCatalogView, PluginAvailabilitySnapshot]:
@@ -50,40 +69,40 @@ def _private_headers(snapshot: PluginAvailabilitySnapshot) -> dict[str, str]:
     }
 
 
-@catalog_router.get("/sources", response_model=list[PluginSummary])
+@catalog_router.get("/sources", response_model=list[PluginSummaryResponse])
 async def list_sources(
     request: Request,
     response: Response,
     user: Annotated[UserIdentity, Depends(get_current_user)],
-) -> list[PluginSummary]:
+) -> list[PluginSummaryResponse]:
     """List all registered source plugins."""
     catalog, snapshot = _get_catalog(request, user)
     _set_private_headers(response, snapshot)
-    return catalog.list_sources()
+    return [PluginSummaryResponse.from_catalog(summary) for summary in catalog.list_sources()]
 
 
-@catalog_router.get("/transforms", response_model=list[PluginSummary])
+@catalog_router.get("/transforms", response_model=list[PluginSummaryResponse])
 async def list_transforms(
     request: Request,
     response: Response,
     user: Annotated[UserIdentity, Depends(get_current_user)],
-) -> list[PluginSummary]:
+) -> list[PluginSummaryResponse]:
     """List all registered transform plugins."""
     catalog, snapshot = _get_catalog(request, user)
     _set_private_headers(response, snapshot)
-    return catalog.list_transforms()
+    return [PluginSummaryResponse.from_catalog(summary) for summary in catalog.list_transforms()]
 
 
-@catalog_router.get("/sinks", response_model=list[PluginSummary])
+@catalog_router.get("/sinks", response_model=list[PluginSummaryResponse])
 async def list_sinks(
     request: Request,
     response: Response,
     user: Annotated[UserIdentity, Depends(get_current_user)],
-) -> list[PluginSummary]:
+) -> list[PluginSummaryResponse]:
     """List all registered sink plugins."""
     catalog, snapshot = _get_catalog(request, user)
     _set_private_headers(response, snapshot)
-    return catalog.list_sinks()
+    return [PluginSummaryResponse.from_catalog(summary) for summary in catalog.list_sinks()]
 
 
 @catalog_router.get("/policy", response_model=PluginPolicyResponse)
@@ -120,29 +139,29 @@ async def get_policy(
     )
 
 
-@catalog_router.get("/{plugin_type}/{name}/schema", response_model=PluginSchemaInfo)
+@catalog_router.get("/{plugin_type}/{name}/schema", response_model=PluginSchemaResponse)
 async def get_schema(
     plugin_type: str,
     name: str,
     request: Request,
     response: Response,
     user: Annotated[UserIdentity, Depends(get_current_user)],
-) -> PluginSchemaInfo:
+) -> PluginSchemaResponse:
     """Get full JSON schema for a plugin's configuration."""
-    singular = _PLURAL_TO_SINGULAR.get(plugin_type)
-    if singular is None:
+    if plugin_type not in _PLURAL_TO_SINGULAR:
         raise HTTPException(
             status_code=404,
             detail=f"Unknown plugin type: {plugin_type}. Must be one of: {sorted(_PLURAL_TO_SINGULAR)}",
         )
+    singular = _PLURAL_TO_SINGULAR[plugin_type]
     catalog, snapshot = _get_catalog(request, user)
     try:
         result = catalog.get_schema(singular, name)
-        _set_private_headers(response, snapshot)
-        return result
     except ValueError as exc:
         raise HTTPException(
             status_code=404,
             detail="plugin_not_enabled",
             headers=_private_headers(snapshot),
         ) from exc
+    _set_private_headers(response, snapshot)
+    return PluginSchemaResponse.from_catalog(result)

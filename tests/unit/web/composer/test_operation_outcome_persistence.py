@@ -601,14 +601,14 @@ async def test_failed_pipeline_dispatch_has_no_recovery_or_terminal_authority() 
     assert result.success is False
     assert invocation.status.value == "failed"
     _, envelope = redacted_tool_invocation_content_and_envelope(invocation)
-    assert _pipeline_dispatch_recovery_from_envelope(envelope, expected_tool_call_id="call-1") is None
+    assert _pipeline_dispatch_recovery_from_envelope(json.loads(json.dumps(envelope)), expected_tool_call_id="call-1") is None
     with pytest.raises(AuditIntegrityError, match="requires a successful dispatch"):
         PipelineDispatchAuditBinding.from_invocation(invocation)
     with pytest.raises(AuditIntegrityError, match="requires a successful dispatch"):
         PipelineDispatchAuditBinding.from_persisted_envelope(envelope)
     envelope["invocation"]["status"] = "made_up"
     with pytest.raises(AuditIntegrityError, match="status is malformed"):
-        _pipeline_dispatch_recovery_from_envelope(envelope, expected_tool_call_id="call-1")
+        _pipeline_dispatch_recovery_from_envelope(json.loads(json.dumps(envelope)), expected_tool_call_id="call-1")
 
 
 @pytest.mark.asyncio

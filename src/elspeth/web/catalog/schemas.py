@@ -1,4 +1,4 @@
-"""Catalog API response models.
+"""Owned catalog models and their shared response fields.
 
 All schemas in this module are Tier 1 responses describing system-owned
 plugin metadata.  They inherit from ``_StrictResponse`` so that any
@@ -10,16 +10,21 @@ reaching the UI.
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any, Literal, cast
+from typing import Annotated, Any, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, field_serializer, field_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, PlainSerializer
 
 from elspeth.contracts.enums import DerivedAuditCharacteristics
-from elspeth.contracts.plugin_assistance import ComposerHint, admit_composer_hint
+from elspeth.contracts.plugin_assistance import ComposerHint, ComposerHintWire, admit_composer_hint
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, ControlMode, PluginCapability, WebConfigAuthority
 
 PluginKind = Literal["source", "transform", "sink"]
 AggregationOutputMode = Literal["transform", "passthrough"]
+
+
+def catalog_hint_texts(hints: tuple[ComposerHint, ...]) -> list[str]:
+    """Project every catalog hint to text in author order for public browsing."""
+    return [hint.text for hint in hints]
 
 
 def _admit_catalog_hints(value: object) -> tuple[ComposerHint, ...]:
@@ -29,6 +34,13 @@ def _admit_catalog_hints(value: object) -> tuple[ComposerHint, ...]:
         return tuple(admit_composer_hint(hint) for hint in cast(Sequence[object], value))
     except TypeError as exc:
         raise ValueError("composer_hints must contain objects with text and requires_tools") from exc
+
+
+def _serialize_catalog_hints(hints: tuple[ComposerHint, ...]) -> list[ComposerHintWire]:
+    return [hint.to_wire() for hint in hints]
+
+
+type _CatalogHints = Annotated[tuple[ComposerHint, ...], BeforeValidator(_admit_catalog_hints), PlainSerializer(_serialize_catalog_hints)]
 
 
 class _StrictResponse(BaseModel):
@@ -59,7 +71,7 @@ class PluginSecretRequirement(_StrictResponse):
     candidates: tuple[str, ...] = ()
 
 
-class PluginSummary(_StrictResponse):
+class _PluginSummaryFields[HintsT](_StrictResponse):
     """Lightweight plugin info for catalog browsing.
 
     Reference-content fields let the catalog drawer render persona-facing
@@ -96,23 +108,20 @@ class PluginSummary(_StrictResponse):
     # ``plugin_cls.get_agent_assistance(issue_code=None).composer_hints``
     # when the plugin overrides the hook; ``()`` otherwise. Advisory
     # coaching only — not contract, not audit-hashed.
-    composer_hints: tuple[ComposerHint, ...] = ()
-
-    @field_validator("composer_hints", mode="before")
-    @classmethod
-    def _admit_hints(cls, value: object) -> tuple[ComposerHint, ...]:
-        return _admit_catalog_hints(value)
-
-    @field_serializer("composer_hints")
-    def _serialize_hints(self, hints: tuple[ComposerHint, ...]) -> list[str]:
-        return [hint.text for hint in hints]
+    composer_hints: HintsT
 
     # Secret availability gate for composer discovery. The composer filters
     # plugins with unsatisfied requirements before exposing them to the LLM.
     secret_requirements: tuple[PluginSecretRequirement, ...] = ()
 
 
-class PluginSchemaInfo(_StrictResponse):
+class PluginSummary(_PluginSummaryFields[_CatalogHints]):
+    """Owned plugin summary with its discovery guidance."""
+
+    composer_hints: _CatalogHints = ()
+
+
+class _PluginSchemaFields[HintsT](_StrictResponse):
     """Full plugin schema detail for the composer.
 
     ``json_schema`` contains the raw output of ``ConfigModel.model_json_schema()``.
@@ -137,16 +146,7 @@ class PluginSchemaInfo(_StrictResponse):
     # schema (e.g. to introspect config fields before set_source) sees
     # the same hints it would have seen from list_*. Avoids requiring
     # a follow-up get_plugin_assistance call to surface the hints.
-    composer_hints: tuple[ComposerHint, ...] = ()
-
-    @field_validator("composer_hints", mode="before")
-    @classmethod
-    def _admit_hints(cls, value: object) -> tuple[ComposerHint, ...]:
-        return _admit_catalog_hints(value)
-
-    @field_serializer("composer_hints")
-    def _serialize_hints(self, hints: tuple[ComposerHint, ...]) -> list[str]:
-        return [hint.text for hint in hints]
+    composer_hints: HintsT
 
     # Mirrors PluginSummary.secret_requirements on the full-schema surface so
     # get_plugin_schema and get_plugin_assistance can enforce the same gate.
@@ -154,6 +154,12 @@ class PluginSchemaInfo(_StrictResponse):
     web_config_authority: WebConfigAuthority = WebConfigAuthority.USER_CONFIGURABLE
     policy_capabilities: tuple[CapabilityDeclaration, ...] = ()
     aggregation_output_modes: tuple[AggregationOutputMode, ...] = ()
+
+
+class PluginSchemaInfo(_PluginSchemaFields[_CatalogHints]):
+    """Owned plugin schema with its discovery guidance."""
+
+    composer_hints: _CatalogHints = ()
 
 
 class PluginPolicyCapabilityGroup(_StrictResponse):

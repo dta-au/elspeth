@@ -366,6 +366,23 @@ def test_present_malformed_origin_fails_closed(record: object) -> None:
         project_request_messages([row], frozenset())
 
 
+class _CallIdSubclass(str):
+    pass
+
+
+@pytest.mark.parametrize("call_id", [None, 7, _CallIdSubclass("call_1")], ids=["missing", "non-string", "string-subclass"])
+@pytest.mark.parametrize("variant", [ToolResultVariant.COMPLETED, ToolResultVariant.SUBSTITUTION], ids=["completed", "substitution"])
+def test_request_projection_requires_exact_tool_call_id(call_id: object, variant: ToolResultVariant) -> None:
+    result = {"status": "size_retry"} if variant is ToolResultVariant.SUBSTITUTION else _completed(success=False)
+    row = _message("get_plugin_schema", result, variant)
+    if call_id is None:
+        del row["tool_call_id"]
+    else:
+        row["tool_call_id"] = call_id
+    with pytest.raises(CorruptDiscoveryResultError, match=r"request messages\[0\].*requires an exact string tool_call_id$"):
+        project_request_messages([row], frozenset())
+
+
 def test_invalid_origin_names_the_request_row_and_unregistered_tool() -> None:
     tool_name = "sample_unknown_tool"
     call_id = "sample-provider-call-687"
@@ -692,18 +709,12 @@ def test_hatch_filters_both_retained_schema_representations_and_keeps_the_audit_
 
 
 def test_advisor_prompt_uses_an_explicit_empty_offer() -> None:
+    from tests.unit.web.composer._advisor_request_builders import advisor_request
+
     card = _stored_csv_schema()
     gated = next(hint["text"] for hint in card["composer_hints"] if hint["requires_tools"] == ["inspect_source"])
     transcript = _transcript("get_plugin_schema", _completed(success=True, data=card))
-    message = build_advisor_user_message(
-        {
-            "advisor_transcript": transcript,
-            "trigger": "stalled",
-            "problem_summary": "Review the evidence.",
-            "recent_errors": [],
-            "attempted_actions": [],
-        }
-    )
+    message = build_advisor_user_message(advisor_request(advisor_transcript=transcript, problem_summary="Review the evidence."))
     (packet,) = (json.loads(line) for line in message.splitlines() if line.startswith('{"events":'))
     (event,) = packet["events"]
     visible = json.loads(event["content"])["data"]["composer_hints"]

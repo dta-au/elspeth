@@ -714,3 +714,78 @@ reasons:
       Still a soft type over owned data, owed to the typed node-contract work. The node list is held as plain
       mappings, the same type the interpretation resolvers return and the stored state record declares; it can be
       typed only when nodes are typed across the stored state.
+  - file: src/elspeth/web/composer/context_budget_apply.py
+    context: detached_request_wire_bytes
+    position: param:messages
+    form: Mapping[str, object]
+    boundary: false
+    count: 1
+    reason: >-
+      Made visible by honest detached types. The typed replacement is the owned Composer message type in a later package.
+  - file: src/elspeth/web/composer/hint_projection.py
+    context: _admit_tool_message
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      project_request_messages passes in-process rows that can contain a ToolResultOrigin and
+      tuples of PromptGuardContentPart. The parser checks the row and reads the owned origin.
+  - file: src/elspeth/web/composer/provider_gateway.py
+    context: ProviderGateway._call_text_llm
+    position: param:messages
+    form: dict[str, object]
+    boundary: false
+    count: 1
+    reason: >-
+      Made visible by honest detached types. The typed replacement is the owned Composer message type in a later package.
+  - file: src/elspeth/web/composer/service.py
+    context: _has_quoted_tool_result_fields
+    position: param:wire
+    form: dict[str, object]
+    boundary: false
+    count: 1
+    reason: >-
+      Made visible by honest detached types. The typed replacement is the owned Composer message type in a later package.
+  - file: src/elspeth/web/composer/stored_tool_invocation.py
+    context: StoredToolInvocation.from_envelope
+    position: param:envelope
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      AdvisorTranscriptHistory.from_records passes frozen ChatMessageRecord.tool_calls entries as mapping proxies.
+  - file: src/elspeth/web/composer/stored_tool_invocation.py
+    context: _decode_invocation
+    position: param:envelope
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      StoredToolInvocation.from_envelope and read_stored_tool_outcome pass frozen ChatMessageRecord envelopes
+      through to this decoder as mapping proxies.
+  - file: src/elspeth/web/composer/stored_tool_invocation.py
+    context: is_stored_tool_invocation_envelope
+    position: param:envelope
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      AdvisorTranscriptHistory.from_records and _tool_call_outcomes_by_call_id inspect frozen ChatMessageRecord
+      entries as mapping proxies.
+  - file: src/elspeth/web/composer/stored_tool_invocation.py
+    context: read_stored_tool_outcome
+    position: param:envelope
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      _tool_call_outcomes_by_call_id passes frozen ChatMessageRecord.tool_calls entries as mapping proxies.
+  - file: src/elspeth/web/composer/tools/_generation_schema_response.py
+    context: _hints
+    position: param:value
+    form: erasure:object
+    boundary: false
+    count: 1
+    reason: >-
+      _snapshot passes an in-process tuple of ComposerHint instances from PluginSchemaInfo or PluginSchemaSnapshot.

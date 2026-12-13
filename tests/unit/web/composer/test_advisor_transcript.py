@@ -4,7 +4,7 @@ import hashlib
 import json
 from dataclasses import replace
 from datetime import UTC, datetime
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -16,9 +16,11 @@ from elspeth.web.composer.hint_projection import project_hatch_transcript
 from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError
 from elspeth.web.composer.tool_result_message import build_tool_result_message
 from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_RESPONSE_CONTRACT
+from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.sessions.protocol import ChatMessageRecord
 from elspeth.web.validation import _redact_sensitive_content
+from tests.helpers.session_fences import make_compose_context
 
 _CURRENT_INVOCATION_FIELDS = {
     "error_class": None,
@@ -162,13 +164,17 @@ _READ_ORIGIN = ToolResultOrigin("get_blob_content", ToolResultVariant.COMPLETED)
 _STATE_ORIGIN = ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED)
 
 
-def _read_history(*, offset=0, end=None, session_id=None, current_variant=True):
-    sid, blob = session_id or uuid4(), str(uuid4())
-    operation = uuid4()
-    text = "Generic normative instructions. " * 1000 + "REFERENCE_TAIL_CANARY"
+def _read_history(*, offset=0, end=None, session_id=None, current_variant=True, body_suffix=""):
+    sid = session_id or uuid4()
+    # Keep the fixture selector stable through the visible event's PII redaction.
+    blob = "abcdefab-cdef-4abc-8def-abcdefabcdef"
+    context = make_compose_context(sid)
+    operation = UUID(context.fence.operation_id)
+    text = "Generic normative instructions. " * 1000 + "REFERENCE_TAIL_CANARY" + body_suffix
     raw = text.encode()
     digest = hashlib.sha256(raw).hexdigest()
     end = len(text) if end is None else end
+    arguments = json.dumps({"blob_id": blob, "expected_content_hash": digest, "offset_chars": offset})
     assistant = _row(
         sid,
         "assistant",
@@ -181,7 +187,7 @@ def _read_history(*, offset=0, end=None, session_id=None, current_variant=True):
                 "type": "function",
                 "function": {
                     "name": "get_blob_content",
-                    "arguments": json.dumps({"blob_id": blob, "expected_content_hash": digest, "offset_chars": offset}),
+                    "arguments": arguments,
                 },
             }
         ],
@@ -201,8 +207,31 @@ def _read_history(*, offset=0, end=None, session_id=None, current_variant=True):
             "creation_modality": "user_upload",
         },
     }
+    content = json.dumps(result)
+    tool_calls = None
+    if current_variant:
+        visible = VisibleToolEvent.capture(
+            context=context,
+            request_id=None,
+            tool_call_id="read-call",
+            tool_name="get_blob_content",
+            received_arguments=arguments,
+            effective_arguments=arguments,
+            selected_result=None,
+            result_variant=ToolResultVariant.COMPLETED,
+            display_arguments=arguments,
+            display_result=content,
+        ).with_parent(str(assistant.id))
+        tool_calls = [visible.to_envelope()]
     tool = _row(
-        sid, "tool", json.dumps(result), sequence_no=2, tool_call_id="read-call", parent_assistant_id=assistant.id, operation_id=operation
+        sid,
+        "tool",
+        content,
+        sequence_no=2,
+        tool_call_id="read-call",
+        parent_assistant_id=assistant.id,
+        operation_id=operation,
+        tool_calls=tool_calls,
     )
     current = _row(sid, "user", "Continue", writer="route_user_message", sequence_no=3)
     history = AdvisorTranscriptHistory.from_records(
@@ -212,10 +241,6 @@ def _read_history(*, offset=0, end=None, session_id=None, current_variant=True):
         request=current.content,
         records=(assistant, tool, current),
     )
-    if current_variant:
-        events = json.loads(history.events_json)
-        events[1]["display_variant"] = ToolResultVariant.COMPLETED.value
-        history = replace(history, events_json=json.dumps(events))
     metadata = {
         "id": blob,
         "session_id": str(sid),
@@ -262,7 +287,12 @@ def test_historical_recovery_requires_read_variant(representation, variant):
 
 @pytest.mark.parametrize("case", ["valid", "partial", "stale", "missing", "wrong_origin", "credential"])
 def test_rehydrate_only_actual_recorded_read_under_current_custody(case):
-    history, metadata, raw, text = _read_history(offset=17, end=73) if case == "partial" else _read_history()
+    if case == "partial":
+        history, metadata, raw, text = _read_history(offset=17, end=73)
+    elif case == "credential":
+        history, metadata, raw, text = _read_history(body_suffix="sk-" + "x" * 48)
+    else:
+        history, metadata, raw, text = _read_history()
     calls = []
 
     def reader(blob_id):
@@ -276,20 +306,6 @@ def test_rehydrate_only_actual_recorded_read_under_current_custody(case):
             return metadata | {"created_by": "llm"}, raw
         return metadata, raw
 
-    if case == "credential":
-        events = json.loads(history.events_json)
-        secret = "sk-" + "x" * 48
-        raw = (text + secret).encode()
-        metadata |= {"size_bytes": len(raw), "content_hash": hashlib.sha256(raw).hexdigest()}
-        result = json.loads(events[1]["content"])
-        result["data"] |= {"size_bytes": len(raw), "content_hash": metadata["content_hash"], "total_chars": len(raw), "end_char": len(raw)}
-        events[1]["content"] = json.dumps(result)
-        args = json.loads(events[0]["tool_calls"][0]["effective_arguments"])
-        args["expected_content_hash"] = metadata["content_hash"]
-        events[0]["tool_calls"][0]["effective_arguments"] = json.dumps(args)
-        from dataclasses import replace
-
-        history = replace(history, events_json=json.dumps(events))
     owner = AdvisorTranscriptOwner(request="Continue", history=history, blob_reader=reader)
     snapshot = owner.snapshot()
     event = json.loads(snapshot.provider_json)["events"][1]
@@ -298,7 +314,13 @@ def test_rehydrate_only_actual_recorded_read_under_current_custody(case):
         assert event["recovered_read"]["primary_delivery"] == "historical_provider_delivery_not_reconstructed"
     else:
         assert "recovered_read" not in event
-        assert event["read_body_availability"].startswith("unavailable_")
+        expected_availability = {
+            "stale": "unavailable_stale_or_mismatched_blob",
+            "missing": "unavailable_current_blob_access",
+            "wrong_origin": "unavailable_recorded_origin_or_extent",
+            "credential": "unavailable_blob_disclosure_refused",
+        }[case]
+        assert event["read_body_availability"] == expected_availability
     assert calls == [metadata["id"]]
 
 
@@ -552,8 +574,6 @@ def test_missing_parent_never_recovers_a_read_by_fuzzy_call_or_filename():
 
 @pytest.mark.parametrize("tamper", ["tool_writer", "parent_writer", "other_operation", "missing_operation"])
 def test_historical_read_recovery_requires_owned_writer_and_exact_parent_operation(tamper):
-    from dataclasses import replace
-
     history, metadata, raw, _text = _read_history()
     events = json.loads(history.events_json)
     if tamper == "tool_writer":
@@ -561,8 +581,9 @@ def test_historical_read_recovery_requires_owned_writer_and_exact_parent_operati
     elif tamper == "parent_writer":
         events[0]["writer_principal"] = "admin_tool"
     elif tamper == "other_operation":
-        events[0]["operation_id"] = str(uuid4())
+        events[0]["creator_operation_id"] = str(uuid4())
     else:
+        del events[0]["creator_operation_id"]
         events[0]["operation_id"] = None
     calls = []
     owner = AdvisorTranscriptOwner(
@@ -571,7 +592,9 @@ def test_historical_read_recovery_requires_owned_writer_and_exact_parent_operati
         blob_reader=lambda blob: calls.append(blob) or (metadata, raw),
     )
     event = json.loads(owner.snapshot().provider_json)["events"][1]
-    assert event["read_body_availability"].startswith("unavailable_")
+    assert event["read_body_availability"] == (
+        "unavailable_tool_writer_custody" if tamper == "tool_writer" else "unavailable_parent_writer_or_operation_binding"
+    )
     assert not calls and "recovered_read" not in event
 
 

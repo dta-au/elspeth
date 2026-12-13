@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import StrEnum
 
+from pydantic import JsonValue
+
 from elspeth.contracts.errors import AuditIntegrityError
 
 TOOL_RESULT_ORIGIN_KEY = "_elspeth_tool_result_origin"
@@ -17,7 +19,7 @@ class ToolResultVariant(StrEnum):
     TERMINAL_FEEDBACK = "terminal_feedback"
     SUBSTITUTION = "substitution"
 
-    def matches_tool(self, name: object) -> bool:
+    def matches_tool(self, name: JsonValue) -> bool:
         if self is ToolResultVariant.PLANNER_SCHEMA:
             return name == "get_plugin_schema"
         if self is ToolResultVariant.TERMINAL_FEEDBACK:

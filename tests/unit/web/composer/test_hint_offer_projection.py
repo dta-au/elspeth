@@ -225,7 +225,7 @@ def test_real_source_discovery_is_projected_for_each_receiving_offer(path: str) 
     assert canary in csv_card["composer_hints"]
 
 
-def test_cli_and_catalog_serialize_all_source_hint_texts() -> None:
+def test_cli_json_preserves_catalog_hint_requirements() -> None:
     from elspeth.cli_plugins import inspect_plugin_payload, list_plugins_payload
 
     catalog = create_catalog_service()
@@ -235,6 +235,6 @@ def test_cli_and_catalog_serialize_all_source_hint_texts() -> None:
     inspected = inspect_plugin_payload("source", "csv")
     assert type(summary.composer_hints[2]) is not str
     assert detail.composer_hints[2].requires_tools == frozenset({"inspect_source"})
-    texts = [hint.text for hint in detail.composer_hints]
-    assert summary.model_dump(mode="json")["composer_hints"] == listed["composer_hints"] == texts
-    assert detail.model_dump(mode="json")["composer_hints"] == inspected["composer_hints"] == texts
+    hints = [hint.to_wire() for hint in detail.composer_hints]
+    assert summary.model_dump(mode="json")["composer_hints"] == listed["composer_hints"] == hints
+    assert detail.model_dump(mode="json")["composer_hints"] == inspected["composer_hints"] == hints

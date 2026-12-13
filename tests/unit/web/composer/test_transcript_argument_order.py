@@ -43,8 +43,8 @@ from tests.integration.web.composer.test_freeform_proposal_prevalidation import 
     _harness,
     _incremental_base_state,
     _inline_pipeline_args,
-    _ScriptedLLM,
-    _tool_turn,
+    _raw_tool_turn,
+    _ScriptedProvider,
 )
 from tests.integration.web.composer.test_freeform_required_controls import (
     _required_textract_policy,
@@ -312,12 +312,12 @@ async def test_auto_commit_finalization_replay_keeps_coalesce_order(tmp_path: Pa
     )
     canary = "private-inline-auto-7f45"
     args["source"]["inline_blob"]["content"] = f"doc_key\ninbox/{canary}.pdf\n"
-    llm = _ScriptedLLM(_tool_turn("call_auto", "set_pipeline", args))
+    llm = _ScriptedProvider(_raw_tool_turn("call_auto", "set_pipeline", args))
     caller_lines = _record_replay_callers(monkeypatch)
 
     with (
         patch.object(harness.service._policy_context, "build", return_value=(snapshot, view)),
-        patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
+        patch("litellm.acompletion", new=llm.complete),
     ):
         result = await harness.service.compose(
             "Build and apply a Textract to LLM pipeline.",
@@ -380,12 +380,12 @@ async def test_auto_commit_finalization_replay_keeps_sources_order(tmp_path: Pat
         ),
         tmp_path,
     )
-    llm = _ScriptedLLM(_tool_turn("call_sources", "set_pipeline", args))
+    llm = _ScriptedProvider(_raw_tool_turn("call_sources", "set_pipeline", args))
     caller_lines = _record_replay_callers(monkeypatch)
 
     with (
         patch.object(harness.service._policy_context, "build", return_value=(snapshot, view)),
-        patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
+        patch("litellm.acompletion", new=llm.complete),
     ):
         await harness.service.compose(
             "Build and apply a Textract to LLM pipeline over two manifests.",
@@ -410,8 +410,8 @@ async def test_explicit_finalization_and_custody_replay_keeps_coalesce_order(tmp
     """Explicit approval: success path, finalization rewrite, then the inline-custody rewrite."""
     harness = _harness(tmp_path)
     view, snapshot = _required_textract_policy(tmp_path)
-    llm = _ScriptedLLM(
-        _tool_turn(
+    llm = _ScriptedProvider(
+        _raw_tool_turn(
             "call_explicit",
             "set_pipeline",
             _with_authored_controls(
@@ -423,7 +423,7 @@ async def test_explicit_finalization_and_custody_replay_keeps_coalesce_order(tmp
 
     with (
         patch.object(harness.service._policy_context, "build", return_value=(snapshot, view)),
-        patch.object(harness.service._provider_gateway, "_call_llm", new=llm),
+        patch("litellm.acompletion", new=llm.complete),
     ):
         await harness.service.compose(
             "Build a Textract to LLM pipeline and prepare it for review.",
@@ -466,10 +466,10 @@ async def test_inline_custody_replay_keeps_coalesce_order(tmp_path: Path, monkey
             "branches": {"zeta": "zeta", "alpha": "alpha"},
         },
     ]
-    llm = _ScriptedLLM(_tool_turn("call_inline", "set_pipeline", args))
+    llm = _ScriptedProvider(_raw_tool_turn("call_inline", "set_pipeline", args))
     caller_lines = _record_replay_callers(monkeypatch)
 
-    with patch.object(harness.service._provider_gateway, "_call_llm", new=llm):
+    with patch("litellm.acompletion", new=llm.complete):
         result = await harness.service.compose(
             "Prepare this pipeline for review.",
             [],

@@ -1544,7 +1544,7 @@ def build_plugin_schemas_for_failure(
         schema = catalog.get_schema(cast(PluginKind, kind), plugin_name)
         if schema_unavailable_message is not None and schema_unavailable_message(schema) is not None:
             continue
-        discovered[key] = schema.model_dump() | {"composer_hints": [hint.to_wire() for hint in schema.composer_hints]}
+        discovered[key] = schema.model_dump()
     if not discovered:
         return None
     return {f"{kind}/{plugin_name}": payload for (kind, plugin_name), payload in sorted(discovered.items())}

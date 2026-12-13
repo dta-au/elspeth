@@ -45,7 +45,7 @@ class _ProjectableToolMessage:
     record: str
 
 
-def _record_tool_name(tool_name: object) -> str:
+def _record_tool_name(tool_name: JsonValue) -> str:
     if type(tool_name) is str and tool_name in COMPOSER_TOOL_NAMES:
         return repr(tool_name)
     return "<unregistered tool>"
@@ -63,6 +63,8 @@ def _admit_tool_message(value: object, index: int) -> _ProjectableToolMessage | 
     record = f"request messages[{index}] result for tool {_record_tool_name(tool_name)}"
     if type(origin) is not ToolResultOrigin:
         raise CorruptDiscoveryResultError(f"{record} has an invalid origin record")
+    if "tool_call_id" not in value or type(value["tool_call_id"]) is not str:
+        raise CorruptDiscoveryResultError(f"{record} requires an exact string tool_call_id")
     content = value.get("content")
     if type(content) is not str:
         raise CorruptDiscoveryResultError(f"{record} lacks JSON content")
@@ -87,7 +89,7 @@ def _project_hints(card: dict[str, JsonValue], hints: tuple[ComposerHint, ...], 
     return True
 
 
-def _project_schema_card(card: object, select_hints: _SelectHints, record: str) -> bool:
+def _project_schema_card(card: JsonValue, select_hints: _SelectHints, record: str) -> bool:
     if type(card) is not dict:
         raise CorruptDiscoveryResultError(f"{record} has an invalid plugin schema card")
     try:
@@ -97,7 +99,7 @@ def _project_schema_card(card: object, select_hints: _SelectHints, record: str) 
     return _project_hints(card, schema.composer_hints, select_hints)
 
 
-def _project_planner_contract(card: object, select_hints: _SelectHints, record: str) -> bool:
+def _project_planner_contract(card: JsonValue, select_hints: _SelectHints, record: str) -> bool:
     if type(card) is not dict:
         raise CorruptDiscoveryResultError(f"{record} has an invalid planner plugin contract card")
     try:
@@ -192,8 +194,8 @@ def _project_feedback(result: dict[str, JsonValue], select_hints: _SelectHints, 
 
 
 def _project_result(
-    result: object, tool_name: str, variant: ToolResultVariant, select_hints: _SelectHints, record: str
-) -> tuple[object, bool]:
+    result: JsonValue, tool_name: str, variant: ToolResultVariant, select_hints: _SelectHints, record: str
+) -> tuple[JsonValue, bool]:
     if not _card_tool(tool_name):
         return result, False
     if type(result) is dict and result.get("_redaction_status") in (
@@ -205,11 +207,14 @@ def _project_result(
     ):
         return result, False
     if variant is ToolResultVariant.ARGUMENT_ERROR:
-        if type(result) is not dict or not (
+        if type(result) is not dict:
+            raise CorruptDiscoveryResultError(f"{record} has an invalid discovery argument envelope")
+        data = result["data"] if "data" in result else None
+        if not (
             type(result.get("error")) is str
             or result.get("status") == "ARG_ERROR"
             or result.get("_redaction_status") == "arg_error"
-            or (result.get("success") is False and type(result.get("data")) is dict and "argument_error" in result["data"])
+            or ("success" in result and result["success"] is False and type(data) is dict and "argument_error" in data)
         ):
             raise CorruptDiscoveryResultError(f"{record} has an invalid discovery argument envelope")
         return result, False
@@ -225,8 +230,8 @@ def _project_result(
 
 
 def _project_offered_result(
-    result: object, tool_name: str, variant: ToolResultVariant, offered: frozenset[str], record: str
-) -> tuple[object, bool]:
+    result: JsonValue, tool_name: str, variant: ToolResultVariant, offered: frozenset[str], record: str
+) -> tuple[JsonValue, bool]:
     """Project a delivery using its concrete tool offer."""
 
     def select_offered_hints(hints: tuple[ComposerHint, ...]) -> Iterable[ComposerHint]:
@@ -263,15 +268,20 @@ def project_request_messages[T](messages: list[T], offered: frozenset[str]) -> l
     return projected_messages
 
 
-def _reference_paths(result: object, origin: ToolResultOrigin) -> frozenset[JsonPath]:
+def _reference_paths(result: JsonValue, origin: ToolResultOrigin) -> frozenset[JsonPath]:
     """Rebuild the producer's reference partition after rendering the hints."""
     assert type(result) is dict
     if origin.variant is ToolResultVariant.TERMINAL_FEEDBACK:
-        return frozenset(
-            ("validation", "errors", index, "plugin_contracts")
-            for index, entry in enumerate(result["validation"]["errors"])
-            if "plugin_contracts" in entry
-        )
+        validation = result["validation"]
+        assert type(validation) is dict
+        errors = validation["errors"]
+        assert type(errors) is list
+        paths: set[JsonPath] = set()
+        for index, entry in enumerate(errors):
+            assert type(entry) is dict
+            if "plugin_contracts" in entry:
+                paths.add(("validation", "errors", index, "plugin_contracts"))
+        return frozenset(paths)
     if origin.tool_name == "get_plugin_schema":
         return frozenset({("data",)})
     if should_augment_with_plugin_schemas(origin.tool_name):
@@ -392,7 +402,7 @@ def _project_transcript(transcript: AdvisorVisibleTranscript, offered: frozenset
     )
 
 
-def _recorded_variant(fields: Mapping[str, JsonValue], key: str, tool_name: object, location: str) -> ToolResultVariant:
+def _recorded_variant(fields: Mapping[str, JsonValue], key: str, tool_name: JsonValue, location: str) -> ToolResultVariant:
     try:
         return read_recorded_variant(fields, key, tool_name)
     except AuditIntegrityError as exc:
@@ -403,7 +413,7 @@ def _project_event_result(
     field: dict[str, JsonValue],
     key: str,
     variant_key: str,
-    tool_name: object,
+    tool_name: JsonValue,
     offered: frozenset[str],
     location: str,
     *,
