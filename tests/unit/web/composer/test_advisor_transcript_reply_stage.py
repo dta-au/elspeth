@@ -50,6 +50,7 @@ from tests.unit.web.composer.test_compose_loop_interpretation_review_dispatch im
     _set_pipeline_with_pending_interpretation_args,
 )
 from tests.unit.web.composer.test_gateway_capacity_rejection import _too_long
+from tests.unit.web.composer.test_provider_rejection_retry import _history, _history_in
 from tests.unit.web.composer.test_reply_stage_context_budget import _REPLY_PROSE, _is_reply_stage, _Turn
 from tests.unit.web.composer.test_service import _composer_service_with_session
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
@@ -619,6 +620,7 @@ async def test_csv_discovery_hints_match_intercepted_web_offer(receiving_path: s
 
     requests = [call.kwargs for call in transport.call_args_list]
     assert len(requests) == len(responses)
+    assert all("_elspeth_tool_result_origin" not in message for request in requests for message in request["messages"])
     request = requests[-1] if receiving_path == "last_chance" else requests[1]
     offered = {tool["function"]["name"] for tool in request["tools"]}
     assert "inspect_source" in offered
@@ -685,10 +687,11 @@ async def test_csv_discovery_hints_match_intercepted_recovery_offer_and_preserve
             raise _BadRequestLLMError("LLM request rejected") from _too_long()
         return responses.pop(0)
 
+    history = _history() if receiving_path == "recovery_size_retry" else []
     with patch(
         "elspeth.web.composer.provider_gateway._litellm_acompletion", new_callable=AsyncMock, side_effect=_scripted_transport
     ) as transport:
-        await service.compose("Build a pipeline", [], _empty_state(), session_id=session_id)
+        await service.compose("Build a pipeline", history, _empty_state(), session_id=session_id)
 
     requests = [call.kwargs for call in transport.call_args_list]
     recovery_requests = [
@@ -697,6 +700,8 @@ async def test_csv_discovery_hints_match_intercepted_recovery_offer_and_preserve
         if {tool["function"]["name"] for tool in request["tools"]} == {"handoff_to_user", "restore_parked_graph"}
     ]
     assert len(recovery_requests) == (2 if receiving_path == "recovery_size_retry" else 1)
+    if receiving_path == "recovery_size_retry":
+        assert [_history_in(request) for request in recovery_requests] == [[row["content"] for row in history], []]
     assert len(stored_before) == len(recovery_requests)
     for request in recovery_requests:
         _assert_csv_hints_on_sent_offer(request, expected_present=plain_text, expected_absent=inspect_text, expect_quote=True)

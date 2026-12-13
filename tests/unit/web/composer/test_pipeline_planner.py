@@ -45,6 +45,7 @@ from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerCode,
     ComposerPlannerInformationClass,
 )
+from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.prompt_guard import (
@@ -60,7 +61,7 @@ from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.schemas import PluginSchemaInfo, PluginSummary
-from elspeth.web.composer import pipeline_planner
+from elspeth.web.composer import advisor_transcript, pipeline_planner
 from elspeth.web.composer.audit import BufferingRecorder, llm_call_audit_envelope, planner_attempt_audit_envelope
 from elspeth.web.composer.audit_storage import private_diagnostic_drafts
 from elspeth.web.composer.capability_skill import load_pipeline_capability_core
@@ -2265,6 +2266,40 @@ def test_blob_discovery_information_is_operation_specific_and_order_sensitive() 
     assert inspected.discovery_tool_names == policy.discovery_tool_names
 
 
+def _assert_contract_matches_tool_offer(
+    actual: Mapping[str, Any],
+    catalogue: Mapping[str, Any],
+    request: Mapping[str, Any],
+    *,
+    unoffered_tool: str | None = None,
+) -> None:
+    offered = {tool["function"]["name"] for tool in request["tools"]}
+    catalogue_hints = catalogue["composer_hints"]
+    if unoffered_tool is not None:
+        assert unoffered_tool not in offered
+        (unoffered_hint,) = [hint for hint in catalogue_hints if hint["requires_tools"] == [unoffered_tool]]
+        assert unoffered_hint not in actual["composer_hints"]
+
+    expected = {**catalogue, "composer_hints": [hint for hint in catalogue_hints if set(hint["requires_tools"]).issubset(offered)]}
+    assert actual == expected
+
+
+def test_contract_comparison_rejects_hint_for_unoffered_tool() -> None:
+    offered_hint = {"text": "Inspect the source columns.", "requires_tools": ["inspect_source"]}
+    unoffered_hint = {
+        "text": "Inspect the source columns before saving the pipeline.",
+        "requires_tools": ["inspect_source", "set_pipeline"],
+    }
+    catalogue = {"plugin_id": "source/csv", "composer_hints": [offered_hint, unoffered_hint]}
+    request = {"tools": [{"function": {"name": "inspect_source"}}]}
+    actual = {**catalogue, "composer_hints": [offered_hint]}
+    _assert_contract_matches_tool_offer(actual, catalogue, request)
+
+    actual_with_extra_hint = {**actual, "composer_hints": [offered_hint, unoffered_hint]}
+    with pytest.raises(AssertionError):
+        _assert_contract_matches_tool_offer(actual_with_extra_hint, catalogue, request)
+
+
 def _generic_document_abstract_pipeline(data_dir: Path) -> dict[str, Any]:
     return {
         "source": {
@@ -2399,21 +2434,19 @@ async def test_generic_linear_plan_receives_every_targeted_schema_contract(
     mapper = pipeline["nodes"][2]["options"]
     assert mapper["select_only"] is True
     assert mapper["mapping"] == {"document_uri": "document_uri", "abstract": "abstract"}
-    schema_messages = completion.requests[1]["messages"]
+    request = completion.requests[1]
+    schema_messages = request["messages"]
     assert sum(message["role"] == "tool" for message in schema_messages) == 3
     contracts = [json.loads(message["content"]) for message in schema_messages if message["role"] == "tool"]
     catalog = create_catalog_service()
     for plugin_name, payload in zip(("web_scrape", "llm", "field_mapper"), contracts, strict=True):
         assert payload["success"] is True
         contract = payload["data"]
-        expected = catalog.get_schema("transform", plugin_name)
-        if "plugin_id" in contract:
-            assert contract == planner_plugin_contract(expected).to_dict()
-        else:
-            assert contract["name"] == plugin_name
-            assert contract["plugin_type"] == "transform"
-            assert contract["json_schema"] == expected.json_schema
-            assert contract["knob_schema"] == expected.knob_schema
+        schema = catalog.get_schema("transform", plugin_name)
+        catalogue_contract = planner_plugin_contract(schema).to_dict() if "plugin_id" in contract else schema.model_dump(mode="json")
+        _assert_contract_matches_tool_offer(
+            contract, catalogue_contract, request, unoffered_tool="set_pipeline" if plugin_name == "field_mapper" else None
+        )
     assert any(
         message.get("content") == "All declared information gaps are closed; emit the terminal proposal now." for message in schema_messages
     )
@@ -3047,12 +3080,24 @@ async def test_parallel_discovery_results_remain_correlated_by_tool_call_id(
         first_completed_tool,
         "list_sinks" if first_completed_tool == "list_sources" else "list_sources",
     ]
-    tool_messages = [message for message in completion.requests[1]["messages"] if message["role"] == "tool"]
+    request = completion.requests[1]
+    tool_messages = [message for message in request["messages"] if message["role"] == "tool"]
     assert expected_data["list_sources"] != expected_data["list_sinks"], "correlation witness must discriminate the two payloads"
-    assert [(message["tool_call_id"], json.loads(message["content"])["data"]) for message in tool_messages] == [
-        ("call-1", expected_data["list_sources"]),
-        ("call-2", expected_data["list_sinks"]),
-    ]
+    assert [message["tool_call_id"] for message in tool_messages] == ["call-1", "call-2"]
+    assert any(card["name"] == "csv" for card in expected_data["list_sources"]["available"])
+    for message, tool in zip(tool_messages, ("list_sources", "list_sinks"), strict=True):
+        actual = json.loads(message["content"])["data"]
+        catalogue = expected_data[tool].copy()
+        actual_cards = actual.pop("available")
+        catalogue_cards = catalogue.pop("available")
+        assert actual == catalogue
+        for actual_card, catalogue_card in zip(actual_cards, catalogue_cards, strict=True):
+            _assert_contract_matches_tool_offer(
+                actual_card,
+                catalogue_card,
+                request,
+                unoffered_tool="set_source_from_blob" if tool == "list_sources" and catalogue_card["name"] == "csv" else None,
+            )
     assert {call.tool_call_id: call.tool_name for call in recorder.invocations} == {
         "call-1": "list_sources",
         "call-2": "list_sinks",
@@ -3701,10 +3746,25 @@ async def test_profile_rejection_keeps_diagnosis_through_feedback_and_attempt_au
     assert all(attempt.rejection_codes == ("profile_unavailable",) for attempt in rejected)
 
 
+@pytest.fixture
+def observed_planner_tool_rows(monkeypatch: pytest.MonkeyPatch) -> list[Mapping[str, Any]]:
+    """Capture the Composer rows that the real transcript reader observes."""
+    rows: list[Mapping[str, Any]] = []
+    wire_event = advisor_transcript._wire_event
+
+    def observe(message: Mapping[str, Any], event_id: str) -> dict[str, Any]:
+        if message["role"] == "tool":
+            rows.append(deepcopy(message))
+        return wire_event(message, event_id)
+
+    monkeypatch.setattr(advisor_transcript, "_wire_event", observe)
+    return rows
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["repair-new-gap", "unrelated", "covered"])
 async def test_planner_repairs_new_required_control_gaps_without_rewriting_candidates(
-    tmp_path: Path, tool_context: ToolContext, case: str
+    tmp_path: Path, tool_context: ToolContext, case: str, observed_planner_tool_rows: list[Mapping[str, Any]]
 ) -> None:
     from elspeth.web.composer.planning_application import _required_controls_candidate_finalizer
     from tests.integration.web.composer.test_freeform_proposal_prevalidation import _stored_pipeline_state
@@ -3752,7 +3812,10 @@ async def test_planner_repairs_new_required_control_gaps_without_rewriting_candi
     if case == "repair-new-gap":
         assert accepted.proposal.repair_count == 1
         assert len(completion.requests) == 2
-        feedback = json.loads(completion.requests[1]["messages"][-1]["content"])
+        wire_row = completion.requests[1]["messages"][-1]
+        (row,) = [message for message in observed_planner_tool_rows if message["tool_call_id"] == wire_row["tool_call_id"]]
+        assert row[TOOL_RESULT_ORIGIN_KEY] == ToolResultOrigin("emit_pipeline_proposal", ToolResultVariant.TERMINAL_FEEDBACK)
+        feedback = json.loads(wire_row["content"])
         (error,) = feedback["validation"]["errors"]
         assert error["error_code"] == "required_control_coverage"
         assert error["missing_controls"] == [CONTENT_SAFETY_ENTRY, PROMPT_SHIELD_ENTRY]
@@ -3770,7 +3833,9 @@ async def test_planner_repairs_new_required_control_gaps_without_rewriting_candi
 
 
 @pytest.mark.asyncio
-async def test_escape_hatch_receives_the_typed_refusal_and_every_aid_it_names(tmp_path: Path, tool_context: ToolContext) -> None:
+async def test_escape_hatch_receives_the_typed_refusal_and_every_aid_it_names(
+    tmp_path: Path, tool_context: ToolContext, observed_planner_tool_rows: list[Mapping[str, Any]]
+) -> None:
     # The escape-hatch request is a second planner surface (S2): the advisor reads
     # the refused call's feedback and repairs from the same authoring aids.
     from elspeth.web.composer.planning_application import _required_controls_candidate_finalizer
@@ -3813,6 +3878,8 @@ async def test_escape_hatch_receives_the_typed_refusal_and_every_aid_it_names(tm
     result = next(
         event for event in _hatch_visible_events(hatch) if event["role"] == "tool" and event["tool_call_id"] == "refused-proposal"
     )
+    (row,) = [message for message in observed_planner_tool_rows if message["tool_call_id"] == result["tool_call_id"]]
+    assert row[TOOL_RESULT_ORIGIN_KEY] == ToolResultOrigin("emit_pipeline_proposal", ToolResultVariant.TERMINAL_FEEDBACK)
     (error,) = json.loads(result["content"])["validation"]["errors"]
     assert error["error_code"] == "required_control_coverage"
     assert error["missing_controls"] == [CONTENT_SAFETY_ENTRY, PROMPT_SHIELD_ENTRY]
@@ -8318,8 +8385,8 @@ async def test_plugin_options_rejection_carries_the_violated_plugin_contract(
     bytes the server already held while writing the rejection
     (elspeth-1d8fc3da83). The freeform surface has inlined the same schema on
     the same failure class since the option-shape augmentation landed; this
-    closes the planner half. Zero new egress: ``get_plugin_schema`` is on this
-    palette and returns the same policy-view projection.
+    closes the planner half. The repair request carries the policy-view
+    contract with hints for the tools it offers.
     """
     completion = _ScriptedCompletion(
         _response(("emit_pipeline_proposal", {"pipeline": _pipeline_with_bogus_source_option(tmp_path)})),
@@ -8335,18 +8402,18 @@ async def test_plugin_options_rejection_carries_the_violated_plugin_contract(
     )
 
     assert proposal.proposal.repair_count == 1
-    feedback = json.loads(completion.requests[1]["messages"][-1]["content"])
+    request = completion.requests[1]
+    feedback = json.loads(request["messages"][-1]["content"])
     options_entry = next(e for e in feedback["validation"]["errors"] if e["error_code"] == "plugin_options_invalid")
     assert "bogus_option" in options_entry["detail"]
     contracts = options_entry["plugin_contracts"]
     assert [contract["plugin_id"] for contract in contracts] == ["source/csv"]
-    # The contract is the SAME bounded projection a get_plugin_schema
-    # discovery turn would have produced — this is a turn saved, not a new
-    # disclosure surface.
     full_catalog = create_catalog_service()
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(full_catalog)
-    expected = planner_plugin_contract(PolicyCatalogView.for_trained_operator(full_catalog, snapshot).get_schema("source", "csv"))
-    assert contracts[0] == expected.to_dict()
+    schema = PolicyCatalogView.for_trained_operator(full_catalog, snapshot).get_schema("source", "csv")
+    _assert_contract_matches_tool_offer(
+        contracts[0], planner_plugin_contract(schema).to_dict(), request, unoffered_tool="set_source_from_blob"
+    )
     # Entries whose code is not the option-shape class stay contract-free.
     assert all("plugin_contracts" not in e for e in feedback["validation"]["errors"] if e is not options_entry)
 

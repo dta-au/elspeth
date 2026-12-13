@@ -45,6 +45,7 @@ from elspeth.contracts.composer_audit import (
     ToolArgumentErrorCategory,
 )
 from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
+from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.secrets import DeferredSecretValueValidation
 from elspeth.core.canonical import canonical_json, stable_hash
@@ -379,6 +380,7 @@ def _dispatch_tool(
     mcp_root_authority: McpConfiguredRootAuthority | None = None,
     *,
     working_revision: str | None = None,
+    result_sink: list[ToolResultVariant] | None = None,
 ) -> dict[str, Any]:
     """Dispatch a tool call and return a result dict.
 
@@ -422,6 +424,8 @@ def _dispatch_tool(
             current_state_id=working_revision if tool_name in ("inspect_prompt_targets", "change_substring") else None,
             raise_schema_argument_errors=True,
         )
+        if result_sink is not None:
+            result_sink.append(ToolResultVariant.COMPLETED)
         # MCP adds its own state field to the Composer envelope.
         response = dict(result.to_dict())
         response["state"] = result.updated_state.to_dict()
@@ -890,6 +894,7 @@ def create_server(
                 runtime_preflight_callback = _make_mcp_callback()
 
             try:
+                completed_results: list[ToolResultVariant] = []
                 result_dict = _dispatch_tool(
                     name,
                     arguments,
@@ -902,6 +907,7 @@ def create_server(
                     session_checkout_ref=session_checkout_ref,
                     mcp_root_authority=mcp_root_authority,
                     working_revision=snapshot.revision,
+                    result_sink=completed_results,
                 )
             except ToolArgumentError as exc:
                 return _argument_error_result(exc, exc.category)
@@ -972,7 +978,12 @@ def create_server(
                 from elspeth.web.composer.hint_projection import project_wire_result
 
                 offered = frozenset(definition["name"] for definition in _build_tool_defs())
-                result_dict = project_wire_result(result_dict, offered)
+                result_dict = project_wire_result(
+                    json.loads(json.dumps(result_dict)),
+                    offered,
+                    name,
+                    completed_results[0] if completed_results else ToolResultVariant.SUBSTITUTION,
+                )
                 response_text = json.dumps(result_dict, indent=2)
             except Exception as readback_exc:
                 # Tier-1 read-back failure on our own dispatch output.

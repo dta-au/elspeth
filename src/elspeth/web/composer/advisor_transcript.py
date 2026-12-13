@@ -19,6 +19,7 @@ from pydantic import JsonValue
 
 from elspeth.contracts.composer_audit import ComposerToolStatus
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
+from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
 from elspeth.contracts.prompt_guard import PromptGuardContentPart
@@ -112,6 +113,12 @@ def _wire_event(message: Mapping[str, Any], event_id: str) -> dict[str, Any]:
         if type(call_id) is not str:
             raise AuditIntegrityError("Visible tool result lacks its exact request identity")
         event["tool_call_id"] = call_id
+        if TOOL_RESULT_ORIGIN_KEY in message:
+            origin = message[TOOL_RESULT_ORIGIN_KEY]
+            if type(origin) is not ToolResultOrigin or type(origin.tool_name) is not str or type(origin.variant) is not ToolResultVariant:
+                raise AuditIntegrityError("Visible tool result has an invalid origin record")
+            event["tool_name"] = origin.tool_name
+            event["result_variant"] = origin.variant.value
         event["primary_delivery"] = "not_yet_confirmed_by_a_successful_prepared_request"
     return event
 
@@ -456,6 +463,14 @@ class AdvisorTranscriptHistory:
                     event["legacy_invocations"] = invocations
                     event["invocation_provenance"] = "public_canonical_audit_without_parent_protocol"
                     if len(invocations) == 1 and row.content == invocations[0].get("result_canonical"):
+                        event["tool_name"] = invocations[0]["tool_name"]
+                        event["result_variant"] = (
+                            ToolResultVariant.COMPLETED.value
+                            if invocations[0]["status"] == "success"
+                            else ToolResultVariant.ARGUMENT_ERROR.value
+                            if invocations[0]["status"] == "arg_error"
+                            else ToolResultVariant.SUBSTITUTION.value
+                        )
                         del event["content"]
                         event["content_ref"] = "legacy_invocations[0].result_canonical"
                 if visible_envelopes:
@@ -517,6 +532,14 @@ class AdvisorTranscriptHistory:
                         if payload["selected_result"] is not None:
                             event["content"] = payload["selected_result"]
                             event.pop("content_ref", None)
+                            event["tool_name"] = visible.tool_name
+                            event["result_variant"] = (
+                                ToolResultVariant.COMPLETED.value
+                                if invocation_envelopes and event["legacy_invocations"][0]["status"] == "success"
+                                else ToolResultVariant.ARGUMENT_ERROR.value
+                                if invocation_envelopes and event["legacy_invocations"][0]["status"] == "arg_error"
+                                else ToolResultVariant.SUBSTITUTION.value
+                            )
                         event["selected_result_retained"] = payload["selected_result"] is not None
                         event["visible_event_availability"] = payload["availability_gaps"]
                         event["history_availability"] = "ordinary_visible_event_secret_redacted"

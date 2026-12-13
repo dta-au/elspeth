@@ -12,6 +12,7 @@ from enum import Enum
 from types import MappingProxyType
 from typing import Any, Final, Literal
 
+from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import is_lower_sha256_hex
 from elspeth.contracts.literal_values import literal_values
@@ -165,6 +166,10 @@ def detach_prompt_guard_evidence(messages: Sequence[Mapping[str, Any]]) -> Detac
         if PROMPT_GUARD_THINKING_PARTS_KEY in message and (thinking is None or PROMPT_GUARD_TRUST_KEY in message):
             raise AuditIntegrityError("Provider thinking partitions conflict with whole-message provenance")
         thinking_parts.append(thinking)
+        if TOOL_RESULT_ORIGIN_KEY in message:
+            origin = message[TOOL_RESULT_ORIGIN_KEY]
+            if message.get("role") != "tool" or type(origin) is not ToolResultOrigin:
+                raise AuditIntegrityError("Tool result origin is not an owned tool record")
         wire.append(
             {
                 key: value
@@ -175,6 +180,7 @@ def detach_prompt_guard_evidence(messages: Sequence[Mapping[str, Any]]) -> Detac
                     PROMPT_GUARD_CONTENT_PARTS_KEY,
                     PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY,
                     PROMPT_GUARD_THINKING_PARTS_KEY,
+                    TOOL_RESULT_ORIGIN_KEY,
                 )
             }
         )

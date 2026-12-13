@@ -8,6 +8,7 @@ from inspect import signature
 
 import pytest
 
+from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.web.composer.discovery_cache import make_cache_key
 from elspeth.web.dependencies import create_catalog_service
@@ -86,7 +87,14 @@ def test_request_projection_filters_tool_result_copy_and_keeps_plain_hint() -> N
     assert util.find_spec("elspeth.web.composer.hint_projection") is not None
     module = import_module("elspeth.web.composer.hint_projection")
     card = create_catalog_service().get_schema("source", "csv")
-    original = {"role": "tool", "tool_call_id": "call_1", "content": json.dumps({"data": card.model_dump(mode="json")})}
+    original = {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": json.dumps(
+            {"success": True, "validation": {}, "affected_nodes": [], "version": 0, "data": card.model_dump(mode="json")}
+        ),
+        TOOL_RESULT_ORIGIN_KEY: ToolResultOrigin("get_plugin_schema", ToolResultVariant.COMPLETED),
+    }
     messages = [original]
     projected = module.project_request_messages(messages, frozenset({"inspect_source"}))
     hints = json.loads(projected[0]["content"])["data"]["composer_hints"]
@@ -104,8 +112,13 @@ def test_recovery_reply_quotes_projected_copy_and_preserves_stored_event() -> No
     from elspeth.web.composer.service import _reply_only_protocol_records, _reply_stage_messages
 
     card = create_catalog_service().get_schema("source", "csv")
-    event_bytes = json.dumps({"data": card.model_dump(mode="json")})
-    stored_event = {"role": "tool", "tool_call_id": "call_1", "content": event_bytes}
+    event_bytes = json.dumps({"success": True, "validation": {}, "affected_nodes": [], "version": 0, "data": card.model_dump(mode="json")})
+    stored_event = {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": event_bytes,
+        TOOL_RESULT_ORIGIN_KEY: ToolResultOrigin("get_plugin_schema", ToolResultVariant.COMPLETED),
+    }
     offer = frozenset(tool["function"]["name"] for tool in recovery_tool_definitions(ToolContractDialect.NONE))
     request_copy = module.project_request_messages([stored_event], offer)
     reply = _reply_stage_messages(request_copy)
@@ -121,7 +134,7 @@ def test_unrelated_json_field_named_composer_hints_is_not_a_card() -> None:
     assert util.find_spec("elspeth.web.composer.hint_projection") is not None
     module = import_module("elspeth.web.composer.hint_projection")
     unrelated = {"data": {"composer_hints": [{"text": "A value", "requires_tools": ["inspect_source"]}]}}
-    assert module.project_wire_result(unrelated, frozenset()) == unrelated
+    assert module.project_wire_result(unrelated, frozenset(), "get_blob_content", ToolResultVariant.COMPLETED) == unrelated
 
 
 @pytest.mark.parametrize(
@@ -168,9 +181,14 @@ def test_real_source_discovery_is_projected_for_each_receiving_offer(path: str) 
         offered = frozenset(tool["function"]["name"] for tool in recovery_tool_definitions(ToolContractDialect.NONE))
     else:
         offered = frozenset(tool["name"] for tool in _build_tool_defs())
-    original = {"role": "tool", "tool_call_id": "call_1", "content": json.dumps(payload)}
+    original = {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "content": json.dumps(payload),
+        TOOL_RESULT_ORIGIN_KEY: ToolResultOrigin("list_sources", ToolResultVariant.COMPLETED),
+    }
     if path == "mcp":
-        projected = module.project_wire_result(payload, offered)
+        projected = module.project_wire_result(payload, offered, "list_sources", ToolResultVariant.COMPLETED)
     else:
         message = module.project_request_messages([original], offered)[0]
         projected = json.loads(message["content"])

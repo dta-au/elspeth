@@ -18,6 +18,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any, Final
 
 from elspeth.contracts.composer_llm_audit import ComposerContextBudgetRecord, ComposerLLMCall, ComposerLLMRequestByteSplit
+from elspeth.contracts.composer_result_origin import TOOL_RESULT_ORIGIN_KEY, ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.prompt_guard import (
     PROMPT_GUARD_CONTENT_PARTS_KEY,
     PROMPT_GUARD_TRUST_KEY,
@@ -101,6 +102,9 @@ def stubbed_tool_message(message: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("only a tool result message can be stubbed")
     stubbed = {key: value for key, value in message.items() if key not in (PROMPT_GUARD_CONTENT_PARTS_KEY, PROMPT_GUARD_TRUST_KEY)}
     stubbed["content"] = CONTEXT_BUDGET_TOOL_RESULT_STUB
+    origin = stubbed.get(TOOL_RESULT_ORIGIN_KEY)
+    if type(origin) is ToolResultOrigin:
+        stubbed[TOOL_RESULT_ORIGIN_KEY] = ToolResultOrigin(origin.tool_name, ToolResultVariant.SUBSTITUTION)
     return stubbed
 
 
