@@ -1655,6 +1655,71 @@ class TestJournalPathGuards:
         assert "ix_tokens_run_id" not in indexes
         assert epoch == SQLITE_SCHEMA_EPOCH
 
+    @pytest.mark.parametrize(
+        "missing_indexes",
+        [
+            ("ix_token_lineage_frames_group_member_token",),
+            ("ix_token_lineage_frames_group_kind",),
+            ("ix_token_lineage_frames_group_member_token", "ix_token_lineage_frames_group_kind"),
+        ],
+        ids=["member-token", "kind", "both"],
+    )
+    @pytest.mark.parametrize("mode", ["default", "no-create", "read-only"])
+    def test_from_url_refuses_missing_lineage_frame_indexes_until_created_by_operator(
+        self, tmp_path: Path, missing_indexes: tuple[str, ...], mode: str
+    ) -> None:
+        db_path = tmp_path / "landscape.db"
+        url = f"sqlite:///{db_path}"
+        index_ddl = {
+            "ix_token_lineage_frames_group_member_token": (
+                "CREATE INDEX ix_token_lineage_frames_group_member_token ON token_lineage_frames (run_id, group_id, member_key, token_id)"
+            ),
+            "ix_token_lineage_frames_group_kind": (
+                "CREATE INDEX ix_token_lineage_frames_group_kind ON token_lineage_frames (run_id, group_id, kind)"
+            ),
+        }
+        engine = create_engine(url)
+        try:
+            metadata.create_all(engine)
+            _stamp_current_landscape_identity(engine)
+            with engine.begin() as conn:
+                conn.exec_driver_sql(f"PRAGMA user_version = {SQLITE_SCHEMA_EPOCH}")
+                for name in missing_indexes:
+                    conn.exec_driver_sql(f"DROP INDEX {name}")
+            assert database_module.probe_schema_shape(engine) is database_module.LandscapeSchemaShape.INCOMPLETE
+
+            original = db_path.read_bytes()
+            with pytest.raises(SchemaCompatibilityError) as exc_info:
+                if mode == "default":
+                    LandscapeDB.from_url(url)
+                else:
+                    LandscapeDB.from_url(url, create_tables=False, read_only=mode == "read-only")
+            for name in missing_indexes:
+                assert name in str(exc_info.value)
+            assert db_path.read_bytes() == original
+            assert not db_path.with_suffix(".db-wal").exists()
+            assert not db_path.with_suffix(".db-shm").exists()
+
+            indexes = {item["name"] for item in inspect(engine).get_indexes("token_lineage_frames")}
+            assert indexes.isdisjoint(missing_indexes)
+            assert "ix_token_lineage_frames_group" in indexes
+            with engine.begin() as conn:
+                assert conn.exec_driver_sql("PRAGMA user_version").scalar_one() == SQLITE_SCHEMA_EPOCH
+                for name in missing_indexes:
+                    conn.exec_driver_sql(index_ddl[name])
+        finally:
+            engine.dispose()
+
+        with LandscapeDB.from_url(url) as opened:
+            assert database_module.probe_schema_shape(opened.engine) is database_module.LandscapeSchemaShape.MATCHES
+        with LandscapeDB.from_url(url, create_tables=False, read_only=True) as opened:
+            assert database_module.probe_schema_shape(opened.engine) is database_module.LandscapeSchemaShape.MATCHES
+            assert "ix_token_lineage_frames_group" in {
+                index["name"] for index in inspect(opened.engine).get_indexes("token_lineage_frames")
+            }
+            with opened.read_only_connection() as conn:
+                assert conn.exec_driver_sql("PRAGMA user_version").scalar_one() == SQLITE_SCHEMA_EPOCH
+
     def test_from_url_preserves_missing_auth_events_table_for_existing_db(self, tmp_path: Path) -> None:
         """A partial existing store is refused before bootstrap or journal changes."""
         db_path = tmp_path / "missing_auth_events_table.db"

@@ -876,7 +876,13 @@ _REQUIRED_POSTGRES_TRIGGERS: Mapping[str, tuple[str, str, int]] = MappingProxyTy
 )
 _REQUIRED_TRIGGERS: tuple[str, ...] = tuple(_REQUIRED_POSTGRES_TRIGGERS)
 
-_ADDITIVE_INDEX_OWNERS: Mapping[str, str] = MappingProxyType({"ix_tokens_run_id": "tokens"})
+_ADDITIVE_INDEX_OWNERS: Mapping[str, str] = MappingProxyType(
+    {
+        "ix_tokens_run_id": "tokens",
+        "ix_token_lineage_frames_group_member_token": "token_lineage_frames",
+        "ix_token_lineage_frames_group_kind": "token_lineage_frames",
+    }
+)
 _ADDITIVE_INDEX_NAMES: frozenset[str] = frozenset(_ADDITIVE_INDEX_OWNERS)
 _ADDITIVE_TABLE_NAMES: frozenset[str] = frozenset({"auth_events", "run_attributions"})
 

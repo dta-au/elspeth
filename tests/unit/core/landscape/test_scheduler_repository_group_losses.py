@@ -16,32 +16,44 @@ durable roster authority instead (declared FORK roster, or an EXPAND
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Mapping
-from contextlib import closing
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from sqlalchemy import case, event, false, insert, select
+from sqlalchemy import case, event, false, insert, or_, select
 from sqlalchemy.exc import OperationalError
-from sqlalchemy.sql import FromClause
+from sqlalchemy.sql import ColumnElement, FromClause, Select, Subquery
 from sqlalchemy.sql.selectable import Exists
 
-from elspeth.contracts import NodeType, RunStatus
+from elspeth.contracts import NodeStateStatus, NodeType, RunStatus
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.scheduler import GroupLossSpec
+from elspeth.core.landscape import execution_repository
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
-from elspeth.core.landscape.scheduler import GroupLossRepository, authenticate_adoption_loss, group_losses, record_group_loss
+from elspeth.core.landscape.scheduler import (
+    GroupLossRepository,
+    authenticate_adoption_loss,
+    group_losses,
+    record_group_loss,
+    restore_read_model,
+)
+from elspeth.core.landscape.scheduler.restore_read_model import BarrierRestoreReadModel
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
     group_losses_table,
+    group_records_table,
+    node_states_table,
     nodes_table,
     rows_table,
     runs_table,
     token_lineage_frames_table,
+    token_parents_table,
     tokens_table,
 )
 from tests.fixtures.audit_hashing import fake_sha256
@@ -403,21 +415,20 @@ def test_group_loss_lineage_matches_pre_change_predicate(
         assert new == old == expected_losses
 
 
-def _checked_loss_vm_steps(db: LandscapeDB, path: Path) -> int:
+def _measure_sqlite_read(db: LandscapeDB, path: Path, read: Callable[[], object]) -> tuple[list[tuple[object, ...]], int]:
     captured: list[tuple[str, tuple[object, ...]]] = []
 
     def capture(
         _conn: object, _cursor: object, statement: str, parameters: tuple[object, ...], _context: object, _executemany: bool
     ) -> None:
-        if "FROM group_losses" in statement and "token_lineage_frames" in statement:
+        if "token_lineage_frames" in statement:
             captured.append((statement, parameters))
 
     event.listen(db.engine, "before_cursor_execute", capture)
     try:
-        losses = GroupLossRepository(db.engine).list_group_losses(run_id=RUN_ID, verify_lineage=True, frame_kind={"merge": FrameKind.FORK})
+        read()
     finally:
         event.remove(db.engine, "before_cursor_execute", capture)
-    assert [loss.token_id for loss in losses] == ["lost"]
     [(statement, parameters)] = captured
 
     steps = 0
@@ -428,12 +439,22 @@ def _checked_loss_vm_steps(db: LandscapeDB, path: Path) -> int:
         return 0
 
     with closing(sqlite3.connect(path)) as conn:
-        conn.execute(statement, parameters).fetchall()  # Warm the statement before counting.
+        expected = conn.execute(statement, parameters).fetchall()  # Warm the statement before counting.
         conn.set_progress_handler(tick, 1)
         try:
             rows = conn.execute(statement, parameters).fetchall()
         finally:
             conn.set_progress_handler(None, 1)
+    assert rows == expected
+    return rows, steps
+
+
+def _checked_loss_vm_steps(db: LandscapeDB, path: Path) -> int:
+    def read() -> None:
+        losses = GroupLossRepository(db.engine).list_group_losses(run_id=RUN_ID, verify_lineage=True, frame_kind={"merge": FrameKind.FORK})
+        assert [loss.token_id for loss in losses] == ["lost"]
+
+    rows, steps = _measure_sqlite_read(db, path, read)
     assert [row[-1] for row in rows] == [1]
     return steps
 
@@ -473,6 +494,249 @@ def test_checked_group_loss_read_steps_are_flat_as_branch_grows(tmp_path: Path, 
             with monkeypatch.context() as patch:
                 patch.setattr(group_losses, "group_loss_has_frame", _pre_change_group_loss_has_frame)
                 reference_steps.append(_checked_loss_vm_steps(db, path))
+
+    assert reference_steps[0] < reference_steps[1], reference_steps
+    assert steps[0] == steps[1], steps
+
+
+def _pre_change_member_witness_query(*, run_id: str, group_id: str | ColumnElement[str]) -> Select[tuple[str]]:
+    frames = token_lineage_frames_table
+    return (
+        select(frames.c.token_id)
+        .where(frames.c.run_id == run_id, frames.c.group_id == group_id)
+        .order_by(frames.c.member_key, frames.c.token_id)
+        .limit(1)
+    )
+
+
+def _pre_change_released_group_query(
+    *, run_id: str, node_id: str | ColumnElement[str], group_id: str | ColumnElement[str]
+) -> Select[tuple[str]]:
+    return (
+        select(node_states_table.c.state_id)
+        .select_from(
+            node_states_table.join(
+                token_lineage_frames_table,
+                (node_states_table.c.token_id == token_lineage_frames_table.c.token_id)
+                & (node_states_table.c.run_id == token_lineage_frames_table.c.run_id),
+            )
+        )
+        .where(
+            node_states_table.c.run_id == run_id,
+            node_states_table.c.node_id == node_id,
+            token_lineage_frames_table.c.group_id == group_id,
+            node_states_table.c.completed_at.isnot(None),
+            node_states_table.c.status == NodeStateStatus.COMPLETED.value,
+        )
+    )
+
+
+def _pre_change_has_released_coalesce_candidate(
+    self: BarrierRestoreReadModel,
+    *,
+    run_id: str,
+    candidates: Subquery,
+    coalesce_closer_nodes: Mapping[str, str],
+    fork_branch_closers: Mapping[str, str],
+) -> Exists:
+    records = group_records_table
+    frames = token_lineage_frames_table.alias("roster_frame")
+    losses = group_losses_table.alias("candidate_loss")
+    # Keep crossed rosters and unauthenticated ledger rows visible to the per-group reader.
+    bound_closer = case(dict(fork_branch_closers), value=frames.c.member_key)
+    wrong_roster = (
+        select(1)
+        .where(
+            frames.c.run_id == run_id,
+            frames.c.group_id == candidates.c.group_id,
+            or_(frames.c.kind != FrameKind.FORK.value, bound_closer.is_distinct_from(candidates.c.closer_name)),
+        )
+        .correlate(candidates)
+        .exists()
+    )
+    wrong_loss = (
+        select(1)
+        .where(
+            losses.c.run_id == run_id,
+            losses.c.group_id == candidates.c.group_id,
+            losses.c.closer_name == candidates.c.closer_name,
+            ~group_losses.group_loss_has_frame(losses, kind=FrameKind.FORK),
+        )
+        .correlate(candidates)
+        .exists()
+    )
+    closer_node = case(dict(coalesce_closer_nodes), value=candidates.c.closer_name)
+    return (
+        _pre_change_released_group_query(run_id=run_id, node_id=closer_node, group_id=candidates.c.group_id)
+        .where(
+            records.c.run_id == run_id,
+            records.c.group_id == candidates.c.group_id,
+            records.c.kind == FrameKind.FORK.value,
+            ~wrong_roster,
+            ~wrong_loss,
+        )
+        .correlate(candidates)
+        .exists()
+    )
+
+
+@contextmanager
+def _pre_change_group_scan_queries(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    with monkeypatch.context() as patch:
+        patch.setattr(execution_repository, "group_member_witness_query", _pre_change_member_witness_query)
+        patch.setattr(restore_read_model, "group_member_witness_query", _pre_change_member_witness_query)
+        patch.setattr(BarrierRestoreReadModel, "_has_released_coalesce_candidate", _pre_change_has_released_coalesce_candidate)
+        yield
+
+
+def _seed_group_scans(db: LandscapeDB, member_count: int, *, released: bool) -> None:
+    _seed_run_and_nodes(db)
+    _seed_row_and_token(db, row_id="row", token_id="root", source_row_index=0)
+    outer = ("fork", "outer-group", "outer-left")
+    inner = ("fork", "inner-group", "left")
+    with db.engine.begin() as conn:
+
+        def add_token(token: str, parent: str, lineage: tuple[tuple[str, str, str], ...], *, ordinal: int = 0) -> None:
+            conn.execute(insert(tokens_table).values(token_id=token, row_id="row", run_id=RUN_ID, created_at=_NOW))
+            conn.execute(insert(token_parents_table).values(token_id=token, parent_token_id=parent, run_id=RUN_ID, ordinal=ordinal))
+            conn.execute(
+                insert(token_lineage_frames_table),
+                [
+                    {"token_id": token, "run_id": RUN_ID, "depth": depth, "kind": kind, "group_id": group, "member_key": member}
+                    for depth, (kind, group, member) in enumerate(lineage)
+                ],
+            )
+
+        add_token("opener", "root", (outer,))
+        add_token("outer-right", "root", (("fork", "outer-group", "outer-right"),), ordinal=1)
+        add_token("z-left", "opener", (outer, inner))
+        add_token("right", "opener", (outer, ("fork", "inner-group", "right")), ordinal=1)
+        for index in range(member_count - 1):
+            token = f"a-desc-{index:02}"
+            add_token(token, "z-left", (outer, inner, ("expand", "expansion", token)), ordinal=index)
+        for group, kind, opener, width in (
+            ("outer-group", "fork", "root", 2),
+            ("inner-group", "fork", "opener", 2),
+            ("expansion", "expand", "z-left", member_count - 1),
+        ):
+            conn.execute(
+                insert(group_records_table).values(
+                    run_id=RUN_ID, group_id=group, kind=kind, opener_token_id=opener, member_count=width, created_at=_NOW
+                )
+            )
+        losses = [("inner", "inner-group", "left", "z-left")]
+        if released:
+            conn.execute(
+                insert(node_states_table).values(
+                    state_id="released",
+                    token_id="right",
+                    run_id=RUN_ID,
+                    node_id=NODE_ID,
+                    step_index=1,
+                    status=NodeStateStatus.COMPLETED.value,
+                    input_hash=fake_sha256("input"),
+                    output_hash=fake_sha256("output"),
+                    started_at=_NOW,
+                    completed_at=_NOW,
+                )
+            )
+        else:
+            losses.extend((("inner", "inner-group", "right", "right"), ("outer", "outer-group", "outer-left", "opener")))
+        for closer, group, member, token in losses:
+            record_group_loss(
+                conn,
+                run_id=RUN_ID,
+                spec=GroupLossSpec(closer_name=closer, group_id=group, member_key=member, token_id=token, reason="quarantined"),
+                recorded_by=WORKER,
+                now=_NOW,
+            )
+
+
+def _group_scan_candidates(factory: RecorderFactory, *, delivery: bool) -> list[tuple[str, str]]:
+    return list(
+        factory.barrier_restore.group_failure_candidates(
+            run_id=RUN_ID,
+            coalesce_closer_nodes={"inner": NODE_ID},
+            collector_by_node={},
+            empty_collector_by_opener={},
+            scope_opener_nodes=(),
+            fork_branch_closers={"outer-right": "outer", "right": "inner", "outer-left": "outer", "left": "inner"},
+            enclosing_fork_closers={"inner": "outer"} if delivery else None,
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("delivery", "changed_field", "new_value"),
+    [
+        (False, None, None),
+        (False, "kind", "expand"),
+        (False, "member_key", "before"),
+        (False, "member_key", "middle"),
+        (False, "member_key", "zzz"),
+        (False, "member_key", "outer-right"),
+        (True, None, None),
+        (True, "member_key", "outer-right"),
+    ],
+    ids=["released", "wrong-kind", "below", "between", "above", "other-closer", "delivered", "wrong-prefix"],
+)
+def test_group_scans_match_pre_change_queries(
+    db: LandscapeDB, monkeypatch: pytest.MonkeyPatch, delivery: bool, changed_field: str | None, new_value: str | None
+) -> None:
+    _seed_group_scans(db, 16, released=not delivery)
+    frames = token_lineage_frames_table
+    if changed_field is not None:
+        with db.engine.begin() as conn:
+            changed = conn.execute(
+                frames.update()
+                .where(
+                    frames.c.run_id == RUN_ID,
+                    frames.c.token_id == ("a-desc-00" if delivery else "a-desc-14"),
+                    frames.c.group_id == ("outer-group" if delivery else "inner-group"),
+                )
+                .values({changed_field: new_value})
+            )
+            assert changed.rowcount == 1
+    factory = RecorderFactory(db)
+
+    def read() -> tuple[str | None, list[tuple[str, str]]]:
+        return (
+            factory.execution.any_member_token_for_group(run_id=RUN_ID, group_id="inner-group"),
+            _group_scan_candidates(factory, delivery=delivery),
+        )
+
+    with _pre_change_group_scan_queries(monkeypatch):
+        reference = read()
+    candidates = [] if changed_field is None else [("inner", "inner-group")]
+    assert read() == reference == ("a-desc-00", candidates)
+
+
+@pytest.mark.parametrize("site", ["member-witness", "release-roster", "delivered-witness"])
+def test_group_scan_steps_are_flat_as_branch_grows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, site: str) -> None:
+    steps: list[int] = []
+    reference_steps: list[int] = []
+    for member_count in (1, 16):
+        path = tmp_path / f"branch-{member_count}.db"
+        with LandscapeDB.from_url(f"sqlite:///{path}") as db:
+            _seed_group_scans(db, member_count, released=site == "release-roster")
+            factory = RecorderFactory(db)
+
+            def read(factory: RecorderFactory = factory, member_count: int = member_count) -> None:
+                if site == "member-witness":
+                    expected = "z-left" if member_count == 1 else "a-desc-00"
+                    assert factory.execution.any_member_token_for_group(run_id=RUN_ID, group_id="inner-group") == expected
+                else:
+                    assert _group_scan_candidates(factory, delivery=site == "delivered-witness") == []
+
+            _, count = _measure_sqlite_read(db, path, read)
+            steps.append(count)
+            # Recreate the pre-change index layout for the negative control.
+            with db.engine.begin() as conn:
+                conn.exec_driver_sql("DROP INDEX ix_token_lineage_frames_group_member_token")
+                conn.exec_driver_sql("DROP INDEX ix_token_lineage_frames_group_kind")
+            with _pre_change_group_scan_queries(monkeypatch):
+                _, count = _measure_sqlite_read(db, path, read)
+            reference_steps.append(count)
 
     assert reference_steps[0] < reference_steps[1], reference_steps
     assert steps[0] == steps[1], steps

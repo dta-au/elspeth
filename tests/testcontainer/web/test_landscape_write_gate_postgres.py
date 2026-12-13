@@ -23,7 +23,7 @@ from tests.fixtures.audit_hashing import fake_sha256
 from elspeth.contracts import NodeType
 from elspeth.contracts.scheduler import GroupLossSpec
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
-from elspeth.core.landscape.database import SchemaCompatibilityError
+from elspeth.core.landscape.database import LandscapeDB, LandscapeSchemaShape, SchemaCompatibilityError, probe_schema_shape
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.scheduler.group_losses import record_group_loss
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
@@ -33,6 +33,7 @@ from elspeth.core.landscape.schema import (
     rows_table,
     runs_table,
     scheduler_events_table,
+    schema_identity_table,
     token_work_items_table,
     tokens_table,
 )
@@ -495,6 +496,65 @@ def test_request_open_does_not_repair_missing_additive_index(
 
     assert "ix_tokens_run_id" not in {index["name"] for index in inspect(runtime_database.owner_engine).get_indexes("tokens")}
     assert _catalog_identity(runtime_database.owner_engine) == before_request
+
+
+@pytest.mark.parametrize(
+    "missing_indexes",
+    [
+        ("ix_token_lineage_frames_group_member_token",),
+        ("ix_token_lineage_frames_group_kind",),
+        ("ix_token_lineage_frames_group_member_token", "ix_token_lineage_frames_group_kind"),
+    ],
+    ids=["member-token", "kind", "both"],
+)
+def test_request_open_refuses_missing_lineage_frame_indexes_until_created_by_operator(
+    tmp_path: Path,
+    runtime_database: _RuntimeDatabase,
+    missing_indexes: tuple[str, ...],
+) -> None:
+    index_ddl = {
+        "ix_token_lineage_frames_group_member_token": (
+            "CREATE INDEX ix_token_lineage_frames_group_member_token ON token_lineage_frames (run_id, group_id, member_key, token_id)"
+        ),
+        "ix_token_lineage_frames_group_kind": (
+            "CREATE INDEX ix_token_lineage_frames_group_kind ON token_lineage_frames (run_id, group_id, kind)"
+        ),
+    }
+    owner = runtime_database.owner_engine
+    original = _catalog_identity(owner)
+    with owner.begin() as conn:
+        epoch = conn.execute(select(schema_identity_table.c.schema_epoch)).scalar_one()
+        for name in missing_indexes:
+            conn.exec_driver_sql(f"DROP INDEX {name}")
+    assert probe_landscape_schema(owner) is SchemaState.PARTIAL
+    before_request = _catalog_identity(owner)
+    assert before_request != original
+    settings = _settings(tmp_path, runtime_database)
+    url = runtime_database.landscape_runtime_url
+
+    with pytest.raises(SchemaCompatibilityError):
+        open_landscape_db(settings)
+    with pytest.raises(SchemaCompatibilityError):
+        _record_bounded_event(settings, request_id="missing-lineage-index-event")
+    with pytest.raises(SchemaCompatibilityError):
+        LandscapeDB.from_url(url)
+    with pytest.raises(SchemaCompatibilityError):
+        LandscapeDB.from_url(url, create_tables=False, read_only=True)
+
+    assert _catalog_identity(owner) == before_request
+    assert {index["name"] for index in inspect(owner).get_indexes("token_lineage_frames")}.isdisjoint(missing_indexes)
+    with owner.begin() as conn:
+        assert conn.execute(select(schema_identity_table.c.schema_epoch)).scalar_one() == epoch
+        for name in missing_indexes:
+            conn.exec_driver_sql(index_ddl[name])
+
+    with open_landscape_db(settings) as opened:
+        assert probe_schema_shape(opened.engine) is LandscapeSchemaShape.MATCHES
+    with LandscapeDB.from_url(url, create_tables=False, read_only=True) as opened:
+        assert probe_schema_shape(opened.engine) is LandscapeSchemaShape.MATCHES
+        with opened.read_only_connection() as conn:
+            assert conn.execute(select(schema_identity_table.c.schema_epoch)).scalar_one() == epoch
+    assert _catalog_identity(owner) == original
 
 
 def test_request_open_rejects_missing_additive_table_without_repair(

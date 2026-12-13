@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any, Protocol
 
-from sqlalchemy import and_, case, func, or_, select, tuple_
+from sqlalchemy import String, and_, case, column, func, or_, select, tuple_, values
 from sqlalchemy.sql import ColumnElement, Select, Subquery
 from sqlalchemy.sql.selectable import Exists
 
@@ -922,22 +922,24 @@ class BarrierRestoreReadModel:
 
     @staticmethod
     def _released_group_query(*, run_id: str, node_id: str | ColumnElement[str], group_id: str | ColumnElement[str]) -> Select[tuple[str]]:
-        return (
-            select(node_states_table.c.state_id)
-            .select_from(
-                node_states_table.join(
-                    token_lineage_frames_table,
-                    (node_states_table.c.token_id == token_lineage_frames_table.c.token_id)
-                    & (node_states_table.c.run_id == token_lineage_frames_table.c.run_id),
-                )
-            )
+        frames = token_lineage_frames_table
+        states = node_states_table
+        # Seek the completed state's token before checking its path for the group.
+        has_frame = (
+            select(1)
             .where(
-                node_states_table.c.run_id == run_id,
-                node_states_table.c.node_id == node_id,
-                token_lineage_frames_table.c.group_id == group_id,
-                node_states_table.c.completed_at.isnot(None),
-                node_states_table.c.status == NodeStateStatus.COMPLETED.value,
+                frames.c.token_id == states.c.token_id,
+                case((frames.c.run_id == states.c.run_id, frames.c.group_id)) == group_id,
             )
+            .correlate_except(frames)
+            .exists()
+        )
+        return select(states.c.state_id).where(
+            states.c.run_id == run_id,
+            states.c.node_id == node_id,
+            states.c.completed_at.isnot(None),
+            states.c.status == NodeStateStatus.COMPLETED.value,
+            has_frame,
         )
 
     def groups_opened_under(self, *, run_id: str, group_id: str, member_key: str) -> tuple[GroupRecordRow, ...]:
@@ -1167,18 +1169,43 @@ class BarrierRestoreReadModel:
         records = group_records_table
         frames = token_lineage_frames_table.alias("roster_frame")
         losses = group_losses_table.alias("candidate_loss")
-        # Keep crossed rosters and unauthenticated ledger rows visible to the per-group reader.
-        bound_closer = case(dict(fork_branch_closers), value=frames.c.member_key)
-        wrong_roster = (
+        scope = (frames.c.run_id == run_id, frames.c.group_id == candidates.c.group_id)
+        wrong_kind = select(1).where(*scope, frames.c.kind == FrameKind.EXPAND.value).limit(1).correlate(candidates).exists()
+        branches = (
+            values(column("member_key", String), column("closer_name", String)).data(list(fork_branch_closers.items())).cte("fork_branches")
+        )
+        # Sort the configured keys in SQL, using the same collation as the frame index.
+        by_closer = branches.c.closer_name
+        by_member = branches.c.member_key
+        roster = select(
+            by_closer,
+            by_member,
+            func.lead(by_member).over(partition_by=by_closer, order_by=by_member).label("next_key"),
+            func.row_number().over(partition_by=by_closer, order_by=by_member).label("position"),
+        ).cte("ordered_fork_roster")
+
+        def has_frame_in_gap(*bounds: ColumnElement[bool]) -> ColumnElement[bool]:
+            return select(frames.c.token_id).where(*scope, *bounds).limit(1).correlate(candidates, roster).scalar_subquery().is_not(None)
+
+        outside_roster = (
             select(1)
             .where(
-                frames.c.run_id == run_id,
-                frames.c.group_id == candidates.c.group_id,
-                or_(frames.c.kind != FrameKind.FORK.value, bound_closer.is_distinct_from(candidates.c.closer_name)),
+                roster.c.closer_name == candidates.c.closer_name,
+                or_(
+                    and_(roster.c.position == 1, has_frame_in_gap(frames.c.member_key < roster.c.member_key)),
+                    and_(
+                        roster.c.next_key.is_not(None),
+                        has_frame_in_gap(frames.c.member_key > roster.c.member_key, frames.c.member_key < roster.c.next_key),
+                    ),
+                    and_(roster.c.next_key.is_(None), has_frame_in_gap(frames.c.member_key > roster.c.member_key)),
+                ),
             )
             .correlate(candidates)
             .exists()
         )
+        has_roster = select(1).where(branches.c.closer_name == candidates.c.closer_name).correlate(candidates).exists()
+        # A closer with no roster cannot account for any frame in the group.
+        wrong_member = or_(outside_roster, and_(~has_roster, has_frame_in_gap()))
         wrong_loss = (
             select(1)
             .where(
@@ -1197,7 +1224,8 @@ class BarrierRestoreReadModel:
                 records.c.run_id == run_id,
                 records.c.group_id == candidates.c.group_id,
                 records.c.kind == FrameKind.FORK.value,
-                ~wrong_roster,
+                ~wrong_kind,
+                ~wrong_member,
                 ~wrong_loss,
             )
             .correlate(candidates)

@@ -1404,6 +1404,19 @@ Index(
     token_lineage_frames_table.c.group_id,
     token_lineage_frames_table.c.member_key,
 )
+Index(
+    "ix_token_lineage_frames_group_member_token",
+    token_lineage_frames_table.c.run_id,
+    token_lineage_frames_table.c.group_id,
+    token_lineage_frames_table.c.member_key,
+    token_lineage_frames_table.c.token_id,
+)
+Index(
+    "ix_token_lineage_frames_group_kind",
+    token_lineage_frames_table.c.run_id,
+    token_lineage_frames_table.c.group_id,
+    token_lineage_frames_table.c.kind,
+)
 
 group_records_table = Table(
     "group_records",
