@@ -19,7 +19,8 @@
 #   ruff          ruff check + ruff format --check over src/ tests/ scripts/ examples/
 #                 elspeth-lints/src/   (CI "Static analysis", pre-push hygiene)
 #   mypy          mypy src/ elspeth-lints/src/
-#   contracts     scripts/check_contracts.py + generate_skill_inventory.py --check
+#   contracts     scripts/check_contracts.py against the refs/remotes/origin/main merge base
+#                 + generate_skill_inventory.py --check
 #   lints         elspeth-lints check --rules all --root src/elspeth, keyless
 #                 (shape-only verification). The corpus is EXPECTED to be non-zero
 #                 while the judge-signature stage is open (AGENTS.md), so this stage
@@ -277,7 +278,9 @@ RUFF_PATHS=(src/ tests/ scripts/ examples/ elspeth-lints/src/)
 declare -A CMD_OF=()
 CMD_OF[ruff]="$ROOT/.venv/bin/ruff check ${RUFF_PATHS[*]} && $ROOT/.venv/bin/ruff format --check ${RUFF_PATHS[*]}"
 CMD_OF[mypy]="$ROOT/.venv/bin/mypy src/ elspeth-lints/src/"
-CMD_OF[contracts]="$PY scripts/check_contracts.py && $PY scripts/cicd/generate_skill_inventory.py --check"
+CMD_OF[contracts]="if ! census_base=\$(git merge-base HEAD refs/remotes/origin/main 2>/dev/null) || [ -z \"\$census_base\" ]; then "\
+"echo 'Cannot resolve census base with git merge-base HEAD refs/remotes/origin/main' >&2; exit 1; fi; "\
+"$PY scripts/check_contracts.py --census-base \"\$census_base\" && $PY scripts/cicd/generate_skill_inventory.py --check"
 CMD_OF[lints]="ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE=shape-only-when-key-missing $PY -m elspeth_lints.core.cli check --rules all --root src/elspeth"
 # CI's timing-job expression, verbatim (tests/unit/cicd/test_full_suite_timing_stage.py pins it to ci.yaml).
 TIMING_MARKERS="not slow and not stress and not performance and not testcontainer and not live_provider and timing_sensitive"

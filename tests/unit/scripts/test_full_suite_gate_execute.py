@@ -59,16 +59,20 @@ def _tree(tmp_path: Path, test_body: str) -> Path:
     return root
 
 
-def _gate(root: Path, log_dir: Path, *extra: str) -> tuple[subprocess.CompletedProcess[str], Path]:
+def _invoke_gate(root: Path, log_dir: Path, *args: str) -> subprocess.CompletedProcess[str]:
     env = {k: v for k, v in os.environ.items() if k not in ("ELSPETH_JUDGE_METADATA_HMAC_KEY", "PYTHONPATH")}
-    result = subprocess.run(
-        [str(SCRIPT), "--execute", "--stages", "pytest", "--workers", "0", "--root", str(root), "--log-dir", str(log_dir), *extra],
+    return subprocess.run(
+        [str(SCRIPT), "--workers", "0", "--root", str(root), "--log-dir", str(log_dir), *args],
         capture_output=True,
         text=True,
         check=False,
         env=env,
         timeout=300,
     )
+
+
+def _gate(root: Path, log_dir: Path, *extra: str, stages: str = "pytest") -> tuple[subprocess.CompletedProcess[str], Path]:
+    result = _invoke_gate(root, log_dir, "--execute", "--stages", stages, *extra)
     runs = sorted(log_dir.iterdir())
     assert len(runs) == 1, result.stdout + result.stderr
     return result, runs[0]
@@ -76,6 +80,66 @@ def _gate(root: Path, log_dir: Path, *extra: str) -> tuple[subprocess.CompletedP
 
 PASSING = "def test_ok(tmp_path):\n    (tmp_path / 'x').write_text('x')\n"
 FAILING = "def test_bad(tmp_path):\n    (tmp_path / 'x').write_text('x')\n    assert False\n"
+
+
+def test_contracts_dry_run_shows_the_census_base_flag(tmp_path: Path) -> None:
+    root = _tree(tmp_path, PASSING)
+    result = _invoke_gate(root, tmp_path / "logs", "--stages", "contracts")
+    assert result.returncode == 0, result.stdout + result.stderr
+    contracts_line = next(line for line in result.stdout.splitlines() if line.startswith("  [contracts] "))
+    assert "--census-base" in contracts_line
+
+
+def test_contracts_stage_fails_before_checking_when_merge_base_is_missing(tmp_path: Path) -> None:
+    root = _tree(tmp_path, PASSING)
+    scripts = root / "scripts"
+    scripts.mkdir()
+    invoked = tmp_path / "contracts-invoked"
+    (scripts / "check_contracts.py").write_text(f"from pathlib import Path\nPath({str(invoked)!r}).touch()\n", encoding="utf-8")
+
+    result, run = _gate(root, tmp_path / "logs", stages="contracts")
+    assert not invoked.exists(), "check_contracts.py ran without a resolved census base"
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "stage=contracts exit=1 " in (run / "summary.txt").read_text(encoding="utf-8")
+    assert (run / "contracts.log").read_text(encoding="utf-8").splitlines() == [
+        "Cannot resolve census base with git merge-base HEAD refs/remotes/origin/main"
+    ]
+
+
+def test_contracts_stage_passes_the_merge_base_to_the_checker(tmp_path: Path) -> None:
+    root = _tree(tmp_path, PASSING)
+    base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    _git(root, "switch", "--quiet", "--detach", base)
+    _git(root, "commit", "--quiet", "--allow-empty", "-m", "advance remote")
+    remote_tip = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    _git(root, "update-ref", "refs/remotes/origin/main", remote_tip)
+
+    _git(root, "switch", "--quiet", "task")
+    _git(root, "commit", "--quiet", "--allow-empty", "-m", "advance task")
+    task_tip = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+    _git(root, "update-ref", "refs/heads/origin/main", task_tip)
+    assert base != remote_tip
+    assert base != task_tip
+
+    scripts = root / "scripts"
+    (scripts / "cicd").mkdir(parents=True)
+    argv = tmp_path / "contracts-argv.json"
+    (scripts / "check_contracts.py").write_text(
+        f"""\
+import json
+import sys
+from pathlib import Path
+
+Path({str(argv)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+""",
+        encoding="utf-8",
+    )
+    (scripts / "cicd" / "generate_skill_inventory.py").write_text("", encoding="utf-8")
+
+    result, run = _gate(root, tmp_path / "logs", stages="contracts")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "stage=contracts exit=0" in (run / "summary.txt").read_text(encoding="utf-8")
+    assert json.loads(argv.read_text(encoding="utf-8")) == ["--census-base", base]
 
 
 def test_passing_run_cleans_its_temp_and_writes_a_quiet_log(tmp_path: Path) -> None:

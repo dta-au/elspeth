@@ -51,13 +51,15 @@ into the pin file. Re-pin with ``--write-census`` in the same commit that
 changes a soft site.
 
 Usage:
-    python scripts/check_contracts.py
-    python scripts/check_contracts.py --no-fail-on-stale  # Skip stale check
-    python scripts/check_contracts.py --write-census      # Re-pin the soft-mapping census
+    python scripts/check_contracts.py --census-base "$(git merge-base HEAD refs/remotes/origin/main)"
+    python scripts/check_contracts.py --census-base REF --no-fail-on-stale
+    python scripts/check_contracts.py --no-census-base
+    python scripts/check_contracts.py --write-census
 
 Exit codes:
     0: All contracts properly centralized
     1: Violations found or stale whitelist entries
+    2: no census-base choice given (or invalid arguments)
 """
 
 from __future__ import annotations
@@ -2082,8 +2084,20 @@ def main() -> int:
         action="store_true",
         help="Re-pin config/cicd/soft-mapping-census.yaml from the live tree instead of comparing against it",
     )
-    parser.add_argument("--census-base", metavar="REF", help="Require reviewed reasons for scoped increases against this Git commit")
+    census_base_choice = parser.add_mutually_exclusive_group()
+    census_base_choice.add_argument(
+        "--census-base", metavar="REF", help="Require reviewed reasons for scoped increases against this Git commit"
+    )
+    census_base_choice.add_argument("--no-census-base", action="store_true", help="Skip the census increase-reason ratchet")
     args = parser.parse_args()
+    if args.census_base is None and not args.no_census_base and not args.write_census:
+        print(
+            "Pass --census-base REF or --no-census-base. CI uses git merge-base HEAD refs/remotes/origin/main for branch pushes.",
+            file=sys.stderr,
+        )
+        return 2
+    if args.no_census_base:
+        print("census increase-reason ratchet NOT run (--no-census-base)")
 
     src_dir = Path("src/elspeth")
     contracts_dir = src_dir / "contracts"

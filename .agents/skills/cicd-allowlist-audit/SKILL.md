@@ -178,24 +178,27 @@ and obtain authorization from the provider credential owner before making calls.
 
 ## Method (5 stages)
 
-### Stage 1 — Verify all gates green
+### Stage 1 — Verify local gates
 
-All 14 gates must currently pass locally; otherwise the audit is meaningless
-(you can't separate load-bearing from fixable if some are actively failing).
+Every gate except the keyless trust-tier lint must pass locally. The keyless
+lint can exit 1 with known findings. Record its baseline finding corpus and
+compare it with the corpus after changes.
 
 ```bash
 REPO_ROOT=$(git rev-parse --show-toplevel)
 cd "$REPO_ROOT"
-PYTHONPATH="$REPO_ROOT/elspeth-lints/src" \
-  .venv/bin/python -m elspeth_lints.core.cli check
-.venv/bin/python -m scripts.check_contracts
+export PYTHONPATH="$REPO_ROOT/src:$REPO_ROOT/elspeth-lints/src"
+ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE=shape-only-when-key-missing \
+  .venv/bin/python -m elspeth_lints.core.cli check --rules all --root src/elspeth
+# Use the same base CI uses for branch pushes.
+.venv/bin/python -m scripts.check_contracts --census-base "$(git merge-base HEAD refs/remotes/origin/main)"
 .venv/bin/pytest tests/
 .venv/bin/python -m mypy src/elspeth
 .venv/bin/python -m ruff check src/ tests/ scripts/ examples/
 .venv/bin/python -m ruff format --check src/ tests/ scripts/ examples/
 ```
 
-If any gate fails, **stop** and resolve that first before continuing the audit.
+If any other gate fails, **stop** and resolve it before continuing the audit.
 
 ### Stage 2 — Aggregate allowlist corpus
 
