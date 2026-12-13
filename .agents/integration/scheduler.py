@@ -44,7 +44,7 @@ INPUTS (all fail-closed: a row that cannot be fully read is exit 3, naming the f
                              booking whose label is a branch counts as that branch's window; every booking is listed
                              in the report.
   <lane>/scheduler/STATUS-<lane>.tsv                   lane-written; one per lane; a lane may declare only branches
-                             whose §2 Owner is that lane ("Lane A" -> STATUS-Lane-A.tsv).
+                             whose §2 Owner is that lane ("Lane A" -> STATUS-Lane-A.tsv). One row per branch.
                              Update the row on a new tip, a new ETA, or a stand-down or resume. No periodic refresh.
                              eta_ready must be an ISO-8601 time with a UTC offset, "unknown", or "stood-down".
                              Use "stood-down" when the lane pauses work on the branch.
@@ -503,15 +503,20 @@ def parse_statuses(sched, s2, P, check_owner=True):
     for r in s2:
         owner.setdefault(r["branch"], r["owner"])
     out = {}
+    seen = {}
     for path in sorted(glob.glob(os.path.join(sched, "STATUS-*.tsv"))):
         lane = os.path.basename(path)[len("STATUS-") : -len(".tsv")]
         rows = parse_tsv(path, HEADERS["STATUS"], P, "status")
         good = []
         for r in rows:
             w = f"{r['_file']}:{r['_line']}"
-            if not NAME.match(r["branch"]) or not HEX.match(r["tip"]):
+            branch = r["branch"]
+            if not NAME.match(branch) or not HEX.match(r["tip"]):
                 P.append(("status", f"{w}: branch or tip malformed"))
                 continue
+            first = seen.setdefault(branch, w)
+            if first != w:
+                P.append(("status", f"{w}: duplicate STATUS row for {branch}, first seen at {first}"))
             if r["eta_kind"] not in ("estimate", "measured"):
                 P.append(("status", f"{w}: eta_kind must be estimate|measured"))
                 continue
@@ -523,11 +528,12 @@ def parse_statuses(sched, s2, P, check_owner=True):
             u = parse_time(r["updated"], w + " updated", P, allow_unknown=False)
             if "BAD" in (e, u):
                 continue
-            own = owner.get(r["branch"])
+            own = owner.get(branch)
             if check_owner and (own is None or own.replace(" ", "-") != lane):
                 P.append(("status", f"{w}: FOREIGN-STATUS: {r['branch']} is owned by {own or 'no lane (no §2 row)'}, not {lane}"))
                 continue
-            good.append(dict(r, eta_t=e, updated_t=u, lane=lane))
+            if first == w:
+                good.append(dict(r, eta_t=e, updated_t=u, lane=lane))
         out[lane] = good
     return out
 

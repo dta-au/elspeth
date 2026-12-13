@@ -331,6 +331,15 @@ def _(c):
     return rc == 3 and "FOREIGN-STATUS" in c.out, f"rc={rc} {c.out.strip()[:200]}"
 
 
+@case("duplicate-status-branch-exit3-names-both-rows")
+def _(c):
+    c.status["A"] += status_row("fix/alpha", c.tips["fix/alpha"])  # one owner's file: no FOREIGN-STATUS to hide behind
+    line = c.status["A"].rstrip("\n").count("\n") + 1
+    rc = c.run(check=True)
+    expected = f"STATUS-A.tsv:{line}: duplicate STATUS row for fix/alpha, first seen at STATUS-A.tsv:2"
+    return rc == 3 and expected in c.err, f"rc={rc} err={c.err.strip()!r}"
+
+
 @case("K09-status-with-edge-column-exit3")
 def _(c):
     c.status["B"] = "branch\ttip\teta_ready\teta_kind\tconfidence\tremaining\tupdated\tbefore\n"
