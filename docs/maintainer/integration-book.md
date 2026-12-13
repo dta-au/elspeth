@@ -628,8 +628,9 @@ Never use the question dialog tool.
   and coordination writes it, and the integrator tells the maintainer what
   changed. [I 2026-12-14] When one of the two roles is absent, the lead does
   its part (one drafting subagent for the records part, or the Readings
-  itself), with the advisor as the second check. When both are absent, that
-  day's pass is skipped and noted; it is never run single-handed.
+  itself), with the advisor as the second check. When both are absent, the
+  lead runs it with one drafting subagent and a second, independent checking
+  agent; the same agent never drafts and checks.
 - **The verbatim log is append-only.** [M 2026-12-14] It lives in its own
   private folder outside every run folder and survives release cleanup.
   Release cleanup never touches it. Entries are never edited, removed or
